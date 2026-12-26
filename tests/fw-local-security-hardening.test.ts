@@ -13,6 +13,7 @@ import {
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import { createAppServer } from '../server.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   APP_DISPOSITIONS,
@@ -34,10 +35,18 @@ import {
   validateAIConsentOptIn,
 } from '../src/server/ai-consent.ts';
 import { isSafeLocalMutationRequest } from '../src/server/request-origin.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import {
+  createBoundedXmlEntityDecoder,
+  parseSafeDocxXml,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from '../packages/docx-core/src/safe-xml-parser.ts';
 
 const VALID_SECRET = 'fw-hardening-secret-at-least-32-chars-01';
 const SHA_A = 'a'.repeat(64);
@@ -232,12 +241,14 @@ test('FW-06-003: backup manifests enforce strict schemas and restore preserves n
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'fw-backup-hardening-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const sourceRoot = path.join(root, 'source');
+  const sourceAppRoot = path.join(root, 'source');
+  const sourceRoot = path.join(sourceAppRoot, 'projects-v1');
   const backupPath = path.join(root, 'backup');
-  const repository = new ProjectRepository(sourceRoot);
+  const repository = await createLeasedTestProjectRepository(sourceAppRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Hardening', publicationTitle: 'Test' });
   await repository.ingestBuffer(project.projectId, 'doc.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
   await createLocalBackup(sourceRoot, backupPath);
 
   // Existing empty directory must NEVER be overwritten by restoreLocalBackup
@@ -256,10 +267,11 @@ test('FW-06-003: backup manifests enforce strict schemas and restore preserves n
   const dataRoot = path.join(root, 'app-data');
   const appBundle = path.join(root, 'app-bundle');
   await mkdir(dataRoot, { mode: 0o700 });
-  const appRepo = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const appRepo = await createLeasedTestProjectRepository(dataRoot);
   await appRepo.ensureInitialized();
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseLeasedTestProjectRepository(appRepo);
   await createApplicationBackup(dataRoot, appBundle);
 
   const manifestPath = path.join(appBundle, 'application-backup-manifest-v1.json');
@@ -418,8 +430,8 @@ test('FW-06-006: AIConsentGrants enforces explicit opt-in, strict scope validati
 test('download route blocks rejected files, sets nosniff + sandbox CSP, and restricts ?inline=1 to validated PDF/image', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fw-download-hardening-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const projectsRoot = path.join(root, 'projects');
-  const repository = new ProjectRepository(projectsRoot);
+  const projectsRoot = path.join(root, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Download Hardening', publicationTitle: 'Journal' });
 
@@ -432,7 +444,7 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   const rejectedFile = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'bad.docx')!;
   assert.equal(rejectedFile.status, 'rejected');
 
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const app = await createAppServer({ projectRepository: repository, dataRoot: root });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -440,7 +452,13 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
-  const sameOriginHeaders = { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken, 'app.locals.localApiToken must be initialized');
+  const sameOriginHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
 
   // Rejected file must be refused with 403 even with ?inline=1
   const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`, {
@@ -483,6 +501,7 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   form.append('file', new Blob(['<svg onload=alert(1)>'], { type: 'image/png' }), 'evil.png');
   const forgedUpload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
     method: 'POST',
+    headers: sameOriginHeaders,
     body: form,
   });
   assert.equal(forgedUpload.status, 422);
@@ -492,8 +511,8 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
 test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes legacy malicious planId without ERR_INVALID_CHAR', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fw-planid-hardening-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const projectsRoot = path.join(root, 'projects');
-  const seedRepo = new ProjectRepository(projectsRoot);
+  const projectsRoot = path.join(root, 'projects-v1');
+  const seedRepo = await createLeasedTestProjectRepository(root);
   await seedRepo.ensureInitialized();
   const project = seedRepo.createProject({ name: 'Plan Export Security', publicationTitle: 'Journal' });
 
@@ -507,22 +526,30 @@ test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes 
   manifest.issuePlans.push([legacyMaliciousPlanId, { ...basePlan, planId: legacyMaliciousPlanId }]);
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
 
-  const repository = new ProjectRepository(projectsRoot);
+  await releaseLeasedTestProjectRepository(seedRepo);
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   assert.ok(repository.getIssuePlan(legacyMaliciousPlanId), 'legacy persisted planId must remain readable');
 
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const app = await createAppServer({ projectRepository: repository, dataRoot: root });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken, 'app.locals.localApiToken must be initialized');
+  const sameOriginHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
 
   // Valid ASCII planId succeeds
   const validCreate = await fetch(`${baseUrl}/api/issue-plans`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...sameOriginHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ projectId: project.projectId, planId: 'Issue_2026-01.v1' }),
   });
   assert.equal(validCreate.status, 201);
@@ -537,14 +564,16 @@ test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes 
   ]) {
     const res = await fetch(`${baseUrl}/api/issue-plans`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...sameOriginHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ projectId: project.projectId, planId: badPlanId }),
     });
     assert.equal(res.status, 400, `expected 400 for invalid planId: ${JSON.stringify(badPlanId)}`);
   }
 
   // Exporting legacy malicious planId succeeds without ERR_INVALID_CHAR and sanitizes Content-Disposition
-  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`);
+  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`, {
+    headers: sameOriginHeaders,
+  });
   assert.equal(exported.status, 200);
   assert.equal(exported.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(exported.headers.get('content-security-policy'), "default-src 'none'; sandbox");
@@ -832,4 +861,125 @@ test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-va
       /GUVENLIK_IHLALI_XXE/,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Gated DOCX XML Entity Decoding Hardening
+// ---------------------------------------------------------------------------
+
+test('parseSafeDocxXml rejects DOCTYPE/ENTITY/ELEMENT/ATTLIST with GUVENLIK_IHLALI_XXE before parsing and enforces expansion caps', () => {
+  const maliciousPayloads = [
+    '<!DOCTYPE doc [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><w:document><w:t>&xxe;</w:t></w:document>',
+    '<!ENTITY xxe "boom"><w:document/>',
+    '<!ELEMENT w:t (#PCDATA)><w:document/>',
+    '<!ATTLIST w:t xml:space CDATA #IMPLIED><w:document/>',
+  ];
+
+  for (const payload of maliciousPayloads) {
+    assert.throws(
+      () => parseSafeDocxXml(payload, 'word/document.xml'),
+      /GUVENLIK_IHLALI_XXE/,
+    );
+  }
+
+  // Excessive entity count hits default maxTotalExpansions (10,000)
+  const overDefaultCount = `<w:t>${'&amp;'.repeat(SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions + 1)}</w:t>`;
+  assert.throws(
+    () => parseSafeDocxXml(overDefaultCount, 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT|expansion count limit exceeded/i,
+  );
+
+  // Custom smaller maxExpandedLength cap is enforced
+  const overLength = `<w:t>${'&#x1F44B;'.repeat(6)}</w:t>`;
+  assert.throws(
+    () => parseSafeDocxXml(overLength, 'word/document.xml', { maxExpandedLength: 10 }),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT|length limit exceeded/i,
+  );
+
+  // Valid bounded payload decodes predefined XML entities and numeric refs, leaves HTML entities raw
+  const parsed = parseSafeDocxXml<Array<Record<string, unknown>>>(
+    '<w:t>Linotype &amp; Tipo &#8212; &#000000065; &#x00000041; &nbsp;</w:t>',
+    'word/document.xml',
+  );
+  const children = parsed[0]['w:t'] as Array<Record<string, unknown>>;
+  assert.equal(children[0]['#text'], 'Linotype & Tipo — A A &nbsp;');
+});
+
+test('createBoundedXmlEntityDecoder supports leading zeroes, enforces limits, preserves single-pass/HTML entities, and fails closed on invalid numeric references', () => {
+  const decoder = createBoundedXmlEntityDecoder();
+
+  // Long zero-padded decimal and hexadecimal references beyond 7/6 digits
+  assert.equal(decoder.decode('&#000000065;'), 'A');
+  assert.equal(decoder.decode('&#x00000041;'), 'A');
+  assert.equal(decoder.decode(`&#${'0'.repeat(64)}8212;`), '—');
+  assert.equal(decoder.decode(`&#x${'0'.repeat(64)}1F4D6;`), '📖');
+  assert.equal(decoder.decode('&#0000001114111;'), String.fromCodePoint(0x10ffff));
+  assert.equal(decoder.decode('&#x00000010FFFF;'), String.fromCodePoint(0x10ffff));
+  assert.equal(decoder.decode('&#000000009;&#000000010;&#x0000000d;'), '\t\n\r');
+
+  // HTML named entities stay untouched and single-pass decoding never re-parses &amp;#...;
+  assert.equal(
+    decoder.decode('&nbsp; &mdash; &amp;#000000065; &amp;#x00000041; &amp;#x110000; &amp;#; &amp;amp;'),
+    '&nbsp; &mdash; &#000000065; &#x00000041; &#x110000; &#; &amp;',
+  );
+
+  // Malformed, out-of-range, oversized, surrogate, and XML 1.0-illegal numeric references fail closed
+  const invalidNumericRefs = [
+    '&#;',
+    '&#x;',
+    '&#xZZ;',
+    '&#X41;',
+    '&#-65;',
+    '&#12a;',
+    '&#65',
+    '&#x41',
+    '&#0;',
+    '&#00000000;',
+    '&#x0;',
+    '&#x00000000;',
+    '&#x0B;',
+    '&#x0C;',
+    '&#x1F;',
+    '&#xD800;',
+    '&#x000000D800;',
+    '&#xDFFF;',
+    '&#55296;',
+    '&#xFFFE;',
+    '&#xFFFF;',
+    '&#1114112;',
+    '&#000000001114112;',
+    '&#x110000;',
+    '&#x000000110000;',
+    '&#99999999;',
+    `&#${'9'.repeat(128)};`,
+    `&#x${'F'.repeat(128)};`,
+  ];
+
+  for (const invalidRef of invalidNumericRefs) {
+    assert.throws(
+      () => createBoundedXmlEntityDecoder().decode(`metin ${invalidRef} son`),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+      `expected decoder to fail closed for ${invalidRef}`,
+    );
+    assert.throws(
+      () => parseSafeDocxXml(`<w:t>${invalidRef}</w:t>`, 'word/document.xml'),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+      `expected parseSafeDocxXml to fail closed for ${invalidRef}`,
+    );
+  }
+
+  // Expansion-count and expanded-length limits still apply to zero-padded numeric references
+  const countBounded = createBoundedXmlEntityDecoder({ maxTotalExpansions: 2 });
+  assert.equal(countBounded.decode('&#000000065;&#x00000042;'), 'AB');
+  assert.throws(
+    () => countBounded.decode('&#000000067;'),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+  );
+
+  const lengthBounded = createBoundedXmlEntityDecoder({ maxExpandedLength: 3 });
+  assert.equal(lengthBounded.decode('&#x0000001F4D6;'), '📖'); // UTF-16 length 2
+  assert.throws(
+    () => lengthBounded.decode('&#x0000001F4D6;'), // cumulative length 4 > 3
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+  );
 });

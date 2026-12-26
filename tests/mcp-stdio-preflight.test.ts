@@ -11,6 +11,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { acquireLocalDataLease } from '../src/server/local-backup.ts';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   formatPreflightError,
   LEGACY_STDIO_MCP_OPT_IN_ENV,
@@ -329,8 +330,9 @@ test('startStdioMcpServer with opt-in against an empty directory fails closed wi
 test('startStdioMcpServer fails closed when acquireLocalDataLease is held and releases lease on clean shutdown', async (t) => {
   const dataDir = makeTempDir(t, 'folioweave-mcp-lease-');
   const projectsRoot = path.join(dataDir, 'projects-v1');
-  const repo = new ProjectRepository(projectsRoot);
+  const repo = await createLeasedTestProjectRepository(dataDir);
   await repo.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repo);
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
   const beforeHash = crypto.createHash('sha256').update(readFileSync(manifestPath)).digest('hex');
 
@@ -408,8 +410,9 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   assert.equal(transportCreated, false);
 
   const validDir = makeTempDir(t, 'folioweave-mcp-valid-');
-  const appRepository = new ProjectRepository(path.join(validDir, 'projects-v1'));
+  const appRepository = await createLeasedTestProjectRepository(validDir);
   await appRepository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(appRepository);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const started = await startStdioMcpServer({
     env: {
@@ -525,7 +528,7 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
 test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWEAVE_DATA_DIR without mutating persisted state', async (t) => {
   const dataDir = makeTempDir(t, 'folioweave-mcp-e2e-');
   const projectsRoot = path.join(dataDir, 'projects-v1');
-  const repo = new ProjectRepository(projectsRoot);
+  const repo = await createLeasedTestProjectRepository(dataDir);
   await repo.ensureInitialized();
   const project = repo.createProject({
     name: 'Preflight Read-Only Project',
@@ -533,6 +536,7 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   });
   const docxBuffer = await buildSyntheticDocxBuffer('simple-article');
   await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
+  await releaseLeasedTestProjectRepository(repo);
 
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
   const blobsDir = path.join(projectsRoot, 'source-bytes');
@@ -709,8 +713,9 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
   // Loose permissions (0o755) on projects-v1 must fail closed without chmod permission repair
   const loosePermDir = makeTempDir(t, 'folioweave-mcp-r2-loose-');
   const looseProjectsRoot = path.join(loosePermDir, 'projects-v1');
-  const appRepo = new ProjectRepository(looseProjectsRoot);
+  const appRepo = await createLeasedTestProjectRepository(loosePermDir);
   await appRepo.ensureInitialized();
+  await releaseLeasedTestProjectRepository(appRepo);
   chmodSync(looseProjectsRoot, 0o755);
   t.after(() => {
     try { chmodSync(looseProjectsRoot, 0o700); } catch { /* ignore cleanup error */ }
@@ -729,7 +734,7 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
   const blobsDir = path.join(projectsRoot, 'source-bytes');
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
 
-  const appRepo = new ProjectRepository(projectsRoot);
+  const appRepo = await createLeasedTestProjectRepository(dataDir);
   await appRepo.ensureInitialized();
   const project = appRepo.createProject({
     name: 'R2 Immutable MCP Project',
@@ -740,6 +745,7 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
 
   // Plant an unreferenced .blob to confirm MCP neither deletes nor mutates historical/orphan storage
   writeFileSync(path.join(blobsDir, 'file-deadbeef.blob'), Buffer.alloc(128, 0x33), { mode: 0o600 });
+  await releaseLeasedTestProjectRepository(appRepo);
 
   const manifestBytesBefore = readFileSync(manifestPath);
   const manifestHashBefore = crypto.createHash('sha256').update(manifestBytesBefore).digest('hex');

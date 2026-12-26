@@ -4,8 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -25,10 +25,13 @@ import {
   EditOperation,
   EditOperationSchema,
   IssuePlanArticleItemSchema,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraintSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
+  ReviewedSectionTransitionSchema,
+  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -76,7 +79,8 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireLocalDataLease } from './src/server/local-backup.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -87,10 +91,25 @@ import { NativeDiscoverySessionStore } from './src/server/native-discovery-sessi
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
 import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
+import {
+  buildLocalApiTokenCookieHeader,
+  countRawHeaderOccurrences,
+  generateLocalApiToken,
+  injectLocalApiTokenIntoHtml,
+  isValidLocalApiToken,
+  isWellFormedLocalApiToken,
+  LOCAL_API_TOKEN_COOKIE,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import {
+  IssuePlanOptimizePreviewError,
+  previewIssuePlanOptimization,
+  type PreviewIssuePlanOptimizationOptions,
+} from './src/server/issue-plan-optimizer-preview.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
-import { composeIdmlStories } from './packages/idml-core/src/composer/index.ts';
+import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -146,6 +165,31 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  reviewedTransition: ReviewedSectionTransitionSchema.optional(),
+}).strict();
+
+const DesignDnaExtractRequestSchema = z.object({
+  eraId: z.string().trim().min(1).max(80).optional(),
+  eraLabel: z.string().trim().min(1).max(120).optional(),
+}).strict();
+
+const DesignDnaReviewRequestSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  expectedEraId: z.string().trim().min(1).max(80).optional(),
+  expectedStateVersion: z.number().int().positive(),
+}).strict();
+
+const DesignDnaOverrideRequestSchema = z.object({
+  articleId: z.string().trim().min(1).max(120).optional(),
+  targetDesignEraId: z.string().trim().min(1).max(80),
+  selectedDesignEraId: z.string().trim().min(1).max(80),
+  selectedArchetypeId: z.string().trim().min(1).max(160),
+  actorId: z.string().trim().min(1).max(120),
+  reason: z.string().trim().min(1).max(500),
+  overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
+  expectedStateVersion: z.number().int().positive(),
 }).strict();
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -176,12 +220,20 @@ export interface AppServerOptions {
   executionAuthorityRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   projectRepository?: ProjectRepository;
+  /** Explicitly construct only the documented read API; auxiliary stores stay unloaded. */
+  readOnly?: boolean;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:3000` for discovery/status checks when omitted. */
+  /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
+  port?: number;
+  /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
+  localApiToken?: string;
+  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 function getDefaultDataRoot(): string {
@@ -313,29 +365,57 @@ function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
 
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
+  if (options.readOnly === true) return createAppServerWithRepository(options, repository);
+  return withProjectWriterOperation(repository, () => createAppServerWithRepository(options, repository));
+}
+
+async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
+  const readOnly = options.readOnly === true;
+  // Several auxiliary-store load/recovery paths can create or repair files. Fail
+  // before any startup I/O unless this is the explicit project read-only mode or
+  // this exact repository was bound by a live server lease.
+  if (readOnly ? !repository.isReadOnly : !isProjectRepositoryBound(repository)) {
+    throw new Error(readOnly
+      ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
+      : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
+  }
+  if (!readOnly && !isProjectRepositoryBound(repository)) {
+    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
+  }
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  const approvalHmacKey = readOnly ? undefined : await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
+  if (!readOnly) assertProjectRepositoryWritable(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
   });
-  await Promise.all([artifactStore.load(), jobStore.load()]);
-  await jobStore.recover();
+  if (!readOnly) {
+    await Promise.all([artifactStore.load(), jobStore.load()]);
+    assertProjectRepositoryWritable(repository);
+    await jobStore.recover();
+    assertProjectRepositoryWritable(repository);
+  }
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
   });
-  await approvalStore.load();
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
     ...(options.now ? { now: options.now } : {}),
     approvalStorePath: approvalStore.getStoragePath(),
   });
-  await claimJournal.load();
-  await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
+  if (!readOnly) {
+    await approvalStore.load();
+    assertProjectRepositoryWritable(repository);
+    await claimJournal.load();
+    assertProjectRepositoryWritable(repository);
+    await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
+    assertProjectRepositoryWritable(repository);
+  }
   const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
     now: options.now,
   });
@@ -355,7 +435,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
   });
-  await nativeDiscovery.load();
+  if (!readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(repository);
+  }
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
@@ -402,15 +485,19 @@ export async function createAppServer(options: AppServerOptions = {}) {
           entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
           throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
         }
-        const paragraphs = ledger.entries.map((entry) => {
-          const mapping = requested.roleStyleMappings.find((item) => item.role === entry.role);
+        const paragraphs = ledger.entries.map((entry, entryIndex) => {
+          const segment = article.segments[entryIndex];
+          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
+            role: entry.role,
+            styleName: segment?.styleName ?? null,
+          });
           if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
           return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
         });
         return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer, warnings: result.warnings, overset: result.overset,
         nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
@@ -420,6 +507,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
+  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
   const discoveryDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
   const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
     ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
@@ -427,24 +521,50 @@ export async function createAppServer(options: AppServerOptions = {}) {
   if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
     throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
   }
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin;
+  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
+  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
-  const isStandardLoopbackApiRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  const resolveExpectedOrigin = (req: express.Request): string | undefined => {
+    if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
+    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+      return discoveryEndpointOrigin;
+    }
+    const socketPort = req.socket?.localPort;
+    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
+      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
+      : undefined;
+  };
+  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
+    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
+    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
+    req.method === 'GET' && (
+      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
+      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
+    );
+  const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'standard-api',
       requireHost: true,
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
-  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  };
+  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'same-origin-browser',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
-  const isSupportedDownloadRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
+  };
+  const isSupportedDownloadRequest = (req: express.Request): boolean => {
+    const expectedOrigin = resolveExpectedOrigin(req);
+    return isSafeLocalLoopbackRequest(req, {
       policy: 'source-download',
-      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+      ...(expectedOrigin ? { expectedOrigin } : {}),
     });
+  };
   const isDiscoveryRequest = (req: express.Request): boolean =>
     isSafeLocalLoopbackRequest(req, {
       policy: 'discovery-mutation',
@@ -457,13 +577,59 @@ export async function createAppServer(options: AppServerOptions = {}) {
     });
 
   const app = express();
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
+  app.locals.readOnly = readOnly;
+  if (!readOnly) {
+    app.use((req, res, next) => {
+      void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
+        res.once('finish', resolve);
+        res.once('close', resolve);
+        next();
+      })).catch((error: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
+      });
+    });
+  }
   app.use((req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isStandardLoopbackApiRequest(req)) {
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    next();
+    if (!isBearerNativeCallbackRoute(req)) {
+      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
+      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
+      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+      if (!validHeaderToken && !validDownloadCookieToken) {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+    }
+    return next();
   });
+  if (readOnly) {
+    const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
+      ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+      ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
+      ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
+      ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
+      ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
+      ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
+      ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
+      ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
+    ];
+    app.use((req, res, next) => {
+      if (!req.path.startsWith('/api/')) return next();
+      if (readOnlyApiRoutes.some(([method, route]) => req.method === method && route.test(req.path))) return next();
+      return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+    });
+  }
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
@@ -890,6 +1056,212 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
   });
 
+  // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
+  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    if (!snap) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
+    return res.json({
+      designProfile: snap.designProfile,
+      designDna,
+    });
+  });
+
+  // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
+      ? req.query.eraId.trim()
+      : undefined;
+    try {
+      const bundle = repository.buildProjectDesignDnaBundle(req.params.projectId, eraId);
+      if (!bundle) {
+        return res.status(404).json({
+          error: 'Bu proje için doğrulanabilir Tasarım DNA kısıt paketi bulunamadı.',
+        });
+      }
+      return res.json(bundle);
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaExtractRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.extractDesignDna(req.params.projectId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaReviewRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.reviewDesignDnaArchetype(
+        req.params.projectId,
+        req.params.archetypeId,
+        parsed.data
+      );
+      return res.json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaOverrideRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
+      return res.status(201).json(result);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') ||
+        message.startsWith('MAKALE_BULUNAMADI') ||
+        message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
+          ? 404
+          : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  const persistCommittedSourceArtifact = async (
+    projectId: string,
+    file: NonNullable<ReturnType<typeof repository.getFile>>,
+    bytes: Buffer
+  ): Promise<{
+    artifact: Awaited<ReturnType<typeof artifactStore.putSource>> | null;
+    artifactStorage:
+      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
+      | { status: 'failed'; retryable: boolean; error: string };
+  }> => {
+    try {
+      const existing = (await artifactStore.list()).find(
+        (item) =>
+          item.kind === 'source' &&
+          item.projectId === projectId &&
+          item.sha256 === file.sha256 &&
+          item.sizeBytes === file.sizeBytes
+      );
+      if (existing) {
+        return {
+          artifact: existing,
+          artifactStorage: {
+            status: 'stored',
+            artifactId: existing.artifactId,
+            alreadyPresent: true,
+          },
+        };
+      }
+      const artifact = await artifactStore.putSource({ projectId, bytes });
+      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
+        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+      }
+      return {
+        artifact,
+        artifactStorage: {
+          status: 'stored',
+          artifactId: artifact.artifactId,
+          alreadyPresent: false,
+        },
+      };
+    } catch (err) {
+      const message = (err as Error).message;
+      return {
+        artifact: null,
+        artifactStorage: {
+          status: 'failed',
+          retryable: !/poisoned/i.test(message),
+          error: message,
+        },
+      };
+    }
+  };
+
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
     try {
@@ -904,16 +1276,53 @@ export async function createAppServer(options: AppServerOptions = {}) {
         req.file.buffer,
         false
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: req.file.buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        req.file.buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
       });
     }
+  });
+
+  // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const { projectId, fileId } = req.params;
+    const file = repository.getFile(fileId);
+    if (!file || file.projectId !== projectId) {
+      return res.status(404).json({ error: 'DOSYA_BULUNAMADI: İstenen dosya bu projede bulunamadı.' });
+    }
+    if (file.status === 'rejected' || file.status === 'unsupported') {
+      return res.status(422).json({
+        error: 'DOSYA_KABUL_EDILMEDI: Reddedilen veya desteklenmeyen dosya için artifakt senkronizasyonu yapılamaz.',
+      });
+    }
+    const bytes = repository.getFileBuffer(fileId);
+    if (!bytes) {
+      return res.status(404).json({ error: 'KAYNAK_BAYT_BULUNAMADI: Dosyanın kalıcı baytları bulunamadı.' });
+    }
+    const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
+      return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
+    }
+    const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
+    if (artifactStorage.status === 'failed' || !artifact) {
+      return res.status(503).json({
+        file,
+        artifact: null,
+        artifactStorage,
+        error: artifactStorage.status === 'failed' ? artifactStorage.error : 'ARTIFACT_SYNC_FAILED',
+      });
+    }
+    return res.status(200).json({ file, artifact, artifactStorage });
   });
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
@@ -987,11 +1396,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
         buffer,
         true // marked as synthetic sample/test fixture
       );
-      const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-      if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return res.status(201).json({ ...result, artifact });
+      const { artifact, artifactStorage } = await persistCommittedSourceArtifact(
+        projectId,
+        result.file,
+        buffer
+      );
+      return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1200,6 +1610,41 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ plan });
   });
 
+  // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
+  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+    const plan = repository.getIssuePlan(req.params.id);
+    if (!plan) {
+      return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+    }
+    return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
+  });
+
+  // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
+  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const result = await previewIssuePlanOptimization(
+        repository,
+        req.params.id,
+        req.body,
+        options.inspectIdmlForPreview ? { inspectIdml: options.inspectIdmlForPreview } : undefined
+      );
+      return res.json(result);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({
+        error: 'OPTIMIZE_PREVIEW_FAILED',
+        message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
+      });
+    }
+  });
+
   // 12. PATCH /api/issue-plans/:id
   app.patch('/api/issue-plans/:id', (req, res) => {
     try {
@@ -1218,7 +1663,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       const context = repository.getValidationContextForProject(existing.projectId);
-      const { plan, warnings } = applyIssuePlanUpdate(
+      const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
@@ -1229,12 +1674,31 @@ export async function createAppServer(options: AppServerOptions = {}) {
           articles: payload.articles,
           sectionConstraints: payload.sectionConstraints,
           compositionProfileRef: payload.compositionProfileRef,
+          reviewedTransition: payload.reviewedTransition,
         },
         context
       );
 
-      repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      const transitionRecord: IssuePlanTransitionAuditRecord | undefined = reviewedTransition
+        ? {
+            transitionId: `transition-${crypto.randomUUID()}`,
+            planId: plan.planId,
+            projectId: plan.projectId,
+            priorVersion: existing.version,
+            nextVersion: plan.version,
+            transitionType: reviewedTransition.transitionType,
+            affectedSectionIds: reviewedTransition.affectedSectionIds,
+            reason: reviewedTransition.reason,
+            recordedAt: plan.updatedAt,
+          }
+        : undefined;
+
+      repository.saveIssuePlan(plan, transitionRecord);
+      return res.json({
+        plan,
+        warnings,
+        ...(transitionRecord ? { transitionRecord } : {}),
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
@@ -2500,54 +2964,149 @@ export async function createAppServer(options: AppServerOptions = {}) {
   return app;
 }
 
+export async function attachSpaFrontend(
+  app: express.Express,
+  options: {
+    mode: 'vite' | 'static';
+    distPath?: string;
+    indexHtmlPath?: string;
+    hmr?: boolean;
+    createViteServer?: typeof import('vite').createServer;
+  },
+): Promise<{ close: () => Promise<void> }> {
+  const localApiToken = app.locals.localApiToken as string | undefined;
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('App server is missing a valid per-boot local API capability token');
+  }
+  const resolveExpectedOrigin = app.locals.resolveExpectedOrigin as ((req: express.Request) => string | undefined) | undefined;
+  const sendInjectedHtml = (req: express.Request, res: express.Response, html: string) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const expectedOrigin = resolveExpectedOrigin?.(req);
+    if (!isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+    })) {
+      return res.status(403).type('text/plain').send('SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+    res.setHeader('Set-Cookie', buildLocalApiTokenCookieHeader(localApiToken));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(injectLocalApiTokenIntoHtml(html, localApiToken));
+  };
+
+  if (options.mode === 'vite') {
+    const createViteServer = options.createViteServer ?? (await import('vite')).createServer;
+    const vite = await createViteServer({
+      server: { middlewareMode: true, ...(options.hmr === false ? { hmr: false } : {}) },
+      appType: 'custom',
+    });
+    app.use(vite.middlewares);
+    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    app.get('*', async (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      try {
+        const rawHtml = await readFile(indexPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        return sendInjectedHtml(req, res, transformed);
+      } catch (error) {
+        return next(error);
+      }
+    });
+    return { close: () => vite.close() };
+  }
+
+  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const indexPath = path.join(distPath, 'index.html');
+  app.use(express.static(distPath, { index: false }));
+  app.get('*', async (req, res, next) => {
+    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    try {
+      const rawHtml = await readFile(indexPath, 'utf8');
+      return sendInjectedHtml(req, res, rawHtml);
+    } catch (error) {
+      return next(error);
+    }
+  });
+  return { close: async () => {} };
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
-  const approvalKey = await loadNativeApprovalKey({ dataRoot });
-  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
-    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
-  }
-  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
+  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  let approvalKey: string | undefined;
+  const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  const cleanupTokenFile = () => {
+    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
+  };
   try {
-    const parsedPort = Number(process.env.PORT);
-    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3000;
+    approvalKey = await loadNativeApprovalKey({ dataRoot });
+    if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+    }
+    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
+    }
     const app = await createAppServer({
       dataRoot,
-      nativeDiscoveryEndpointOrigin: `http://${LOCAL_SERVER_HOST}:${port}`,
+      projectRepository: repository,
+      port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
+    const localApiToken = app.locals.localApiToken as string;
+    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 
+    let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
+      spa = await attachSpaFrontend(app, {
+        mode: 'vite',
+        createViteServer,
       });
-      app.use(vite.middlewares);
     } else {
-      const distPath = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+      spa = await attachSpaFrontend(app, {
+        mode: 'static',
+        distPath: path.resolve(process.cwd(), 'dist'),
       });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const cleanup = () => {
+      cleanupTokenFile();
+      lease.releaseSync();
+    };
+    let shutdownStarted = false;
+    let shutdownKeepAlive: NodeJS.Timeout | undefined;
     const shutdown = (signal: NodeJS.Signals) => {
-      listener.close(() => {
-        lease.releaseSync();
-        process.removeListener(signal, handleSignal);
+      if (shutdownStarted) return;
+      shutdownStarted = true;
+      shutdownKeepAlive = setInterval(() => {
+        console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
+      }, 30_000);
+      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
+        cleanupTokenFile();
+        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+        process.removeListener('SIGTERM', handleSignal);
+        process.removeListener('SIGINT', handleInterrupt);
         process.kill(process.pid, signal);
+      }, (error) => {
+        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
-    process.once('SIGTERM', handleSignal);
-    process.once('SIGINT', handleInterrupt);
-    listener.once('close', lease.releaseSync);
-    process.once('exit', lease.releaseSync);
+    process.on('SIGTERM', handleSignal);
+    process.on('SIGINT', handleInterrupt);
+    listener.once('close', cleanupTokenFile);
+    process.once('exit', cleanup);
   } catch (error) {
+    cleanupTokenFile();
     lease.releaseSync();
     throw error;
   }

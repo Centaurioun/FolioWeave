@@ -29,28 +29,37 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 
 const PAIRING_SECRET = 'canonicalization-test-pairing-secret-0123456789abcdef';
 const HMAC_KEY = 'canonicalization-test-hmac-key-0123456789abcdef';
 
+const serverTokens = new Map<string, string>();
+
 async function startServer(t: test.TestContext, options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
   const server: Server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return `http://127.0.0.1:${address.port}`;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  serverTokens.set(baseUrl, String(app.locals.localApiToken));
+  t.after(() => {
+    serverTokens.delete(baseUrl);
+    return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+  return baseUrl;
 }
 
 async function postRaw(baseUrl: string, route: string, rawJson: string, cookie?: string) {
+  const localApiToken = serverTokens.get(baseUrl);
   const response = await fetch(`${baseUrl}${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: rawJson,
@@ -59,11 +68,13 @@ async function postRaw(baseUrl: string, route: string, rawJson: string, cookie?:
 }
 
 async function postRawBytes(baseUrl: string, route: string, rawBytes: Buffer, cookie?: string, contentType = 'application/json') {
+  const localApiToken = serverTokens.get(baseUrl);
   const response = await fetch(`${baseUrl}${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': contentType,
       Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: new Uint8Array(rawBytes),
@@ -97,7 +108,8 @@ async function createApprovalHarness(t: test.TestContext) {
   mkdirSync(authorityRoot, { mode: 0o700 });
   provisionExecutionAuthority(['--data-root', authorityRoot, '--confirm-initialize-execution-authority']);
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
