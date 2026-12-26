@@ -8,6 +8,7 @@ import {
   canonicalizeUtf8NfcJson,
 } from '../../packages/contracts/src/index.ts';
 import type { openExecutionAuthority } from './execution-authority-store.ts';
+import { strictJsonPreflightMiddleware } from './strict-json-preflight.ts';
 
 type Authority = ReturnType<typeof openExecutionAuthority>;
 
@@ -46,6 +47,7 @@ function sendFailure(res: Response, status: number, error: string) {
 /** Register authenticated routes. Scope resolution and execution are trusted server dependencies. */
 export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
   const base = '/api/operations/execution-authority';
+  app.use(base, strictJsonPreflightMiddleware);
   function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
     app.post(`${base}/${action}`, async (req, res) => {
       res.set('Cache-Control', 'no-store');
