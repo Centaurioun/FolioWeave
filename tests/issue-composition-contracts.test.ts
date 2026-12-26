@@ -7,6 +7,7 @@ import {
   canonicalizeIssueCompositionProposal,
   digestIssueCompositionProposal,
   isIssueCompositionRecordComplete,
+  resolveIssueCompositionStyleMapping,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
 
@@ -92,4 +93,65 @@ test('legacy records remain readable but only complete V2 records can satisfy co
   assert.equal(isIssueCompositionRecordComplete(complete), true);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, derivativeArtifactId: undefined }), false);
   assert.equal(isIssueCompositionRecordComplete({ ...complete, lifecycleStatus: 'reconciliation-required' }), false);
+});
+
+test('roleStyleMappings allow distinct sourceStyleName entries per role, reject duplicates, and prevent role defaults from overriding scoped styles', async () => {
+  const twoBodyStylesArticle = {
+    ...article(1),
+    roleStyleMappings: [
+      { role: 'body', sourceStyleName: 'BodyIntro', paragraphStyleId: 'ParagraphStyle/BodyIntro', characterStyleId: 'CharacterStyle/Italic' },
+      { role: 'body', sourceStyleName: 'BodyStandard', paragraphStyleId: 'ParagraphStyle/Body' },
+    ],
+  };
+  const validScoped = { ...proposal, mode: 'single', articles: [twoBodyStylesArticle] };
+  assert.equal(IssueCompositionRequestSchema.safeParse(validScoped).success, true);
+
+  // Duplicate (role, sourceStyleName) must be rejected
+  const duplicateScoped = {
+    ...proposal,
+    mode: 'single',
+    articles: [{
+      ...twoBodyStylesArticle,
+      roleStyleMappings: [
+        twoBodyStylesArticle.roleStyleMappings[0],
+        twoBodyStylesArticle.roleStyleMappings[0],
+      ],
+    }],
+  };
+  assert.equal(IssueCompositionRequestSchema.safeParse(duplicateScoped).success, false);
+
+  // Digest changes if sourceStyleName changes
+  const renamedScoped = {
+    ...proposal,
+    mode: 'single',
+    articles: [{
+      ...twoBodyStylesArticle,
+      roleStyleMappings: [
+        { ...twoBodyStylesArticle.roleStyleMappings[0], sourceStyleName: 'BodyLead' },
+        twoBodyStylesArticle.roleStyleMappings[1],
+      ],
+    }],
+  };
+  assert.notEqual(
+    await digestIssueCompositionProposal(validScoped),
+    await digestIssueCompositionProposal(renamedScoped)
+  );
+
+  // Resolver matches exact (role, sourceStyleName) and refuses unscoped fallback when scoped mappings exist for the role
+  const mixedMappings = [
+    { role: 'body', sourceStyleName: 'BodyIntro', paragraphStyleId: 'ParagraphStyle/BodyIntro' },
+    { role: 'body', paragraphStyleId: 'ParagraphStyle/BodyDefault' },
+  ];
+  assert.equal(
+    resolveIssueCompositionStyleMapping(mixedMappings, { role: 'body', styleName: 'BodyIntro' })?.paragraphStyleId,
+    'ParagraphStyle/BodyIntro'
+  );
+  assert.equal(
+    resolveIssueCompositionStyleMapping(mixedMappings, { role: 'body', styleName: 'BodyStandard' }),
+    undefined
+  );
+  assert.equal(
+    resolveIssueCompositionStyleMapping(mixedMappings, { role: 'body', styleName: null })?.paragraphStyleId,
+    'ParagraphStyle/BodyDefault'
+  );
 });
