@@ -49,6 +49,19 @@ test('CLI token reader accepts only a private active token file and does not dis
   await assert.rejects(readLocalApiToken(dataRoot), /unavailable or unsafe/);
 });
 
+test('CLI token reader follows the server data-root environment without a new command-line token path', async (t) => {
+  const { root, dataRoot } = await workspace();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const previous = process.env.FOLIOWEAVE_DATA_DIR;
+  process.env.FOLIOWEAVE_DATA_DIR = dataRoot;
+  try {
+    assert.equal(await readLocalApiToken(), LOCAL_API_TOKEN);
+  } finally {
+    if (previous === undefined) delete process.env.FOLIOWEAVE_DATA_DIR;
+    else process.env.FOLIOWEAVE_DATA_DIR = previous;
+  }
+});
+
 test('pilot preparation fails closed before any request when the documented token file is absent or unsafe', async (t) => {
   const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
