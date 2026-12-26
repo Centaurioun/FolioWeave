@@ -126,3 +126,153 @@ test('deriveArchetypesFromIdml distinguishes altbaşlık, ara başlık, başlık
   assert.equal(recommendations.length, 1);
   assert.ok(recommendations[0]!.evidence.some((line) => line.includes('(eşleşti)')));
 });
+
+test('deriveArchetypesFromIdml classifies Turkish Alt Başlık, Ara Başlık, Resim Altı and uppercase English styles without shadowing', () => {
+  const report = {
+    schemaVersion: SCHEMA_VERSION,
+    fileId: 'tr-idml-1',
+    fileName: 'turkce-dergi.idml',
+    sha256: 'e'.repeat(64),
+    documentFingerprint: 'fp-tr-idml',
+    inspectedAt: '2026-01-01T00:00:00.000Z',
+    idmlVersion: '18.0',
+    status: 'parsed' as const,
+    previewMode: 'approximate-structural-idml' as const,
+    counts: {
+      zipEntries: 1,
+      totalUncompressedBytes: 100,
+      spreads: 1,
+      masterSpreads: 0,
+      pages: 2,
+      storiesTotal: 1,
+      storiesActive: 1,
+      storiesOrphan: 0,
+      storiesMasterOnly: 0,
+      textFrames: 1,
+      imageFrames: 0,
+      nestedGroupFrames: 0,
+      paragraphStyles: 6,
+      characterStyles: 0,
+      objectStyles: 0,
+      swatches: 0,
+    },
+    zipManifest: [],
+    spreads: [
+      {
+        spreadId: 'spread-tr-1',
+        filePath: 'Spreads/Spread_1.xml',
+        spreadType: 'document-spread' as const,
+        pageCount: 2,
+        pages: [],
+        textFrameIds: ['frame-1'],
+        imageFrameIds: [],
+      },
+    ],
+    stories: [
+      {
+        storyId: 'story-1',
+        filePath: 'Stories/Story_1.xml',
+        characterCount: 200,
+        wordCount: 30,
+        paragraphCount: 6,
+        sampleExcerpt: '',
+        appliedParagraphStyles: ['Alt Başlık', 'Ara Başlık', 'Resim Altı', 'Alıntı', 'İmza'],
+        appliedCharacterStyles: [],
+        referencedByFrameIds: ['frame-1'],
+        referencedOnSpreadIds: ['spread-tr-1'],
+        referencedByMasterFrameIds: [],
+        referencedOnMasterSpreadIds: [],
+        isActive: true,
+        storyContext: 'document-active' as const,
+        editSafety: 'safe-editable' as const,
+        unsupportedConstructs: [],
+      },
+    ],
+    textFrames: [
+      {
+        frameId: 'frame-1',
+        spreadId: 'spread-tr-1',
+        spreadType: 'document-spread' as const,
+        isVisible: true,
+        parentStoryId: 'story-1',
+        parentStoryResolved: true,
+        previousFrameId: null,
+        nextFrameId: null,
+        nestingDepth: 0,
+        resolutionConfidence: 'exact' as const,
+        bounds: { top: 0, left: 0, bottom: 100, right: 100 },
+        columnCount: 2,
+      },
+    ],
+    imageFrames: [],
+    styles: [],
+    swatches: [],
+    fonts: [],
+    findings: [],
+    isSampleData: false,
+  };
+
+  const candidates = deriveArchetypesFromIdml(report);
+  assert.equal(candidates.length, 1);
+  assert.deepEqual(candidates[0].expectedSlots, ['byline', 'caption', 'heading', 'pullQuote', 'subtitle']);
+  assert.ok(!candidates[0].expectedSlots.includes('headline'), 'Alt Başlık and Ara Başlık must not be shadowed into headline');
+
+  for (const headlineStyle of ['ANA BAŞLIK', 'ANA BAS\u0327LIK', 'ANA BAŞLİK', 'Ana bas\u0327l\u0131k']) {
+    const headlineReport = {
+      ...report,
+      stories: [{ ...report.stories[0], appliedParagraphStyles: [headlineStyle] }],
+    };
+    const headlineCandidates = deriveArchetypesFromIdml(headlineReport);
+    assert.equal(headlineCandidates.length, 1);
+    assert.deepEqual(
+      headlineCandidates[0].expectedSlots,
+      ['headline'],
+      `Expected headline slot for IDML style "${headlineStyle}"`
+    );
+  }
+
+  const recommendations = recommendArchetypes(
+    {
+      schemaVersion: SCHEMA_VERSION,
+      articleId: 'art-ana-baslik',
+      sourceFileId: 'file-ana-baslik',
+      fileName: 'ana-baslik.docx',
+      sha256: 'f'.repeat(64),
+      editorialType: 'essay',
+      segments: [
+        {
+          sourceBlockId: 'block-1',
+          orderIndex: 0,
+          role: 'headline',
+          headingLevel: 1,
+          styleName: 'ANA BAŞLIK',
+          text: 'İstanbul’da Dergi Tasarımı',
+          wordCount: 3,
+          characterCount: 26,
+        },
+      ],
+      tables: [],
+      footnotes: [],
+      images: [],
+      lossAccounting: {
+        preservedParagraphCount: 1,
+        tableCount: 0,
+        footnoteCount: 0,
+        embeddedMediaCount: 0,
+        unsupportedFeatureCount: 0,
+        notes: [],
+      },
+      isSampleData: true,
+    } as never,
+    [
+      {
+        ...candidates[0],
+        archetypeId: 'arch-ana-baslik',
+        expectedSlots: ['ANA BAŞLIK'],
+        contentRole: 'essay',
+      },
+    ]
+  );
+  assert.equal(recommendations.length, 1);
+  assert.equal(recommendations[0].score, 1);
+});

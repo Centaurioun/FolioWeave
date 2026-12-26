@@ -12,12 +12,13 @@ import {
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
   classifyEditorialStyleRole,
+  collapseStyleName,
   inferEditorialContentRoleHint,
 } from '../../contracts/src/index.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
-const STYLE_ROLE_TO_SLOT: Record<EditorialStyleRole, string> = {
+const STYLE_ROLE_TO_SLOT: Partial<Record<EditorialStyleRole, string>> = {
   headline: 'headline',
   subtitle: 'subtitle',
   heading: 'heading',
@@ -112,7 +113,8 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
               const role = classifyEditorialStyleRole(resolvedName, {
                 pointSize: matchedStyle?.pointSize,
               });
-              expectedSlots.add(STYLE_ROLE_TO_SLOT[role]);
+              const slot = STYLE_ROLE_TO_SLOT[role];
+              if (slot) expectedSlots.add(slot);
             }
           }
         }
@@ -180,21 +182,21 @@ export interface ArchetypeRecommendation {
 }
 
 const SLOT_ROLE_ALIASES: Record<string, string[]> = {
-  headline: ['headline', 'title', 'başlık'],
+  headline: ['headline', 'title', 'başlık', 'ana başlık'],
   subtitle: ['subtitle', 'dek', 'spot', 'altbaşlık'],
-  byline: ['byline', 'author', 'yazar'],
+  byline: ['byline', 'author', 'yazar', 'imza'],
   lead: ['lead', 'opening', 'giriş', 'açılış'],
   heading: ['heading', 'section heading', 'ara başlık'],
   body: ['body', 'text', 'metin', 'gövde'],
   pullQuote: ['pullquote', 'pull quote', 'quote', 'alıntı'],
-  caption: ['caption', 'cutline', 'altyazı'],
+  caption: ['caption', 'cutline', 'altyazı', 'resim altı'],
   table: ['table', 'tablo'],
   footnote: ['footnote', 'dipnot'],
   image: ['image', 'photo', 'visual', 'görsel', 'fotoğraf'],
 };
 
 function normalizeSlot(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  return collapseStyleName(value);
 }
 
 /**

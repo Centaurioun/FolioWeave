@@ -9,7 +9,8 @@ export type EditorialStyleRole =
   | 'caption'
   | 'footnote'
   | 'table'
-  | 'body';
+  | 'body'
+  | 'unclassified';
 
 export interface ClassifyEditorialStyleRoleOptions {
   pointSize?: number | null;
@@ -70,8 +71,8 @@ export function classifyEditorialStyleRole(
 
   // 3. Caption / Resim Altı / Altyazı
   if (
-    /(?:res[iı]m\s*alt[iı]|foto\s*alt[iı]|g[oö]rsel\s*alt[iı]|alt\s*yaz[iı]|capt[iı]on|cutl[iı]ne|k[uü]nye)/.test(normalized) ||
-    /(?:res[iı]malt[iı]|fotoalt[iı]|g[oö]rselalt[iı]|altyaz[iı])/.test(compact)
+    /(?:res[iı]m\s*alt[iı]|foto(?:[gğ]raf)?\s*alt[iı]|g[oö]rsel\s*alt[iı]|alt\s*yaz[iı]|capt[iı]on|cutl[iı]ne|k[uü]nye)/.test(normalized) ||
+    /(?:res[iı]malt[iı]|foto(?:[gğ]raf)?alt[iı]|g[oö]rselalt[iı]|altyaz[iı])/.test(compact)
   ) {
     return 'caption';
   }
@@ -107,7 +108,7 @@ export function classifyEditorialStyleRole(
 
   // 8. Generic Headline / Başlık / Title
   if (
-    /(?:headl[iı]ne|ba[sş]l[iı]k|t[iı]tle|man[sş]et|(?:^|\s)h1(?:$|\s))/.test(normalized) ||
+    /(?:headl[iı]ne|ba[sş]l[iı]k|t[iı]tle|man[sş]et|(?:^|\s)(?:h1|head)(?:$|\s))/.test(normalized) ||
     /(?:headl[iı]ne|ba[sş]l[iı]k|t[iı]tle)/.test(compact)
   ) {
     return 'headline';
@@ -128,7 +129,7 @@ export function classifyEditorialStyleRole(
     if (size < 8.5) return 'caption';
   }
 
-  return 'body';
+  return 'unclassified';
 }
 
 /**
