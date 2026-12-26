@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { RestorePostPublishSyncError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 import { verifyProjectStore } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 
@@ -312,4 +312,118 @@ test('createLocalBackup hashes unchanged source blobs once during streaming tran
   for (const [blobPath, count] of counts) {
     assert.equal(count, 1, `expected ${blobPath} to be hashed once, got ${count}`);
   }
+});
+
+test('legacy restore cleans up completely on injected rename failure and retries cleanly', async (t) => {
+  const root = await tempRoot('folioweave-backup-rename-fault-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const restoreParent = path.join(root, 'parent');
+  const restoreRoot = path.join(restoreParent, 'restored');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const source = await buildSyntheticDocxBuffer('simple-article');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Retryable', publicationTitle: 'Test Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', source, false);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  let checkedPreRenameState = false;
+  await assert.rejects(
+    restoreLocalBackup(backupPath, restoreRoot, {
+      fault: async (point) => {
+        if (point === 'before-publish-rename') {
+          await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+          const stagedName = (await readdir(restoreParent)).find((name) => name.startsWith('.restored.restore-'));
+          assert.ok(stagedName, 'expected staged directory before rename');
+          assert.equal((await lstat(path.join(restoreParent, stagedName))).mode & 0o777, 0o700);
+          checkedPreRenameState = true;
+          throw new Error('Simulated legacy rename failure');
+        }
+      },
+    }),
+    /Simulated legacy rename failure/,
+  );
+  assert.equal(checkedPreRenameState, true);
+  await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(restoreParent), []);
+  await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
+
+  // Immediate retry succeeds without manual cleanup
+  await restoreLocalBackup(backupPath, restoreRoot);
+  const reopened = new ProjectRepository(restoreRoot);
+  await reopened.ensureInitialized();
+  assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
+  assert.deepEqual(reopened.getFileBuffer(input.file.fileId), source);
+});
+
+test('legacy restore reports post-rename parent sync failure explicitly without deleting published target', async (t) => {
+  const root = await tempRoot('folioweave-backup-sync-fault-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const restoreParent = path.join(root, 'parent');
+  const restoreRoot = path.join(restoreParent, 'restored');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  let caught: unknown;
+  try {
+    await restoreLocalBackup(backupPath, restoreRoot, {
+      fault: (point) => {
+        if (point === 'after-publish-rename-before-parent-sync') {
+          throw new Error('Simulated parent sync EIO');
+        }
+      },
+    });
+    assert.fail('expected RestorePostPublishSyncError');
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof RestorePostPublishSyncError);
+  assert.equal(caught.published, true);
+  assert.equal(caught.target, path.join(await realpath(restoreParent), 'restored'));
+  assert.equal(caught.parent, await realpath(restoreParent));
+  assert.match(caught.message, /Simulated parent sync EIO/);
+
+  // Published target remains intact, staging is gone, and lease is released
+  assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
+  assert.deepEqual(await readdir(restoreParent), ['restored']);
+  await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
+  const reopened = new ProjectRepository(restoreRoot);
+  await reopened.ensureInitialized();
+  await assert.rejects(restoreLocalBackup(backupPath, restoreRoot), /exist/i);
+});
+
+test('legacy restore detects pre-lease target creation without modifying existing destination', async (t) => {
+  const root = await tempRoot('folioweave-backup-prelease-target-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const restoreParent = path.join(root, 'parent');
+  const restoreRoot = path.join(restoreParent, 'restored');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  await createLocalBackup(sourceRoot, backupPath);
+
+  await assert.rejects(
+    restoreLocalBackup(backupPath, restoreRoot, {
+      fault: async (point) => {
+        if (point === 'before-acquire-lease') {
+          await mkdir(restoreRoot, { mode: 0o755 });
+          await chmod(restoreRoot, 0o755);
+          await writeFile(path.join(restoreRoot, 'keep.txt'), 'owned', { mode: 0o600 });
+        }
+      },
+    }),
+    /exist/i,
+  );
+  assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o755);
+  assert.equal(await readFile(path.join(restoreRoot, 'keep.txt'), 'utf8'), 'owned');
+  assert.deepEqual(await readdir(restoreParent), ['restored']);
+  await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
 });
