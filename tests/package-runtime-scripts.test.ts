@@ -50,6 +50,7 @@ test('every file path referenced in package.json scripts exists and stale/retire
     'node dist-server/provision-execution-authority.js',
   );
   assert.equal(scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
+  assert.equal(scripts['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
 
   const buildOutputs = new Set<string>();
   for (const buildScript of [scripts['build'], scripts['build:server']]) {
@@ -86,6 +87,7 @@ test('every file path referenced in package.json scripts exists and stale/retire
   assert.ok(checkedTargets.includes('tools/local-backup.ts'));
   assert.ok(checkedTargets.includes('tools/native-inspector/provision-execution-authority.ts'));
   assert.ok(checkedTargets.includes('tools/native-inspector/run-coordinated-recovery.ts'));
+  assert.ok(checkedTargets.includes('tools/native-inspector/init-native-approval-key.ts'));
   assert.ok(checkedTargets.includes('scripts/run-unit-tests.ts'));
   assert.ok(checkedTargets.includes('tests/e2e/run.mjs'));
 });

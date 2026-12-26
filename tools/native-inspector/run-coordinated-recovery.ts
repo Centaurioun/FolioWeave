@@ -6,8 +6,8 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { constants } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { constants, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { z } from 'zod';
 import { releaseStoppedPreIntentHostLock } from '../../packages/native-bridge/src/durable-host-lock.js';
@@ -114,7 +114,17 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
   } finally { authority.close(); }
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(path.resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  }
+}
+
+if (isDirectExecution()) {
   try {
     const result = await runCoordinatedRecovery(process.argv.slice(2));
     process.stdout.write(JSON.stringify(result) + '\n');

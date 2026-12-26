@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,7 +12,7 @@ function readRepoFile(relativePath: string): string {
   return readFileSync(path.join(repoRoot, relativePath), 'utf8');
 }
 
-test('package.json compiles all five production/operator bundles with esbuild and excludes build tools from production dependencies', () => {
+test('package.json compiles all six production/operator bundles with esbuild, excludes build tools from production dependencies, and classifies source-only scripts', () => {
   const pkg = JSON.parse(readRepoFile('package.json')) as {
     scripts: Record<string, string>;
     dependencies: Record<string, string>;
@@ -25,6 +25,7 @@ test('package.json compiles all five production/operator bundles with esbuild an
   assert.equal(pkg.scripts['backup:local'], 'node dist-server/local-backup.js');
   assert.equal(pkg.scripts['authority:provision'], 'node dist-server/provision-execution-authority.js');
   assert.equal(pkg.scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
+  assert.equal(pkg.scripts['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
   assert.match(pkg.scripts.build, /vite build/);
 
   const expectedBundles: ReadonlyArray<readonly [string, string]> = [
@@ -33,6 +34,7 @@ test('package.json compiles all five production/operator bundles with esbuild an
     ['tools/local-backup.ts', 'dist-server/local-backup.js'],
     ['tools/native-inspector/provision-execution-authority.ts', 'dist-server/provision-execution-authority.js'],
     ['tools/native-inspector/run-coordinated-recovery.ts', 'dist-server/run-coordinated-recovery.js'],
+    ['tools/native-inspector/init-native-approval-key.ts', 'dist-server/init-native-approval-key.js'],
   ];
 
   for (const [entry, outfile] of expectedBundles) {
@@ -41,6 +43,44 @@ test('package.json compiles all five production/operator bundles with esbuild an
     const pattern = new RegExp(`esbuild ${escapedEntry} .*--packages=external .*--outfile=${escapedOutfile}`);
     assert.match(pkg.scripts['build:server'], pattern, `build:server must compile ${entry} to ${outfile}`);
     assert.match(pkg.scripts.build, pattern, `build must compile ${entry} to ${outfile}`);
+  }
+
+  // Every package.json script must be explicitly classified as either a compiled
+  // production/operator entrypoint or a source-only/dev-only script.
+  const productionScripts = new Set([
+    'start',
+    'mcp:stdio',
+    'backup:local',
+    'authority:provision',
+    'native:recover',
+    'native:approval-key:init',
+  ]);
+  const sourceOnlyDevScripts = new Set([
+    'dev',
+    'mcp:stdio:dev',
+    'build:server',
+    'build',
+    'clean',
+    'hygiene:check',
+    'lint',
+    'test',
+    'e2e',
+    'pilot:preflight',
+    'pilot:prepare',
+    'pilot:activate',
+    'goal-a:inspect-native',
+  ]);
+
+  for (const [name, command] of Object.entries(pkg.scripts)) {
+    if (productionScripts.has(name)) {
+      assert.doesNotMatch(command, /\btsx\b/, `production script "${name}" must not invoke tsx`);
+      assert.match(command, /\bnode dist-server\/.+\.js\b/, `production script "${name}" must execute a compiled dist-server bundle`);
+    } else {
+      assert.ok(
+        sourceOnlyDevScripts.has(name),
+        `package.json script "${name}" is unclassified; classify it as a compiled production/operator script or explicit source-only/dev-only script`,
+      );
+    }
   }
 
   assert.match(pkg.scripts.clean, /dist/);
@@ -75,8 +115,12 @@ test('bundled operator modules preserve asset path resolution and prevent spurio
   );
 });
 
-test('compiled operator and mcp:stdio bundles run on plain node, forward arguments, preserve exit status, and enforce non-mutating guards', () => {
-  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-prod-cli-'));
+test('compiled operator and mcp:stdio bundles run on plain node, forward arguments, preserve exit status, and enforce non-mutating guards (including via symlinked paths)', () => {
+  const rawTempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-prod-cli-'));
+  const tempRoot = realpathSync(rawTempRoot);
+  const symlinkParent = mkdtempSync(path.join(os.tmpdir(), 'folioweave-prod-cli-link-'));
+  const symlinkedRoot = path.join(symlinkParent, 'linked-root');
+  symlinkSync(tempRoot, symlinkedRoot);
   const esbuildBin = path.join(repoRoot, 'node_modules', '.bin', 'esbuild');
 
   try {
@@ -88,6 +132,7 @@ test('compiled operator and mcp:stdio bundles run on plain node, forward argumen
       ['tools/local-backup.ts', 'local-backup.js'],
       ['tools/native-inspector/provision-execution-authority.ts', 'provision-execution-authority.js'],
       ['tools/native-inspector/run-coordinated-recovery.ts', 'run-coordinated-recovery.js'],
+      ['tools/native-inspector/init-native-approval-key.ts', 'init-native-approval-key.js'],
     ];
 
     for (const [entry, outName] of targets) {
@@ -113,26 +158,38 @@ test('compiled operator and mcp:stdio bundles run on plain node, forward argumen
     assert.equal(backupProbe.status, 1);
     assert.match(backupProbe.stderr, /Usage:/);
 
-    // 2. authority:provision rejects missing explicit confirmation flag with exit code 1 (no directory mutation)
-    const provisionProbe = spawnSync(
-      process.execPath,
-      [path.join(tempRoot, 'provision-execution-authority.js'), '--data-root', tempRoot],
-      { cwd: repoRoot, encoding: 'utf8' },
-    );
-    assert.equal(provisionProbe.status, 1);
-    assert.match(provisionProbe.stderr, /--confirm-initialize-execution-authority/);
+    // 2. authority:provision rejects missing explicit confirmation flag with exit code 1 (canonical and symlinked paths, e.g. macOS /var -> /private/var)
+    for (const invocationRoot of [tempRoot, symlinkedRoot]) {
+      const provisionProbe = spawnSync(
+        process.execPath,
+        [path.join(invocationRoot, 'provision-execution-authority.js'), '--data-root', tempRoot],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      assert.equal(provisionProbe.status, 1, `provision probe must exit 1 via ${invocationRoot}`);
+      assert.match(provisionProbe.stderr, /--confirm-initialize-execution-authority/);
+    }
 
-    // 3. native:recover refuses missing explicit confirmation with exit code 1 and does not trigger execution-coordinator-client main()
-    const recoverProbe = spawnSync(
-      process.execPath,
-      [path.join(tempRoot, 'run-coordinated-recovery.js'), '--origin', 'http://127.0.0.1:3000'],
-      { cwd: repoRoot, encoding: 'utf8' },
-    );
-    assert.equal(recoverProbe.status, 1);
-    assert.match(recoverProbe.stderr, /Coordinated recovery refused or remains uncertain/);
-    assert.doesNotMatch(recoverProbe.stderr, /Usage: <execute\|status\|retire\|recover-reservation>/);
+    // 3. native:recover refuses missing explicit confirmation with exit code 1 (canonical and symlinked paths) and does not trigger execution-coordinator-client main()
+    for (const invocationRoot of [tempRoot, symlinkedRoot]) {
+      const recoverProbe = spawnSync(
+        process.execPath,
+        [path.join(invocationRoot, 'run-coordinated-recovery.js'), '--origin', 'http://127.0.0.1:3000'],
+        { cwd: repoRoot, encoding: 'utf8' },
+      );
+      assert.equal(recoverProbe.status, 1, `recover probe must exit 1 via ${invocationRoot}`);
+      assert.match(recoverProbe.stderr, /Coordinated recovery refused or remains uncertain/);
+      assert.doesNotMatch(recoverProbe.stderr, /Usage: <execute\|status\|retire\|recover-reservation>/);
+    }
 
-    // 4. mcp:stdio fails preflight cleanly with structured JSON and exit code 1 on non-existent data dir (no live MCP session)
+    // 4. native:approval-key:init rejects missing data-root argument with usage error and exit code 2 (no key initialization or filesystem mutation)
+    const approvalKeyProbe = spawnSync(process.execPath, [path.join(tempRoot, 'init-native-approval-key.js')], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    assert.equal(approvalKeyProbe.status, 2);
+    assert.match(approvalKeyProbe.stderr, /Usage: bun run native:approval-key:init -- <private-data-root>/);
+
+    // 5. mcp:stdio fails preflight cleanly with structured JSON and exit code 1 on non-existent data dir (no live MCP session)
     const missingDataDir = path.join(tempRoot, 'does-not-exist');
     const mcpProbe = spawnSync(process.execPath, [path.join(tempRoot, 'mcp-stdio.js')], {
       cwd: repoRoot,
@@ -144,6 +201,7 @@ test('compiled operator and mcp:stdio bundles run on plain node, forward argumen
     assert.equal(mcpPayload.error, 'MCP_STDIO_PREFLIGHT_FAILED');
     assert.equal(mcpPayload.code, 'DATA_DIR_NOT_FOUND');
   } finally {
+    rmSync(symlinkParent, { recursive: true, force: true });
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });

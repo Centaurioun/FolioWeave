@@ -92,6 +92,7 @@ test('package.json scripts target existing files, omit retired/misleading script
     'node dist-server/provision-execution-authority.js',
   );
   assert.equal(scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
+  assert.equal(scripts['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
 
   const buildOutputs = new Set<string>();
   for (const buildScript of [scripts.build, scripts['build:server']]) {
