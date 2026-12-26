@@ -29,7 +29,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   const project = repository.createProject({ name: 'Download security', publicationTitle: 'Synthetic' });
   const pdf = await repository.ingestBuffer(
     project.projectId,
-    '../../Issue "proof".pdf',
+    '../../Issue ' + String.fromCharCode(13, 10) + 'X "proof".pdf',
     buildSampleSourceProofPdfBuffer(),
     false,
   );
@@ -37,6 +37,12 @@ test('source downloads block rejected files and apply safe browser headers and i
     project.projectId,
     'article.docx',
     await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+  const masqueradingImage = await repository.ingestBuffer(
+    project.projectId,
+    'not-really-an-image.png',
+    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
     false,
   );
   await assert.rejects(repository.ingestBuffer(
@@ -81,4 +87,17 @@ test('source downloads block rejected files and apply safe browser headers and i
   const inlineDocx = await fetch(`${target.baseUrl}/api/files/${docx.file.fileId}/download?inline=1`);
   assert.equal(inlineDocx.status, 200);
   assert.match(inlineDocx.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
+
+  assert.equal(masqueradingImage.file.status, 'parsed', 'current ingest labels image files from extension without decoding');
+  const inlineMasqueradingImage = await fetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
+  assert.equal(inlineMasqueradingImage.status, 200);
+  assert.match(inlineMasqueradingImage.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'unvalidated SVG bytes must not enter an inline image path');
+
+  const pdfRecord = repository.getFile(pdf.file.fileId)!;
+  const originalMimeType = pdfRecord.mimeType;
+  pdfRecord.mimeType = 'text/html';
+  const inconsistentLegacyPdf = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download?inline=1`);
+  assert.equal(inconsistentLegacyPdf.status, 200);
+  assert.match(inconsistentLegacyPdf.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'inconsistent stored MIME metadata must not enter the inline path');
+  pdfRecord.mimeType = originalMimeType;
 });
