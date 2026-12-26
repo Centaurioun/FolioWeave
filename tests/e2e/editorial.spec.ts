@@ -1145,18 +1145,22 @@ test('configures multi-article issue composer matrix, inspects virtualized block
   await upload({ name: 'composer-article-two.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
 
   // Save confirmed plan bindings with distinct targetStoryId values so plan seeding and composition are both verified
-  const projectsRes = await page.request.get('/api/projects');
+  const localApiHeaders = await getLocalApiHeaders(page);
+  const projectsRes = await page.request.get('/api/projects', { headers: localApiHeaders });
+  expect(projectsRes.ok(), await projectsRes.text()).toBeTruthy();
   const projectList = (await projectsRes.json()).projects as Array<{ projectId: string; name: string }>;
   const project = projectList.find((candidate) => candidate.name === projectName);
   expect(project).toBeTruthy();
-  const snap = await (await page.request.get(`/api/projects/${project!.projectId}`)).json();
+  const snapRes = await page.request.get(`/api/projects/${project!.projectId}`, { headers: localApiHeaders });
+  expect(snapRes.ok(), await snapRes.text()).toBeTruthy();
+  const snap = await snapRes.json();
   const idmlFile = snap.files.find((f: { kind: string }) => f.kind === 'idml');
   const currentPlan = snap.issuePlans[0];
   expect(idmlFile).toBeTruthy();
   expect(currentPlan).toBeTruthy();
   const archetypeId = snap.archetypes?.[0]?.archetypeId ?? 'editorial-feature';
   const patchRes = await page.request.patch(`/api/issue-plans/${currentPlan.planId}`, {
-    headers: { origin: new URL(page.url()).origin },
+    headers: { ...localApiHeaders, origin: new URL(page.url()).origin },
     data: {
       expectedVersion: currentPlan.version,
       articles: [
