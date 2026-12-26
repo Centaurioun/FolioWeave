@@ -1,13 +1,22 @@
+import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import JSZip from 'jszip';
-import { inspectIdmlBuffer, composeIdmlStory } from '@folioweave/idml-core';
-import { parseDocxBuffer } from '@folioweave/docx-core';
+import * as composerMod from '@folioweave/idml-core';
+import {
+  inspectIdmlBuffer,
+  composeIdmlStories,
+  composeIdmlStory,
+  composeMultiFrameIdmlPackage,
+} from '@folioweave/idml-core';
+import { parseDocxBuffer, compileDocxFidelity } from '@folioweave/docx-core';
 import { extractPublicationLayoutFeatures } from '@folioweave/design-dna';
 import { buildSyntheticDocxBuffer } from '@folioweave/fixtures';
+import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
   analyzeStoryFlows,
@@ -19,6 +28,12 @@ import {
   type ReservedRegion,
 } from '@folioweave/story-flow';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  SCHEMA_VERSION,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
+} from '@folioweave/contracts';
 
 interface SummaryStats {
   minMs: number;
@@ -56,8 +71,49 @@ interface IssueBenchmarkResult {
   meetsIngestPlusComposeTarget: boolean;
 }
 
+interface MultiArticleTierMetrics {
+  composeStoriesMs: number;
+  structuralQcMs: number;
+  composePlusQcMs: number;
+  multiFrameComposeMs: number;
+  docxFidelityCompileMs: number;
+  productionBundleMs: number;
+  totalMs: number;
+  rssBytes: number;
+  heapUsedBytes: number;
+}
+
+interface MultiArticleBenchmarkResult {
+  storyCount: number;
+  spreadCount: number;
+  pageCount: number;
+  docxArticleCount: number;
+  idmlBytes: number;
+  docxBytesEach: number;
+  warmRuns: number;
+  fixtureBuildMs: number;
+  sessionReuseAvailable: boolean;
+  cold: MultiArticleTierMetrics;
+  warm: {
+    composeStories: SummaryStats;
+    structuralQc: SummaryStats;
+    composePlusQc: SummaryStats;
+    multiFrameCompose: SummaryStats;
+    docxFidelityCompile: SummaryStats;
+    productionBundle: SummaryStats;
+    total: SummaryStats;
+    peakRssBytes: number;
+    peakHeapUsedBytes: number;
+  };
+}
+
 const TARGET_INGEST_PLUS_COMPOSE_P95_MS = 5000;
 const WARM_RUNS = 5;
+const MULTI_ARTICLE_STORY_COUNTS = [20, 50, 100] as const;
+
+function sha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
@@ -370,6 +426,304 @@ async function benchmarkPageCount(pageCount: number): Promise<IssueBenchmarkResu
     },
     targetP95Ms: TARGET_INGEST_PLUS_COMPOSE_P95_MS,
     meetsIngestPlusComposeTarget: ingestPlusCompose.p95Ms <= TARGET_INGEST_PLUS_COMPOSE_P95_MS,
+  };
+}
+
+async function runMultiArticleIteration(
+  storyCount: number,
+  idmlBuffer: Buffer,
+  docxBuffers: Buffer[],
+  layoutReport: Awaited<ReturnType<typeof inspectIdmlBuffer>>,
+  layoutFile: UploadedFileRecord,
+  articles: StructuredArticle[],
+  plan: VersionedIssuePlan,
+  sourceDocxBytesByFileId: ReadonlyMap<string, Buffer>,
+  iterationLabel: string
+): Promise<MultiArticleTierMetrics> {
+  const replacements = Array.from({ length: storyCount }, (_, idx) => {
+    const pageNum = idx + 1;
+    return {
+      storyId: `story_p${pageNum}`,
+      paragraphs: [
+        {
+          text: `Sayfa ${pageNum}: Güncellenmiş Başlık (${iterationLabel})`,
+          paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+        },
+        {
+          text: `Iğdır ve İstanbul ekseninde Türkçe karakterler (şğüöçı İ) korunur — bölüm ${pageNum}.`,
+          paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        },
+      ],
+    };
+  });
+
+  const withSessionsFn = (
+    composerMod as unknown as {
+      composeIdmlStoriesWithSessions?: (req: {
+        source: Buffer;
+        replacements: typeof replacements;
+      }) => Promise<{
+        result: { buffer: Buffer };
+        sourceSession: unknown;
+        outputSession: unknown;
+      }>;
+    }
+  ).composeIdmlStoriesWithSessions;
+
+  const t0 = performance.now();
+  let composedBuffer: Buffer;
+  let sourceSession: unknown;
+  let outputSession: unknown;
+  if (typeof withSessionsFn === 'function') {
+    const composed = await withSessionsFn({ source: idmlBuffer, replacements });
+    composedBuffer = composed.result.buffer;
+    sourceSession = composed.sourceSession;
+    outputSession = composed.outputSession;
+  } else {
+    const composed = await composeIdmlStories({ source: idmlBuffer, replacements });
+    composedBuffer = composed.buffer;
+  }
+  const tComposeStories = performance.now();
+
+  if (sourceSession && outputSession) {
+    await (validateIssueCompositionOutput as unknown as (
+      src: Buffer,
+      out: Buffer,
+      reps: typeof replacements,
+      opts: { sourceSession: unknown; outputSession: unknown }
+    ) => Promise<unknown>)(idmlBuffer, composedBuffer, replacements, {
+      sourceSession,
+      outputSession,
+    });
+  } else {
+    await validateIssueCompositionOutput(idmlBuffer, composedBuffer, replacements);
+  }
+  const tQc = performance.now();
+
+  await composeMultiFrameIdmlPackage({
+    source: idmlBuffer,
+    storyId: 'story_p1',
+    paragraphs: Array.from({ length: 12 }, (_, idx) => ({
+      text: `Çoklu çerçeve paragraf ${idx + 1} (${iterationLabel}): şğüöçı İ metin bütünlüğü korunur.`,
+      paragraphStyleId: idx === 0 ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+    })),
+    frames: [
+      {
+        frameId: 'tf_p1',
+        spreadId: 'u_sp_1',
+        pageId: 'u_pg_1',
+        geometricBounds: [48, 36, 760, 553],
+      },
+      {
+        frameId: 'tf_mf_cont_1',
+        spreadId: 'u_sp_mf_extra',
+        pageId: 'u_pg_mf_1',
+        pageName: 'MF1',
+        pageBounds: [0, 0, 841.89, 595.28],
+        geometricBounds: [48, 36, 760, 553],
+      },
+    ],
+  });
+  const tMultiFrame = performance.now();
+
+  for (let i = 0; i < docxBuffers.length; i++) {
+    await compileDocxFidelity(docxBuffers[i]!, {
+      articleId: `bench-art-${storyCount}-${i + 1}`,
+      sourceFileId: `bench-docx-${storyCount}-${i + 1}`,
+      fileName: `article-${i + 1}.docx`,
+    });
+  }
+  const tDocxFidelity = performance.now();
+
+  await buildIssueProductionOutput({
+    projectId: `bench-project-${storyCount}`,
+    plan,
+    layoutFile,
+    layoutBytes: idmlBuffer,
+    layoutReport,
+    articles,
+    sourceDocxBytesByFileId,
+  });
+  const tBundle = performance.now();
+
+  const mem = process.memoryUsage();
+  const composeStoriesMs = tComposeStories - t0;
+  const structuralQcMs = tQc - tComposeStories;
+  const multiFrameComposeMs = tMultiFrame - tQc;
+  const docxFidelityCompileMs = tDocxFidelity - tMultiFrame;
+  const productionBundleMs = tBundle - tDocxFidelity;
+  return {
+    composeStoriesMs,
+    structuralQcMs,
+    composePlusQcMs: composeStoriesMs + structuralQcMs,
+    multiFrameComposeMs,
+    docxFidelityCompileMs,
+    productionBundleMs,
+    totalMs: tBundle - t0,
+    rssBytes: mem.rss,
+    heapUsedBytes: mem.heapUsed,
+  };
+}
+
+async function benchmarkMultiArticleTier(storyCount: number): Promise<MultiArticleBenchmarkResult> {
+  const tBuildStart = performance.now();
+  const idmlBuffer = await buildScaledSyntheticIdml(storyCount);
+  const baseDocxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const docxBuffers = Array.from({ length: storyCount }, () => baseDocxBuffer);
+
+  const projectId = `bench-project-${storyCount}`;
+  const layoutFileId = `bench-layout-${storyCount}`;
+  const layoutReport = await inspectIdmlBuffer(idmlBuffer, {
+    fileId: layoutFileId,
+    fileName: `synthetic-${storyCount}s.idml`,
+    isSampleData: true,
+  });
+  const layoutFile: UploadedFileRecord = {
+    fileId: layoutFileId,
+    projectId,
+    originalName: `synthetic-${storyCount}s.idml`,
+    sanitizedName: `synthetic-${storyCount}s.idml`,
+    kind: 'idml',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+    sizeBytes: idmlBuffer.byteLength,
+    sha256: sha256(idmlBuffer),
+    uploadedAt: '2026-01-01T00:00:00.000Z',
+    status: 'parsed',
+    isSampleData: true,
+    proofKind: 'approximate-idml-preview',
+  };
+
+  const baseArticle = await parseDocxBuffer(baseDocxBuffer, {
+    articleId: `bench-art-${storyCount}-1`,
+    sourceFileId: `bench-docx-${storyCount}-1`,
+    fileName: 'article-1.docx',
+    isSampleData: true,
+  });
+
+  const articles: StructuredArticle[] = [];
+  const sourceDocxBytesByFileId = new Map<string, Buffer>();
+  for (let i = 0; i < storyCount; i++) {
+    const articleId = `bench-art-${storyCount}-${i + 1}`;
+    const sourceFileId = `bench-docx-${storyCount}-${i + 1}`;
+    articles.push({
+      ...baseArticle,
+      articleId,
+      sourceFileId,
+      sourceFileName: `article-${i + 1}.docx`,
+    });
+    sourceDocxBytesByFileId.set(sourceFileId, baseDocxBuffer);
+  }
+
+  const plan: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION,
+    planId: `bench-plan-${storyCount}`,
+    projectId,
+    publicationId: 'pub-bench',
+    issueTitle: `Synthetic Benchmark ${storyCount}`,
+    issueNumber: `BENCH-${storyCount}`,
+    version: 1,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    status: 'approved',
+    targetPageBudget: storyCount,
+    createdBy: 'user-authored',
+    nativeLayoutVerified: false,
+    isSampleData: true,
+    articles: articles.map((article, idx) => ({
+      articleId: article.articleId,
+      position: idx + 1,
+      sectionLabel: 'Dosya',
+      archetypeCandidates: ['essay'],
+      estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' as const },
+      locked: false,
+      reviewRequired: false,
+      targetIssueFileId: layoutFileId,
+      targetStoryId: `story_p${idx + 1}`,
+      bindingStatus: 'confirmed' as const,
+    })),
+  };
+
+  const fixtureBuildMs = round2(performance.now() - tBuildStart);
+  const sessionReuseAvailable =
+    typeof (composerMod as unknown as { composeIdmlStoriesWithSessions?: unknown })
+      .composeIdmlStoriesWithSessions === 'function';
+
+  const coldRaw = await runMultiArticleIteration(
+    storyCount,
+    idmlBuffer,
+    docxBuffers,
+    layoutReport,
+    layoutFile,
+    articles,
+    plan,
+    sourceDocxBytesByFileId,
+    'cold'
+  );
+
+  const composeStoriesSamples: number[] = [];
+  const structuralQcSamples: number[] = [];
+  const composePlusQcSamples: number[] = [];
+  const multiFrameSamples: number[] = [];
+  const docxFidelitySamples: number[] = [];
+  const productionBundleSamples: number[] = [];
+  const totalSamples: number[] = [];
+  let peakRssBytes = coldRaw.rssBytes;
+  let peakHeapUsedBytes = coldRaw.heapUsedBytes;
+
+  for (let i = 1; i <= WARM_RUNS; i++) {
+    const sample = await runMultiArticleIteration(
+      storyCount,
+      idmlBuffer,
+      docxBuffers,
+      layoutReport,
+      layoutFile,
+      articles,
+      plan,
+      sourceDocxBytesByFileId,
+      `warm-${i}`
+    );
+    composeStoriesSamples.push(sample.composeStoriesMs);
+    structuralQcSamples.push(sample.structuralQcMs);
+    composePlusQcSamples.push(sample.composePlusQcMs);
+    multiFrameSamples.push(sample.multiFrameComposeMs);
+    docxFidelitySamples.push(sample.docxFidelityCompileMs);
+    productionBundleSamples.push(sample.productionBundleMs);
+    totalSamples.push(sample.totalMs);
+    if (sample.rssBytes > peakRssBytes) peakRssBytes = sample.rssBytes;
+    if (sample.heapUsedBytes > peakHeapUsedBytes) peakHeapUsedBytes = sample.heapUsedBytes;
+  }
+
+  return {
+    storyCount,
+    spreadCount: storyCount / 2,
+    pageCount: storyCount,
+    docxArticleCount: storyCount,
+    idmlBytes: idmlBuffer.byteLength,
+    docxBytesEach: baseDocxBuffer.byteLength,
+    warmRuns: WARM_RUNS,
+    fixtureBuildMs,
+    sessionReuseAvailable,
+    cold: {
+      composeStoriesMs: round2(coldRaw.composeStoriesMs),
+      structuralQcMs: round2(coldRaw.structuralQcMs),
+      composePlusQcMs: round2(coldRaw.composePlusQcMs),
+      multiFrameComposeMs: round2(coldRaw.multiFrameComposeMs),
+      docxFidelityCompileMs: round2(coldRaw.docxFidelityCompileMs),
+      productionBundleMs: round2(coldRaw.productionBundleMs),
+      totalMs: round2(coldRaw.totalMs),
+      rssBytes: coldRaw.rssBytes,
+      heapUsedBytes: coldRaw.heapUsedBytes,
+    },
+    warm: {
+      composeStories: summarize(composeStoriesSamples),
+      structuralQc: summarize(structuralQcSamples),
+      composePlusQc: summarize(composePlusQcSamples),
+      multiFrameCompose: summarize(multiFrameSamples),
+      docxFidelityCompile: summarize(docxFidelitySamples),
+      productionBundle: summarize(productionBundleSamples),
+      total: summarize(totalSamples),
+      peakRssBytes,
+      peakHeapUsedBytes,
+    },
   };
 }
 
@@ -760,9 +1114,22 @@ async function benchmarkWorkspaceSnapshot(): Promise<WorkspaceSnapshotBenchmarkR
 }
 
 async function main() {
+  const args = new Set(process.argv.slice(2));
+  const runLegacy = !args.has('--multi-article-only');
+  const runMultiArticle = !args.has('--legacy-only');
+
   const results: IssueBenchmarkResult[] = [];
-  for (const pageCount of [48, 96]) {
-    results.push(await benchmarkPageCount(pageCount));
+  if (runLegacy) {
+    for (const pageCount of [48, 96]) {
+      results.push(await benchmarkPageCount(pageCount));
+    }
+  }
+
+  const multiArticleResults: MultiArticleBenchmarkResult[] = [];
+  if (runMultiArticle) {
+    for (const storyCount of MULTI_ARTICLE_STORY_COUNTS) {
+      multiArticleResults.push(await benchmarkMultiArticleTier(storyCount));
+    }
   }
   const workspaceSnapshot = await benchmarkWorkspaceSnapshot();
 
@@ -772,8 +1139,8 @@ async function main() {
   }
 
   const payload = {
-    schemaVersion: 1,
-    benchmarkId: 'FW-6.5.1-synthetic-baseline',
+    schemaVersion: 2,
+    benchmarkId: 'FW-6.5.1-synthetic-multi-article',
     measuredAt: new Date().toISOString(),
     environment: {
       nodeVersion: process.version,
@@ -788,6 +1155,7 @@ async function main() {
       nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
     },
     results,
+    multiArticleResults,
     workspaceSnapshot,
     storyFlowBenchmarks,
   };

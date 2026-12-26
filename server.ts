@@ -100,7 +100,7 @@ import {
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { buildDocxFidelityLedger } from '@folioweave/docx-core';
-import { composeIdmlStories } from '@folioweave/idml-core';
+import { composeIdmlStoriesWithSessions } from '@folioweave/idml-core';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService, StoryFlowServiceError } from './src/server/story-flow-service.ts';
@@ -423,8 +423,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
         });
         return { storyId: requested.targetStoryId, paragraphs };
       });
-      const result = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements);
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer, warnings: result.warnings, overset: result.overset,
         nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
