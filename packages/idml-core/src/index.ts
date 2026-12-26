@@ -121,12 +121,16 @@ export function inspectRawZipCentralDirectory(
     );
   }
 
+  const diskNumber = buffer.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = buffer.readUInt16LE(eocdOffset + 6);
   const entriesOnDisk = buffer.readUInt16LE(eocdOffset + 8);
   const totalEntriesDeclared = buffer.readUInt16LE(eocdOffset + 10);
   const cdSize = buffer.readUInt32LE(eocdOffset + 12);
   const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
 
   if (
+    diskNumber === 0xffff ||
+    cdStartDisk === 0xffff ||
     entriesOnDisk === 0xffff ||
     totalEntriesDeclared === 0xffff ||
     cdSize === 0xffffffff ||
@@ -134,6 +138,19 @@ export function inspectRawZipCentralDirectory(
   ) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP64 merkezi dizin başlıkları desteklenmiyor.`
+    );
+  }
+
+  // Supported archive policy: single-disk ZIP archives only (disk numbers 0 and matching EOCD entry counts).
+  if (diskNumber !== 0 || cdStartDisk !== 0) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: Çok diskli ZIP arşivleri desteklenmiyor (disk: ${diskNumber}, merkezi dizin diski: ${cdStartDisk}).`
+    );
+  }
+
+  if (entriesOnDisk !== totalEntriesDeclared) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD girdi sayıları tutarsız (bu diskte: ${entriesOnDisk}, toplam: ${totalEntriesDeclared}).`
     );
   }
 
