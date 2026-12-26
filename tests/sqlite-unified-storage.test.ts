@@ -10,6 +10,7 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 import {
   buildSampleSourceProofPdfBuffer,
@@ -258,6 +259,7 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: app.locals.localApiToken as string };
 
   const project = repository.createProject({ name: 'Unified Upload Project', publicationTitle: 'Unified Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -266,6 +268,7 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
   form.append('file', new Blob([new Uint8Array(idmlBytes)], { type: 'application/octet-stream' }), 'unified-layout.idml');
   const uploadRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
     method: 'POST',
+    headers: tokenHeader,
     body: form,
   });
   assert.equal(uploadRes.status, 201);
@@ -287,6 +290,7 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
   badPdfForm.append('file', new Blob([Buffer.from('not-a-pdf')], { type: 'application/pdf' }), 'bad.pdf');
   const badPdfRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
     method: 'POST',
+    headers: tokenHeader,
     body: badPdfForm,
   });
   assert.equal(badPdfRes.status, 422);
@@ -294,7 +298,7 @@ test('POST /api/projects/:projectId/files streams upload once to unified LocalAr
 
   // Verify download returns exact source bytes from unified store
   const dlRes = await fetch(`${baseUrl}/api/files/${uploadJson.file.fileId}/download`, {
-    headers: { 'sec-fetch-site': 'same-origin' },
+    headers: { ...tokenHeader, 'sec-fetch-site': 'same-origin' },
   });
   assert.equal(dlRes.status, 200);
   assert.equal(dlRes.headers.get('x-source-sha256'), sha256(idmlBytes));

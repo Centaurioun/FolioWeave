@@ -13,6 +13,7 @@ import {
   buildSyntheticDocxBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -125,7 +126,9 @@ test('source downloads block rejected files and apply safe browser headers and i
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) =>
     target.server.close((error) => error ? reject(error) : resolve())));
-  const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+  const localApiToken = app.locals.localApiToken as string;
+  const tokenHeader = { [LOCAL_API_TOKEN_HEADER]: localApiToken };
+  const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', ...tokenHeader };
   const localFetch = (url: string, init: RequestInit = {}) => fetch(url, {
     ...init,
     headers: { ...sameOriginHeaders, ...(init.headers as Record<string, string> | undefined) },
@@ -149,7 +152,7 @@ test('source downloads block rejected files and apply safe browser headers and i
   for (const item of contextCases) {
     if (item.name === 'matching Origin with mismatched Host') {
       const response = await new Promise<number>((resolve, reject) => {
-        const request = httpRequest(downloadUrl, { headers: item.headers }, (incoming) => {
+        const request = httpRequest(downloadUrl, { headers: { ...tokenHeader, ...item.headers } }, (incoming) => {
           incoming.resume();
           incoming.once('end', () => resolve(incoming.statusCode ?? 0));
         });
@@ -158,7 +161,7 @@ test('source downloads block rejected files and apply safe browser headers and i
       });
       assert.equal(response, item.expected, item.name);
     } else {
-      const response = await fetch(downloadUrl, { headers: item.headers });
+      const response = await fetch(downloadUrl, { headers: { ...tokenHeader, ...item.headers } });
       assert.equal(response.status, item.expected, item.name);
     }
   }
@@ -273,6 +276,13 @@ test('source downloads block rejected files and apply safe browser headers and i
   const browser = await chromium.launch({ headless: true });
   t.after(async () => browser.close());
   const page = await browser.newPage();
+  await page.context().addCookies([{
+    name: LOCAL_API_TOKEN_COOKIE,
+    value: localApiToken,
+    url: `${target.baseUrl}/api`,
+    httpOnly: true,
+    sameSite: 'Strict',
+  }]);
   await page.goto(`${target.baseUrl}/api/health`);
   for (const fileId of [pdf.file.fileId, png.file.fileId, jpeg.file.fileId]) {
     const previewUrl = `${target.baseUrl}/api/files/${fileId}/download?inline=1`;

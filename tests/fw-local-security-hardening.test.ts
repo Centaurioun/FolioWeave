@@ -14,6 +14,7 @@ import {
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import { createAppServer } from '../server.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
   APP_DISPOSITIONS,
@@ -441,7 +442,13 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
-  const sameOriginHeaders = { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken, 'app.locals.localApiToken must be initialized');
+  const sameOriginHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
 
   // Rejected file must be refused with 403 even with ?inline=1
   const rejectedDownload = await fetch(`${baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`, {
@@ -485,6 +492,7 @@ test('download route blocks rejected files, sets nosniff + sandbox CSP, and rest
   form.append('file', new Blob(['<svg onload=alert(1)>'], { type: 'image/png' }), 'evil.png');
   const forgedUpload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
     method: 'POST',
+    headers: sameOriginHeaders,
     body: form,
   });
   assert.equal(forgedUpload.status, 422);
@@ -525,11 +533,18 @@ test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes 
   assert.ok(address && typeof address !== 'string');
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken, 'app.locals.localApiToken must be initialized');
+  const sameOriginHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
 
   // Valid ASCII planId succeeds
   const validCreate = await fetch(`${baseUrl}/api/issue-plans`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...sameOriginHeaders, 'Content-Type': 'application/json' },
     body: JSON.stringify({ projectId: project.projectId, planId: 'Issue_2026-01.v1' }),
   });
   assert.equal(validCreate.status, 201);
@@ -544,14 +559,16 @@ test('POST /api/issue-plans restricts planId to safe ASCII and export sanitizes 
   ]) {
     const res = await fetch(`${baseUrl}/api/issue-plans`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...sameOriginHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ projectId: project.projectId, planId: badPlanId }),
     });
     assert.equal(res.status, 400, `expected 400 for invalid planId: ${JSON.stringify(badPlanId)}`);
   }
 
   // Exporting legacy malicious planId succeeds without ERR_INVALID_CHAR and sanitizes Content-Disposition
-  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`);
+  const exported = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(legacyMaliciousPlanId)}/export`, {
+    headers: sameOriginHeaders,
+  });
   assert.equal(exported.status, 200);
   assert.equal(exported.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(exported.headers.get('content-security-policy'), "default-src 'none'; sandbox");
