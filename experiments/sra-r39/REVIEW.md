@@ -26,11 +26,11 @@ The six cycles below were serial self-review by one agent. They did not provide 
 
 ## R40 forward evidence
 
-- Added strict Zod 4.6.7 summary, detail, cursor-claim and structured-error schemas. Detail payloads accept JSON values only and include a 1 MB Unicode/nested-record round trip test. Cursor binds project, resource, revision, query fingerprint and sort order. Test vectors explicitly show client-carried cursors are alterable; no authorization or integrity is inferred from encoding.
-- Compared client-asserted, server-authenticated (existing authority callback only; no key created), and server-maintained TTL state. A test signer is a shape harness, not cryptographic qualification. Restart loss and storage growth for server state remain unmeasured.
-- Added process-local uncertain-before/after reconciliation and transaction-bound shared-memory CAS simulations. Test confirms stale second writer rejection and restore ABA rejection. No disk transaction, restart, cross-process lock or real restore was executed.
-- Added scan, sorted project-bucket and per-read project-sort alternatives. `BENCHMARK.json` records 21 isolated Node 22.24.0 child runs; `BENCHMARK-NOTES.md` describes actual counters, timing, heap/RSS observations and limits.
+- **Cycle 1:** Added strict Zod 4.6.7 summary, detail, cursor-claim and structured-error schemas. Detail payloads accept JSON values only and include a 1 MB Unicode/nested-record round trip test. Cursor binds project, resource, revision, query fingerprint and sort order. Test vectors explicitly show client-carried cursors are alterable; no authorization or integrity is inferred from encoding.
+- **Cycle 2:** Compared client-asserted, server-authenticated (existing authority callback only; no key created), and server-maintained TTL state. A test signer is a shape harness, not cryptographic qualification. Restart loss and storage growth for server state remain unmeasured.
+- **Cycles 3–4:** Added process-local uncertain-before/after reconciliation and transaction-bound shared-memory CAS simulations. Test confirms stale second writer rejection and restore ABA rejection. No disk transaction, restart, cross-process lock or real restore was executed.
+- **Cycles 5–6:** Added scan, sorted project-bucket and per-read project-sort alternatives. `BENCHMARK.json` records 21 isolated Node 22.24.0 child runs; `BENCHMARK-NOTES.md` describes actual counters, timing, heap/RSS observations and limits.
 - Canonical-runtime test: `npm exec --yes --package=node@22 -- node --test tests/sra-r39/prototypes.test.mjs` — 5/5 passed.
 - Results support the expected reduction in unrelated-record visits for project-bucket reads, with higher measured setup and memory cost for the bucket in the largest fixture. This synthetic single-host run does not establish product limits or acceptance.
 
-Independent final review remains outstanding. No implementation score is assigned; production qualification is not met.
+The six R40 follow-on cycles are also serial work by the same agent, so they are cumulative refinement but not independent review. No implementation score is assigned; production qualification is not met.
