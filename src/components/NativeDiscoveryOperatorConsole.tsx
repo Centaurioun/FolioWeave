@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../lib/local-api-token.ts';
 
 type SessionState = 'active' | 'request-dispatched' | 'accepted-untrusted' | 'refused' | 'revoked' | 'expired' | 'reconciliation-required';
 type DiscoverySession = { sessionId: string; state: SessionState; expiresAt: string };
@@ -11,7 +12,7 @@ type OperatorStatus = {
 type Ticket = { protocolVersion: string; capability: string; sessionId: string; requestId: string; credential: string; issuedAt: string; expiresAt: string; expectedHostVersion: string; expectedUxpVersion: string };
 
 async function jsonFetch(path: string, init?: RequestInit) {
-  return fetch(path, { ...init, credentials: 'same-origin', cache: 'no-store' });
+  return apiFetch(path, { ...init, credentials: 'same-origin', cache: 'no-store' });
 }
 
 export function NativeDiscoveryOperatorConsole() {

@@ -8,6 +8,8 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  collapseStyleName,
+  normalizeStyleName,
 } from '../../contracts/src/index.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
@@ -80,27 +82,24 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
           }
           for (const styleName of story.appliedParagraphStyles) {
             spreadStyleNames.push(styleName);
-            const lowered = styleName.normalize('NFC').toLocaleLowerCase('tr-TR');
+            const name = normalizeStyleName(styleName);
             const normalized = normalizeSlot(styleName);
-            if (/res[iı]malt[iı]|foto[gğ]rafalt[iı]|altyaz[iı]|capt[iı]on|cutl[iı]ne/.test(normalized)) {
+            if (/(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/.test(name) || /(?:resimalti|altyazi|fotografalti|caption|cutline)/.test(normalized)) {
               expectedSlots.add('caption');
-            } else if (/d[iı]pnot|footnote/.test(normalized)) {
+            } else if (/(?:dipnot|footnote)/.test(normalized)) {
               expectedSlots.add('footnote');
-            } else if (/pullquote|al[iı]nt[iı]|quote/.test(normalized)) {
+            } else if (/(?:alinti|quote|pullquote)/.test(normalized)) {
               expectedSlots.add('pullQuote');
-            } else if (/byl[iı]ne|yazar|[iı]mza|author/.test(normalized)) {
+            } else if (/(?:yazar|imza|byline|author)/.test(normalized)) {
               expectedSlots.add('byline');
             } else if (
-              /araba[şs]l[iı]k|sect[iı]onhead[iı]ng|subhead[iı]ng|head[iı]ng/.test(normalized) ||
-              /(?:^|[\s_-])h[2-6](?:$|[\s_-])/.test(lowered)
+              /(?:arabaslik|sectionheading|subheading|heading)/.test(normalized) ||
+              /\b(?:ara|h[2-6])\b/.test(name)
             ) {
               expectedSlots.add('heading');
-            } else if (/subt[iı]tle|subhead|altba[şs]l[iı]k|spot|deck|dek/.test(normalized)) {
+            } else if (/(?:altbaslik|subtitle|subhead|deck|dek)/.test(normalized) || /\bspot\b/.test(name)) {
               expectedSlots.add('subtitle');
-            } else if (
-              /headl[iı]ne|t[iı]tle|ba[şs]l[iı]k/.test(normalized) ||
-              /(?:^|[\s_-])head(?:$|[\s_-])/.test(lowered)
-            ) {
+            } else if (/(?:baslik|headline|title)/.test(normalized) || /\bhead\b/.test(name)) {
               expectedSlots.add('headline');
             } else {
               hasBodyOrUnmatchedText = true;
@@ -113,13 +112,13 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
       if (expectedSlots.size === 0) expectedSlots.add('body');
 
       const hasInterviewStyle = spreadStyleNames.some((styleName) =>
-        /soru|cevap|s[öo]yle[şs][iı]|r[öo]portaj|[iı]nterv[iı]ew|q&a/.test(normalizeSlot(styleName))
+        /soru|cevap|soylesi|roportaj|interview|q&a/.test(normalizeSlot(styleName))
       );
       const hasPoetryStyle = spreadStyleNames.some((styleName) =>
-        /[şs][iı][iı]r|poetry|d[iı]ze|verse/.test(normalizeSlot(styleName))
+        /siir|poetry|dize|verse/.test(normalizeSlot(styleName))
       );
       const hasReviewStyle = spreadStyleNames.some((styleName) =>
-        /ele[şs]t[iı]r[iı]|[iı]nceleme|rev[iı]ew|kr[iı]t[iı]k/.test(normalizeSlot(styleName))
+        /elestiri|inceleme|review|kritik/.test(normalizeSlot(styleName))
       );
       const spreadPages = spread.pages.length || spread.pageCount;
       const contentRole: LayoutArchetype['contentRole'] = hasInterviewStyle
@@ -170,21 +169,21 @@ export interface ArchetypeRecommendation {
 }
 
 const SLOT_ROLE_ALIASES: Record<string, string[]> = {
-  headline: ['headline', 'title', 'başlık'],
+  headline: ['headline', 'title', 'başlık', 'ana başlık'],
   subtitle: ['subtitle', 'dek', 'spot', 'altbaşlık'],
-  byline: ['byline', 'author', 'yazar'],
+  byline: ['byline', 'author', 'yazar', 'imza'],
   lead: ['lead', 'opening', 'giriş', 'açılış'],
   heading: ['heading', 'section heading', 'ara başlık'],
   body: ['body', 'text', 'metin', 'gövde'],
   pullQuote: ['pullquote', 'pull quote', 'quote', 'alıntı'],
-  caption: ['caption', 'cutline', 'altyazı'],
+  caption: ['caption', 'cutline', 'altyazı', 'resim altı'],
   table: ['table', 'tablo'],
   footnote: ['footnote', 'dipnot'],
   image: ['image', 'photo', 'visual', 'görsel', 'fotoğraf'],
 };
 
 function normalizeSlot(value: string): string {
-  return value.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  return collapseStyleName(value);
 }
 
 /**
