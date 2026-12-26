@@ -9,6 +9,7 @@ import express from 'express';
 import { createAppServer } from '../server.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
+import { captureRawBodyText } from '../src/server/strict-json-preflight.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { ExecutionCoordinator } from '../src/server/execution-coordinator.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
@@ -113,7 +114,7 @@ test('provisioned authenticated routes complete a synthetic coordinated lifecycl
   const cookie = `folio_local_session=${encodeURIComponent(paired.sessionToken)}`;
   let calls = 0;
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ verify: captureRawBodyText }));
   registerExecutionAuthorityRoutes(app, {
     authenticate: req => pairing.authenticate(req.get('cookie')?.split('=', 2)[1] ?? '')?.actorId ?? null,
     resolveScope: async input => {
