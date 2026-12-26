@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import {
   DesignProfile,
   DesignProfileSchema,
@@ -62,6 +63,7 @@ interface PersistedWorkspace {
 
 const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
@@ -111,6 +113,154 @@ export class ProjectRepository {
     return this.initializationPromise;
   }
 
+  /**
+   * Cold read-only validation of a persisted workspace manifest, lineage links, and
+   * source blob SHA-256 digests using 64 KiB streaming chunks. Never populates
+   * `fileBuffers` or `committedFileBuffers` and never seeds demo data.
+   */
+  async validatePersistedWorkspace(): Promise<{ projectIds: Set<string>; fileCount: number }> {
+    const rootStat = await lstat(this.dataRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0 || !ownedByCurrentUser(rootStat.uid)) {
+      throw new Error('Unsafe project persistence root');
+    }
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    const blobDirStat = await lstat(blobsDir);
+    if (!blobDirStat.isDirectory() || blobDirStat.isSymbolicLink() || (blobDirStat.mode & 0o077) !== 0 || !ownedByCurrentUser(blobDirStat.uid)) {
+      throw new Error('Unsafe project source storage directory');
+    }
+
+    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    const manifestStat = await lstat(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0 || !ownedByCurrentUser(manifestStat.uid)) {
+      throw new Error('Unsafe persisted project manifest');
+    }
+    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) {
+      throw new Error('Persisted project manifest exceeds the supported size limit');
+    }
+    const manifestHandle = await open(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let manifestBytes: string;
+    try {
+      const openedStat = await manifestHandle.stat();
+      if (!openedStat.isFile() || openedStat.nlink !== 1 || (openedStat.mode & 0o077) !== 0 || !ownedByCurrentUser(openedStat.uid) ||
+          openedStat.dev !== manifestStat.dev || openedStat.ino !== manifestStat.ino || openedStat.size > MAX_WORKSPACE_MANIFEST_BYTES) {
+        throw new Error('Unsafe persisted project manifest');
+      }
+      manifestBytes = await manifestHandle.readFile('utf8');
+    } finally {
+      await manifestHandle.close();
+    }
+
+    const parsed = this.parsePersistedWorkspace(manifestBytes);
+    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
+    if (projectIds.size !== parsed.projects.length) {
+      throw new Error('Persisted project manifest contains duplicate project IDs');
+    }
+
+    const filesById = new Map<string, UploadedFileRecord>();
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    for (const file of parsed.files) {
+      if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
+        throw new Error('Persisted source file identity or project reference is invalid');
+      }
+      filesById.set(file.fileId, file);
+      const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+      const before = await lstat(blobPath);
+      if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid)) {
+        throw new Error('Unsafe persisted source file');
+      }
+      const handle = await open(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      try {
+        const after = await handle.stat();
+        if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || !ownedByCurrentUser(after.uid) ||
+            after.dev !== before.dev || after.ino !== before.ino) {
+          throw new Error('Unsafe persisted source file');
+        }
+        const hasher = crypto.createHash('sha256');
+        let totalRead = 0;
+        while (true) {
+          const { bytesRead } = await handle.read(chunk, 0, STREAM_CHUNK_BYTES, null);
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+          hasher.update(chunk.subarray(0, bytesRead));
+        }
+        if (totalRead !== after.size) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+        if (totalRead !== file.sizeBytes || hasher.digest('hex') !== file.sha256) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+      } finally {
+        await handle.close();
+      }
+    }
+
+    this.validatePersistedLineage(parsed, projectIds, filesById);
+    return { projectIds, fileCount: parsed.files.length };
+  }
+
+  private parsePersistedWorkspace(manifestBytes: string): PersistedWorkspace {
+    const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
+    if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
+        !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
+      throw new Error('Invalid project workspace manifest');
+    }
+    return {
+      schemaVersion: 1,
+      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
+      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
+      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
+      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
+      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
+      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+    };
+  }
+
+  private validatePersistedLineage(
+    parsed: PersistedWorkspace,
+    projectIds: Set<string>,
+    filesById: Map<string, UploadedFileRecord>,
+  ): void {
+    for (const [id, value] of parsed.idmlReports) {
+      const source = filesById.get(id);
+      if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
+        throw new Error('Persisted IDML report reference is invalid');
+      }
+    }
+    const articlesById = new Map<string, StructuredArticle>();
+    for (const [id, value] of parsed.articles) {
+      const source = filesById.get(value.sourceFileId);
+      if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) {
+        throw new Error('Persisted DOCX article reference is invalid');
+      }
+      articlesById.set(id, value);
+    }
+    for (const [id, value] of parsed.issuePlans) {
+      if (id !== value.planId || !projectIds.has(value.projectId)) {
+        throw new Error('Persisted issue plan reference is invalid');
+      }
+      for (const item of value.articles) {
+        const article = articlesById.get(item.articleId);
+        if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) {
+          throw new Error('Persisted issue plan contains a foreign or missing article');
+        }
+        if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) {
+          throw new Error('Persisted issue plan contains a foreign layout target');
+        }
+      }
+    }
+    for (const [id, value] of parsed.designProfiles) {
+      if (!projectIds.has(id) || value.profileId.length === 0) {
+        throw new Error('Persisted design profile reference is invalid');
+      }
+    }
+    for (const [id, value] of parsed.issueCompositions) {
+      if (id !== value.compositionId || !projectIds.has(value.projectId)) {
+        throw new Error('Persisted composition reference is invalid');
+      }
+    }
+  }
+
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
@@ -132,21 +282,7 @@ export class ProjectRepository {
       const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
       let manifestBytes: string;
       try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      };
+      const parsed = this.parsePersistedWorkspace(manifestBytes);
       const projectIds = new Set(parsed.projects.map((project) => project.projectId));
       const filesById = new Map<string, UploadedFileRecord>();
       if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
@@ -864,4 +1000,8 @@ function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: Compo
     failed: [],
   };
   return transitions[from].includes(to);
+}
+
+function ownedByCurrentUser(uid: number): boolean {
+  return process.getuid === undefined || uid === process.getuid();
 }

@@ -395,3 +395,113 @@ test('application backup refuses a terminal job with a missing result artifact',
   await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
   await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
 });
+
+test('application backup and restore stream large file counts and multi-chunk artifacts with streaming audit verification', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-stream-many-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+
+  const { repository, project } = await workspace(dataRoot);
+  const largePdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(160 * 1024, 0x33)]);
+  largePdf[90 * 1024] = 0x77;
+  const sourcePdf = await repository.ingestBuffer(project.projectId, 'large-source.pdf', largePdf, false);
+
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const largeArtifactBytes = Buffer.alloc(180 * 1024, 0x55);
+  largeArtifactBytes[130 * 1024] = 0xaa;
+  const largeSourceArtifact = await artifacts.putSource({ projectId: project.projectId, bytes: largeArtifactBytes });
+
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const job = await jobs.create({
+    projectId: project.projectId,
+    idempotencyKey: 'large-corpus-job',
+    requestDigest: hash('b'),
+    mode: 'inspect',
+    documentId: 'large-corpus-doc',
+    sourceArtifactId: largeSourceArtifact.artifactId,
+    sourceSha256: largeSourceArtifact.sha256,
+    issuePlanId: 'large-plan',
+    issuePlanVersion: 1,
+  });
+
+  // Create 120 artifacts across source, derivative, and report kinds
+  const resultIds: string[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    const src = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from(`source-${i}`) });
+    const deriv = await artifacts.putDerivative({ projectId: project.projectId, sourceArtifactId: src.artifactId, jobId: job.jobId, bytes: Buffer.from(`derivative-${i}`) });
+    const rep = await artifacts.putReport({ projectId: project.projectId, sourceArtifactId: src.artifactId, jobId: job.jobId, bytes: Buffer.from(`report-${i}`) });
+    resultIds.push(deriv.artifactId, rep.artifactId);
+  }
+  await jobs.transition(job.jobId, 'running');
+  await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: resultIds });
+
+  const backup = await createApplicationBackup(dataRoot, bundle);
+  assert.ok(backup.fileCount >= 125);
+
+  const restored = await restoreApplicationBackup(bundle, target);
+  assert.equal(restored.fileCount, backup.fileCount);
+  assert.equal(restored.totalBytes, backup.totalBytes);
+
+  const restoredArtifacts = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restoredArtifacts.load();
+  assert.deepEqual(await restoredArtifacts.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+  assert.deepEqual(await restoredArtifacts.read(largeSourceArtifact.artifactId), largeArtifactBytes);
+
+  const restoredRepo = new ProjectRepository(path.join(target, 'projects-v1'));
+  await restoredRepo.ensureInitialized();
+  assert.deepEqual(restoredRepo.getFileBuffer(sourcePdf.file.fileId), largePdf);
+
+  // Corrupt a byte past the 64 KiB boundary in the restored multi-chunk artifact and verify streaming audit detects it
+  const largeObjectPath = path.join(target, 'artifacts-v1', 'objects', 'source', `${largeSourceArtifact.artifactId}.blob`);
+  const corrupted = Buffer.from(largeArtifactBytes);
+  corrupted[130 * 1024] ^= 0xff;
+  await writeFile(largeObjectPath, corrupted, { mode: 0o600 });
+  const afterCorruptAudit = await restoredArtifacts.audit();
+  assert.deepEqual(afterCorruptAudit.corruptArtifactIds, [largeSourceArtifact.artifactId]);
+  assert.deepEqual(afterCorruptAudit.missingArtifactIds, []);
+  assert.deepEqual(afterCorruptAudit.orphanFileIds, []);
+});
+
+test('application backup rejects symlinked and hardlinked store payloads and failed restore leaves zero residue', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-links-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const target = path.join(root, 'restored');
+  await import('node:fs/promises').then(({ mkdir }) => mkdir(dataRoot, { mode: 0o700 }));
+
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const largeBytes = Buffer.alloc(140 * 1024, 0x61);
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: largeBytes });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  await createApplicationBackup(dataRoot, bundle);
+
+  // Corrupt a multi-chunk artifact in the backup payload past the 64 KiB boundary and ensure zero residue
+  const backupArtifactPath = path.join(bundle, 'payload', 'artifacts-v1', 'objects', 'source', `${source.artifactId}.blob`);
+  const badBytes = Buffer.from(largeBytes);
+  badBytes[100 * 1024] ^= 0x0f;
+  await writeFile(backupArtifactPath, badBytes, { mode: 0o600 });
+  await assert.rejects(restoreApplicationBackup(bundle, target), /integrity/i);
+  await assertRestoreFailureLeavesNoResidue(root, target);
+
+  // Hardlink and symlink in source store must be rejected by createApplicationBackup
+  const outside = path.join(root, 'outside.blob');
+  await writeFile(outside, largeBytes, { mode: 0o600 });
+  const sourceArtifactPath = path.join(dataRoot, 'artifacts-v1', 'objects', 'source', `${source.artifactId}.blob`);
+  await rm(sourceArtifactPath);
+  await link(outside, sourceArtifactPath);
+  await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'bundle-hardlink')), /single-link|unsafe/i);
+
+  await rm(sourceArtifactPath);
+  await symlink(outside, sourceArtifactPath);
+  await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'bundle-symlink')), /unsafe|symlink/i);
+});

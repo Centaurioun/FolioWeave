@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -183,4 +183,94 @@ test('restore rejects a backup with no completion manifest and manifest path tra
   manifest.files[0]!.path = '../../outside.txt';
   await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
   await assert.rejects(restoreLocalBackup(traversed, path.join(root, 'traversal-restore')), /unsafe path/i);
+});
+
+test('local backup streams large file counts and multi-chunk blobs while validatePersistedWorkspace avoids buffer retention', async (t) => {
+  const root = await tempRoot('folioweave-backup-stream-many-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const restoreRoot = path.join(root, 'restored');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Large Corpus', publicationTitle: 'Stream Journal' });
+
+  // Multi-chunk PDF (> 160 KiB, spans 3 x 64 KiB streaming chunks)
+  const largePdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(170 * 1024, 0x41)]);
+  largePdf[70 * 1024] = 0x5a;
+  largePdf[140 * 1024] = 0x59;
+  const largeInput = await repository.ingestBuffer(project.projectId, 'large-proof.pdf', largePdf, false);
+
+  // Add 120 additional image blobs to exercise linear pre-indexed lookup and running counters
+  const extraIds: string[] = [];
+  for (let i = 0; i < 120; i += 1) {
+    const payload = Buffer.from(`synthetic-image-payload-${i.toString().padStart(4, '0')}`);
+    const ingested = await repository.ingestBuffer(project.projectId, `img_${i}.png`, payload, false);
+    extraIds.push(ingested.file.fileId);
+  }
+
+  const backup = await createLocalBackup(sourceRoot, backupPath);
+  // 5 demo files + 1 largePdf + 120 images + 1 workspace-v1.json = 127 files
+  assert.equal(backup.fileCount, 127);
+
+  const restored = await restoreLocalBackup(backupPath, restoreRoot);
+  assert.equal(restored.fileCount, 127);
+  assert.equal(restored.totalBytes, backup.totalBytes);
+
+  // Cold streaming validator must verify all blobs without populating in-memory buffers
+  const coldValidator = new ProjectRepository(restoreRoot);
+  const validated = await coldValidator.validatePersistedWorkspace();
+  assert.equal(validated.fileCount, 126);
+  assert.ok(validated.projectIds.has(project.projectId));
+  assert.equal(coldValidator.isInitialized, false);
+  assert.equal(coldValidator.getFileBuffer(largeInput.file.fileId), undefined);
+  assert.equal(coldValidator.getFileBuffer(extraIds[0]!), undefined);
+
+  // Full runtime load still returns exact multi-chunk bytes
+  await coldValidator.ensureInitialized();
+  assert.deepEqual(coldValidator.getFileBuffer(largeInput.file.fileId), largePdf);
+});
+
+test('local backup and restore reject multi-chunk corruption and hardlinks with zero restore residue', async (t) => {
+  const root = await tempRoot('folioweave-backup-stream-neg-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const backupPath = path.join(root, 'backup');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Neg Corpus', publicationTitle: 'Neg Journal' });
+
+  const largePdf = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(150 * 1024, 0x42)]);
+  const input = await repository.ingestBuffer(project.projectId, 'multi-chunk.pdf', largePdf, false);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  // Corrupt a single byte past the 64 KiB streaming boundary in the backup payload
+  const backupBlob = path.join(backupPath, 'source-bytes', `${input.file.fileId}.blob`);
+  const tampered = Buffer.from(largePdf);
+  tampered[100 * 1024] ^= 0xff;
+  await writeFile(backupBlob, tampered, { mode: 0o600 });
+
+  const corruptTarget = path.join(root, 'corrupt-restore');
+  await assert.rejects(restoreLocalBackup(backupPath, corruptTarget), /integrity|digest|hash/i);
+  await assert.rejects(lstat(corruptTarget), { code: 'ENOENT' });
+  const entriesAfterCorrupt = await readdir(root);
+  assert.equal(entriesAfterCorrupt.some((entry) => entry.startsWith('.corrupt-restore.restore-')), false);
+  await assert.rejects(lstat(path.join(root, '.corrupt-restore.folioweave-active.lock')), { code: 'ENOENT' });
+
+  // Restore clean blob, then replace with a hardlink
+  const outside = path.join(root, 'outside.blob');
+  await writeFile(outside, largePdf, { mode: 0o600 });
+  await rm(backupBlob);
+  await link(outside, backupBlob);
+  const hardlinkTarget = path.join(root, 'hardlink-restore');
+  await assert.rejects(restoreLocalBackup(backupPath, hardlinkTarget), /unsafe|hard.?link/i);
+  await assert.rejects(lstat(hardlinkTarget), { code: 'ENOENT' });
+  const entriesAfterHardlink = await readdir(root);
+  assert.equal(entriesAfterHardlink.some((entry) => entry.startsWith('.hardlink-restore.restore-')), false);
+
+  // Hardlink in source workspace must also be rejected during backup
+  const sourceBlob = path.join(sourceRoot, 'source-bytes', `${input.file.fileId}.blob`);
+  await rm(sourceBlob);
+  await link(outside, sourceBlob);
+  await assert.rejects(createLocalBackup(sourceRoot, path.join(root, 'hardlink-source-backup')), /unsafe/i);
 });

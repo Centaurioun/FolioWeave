@@ -9,6 +9,7 @@ const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 type ValidationStatus = 'unverified' | 'structural';
 
 export interface LocalArtifactStoreOptions {
@@ -151,13 +152,47 @@ export class LocalArtifactStore {
     const missingArtifactIds: string[] = [];
     const corruptArtifactIds: string[] = [];
     for (const metadata of this.artifacts.values()) {
-      try { await this.read(metadata.artifactId); }
+      try { await this.verifyArtifactStream(metadata); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') missingArtifactIds.push(metadata.artifactId);
         else corruptArtifactIds.push(metadata.artifactId);
       }
     }
     return { orphanFileIds: orphanFileIds.sort(), missingArtifactIds: missingArtifactIds.sort(), corruptArtifactIds: corruptArtifactIds.sort() };
+  }
+
+  private async verifyArtifactStream(metadata: NativeArtifactMetadata): Promise<void> {
+    if (!SAFE_ID.test(metadata.artifactId)) throw new Error('Artifact not found');
+    const objectPath = this.objectPath(metadata);
+    const before = await lstat(objectPath);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Unsafe artifact object');
+    const file = await open(objectPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const after = await file.stat();
+      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+        throw new Error('Artifact object changed during read');
+      }
+      if (after.size !== metadata.sizeBytes) {
+        throw new Error('Artifact integrity check failed');
+      }
+      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+      const hasher = createHash('sha256');
+      let totalRead = 0;
+      while (true) {
+        const { bytesRead } = await file.read(chunk, 0, STREAM_CHUNK_BYTES, null);
+        if (bytesRead === 0) break;
+        totalRead += bytesRead;
+        hasher.update(chunk.subarray(0, bytesRead));
+      }
+      if (totalRead !== after.size) {
+        throw new Error('Artifact object changed during read');
+      }
+      if (totalRead !== metadata.sizeBytes || hasher.digest('hex') !== metadata.sha256) {
+        throw new Error('Artifact integrity check failed');
+      }
+    } finally {
+      await file.close();
+    }
   }
 
   async cleanupEligibleDerivatives(): Promise<string[]> {
