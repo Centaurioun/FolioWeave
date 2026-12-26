@@ -13,12 +13,15 @@ import { createAppServer } from '../server.ts';
 import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
 
 const SECRET = 'g1-host-channel-test-secret-0123456789';
+const tokensByBaseUrl = new Map<string, string>();
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
+  return { server, baseUrl, tokenHeader: { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) } };
 }
 async function stop(server: Server) { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
 
@@ -46,7 +49,7 @@ async function fixture(options: { now?: () => number; fault?: (point: string) =>
 
 async function pairedCookie(baseUrl: string): Promise<string> {
   const response = await fetch(`${baseUrl}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }),
+    method: 'POST', headers: { Origin: baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '' }, body: JSON.stringify({ pairingSecret: SECRET }),
   });
   assert.equal(response.status, 200);
   const cookie = response.headers.get('set-cookie');
@@ -61,13 +64,13 @@ function readinessRequest(f: Awaited<ReturnType<typeof fixture>>) {
 
 async function readyAndTicket(f: Awaited<ReturnType<typeof fixture>>, cookie: string, expectedHostVersion = '21.0.0', expectedUxpVersion = '8.0.0') {
   const ready = await fetch(`${f.baseUrl}/api/native-readiness`, {
-    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(readinessRequest(f)),
+    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify(readinessRequest(f)),
   });
   assert.equal(ready.status, 201);
   const readyBody = await ready.json() as { job: { jobId: string; state: string } };
   assert.equal(readyBody.job.state, 'succeeded');
   const issued = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, {
-    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader },
     body: JSON.stringify({ jobId: readyBody.job.jobId, expectedHostVersion, expectedUxpVersion, confirmReadOnly: true }),
   });
   assert.equal(issued.status, 201);
@@ -151,7 +154,7 @@ test('real loopback HTTP synthetic client accepts one exact bound report as untr
   assert.equal(jobAfter?.state, 'succeeded', 'the readiness job remains a synthetic-worker result');
   assert.equal(jobAfter?.hostChannelSession?.phase, 'response-received');
   assert.equal(jobAfter?.hostChannelSession?.credentialDigest, initialJob?.hostChannelSession?.credentialDigest);
-  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie, ...f.tokenHeader } });
   assert.equal(status.status, 200);
   const statusBody = await status.json() as { session: Record<string, unknown>; nativeMutationEnabled: boolean };
   assert.equal(statusBody.session.phase, 'response-received');
@@ -249,11 +252,11 @@ test('session issuance requires paired same-origin owner and one successful read
   const f = await fixture();
   t.after(async () => { await stop(f.server); await rm(f.directory, { recursive: true, force: true }); });
   const cookie = await pairedCookie(f.baseUrl);
-  const unpaired = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
+  const unpaired = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(unpaired.status, 401);
-  const forged = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
+  const forged = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: 'http://evil.example', Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(forged.status, 403);
-  const missing = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
+  const missing = await fetch(`${f.baseUrl}/api/native-channel/pilot-activation`, { method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ jobId: 'unknown', expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmReadOnly: true }) });
   assert.equal(missing.status, 409);
   assert.deepEqual(await f.jobs.list(), []);
 });
@@ -273,7 +276,7 @@ test('owner status records passive ticket expiry durably and expired ticket is n
   const { jobId, ticket } = await readyAndTicket(f, cookie);
   assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'pairing-active');
   clock = Date.parse(ticket.expiresAt);
-  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie, ...f.tokenHeader } });
   assert.equal(status.status, 200);
   const body = await status.json() as { session: { phase: string; durablePhase: string; observedPhase: string; reconciliationRequired: boolean } };
   assert.equal(body.session.phase, 'expired');
@@ -284,7 +287,7 @@ test('owner status records passive ticket expiry durably and expired ticket is n
   const report = await sendReport(f.baseUrl, ticket, validReport(ticket));
   assert.equal(report.status, 409);
   assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'expired');
-  const again = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  const again = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie, ...f.tokenHeader } });
   assert.equal((await again.json() as { session: { phase: string } }).session.phase, 'expired');
 });
 
@@ -294,7 +297,7 @@ test('owner revocation burns an unused one-use ticket', async (t) => {
   const cookie = await pairedCookie(f.baseUrl);
   const { jobId, ticket } = await readyAndTicket(f, cookie);
   const revoke = await fetch(`${f.baseUrl}/api/native-channel/sessions/${ticket.sessionId}/revoke`, {
-    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ jobId }),
+    method: 'POST', headers: { Origin: f.baseUrl, Cookie: cookie, 'Content-Type': 'application/json', ...f.tokenHeader }, body: JSON.stringify({ jobId }),
   });
   assert.equal(revoke.status, 200);
   assert.equal((await f.jobs.get(jobId))?.hostChannelSession?.phase, 'revoked');
@@ -312,7 +315,7 @@ test('journal failure after credential consumption returns uncertainty and never
   const first = await sendReport(f.baseUrl, ticket, validReport(ticket));
   assert.equal(first.status, 409);
   assert.equal((await first.json() as { reason: string }).reason, 'session-outcome-uncertain');
-  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie } });
+  const status = await fetch(`${f.baseUrl}/api/native-channel/sessions/${jobId}`, { headers: { Origin: f.baseUrl, Cookie: cookie, ...f.tokenHeader } });
   assert.equal(status.status, 200);
   assert.equal((await status.json() as { session: { phase: string; reconciliationRequired: boolean } }).session.reconciliationRequired, true);
   assert.equal((await sendReport(f.baseUrl, ticket, validReport(ticket))).status, 409);
