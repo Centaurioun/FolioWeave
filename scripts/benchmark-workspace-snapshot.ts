@@ -6,6 +6,7 @@ import path from 'node:path';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { createAppServer } from '../server.ts';
@@ -215,8 +216,13 @@ function rawGet(baseUrl: string, reqPath: string, headers: Record<string, string
 
 async function benchmarkFixture(name: string, projectCount: number) {
   const root = mkdtempSync(path.join(os.tmpdir(), `fw-snapshot-bench-${name}-`));
+  const lease = await acquireProjectWriterLease(root, {
+    createRoot: true,
+    adjustRootPermissions: false,
+  });
   try {
     const repo = new ProjectRepository(path.join(root, 'projects-v1'));
+    bindProjectRepository(lease, repo);
     await repo.ensureInitialized();
 
     const idmlA = await build48SpreadSyntheticIdml('a');
@@ -327,7 +333,11 @@ async function benchmarkFixture(name: string, projectCount: number) {
       await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await lease.release();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 

@@ -23,6 +23,10 @@ import {
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 import { api, clearProjectSnapshotCache } from '../src/lib/api.ts';
 import { createAppServer } from '../server.ts';
@@ -166,10 +170,14 @@ test('deriveArchetypesFromIdml matches unoptimized reference output including tr
 test('ProjectRepository secondary indexes, revision counter, and archetype cache stay consistent across create, ingest, update, reload, and rollback', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'fw-repo-index-test-'));
   let failWrite = false;
+  let activeRepo: ProjectRepository | undefined;
   try {
-    const repo = new ProjectRepository(path.join(root, 'projects-v1'), (stage) => {
-      if (failWrite && stage === 'manifest-write') throw new Error('INJECTED_PERSIST_FAULT');
+    const repo = await createLeasedTestProjectRepository(root, {
+      fault: (stage) => {
+        if (failWrite && stage === 'manifest-write') throw new Error('INJECTED_PERSIST_FAULT');
+      },
     });
+    activeRepo = repo;
     await repo.ensureInitialized();
 
     const p1 = repo.createProject({ name: 'Issue 1', publicationTitle: 'Dergi 1' });
@@ -230,7 +238,10 @@ test('ProjectRepository secondary indexes, revision counter, and archetype cache
     assert.notEqual(postRollbackArchetypes[0], firstArchetypes[0], 'rollback must clear archetype memoization cache');
 
     // Reopen from disk and verify secondary indexes match primary maps
-    const reopened = new ProjectRepository(path.join(root, 'projects-v1'));
+    await releaseLeasedTestProjectRepository(repo);
+    activeRepo = undefined;
+    const reopened = await createLeasedTestProjectRepository(root);
+    activeRepo = reopened;
     await reopened.ensureInitialized();
     assert.equal(reopened.listProjectFiles(p1.projectId).length, 2);
     assert.equal(reopened.listProjectArticles(p1.projectId).length, 1);
@@ -239,13 +250,17 @@ test('ProjectRepository secondary indexes, revision counter, and archetype cache
     assert.equal(reopened.getProjectMetadataSummary(p1.projectId)?.fileCount, 2);
     assert.equal(reopened.getIdmlReport(ingestedIdml.file.fileId)?.sha256, ingestedIdml.file.sha256);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    try {
+      if (activeRepo) await releaseLeasedTestProjectRepository(activeRepo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
 test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serialization, gzip/br compression, and ?projection=compact', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'fw-snapshot-http-test-'));
-  const repo = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repo = await createLeasedTestProjectRepository(root);
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'HTTP Snapshot Test', publicationTitle: 'Dergi HTTP' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -347,14 +362,21 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
     });
     assert.equal(missingRes.status, 404);
   } finally {
-    await closeServer(server);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await closeServer(server);
+    } finally {
+      try {
+        await releaseLeasedTestProjectRepository(repo);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
   }
 });
 
 test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), 'fw-narrow-routes-test-'));
-  const repo = new ProjectRepository(path.join(root, 'projects-v1'));
+  const repo = await createLeasedTestProjectRepository(root);
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'Narrow Route Test', publicationTitle: 'Dergi Narrow' });
   const idml = await repo.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
@@ -489,8 +511,15 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     assert.equal(overviewJson.counts.articles, 1);
   } finally {
     repo.getWorkspaceSnapshot = originalSnapshot;
-    await closeServer(server);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await closeServer(server);
+    } finally {
+      try {
+        await releaseLeasedTestProjectRepository(repo);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
   }
 });
 

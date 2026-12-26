@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MCP_OUTPUT_LIMITS } from '../src/server/mcp/server.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function connected(repo: ProjectRepository) {
   const server = createFolioWeaveMcpServer(repo);
@@ -19,7 +20,17 @@ async function connected(repo: ProjectRepository) {
 
 async function withRepository(run: (repo: ProjectRepository) => Promise<void>) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'folioweave-mcp-test-'));
-  try { await run(new ProjectRepository(root)); } finally { rmSync(root, { recursive: true, force: true }); }
+  let repo: ProjectRepository | undefined;
+  try {
+    repo = await createLeasedTestProjectRepository(root);
+    await run(repo);
+  } finally {
+    try {
+      if (repo) await releaseLeasedTestProjectRepository(repo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 test('MCP exposes only the bounded read-only project tools', async () => withRepository(async (repo) => {

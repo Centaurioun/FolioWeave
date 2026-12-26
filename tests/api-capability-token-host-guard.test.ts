@@ -8,7 +8,7 @@ import test from 'node:test';
 import { attachSpaFrontend, createAppServer } from '../server.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { activateSyntheticPilot, PILOT_ACTIVATION_CONFIRMATION } from '../tools/native-inspector/activate-synthetic-pilot.ts';
@@ -100,9 +100,9 @@ async function startFixture(t: test.TestContext, options: {
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fw-api-cap-token-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
-  await repository.ensureInitialized();
   const dataRoot = path.join(root, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
   const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   await Promise.all([artifacts.load(), jobs.load()]);
