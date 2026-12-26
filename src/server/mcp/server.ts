@@ -6,6 +6,7 @@ import {
   normalizeBoundedDisplayText,
   PROJECT_NAME_MAX_LENGTH,
   PUBLICATION_TITLE_MAX_LENGTH,
+  UploadedFileProofKindSchema,
 } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 
@@ -22,7 +23,7 @@ const ProjectListOutput = z.array(z.object({
 }).strict());
 const OverviewOutput = z.object({
   project: z.object({ projectId: BoundedId, name: ProjectNameText, publicationTitle: PublicationTitleText, createdAt: Timestamp, isSampleData: z.boolean() }).strict(),
-  files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: z.enum(['source-proof-pdf', 'approximate-idml-preview', 'none']), isSampleData: z.boolean() }).strict()),
+  files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: UploadedFileProofKindSchema, isSampleData: z.boolean() }).strict()),
   issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: IssueTitleText, issueNumber: IssueNumberText, version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
