@@ -11,8 +11,9 @@ import {
   createApplicationBackup,
   restoreApplicationBackup,
 } from '../src/server/local-backup.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
@@ -39,9 +40,10 @@ async function makePrivateTempRoot(t: test.TestContext, prefix: string): Promise
 
 async function seedBaseDataRoot(dataRoot: string) {
   await mkdir(dataRoot, { mode: 0o700 });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Authority Backup Test', publicationTitle: 'Synthetic Journal' });
+  await releaseLeasedTestProjectRepository(repository);
   const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   await artifacts.load();
   const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
@@ -359,9 +361,15 @@ test('round-trip backup and restore preserves execution-authority audit history 
   assert.equal(preservedClaim?.state, 'rejected_before_consume');
 
   // Replay fencing checks while application-restore-state-v1.json is active
+  const restoredRepository = await createLeasedTestProjectRepository(restored);
   const externalAuthorityRoot = path.join(root, 'external-authority');
   await assert.rejects(
-    createAppServer({ dataRoot: restored, executionAuthorityRoot: externalAuthorityRoot, pairingSecret: 'synthetic-pairing-secret-32-bytes' }),
+    createAppServer({
+      dataRoot: restored,
+      projectRepository: restoredRepository,
+      executionAuthorityRoot: externalAuthorityRoot,
+      pairingSecret: 'synthetic-pairing-secret-32-bytes',
+    }),
     /RESTORE_FENCING_EXTERNAL_EXECUTION_AUTHORITY_FORBIDDEN/,
   );
 
@@ -371,20 +379,33 @@ test('round-trip backup and restore preserves execution-authority audit history 
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = oldKeyPath;
     delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     await assert.rejects(
-      createAppServer({ dataRoot: restored, pairingSecret: 'synthetic-pairing-secret-32-bytes' }),
+      createAppServer({
+        dataRoot: restored,
+        projectRepository: restoredRepository,
+        pairingSecret: 'synthetic-pairing-secret-32-bytes',
+      }),
       /RESTORE_FENCING_EXTERNAL_APPROVAL_KEY_FILE_FORBIDDEN/,
     );
 
     delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = oldKey;
     await assert.rejects(
-      createAppServer({ dataRoot: restored, pairingSecret: 'synthetic-pairing-secret-32-bytes' }),
+      createAppServer({
+        dataRoot: restored,
+        projectRepository: restoredRepository,
+        pairingSecret: 'synthetic-pairing-secret-32-bytes',
+      }),
       /RESTORE_FENCING_APPROVAL_KEY_ENV_OVERRIDE_FORBIDDEN/,
     );
 
     delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     await assert.rejects(
-      createAppServer({ dataRoot: restored, approvalHmacKey: oldKey, pairingSecret: 'synthetic-pairing-secret-32-bytes' }),
+      createAppServer({
+        dataRoot: restored,
+        projectRepository: restoredRepository,
+        approvalHmacKey: oldKey,
+        pairingSecret: 'synthetic-pairing-secret-32-bytes',
+      }),
       /RESTORE_FENCING_PRE_RESTORE_APPROVAL_KEY_FORBIDDEN/,
     );
   } finally {
@@ -396,7 +417,8 @@ test('round-trip backup and restore preserves execution-authority audit history 
 
   // Rotate to a fresh HMAC key in restored dataRoot and start server cleanly
   await initializeNativeApprovalKey(restored);
-  const app = await createAppServer({ dataRoot: restored, pairingSecret });
+  const app = await createAppServer({ dataRoot: restored, projectRepository: restoredRepository, pairingSecret });
+  const localApiToken = app.locals.localApiToken as string;
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
@@ -406,7 +428,7 @@ test('round-trip backup and restore preserves execution-authority audit history 
 
   const pairResp = await fetch(`${base}/api/local-identity/pair`, {
     method: 'POST',
-    headers: { Origin: base, 'Content-Type': 'application/json' },
+    headers: { Origin: base, [LOCAL_API_TOKEN_HEADER]: localApiToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ pairingSecret }),
   });
   assert.equal(pairResp.status, 200);
@@ -414,7 +436,7 @@ test('round-trip backup and restore preserves execution-authority audit history 
 
   const statusResp = await fetch(`${base}/api/operations/execution-authority/status`, {
     method: 'POST',
-    headers: { Origin: base, Cookie: cookie, 'Content-Type': 'application/json' },
+    headers: { Origin: base, Cookie: cookie, [LOCAL_API_TOKEN_HEADER]: localApiToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ runId: succeededRun.runId }),
   });
   assert.equal(statusResp.status, 200, 'restored execution authority status must succeed instead of 503');
@@ -539,8 +561,13 @@ test('tampering with restored SQLite file, claim journal, or restore marker fail
   const markerPath = path.join(targetValid, 'application-restore-state-v1.json');
   const marker = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, unknown>;
   await writeFile(markerPath, JSON.stringify({ ...marker, fencedExternalApprovalKey: false }), { mode: 0o600 });
+  const targetValidRepository = await createLeasedTestProjectRepository(targetValid);
   await assert.rejects(
-    createAppServer({ dataRoot: targetValid, pairingSecret: 'synthetic-tamper-pairing-secret-32' }),
+    createAppServer({
+      dataRoot: targetValid,
+      projectRepository: targetValidRepository,
+      pairingSecret: 'synthetic-tamper-pairing-secret-32',
+    }),
     /marker is invalid/i,
   );
 });

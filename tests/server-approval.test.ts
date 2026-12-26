@@ -8,9 +8,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { EditOperation, SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { createAppServer } from '../server.ts';
-import { projectRepository } from '../src/server/repository.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const pairingSecret = 'locally-configured-pairing-secret-0123456789abcdef';
+
+const tokensByBaseUrl = new Map<string, string>();
 
 async function startServer(options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
@@ -19,11 +22,42 @@ async function startServer(options: Parameters<typeof createAppServer>[0]) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
   return { server, baseUrl };
 }
 
 async function stopServer(server: Server) {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+}
+
+async function startLeasedApprovalServer(
+  directory: string,
+  options: { approvalStore: LocalApprovalStore; pairingSecret: string },
+) {
+  const repository = await createLeasedTestProjectRepository(directory);
+  try {
+    const { server, baseUrl } = await startServer({
+      ...options,
+      dataRoot: directory,
+      projectRepository: repository,
+    });
+    return { repository, server, baseUrl };
+  } catch (error) {
+    await releaseLeasedTestProjectRepository(repository);
+    throw error;
+  }
+}
+
+async function stopLeasedApprovalServer(server: Server, repository: ProjectRepository, directory: string) {
+  try {
+    await stopServer(server);
+  } finally {
+    try {
+      await releaseLeasedTestProjectRepository(repository);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
 }
 
 async function post(baseUrl: string, route: string, body: unknown, cookie?: string) {
@@ -32,6 +66,7 @@ async function post(baseUrl: string, route: string, body: unknown, cookie?: stri
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: JSON.stringify(body),
@@ -48,16 +83,16 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function saveNextPlan(plan: NonNullable<ReturnType<typeof projectRepository.getIssuePlan>>) {
-  const next = { ...plan, version: projectRepository.getIssuePlan(plan.planId)!.version + 1 };
-  projectRepository.saveIssuePlan(next);
+function saveNextPlan(repository: ProjectRepository, plan: NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>) {
+  const next = { ...plan, version: repository.getIssuePlan(plan.planId)!.version + 1 };
+  repository.saveIssuePlan(next);
   return next;
 }
 
-async function prepareTestState() {
-  await projectRepository.ensureInitialized();
-  const project = projectRepository.listProjects()[0]!;
-  const snapshot = projectRepository.getWorkspaceSnapshot(project.projectId)!;
+async function prepareTestState(repository: ProjectRepository) {
+  await repository.ensureInitialized();
+  const project = repository.listProjects()[0]!;
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
   const file = snapshot.files.find((candidate) => candidate.kind === 'idml')!;
   const report = snapshot.idmlReports[file.fileId]!;
   const plan = snapshot.issuePlans[0]!;
@@ -67,7 +102,7 @@ async function prepareTestState() {
     report.stories.some((story) => story.storyId === candidate.targetStoryId && story.isActive && story.editSafety === 'safe-editable')
   )!;
   const story = report.stories.find((candidate) => candidate.storyId === planArticle.targetStoryId)!;
-  const confirmedPlan = saveNextPlan({
+  const confirmedPlan = saveNextPlan(repository, {
     ...plan,
     articles: plan.articles.map((article) => article.articleId === planArticle.articleId
       ? { ...article, bindingStatus: 'confirmed' as const }
@@ -91,9 +126,9 @@ async function prepareTestState() {
 test('client userApproved=true without a paired and scoped approval cannot authorize a modifying operation', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
   const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
-  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret: '' });
+  const { repository, server, baseUrl } = await startLeasedApprovalServer(directory, { approvalStore: store, pairingSecret: '' });
   try {
-    const { file, operation, plan } = await prepareTestState();
+    const { file, operation, plan } = await prepareTestState(repository);
     const { response, body } = await post(baseUrl, '/api/operations/validate', {
       fileId: file.fileId,
       operation,
@@ -107,17 +142,16 @@ test('client userApproved=true without a paired and scoped approval cannot autho
     assert.equal(body.nativeMutationEnabled, false);
     assert.match(String(body.error), /ONAY_GEREKLI/);
   } finally {
-    await stopServer(server);
-    await rm(directory, { recursive: true, force: true });
+    await stopLeasedApprovalServer(server, repository, directory);
   }
 });
 
 test('paired approval is scoped to exact source, operation and plan and remains read-only', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
   const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
-  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  const { repository, server, baseUrl } = await startLeasedApprovalServer(directory, { approvalStore: store, pairingSecret });
   try {
-    const { file, operation, plan } = await prepareTestState();
+    const { file, operation, plan } = await prepareTestState(repository);
     const unauthenticated = await post(baseUrl, '/api/operations/approvals', {
       fileId: file.fileId,
       operation,
@@ -209,20 +243,19 @@ test('paired approval is scoped to exact source, operation and plan and remains 
     assert.equal(replayAfterRevocation.response.status, 422);
     assert.equal(replayAfterRevocation.body.nativeMutationEnabled, false);
   } finally {
-    await stopServer(server);
-    await rm(directory, { recursive: true, force: true });
+    await stopLeasedApprovalServer(server, repository, directory);
   }
 });
 
 test('invalid semantic preconditions are rejected before approval status and do not consume a valid scoped approval', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
   const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
-  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  const { repository, server, baseUrl } = await startLeasedApprovalServer(directory, { approvalStore: store, pairingSecret });
   try {
     const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
     const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
     const actorId = String(paired.body.actorId);
-    const { file, report, plan, operation: validOperation } = await prepareTestState();
+    const { file, report, plan, operation: validOperation } = await prepareTestState(repository);
     const invalidOperation: EditOperation = {
       ...validOperation,
       operationId: 'op-invalid-precondition',
@@ -255,15 +288,14 @@ test('invalid semantic preconditions are rejected before approval status and do 
     assert.equal(await store.verify(approval.approvalId, approval.scope, actorId), true);
     assert.equal((await store.get(approval.approvalId))?.consumedAt, null);
   } finally {
-    await stopServer(server);
-    await rm(directory, { recursive: true, force: true });
+    await stopLeasedApprovalServer(server, repository, directory);
   }
 });
 
 test('cross-origin pairing and stale plan versions are refused', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
   const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
-  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  const { repository, server, baseUrl } = await startLeasedApprovalServer(directory, { approvalStore: store, pairingSecret });
   try {
     const wrongOrigin = await fetch(`${baseUrl}/api/local-identity/pair`, {
       method: 'POST',
@@ -274,7 +306,7 @@ test('cross-origin pairing and stale plan versions are refused', async () => {
 
     const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
     const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
-    const { file, operation, plan } = await prepareTestState();
+    const { file, operation, plan } = await prepareTestState(repository);
     const stale = await post(baseUrl, '/api/operations/approvals', {
       fileId: file.fileId,
       operation,
@@ -284,20 +316,19 @@ test('cross-origin pairing and stale plan versions are refused', async () => {
     assert.equal(stale.response.status, 422);
     assert.match(String(stale.body.error), /STALE_ISSUE_PLAN_VERSION/);
   } finally {
-    await stopServer(server);
-    await rm(directory, { recursive: true, force: true });
+    await stopLeasedApprovalServer(server, repository, directory);
   }
 });
 
 test('client-confirmed Story bindings must match the current versioned issue plan', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-server-approval-'));
   const store = new LocalApprovalStore(path.join(directory, 'approval.json'));
-  const { server, baseUrl } = await startServer({ approvalStore: store, pairingSecret });
+  const { repository, server, baseUrl } = await startLeasedApprovalServer(directory, { approvalStore: store, pairingSecret });
   let originalPlan: Awaited<ReturnType<typeof prepareTestState>>['plan'] | undefined;
   try {
     const paired = await post(baseUrl, '/api/local-identity/pair', { pairingSecret });
     const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
-    const { file, report, plan } = await prepareTestState();
+    const { file, report, plan } = await prepareTestState(repository);
     originalPlan = plan;
     const planArticle = plan.articles.find((candidate) =>
       candidate.targetIssueFileId === file.fileId &&
@@ -350,7 +381,7 @@ test('client-confirmed Story bindings must match the current versioned issue pla
 
     for (const candidateOperation of operations) {
       for (const testCase of cases) {
-        const candidatePlan = saveNextPlan({
+        const candidatePlan = saveNextPlan(repository, {
           ...plan,
           articles: plan.articles.map((article) => article.articleId === planArticle.articleId ? testCase.article : article),
         });
@@ -377,8 +408,7 @@ test('client-confirmed Story bindings must match the current versioned issue pla
       }
     }
   } finally {
-    if (originalPlan) saveNextPlan(originalPlan);
-    await stopServer(server);
-    await rm(directory, { recursive: true, force: true });
+    if (originalPlan) saveNextPlan(repository, originalPlan);
+    await stopLeasedApprovalServer(server, repository, directory);
   }
 });

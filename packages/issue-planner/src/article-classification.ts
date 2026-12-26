@@ -1,5 +1,6 @@
 import {
   SCHEMA_VERSION,
+  normalizeStyleName,
   type ArticleClassificationEvidence,
   type ArticleClassificationField,
   type ArticleClassificationReport,
@@ -15,16 +16,16 @@ import {
 import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [
-  { role: 'headline', pattern: /^(?:title|headline|baslik|başlık)$/u },
-  { role: 'subtitle', pattern: /^(?:subtitle|altbaslik|altbaşlık|deck|dek|spot)$/u },
-  { role: 'byline', pattern: /(?:byline|author|yazar|hazirlayan|hazırlayan)/u },
-  { role: 'pullQuote', pattern: /(?:pullquote|pull.?quote|alinti|alıntı)/u },
-  { role: 'caption', pattern: /(?:caption|cutline|resimalti|resim.?alt|figure|fotograf.?alti|fotoğraf.?altı)/u },
-  { role: 'lead', pattern: /(?:^|[^a-z])(?:lead|opening|kicker|ustbaslik|üstbaşlık|giris|giriş|spot)(?:$|[^a-z])/u },
-  { role: 'heading', pattern: /^(?:heading\s*[1-6]|h[1-6]|ara.?baslik|ara.?başlık)$/u },
-  { role: 'body', pattern: /(?:body|gövde|metin|text)/u },
+  { role: 'headline', pattern: /^(?:title|headline|ana ?baslik|baslik)$/u },
+  { role: 'subtitle', pattern: /^(?:subtitle|alt ?baslik|deck|dek|spot)$/u },
+  { role: 'byline', pattern: /(?:byline|author|yazar|imza|hazirlayan)/u },
+  { role: 'pullQuote', pattern: /(?:pullquote|pull ?quote|alinti)/u },
+  { role: 'caption', pattern: /(?:caption|cutline|resim ?alti|resim ?alt|alt ?yazi|figure|fotograf ?alti)/u },
+  { role: 'lead', pattern: /(?:^|[^a-z])(?:lead|opening|kicker|ust ?baslik|giris|spot)(?:$|[^a-z])/u },
+  { role: 'heading', pattern: /^(?:heading\s*[1-6]|h[1-6]|ara ?baslik)$/u },
+  { role: 'body', pattern: /(?:body|govde|metin|text)/u },
   { role: 'table', pattern: /(?:table|tablo)/u },
-  { role: 'reference', pattern: /(?:kaynak(?:ca|ça|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|citation|reference(?:s)?)/u },
+  { role: 'reference', pattern: /(?:kaynak(?:ca|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|citation|reference(?:s)?)/u },
 ];
 
 const STANDARD_BODY_STYLES = new Set([
@@ -36,13 +37,10 @@ const STANDARD_BODY_STYLES = new Set([
   'default paragraph font',
   'text',
   'govde',
-  'gövde',
   'govde metni',
-  'gövde metni',
   'metin',
   'paragraf',
   'duz metin',
-  'düz metin',
 ]);
 
 const NON_SPEAKER_PREFIX = /^(?:not|kaynak|uyari|uyarı|bolum|bölüm|tablo|sekil|şekil|resim|dipnot|ornek|örnek|madde|ek|soru|cevap|önemli|onemli|sonuc|sonuç|özet|ozet|giris|giriş|amaç|amac|kapsam|yöntem|yontem|tartışma|tartisma|açıklama|aciklama|dikkat|bilgi|hatırlatma|hatirlatma|tanım|tanim)\s*[\d.:-]/iu;
@@ -51,7 +49,7 @@ const REFERENCE_HEADING_REGEX = /^(?:kaynak(?:ça|ca|lar)?|referans(?:lar)?|bibl
 const REFERENCE_ENTRY_REGEX = /^(?:\[\d+\]|\(\d+\)|\d+\.|\*|\u2022)\s+\S/u;
 
 function normalizedStyle(value: string | null | undefined): string {
-  return (value ?? '').toLocaleLowerCase('tr-TR').trim().replace(/[\s_-]+/gu, ' ');
+  return normalizeStyleName(value);
 }
 
 function explicitStyleRole(styleName: string | null | undefined): ArticleRole | null {

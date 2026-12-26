@@ -7,8 +7,8 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
@@ -21,7 +21,8 @@ async function listen(app: Express) {
 test('production API creates and serves a persistent source-preserving package and rejects cross-origin mutation', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-production-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Production API', publicationTitle: 'Local Journal' });
   const layoutBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -52,20 +53,21 @@ test('production API creates and serves a persistent source-preserving package a
     schemaVersion: SCHEMA_VERSION,
   });
 
-  const app = await createAppServer({ projectRepository: repository, dataRoot: path.join(root, 'runtime') });
+  const app = await createAppServer({ projectRepository: repository, dataRoot });
   const target = await listen(app);
+  const localToken = String(app.locals.localApiToken);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
 
   const blocked = await fetch(`${target.baseUrl}/api/projects`, {
     method: 'POST',
-    headers: { Origin: 'https://attacker.example', 'Content-Type': 'application/json' },
+    headers: { Origin: 'https://attacker.example', 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
     body: JSON.stringify({ name: 'Attack', publicationTitle: 'Attack' }),
   });
   assert.equal(blocked.status, 403);
 
   const generated = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/production-output`, {
     method: 'POST',
-    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
     body: JSON.stringify({ projectId: project.projectId, layoutFileId: layout.file.fileId, idempotencyKey: 'production-output-1' }),
   });
   assert.equal(generated.status, 201, await generated.clone().text());
@@ -74,7 +76,9 @@ test('production API creates and serves a persistent source-preserving package a
   assert.equal(body.artifacts[0]?.validationStatus, 'structural');
   assert.match(body.artifacts[0]?.sha256 ?? '', /^[a-f0-9]{64}$/);
 
-  const downloaded = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(body.artifacts[0]!.fileId)}/download`);
+  const downloaded = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(body.artifacts[0]!.fileId)}/download`, {
+    headers: { 'X-FolioWeave-Local-Token': localToken },
+  });
   assert.equal(downloaded.status, 200);
   assert.equal(downloaded.headers.get('x-artifact-sha256'), body.artifacts[0]?.sha256);
   const bytes = Buffer.from(await downloaded.arrayBuffer());
@@ -84,7 +88,7 @@ test('production API creates and serves a persistent source-preserving package a
   const otherProject = repository.createProject({ name: 'Another project', publicationTitle: 'Other Journal' });
   const collision = await fetch(`${target.baseUrl}/api/issue-plans`, {
     method: 'POST',
-    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
     body: JSON.stringify({ planId: plan.planId, projectId: otherProject.projectId, issueTitle: 'Collision', issueNumber: '1', targetPageBudget: 20, articles: [] }),
   });
   assert.equal(collision.status, 409);
@@ -92,12 +96,14 @@ test('production API creates and serves a persistent source-preserving package a
 
   const render = await fetch(`${target.baseUrl}/api/render-jobs`, {
     method: 'POST',
-    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
     body: JSON.stringify({ adapterId: 'dry-run-structural-validator', projectId: project.projectId, issuePlanId: plan.planId, sourceFileId: layout.file.fileId, idempotencyKey: 'render-report-1' }),
   });
   assert.equal(render.status, 201);
   const reportBody = await render.json() as { artifacts: Array<{ fileId: string }> };
-  const reportDownload = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(reportBody.artifacts[0]!.fileId)}/download`);
+  const reportDownload = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(reportBody.artifacts[0]!.fileId)}/download`, {
+    headers: { 'X-FolioWeave-Local-Token': localToken },
+  });
   assert.equal(reportDownload.headers.get('content-type'), 'application/json; charset=utf-8');
   assert.match(reportDownload.headers.get('content-disposition') ?? '', /\.json/);
 });
