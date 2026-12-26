@@ -41,7 +41,7 @@ async function listen(app: Express) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address === 'object');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, localApiToken: String(app.locals.localApiToken) };
 }
 
 async function buildCustomDocx(bodyXml: string, extraFiles: Record<string, string | Buffer> = {}): Promise<Buffer> {
@@ -153,7 +153,7 @@ test('existing-story-v1 compiles DOCX IR, signs off loss report, preserves inlin
   // 1. Operator fetches compiled manuscript contract & deterministic loss-accounting report digest
   const compileRes = await fetch(
     `${target.baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(docx.article.articleId)}/compiled-manuscript`,
-    { headers: { Origin: target.baseUrl } },
+    { headers: { Origin: target.baseUrl, 'X-FolioWeave-Local-Token': target.localApiToken } },
   );
   assert.equal(compileRes.status, 200, await compileRes.clone().text());
   const compileBody = await compileRes.json() as {
@@ -213,7 +213,7 @@ test('existing-story-v1 compiles DOCX IR, signs off loss report, preserves inlin
     `${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/compose-idml`,
     {
       method: 'POST',
-      headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+      headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': target.localApiToken },
       body: JSON.stringify(signedRequest),
     },
   );
