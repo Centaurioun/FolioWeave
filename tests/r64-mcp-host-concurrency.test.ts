@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createReadOnlyMcpHostSession } from '../src/server/mcp/read-host.ts';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
@@ -41,8 +42,9 @@ test('host sessions isolate concurrent project scopes and revoke a pending read 
   const cleanups: Array<() => Promise<void>> = [];
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  let repository: ProjectRepository | undefined;
   try {
-    const repository = new ProjectRepository(path.join(temp, 'projects'));
+    repository = await createLeasedTestProjectRepository(temp);
     await repository.ensureInitialized();
     const a = repository.createProject({ name: 'Synthetic Alice private', publicationTitle: 'Alice issue' });
     const b = repository.createProject({ name: 'Synthetic Bob private', publicationTitle: 'Bob issue' });
@@ -109,6 +111,7 @@ test('host sessions isolate concurrent project scopes and revoke a pending read 
     release();
     for (const cleanup of cleanups.reverse()) await cleanup();
     authority.close();
+    if (repository) await releaseLeasedTestProjectRepository(repository);
     rmSync(temp, { recursive: true, force: true });
   }
 });
