@@ -22,15 +22,15 @@ Relevant source anchors at target `dad6d80e608f33cfea4598352938695884ff93d2`: `s
 
 ### Lease and binding state
 
-Keep the filesystem lease's current public purpose and diagnostics. Internally, register each returned lease object in a module-private `WeakMap` with:
+Keep `LocalDataLease` a generic filesystem-coordination primitive. Put project-writer authority in a small internal `writer-authority` module, not in `local-backup.ts`. The internal module keeps a private `WeakMap` registry with:
 
 - canonical application data root and the lock file's device/inode identity;
 - lifecycle state `active | released | invalidated`;
 - at most one bound repository identity and its exact expected project-store root.
 
-Add a one-shot `bindProjectRepository(repository, projectStoreRoot)` operation to the lease. It verifies the lease is active, the repository is not initialized, the root is the expected `projects-v1` store under the leased app root, and the lease has not already bound another repository. It records the repository by object identity and returns a capability object whose authority is recognized only through a private `WeakMap`; copying fields or constructing a lookalike object does not create authority. A second bind attempt fails deterministically.
+Only the supported server construction path may turn a generic lease into a project-writer lease. The internal module records that explicit purpose, then binds one uninitialized repository object to that lease and exact project-store root. A backup or restore lease has no project-writer purpose and cannot be converted just because it names the same root. The binding is one-shot and records repository identity; copying fields or constructing a lookalike object does not create authority. A second binding attempt fails deterministically.
 
-The capability exposes no serializable token and no caller-selected root. It is consumed by that exact repository, cannot be rebound, and cannot authorize a different repository. The filesystem root is compared using the same canonical root derivation as lease acquisition; do not use a broad string-prefix containment test.
+The capability exposes no serializable token and no caller-selected root. It is held in the internal registry for that exact repository, cannot be rebound, and cannot authorize a different repository. The filesystem root is compared using the same canonical root derivation as lease acquisition; do not use a broad string-prefix containment test. Do not expose a general capability-minting method from `ProjectRepository`, `LocalDataLease`, the application API, or a package facade.
 
 ### Lifecycle
 
@@ -40,11 +40,13 @@ The capability exposes no serializable token and no caller-selected root. It is 
 - The capability check also verifies the current lock path still identifies the acquired regular file (device/inode). This is a cooperative integrity check, not an OS security boundary against a hostile same-user filesystem actor.
 - Repository initialization and mutation reject both `released` and `invalidated` with stable error codes. A repository that has lost its binding cannot be revived by reacquiring a lease; it must be recreated and reinitialized.
 
-### Check placement and publication race
+### Check placement and persistent side effects
 
-The repository stores the capability in a private field. `assertWritable()` checks read-only mode and then exact repository binding/lifecycle. Call it before any directory creation, permission repair, cleanup, sample seeding, or manifest load path that may write. Recheck after awaited initialization work before the first mutation. Existing reads from an initialized read-only repository remain unaffected.
+The repository's internal writer-authority lookup checks read-only mode and then exact repository binding/lifecycle. A writable `ensureInitialized()` fails closed before creating a root or project directory, changing permissions, seeding data, repairing a workspace, cleaning files, creating a temporary manifest, or performing any other persistent side effect. Recheck after each asynchronous boundary before the next mutation. Existing reads from a read-only repository remain unaffected.
 
-For each write, check before mutating in-memory state where practical and always at the synchronous durable commit boundary. In `persist()`, make the final active-binding check immediately before `renameSync()`, with no `await` between check, rename, and directory `fsync`. Node's synchronous critical section prevents another event-loop task from releasing the lease between the check and rename. If persistence has already renamed the manifest but directory sync fails, preserve the current fail-closed `persistenceUncertain` behavior: restore the last committed in-memory snapshot, reject further writes, report retryability as false, and require restart/reopen under a valid lease. Do not claim that the rename was rolled back.
+For every mutating method, check before in-memory mutation where practical and immediately before each persistent side-effect boundary, including source-blob/temp-file creation, rename, unlink/cleanup, permission change, and manifest publication. Recheck immediately before `renameSync()` and keep the final check, rename and directory `fsync` in one synchronous critical section. There is no `await` in that section. Node's synchronous critical section prevents ordinary same-event-loop interleaving; it does not establish atomicity against external filesystem actors or every possible process-level interruption. Do not make that stronger claim.
+
+If persistence has already renamed the manifest but directory sync fails, preserve the current fail-closed `persistenceUncertain` behavior: restore the last committed in-memory snapshot, reject further writes, report retryability as false, and require restart/reopen under a valid lease. Do not claim that the rename was rolled back. A crash or other ambiguous outcome remains uncertain until the existing recovery/reopen procedure establishes durable state.
 
 The existing lock is cooperative and the supported repository model remains one process and one repository instance. This design does not claim cross-process exclusion for uncooperative writers, network-filesystem correctness, or same-user hostile filesystem resistance.
 
@@ -53,7 +55,7 @@ The existing lock is cooperative and the supported repository model remains one 
 | Entry point | Required behavior after implementation |
 | --- | --- |
 | `startServer()` | Acquire the app-root lease, create one repository for `<dataRoot>/projects-v1`, bind that exact instance, then pass it explicitly to `createAppServer()`. Release/invalidate the binding during shutdown and startup-failure cleanup. Remove implicit use of the global writable singleton from this path. |
-| `createAppServer()` without a repository or lease | Do not silently gain write authority. Use the existing exported singleton only as read-only, or return a clear construction error if the caller requests writable operation. This choice must be fixed in the API contract before implementation. |
+| `createAppServer()` without writer authority | Explicitly refuse unleased writable construction with a stable error. Keep explicit read-only construction supported; enumerate its read routes, and prove mutation routes reject before persistent side effects. Do not silently downgrade a requested writable server to read-only. |
 | `createAppServer()` with an injected repository | Preserve read-only injection. A writable repository must already carry a valid binding for itself and the same data root; a lease for some other object is insufficient. |
 | Direct `new ProjectRepository(root)` | Preserve read access to compatible existing manifests. Writable initialization/publication requires the bound construction path; no implicit lease acquisition in the constructor. |
 | STDIO MCP | Keep explicitly read-only behavior; do not acquire or receive a writer capability. |
@@ -83,13 +85,18 @@ All tests use isolated temporary roots and synthetic workspaces. No test restore
 8. Backup and restore retain their own lease scope and existing staging/verification behavior. No path permits a backup/restore lease to bind a project repository.
 9. Existing manifest fixtures load byte-for-byte without migration. The test confirms authority state is absent from persisted JSON.
 
-## Excluded scope and open decisions
+## R54-resolved design choices
 
-- No implementation, data migration, receipt-retention redesign, network-filesystem claim, multi-instance support, hostile same-user filesystem defense, or destructive restore scenario.
-- Confirm whether the lease binding API belongs in `local-backup.ts` or a small internal authority module. Avoid a circular dependency between `ProjectRepository` and backup utilities.
-- Decide whether unleased `createAppServer()` is read-only or rejects construction. Either option must be explicit, tested, and must not result in an unleased writable repository.
-- Confirm supported test construction helpers so existing unit tests remain isolated without introducing a production bypass.
+- Unleased writable `createAppServer()` construction explicitly refuses; explicitly read-only construction remains supported.
+- A small internal writer-authority module owns the private registry. `local-backup.ts` keeps generic leases and does not own repository binding. Backup/restore lease purpose cannot mint project-writer authority.
+- Tests acquire a genuine cooperative lease on a fresh temporary root and bind one repository through the production authority mechanism. Teardown releases it reliably. No environment-variable bypass, unrestricted test token, or production authority-disable flag is permitted.
+- The internal module must have one-way dependencies and no ordinary public API that lets callers mint arbitrary writer capabilities.
+
+## Excluded scope
+
+- No production implementation, data migration, receipt-retention redesign, network-filesystem claim, multi-instance support, hostile same-user filesystem defense, or destructive restore scenario.
+- External actors that bypass the cooperative writer protocol and crash/process interruption are not made impossible by the in-process check; handling of ambiguous post-publication state must remain explicit.
 
 ## Verification status
 
-Design-only analysis was based on current `main` `dad6d80e608f33cfea4598352938695884ff93d2` and the accepted EXP-02 synthetic reproduction. No product source or tests were changed or run for this design artifact. Implementation acceptance tests above are requirements, not completed evidence.
+Design-only analysis was based on current source target `dad6d80e608f33cfea4598352938695884ff93d2` and the accepted EXP-02 synthetic reproduction. R54 choices and the persistent-side-effect gate are design amendments; no product source or tests were changed or run for this design artifact. Implementation acceptance tests above are requirements, not completed evidence.
