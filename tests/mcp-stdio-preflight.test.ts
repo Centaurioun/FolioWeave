@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -638,3 +638,164 @@ test('stdio MCP initialization fails closed on an uninitialized workspace withou
   assert.deepEqual(readFileSync(orphan), before);
   assert.equal(existsSync(path.join(orphanRoot, 'workspace-v1.json')), false);
 });
+
+function snapshotSourceBytesInventory(blobsDir: string): {
+  entries: Array<{ name: string; size: number; sha256: string }>;
+  totalBytes: number;
+} {
+  const names = readdirSync(blobsDir).sort();
+  const entries = names.map((name) => {
+    const fullPath = path.join(blobsDir, name);
+    const bytes = readFileSync(fullPath);
+    return {
+      name,
+      size: bytes.byteLength,
+      sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+    };
+  });
+  const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+  return { entries, totalBytes };
+}
+
+test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails closed without creating directories, seeding files, or repairing permissions', async (t) => {
+  const freshDataDir = makeTempDir(t, 'folioweave-mcp-r2-fresh-');
+  let transportCreated = false;
+  await assert.rejects(
+    () => startStdioMcpServer({
+      env: { [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1', FOLIOWEAVE_DATA_DIR: freshDataDir },
+      createTransport: () => {
+        transportCreated = true;
+        return InMemoryTransport.createLinkedPair()[1];
+      },
+    }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED' && error.source === 'env',
+  );
+  assert.equal(transportCreated, false);
+  assert.deepEqual(readdirSync(freshDataDir), []);
+  assert.equal(existsSync(path.join(freshDataDir, 'projects-v1')), false);
+
+  // Subprocess against the same fresh empty directory must also fail closed without mutating disk
+  const subprocessResult = runStdioSubprocess({
+    HOME: freshDataDir,
+    [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1',
+    FOLIOWEAVE_DATA_DIR: freshDataDir,
+  });
+  assert.notEqual(subprocessResult.status, 0);
+  assert.equal(subprocessResult.stdout, '');
+  const payload = parseStderrError(subprocessResult.stderr);
+  assert.equal(payload.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+  assert.equal(payload.code, 'WORKSPACE_NOT_INITIALIZED');
+  assert.deepEqual(readdirSync(freshDataDir), []);
+
+  // Partial workspace: projects-v1 exists without source-bytes or workspace-v1.json
+  const partialNoBlobsDir = makeTempDir(t, 'folioweave-mcp-r2-partial1-');
+  mkdirSync(path.join(partialNoBlobsDir, 'projects-v1'), { mode: 0o700 });
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1', FOLIOWEAVE_DATA_DIR: partialNoBlobsDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED',
+  );
+  assert.deepEqual(readdirSync(path.join(partialNoBlobsDir, 'projects-v1')), []);
+
+  // Partial workspace: projects-v1 and source-bytes exist without workspace-v1.json
+  const partialNoManifestDir = makeTempDir(t, 'folioweave-mcp-r2-partial2-');
+  mkdirSync(path.join(partialNoManifestDir, 'projects-v1', 'source-bytes'), { recursive: true, mode: 0o700 });
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1', FOLIOWEAVE_DATA_DIR: partialNoManifestDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED',
+  );
+  assert.deepEqual(readdirSync(path.join(partialNoManifestDir, 'projects-v1', 'source-bytes')), []);
+  assert.equal(existsSync(path.join(partialNoManifestDir, 'projects-v1', 'workspace-v1.json')), false);
+
+  // Loose permissions (0o755) on projects-v1 must fail closed without chmod permission repair
+  const loosePermDir = makeTempDir(t, 'folioweave-mcp-r2-loose-');
+  const looseProjectsRoot = path.join(loosePermDir, 'projects-v1');
+  const appRepo = new ProjectRepository(looseProjectsRoot);
+  await appRepo.ensureInitialized();
+  chmodSync(looseProjectsRoot, 0o755);
+  t.after(() => {
+    try { chmodSync(looseProjectsRoot, 0o700); } catch { /* ignore cleanup error */ }
+  });
+
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1', FOLIOWEAVE_DATA_DIR: loosePermDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_PERMISSIONS',
+  );
+  assert.equal(lstatSync(looseProjectsRoot).mode & 0o777, 0o755, 'MCP read-only startup must not chmod/repair directory permissions');
+});
+
+test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP leaves manifest and blob inventory/bytes unchanged and blocks writes', async (t) => {
+  const dataDir = makeTempDir(t, 'folioweave-mcp-r2-ro-');
+  const projectsRoot = path.join(dataDir, 'projects-v1');
+  const blobsDir = path.join(projectsRoot, 'source-bytes');
+  const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+
+  const appRepo = new ProjectRepository(projectsRoot);
+  await appRepo.ensureInitialized();
+  const project = appRepo.createProject({
+    name: 'R2 Immutable MCP Project',
+    publicationTitle: 'FolioWeave R2 Journal',
+  });
+  const docxBuffer = await buildSyntheticDocxBuffer('simple-article');
+  await appRepo.ingestBuffer(project.projectId, 'r2-article.docx', docxBuffer, false);
+
+  // Plant an unreferenced .blob to confirm MCP neither deletes nor mutates historical/orphan storage
+  writeFileSync(path.join(blobsDir, 'file-deadbeef.blob'), Buffer.alloc(128, 0x33), { mode: 0o600 });
+
+  const manifestBytesBefore = readFileSync(manifestPath);
+  const manifestHashBefore = crypto.createHash('sha256').update(manifestBytesBefore).digest('hex');
+  const blobsBefore = snapshotSourceBytesInventory(blobsDir);
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const started = await startStdioMcpServer({
+    env: { [LEGACY_STDIO_MCP_OPT_IN_ENV]: '1', FOLIOWEAVE_DATA_DIR: dataDir },
+    transport: serverTransport,
+  });
+  const client = new Client({ name: 'r2-readonly-client', version: '1.0.0' });
+  await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await started.server.close();
+  });
+
+  assert.equal(started.repository.isReadOnly, true);
+
+  // Existing MCP tool admission policy remains unchanged
+  const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
+  assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+  assert.equal((await client.callTool({ name: 'run_command', arguments: { command: 'pwd' } })).isError, true);
+
+  const listed = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(listed.isError, undefined);
+  const projects = JSON.parse((listed.content as Array<{ text: string }>)[0]!.text) as Array<{ projectId: string }>;
+  assert.ok(projects.some((item) => item.projectId === project.projectId));
+
+  const overview = await client.callTool({
+    name: 'get_project_overview',
+    arguments: { projectId: project.projectId },
+  });
+  assert.equal(overview.isError, undefined);
+
+  // Read-only repository rejects all direct write operations
+  assert.throws(
+    () => started.repository.createProject({ name: 'Blocked', publicationTitle: 'Blocked' }),
+    /REPOSITORY_READ_ONLY/,
+  );
+  await assert.rejects(
+    () => started.repository.ingestBuffer(project.projectId, 'blocked.docx', docxBuffer, false),
+    /REPOSITORY_READ_ONLY/,
+  );
+  const existingPlan = started.repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  assert.throws(
+    () => started.repository.saveIssuePlan({ ...existingPlan, version: existingPlan.version + 1 }),
+    /REPOSITORY_READ_ONLY/,
+  );
+
+  // Manifest and blob inventory/bytes are completely unchanged
+  const manifestBytesAfter = readFileSync(manifestPath);
+  const manifestHashAfter = crypto.createHash('sha256').update(manifestBytesAfter).digest('hex');
+  const blobsAfter = snapshotSourceBytesInventory(blobsDir);
+  assert.equal(manifestHashAfter, manifestHashBefore);
+  assert.equal(manifestBytesAfter.byteLength, manifestBytesBefore.byteLength);
+  assert.deepEqual(blobsAfter, blobsBefore);
+});
+

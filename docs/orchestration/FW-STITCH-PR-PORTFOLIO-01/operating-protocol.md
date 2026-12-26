@@ -158,3 +158,27 @@ Refresh full paginated all-state PR inventory at each consolidated checkpoint. R
 R32 resolves the R15/R19/R20/R27–R30 chronology: `FW-STITCH-BLOCKER-001` is resolved and the authenticated GitHub CLI is the canonical executor. Routine qualified integrations resume under standing authority; no further Owner action is required for the executor. Keep the historical #226 merge-method question separate from executor authority. Repository settings allow squash, branch protection was absent, no rulesets were returned, and no mandatory merge-method clause was found in the searched repository instructions or campaign records. Until the preferred method is clarified, use the previously qualified standard merge-commit command for future integrations. Do not revert, reset, rewrite history, or create a compensating merge for #226 based only on the method question.
 
 For each checkpoint, maintain a compact effective-authority register with the current rule, governing ruling, superseded status, scope, restrictions, and escalation trigger. Historical rulings remain immutable evidence; a later explicit ruling may change their effective status. Do not create a competing authority hierarchy.
+
+## Forward operating amendment — FW-STITCH-R41 (2026-12-26)
+
+R41 explicitly authorizes bounded independent-agent delegation and supersedes the prior restriction on delegation absent later authorization. Codex remains accountable; give each agent a bounded role and exclusive file/worktree ownership. Independent critics must not modify the candidate. Agents cannot expand campaign authority, merge candidates, alter repository protections, access private user data, or perform protected native, production, provisioning, restore, or approval operations. Keep the canonical integration executor serialized.
+
+For #236, distinguish same-origin request-context checks from authentication and project authorization. The current API is documented as a private local single-user development surface and has no caller principal or project ACL. Do not introduce an authentication system or claim tenant isolation in this download patch. Require route-level request-context precedence, rejected-file denial, constrained inline content, filename/header safety, conservative attachment MIME behavior, and supported-browser-path evidence. Record the missing principal/project authorization as a residual, and reopen the scope decision if supported deployment documentation no longer describes a single-user local trust domain.
+
+After a second unsuccessful refinement, reassess whether to narrow, change architecture, implement directly, consolidate, defer, or reject. Further refinement needs a bounded expected benefit and acceptance criteria. For experiments, preserve initial checkpoints and advance by forward commits; label synthetic observations as such and do not infer product bounds or production architecture choices from them.
+
+
+### FW-STITCH-R42 forward operating amendment — candidate branches and integration
+
+Candidate branch updates and canonical integrations are distinct operations. For a candidate update, record the exact predecessor head and resulting remote head, use only a legitimately authorized existing mechanism, and disallow force updates. Do not claim atomic compare-and-swap unless the mechanism's contract proves it. For integration, use the serialized authenticated CLI lane, exact candidate and target pins, expected merge-tree scope checks, and post-merge parent/tree verification. A branch-update workaround does not authorize changing token scopes, branch protections, repository settings, or the integration executor.
+
+At each consolidated checkpoint, refresh the all-state PR portfolio with a complete paginated or sufficiently high-limit query and record actor classification using the observed author identities. Candidate CI on an old base is historical evidence, not current-target qualification. Merge overlapping PRs by contribution and contract identity; retain unique value through a focused successor when broad changes are redundant or regress current behavior.
+
+### FW-STITCH-R42 orchestration observation baseline (2026-12-26T11:28Z–12:04Z)
+
+- Portfolio discovery: one new PR (#237) entered the observed inventory; all-state count increased from 235 to 236.
+- Integration throughput: four standard merge commits (#236, #170, #121, #237) landed in 36 minutes. Exact-head candidate CI passed for each. Post-merge CI passed for #236, #170, and #121; #237 remained in progress at the observation boundary.
+- Regression interception: #236 had two pre-merge CI failures (TypeScript callback annotations and Chromium setup order); both were corrected before integration. #171's current candidate failed one approval test and remains unaccepted.
+- Refinement turnaround, avoided duplicate verification, and time-to-technical-acceptance have no comparable baseline in this interval. No Stitch refinement was submitted during this observation window.
+
+These are observed counts for one short campaign window, not evidence of improvement. Continue recording the same measures at later checkpoints before making trend claims.
