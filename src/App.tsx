@@ -63,6 +63,7 @@ export default function App() {
     designerSelection,
     setDesignerSelection,
     aiProposals,
+    aiJobsByArticleId,
     isBusy,
     statusBanner,
     clearStatusBanner,
@@ -86,6 +87,7 @@ export default function App() {
     handleValidateOperation,
     openDesignerSelection,
     handleRequestAISuggestion,
+    handleCancelAISuggestion,
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
@@ -570,7 +572,9 @@ export default function App() {
               onUploadDocx={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               onRequestAISuggestion={handleRequestAISuggestion}
+              onCancelAISuggestion={handleCancelAISuggestion}
               aiProposalsByArticleId={aiProposals}
+              aiJobsByArticleId={aiJobsByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
@@ -604,6 +608,9 @@ export default function App() {
               onSelectPdfFile={setSelectedPdfFileId}
               onValidateOperation={handleValidateOperation}
               onRequestAISuggestion={handleRequestAISuggestion}
+              onCancelAISuggestion={handleCancelAISuggestion}
+              aiProposalsByArticleId={aiProposals}
+              aiJobsByArticleId={aiJobsByArticleId}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}

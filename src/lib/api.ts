@@ -1,5 +1,7 @@
 import {
   AIArticleProposal,
+  AISuggestionJob,
+  AISuggestionJobMode,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
@@ -309,25 +311,76 @@ export const api = {
     return fetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  suggestArticleWithAI(payload: {
-    projectId: string;
-    articleId: string;
-    grant: string;
-  }): Promise<{ proposal: AIArticleProposal }> {
+  suggestArticleWithAI(
+    payload: {
+      projectId: string;
+      articleId: string;
+      grant: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ proposal: AIArticleProposal }> {
     return fetch('/api/ai/suggest-article', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
   },
 
-  async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await fetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
+  createAISuggestionJob(
+    payload: {
+      projectId: string;
+      articleId: string;
+      mode: AISuggestionJobMode;
+      grant?: string;
+      allowFallback?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ job: AISuggestionJob }> {
+    return fetch('/api/ai/suggestion-jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }).then((r) => handleJson<{ job: AISuggestionJob }>(r));
+  },
+
+  getAISuggestionJob(
+    jobId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<{ job: AISuggestionJob }> {
+    const query = new URLSearchParams({ projectId });
+    return fetch(`/api/ai/suggestion-jobs/${encodeURIComponent(jobId)}?${query}`, {
+      signal,
+    }).then((r) => handleJson<{ job: AISuggestionJob }>(r));
+  },
+
+  cancelAISuggestionJob(
+    jobId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<{ job: AISuggestionJob; cancelled: boolean }> {
+    return fetch(`/api/ai/suggestion-jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId }),
+      signal,
+    }).then((r) => handleJson<{ job: AISuggestionJob; cancelled: boolean }>(r));
+  },
+
+  async consentToAISuggestion(
+    payload: { projectId: string; articleId: string },
+    signal?: AbortSignal,
+  ): Promise<{ grant: string; expiresInMs: number }> {
+    const disclosure = await fetch('/api/ai/disclosure', { signal }).then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
     const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
     if (!approved) throw new Error('AI_CONSENT_CANCELLED');
     return fetch('/api/ai/consent', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
+      signal,
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
   },
 };

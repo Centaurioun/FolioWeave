@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import {
   AIArticleProposal,
+  AISuggestionJob,
+  AISuggestionJobMode,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 
@@ -18,8 +20,10 @@ interface ManuscriptLibraryViewProps {
   onSelectArticle: (articleId: string) => void;
   onUploadDocx: (file: File) => Promise<void>;
   onLoadFixture: (fixtureKey: string) => Promise<void>;
-  onRequestAISuggestion: (articleId: string) => Promise<void>;
+  onRequestAISuggestion: (articleId: string, mode?: AISuggestionJobMode) => Promise<void>;
+  onCancelAISuggestion?: (articleId: string) => Promise<void>;
   aiProposalsByArticleId: Record<string, AIArticleProposal>;
+  aiJobsByArticleId?: Record<string, AISuggestionJob>;
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
@@ -32,7 +36,9 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   onUploadDocx,
   onLoadFixture,
   onRequestAISuggestion,
+  onCancelAISuggestion,
   aiProposalsByArticleId,
+  aiJobsByArticleId = {},
   aiAvailable,
   aiNotice,
   isBusy,
@@ -62,6 +68,14 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   const currentProposal = currentArticle
     ? aiProposalsByArticleId[currentArticle.articleId]
     : undefined;
+  const currentJob = currentArticle
+    ? aiJobsByArticleId[currentArticle.articleId]
+    : undefined;
+  const isSuggestionRunning = currentJob?.state === 'queued' || currentJob?.state === 'running';
+  const isNoMatchProposal = Boolean(
+    currentProposal &&
+    (currentProposal.matchStatus === 'no-match' || currentProposal.recommendedArchetypeIds.length === 0)
+  );
 
   return (
     <div className="space-y-8">
@@ -199,36 +213,141 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                   </p>
                 </div>
 
-                {/* Opt-in AI Suggestion Action */}
+                {/* Opt-in AI / Offline Deterministic Suggestion Action */}
                 <div className="flex flex-col items-end gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onRequestAISuggestion(currentArticle.articleId)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
-                    <span>Gemini ile Arketip Öner (İsteğe Bağlı)</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={isSuggestionRunning}
+                      onClick={() => void onRequestAISuggestion(currentArticle.articleId, aiAvailable ? 'gemini' : 'offline')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
+                      <span>
+                        {isSuggestionRunning
+                          ? 'Öneri İşi Çalışıyor...'
+                          : aiAvailable
+                            ? 'Gemini ile Arketip Öner (İsteğe Bağlı)'
+                            : 'Yerel Deterministik Öneri Al (Çevrimdışı)'}
+                      </span>
+                    </button>
+                    {isSuggestionRunning && onCancelAISuggestion && (
+                      <button
+                        type="button"
+                        onClick={() => void onCancelAISuggestion(currentArticle.articleId)}
+                        className="inline-flex items-center px-3 py-2 text-xs font-medium text-[#9A3412] bg-white border border-[#D6CEBE] hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        İptal Et
+                      </button>
+                    )}
+                  </div>
                   <span className="text-[11px] text-[#625C56] max-w-xs text-right">
-                    {aiAvailable ? 'Sunucu anahtarı hazır' : 'GEMINI_API_KEY gerekli — deterministik mod aktif'}
+                    {aiAvailable
+                      ? 'Sunucu anahtarı hazır (iptal edilebilir iş)'
+                      : 'GEMINI_API_KEY tanımlı değil — yerel deterministik öneri (deterministic-offline) hazır'}
                   </span>
                 </div>
               </div>
 
-              {/* AI Proposal Box if requested */}
-              {currentProposal && (
-                <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
-                    <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
-                    <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
+              {/* Non-blocking Job Stage Indicator */}
+              {currentJob && (isSuggestionRunning || currentJob.state === 'cancelled' || currentJob.state === 'failed') && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="p-3.5 bg-white border border-[#D6CEBE] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-mono text-[#1C1917]">
+                      <strong>ÖNERİ İŞİ:</strong> {currentJob.state} · aşama: {currentJob.stage}
+                    </div>
+                    <p className="text-[#57534E]">
+                      {isSuggestionRunning
+                        ? 'Öneri arka planda çalışıyor; diğer çalışma alanı işlemlerine devam edebilirsiniz.'
+                        : currentJob.state === 'cancelled'
+                          ? 'İstek kullanıcı tarafından iptal edildi. İsterseniz yerel deterministik öneri çalıştırabilirsiniz.'
+                          : 'Sağlayıcı yanıtı alınamadı. Yeniden deneyebilir veya yerel deterministik öneriye geçebilirsiniz.'}
+                    </p>
                   </div>
-                  <p className="text-[#292524]">{currentProposal.rationale}</p>
-                  <div className="font-mono text-[#57534E]">
-                    Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
-                    <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isSuggestionRunning && onCancelAISuggestion && (
+                      <button
+                        type="button"
+                        onClick={() => void onCancelAISuggestion(currentArticle.articleId)}
+                        className="px-3 py-1.5 text-xs font-medium text-[#9A3412] border border-[#D6CEBE] bg-[#FBF9F5] hover:bg-[#F3EFE6] rounded"
+                      >
+                        İşi İptal Et
+                      </button>
+                    )}
+                    {!isSuggestionRunning && (
+                      <button
+                        type="button"
+                        onClick={() => void onRequestAISuggestion(currentArticle.articleId, 'offline')}
+                        className="px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded"
+                      >
+                        Yerel Deterministik Öneri Al
+                      </button>
+                    )}
                   </div>
                 </div>
+              )}
+
+              {/* AI / Deterministic Proposal or Neutral No-Match Uncertainty Card */}
+              {currentProposal && (
+                isNoMatchProposal ? (
+                  <div
+                    role="status"
+                    className="p-4 bg-[#FBF9F5] border border-[#D6CEBE] rounded-md space-y-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-[#1C1917]">
+                      <strong>ARKETİP EŞLEŞMESİ BELİRSİZ (no-match — Tasarımcı İncelemesi Gerekir)</strong>
+                      <span className="px-2 py-0.5 rounded bg-[#EBE6DF] text-[#44403C]">
+                        Kaynak: {currentProposal.source ?? 'gemini'}
+                      </span>
+                    </div>
+                    <p className="text-[#44403C]">{currentProposal.rationale}</p>
+                    {currentProposal.unknowns.length > 0 && (
+                      <div className="font-mono text-[11px] text-[#625C56]">
+                        Belirsizlikler: {currentProposal.unknowns.join(', ')}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <span className="text-[#57534E]">
+                        İlk şablon sessizce seçilmedi. Adayı manuel olarak değerlendirin:
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isSuggestionRunning}
+                        onClick={() => void onRequestAISuggestion(currentArticle.articleId, 'offline')}
+                        className="px-3 py-1 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded"
+                      >
+                        Yerel Deterministik Adayları İncele
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-[#1C1917]">
+                      <strong>
+                        {currentProposal.source === 'deterministic-offline'
+                          ? 'YEREL DETERMİNİSTİK ÖNERİ (deterministic-offline · Onay Bekliyor)'
+                          : 'GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)'}
+                      </strong>
+                      <span>
+                        Kaynak: {currentProposal.source ?? 'gemini'} · Güven: {(currentProposal.confidence * 100).toFixed(0)}%
+                      </span>
+                    </div>
+                    <p className="text-[#292524]">{currentProposal.rationale}</p>
+                    <div className="font-mono text-[#57534E]">
+                      Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
+                      <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
+                    </div>
+                    {currentJob?.fallbackReason && (
+                      <div className="font-mono text-[11px] text-[#625C56]">
+                        Yedekleme nedeni: {currentJob.fallbackReason}
+                      </div>
+                    )}
+                  </div>
+                )
               )}
 
               {/* Loss Accounting Strip */}
