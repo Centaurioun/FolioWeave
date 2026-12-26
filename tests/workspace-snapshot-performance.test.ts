@@ -185,7 +185,9 @@ test('ProjectRepository secondary indexes, revision counter, and archetype cache
     const docxBytes = await buildSyntheticDocxBuffer('simple-article');
     const pdfBytes = buildSampleSourceProofPdfBuffer();
 
-    const ingestedIdml = await repo.ingestBuffer(p1.projectId, 'layout.idml', idmlBytes, false);
+    // Pass isSampleData=true so ingestBuffer skips persisted Design DNA auto-extraction
+    // and exercises the fallback derivedArchetypesCache memoization and rollback path.
+    const ingestedIdml = await repo.ingestBuffer(p1.projectId, 'layout.idml', idmlBytes, true);
     const ingestedDocx = await repo.ingestBuffer(p1.projectId, 'article.docx', docxBytes, false);
     await repo.ingestBuffer(p2.projectId, 'proof.pdf', pdfBytes, false);
 
