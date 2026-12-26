@@ -342,7 +342,7 @@ export async function startStdioMcpServer(
   }
 
   try {
-    const repository = new ProjectRepository(preflight.projectsRoot);
+    const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
     try {
       await repository.loadReadOnly();
     } catch (error) {
