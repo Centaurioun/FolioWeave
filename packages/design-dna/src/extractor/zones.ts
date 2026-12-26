@@ -1,10 +1,14 @@
-import { IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import { IdmlTextFrameRecord, normalizeStyleName } from '../../../contracts/src/index.ts';
 import { ExtractedPageGeometry, ExtractedTitlePlacementZones } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 const empty=(availability:ExtractedTitlePlacementZones['availability']):ExtractedTitlePlacementZones=>({hasTitle:false,availability,titleFrameId:null,pageId:null,verticalZone:null,horizontalZone:null,normalizedCentroid:null,normalizedBounds:null});
 export function extractTitlePlacementZones(textFrames:IdmlTextFrameRecord[],pages:ExtractedPageGeometry[]):ExtractedTitlePlacementZones{
  if(!pages.length||pages.some(p=>!p.pageBounds))return empty('unknown');
- const candidates=textFrames.filter(f=>f.isVisible&&f.spreadType==='document-spread'&&/title|headline|baslik/i.test(f.objectStyle??''));
+ const candidates=textFrames.filter(f=>{
+  if(!f.isVisible||f.spreadType!=='document-spread')return false;
+  const style=normalizeStyleName(f.objectStyle);
+  return /(?:title|headline|baslik)/.test(style)&&!/(?:subtitle|alt baslik|ara baslik)/.test(style);
+ });
  if(candidates.length===0)return empty('no-candidate');
  if(candidates.length!==1)return empty('unknown');
  const frame=candidates[0],b=usableFrameBounds(frame),page=resolveFramePage(frame,pages);

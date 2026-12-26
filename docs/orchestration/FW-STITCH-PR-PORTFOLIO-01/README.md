@@ -8,13 +8,13 @@ This directory is the durable campaign record for portfolio discovery, candidate
 
 ## Current authority and boundaries
 
-Under Owner directive FW-STITCH-R15 (FW-STITCH-EXCHANGE-0026), delegated Co-Owner authority is active for routine in-scope investigation, qualification, documentation, and candidate decisions. This campaign delegation does not reactivate the historical product-delivery controller, which remains suspended; resuming that controller requires a separate recorded Owner ruling. Security, persistence, concurrency, authority, and architecture changes require evidence proportional to their risk and a separate acceptance gate. Protected native InDesign execution, production mutation, real approval issuance or replay, and destructive operations against user data remain outside this campaign's authority.
+Under Owner directive FW-STITCH-R15 (FW-STITCH-EXCHANGE-0026), as explicitly amended by FW-STITCH-R41 (FW-STITCH-EXCHANGE-0068) and FW-STITCH-R42 (FW-STITCH-EXCHANGE-0070), delegated Co-Owner authority is active for routine in-scope investigation, qualification, documentation, candidate decisions, and bounded independent-agent work. Codex remains accountable for delegated work; agents cannot expand authority or execute protected operations. This campaign delegation does not reactivate the historical product-delivery controller, which remains suspended; resuming that controller requires a separate recorded Owner ruling. Security, persistence, concurrency, authority, and architecture changes require evidence proportional to their risk and a separate acceptance gate. Protected native InDesign execution, production mutation, real approval issuance or replay, and destructive operations against user data remain outside this campaign's authority.
 
 The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 records remain governing historical authority and evidence; this campaign makes no change to them. If this handoff conflicts with those records, the repository instructions and applicable historical ruling control until a specific superseding authority decision is recorded.
 
 Candidate acceptance is separate from integration. Integration uses the authenticated GitHub CLI, exact-head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. FW-STITCH-R32 definitively reconciles the R15-era blocker with R19/R20 and later R27–R30 reaffirmations: `FW-STITCH-BLOCKER-001 = RESOLVED — AUTHENTICATED_GITHUB_CLI_QUALIFIED`. R38 reaffirmed this effective state after the #184 and #232 integrations; the historical connector 403 does not supersede the separately qualified CLI. Routine qualified integrations remain delegated under their technical gates. The #226 squash-method question is tracked separately; future integrations should use the previously qualified standard merge-commit procedure while that preference is clarified.
 
-The `Current authority and boundaries` section in this README is the stable operational authority summary. Its dated evidence and supersession history are maintained in [the qualification register](qualification-register.md); the portfolio ledger carries the latest inventory and candidate dispositions. PR #185 is an earlier historical governance checkpoint. PR #229 consolidated the R32 authority reconciliation and is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with verified tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; its exact-head CI `51920251603` and post-merge CI `51920807341` passed. Neither PR number is itself the current authority source.
+The `Current authority and boundaries` section in this README is the stable operational authority summary, now amended by R42. Its dated evidence and supersession history are maintained in [the qualification register](qualification-register.md); the portfolio ledger carries the latest inventory and candidate dispositions. PR #185 is an earlier historical governance checkpoint. PR #229 consolidated the R32 authority reconciliation and is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with verified tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; its exact-head CI `51920251603` and post-merge CI `51920807341` passed. Neither PR number is itself the current authority source.
 
 ## Canonical records
 
@@ -22,7 +22,7 @@ The `Current authority and boundaries` section in this README is the stable oper
 - [Operating protocol](operating-protocol.md): risk-adaptive workflow, evidence reuse rules, and communication checkpoints.
 - [Qualification and residual register](qualification-register.md): exact identities, evidence, limitations, and unresolved risks.
 
-Authority provenance: Owner directive `FW-STITCH-R15` / `FW-STITCH-EXCHANGE-0026`, restore and governance review `FW-STITCH-R18` / `FW-STITCH-EXCHANGE-0032`, CLI integration authorization `FW-STITCH-R19` / `FW-STITCH-EXCHANGE-0033`, and current `FW-STITCH-R25` / `FW-STITCH-EXCHANGE-0038` in the [authorized FolioWeave campaign conversation](https://chatgpt.com/g/g-p-6b1696ea49ac819181dbb531720c1528-folioweave/c/6b2dc095-4758-83ed-8242-76a33d663fef). The R22–R24 repository-backed checkpoints are reconciled in the dated amendments below. These records are authority inputs; this repository ledger is evidence and a handoff, not an independent source of Owner authority.
+Authority provenance: Owner directive `FW-STITCH-R15` / `FW-STITCH-EXCHANGE-0026`, restore and governance review `FW-STITCH-R18` / `FW-STITCH-EXCHANGE-0032`, CLI integration authorization `FW-STITCH-R19` / `FW-STITCH-EXCHANGE-0033`, later dated amendments, and current `FW-STITCH-R42` / `FW-STITCH-EXCHANGE-0070` in the [authorized FolioWeave campaign conversation](https://chatgpt.com/g/g-p-6b1696ea49ac819181dbb531720c1528-folioweave/c/6b2dc095-4758-83ed-8242-76a33d663fef). These records are authority inputs; this repository ledger is evidence and a handoff, not an independent source of Owner authority.
 
 ## Current checkpoint
 
@@ -142,9 +142,9 @@ The complete live all-state inventory is 227 PRs: 131 open, 93 merged, 3 closed,
 
 The documentation successor is isolated on `codex/fw-stitch-r15-adaptive-governance-01` from the verified #226 merge. It extends these existing canonical records rather than creating competing ledgers. This checkpoint does not claim that its files, commit, or PR are persistent until that PR is pushed and verified.
 
-### Effective authority register — FW-STITCH-R32
+### Historical effective authority register — FW-STITCH-R32, amended by R41
 
-R32 is the current effective-authority ruling. It resolves the historical chronology without rewriting any dated record.
+R32 resolved the historical chronology at that checkpoint without rewriting earlier dated records. R41 is the current amendment and explicitly authorizes bounded independent-agent work.
 
 | Authority dimension | Effective status | Governing ruling and limits |
 | --- | --- | --- |
@@ -160,4 +160,82 @@ R32 accepts #226 as `INTEGRATED_VERIFIED — BOUNDED QUALIFICATION`. The reporte
 
 **Merge-method observation for #226:** live repository settings report `allow_merge_commit=true`, `allow_squash_merge=true`, and `allow_rebase_merge=true`; `main` branch protection returned 404 and the repository rulesets query returned an empty list. The root `AGENTS.md` and searched campaign governance records contained no mandatory merge-method rule. No applicable policy requiring merge commits was found, and repository settings allowed squash. R32 still directs the previously qualified standard merge-commit procedure for future integrations until the preferred-method question is clarified. Treat #226's squash as a separate procedural observation, not a content-tree defect or an implied policy violation.
 
-Current governance continuation: draft PR #229. It must complete exact-head CI, independent review, and current-target/tree checks before integration.
+At the R32 checkpoint, governance continuation PR #229 was a draft. That status was later superseded: #229 is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; exact-head CI `51920251603` and post-merge CI `51920807341` passed.
+
+## Current checkpoint amendment — FW-STITCH-R41 (2026-12-26T11:08Z)
+
+Live `main` is `a6b6aa4970cf26b332ded1a9d83ddc47b7a5762e`. Exact portfolio receipts reconcile #235 at merge `b8d598ba473178f6e405317556c2711fd280cb09` (head `4136cc612f8e5e05f68e8187078289b65cd82928`, tree `5c9e8a17e2b809d8bd1b46a5e73ae281c9c89f47`, CI `51933471953` success) and #234 at merge `a6b6aa4970cf26b332ded1a9d83ddc47b7a5762e` (head `4e150d3815dada77a76fe11e7af7d102f281a35f`, actual integration target and first parent `b8d598ba473178f6e405317556c2711fd280cb09`, second parent the exact head, expected/actual tree `634a115b679ab6e8d36b3b54df5b0745ac4498a2`, CI `51934424072` success). The PR base was `e22f10b30695012507dafe95874fc114783be86f`; it is distinct from the actual integration target after #235. The complete all-state query at 2026-12-26T11:08Z returned 235 PRs: 125 open, 101 merged, 9 closed, 26 drafts, 93 open Stitch-authored and 32 other open. This is a dated observation.
+
+At the R41 observation, #236 remained unintegrated pending exact-head CI and tree checks, and SRA-EXP-03 still needed a final bounded experiment. Those statuses are superseded by the dated R42 amendment below.
+
+| Current authority dimension | Status | Effective rule |
+| --- | --- | --- |
+| Adaptive campaign governance | ACTIVE | R15, explicitly amended through R42; historical product-delivery controller remains suspended. |
+| Authenticated GitHub CLI | AUTHORIZED — SERIALIZED | R19/R20/R32 and later receipts; integration remains subject to exact-head, target, tree, CI, review, and post-merge gates. |
+| Candidate branch updates | AUTHORIZED WITH EXISTING PERMISSIONS | R42 permits ordinary non-force candidate updates through legitimate authenticated mechanisms; no credential scope, branch protection, or security-setting change. |
+| Independent agents | DELEGATED — BOUNDED | Codex remains accountable; critics are read-only; writers have exclusive ownership. No protected operation or authority expansion. |
+| #236 local single-user scope | ACCEPTED FOR QUALIFICATION | Same-origin checks are not authentication or per-project ACLs; record `FW-SECURITY-RESIDUAL-001`. |
+| Native/protected operations | NOT AUTHORIZED BY CAMPAIGN | Native InDesign execution, live MCP, real approval authority, provisioning, and destructive user-data operations remain protected. |
+
+
+## Current portfolio state — FW-STITCH-R42 (2026-12-26T11:38Z)
+
+Current `main` is `f6ae3eaebd39f5a7b4d658b87be47e0567eb11af`. The latest complete all-state PR query returned 235 total, 124 open, 102 merged, 9 closed, 25 open drafts; open authors were 93 `app/google-labs-stitch` and 31 `Centaurioun`. See the [R42 portfolio amendment](portfolio-ledger.md#forward-portfolio-amendment--fw-stitch-r42-2026-12-26t1138z) and [qualification register](qualification-register.md) for current dispositions and exact evidence.
+
+
+## Forward current-state amendment — FW-STITCH-R42 (2026-12-26T11:43Z)
+
+`main` is `a6f298bf542cc3ef08a7ab4844d33bbb37fd4a10`. PR #170 is integrated and its post-merge CI passed; #121 has a new exact head on current main and remains under review. The full portfolio snapshot and receipts are in the [R42 execution amendment](portfolio-ledger.md#fw-stitch-r42-execution-amendment-2026-12-26t1143z).
+
+
+## Forward current-state amendment — FW-STITCH-R42 (2026-12-26T11:49Z)
+
+`main` is `e9d29ec7e9e9b9f43949d31c536942fe05bb9d58`. #170 is fully verified integrated; #121 is integrated with post-merge CI still running. The latest complete portfolio counts are 235 total, 122 open, 104 merged, 9 closed, and 25 open drafts. See the [latest execution amendment](portfolio-ledger.md#fw-stitch-r42-execution-amendment-2026-12-26t1149z).
+
+
+### FW-STITCH-R42 integration completion (2026-12-26T11:55Z)
+
+#121 post-merge CI `51943419694` passed on current `main` `e9d29ec7e9e9b9f43949d31c536942fe05bb9d58`. Both #170 and #121 are now `INTEGRATED_VERIFIED`; see their dated exact-head, parent, and tree receipts in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md).
+
+
+## Forward current-state amendment — FW-STITCH-R42 (2026-12-26T11:59Z)
+
+Current `main` is `e9d29ec7e9e9b9f43949d31c536942fe05bb9d58`; #121 post-merge CI passed. Focused HMAC successor draft #237 is open at `3516eb504873a455c072627abfad6faf2b0ab7e8` with hosted CI in progress. The current portfolio snapshot is 236 total PRs: 123 open, 104 merged, 9 closed, 26 open drafts, with 91 open Stitch and 32 other. See the [latest R42 portfolio amendment](portfolio-ledger.md).
+
+
+## FW-STITCH-R42 risk and dependency update (2026-12-26T12:03Z)
+
+#119 is blocked by a current-main `server.ts` conflict and would drop #121 preflight files if merged as-is. #171 is stale, 39 paths wide, and its latest hosted CI failed; its merge candidate also removes #121 preflight and changes #236 download handling. #184's backup-integrity integration and post-merge CI are verified, with the same-account mutation window retained as a residual. Exact evidence and safe next gates are in the [R42 portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md).
+
+
+## Current integration update — FW-STITCH-R42 (2026-12-26T12:04Z)
+
+#237 is merged with exact tree verified; its post-merge CI is still in progress. #171 remains unaccepted after a current-head review found a failing approval test and deletion of #121 preflight files. Current `main` is `28ec74081be9644ca8a83d783701ba05d7688c33`. The latest inventory is 236 total PRs: 122 open, 105 merged, 9 closed, and 25 open drafts. See the [latest portfolio amendment](portfolio-ledger.md).
+
+
+## FW-STITCH-R42 current state — 2026-12-26T12:09Z
+
+`main` is `28ec74081be9644ca8a83d783701ba05d7688c33`. #237 post-merge CI passed and #126 is closed as superseded. The reviewed governance batch is draft PR #238 at `a483fc877fd2a9b46ddef2ba7d9ce0bb8189c79d`; its CI remains in progress. The latest complete inventory is 237 total PRs: 122 open, 105 merged, 10 closed, 26 open drafts, 90 Stitch and 32 other open.
+
+
+## FW-STITCH-R43 current state — 2026-12-26T12:19Z
+
+Governance PR #238 is integrated at `c29881850ac59e414b9da8e1866c99095c0f6805`, with actual tree equal to expected `9324d91687bf04b40a742a4c88237224c6d4fc3f`; post-merge CI `51946434389` is running. #131's accepted-versus-merged identity discrepancy is reconciled as a procedural deviation with product-code equivalence; its earlier snapshot-ownership defect was independently corrected by verified successor #186. See the R43 amendment in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md). The latest observed inventory is 237 PRs: 121 open, 106 merged, 10 closed; 25 open drafts, 90 open Stitch and 31 other open.
+
+
+## Current checkpoint amendment — FW-STITCH-R45 (2026-12-26T13:27Z)
+
+The latest live `main` is `4c6b14c091939b73d2706c726d3e9ba87f23fa58` (tree `4c453ac5e5c8c8d24985ba8583fdf270a6862344`). The complete `gh pr list --state all --limit 500` inventory returned 239 PRs: 118 open, 110 merged, 11 closed-unmerged, and 26 open drafts. These counts include the original campaign cohort and later discoveries; they are timestamped, not a fixed portfolio boundary. #119, #153, #169 and #239 are integrated. #115 and #116 were closed as superseded after #153 post-merge CI succeeded; #128 was already closed as superseded by #169. #240 remains an open draft for synthetic EXP-02 evidence; exact head `6faceef27c8307afdf5f00f3fb130021f687b575`, hosted CI run `51952399050` passed.
+
+R45 accepts #119's bounded storage-admission integrity result and #239's integration; #131's accepted-vs-merged identity difference is recorded as procedural identity deviation with technical equivalence limited to the seven product/test paths and historical post-merge CI `NOT_OBSERVED`. EXP-02 is accepted only as a synthetic local filesystem model; production architecture remains undecided and migration unauthorized. Editorial integrity is the largest current allocation. #178 is a proposed #136 successor but cannot be merged unchanged: current-main merge-tree conflicts with #169 and a user-facing loss-report review gap remain open. See the dated ledger and qualification entries for exact evidence and limitations.
+
+
+## Current checkpoint amendment — FW-STITCH-R46 (2026-12-26T13:42Z)
+
+The #240 research-only integration is `e8dc8b3254a9c29d82496faafe472f21b10c640a`, with expected tree `6e1c369c9697b5b3b1f4519823971afef4e6c304`, exact parents `4c6b14c...` and `6faceef27c8307afdf5f00f3fb130021f687b575`, and exactly four added research files. Post-merge CI run `51955337727` completed successfully. Latest complete all-state query returned 239 total, 115 open, 111 merged, 13 closed-unmerged, 25 open drafts, 84 open `app/google-labs-stitch` PRs and 31 other open PRs.
+
+R46 accepts #153/#169 integration within structural/source-projection scope and requires a post-integration repeated-identical-paragraph identity regression. A local branch has that test; it passes 9/9 focused projection/overflow tests, but remains uncommitted because the configured 1Password SSH signer was unavailable at last attempt. The Owner has now said they will open/unlock 1Password; no signed retry has occurred yet. #119's reduced-limit result is supported by source inspection: admission and reopen use the same `maxManifestBytes` property, defaulting to the same 64 MiB constant; no full-size test is claimed. #175's revised exact head `d8c3ca9e615cba56f28557f927c0698443ef7d22` documents the current four-child QC allowlist and structural-only limitation; source comparison and exact-head hosted CI `51955710068` passed. Its documentation contribution is technically qualified, but not integrated because the established GitHub integration executor blocker remains active.
+
+## Current checkpoint amendment — FW-STITCH-R51 (2026-12-26)
+
+Current `main` is `d33890f53825a2e92938c5b576e31cd5042d415a`, tree `63b3b00bf109db5414779f023ad5b62e3edd9bb2`. After #244 integration, the complete all-state query returned 243 PRs: 111 open, 119 merged, 13 closed-unmerged, 25 open drafts, 80 open Stitch-authored, and 31 other open. These are observation-time counts. #244 is integrated and post-merge verified. #155 remains blocked on source-ingest persistence atomicity and project-bound Design DNA provenance. The writer architecture is still a conditional research recommendation; production migration is not authorized. #162/#166 remain a screened, complementary Turkish-style classification family without acceptance or integration. See the dated entries in the [qualification register](qualification-register.md) and [portfolio ledger](portfolio-ledger.md), and the [EXP-02 decision package](../../../research/sra-exp-02/DECISION-PACKAGE.md).
