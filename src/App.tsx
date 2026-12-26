@@ -53,7 +53,11 @@ export default function App() {
     selectedProjectId,
     snapshot,
     selectedFileId,
-    setSelectedFileId,
+    selectArchiveFile,
+    selectedIdmlFileId,
+    setSelectedIdmlFileId,
+    selectedPdfFileId,
+    setSelectedPdfFileId,
     selectedArticleId,
     setSelectedArticleId,
     designerSelection,
@@ -553,7 +557,7 @@ export default function App() {
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               selectedFileId={selectedFileId}
-              onSelectFile={setSelectedFileId}
+              onSelectFile={selectArchiveFile}
               onUploadFile={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               isBusy={isBusy}
@@ -605,12 +609,16 @@ export default function App() {
           )}
 
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
-          {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
+          {activeNav === 'mizanpaj-calisma-alani' && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
               projectId={selectedProjectId}
-              files={snapshot.files}
-              idmlReports={snapshot.idmlReports}
-              articles={snapshot.articles}
+              files={snapshot?.files ?? []}
+              idmlReports={snapshot?.idmlReports ?? {}}
+              articles={snapshot?.articles ?? []}
+              selectedIdmlFileId={selectedIdmlFileId}
+              onSelectIdmlFile={setSelectedIdmlFileId}
+              selectedPdfFileId={selectedPdfFileId}
+              onSelectPdfFile={setSelectedPdfFileId}
               selectedArticleId={selectedArticleId}
               onSelectArticle={setSelectedArticleId}
               onValidateOperation={handleValidateOperation}
@@ -625,7 +633,7 @@ export default function App() {
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}
-              issueCompositions={snapshot.issueCompositions}
+              issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
