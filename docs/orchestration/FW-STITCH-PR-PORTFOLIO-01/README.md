@@ -216,3 +216,8 @@ Current `main` is `e9d29ec7e9e9b9f43949d31c536942fe05bb9d58`; #121 post-merge CI
 ## FW-STITCH-R42 current state — 2026-12-26T12:09Z
 
 `main` is `28ec74081be9644ca8a83d783701ba05d7688c33`. #237 post-merge CI passed and #126 is closed as superseded. The reviewed governance batch is draft PR #238 at `a483fc877fd2a9b46ddef2ba7d9ce0bb8189c79d`; its CI remains in progress. The latest complete inventory is 237 total PRs: 122 open, 105 merged, 10 closed, 26 open drafts, 90 Stitch and 32 other open.
+
+
+## FW-STITCH-R43 current state — 2026-12-26T12:19Z
+
+Governance PR #238 is integrated at `c29881850ac59e414b9da8e1866c99095c0f6805`, with actual tree equal to expected `9324d91687bf04b40a742a4c88237224c6d4fc3f`; post-merge CI `51946434389` is running. #131's accepted-versus-merged identity discrepancy is reconciled as a procedural deviation with product-code equivalence; its earlier snapshot-ownership defect was independently corrected by verified successor #186. See the R43 amendment in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md). The latest observed inventory is 237 PRs: 121 open, 106 merged, 10 closed; 25 open drafts, 90 open Stitch and 31 other open.
