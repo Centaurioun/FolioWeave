@@ -248,3 +248,14 @@ R66 preserves the campaign scope and records #223, #225, and #224 as integrated 
 #249's signed successor `49d490ac633952e5e6971e9a5cc2cfada4ac2a22` is published to the existing PR branch and verifies with the configured SSH fingerprint. Its current-target combined tree is `13105979321705253098f519ef3736f932aa1796`. An earlier reported tree `3326f5c7f373d2994e5113c2c1b0c23c41107c76` omitted the correction because the index tree was calculated before staging; that value is superseded. Tests were run against the corresponding corrected working-tree content. Hosted run `52004424042` was in progress at the initial observation and later completed successfully on the exact candidate head. No #249 merge is authorized or claimed.
 
 The same checkpoint retains #249 independent lifecycle review PASS and local qualification (1507/1507 unit/contract, 32/32 E2E, lint and build pass, isolated EADDRINUSE cleanup check), with current-target requalification and the final integration gate as remaining requirements. The R55 scoring rubric is confirmed as 30/25/20/15/10 with minimum 8 and critical override; this is R65 authority confirmation, not recovered original R55 text, and remains distinct from R45.
+
+
+## Rolling portfolio update after FW-STITCH-R66
+
+The later live inventory is 250 total PRs (102 open, 132 merged, 16 closed-unmerged, 27 drafts, including #251, 69 open Stitch-authored and 33 other open). #113/#119/#121/#129/#154/#170/#171 are integrated; #126 is closed unmerged and superseded by #237. Exact merge and CI receipts are recorded in the portfolio ledger. Bounded review feedback is pending for #122/#141/#159/#165/#178.
+
+
+Latest main is `921e9edfc8961ad3266a6cc3816b95220028a365` after #159 merged. Its post-merge CI is pending run `52008279671`; #141's exact head and CI passed against the preceding target, but requires impact-based qualification against the new tree. Current inventory is 250 PRs: 101 open, 133 merged, 16 closed-unmerged, 27 drafts (including #251), 68 open Stitch-authored and 33 other open.
+
+
+Subsequent R66 update: #159 is now `INTEGRATED_VERIFIED` after post-merge run `52008279671` succeeded on `921e9edfc8961ad3266a6cc3816b95220028a365`. #141 was refreshed to that main at `e3df763f7733ec3fac4f9ba427d70d7f2313042d`, expected tree `b017b95781fc8b76145433525cba596b414e024c`; exact-head CI `52008782471` is pending.

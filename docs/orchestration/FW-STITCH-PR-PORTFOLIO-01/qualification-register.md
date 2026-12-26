@@ -659,3 +659,28 @@ The current repository counterexample is preserved in `research/sra-exp-02/repos
 **R55 rubric provenance.** R65 confirms weights 30/25/20/15/10, minimum 8, and critical override. The original R55 text was not recovered; this is an authority confirmation and not a claim that original wording was independently inspected. R45 remains a separate ruling.
 
 **Current candidate review findings.** #227 current head `d4435e5b821321666177e30b905425d6dbec8871` is not accepted unchanged: it loses style-group identity by mapping only by role and removes the existing composer model and regression test. #228 current head `0fa687d36ffd3668bd7ca071d186993529fd97ae` conflicts against current target and has the same style identity blocker; virtualization is a possible selective contribution. #141 head `b4ede7bef7a15bdc69b33fac98486da690b03a48` fails fidelity qualification because the safe XML parser leaves valid leading-zero numeric references literal. #165 head `0300b7f7cf3e00f54264090381632959bfc2c46d` is conditional: shared caches serve production paths but warm-hit runtime is unmeasured; custom raw ZIP writing lacks a production caller; malformed-input/ZIP feature matrix remains. #159 head `d948189c533552a1c79d903e8f7a671dbda93bda` closes reviewed source blockers, but expectedVersion can become stale during awaited IDML reinspection before read-only response; review should decide bounded correction or explicit residual acceptance. #178 head `c843e288de6a4adc3fa78b0f9effbce45720c82c` has a P1 mixed-format risk: blocks with same role/style but different direct-bold state can receive one character style. These are independent reviewer findings, not formal integration approvals.
+
+
+## FW-STITCH-R66 rolling update — current frontier (2026-12-26)
+
+The R66 priority list was reconciled against live GitHub state: #113, #119, #121, #129, #154, #170, and #171 are merged with successful post-merge runs; #126 is closed unmerged and superseded by #237, whose selected key-in-memory contribution is merged. Exact identities and run IDs are in the portfolio ledger. This closes those priority checks as inventory work; their historical residuals and evidence scope remain unchanged.
+
+A complete current all-state query reports 250 PRs: 102 open, 132 merged, 16 closed unmerged, 27 drafts (including #251), 69 open Stitch-authored, and 33 other open. Current main is still `a91063f53c291ed65c1bc20c96e3b50f3540a01a`.
+
+Exact-head bounded feedback is pending for #122/#141/#159/#165/#178, with comment identities and acceptance requirements recorded in the dated portfolio entry. These requests concern independent benchmark methodology, DOCX entity fidelity, read-only preview freshness, optional ZIP metadata parsing, and mixed-format character-style mapping. No returned revisions have been accepted or integrated at this observation. #249 exact-head CI succeeded after the initial R66 record; it remains open/draft and not integrated.
+
+
+## FW-STITCH-R66 latest returned-head and integration update (2026-12-26)
+
+#159 returned head `3d70c39eb3dd6d93f00953bfd49bc1abd94ae278` received independent source review PASS, exact-head CI `52007145498` PASS, and a clean current-target tree match `1a017d0f3ecd4c81f9f455ffe5d2ecfad091426c`. The guarded merge is `921e9edfc8961ad3266a6cc3816b95220028a365`, tree `1a017d0f3ecd4c81f9f455ffe5d2ecfad091426c`, with parents `a91063f53c291ed65c1bc20c96e3b50f3540a01a` and the candidate head. Post-merge CI `52008279671` is the remaining integration receipt and was in progress at observation. Audit-retention/no-pagination remains an explicit operational residual; no silent dropping occurs on manifest-cap failure.
+
+#141 returned head `2ce540b6c9203f7e6233c207f6ce21d349ccd149` passed exact-head CI `52007558063` and independent review closed the specific numeric-reference issue. The reported focused suite was 63/63 and full suite 1,478 passed / 3 skipped. Then #159 advanced main to `921e9edfc8961ad3266a6cc3816b95220028a365`. The current-target merge tree is conflict-free at `b017b95781fc8b76145433525cba596b414e024c`, but new-target qualification has not yet been executed; therefore #141 remains technically pending and is not accepted or integrated.
+
+The latest complete inventory is 250 total (101 open, 133 merged, 16 closed-unmerged, 27 drafts, 68 open Stitch-authored, 33 other open). It supersedes the prior R66 count; #251 is still included as an open draft.
+
+
+## FW-STITCH-R66 post-merge completion and #141 target refresh (2026-12-26)
+
+#159 post-merge run `52008279671` completed successfully on `921e9edfc8961ad3266a6cc3816b95220028a365`. This closes its final integration receipt: `INTEGRATED_VERIFIED`. The independent source review covered the returned freshness check and deterministic concurrency test without running tests; exact-head and post-merge CI both passed. Residual audit retention has no pagination or compaction policy; manifest-cap failures remain fail-closed.
+
+For #141, the independent source-only review of predecessor `2ce540b6c9203f7e6233c207f6ce21d349ccd149` found the numeric-reference blocker closed; the reviewer inspected changed code/tests and did not run tests. This was not a formal GitHub review. After main advanced to `921e9edfc8961ad3266a6cc3816b95220028a365`, the PR branch received a non-force update, producing head `e3df763f7733ec3fac4f9ba427d70d7f2313042d`, tree `b017b95781fc8b76145433525cba596b414e024c`. `git merge-tree` matched that exact tree, with no conflicts. Hosted CI `52008782471` was still pending at observation. The current combined target cannot be accepted until that exact-head run and final gate complete.
