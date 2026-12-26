@@ -82,6 +82,7 @@ export default function App() {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
@@ -590,6 +591,7 @@ export default function App() {
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
               onSavePlan={handleSaveIssuePlan}
+              onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
