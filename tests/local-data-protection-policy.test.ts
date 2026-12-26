@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 
@@ -15,9 +15,11 @@ test('local backup CLI and policy disclose that backup payloads are plaintext un
   const backup = path.join(root, 'backup');
   const { mkdir } = await import('node:fs/promises');
   await mkdir(dataRoot, { mode: 0o700 });
-  await new ProjectRepository(path.join(dataRoot, 'projects-v1')).ensureInitialized();
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseLeasedTestProjectRepository(repository);
 
   const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/local-backup.ts', 'create-application', dataRoot, backup], {
     cwd: process.cwd(), encoding: 'utf8', timeout: 30_000,
