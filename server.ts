@@ -31,7 +31,6 @@ import {
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
   ReviewedSectionTransitionSchema,
-  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -79,7 +78,8 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireLocalDataLease } from './src/server/local-backup.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -103,11 +103,14 @@ import {
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import {
+  compileArticleForComposition,
+  validateAndResolveCompiledArticle,
+} from './src/server/compiled-manuscript-composition.ts';
+import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
   type PreviewIssuePlanOptimizationOptions,
 } from './src/server/issue-plan-optimizer-preview.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
@@ -227,6 +230,8 @@ export interface AppServerOptions {
   executionAuthorityRoot?: string;
   readinessSnapshotLookup?: typeof projectRepository.getWorkspaceSnapshot;
   projectRepository?: ProjectRepository;
+  /** Explicitly construct only the documented read API; auxiliary stores stay unloaded. */
+  readOnly?: boolean;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
   /** Bound loopback port for host and discovery origin validation (defaults to 3000 in startServer). */
@@ -370,29 +375,57 @@ function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
 
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
+  if (options.readOnly === true) return createAppServerWithRepository(options, repository);
+  return withProjectWriterOperation(repository, () => createAppServerWithRepository(options, repository));
+}
+
+async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
+  const readOnly = options.readOnly === true;
+  // Several auxiliary-store load/recovery paths can create or repair files. Fail
+  // before any startup I/O unless this is the explicit project read-only mode or
+  // this exact repository was bound by a live server lease.
+  if (readOnly ? !repository.isReadOnly : !isProjectRepositoryBound(repository)) {
+    throw new Error(readOnly
+      ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
+      : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
+  }
+  if (!readOnly && !isProjectRepositoryBound(repository)) {
+    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
+  }
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const approvalHmacKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  const approvalHmacKey = readOnly ? undefined : await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+  if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
+  if (!readOnly) assertProjectRepositoryWritable(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
   });
-  await Promise.all([artifactStore.load(), jobStore.load()]);
-  await jobStore.recover();
+  if (!readOnly) {
+    await Promise.all([artifactStore.load(), jobStore.load()]);
+    assertProjectRepositoryWritable(repository);
+    await jobStore.recover();
+    assertProjectRepositoryWritable(repository);
+  }
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
   });
-  await approvalStore.load();
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
     ...(options.now ? { now: options.now } : {}),
     approvalStorePath: approvalStore.getStoragePath(),
   });
-  await claimJournal.load();
-  await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
+  if (!readOnly) {
+    await approvalStore.load();
+    assertProjectRepositoryWritable(repository);
+    await claimJournal.load();
+    assertProjectRepositoryWritable(repository);
+    await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
+    assertProjectRepositoryWritable(repository);
+  }
   const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
     now: options.now,
   });
@@ -412,7 +445,10 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
   });
-  await nativeDiscovery.load();
+  if (!readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(repository);
+  }
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
@@ -439,7 +475,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     },
     artifacts: artifactStore,
     jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles }) => {
+    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
         if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
         const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
@@ -451,25 +487,20 @@ export async function createAppServer(options: AppServerOptions = {}) {
           producerBinding: result.producerBinding,
         };
       }
-      const replacements = articles.map(({ article }, index) => {
-        const requested = request.articles[index];
-        const ledger = buildDocxFidelityLedger(article);
-        if (ledger.entries.length !== requested.blocks.length || ledger.entries.some((entry, entryIndex) =>
-          entry.classification !== 'preserved-text' || entry.sourceBlockId !== requested.blocks[entryIndex]?.sourceBlockId ||
-          entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
-          throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-        }
-        const paragraphs = ledger.entries.map((entry, entryIndex) => {
-          const segment = article.segments[entryIndex];
-          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
-            role: entry.role,
-            styleName: segment?.styleName ?? null,
-          });
-          if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
-          return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
-        });
-        return { storyId: requested.targetStoryId, paragraphs };
-      });
+      const resolvedCompiled = compiledArticles ?? await Promise.all(
+        articles.map(({ article, sourceDocxBytes }, index) =>
+          validateAndResolveCompiledArticle({
+            article,
+            sourceDocxBytes,
+            requested: request.articles[index]!,
+            capabilities: request.capabilities,
+          }),
+        ),
+      );
+      const replacements = resolvedCompiled.map((item) => ({
+        storyId: item.targetStoryId,
+        paragraphs: item.paragraphs,
+      }));
       const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
       const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
@@ -553,6 +584,19 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const app = express();
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
+  app.locals.readOnly = readOnly;
+  if (!readOnly) {
+    app.use((req, res, next) => {
+      void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
+        res.once('finish', resolve);
+        res.once('close', resolve);
+        next();
+      })).catch((error: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
+      });
+    });
+  }
   app.use((req, res, next) => {
     const normalizedPath = req.path.toLowerCase();
     if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
@@ -574,6 +618,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
     }
     return next();
   });
+  if (readOnly) {
+    const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
+      ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+      ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
+      ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
+      ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
+      ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
+      ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
+      ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
+      ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
+    ];
+    app.use((req, res, next) => {
+      if (!req.path.startsWith('/api/')) return next();
+      if (readOnlyApiRoutes.some(([method, route]) => req.method === method && route.test(req.path))) return next();
+      return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+    });
+  }
   app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
@@ -1454,6 +1515,29 @@ export async function createAppServer(options: AppServerOptions = {}) {
       return res.send(bytes);
     } catch {
       return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    }
+  });
+
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
+      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(req.params.articleId);
+      if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
+      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const compiled = await compileArticleForComposition({
+        article,
+        sourceDocxBytes: Buffer.from(sourceDocxBytes),
+      });
+      return res.json({
+        contract: compiled.contract,
+        lossReport: compiled.lossReport,
+        lossReportDigest: compiled.lossReportDigest,
+      });
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
     }
   });
 
@@ -3025,22 +3109,26 @@ export async function attachSpaFrontend(
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
-  const approvalKey = await loadNativeApprovalKey({ dataRoot });
-  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
-    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
-  }
-  const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
+  const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
+  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  let approvalKey: string | undefined;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   const cleanupTokenFile = () => {
     try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
   };
   try {
+    approvalKey = await loadNativeApprovalKey({ dataRoot });
+    if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+    }
     const port = process.env.PORT ? Number(process.env.PORT) : 3000;
     if (!Number.isInteger(port) || port < 1 || port > 65_535) {
       throw new Error(`Invalid PORT value: ${process.env.PORT}`);
     }
     const app = await createAppServer({
       dataRoot,
+      projectRepository: repository,
       port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
@@ -3068,20 +3156,31 @@ async function startServer() {
       cleanupTokenFile();
       lease.releaseSync();
     };
+    let shutdownStarted = false;
+    let shutdownKeepAlive: NodeJS.Timeout | undefined;
     const shutdown = (signal: NodeJS.Signals) => {
-      listener.close(() => {
-        void spa.close().finally(() => {
-          cleanup();
-          process.removeListener(signal, handleSignal);
-          process.kill(process.pid, signal);
-        });
+      if (shutdownStarted) return;
+      shutdownStarted = true;
+      shutdownKeepAlive = setInterval(() => {
+        console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
+      }, 30_000);
+      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
+        cleanupTokenFile();
+        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+        process.removeListener('SIGTERM', handleSignal);
+        process.removeListener('SIGINT', handleInterrupt);
+        process.kill(process.pid, signal);
+      }, (error) => {
+        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
       });
     };
     const handleSignal = () => shutdown('SIGTERM');
     const handleInterrupt = () => shutdown('SIGINT');
-    process.once('SIGTERM', handleSignal);
-    process.once('SIGINT', handleInterrupt);
-    listener.once('close', cleanup);
+    process.on('SIGTERM', handleSignal);
+    process.on('SIGINT', handleInterrupt);
+    listener.once('close', cleanupTokenFile);
     process.once('exit', cleanup);
   } catch (error) {
     cleanupTokenFile();

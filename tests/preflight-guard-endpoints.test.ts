@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { createAppServer } from '../server.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { QualityControlView } from '../src/components/DesignDnaAndQualityViews.tsx';
 
 async function buildCustomDocxBuffer(paragraphs: readonly string[]): Promise<Buffer> {
@@ -56,7 +56,8 @@ async function buildCustomDocxBuffer(paragraphs: readonly string[]): Promise<Buf
 async function makeTestServer(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-preflight-guards-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({
     name: 'Preflight Guard Test Project',
@@ -78,7 +79,7 @@ async function makeTestServer(t: test.TestContext) {
 
   const app = await createAppServer({
     projectRepository: repository,
-    dataRoot: path.join(root, 'runtime'),
+    dataRoot,
   });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
