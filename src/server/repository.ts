@@ -934,7 +934,7 @@ export class ProjectRepository {
         sha256,
         uploadedAt,
         status: report.status,
-        proofKind: 'approximate-idml-preview',
+        proofKind: 'approximate-structural-idml',
         statusMessage:
           report.findings.length > 0
             ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
