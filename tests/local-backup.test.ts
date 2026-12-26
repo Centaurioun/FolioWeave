@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -339,6 +339,110 @@ test('createLocalBackup hashes source blobs during transfer and verification and
   );
   assert.equal(mutated, true);
   await assert.rejects(lstat(path.join(tamperedBackupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('createLocalBackup fails closed on post-verification same-size mutation, inode replacement, and symlink replacement before manifest publication', async (t) => {
+  const root = await tempRoot('folioweave-backup-post-verify-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'source');
+  const repository = new ProjectRepository(sourceRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Post Verify', publicationTitle: 'Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const blobRelPath = `source-bytes/${input.file.fileId}.blob`;
+
+  // 1. Same-size mutation on phase: 'verify' for source blob
+  {
+    const backupPath = path.join(root, 'backup-verify-blob');
+    let mutated = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !mutated) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            assert.equal(tampered.length, original.length);
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 2. Same-size mutation on phase: 'verify' for workspace-v1.json
+  {
+    const backupPath = path.join(root, 'backup-verify-workspace');
+    let mutated = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === 'workspace-v1.json' && !mutated) {
+            const copiedPath = path.join(backupPath, event.path);
+            const original = readFileSync(copiedPath, 'utf8');
+            assert.ok(original.includes('"Post Verify"'));
+            const tampered = original.replace('"Post Verify"', '"Post Verifx"');
+            assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 3. Atomic inode replacement with identical bytes on phase: 'verify'
+  {
+    const backupPath = path.join(root, 'backup-verify-inode');
+    let replaced = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !replaced) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            const replacement = path.join(root, 'local-inode.tmp');
+            writeFileSync(replacement, readFileSync(copiedPath), { mode: 0o600 });
+            renameSync(replacement, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 4. Symlink replacement on phase: 'verify'
+  {
+    const backupPath = path.join(root, 'backup-verify-symlink');
+    const outside = path.join(root, 'local-outside.blob');
+    let replaced = false;
+    await assert.rejects(
+      createLocalBackup(sourceRoot, backupPath, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === blobRelPath && !replaced) {
+            const copiedPath = path.join(backupPath, ...event.path.split('/'));
+            writeFileSync(outside, readFileSync(copiedPath), { mode: 0o600 });
+            unlinkSync(copiedPath);
+            symlinkSync(outside, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|symlink|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(backupPath, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
 });
 
 test('legacy restore cleans up completely on injected rename failure and retries cleanly', async (t) => {

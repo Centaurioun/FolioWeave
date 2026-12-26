@@ -7,7 +7,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { z } from 'zod';
 import {
   streamCopyAndHashPrivateFile,
-  streamHashPrivateFile,
+  streamCopyAndHashPrivateFileWithIdentity,
+  streamHashPrivateFileWithIdentity,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
@@ -281,6 +282,18 @@ export async function acquireLocalDataLease(dataRoot: string, options: { createR
  * Creates a copy-only, directory-based backup of one validated project workspace.
  * It refuses an existing destination and publishes its manifest last, so an interrupted
  * backup has no valid completion marker and cannot be restored as complete.
+ *
+ * Concurrent-writer threat model & pre-publication boundary:
+ * - Cooperative FolioWeave processes coordinate on the source root via `acquireLocalDataLease`
+ *   (local POSIX `O_CREAT | O_EXCL | O_NOFOLLOW`; network filesystems and uncooperative writers
+ *   are unsupported).
+ * - Before publishing `backup-manifest-v1.json`, a final callback-free pass verifies the
+ *   on-disk file set, `(dev, ino)` identity, and exact persisted-byte SHA-256 digest of every
+ *   manifest entry in O(1) memory, failing closed on any pre-publication mutation or replacement.
+ * - This does not claim immunity to arbitrary hostile same-OS-account mutation after publication
+ *   (which is checked at restore time) or sub-atomic kernel TOCTOU during the manifest write itself.
+ * - Mid-flight cooperative cancellation (`AbortSignal`) is unsupported; thrown errors fail closed
+ *   without creating a completion manifest.
  */
 async function createLocalBackupUnlocked(sourceRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
@@ -325,26 +338,29 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
     await mkdir(join(target, SOURCES), { mode: 0o700 });
     const files: BackupPayloadFileEntry[] = [];
     const verifiedDigests = new Map<string, VerifiedFileDigest>();
+    const expectedIdentities = new Map<string, { dev: number; ino: number }>();
     let totalBytes = 0;
 
-    const workspaceDigest = await streamCopyAndHashPrivateFile(join(source, WORKSPACE), join(target, WORKSPACE), Math.min(maxBytes, MAX_MANIFEST_BYTES), WORKSPACE);
+    const workspaceDigest = await streamCopyAndHashPrivateFileWithIdentity(join(source, WORKSPACE), join(target, WORKSPACE), Math.min(maxBytes, MAX_MANIFEST_BYTES), WORKSPACE);
     options.onFileHashed?.({ path: WORKSPACE, phase: 'transfer' });
     totalBytes += workspaceDigest.sizeBytes;
     if (totalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
     files.push({ path: WORKSPACE, sizeBytes: workspaceDigest.sizeBytes, sha256: workspaceDigest.sha256 });
-    verifiedDigests.set(WORKSPACE, workspaceDigest);
+    verifiedDigests.set(WORKSPACE, { sizeBytes: workspaceDigest.sizeBytes, sha256: workspaceDigest.sha256 });
+    expectedIdentities.set(WORKSPACE, { dev: workspaceDigest.dev, ino: workspaceDigest.ino });
 
     for (const id of [...filesById.keys()].sort()) {
       const metadata = filesById.get(id)!;
       const relPath = `${SOURCES}/${id}.blob`;
       const remainingBytes = maxBytes - totalBytes;
       if (metadata.sizeBytes > remainingBytes) throw new Error('Backup exceeds configured file or byte limit');
-      const copied = await streamCopyAndHashPrivateFile(join(sourceDir, `${id}.blob`), join(target, SOURCES, `${id}.blob`), remainingBytes, `source ${id}`);
+      const copied = await streamCopyAndHashPrivateFileWithIdentity(join(sourceDir, `${id}.blob`), join(target, SOURCES, `${id}.blob`), remainingBytes, `source ${id}`);
       options.onFileHashed?.({ path: relPath, phase: 'transfer' });
       if (copied.sizeBytes !== metadata.sizeBytes || copied.sha256 !== metadata.sha256) throw new Error(`Source integrity check failed: ${id}`);
       totalBytes += copied.sizeBytes;
       files.push({ path: relPath, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
-      verifiedDigests.set(relPath, copied);
+      verifiedDigests.set(relPath, { sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+      expectedIdentities.set(relPath, { dev: copied.dev, ino: copied.ino });
       if (files.length > maxFiles || totalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
     }
 
@@ -358,6 +374,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
 
     await syncDirectory(join(target, SOURCES));
     await syncDirectory(target);
+    await verifyPersistedLocalPayloadForPublication(target, files, expectedIdentities, totalBytes, maxBytes);
     const manifest = BackupManifestSchema.parse({
       schemaVersion: 1,
       format: 'folioweave-local-backup-v1',
@@ -473,7 +490,23 @@ export async function restoreLocalBackup(backupRoot: string, destination: string
   finally { await lease.release(); }
 }
 
-/** Creates a cold, application-wide snapshot of the three authoritative data stores. */
+/**
+ * Creates a cold, application-wide snapshot of the three authoritative data stores.
+ *
+ * Concurrent-writer threat model & pre-publication boundary:
+ * - Single-user local POSIX workstation model coordinated on `dataRoot` via
+ *   `acquireLocalDataLease` (`LOCAL_DATA_LEASE_BOUNDARY`); network filesystems and external
+ *   writers ignoring the lease are unsupported.
+ * - After transfer, verification/normalization, delta re-hashing of modified/added files, and
+ *   directory fsyncs complete (with no further user callbacks interleaved), a final
+ *   pre-publication pass verifies exact path-set parity, file safety (`lstat`/`O_NOFOLLOW`/
+ *   `nlink === 1`), `(dev, ino)` identity, and persisted-byte SHA-256 equality for every
+ *   manifest entry before writing `application-backup-manifest-v1.json`.
+ * - Does not claim immunity to arbitrary hostile same-OS-account mutation after publication
+ *   (detected at restore time) or sub-atomic kernel TOCTOU during the manifest write syscall.
+ * - Mid-flight cooperative cancellation (`AbortSignal`) is unsupported; failures leave no
+ *   completion manifest on disk.
+ */
 export async function createApplicationBackup(dataRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
   const maxFiles = checkedLimit(options.maxFiles ?? DEFAULT_MAX_FILES, DEFAULT_MAX_FILES, 'maxFiles');
@@ -489,7 +522,7 @@ export async function createApplicationBackup(dataRoot: string, destination: str
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
     await mkdir(payload, { mode: 0o700 });
-    const state: ApplicationTransferState = { fileMap: new Map(), totalBytes: 0 };
+    const state: ApplicationTransferState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
     for (const storeRoot of APP_STORE_ROOTS) {
       const from = join(source, storeRoot);
       const to = join(payload, storeRoot);
@@ -514,28 +547,31 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       if (!previous && state.fileMap.size + 1 > maxFiles) {
         throw new Error('Application backup exceeds configured file or byte limit');
       }
-      const updated = await streamHashPrivateFile(join(payload, ...relPath.split('/')), remainingBytes, relPath);
+      const updated = await streamHashPrivateFileWithIdentity(join(payload, ...relPath.split('/')), remainingBytes, relPath);
       options.onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
       state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
       state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
+      state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
       if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
         throw new Error('Application backup exceeds configured file or byte limit');
       }
     }
 
-    // Metadata-only walk to verify no untracked files were added or removed during normalization.
-    const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
-    if (onDiskPaths.size !== state.fileMap.size) {
-      throw new Error('Application backup payload changed unexpectedly during normalization');
-    }
-    for (const relPath of onDiskPaths) {
-      if (!state.fileMap.has(relPath)) {
-        throw new Error(`Application backup payload contains an untracked file after normalization: ${relPath}`);
-      }
-    }
-
     const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     await syncTreeDirectories(payload);
+
+    // Final callback-free pre-publication seal: bind the completion manifest to the exact
+    // persisted bytes and file identities on disk across all files (blobs, manifests,
+    // native-job records, normalized files, and added files).
+    await verifyPersistedApplicationPayloadForPublication(
+      payload,
+      normalizedFiles,
+      state.identityMap,
+      state.totalBytes,
+      maxFiles,
+      maxBytes,
+    );
+
     const manifest = ApplicationManifestSchema.parse({
       schemaVersion: 1, format: APPLICATION_FORMAT, backupId: randomUUID(),
       createdAt: (options.now ?? (() => new Date()))().toISOString(),
@@ -648,6 +684,7 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
 
 interface ApplicationTransferState {
   fileMap: Map<string, BackupPayloadFileEntry>;
+  identityMap: Map<string, { dev: number; ino: number }>;
   totalBytes: number;
 }
 
@@ -680,15 +717,112 @@ async function collectApplicationStore(
     if (metadata.size > remainingBytes) throw new Error('Application backup exceeds configured file or byte limit');
     const destinationPath = join(destination, ...relativePath.split('/'));
     await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-    const copied = await streamCopyAndHashPrivateFile(current, destinationPath, remainingBytes, path);
+    const copied = await streamCopyAndHashPrivateFileWithIdentity(current, destinationPath, remainingBytes, path);
     onFileHashed?.({ path, phase: 'transfer' });
     state.totalBytes += copied.sizeBytes;
     state.fileMap.set(path, { path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+    state.identityMap.set(path, { dev: copied.dev, ino: copied.ino });
     if (state.fileMap.size > maxFiles || state.totalBytes > maxBytes) throw new Error('Application backup exceeds configured file or byte limit');
   };
   for (const name of (await readdir(source)).sort()) {
     validateApplicationPath(`${storeRoot}/${name}`);
     await visit(join(source, name), name);
+  }
+}
+
+async function verifyPersistedApplicationPayloadForPublication(
+  payload: string,
+  expectedFiles: readonly BackupPayloadFileEntry[],
+  expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
+  expectedTotalBytes: number,
+  maxFiles: number,
+  maxBytes: number,
+): Promise<void> {
+  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
+  if (onDiskPaths.size !== expectedFiles.length) {
+    throw new Error('Application backup payload changed unexpectedly before publication');
+  }
+  const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
+  for (const relPath of onDiskPaths) {
+    if (!expectedByPath.has(relPath)) {
+      throw new Error(`Application backup payload contains an untracked file before publication: ${relPath}`);
+    }
+  }
+  let verifiedTotalBytes = 0;
+  for (const entry of expectedFiles) {
+    const filePath = join(payload, ...entry.path.split('/'));
+    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
+    try {
+      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
+    } catch {
+      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+    const expectedIdentity = expectedIdentities.get(entry.path);
+    if (
+      actual.sizeBytes !== entry.sizeBytes ||
+      actual.sha256 !== entry.sha256 ||
+      !expectedIdentity ||
+      actual.dev !== expectedIdentity.dev ||
+      actual.ino !== expectedIdentity.ino
+    ) {
+      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+    verifiedTotalBytes += actual.sizeBytes;
+    if (verifiedTotalBytes > maxBytes) {
+      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+  }
+  if (verifiedTotalBytes !== expectedTotalBytes) {
+    throw new Error('Application backup final pre-publication integrity check failed: total byte count mismatch');
+  }
+}
+
+async function verifyPersistedLocalPayloadForPublication(
+  target: string,
+  expectedFiles: readonly BackupPayloadFileEntry[],
+  expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
+  expectedTotalBytes: number,
+  maxBytes: number,
+): Promise<void> {
+  const rootEntries = (await readdir(target)).sort();
+  if (rootEntries.join('\0') !== [SOURCES, WORKSPACE].sort().join('\0')) {
+    throw new Error('Local backup final pre-publication integrity check failed: unexpected root entries');
+  }
+  const sourceDir = join(target, SOURCES);
+  await requirePrivateDirectory(sourceDir, 'backup source bytes directory');
+  const expectedSourceNames = new Set(
+    expectedFiles.filter((entry) => entry.path.startsWith(`${SOURCES}/`)).map((entry) => entry.path.slice(SOURCES.length + 1)),
+  );
+  const actualSourceNames = await readdir(sourceDir);
+  if (actualSourceNames.length !== expectedSourceNames.size || actualSourceNames.some((name) => !expectedSourceNames.has(name))) {
+    throw new Error('Local backup final pre-publication integrity check failed: unexpected source entries');
+  }
+  let verifiedTotalBytes = 0;
+  for (const entry of expectedFiles) {
+    const filePath = entry.path === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, entry.path.slice(SOURCES.length + 1));
+    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
+    try {
+      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
+    } catch {
+      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+    const expectedIdentity = expectedIdentities.get(entry.path);
+    if (
+      actual.sizeBytes !== entry.sizeBytes ||
+      actual.sha256 !== entry.sha256 ||
+      !expectedIdentity ||
+      actual.dev !== expectedIdentity.dev ||
+      actual.ino !== expectedIdentity.ino
+    ) {
+      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+    verifiedTotalBytes += actual.sizeBytes;
+    if (verifiedTotalBytes > maxBytes) {
+      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
+    }
+  }
+  if (verifiedTotalBytes !== expectedTotalBytes) {
+    throw new Error('Local backup final pre-publication integrity check failed: total byte count mismatch');
   }
 }
 
@@ -827,8 +961,12 @@ async function readPrivateFile(value: string, maxBytes: number, label: string): 
   const file = await open(value, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await file.stat();
-    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) throw new Error(`${label} changed while being read`);
-    return await file.readFile();
+    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || !ownedByCurrentUser(after.uid) || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) throw new Error(`${label} changed while being read`);
+    const bytes = await file.readFile();
+    if (bytes.length !== after.size) throw new Error(`${label} changed while being read`);
+    const finalStat = await lstat(value);
+    if (!finalStat.isFile() || finalStat.isSymbolicLink() || finalStat.nlink !== 1 || (finalStat.mode & 0o077) !== 0 || !ownedByCurrentUser(finalStat.uid) || finalStat.dev !== after.dev || finalStat.ino !== after.ino || finalStat.size !== bytes.length) throw new Error(`${label} changed while being read`);
+    return bytes;
   } finally { await file.close(); }
 }
 

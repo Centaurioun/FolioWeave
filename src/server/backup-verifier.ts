@@ -41,6 +41,11 @@ export interface VerifiedFileDigest {
   sha256: string;
 }
 
+export interface VerifiedFileIdentity extends VerifiedFileDigest {
+  dev: number;
+  ino: number;
+}
+
 export interface BackupPayloadFileEntry extends VerifiedFileDigest {
   path: string;
 }
@@ -141,10 +146,35 @@ async function readPrivateManifestFile(filePath: string, maxBytes: number, label
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) {
+    if (
+      !after.isFile() ||
+      after.nlink !== 1 ||
+      (after.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(after.uid) ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      after.size > maxBytes
+    ) {
       throw new Error(`${label} changed while being read`);
     }
-    return await handle.readFile();
+    const bytes = await handle.readFile();
+    if (bytes.length !== after.size) {
+      throw new Error(`${label} changed while being read`);
+    }
+    const finalPathStat = await lstat(filePath);
+    if (
+      !finalPathStat.isFile() ||
+      finalPathStat.isSymbolicLink() ||
+      finalPathStat.nlink !== 1 ||
+      (finalPathStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalPathStat.uid) ||
+      finalPathStat.dev !== after.dev ||
+      finalPathStat.ino !== after.ino ||
+      finalPathStat.size !== bytes.length
+    ) {
+      throw new Error(`${label} changed while being read`);
+    }
+    return bytes;
   } finally {
     await handle.close();
   }
@@ -165,14 +195,14 @@ async function replacePrivateFile(filePath: string, bytes: Buffer): Promise<void
 }
 
 /**
- * Streams a private regular file in fixed-size chunks to compute its exact byte length
- * and SHA-256 digest without buffering the full file in RAM.
+ * Streams a private regular file in fixed-size chunks to compute its exact byte length,
+ * SHA-256 digest, and verified `(dev, ino)` identity without buffering the full file in RAM.
  */
-export async function streamHashPrivateFile(
+export async function streamHashPrivateFileWithIdentity(
   filePath: string,
   maxBytes: number,
   label: string,
-): Promise<VerifiedFileDigest> {
+): Promise<VerifiedFileIdentity> {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
@@ -180,7 +210,15 @@ export async function streamHashPrivateFile(
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) {
+    if (
+      !after.isFile() ||
+      after.nlink !== 1 ||
+      (after.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(after.uid) ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      after.size > maxBytes
+    ) {
       throw new Error(`${label} changed while being read`);
     }
     const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
@@ -198,22 +236,49 @@ export async function streamHashPrivateFile(
     if (sizeBytes !== after.size) {
       throw new Error(`${label} changed while being read`);
     }
-    return { sizeBytes, sha256: hasher.digest('hex') };
+    const finalPathStat = await lstat(filePath);
+    if (
+      !finalPathStat.isFile() ||
+      finalPathStat.isSymbolicLink() ||
+      finalPathStat.nlink !== 1 ||
+      (finalPathStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalPathStat.uid) ||
+      finalPathStat.dev !== after.dev ||
+      finalPathStat.ino !== after.ino ||
+      finalPathStat.size !== sizeBytes
+    ) {
+      throw new Error(`${label} changed while being read`);
+    }
+    return { sizeBytes, sha256: hasher.digest('hex'), dev: after.dev, ino: after.ino };
   } finally {
     await handle.close();
   }
 }
 
 /**
- * Stream-copies a private regular file to a new exclusive destination (`O_CREAT | O_EXCL | O_NOFOLLOW`,
- * mode `0o600`) while computing its SHA-256 digest in O(1) memory, then fsyncs and chmods the target.
+ * Streams a private regular file in fixed-size chunks to compute its exact byte length
+ * and SHA-256 digest without buffering the full file in RAM.
  */
-export async function streamCopyAndHashPrivateFile(
+export async function streamHashPrivateFile(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): Promise<VerifiedFileDigest> {
+  const { sizeBytes, sha256 } = await streamHashPrivateFileWithIdentity(filePath, maxBytes, label);
+  return { sizeBytes, sha256 };
+}
+
+/**
+ * Stream-copies a private regular file to a new exclusive destination (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+ * mode `0o600`) while computing its SHA-256 digest in O(1) memory, then fsyncs, chmods, and returns
+ * the verified destination `(dev, ino)` identity along with `{ sizeBytes, sha256 }`.
+ */
+export async function streamCopyAndHashPrivateFileWithIdentity(
   sourcePath: string,
   destinationPath: string,
   maxBytes: number,
   label: string,
-): Promise<VerifiedFileDigest> {
+): Promise<VerifiedFileIdentity> {
   const before = await lstat(sourcePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
@@ -222,7 +287,15 @@ export async function streamCopyAndHashPrivateFile(
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     const after = await srcHandle.stat();
-    if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) {
+    if (
+      !after.isFile() ||
+      after.nlink !== 1 ||
+      (after.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(after.uid) ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      after.size > maxBytes
+    ) {
       throw new Error(`${label} changed while being read`);
     }
     dstHandle = await open(
@@ -254,17 +327,61 @@ export async function streamCopyAndHashPrivateFile(
     if (sizeBytes !== after.size) {
       throw new Error(`${label} changed while being read`);
     }
+    const finalSrcStat = await lstat(sourcePath);
+    if (
+      !finalSrcStat.isFile() ||
+      finalSrcStat.isSymbolicLink() ||
+      finalSrcStat.nlink !== 1 ||
+      (finalSrcStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalSrcStat.uid) ||
+      finalSrcStat.dev !== after.dev ||
+      finalSrcStat.ino !== after.ino ||
+      finalSrcStat.size !== sizeBytes
+    ) {
+      throw new Error(`${label} changed while being read`);
+    }
     await dstHandle.sync();
+    const dstFdStat = await dstHandle.stat();
+    if (!dstFdStat.isFile() || dstFdStat.nlink !== 1 || dstFdStat.size !== sizeBytes) {
+      throw new Error(`${label} changed while being written`);
+    }
     await dstHandle.close();
     dstHandle = undefined;
     await chmod(destinationPath, 0o600);
-    return { sizeBytes, sha256: hasher.digest('hex') };
+    const finalDstStat = await lstat(destinationPath);
+    if (
+      !finalDstStat.isFile() ||
+      finalDstStat.isSymbolicLink() ||
+      finalDstStat.nlink !== 1 ||
+      (finalDstStat.mode & 0o077) !== 0 ||
+      !ownedByCurrentUser(finalDstStat.uid) ||
+      finalDstStat.dev !== dstFdStat.dev ||
+      finalDstStat.ino !== dstFdStat.ino ||
+      finalDstStat.size !== sizeBytes
+    ) {
+      throw new Error(`${label} changed while being written`);
+    }
+    return { sizeBytes, sha256: hasher.digest('hex'), dev: dstFdStat.dev, ino: dstFdStat.ino };
   } finally {
     if (dstHandle !== undefined) {
       await dstHandle.close().catch(() => undefined);
     }
     await srcHandle.close().catch(() => undefined);
   }
+}
+
+/**
+ * Stream-copies a private regular file to a new exclusive destination (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+ * mode `0o600`) while computing its SHA-256 digest in O(1) memory, then fsyncs and chmods the target.
+ */
+export async function streamCopyAndHashPrivateFile(
+  sourcePath: string,
+  destinationPath: string,
+  maxBytes: number,
+  label: string,
+): Promise<VerifiedFileDigest> {
+  const { sizeBytes, sha256 } = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes, label);
+  return { sizeBytes, sha256 };
 }
 
 async function verifyPrivateBlobDigest(
