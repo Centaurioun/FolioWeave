@@ -792,6 +792,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
 
   // createAppServer must not mutate process.env
   assert.equal(process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY, undefined);
+  const localApiToken = String(app.locals.localApiToken);
 
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -834,7 +835,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
     .digest('hex');
   const composeRes = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/compose-idml`, {
     method: 'POST',
-    headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+    headers: { Origin: baseUrl, 'X-FolioWeave-Local-Token': localApiToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...unsignedCompose, proposalDigest }),
   });
   assert.equal(composeRes.status, 201, await composeRes.clone().text());
@@ -843,7 +844,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   // Pair local operator
   const pairRes = await fetch(`${baseUrl}/api/local-identity/pair`, {
     method: 'POST',
-    headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+    headers: { Origin: baseUrl, 'X-FolioWeave-Local-Token': localApiToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ pairingSecret: SYNTHETIC_PAIRING_SECRET }),
   });
   assert.equal(pairRes.status, 200);
@@ -865,7 +866,12 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   const postAuth = (route: string, body: unknown) =>
     fetch(`${baseUrl}/api/operations/execution-authority/${route}`, {
       method: 'POST',
-      headers: { Origin: baseUrl, Cookie: cookie, 'Content-Type': 'application/json' },
+      headers: {
+        Origin: baseUrl,
+        'X-FolioWeave-Local-Token': localApiToken,
+        Cookie: cookie,
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify(body),
     });
 

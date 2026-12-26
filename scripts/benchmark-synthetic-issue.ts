@@ -1341,6 +1341,10 @@ export function parseCliArgs(argv: readonly string[]): BenchmarkCliOptions {
         throw new Error(`Invalid --mode value "${value}". Expected all|multi-article|legacy.`);
       }
       mode = value;
+    } else if (arg === '--multi-article-only') {
+      mode = 'multi-article';
+    } else if (arg === '--legacy-only') {
+      mode = 'legacy';
     } else if (arg.startsWith('--stories=')) {
       const raw = arg.slice('--stories='.length).split(',').filter(Boolean);
       const parsed = raw.map((token) => Number.parseInt(token, 10));
