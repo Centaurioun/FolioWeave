@@ -23,6 +23,7 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
+import { analyzeStoryXml } from './composer/index.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 
@@ -559,23 +560,6 @@ function resolveNodeBoundsInSpread(
   }
 }
 
-function extractTextFromContentNode(contentNode: unknown): string {
-  if (contentNode === undefined || contentNode === null) return '';
-  if (typeof contentNode === 'string' || typeof contentNode === 'number') {
-    return String(contentNode);
-  }
-  if (Array.isArray(contentNode)) {
-    return contentNode.map(extractTextFromContentNode).join('');
-  }
-  if (typeof contentNode === 'object') {
-    const obj = contentNode as Record<string, unknown>;
-    if ('#text' in obj) {
-      return String(obj['#text'] ?? '');
-    }
-  }
-  return '';
-}
-
 interface DiscoveredFrameItem {
   kind: 'textFrame' | 'graphicFrame';
   node: Record<string, any>;
@@ -1091,60 +1075,30 @@ export async function inspectIdmlArchiveSession(
     const xmlText = rawFiles.get(entry.path);
     if (!xmlText) continue;
 
-    let parsed: any;
+    let analysis: ReturnType<typeof analyzeStoryXml>;
     try {
-      parsed = xmlParser.parse(xmlText);
+      analysis = analyzeStoryXml(xmlText, entry.path);
     } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
+      const message = (err as Error).message;
+      if (message.includes('GUVENLIK_IHLALI_XXE')) {
+        throw err;
+      }
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${message}).`);
     }
 
-    const pkgNode = parsed['idPkg:Story'] || parsed;
-    const storyNode = pkgNode?.Story;
-    if (!storyNode) continue;
+    if (!analysis) continue;
 
-    const storyId = String(storyNode['@_Self'] || '');
-    if (!storyId) continue;
+    const {
+      storyId,
+      storyTitle,
+      fullText,
+      paragraphRangeCount,
+      paragraphMarkCount,
+      appliedParagraphStyles,
+      appliedCharacterStyles,
+      unsupportedConstructs,
+    } = analysis;
 
-    const pRanges = toArray(storyNode.ParagraphStyleRange);
-    const appliedPStyles = new Set<string>();
-    const appliedCStyles = new Set<string>();
-    const unsupportedSet = new Set<string>();
-    const textChunks: string[] = [];
-    let paragraphMarkCount = 0;
-
-    for (const pr of pRanges) {
-      if (pr['@_AppliedParagraphStyle']) {
-        appliedPStyles.add(String(pr['@_AppliedParagraphStyle']));
-      }
-      if (pr.Table) unsupportedSet.add('Table');
-      if (pr.Footnote) unsupportedSet.add('Footnote');
-      if (pr.Note) unsupportedSet.add('Note');
-      if (pr.AnchoredObjectSetting) unsupportedSet.add('AnchoredObject');
-
-      const cRanges = toArray(pr.CharacterStyleRange);
-      for (const cr of cRanges) {
-        if (cr['@_AppliedCharacterStyle']) {
-          appliedCStyles.add(String(cr['@_AppliedCharacterStyle']));
-        }
-        if (cr.Table) unsupportedSet.add('Table');
-        if (cr.Footnote) unsupportedSet.add('Footnote');
-        if (cr.Note) unsupportedSet.add('Note');
-        if (cr.HyperlinkTextSource) unsupportedSet.add('HyperlinkTextSource');
-        if (cr.AnchoredObjectSetting || cr.TextFrame || cr.Rectangle) {
-          unsupportedSet.add('AnchoredObject');
-        }
-
-        const contentText = extractTextFromContentNode(cr.Content);
-        if (contentText) textChunks.push(contentText);
-        if (cr.Br !== undefined) {
-          const marks = toArray(cr.Br);
-          paragraphMarkCount += marks.length;
-          textChunks.push('\n'.repeat(marks.length));
-        }
-      }
-    }
-
-    const fullText = textChunks.join('');
     const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
     const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
     const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
@@ -1162,8 +1116,6 @@ export async function inspectIdmlArchiveSession(
       : isHiddenOnly
       ? 'hidden-only'
       : 'orphan';
-
-    const unsupportedConstructs = Array.from(unsupportedSet);
 
     if (storyContext === 'master-spread-only') {
       addFinding(
@@ -1209,13 +1161,13 @@ export async function inspectIdmlArchiveSession(
     const record: IdmlStoryRecord = {
       storyId,
       filePath: entry.path,
-      storyTitle: storyNode['@_StoryTitle'] ? String(storyNode['@_StoryTitle']) : undefined,
+      storyTitle,
       characterCount: fullText.length,
       wordCount: words.length,
-      paragraphCount: pRanges.length === 0 ? 0 : paragraphMarkCount + 1,
+      paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
       sampleExcerpt: fullText.slice(0, 260),
-      appliedParagraphStyles: Array.from(appliedPStyles),
-      appliedCharacterStyles: Array.from(appliedCStyles),
+      appliedParagraphStyles,
+      appliedCharacterStyles,
       referencedByFrameIds,
       referencedOnSpreadIds,
       referencedByMasterFrameIds,

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { CompositionProfileRefSchema, ContentSegmentRoleSchema, EditorialContentRoleSchema, ProvenanceStatusSchema, SCHEMA_VERSION } from './common.ts';
 import { LayoutArchetypeSchema } from './design-dna.ts';
 import { StoryFlowStatusSchema } from './idml.ts';
+import { CanonicalProofKindSchema } from './workspace.ts';
 
 // ---------------------------------------------------------------------------
 // 4. VERSIONED ISSUE PLAN CONTRACTS (Section 6.3 & 7)
@@ -343,9 +344,7 @@ export type ArticleClassificationReport = z.infer<typeof ArticleClassificationRe
  */
 export const PageFitEvidenceClassificationSchema = z.enum([
   'heuristic-unmeasured',
-  'approximate-structural-idml',
-  'source-proof-pdf',
-  'native-app-verified',
+  ...CanonicalProofKindSchema.options,
 ]);
 export type PageFitEvidenceClassification = z.infer<typeof PageFitEvidenceClassificationSchema>;
 

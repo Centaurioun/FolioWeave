@@ -4,6 +4,7 @@ import { IssueCompositionArticleSchema, IssueCompositionBlockSchema } from './br
 
 export {
   IssueCompositionRoleStyleMappingSchema,
+  resolveIssueCompositionStyleMapping,
   IssueCompositionBlockSchema,
   IssueCompositionArticleSchema,
   IssueCompositionRequestSchema,
