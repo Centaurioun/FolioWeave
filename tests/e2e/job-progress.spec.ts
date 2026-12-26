@@ -330,4 +330,3 @@ test('isolates durable inspection results, errors, and loading state across A ->
   await expect(page.getByText('job-result-A-session-1')).toHaveCount(0);
   await page.unroute('**/api/render-jobs');
 });
-

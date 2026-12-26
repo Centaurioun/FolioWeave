@@ -293,4 +293,3 @@ test('createWorkspaceSessionController handles overlapping busy operations and s
   op1.finish();
   assert.equal(controller.isBusy(), false);
 });
-
