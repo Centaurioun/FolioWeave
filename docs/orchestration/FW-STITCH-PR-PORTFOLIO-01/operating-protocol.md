@@ -41,4 +41,4 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 
 ## Trail advisory disposition
 
-`trail check` reports no conflicts. Earlier runs surfaced three and then two lexical matches to a prior paired-session learning. The latest run reports one non-blocking match at operating-protocol.md:11 because it says CI is necessary when required. That is a CI evidence standard, not the unrelated versioned-plan failure described by the learning. These advisories do not establish a new structural-plan confirmation gate. Preserve the learning as historical context without applying that rejected gate to this campaign.
+`trail check` reports no conflicts. Its latest run reports four non-blocking lexical matches: README.md:7, operating-protocol.md:3, and qualification-register.md:7 match a historical security branch learning, which the tool itself labels unrelated to these files; operating-protocol.md:11 matches a versioned-plan learning because it states that CI is necessary when required. These passages preserve campaign boundaries and evidence standards; none reintroduces the rejected paired-session gate or a product plan-validation rule.
