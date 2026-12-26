@@ -7,10 +7,16 @@ import type {
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
+  ReviewedSectionTransition,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
+import {
+  api,
+  type HealthResponse,
+  type IssuePlanOptimizePreviewPayload,
+  type WorkspaceSnapshot,
+} from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 
 export type NavSectionId =
@@ -904,6 +910,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       status: VersionedIssuePlan['status'];
       articles: IssuePlanArticleItem[];
       sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
+      reviewedTransition?: ReviewedSectionTransition;
     }
   ) => {
     const op = sessionController.beginOperation({ trackBusy: false });
@@ -913,11 +920,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setStatusBanner(null);
         await refreshWorkspace(op.session.projectId, op.session);
       }
-      return { warnings: res.warnings, plan: res.plan };
+      return { warnings: res.warnings, plan: res.plan, transitionRecord: res.transitionRecord };
     } finally {
       op.finish();
     }
   };
+
+  const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
+    apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     const op = sessionController.beginOperation({ trackBusy: false });
@@ -1362,6 +1372,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
