@@ -296,6 +296,38 @@ test('composeIdmlStory does not double-escape pre-escaped style IDs from Resourc
   assert.equal(storyXml.includes('&amp;amp;'), false);
 });
 
+test('DOCX entities round-trip through composeIdmlStories without &amp;amp; double-escaping', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const article = await parseDocxBuffer(docxBuffer, {
+    articleId: 'article-docx-roundtrip-entities',
+    sourceFileId: 'docx-roundtrip-entities',
+    fileName: 'complex.docx',
+  });
+  const tableSegment = article.segments.find((segment) => segment.role === 'table');
+  assert.ok(tableSegment, 'expected table segment from complex-article DOCX fixture');
+
+  const lines = tableSegment.text.split('\n').flatMap((row) => row.split(' | ')).filter((cell) => cell.includes('&'));
+  assert.deepEqual(lines, ['Linotype & Tipo', 'InDesign & Ofset']);
+
+  const idmlSource = await buildSyntheticIdmlBuffer('minimal-valid');
+  const composed = await composeIdmlStories({
+    source: idmlSource,
+    replacements: [
+      {
+        storyId: 'u201',
+        paragraphs: lines,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(storyXml.includes('<Content>Linotype &amp; Tipo</Content>'), 'expected single-escaped Linotype &amp; Tipo');
+  assert.ok(storyXml.includes('<Content>InDesign &amp; Ofset</Content>'), 'expected single-escaped InDesign &amp; Ofset');
+  assert.ok(!storyXml.includes('&amp;amp;'), 'IDML output must not contain double-escaped &amp;amp;');
+});
+
 test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStories without double-escaping', async () => {
   const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
   const article = await parseDocxBuffer(docxBuffer, {
