@@ -352,11 +352,15 @@ test('stdio subprocess connects over authenticated host IPC and returns bounded 
     assert.equal(overviewRaw.includes('segments'), false);
     assert.equal(overviewRaw.includes('synthetic-article.docx'), false);
 
-    const badTool = await client.callTool({ name: 'run_command', arguments: { command: 'pwd' } });
-    assert.equal(badTool.isError, true);
+    await assert.rejects(
+      client.callTool({ name: 'run_command', arguments: { command: 'pwd' } }),
+      { code: -32602 },
+    );
 
-    const badProjectId = await client.callTool({ name: 'get_project_overview', arguments: { projectId: '../escape' } });
-    assert.equal(badProjectId.isError, true);
+    await assert.rejects(
+      client.callTool({ name: 'get_project_overview', arguments: { projectId: '../escape' } }),
+      { code: -32602 },
+    );
   } finally {
     await client.close();
   }
@@ -531,7 +535,10 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
   // Host-bound MCP read-only tool admission policy
   const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
   assert.deepEqual(tools, ['get_job_status', 'get_project_overview', 'list_projects', 'system_status']);
-  assert.equal((await client.callTool({ name: 'run_command', arguments: { command: 'pwd' } })).isError, true);
+  await assert.rejects(
+    client.callTool({ name: 'run_command', arguments: { command: 'pwd' } }),
+    { code: -32602 },
+  );
 
   const listed = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(listed.isError, undefined);
