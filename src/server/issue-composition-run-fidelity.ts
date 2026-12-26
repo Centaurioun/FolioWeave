@@ -1,7 +1,8 @@
-import type {
-  IssueCompositionEmphasisStyleMappings,
-  IssueCompositionRequest,
-  StructuredArticle,
+import {
+  resolveIssueCompositionStyleMapping,
+  type IssueCompositionEmphasisStyleMappings,
+  type IssueCompositionRequest,
+  type StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 import {
   compileDocxFidelity,
@@ -185,14 +186,21 @@ export async function compileAndMapArticleParagraphRuns(input: {
     ) {
       throw new Error(`COMPOSITION_DOCX_FORMAT_OR_REVISION_UNSUPPORTED:${articleId}:${segment.sourceBlockId}`);
     }
+    const roleMapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
+    if (!roleMapping?.paragraphStyleId) {
+      throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${articleId}:${segment.role}`);
+    }
+    const formattingKey = roleMapping.sourceStyleName
+      ? `${roleMapping.role}\u0000${roleMapping.sourceStyleName}`
+      : roleMapping.role;
     const signature = JSON.stringify({
       bold: formatting.hasBold || Boolean(paragraphFormatting?.hasParagraphDefaultBold),
       italic: formatting.hasItalic || Boolean(paragraphFormatting?.hasParagraphDefaultItalic),
       underline: formatting.hasUnderline,
     });
-    const set = roleEmphasisSignatures.get(segment.role) ?? new Set<string>();
+    const set = roleEmphasisSignatures.get(formattingKey) ?? new Set<string>();
     set.add(signature);
-    roleEmphasisSignatures.set(segment.role, set);
+    roleEmphasisSignatures.set(formattingKey, set);
   }
 
   const emphasisMap = requested.emphasisStyleMappings;
@@ -225,12 +233,15 @@ export async function compileAndMapArticleParagraphRuns(input: {
       })),
     });
 
-    const roleMapping = requested.roleStyleMappings.find((item) => item.role === segment.role);
+    const roleMapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
     if (!roleMapping?.paragraphStyleId) {
       throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${articleId}:${segment.role}`);
     }
+    const formattingKey = roleMapping.sourceStyleName
+      ? `${roleMapping.role}\u0000${roleMapping.sourceStyleName}`
+      : roleMapping.role;
 
-    const hasPerRoleVariation = (roleEmphasisSignatures.get(segment.role)?.size ?? 0) > 1;
+    const hasPerRoleVariation = (roleEmphasisSignatures.get(formattingKey)?.size ?? 0) > 1;
     const isPartial = segment.inlineFormatting.isPartialRunFormatting;
     const allowLegacyUniformRoleCharacterStyle = !isPartial && !hasPerRoleVariation;
 
