@@ -5,7 +5,8 @@ import {
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
-import { buildDocxContentLedger, DocxContentLedger } from '../content-ledger.ts';
+import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
+import type { OrderedXmlNode } from '../ooxml-traversal.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -31,7 +32,7 @@ import {
 import { generateDocxLossReport } from './loss-accounting.ts';
 import { generateDocxNativePlacementPlan } from './placement-planner.ts';
 
-type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+type XmlNode = OrderedXmlNode;
 
 function tag(node: XmlNode): string | null {
   return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null;
@@ -89,19 +90,7 @@ export async function compileDocxFidelity(
     }
   }
 
-  // 2. Build base content ledger (PR #20 + PR #39)
-  const ledger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
-    articleId: options.articleId,
-    sourceFileId: options.sourceFileId,
-    fileName: options.fileName,
-    maxCompressedBytes: options.maxCompressedBytes,
-    maxUncompressedBytes: options.maxUncompressedBytes,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes,
-    maxEntries: options.maxEntries,
-    maxCompressionRatio: options.maxCompressionRatio,
-  });
-
-  // 3. Parse XML AST to extract table XML nodes in exact body child order
+  // 2. Parse word/document.xml once and share validated entries + AST with the content ledger
   const docXml = entries.get('word/document.xml')!.buffer.toString('utf8');
   const xmlParser = new XMLParser({
     ignoreAttributes: false,
@@ -119,6 +108,23 @@ export async function compileDocxFidelity(
   });
 
   const parsedDoc = xmlParser.parse(docXml) as XmlNode[];
+
+  // 3. Build base content ledger (PR #20 + PR #39) from pre-validated entries and AST
+  const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
+    {
+      entries,
+      sourceBytesSha256: initialHash,
+      byteLength: docxBuffer.length,
+      parsedDocumentXml: parsedDoc,
+    },
+    {
+      articleId: options.articleId,
+      sourceFileId: options.sourceFileId,
+      fileName: options.fileName,
+    },
+  );
+
+  // Extract table XML nodes in exact body child order from the same parsed AST
   let bodyNode: XmlNode | undefined;
   for (const root of parsedDoc) {
     for (const child of children(root)) {

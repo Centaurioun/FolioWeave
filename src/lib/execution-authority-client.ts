@@ -1,3 +1,5 @@
+import { apiFetch } from './local-api-token.ts';
+
 /** Same-origin client for an already paired local operator session. */
 type Run = { runId: string };
 export interface ExecutionAuthorityRequests {
@@ -24,7 +26,7 @@ export class ExecutionAuthorityClientError extends Error {
 export async function callExecutionAuthority<A extends keyof ExecutionAuthorityRequests, T = unknown>(
   action: A, body: ExecutionAuthorityRequests[A],
 ): Promise<T> {
-  const response = await fetch(`/api/operations/execution-authority/${action}`, {
+  const response = await apiFetch(`/api/operations/execution-authority/${action}`, {
     method: 'POST', credentials: 'same-origin', cache: 'no-store',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
