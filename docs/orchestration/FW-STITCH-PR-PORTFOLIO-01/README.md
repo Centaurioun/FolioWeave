@@ -14,7 +14,7 @@ The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 record
 
 Candidate acceptance is separate from integration. Integration uses one canonical lane, exact head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the successful guarded #113 merge and post-merge CI. `FW-STITCH-BLOCKER-001` is retired for this campaign; the earlier connector HTTP 403 remains recorded as an unresolved connector-path incident, not a repository-wide restriction.
 
-Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Published head `ff853414e9e9ad6afeb8be3c4cefc78869b8803c` targets current `main` `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51906781836` passed. The PR remains open and draft.
+Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Its most recent published head before R28 was `ac731b9cd099b70c2dba3684c41debdf1986d141`, based on `main` `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51907790397` passed. The R28 amendment below was prepared on a forward-merged local branch based on `main` `8917feec905ac3bd8f0edf3e00616ed73cbabd06`. Check the linked PR for the current published head and its CI. The PR remains open and draft.
 
 ## Canonical records
 
@@ -90,4 +90,16 @@ R27 established `FW-SNAPSHOT-RESOURCE-ARCH-01` as a staged architecture program.
 
 R27 states that R22–R24 continuity reconciliation remains outstanding in the visible controller record. Repository summaries do not close that obligation. Carry it into the next controller checkpoint without inferring historical authority.
 
-PR #185 remains open and draft at published head `ff853414e9e9ad6afeb8be3c4cefc78869b8803c`, based on `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51906781836` passed. Follow-up evidence added after this amendment is recorded below when committed and pushed.
+The R27 governance snapshot was published at head `ac731b9cd099b70c2dba3684c41debdf1986d141` on target `50f7fa4be400bf1618113af244bd743f3e62651c`; exact-head hosted CI `51907790397` passed. The later R28 amendment below supersedes its #187 partial status and adds the prospective continuity baseline.
+
+## Current checkpoint amendment — FW-STITCH-R28 (2026-12-26T06:28Z)
+
+The actual R28 controller response is recorded in the authorized FolioWeave conversation. It corrects its own prior #187 classification: live #187 is production packaging/offline loading, with no MCP implementation changes. The MCP qualification instruction associated with #187 in R25–R27 is withdrawn. No replacement PR identity is established. Historical rulings remain intact and are superseded only by this explicit correction.
+
+#187 completed the R28 production-only startup gate on exact head `b52d0175a7c1d16f600df1a8be7d0d506be5e034`. A fresh Bun 1.4.0 `--production --frozen-lockfile` worktree resolved `tsx` and omitted Vite and both Vite plugins without changing `bun.lock`. Under Node 22.23.3, an isolated production server on `127.0.0.1` used a fresh temporary HOME and data root. The compiled UI and `/api/health` both returned 200, React rendered synthetic sample data, native mutation and pairing were false, all browser requests stayed local, and there were no browser errors or failed requests. SIGTERM shutdown released the temporary data lease. An independent exact-diff review found no blocker; it recorded stale dependency-category metadata in `bun.lock` as low priority. Candidate/target local suites retain the same one `SANDBOX_PREFLIGHT_FAILED` result (1,307/1,308 vs 1,304/1,305); no differential failure was observed. Exact-head CI `51905891837` passed.
+
+Following R28's conditional authorization, #187 was merged as `8917feec905ac3bd8f0edf3e00616ed73cbabd06`, with exact parents `50f7fa4be400bf1618113af244bd743f3e62651c` and `b52d0175a7c1d16f600df1a8be7d0d506be5e034`, and expected/actual tree `92e1850a314722990846418e0df2a5f51c36e1ab`. Post-merge CI `51908723135` passed. #187 is `INTEGRATED_VERIFIED` for packaging/offline loading scope only.
+
+The fresh complete inventory after this merge is 194 PRs: 103 open, 88 merged, 3 closed, 26 drafts, 71 open Stitch-authored, and 32 other open; highest is #195. This changes the R27 snapshot by #187's merge only.
+
+`FW-STITCH-CONTINUITY-BASELINE-01` closes the operational continuity dependency under current R15/R28 authority. R21's last confirmed main is `7aa5d5d46d8525bdb749afe759705e80d4e82d45`; R28's requested reconciliation anchor is `50f7fa4be400bf1618113af244bd743f3e62651c`. The current post-R28 main is `8917feec905ac3bd8f0edf3e00616ed73cbabd06`. Repository event reconstruction and present-state dispositions are in the [qualification register](qualification-register.md). Original controller messages R22–R24 remain unavailable; this record does not claim they were recovered or infer their authority. Classification: `HISTORICAL_RECORD_UNAVAILABLE — PRESENT_STATE_RECONCILED`.

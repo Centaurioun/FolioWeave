@@ -98,3 +98,13 @@ The current inventory supersedes R26 counts only. Original cohort identity and e
 ## Dated portfolio amendment — FW-STITCH-R27 follow-up (2026-12-26T06:12Z)
 
 PR #187 was requalified at exact head `b52d0175a7c1d16f600df1a8be7d0d506be5e034` on current target `50f7fa4be400bf1618113af244bd743f3e62651c`. Its actual topic is stripped production packaging and offline loading. It does not change MCP files. R27's separate reference to “#187 MCP qualification/resource-aware requalification” therefore does not match the live PR identity and is escalated for controller clarification; no MCP disposition is inferred from #187. See the qualification register for exact checks and limits.
+
+## Dated portfolio amendment — FW-STITCH-R28 (2026-12-26T06:28Z)
+
+Live inventory: 194 total, 103 open, 88 merged, 3 closed, 26 drafts, 71 open Stitch-authored, and 32 other open, through #195. Current `main` is `8917feec905ac3bd8f0edf3e00616ed73cbabd06`.
+
+| Repository / PR | Exact head and current title | Changed-file domain / qualification scope | Target → merge | Disposition / evidence |
+| --- | --- | --- | --- | --- |
+| `Centaurioun/FolioWeave` #187 — `[Solution 2/3] Production packaging breaks stripped installs and offline loading` | `b52d0175a7c1d16f600df1a8be7d0d506be5e034` | `index.html`, `package.json`, `server.ts`, `tests/production-packaging-offline.test.ts`; production startup and offline assets; no MCP implementation | `50f7fa4be400bf1618113af244bd743f3e62651c` → `8917feec905ac3bd8f0edf3e00616ed73cbabd06`; tree `92e1850a314722990846418e0df2a5f51c36e1ab` | `INTEGRATED_VERIFIED`; candidate CI `51905891837` and post-merge CI `51908723135` passed. Fresh Bun production-only frozen install and supported Node 22.23.3 synthetic loopback startup passed; independent exact-diff review found no blocker. Full local suite has the same matched sandbox preflight limitation as target (1,307/1,308 vs 1,304/1,305). |
+
+R28 registered `FW-STITCH-GOV-CORRECTION-001` for the erroneous prior MCP classification. The instruction to qualify #187 as MCP is withdrawn; no replacement PR is established. See the full receipt and present-state continuity ledger in the qualification register.

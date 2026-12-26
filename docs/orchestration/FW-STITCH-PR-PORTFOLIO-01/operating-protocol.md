@@ -128,3 +128,17 @@ The FW-SRA-01 synthetic matrix records 5 warm-up runs and 15 measured runs per s
 ### PR identity reconciliation
 
 Before assigning a portfolio workstream from a controller label, verify the live PR title, exact head, target, and changed-file scope. At this checkpoint R27 labels #187 as MCP/resource-aware work, while live #187 is a production-packaging/offline-loading proposal and changes no MCP files. Preserve both records and request clarification; do not silently relabel an unrelated PR or infer MCP acceptance. R22–R24 controller continuity reconciliation also remains open until the controller provides the missing visible record.
+
+## Dated operating amendment — FW-STITCH-R28 (2026-12-26T06:28Z)
+
+### Candidate identity safeguard
+
+Before accepting a controller instruction, engineering task, or technical disposition, verify one structured identity tuple against live repository evidence: repository, PR number, exact candidate head, current title, changed-file domain, target, and qualification scope. Confirm that the requested work actually intersects that identity. Apply this check to controller and Codex-generated decisions alike. If the tuple disagrees, stop the dependent action, record both the instruction and observed candidate evidence, and request correction without inventing a replacement PR. Keep this as a ledger field plus a mandatory check; do not add automation absent repeated errors that justify it.
+
+### R28 controller correction and continuity disposition
+
+R28 withdrew the incorrect #187 MCP classification. Preserve R25–R27 as dated records, add the explicit correction, and treat #187 only as the production packaging/offline-loading candidate. The historical R22–R24 controller messages could not be recovered. Close the operational continuity dependency through `FW-STITCH-CONTINUITY-BASELINE-01`: verify main ancestry from the last repository-confirmed R21 commit, reconstruct each material integration and residual, then assess present state under current R15/R28 authority. Classify the original authority record as unavailable; never imply it was recovered.
+
+### Exact #187 integration gate
+
+For #187, test the clean production-only frozen Bun install and the actual `NODE_ENV=production` start path under supported Node 22. Use a fresh synthetic data root and HOME, loopback-only listener, ephemeral test port, and blocked external browser requests. Confirm UI and health response, static asset loading, absence of browser errors, and shutdown/lease release. The test process must not see real projects, native integrations, live MCP clients, provisioning, or approval execution. An independent exact-head source review remains required. Integration is conditional on that gate, exact live head/target, expected tree, hosted CI and post-merge verification.
