@@ -193,12 +193,14 @@ test('newly added standard and isolated tests route automatically without a stat
     'tests/beta-tsx.test.ts',
     'tests/gamma-subprocess.test.ts',
     'tests/delta-env.test.ts',
+    'tests/epsilon-singleton.test.ts',
   ], {
     contents: {
       'tests/alpha-standard.test.ts': "import test from 'node:test'; test('standard', () => {});",
       'tests/beta-tsx.test.ts': "import { View } from '../src/View.tsx'; console.log(View);",
       'tests/gamma-subprocess.test.ts': "import { spawnSync } from 'node:child_process'; console.log(spawnSync);",
       'tests/delta-env.test.ts': "process.env.TEST_MUTATION = '1';",
+      'tests/epsilon-singleton.test.ts': "import { createAppServer } from '../server.ts'; console.log(createAppServer);",
     },
   });
   try {
@@ -208,6 +210,7 @@ test('newly added standard and isolated tests route automatically without a stat
     assert.deepEqual(tiers.isolated, [
       'tests/beta-tsx.test.ts',
       'tests/delta-env.test.ts',
+      'tests/epsilon-singleton.test.ts',
       'tests/gamma-subprocess.test.ts',
     ]);
     const invocations: string[][] = [];

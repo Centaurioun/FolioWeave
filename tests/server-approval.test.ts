@@ -12,6 +12,8 @@ import { projectRepository } from '../src/server/repository.ts';
 
 const pairingSecret = 'locally-configured-pairing-secret-0123456789abcdef';
 
+const tokensByBaseUrl = new Map<string, string>();
+
 async function startServer(options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
   const server = createServer(app);
@@ -19,6 +21,7 @@ async function startServer(options: Parameters<typeof createAppServer>[0]) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
   return { server, baseUrl };
 }
 
@@ -32,6 +35,7 @@ async function post(baseUrl: string, route: string, body: unknown, cookie?: stri
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: JSON.stringify(body),

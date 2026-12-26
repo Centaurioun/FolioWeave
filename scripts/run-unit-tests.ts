@@ -17,6 +17,8 @@ const isolatedTestContentPattern = new RegExp([
   String.raw`\bdelete\s+process\.env\b`,
   String.raw`\bprocess\.chdir\s*\(`,
   String.raw`\bprocess\.exit\s*\(`,
+  String.raw`\bprojectRepository\b`,
+  String.raw`\bcreateAppServer\b`,
 ].join('|'));
 
 const root = fileURLToPath(new URL('../', import.meta.url));
