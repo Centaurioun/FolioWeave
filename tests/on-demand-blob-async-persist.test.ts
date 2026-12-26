@@ -183,7 +183,9 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
   assert.deepEqual(await readdir(uploadTmpDir), [], 'upload-tmp must be empty after successful upload');
 
   // Verify on-demand download returns exact bytes.
-  const downloadRes = await fetch(`${baseUrl}/api/files/${okBody.file.fileId}/download`);
+  const downloadRes = await fetch(`${baseUrl}/api/files/${okBody.file.fileId}/download`, {
+    headers: { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(downloadRes.status, 200);
   assert.deepEqual(Buffer.from(await downloadRes.arrayBuffer()), pdfBytes);
 
