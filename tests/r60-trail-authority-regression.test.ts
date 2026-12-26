@@ -28,8 +28,9 @@ test('structural plan confirmation works unpaired while native mutation remains 
       report.stories.some((story) => story.storyId === item.targetStoryId && story.isActive && story.editSafety === 'safe-editable')
     )!;
     assert.ok(article);
+    const localToken = String(app.locals.localApiToken);
     const patch = await fetch(`${origin}/api/issue-plans/${plan.planId}`, {
-      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      method: 'PATCH', headers: { 'content-type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
       body: JSON.stringify({ expectedVersion: plan.version, articles: plan.articles.map((item) =>
         item.articleId === article.articleId ? { ...item, bindingStatus: 'confirmed' } : item) }),
     });
@@ -39,7 +40,7 @@ test('structural plan confirmation works unpaired while native mutation remains 
     assert.equal(updated.articles.find((item) => item.articleId === article.articleId)?.bindingStatus, 'confirmed');
     assert.equal(updated.nativeLayoutVerified, false);
     const validation = await fetch(`${origin}/api/operations/validate`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-FolioWeave-Local-Token': localToken },
       body: JSON.stringify({ fileId: file.fileId, planId: plan.planId, expectedVersion: updated.version,
         operation: { schemaVersion: SCHEMA_VERSION, operationId: 'r60-unpaired',
           documentFingerprint: report.documentFingerprint, operation: 'replace_story_content',

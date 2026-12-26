@@ -261,11 +261,12 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
     dataRoot: path.join(root, 'data'),
   });
   const { server, baseUrl } = await listenApp(app);
+  const localApiToken = String(app.locals.localApiToken);
 
   try {
     // 1. Default full route (uncompressed) preserves backward compatibility with top-level archetypes
     const fullUncompressed = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'identity' },
+      headers: { 'Accept-Encoding': 'identity', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(fullUncompressed.status, 200);
     assert.equal(fullUncompressed.headers['content-encoding'], undefined);
@@ -278,7 +279,7 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
 
     // 2. Compact projection omits top-level archetypes while preserving designProfile.archetypes
     const compactUncompressed = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}?projection=compact`, {
-      headers: { 'Accept-Encoding': 'identity' },
+      headers: { 'Accept-Encoding': 'identity', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(compactUncompressed.status, 200);
     const compactEtag = compactUncompressed.headers['etag'];
@@ -290,7 +291,7 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
 
     // 3. Gzip negotiation
     const gzipResp = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}?projection=compact`, {
-      headers: { 'Accept-Encoding': 'gzip' },
+      headers: { 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(gzipResp.status, 200);
     assert.equal(gzipResp.headers['content-encoding'], 'gzip');
@@ -300,7 +301,7 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
 
     // 4. Brotli negotiation
     const brResp = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}?projection=compact`, {
-      headers: { 'Accept-Encoding': 'gzip, br' },
+      headers: { 'Accept-Encoding': 'gzip, br', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(brResp.status, 200);
     assert.equal(brResp.headers['content-encoding'], 'br');
@@ -309,7 +310,7 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
 
     // 5. q=0 disables compression
     const disabledResp = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
-      headers: { 'Accept-Encoding': 'br;q=0, gzip;q=0' },
+      headers: { 'Accept-Encoding': 'br;q=0, gzip;q=0', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(disabledResp.status, 200);
     assert.equal(disabledResp.headers['content-encoding'], undefined);
@@ -323,7 +324,7 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
     }) as typeof repo.getWorkspaceSnapshot;
 
     const notModified = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}?projection=compact`, {
-      headers: { 'If-None-Match': compactEtag, 'Accept-Encoding': 'gzip' },
+      headers: { 'If-None-Match': compactEtag, 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(notModified.status, 304);
     assert.equal(notModified.body.byteLength, 0);
@@ -333,10 +334,16 @@ test('GET /api/projects/:projectId supports ETag/304 with zero snapshot serializ
     // 7. Mutation bumps revision and invalidates old ETag
     await repo.ingestBuffer(project.projectId, 'second-proof.pdf', buildSampleSourceProofPdfBuffer(), false);
     const afterMutation = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}?projection=compact`, {
-      headers: { 'If-None-Match': compactEtag, 'Accept-Encoding': 'gzip' },
+      headers: { 'If-None-Match': compactEtag, 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
     });
     assert.equal(afterMutation.status, 200);
     assert.notEqual(afterMutation.headers['etag'], compactEtag);
+
+    // 8. Missing project returns 404
+    const missingRes = await rawHttpRequest(baseUrl, '/api/projects/does-not-exist', {
+      headers: { 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(missingRes.status, 404);
   } finally {
     await closeServer(server);
     rmSync(root, { recursive: true, force: true });
@@ -372,6 +379,8 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     }),
   });
   const { server, baseUrl } = await listenApp(app);
+  const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+  const jsonHeaders = { 'Content-Type': 'application/json', ...authHeaders };
 
   // Poison getWorkspaceSnapshot to prove these routes never call it
   const originalSnapshot = repo.getWorkspaceSnapshot.bind(repo);
@@ -381,14 +390,22 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
 
   try {
     // GET /api/render-jobs
-    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`);
+    const jobsRes = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`, {
+      headers: authHeaders,
+    });
     assert.equal(jobsRes.status, 200);
     assert.deepEqual(await jobsRes.json(), { jobs: [] });
+
+    const jobsMissing = await fetch(`${baseUrl}/api/render-jobs?projectId=missing-proj`, {
+      headers: authHeaders,
+    });
+    assert.equal(jobsMissing.status, 404);
+    assert.equal((await jobsMissing.json()).error, 'PROJECT_NOT_FOUND');
 
     // POST /api/render-jobs
     const renderRes = await fetch(`${baseUrl}/api/render-jobs`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         adapterId: 'dry-run-structural',
         projectId: project.projectId,
@@ -399,10 +416,23 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     });
     assert.equal(renderRes.status, 201);
 
+    const badJobRes = await fetch(`${baseUrl}/api/render-jobs`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        issuePlanId: 'nonexistent-plan',
+        sourceFileId: idml.file.fileId,
+        idempotencyKey: 'narrow-job-key-2',
+      }),
+    });
+    assert.equal(badJobRes.status, 404);
+    assert.equal((await badJobRes.json()).error, 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND');
+
     // POST /api/ai/consent
     const consentRes = await fetch(`${baseUrl}/api/ai/consent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docx.article!.articleId,
@@ -417,7 +447,7 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     // POST /api/ai/suggest-article
     const suggestRes = await fetch(`${baseUrl}/api/ai/suggest-article`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: JSON.stringify({
         projectId: project.projectId,
         articleId: docx.article!.articleId,
@@ -427,6 +457,19 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     assert.equal(suggestRes.status, 200);
     const suggested = await suggestRes.json() as { proposal: { articleId: string } };
     assert.equal(suggested.proposal.articleId, docx.article!.articleId);
+
+    const missingArticleRes = await fetch(`${baseUrl}/api/ai/consent`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        articleId: 'missing-article',
+        disclosureVersion: 'gemini-minimized-v1',
+        confirmed: true,
+      }),
+    });
+    assert.equal(missingArticleRes.status, 404);
+    assert.equal((await missingArticleRes.json()).error, 'AI_ARTICLE_NOT_FOUND');
 
     // MCP get_project_overview
     const mcpServer = createFolioWeaveMcpServer(repo);

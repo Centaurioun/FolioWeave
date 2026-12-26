@@ -276,11 +276,13 @@ async function benchmarkFixture(name: string, projectCount: number) {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Failed to bind benchmark server');
     const baseUrl = `http://127.0.0.1:${address.port}`;
+    const localApiToken = String(app.locals.localApiToken);
+    const authHeaders = { 'X-FolioWeave-Local-Token': localApiToken };
 
     try {
-      const httpFull = await rawGet(baseUrl, `/api/projects/${targetProjectId}`, { 'Accept-Encoding': 'identity' });
-      const httpCompactGzip = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'gzip' });
-      const httpCompactBr = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'br' });
+      const httpFull = await rawGet(baseUrl, `/api/projects/${targetProjectId}`, { 'Accept-Encoding': 'identity', ...authHeaders });
+      const httpCompactGzip = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'gzip', ...authHeaders });
+      const httpCompactBr = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'br', ...authHeaders });
       const etag = String(httpCompactGzip.headers['etag'] ?? '');
 
       const http304Samples: number[] = [];
@@ -288,6 +290,7 @@ async function benchmarkFixture(name: string, projectCount: number) {
         const res = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, {
           'Accept-Encoding': 'gzip',
           'If-None-Match': etag,
+          ...authHeaders,
         });
         if (res.status !== 304) throw new Error(`Expected 304 Not Modified, got ${res.status}`);
         http304Samples.push(res.elapsedMs);
