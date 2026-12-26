@@ -335,6 +335,13 @@ test('API capability guard matches Express case-insensitive routes before dispat
   });
   assert.equal(nonExceptionMethod.status, 403, 'methods outside the bearer callback exception still require the API token');
   assert.equal(JSON.parse(nonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  const discoveryNonExceptionMethod = await sendRawHttp(f.port, {
+    method: 'GET', path: '/API/NATIVE-DISCOVERY/REPORT',
+    headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(discoveryNonExceptionMethod.status, 403, 'discovery methods outside POST/OPTIONS still require the API token');
+  assert.equal(JSON.parse(discoveryNonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
 });
 
 test('host, cross-site Referer, cross-site Origin, and duplicate headers are rejected with 403 even with a valid token', async (t) => {
