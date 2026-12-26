@@ -117,3 +117,19 @@ SRA-02 is submitted as draft PR #196 at exact head `2f7b40b94fff962df3be5b6b5f6e
 R29's continuity evidence location is [qualification-register.md](qualification-register.md), subsection `FW-STITCH-CONTINUITY-BASELINE-01`; the evidence is present in branch history at `dd993b639e72cb6ab07ea3cf9dbe1134c7a8c0cf` and carried forward. This closes the requested path/commit pointer without claiming recovery of original R22–R24 authority.
 
 This checkpoint incorporates the current verified governance receipts and continuity evidence. The documentation PR should now receive final independent review at its exact head; later portfolio changes belong in forward amendments rather than moving this checkpoint indefinitely.
+
+## Forward checkpoint — FW-STITCH-R31 (2026-12-26T07:10Z)
+
+The R29 governance checkpoint was integrated as #185 at `dcb4b91590ab12915dbd61206ea622b274244a4a`; exact-head CI `51912392569` passed before merge and post-merge CI `51913389544` was pending at this observation. Its expected merge tree `1d725535d2b32189e7c8c58de446ee0e6c2c0597` matched the integration tree. The frozen checkpoint was not amended.
+
+SRA-02 #196 was integrated at `1b1486eb7c0910a9e239b9eef73d35384f574a70`; exact-head CI `51912215768` passed, independent exact-head review found no blocker, and expected tree `54b95f69dd053596f093b8d827f4d30e714fa21f` matched. Post-merge CI `51913554668` was pending. The accepted scope is client project-lifecycle isolation; the within-project proposal accumulation residual is reduced but not eliminated, and no quantitative browser-memory or RSS bound is established.
+
+Fresh paginated inventory at this checkpoint: 195 total PRs, 101 open, 91 merged, 3 closed-unmerged, 25 open drafts, 70 open Stitch-authored and 31 other open; highest #196.
+
+PR #193 remains open at exact head `5e7ca544e101c29b04040bbceca2a085e917160a`, target `4672fa3bbc12a358e2b0605c82e455f44c294184`, with hosted CI `51910464014` passing. Refinement `FW-STITCH-REF-PACKAGING-01` was submitted as comment `8087225505` to preserve the production operator entrypoints after removing `tsx`; no revision had returned at this checkpoint. Do not execute backup, provisioning, recovery, native or live MCP operations while qualifying the distribution.
+
+`FW-STITCH-CONTINUITY-BASELINE-01` is operationally closed as `HISTORICAL_RECORD_UNAVAILABLE — PRESENT_STATE_RECONCILED`. The evidence path remains [qualification-register.md](qualification-register.md); original R22–R24 messages remain unavailable and are not represented as recovered.
+
+### R31 CI follow-up (2026-12-26T07:11Z)
+
+Post-merge CI `51913389544` for #185 completed successfully on `dcb4b91590ab12915dbd61206ea622b274244a4a`. Post-merge CI `51913554668` for #196 remained in progress on `1b1486eb7c0910a9e239b9eef73d35384f574a70` at this follow-up.
