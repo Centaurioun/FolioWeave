@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import {
-  DesignEra,
+  type DesignEra,
   SCHEMA_VERSION,
-  StyleDriftReport,
+  type StyleDriftReport,
   StyleDriftReportSchema,
 } from '@folioweave/contracts';
 import {

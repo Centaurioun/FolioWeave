@@ -71,8 +71,11 @@ export type TargetResolutionErrorCode =
   | 'PLAN_MISMATCH' | 'TARGET_UNAVAILABLE' | 'UNSAFE_PATH';
 
 export class TargetResolutionError extends Error {
-  constructor(readonly code: TargetResolutionErrorCode, message: string) {
+  readonly code: TargetResolutionErrorCode;
+
+  constructor(code: TargetResolutionErrorCode, message: string) {
     super(message);
+    this.code = code;
     this.name = 'TargetResolutionError';
   }
 }

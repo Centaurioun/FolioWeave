@@ -118,8 +118,13 @@ export class HostLockStateError extends Error {
 // Internal handoff. Reconciliation callbacks run outside the mutation guard,
 // and their decisions are checked against the original file identity on return.
 class StaleLockDecisionRequired extends Error {
-  constructor(readonly payload: HostLockPayload, readonly identity: LockFileIdentity) {
+  readonly payload: HostLockPayload;
+  readonly identity: LockFileIdentity;
+
+  constructor(payload: HostLockPayload, identity: LockFileIdentity) {
     super('STALE_LOCK_DECISION_REQUIRED');
+    this.payload = payload;
+    this.identity = identity;
   }
 }
 

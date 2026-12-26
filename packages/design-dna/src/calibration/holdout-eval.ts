@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  ArchetypeLibrary,
+  type ArchetypeLibrary,
   ArchetypeRetrievalRequestSchema,
   SCHEMA_VERSION,
 } from '@folioweave/contracts';

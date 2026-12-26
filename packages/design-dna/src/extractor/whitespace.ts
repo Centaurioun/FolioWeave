@@ -1,5 +1,5 @@
-import { IdmlTextFrameRecord, IdmlImageFrameRecord } from '@folioweave/contracts';
-import { ExtractedPageGeometry, ExtractedWhitespaceMetrics } from './types.ts';
+import { type IdmlTextFrameRecord, type IdmlImageFrameRecord } from '@folioweave/contracts';
+import { type ExtractedPageGeometry, type ExtractedWhitespaceMetrics } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 
 type Rect = { top: number; left: number; bottom: number; right: number };

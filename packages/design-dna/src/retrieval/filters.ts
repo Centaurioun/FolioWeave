@@ -1,7 +1,7 @@
 import {
-  ArchetypeRetrievalRequest,
-  ProvenanceRichLayoutArchetype,
-  NoMatchDiagnosticReason,
+  type ArchetypeRetrievalRequest,
+  type ProvenanceRichLayoutArchetype,
+  type NoMatchDiagnosticReason,
 } from '@folioweave/contracts';
 
 export interface HardFilterEvaluation {

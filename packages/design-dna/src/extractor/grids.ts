@@ -1,5 +1,5 @@
-import { IdmlTextFrameRecord, IdmlStyleRecord } from '@folioweave/contracts';
-import { ExtractedGridStructure, ExtractedPageGeometry } from './types.ts';
+import { type IdmlTextFrameRecord, type IdmlStyleRecord } from '@folioweave/contracts';
+import { type ExtractedGridStructure, type ExtractedPageGeometry } from './types.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
 
 export function extractGridStructure(textFrames: IdmlTextFrameRecord[], styles: IdmlStyleRecord[], pages: ExtractedPageGeometry[]): ExtractedGridStructure {

@@ -1,8 +1,8 @@
 import {
-  IdmlInspectionReport,
-  ProvenanceRichLayoutArchetype,
+  type IdmlInspectionReport,
+  type ProvenanceRichLayoutArchetype,
   SCHEMA_VERSION,
-  SynthesizedDesignRule,
+  type SynthesizedDesignRule,
 } from '@folioweave/contracts';
 import {
   DETERMINISTIC_EXTRACTION_TIMESTAMP,
@@ -11,12 +11,12 @@ import {
   computeDesignDnaSha256,
 } from './canonical.ts';
 import { extractPublicationLayoutFeatures } from './extractor/index.ts';
-import { ExtractedPublicationFeatures } from './extractor/types.ts';
+import { type ExtractedPublicationFeatures } from './extractor/types.ts';
 import { deriveLayoutArchetypes } from './archetypes/derivation.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import {
-  DesignDnaCorpusEntry,
-  DesignDnaCorpusTargetUsage,
+  type DesignDnaCorpusEntry,
+  type DesignDnaCorpusTargetUsage,
   assertAdmittedDesignDnaCorpusSource,
 } from './corpus/admission.ts';
 import { assertNoCrossEraContamination } from './eras/barrier.ts';

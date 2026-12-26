@@ -151,8 +151,10 @@ export class OfflineFallbackDesignDnaProvider implements DesignDnaProvider {
 
 export class LiveDesignDnaAdapter implements DesignDnaProvider {
   private readonly archetypeMap = new Map<string, DesignDnaArchetypeLike>();
+  private readonly library?: DesignDnaLibraryLike;
 
-  public constructor(private readonly library?: DesignDnaLibraryLike) {
+  public constructor(library?: DesignDnaLibraryLike) {
+    this.library = library;
     if (library?.archetypes) {
       for (const arch of library.archetypes) {
         if (arch.calibratedNativeMeasurement === true) {

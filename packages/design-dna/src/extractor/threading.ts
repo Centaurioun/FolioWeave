@@ -1,5 +1,5 @@
-import { IdmlStoryRecord, IdmlTextFrameRecord } from '@folioweave/contracts';
-import { ExtractedStoryThreading } from './types.ts';
+import { type IdmlStoryRecord, type IdmlTextFrameRecord } from '@folioweave/contracts';
+import { type ExtractedStoryThreading } from './types.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],

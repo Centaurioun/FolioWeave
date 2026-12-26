@@ -1,4 +1,4 @@
-import { IdmlInspectionReport } from '@folioweave/contracts';
+import { type IdmlInspectionReport } from '@folioweave/contracts';
 import { extractPageGeometries } from './geometry.ts';
 import { extractGridStructure } from './grids.ts';
 import { extractWhitespaceMetrics } from './whitespace.ts';
@@ -7,8 +7,8 @@ import { extractImageOccupancy } from './occupancy.ts';
 import { extractTitlePlacementZones } from './zones.ts';
 import { extractStoryThreading } from './threading.ts';
 import {
-  ExtractedPublicationFeatures,
-  ExtractedSpreadFeatures,
+  type ExtractedPublicationFeatures,
+  type ExtractedSpreadFeatures,
 } from './types.ts';
 
 export * from './types.ts';

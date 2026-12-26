@@ -1,5 +1,5 @@
-import { SCHEMA_VERSION, EditorialContentRole, ProvenanceRichLayoutArchetype, ProvenanceRichLayoutArchetypeSchema, ArchetypeSlot, LayoutProvenance } from '@folioweave/contracts';
-import { ExtractedPublicationFeatures, ExtractedSpreadFeatures } from '../extractor/types.ts';
+import { SCHEMA_VERSION, type EditorialContentRole, type ProvenanceRichLayoutArchetype, ProvenanceRichLayoutArchetypeSchema, type ArchetypeSlot, type LayoutProvenance } from '@folioweave/contracts';
+import { type ExtractedPublicationFeatures, type ExtractedSpreadFeatures } from '../extractor/types.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 
 export function deriveLayoutArchetypes(features:ExtractedPublicationFeatures,eraId='era-default',options:{extractedAt?:string}={}):ProvenanceRichLayoutArchetype[]{

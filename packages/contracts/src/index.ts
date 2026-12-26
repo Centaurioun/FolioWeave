@@ -2963,11 +2963,14 @@ export type CanonicalizationErrorCode =
   | 'ERR_CANONICALIZATION_CYCLIC_VALUE';
 
 export class CanonicalizationError extends Error {
+  readonly code: CanonicalizationErrorCode;
+
   constructor(
-    readonly code: CanonicalizationErrorCode,
+    code: CanonicalizationErrorCode,
     message: string,
   ) {
     super(`${code}: ${message}`);
+    this.code = code;
     this.name = 'CanonicalizationError';
   }
 }

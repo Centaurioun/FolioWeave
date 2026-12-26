@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
-  IdmlInspectionReport,
-  IssuePlanArticleItem,
-  StructuredArticle,
+  type IdmlInspectionReport,
+  type IssuePlanArticleItem,
+  type StructuredArticle,
   StructuredArticleSchema,
-  UploadedFileRecord,
-  VersionedIssuePlan,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '@folioweave/contracts';
 import { buildArticleEditorialLedger } from '@folioweave/docx-core';

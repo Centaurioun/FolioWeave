@@ -1,5 +1,5 @@
-import { IdmlImageFrameRecord, IdmlTextFrameRecord } from '@folioweave/contracts';
-import { ExtractedPageGeometry } from './types.ts';
+import { type IdmlImageFrameRecord, type IdmlTextFrameRecord } from '@folioweave/contracts';
+import { type ExtractedPageGeometry } from './types.ts';
 
 type Frame = IdmlImageFrameRecord | IdmlTextFrameRecord;
 export type Bounds = { top:number; left:number; bottom:number; right:number };

@@ -1,17 +1,17 @@
 import crypto from 'node:crypto';
 import {
-  ContentSegment,
-  ContentSegmentRole,
-  DocxTrackedRevision,
-  EditorialContentRole,
+  type ContentSegment,
+  type ContentSegmentRole,
+  type DocxTrackedRevision,
+  type EditorialContentRole,
   SCHEMA_VERSION,
-  StructuredArticle,
+  type StructuredArticle,
   StructuredArticleSchema,
 } from '@folioweave/contracts';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '@folioweave/idml-core';
 import {
   extractDirectText,

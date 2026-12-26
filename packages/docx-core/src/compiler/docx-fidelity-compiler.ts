@@ -3,29 +3,29 @@ import { XMLParser, XMLBuilder } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '@folioweave/idml-core';
-import { buildDocxContentLedger, DocxContentLedger } from '../content-ledger.ts';
+import { buildDocxContentLedger, type DocxContentLedger } from '../content-ledger.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
 import { prepareDocxFieldReference } from '../reference-preparation.ts';
 import { buildDocxMediaLibrary } from '../media-preparation.ts';
 import {
-  DocxFidelityBlock,
-  DocxFidelityCompilationResult,
+  type DocxFidelityBlock,
+  type DocxFidelityCompilationResult,
   DocxFidelityCompilationResultSchema,
-  DocxFidelityCompilerOptions,
-  DocxFidelityFieldReference,
-  DocxFidelityHyperlink,
-  DocxFidelityIR,
-  DocxFidelityMediaOccurrence,
-  DocxFidelityNoteReferenceRef,
-  DocxFidelityParagraphBlock,
-  DocxFidelityRevision,
-  DocxFidelityRun,
-  DocxFidelityTableBlock,
-  DocxFidelityUnsupportedBlock,
+  type DocxFidelityCompilerOptions,
+  type DocxFidelityFieldReference,
+  type DocxFidelityHyperlink,
+  type DocxFidelityIR,
+  type DocxFidelityMediaOccurrence,
+  type DocxFidelityNoteReferenceRef,
+  type DocxFidelityParagraphBlock,
+  type DocxFidelityRevision,
+  type DocxFidelityRun,
+  type DocxFidelityTableBlock,
+  type DocxFidelityUnsupportedBlock,
   SCHEMA_VERSION,
 } from './ir-types.ts';
 import { generateDocxLossReport } from './loss-accounting.ts';

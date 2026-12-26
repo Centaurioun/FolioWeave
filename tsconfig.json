@@ -24,7 +24,7 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "packages/**/.tsbuild"],
+  "exclude": ["dist", "dist-server", "packages/**/.tsbuild"],
   "references": [
     { "path": "./packages/contracts" },
     { "path": "./packages/ai-provider" },

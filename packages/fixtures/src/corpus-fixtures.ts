@@ -2,38 +2,38 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import {
-  EditOperation,
+  type EditOperation,
   EditorialContentRoleSchema,
-  IdmlInspectionReport,
+  type IdmlInspectionReport,
   ProjectRecordSchema,
   SCHEMA_VERSION,
-  SemanticDocumentContext,
-  StructuredArticle,
-  UploadedFileRecord,
+  type SemanticDocumentContext,
+  type StructuredArticle,
+  type UploadedFileRecord,
   UploadedFileRecordSchema,
   validateStoryTarget,
-  VersionedIssuePlan,
+  type VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '@folioweave/contracts';
 import { inspectIdmlBuffer } from '@folioweave/idml-core';
 import {
   compileDocxFidelity,
-  DocxFidelityCompilationResult,
+  type DocxFidelityCompilationResult,
   parseDocxBuffer,
 } from '@folioweave/docx-core';
 import {
   AdobeInDesignUxpRendererAdapter,
   buildIssueProductionOutput,
   DryRunStructuralRendererAdapter,
-  IssueProductionOutput,
+  type IssueProductionOutput,
 } from '@folioweave/renderer-contracts';
 import {
   evaluateSyntheticPilotObservation,
   PILOT_READ_ONLY_CAPABILITIES,
-  PilotHostObservation,
-  PilotProbeRequest,
+  type PilotHostObservation,
+  type PilotProbeRequest,
   PilotProbeRequestSchema,
-  PilotTrustedContext,
+  type PilotTrustedContext,
 } from '@folioweave/native-bridge';
 
 /**

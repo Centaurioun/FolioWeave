@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import {
-  ArchetypeLibrary,
+  type ArchetypeLibrary,
   ArchetypeRetrievalRequestSchema,
   IssueCompositionRoleStyleMappingSchema,
-  ProvenanceRichLayoutArchetype,
+  type ProvenanceRichLayoutArchetype,
   ProvenanceRichLayoutArchetypeSchema,
   SCHEMA_VERSION,
-  SynthesizedDesignRule,
+  type SynthesizedDesignRule,
   SynthesizedDesignRuleSchema,
 } from '@folioweave/contracts';
 
@@ -16,7 +16,7 @@ import {
   computeDesignDnaSha256,
 } from './canonical.ts';
 import {
-  DesignDnaCorpusTargetUsage,
+  type DesignDnaCorpusTargetUsage,
   assertAdmittedDesignDnaCorpusSource,
 } from './corpus/admission.ts';
 import { assertNoCrossEraContamination } from './eras/barrier.ts';

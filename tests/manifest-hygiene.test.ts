@@ -76,7 +76,16 @@ function readBunLockfile(): BunLockfile {
 
 function extractScriptFileTargets(command: string): string[] {
   const tokens = command.trim().split(/\s+/);
-  return tokens.filter((token) => /\.(?:ts|mts|cts|js|mjs|cjs)$/.test(token));
+  return tokens.filter((token) => !token.startsWith('-') && /\.(?:ts|mts|cts|js|mjs|cjs)$/.test(token));
+}
+
+function buildOutputs(scripts: Record<string, string>): Set<string> {
+  const outputs = new Set<string>();
+  for (const command of [scripts.build, scripts['build:server']]) {
+    if (!command) continue;
+    for (const match of command.matchAll(/--outfile=([^\s]+)/g)) outputs.add(match[1].replace(/^[\"']|[\"']$/g, ''));
+  }
+  return outputs;
 }
 
 test('package.json scripts target existing files, omit retired/misleading scripts, and expose active operator CLIs', () => {
@@ -85,17 +94,17 @@ test('package.json scripts target existing files, omit retired/misleading script
 
   assert.equal(scripts.preview, undefined, 'misleading backend-less preview script must be omitted');
   assert.equal(scripts['native:publish'], undefined, 'retired native:publish script must be omitted');
-  assert.equal(scripts.clean, 'rm -rf dist packages/*/.tsbuild');
-  assert.equal(scripts['backup:local'], 'tsx tools/local-backup.ts');
-  assert.equal(
-    scripts['authority:provision'],
-    'node --import tsx tools/native-inspector/provision-execution-authority.ts',
-  );
-  assert.equal(scripts['native:recover'], 'tsx tools/native-inspector/run-coordinated-recovery.ts');
+  assert.equal(scripts.clean, 'rm -rf dist dist-server packages/*/.tsbuild');
+  assert.equal(scripts['backup:local'], 'node dist-server/local-backup.js');
+  assert.equal(scripts['authority:provision'], 'node dist-server/provision-execution-authority.js');
+  assert.equal(scripts['native:recover'], 'node dist-server/run-coordinated-recovery.js');
+  assert.equal(scripts['native:approval-key:init'], 'node dist-server/init-native-approval-key.js');
 
+  const generatedTargets = buildOutputs(scripts);
   for (const [name, command] of Object.entries(scripts)) {
     const targets = extractScriptFileTargets(command);
     for (const target of targets) {
+      if (generatedTargets.has(target)) continue;
       assert.ok(
         existsSync(join(repositoryRoot, target)),
         `package.json script "${name}" targets missing file "${target}"`,
@@ -148,6 +157,8 @@ test('package.json and bun.lock omit unused motion/autoprefixer, keep lockfileVe
 
   const rootWorkspace = lockfile.workspaces?.[''];
   assert.ok(rootWorkspace, 'bun.lock must contain root workspace entry');
+  assert.deepEqual(rootWorkspace.dependencies ?? {}, manifest.dependencies ?? {}, 'bun.lock dependencies must match package.json');
+  assert.deepEqual(rootWorkspace.devDependencies ?? {}, manifest.devDependencies ?? {}, 'bun.lock devDependencies must match package.json');
   assert.equal(rootWorkspace.dependencies?.motion, undefined, 'bun.lock workspace must not list motion');
   assert.equal(rootWorkspace.devDependencies?.autoprefixer, undefined, 'bun.lock workspace must not list autoprefixer');
   assert.equal(rootWorkspace.devDependencies?.esbuild, '^0.28.0', 'bun.lock workspace must list esbuild ^0.28.0');

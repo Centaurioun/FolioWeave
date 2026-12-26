@@ -1,10 +1,10 @@
 import {
   SCHEMA_VERSION,
-  ArchetypeLibrary,
+  type ArchetypeLibrary,
   ArchetypeLibrarySchema,
-  EditorialContentRole,
-  ProvenanceRichLayoutArchetype,
-  SynthesizedDesignRule,
+  type EditorialContentRole,
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
 } from '@folioweave/contracts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
 import { filterByDesignEraStrict } from '../eras/barrier.ts';

@@ -1,6 +1,6 @@
 import {
-  ProvenanceRichLayoutArchetype,
-  SynthesizedDesignRule,
+  type ProvenanceRichLayoutArchetype,
+  type SynthesizedDesignRule,
 } from '@folioweave/contracts';
 
 export type EraScopedCandidate =
