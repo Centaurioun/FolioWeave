@@ -42,3 +42,63 @@ Use isolated worktrees and dependency directories for qualification. Preserve th
 ## Trail advisory disposition
 
 `trail check` reports no conflicts. Its latest run reports four non-blocking lexical matches: README.md:7, operating-protocol.md:3, and qualification-register.md:7 match a historical security branch learning, which the tool itself labels unrelated to these files; operating-protocol.md:11 matches a versioned-plan learning because it states that CI is necessary when required. These passages preserve campaign boundaries and evidence standards; none reintroduces the rejected paired-session gate or a product plan-validation rule.
+
+## Dated amendment — FW-STITCH-R21 (2026-12-26T04:23Z)
+
+### Reversible acceptance
+
+Technical acceptance is an evidence-backed, scope-specific decision, not an irreversible designation. When material counterevidence appears, reopen the affected acceptance dimension, preserve the earlier evidence as historical, and add a dated disposition. Do not erase unrelated valid evidence or silently change an accepted candidate's identity.
+
+### Project-owned snapshot invariant
+
+Whenever project-scoped content is rendered, its owning `projectId` must match the active project identity. During a mismatch or pending initial load, show a loading, empty, or error state; never show another project's files, plans, Stories, or project-scoped actions. Prefer explicit data ownership plus a render guard. Preserve useful view preferences where a safe empty state can keep the view mounted. Deterministically test delayed success, failed initial load, and A→B→A stale responses.
+
+### Adaptive integration frontier
+
+The ordered integration queue is a working sequence, not a dependency graph. A blocker in one family does not hold unrelated candidates when changed-file and semantic dependency analysis show independence and each candidate passes current-target gates. As of this amendment, #163 and #152 are integrated and post-merge CI passed; #131 is on hold pending draft successor #186 exact-head hosted CI. Continue #180's publication-race qualification and the #129/#154 final gates independently. Preserve the #113 trigger outcome finding and #163 relationship-target caveat in the residual register.
+
+### Governance persistence
+
+Current `main` is `7aa5d5d46d8525bdb749afe759705e80d4e82d45`. This governance branch incorporated it with forward merge commit `35665f8f9701134c2563049f49abf3ab63c4ff19` before recording the #163/#152 receipts and #131 reopening. PR #185 remains draft; this amendment remains proposed until its new commit, remote head, and hosted CI are verified.
+
+## Dated amendment — FW-STITCH-R22 (2026-12-26T04:37Z)
+
+### Connected GitHub integration executor
+
+The previous CLI merge attempt's HTTP 403 remains part of the audit history. A read-only identity and permission check established the connected GitHub account as `Centaurioun` with `admin` permission on `Centaurioun/FolioWeave`. Use the connected GitHub merge tool as the single lane executor when an exact expected head is supplied and all technical gates are current. #129 was merged through that tool with expected head `292ac7f021137a9720d6aa4e2ff85552d274ed00`; GitHub returned merge commit `c51e165405cb2365268735fbfb33af7da7b91b0c`. Its parents are exact current target `b913b8eaff60cc6b23dae4edc754e333d7c8ac42` and candidate, and its tree equals precomputed expected `e2a47b06acd4f35c69ebfa041f8ebc0449a01ac7`. This establishes a supported executor path for the campaign; it does not change protected native or production boundaries.
+
+### Current qualification sequence
+
+After #129 integration, #154 was requalified against the new target in a fresh isolated worktree. Its merge is conflict-free with expected tree `a372ff922b23f0e439f04eee0470690e80ffda46`; full tests passed 1,291/1,291, typecheck and build passed, and the exact candidate hosted checks plus independent review pass. Hold its integration until #129's post-merge CI 51897448747 passes, then re-fetch the exact target, confirm #154 head and checks have not changed, recompute expected tree, and perform a new final gate.
+
+### Live PR state correction
+
+The live PR API reports #131 MERGED at head `1765890d93b05331488494573baccdfbe1794a95` with merge commit `baec7087be329ea249c0de674813fa53e682477b`. That differs from R21's accepted candidate head `b56d8d0204963596b015c975a744dc52060ba28c`. Preserve both identities and the R21 counterexample. The verified successor #186 is merged as `b913b8eaff60cc6b23dae4edc754e333d7c8ac42`, with post-merge CI 51896644802 passing. This supersedes the previous local statement that #131 was still open and #186 was draft.
+
+Current `main` at this checkpoint is `c51e165405cb2365268735fbfb33af7da7b91b0c`. The current complete inventory is 185 total, 99 open, 83 merged, 3 closed, 26 open drafts, 67 Stitch-authored open, and 32 other open. PR #185 remains draft and its governance text is still proposed until the forward commit, remote head, and hosted CI are verified.
+
+## Dated amendment — FW-STITCH-R23 (2026-12-26T04:40Z)
+
+PR #154 merged as `e1f25c40aac92c2b6e61c9899be9a8e0b02fe6bf`, with exact parents `c51e165405cb2365268735fbfb33af7da7b91b0c` and `7c667a17f92dda74128c18a0473903fb41f61d94`, and tree equal to expected `a372ff922b23f0e439f04eee0470690e80ffda46`. Post-merge run 51897915324 passed. Current `main` is `e1f25c40aac92c2b6e61c9899be9a8e0b02fe6bf`.
+
+The R23 live portfolio observation was 189 PRs, including four newly discovered open Stitch PRs #187–#190. See R24 for the current 193-PR observation, post-#190 integration state, and new #191–#194 family grouping. No backup/restore candidate was merged or exercised against user data in that checkpoint.
+
+## Dated operating amendment — FW-STITCH-R24 (2026-12-26T05:02Z)
+
+The latest inventory expanded the portfolio to 193 PRs through #194. Continue adaptive family review: packaging candidates #187/#191/#193; toolchain candidates #188/#189/#192; snapshot candidates #190/#194. Family labels represent problem/contribution similarity only; compare changed scope and dependencies before treating candidates as alternatives. Reuse prior-target test evidence only as historical evidence and rerun qualification after target changes. #190's post-merge CI passed, but its synchronous compression and unbounded payload residual demonstrates why a measured latency improvement cannot close a payload/memory finding. Prioritize #194 contract and resource-bound review before any disposition; in parallel, current-target requalification of narrow #187/#188 can proceed without mixing shared changes. Do not run provisioning, recovery, restore, or native operations against user data.
+
+## Dated operating amendment — FW-STITCH-R25 (2026-12-26T05:11Z)
+
+The actual R25 response authorized direct #194 remediation and integration of #188 after its exact current-target gate. #188 merged with exact parent and expected-tree checks; post-merge CI 51901173861 passed. R25 #194 design gate comes before code: establish supported workspace contract and sizes, limits, and every UI consumer; compare active-project-only retention with bounded LRU; compare paginated or genuinely compact API shapes; ensure resource limits act before or during materialization; preserve complete editorial content. Validate cache identity/invalidation, wildcard and q negotiation, legitimate larger workspaces, peak memory and event-loop responsiveness, then obtain independent final review on the successor exact head. Keep #194 original history unchanged.
+
+R25 also rules out maximizing execution concurrency blindly. The #187 full suite passed serially but one R66 probe test timed out under a two-suite concurrent run. Record the failure, verify the test's 800 ms per-stage mechanism and whether that concurrency is a supported execution condition, and compare baseline if needed. Do not raise timeout or weaken the assertion without root-cause evidence. Schedule heavy qualification according to resource capacity.
+
+### R22–R24 continuity ledger
+
+Before the next substantive exchange, report the repository-backed R22–R24 receipts and current dispositions without inferring absent authority. R22 records the #131/#186 state correction and #129 merge; R23 records #154 merge; R24 records #190 merge and new inventory. Existing dated qualification entries preserve exact heads, trees, post-merge checks and limitations. Carry forward #113's reopened duplicate-trigger objective, #163 relationship target caveat, #119 writer-authority hold, #180 publication-race residual, and backup-streaming memory limitation. A checkpoint's completion of this reconciliation is documentation continuity only; it does not change any of those technical dispositions.
+
+## Dated operating amendment — FW-STITCH-R26 (2026-12-26T05:28Z)
+
+Refresh the full paginated PR inventory on each portfolio checkpoint; number 195 is now present, so the original #112–#178 cohort is not the complete current Stitch portfolio. For #194, finish the contract/resource design before creating a successor. Assess #195 against the same response-size and materialization criteria; its default summary reduction is useful only if detail routes and aggregate collections are also bounded. Keep qualification work isolated from the root checkout and do not mix #194/#195 API alternatives until their contracts and consumers are compared.
+
+#189's current-target qualification overlay must retain #188's protected package script invocation. Treat test-suite timeout failures as counterexamples until a stable exact-target full-suite pass is observed. A separate passing R66 file run cannot replace the aggregate suite gate. Do not widen the 800 ms timeout or alter assertions without evidence identifying the cause.
