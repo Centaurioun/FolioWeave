@@ -781,85 +781,191 @@ export const DesignDnaView: React.FC<{
 // ---------------------------------------------------------------------------
 
 export interface DocxAccountabilitySummary {
-  status: 'empty' | 'clean' | 'warning';
-  label: string;
-  toneClassName: string;
+  articleCount: number;
   totalSourceBlocks: number;
   preservedBlocks: number;
-  unsupportedBlocks: number;
   reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
   unlinkedFootnotesCount: number;
   warningsCount: number;
+  inconsistentArticlesCount: number;
+  hasIssues: boolean;
+  status: 'empty' | 'complete' | 'review-required';
+  label: string;
+  detail: string;
+  toneClass: string;
 }
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
 
 export function summarizeDocxAccountability(
   articles: readonly StructuredArticle[],
 ): DocxAccountabilitySummary {
   if (articles.length === 0) {
     return {
-      status: 'empty',
-      label: 'Henüz DOCX yazması yok',
-      toneClassName: 'text-[#625C56]',
+      articleCount: 0,
       totalSourceBlocks: 0,
       preservedBlocks: 0,
-      unsupportedBlocks: 0,
       reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
       unlinkedFootnotesCount: 0,
       warningsCount: 0,
+      inconsistentArticlesCount: 0,
+      hasIssues: false,
+      status: 'empty',
+      label: 'Henüz DOCX yazması yok',
+      detail: '',
+      toneClass: 'text-[#625C56]',
     };
   }
 
   let totalSourceBlocks = 0;
   let preservedBlocks = 0;
-  let unsupportedBlocks = 0;
   let reviewRequiredBlocks = 0;
+  let unsupportedBlocks = 0;
   let unlinkedFootnotesCount = 0;
+  let unlinkedEndnotesCount = 0;
   let warningsCount = 0;
+  let inconsistentArticlesCount = 0;
 
   for (const article of articles) {
-    const loss = article.lossAccounting;
-    totalSourceBlocks += loss.totalSourceBlocks;
-    preservedBlocks += loss.preservedBlocks;
-    unsupportedBlocks += loss.unsupportedBlocks;
-    reviewRequiredBlocks += loss.reviewRequiredBlocks;
-    unlinkedFootnotesCount += loss.unlinkedFootnotesCount ?? 0;
-    warningsCount += loss.warnings.length;
+    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
+    const hasValidTotals =
+      Boolean(la) &&
+      isNonNegativeInt(la?.totalSourceBlocks) &&
+      isNonNegativeInt(la?.preservedBlocks) &&
+      isNonNegativeInt(la?.reviewRequiredBlocks) &&
+      isNonNegativeInt(la?.unsupportedBlocks) &&
+      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
+      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
+      Array.isArray(la?.warnings);
+
+    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
+    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
+    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
+    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
+    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
+    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
+    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
+
+    if (!hasValidTotals) {
+      inconsistentArticlesCount += 1;
+      continue;
+    }
+
+    const accountedBlocks =
+      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
+    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
+      inconsistentArticlesCount += 1;
+    }
   }
 
   const issueParts: string[] = [];
   if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
-  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme bloğu`);
-  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} bağlantısız dipnot`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
+  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
   if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+  if (inconsistentArticlesCount > 0) {
+    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
+  }
 
-  const hasPartialPreservation = preservedBlocks < totalSourceBlocks;
-  if (issueParts.length > 0 || hasPartialPreservation) {
-    const label = issueParts.length > 0
-      ? `İnceleme gerekli (${issueParts.join(', ')})`
-      : `Eksik blok koruması (${preservedBlocks}/${totalSourceBlocks} blok)`;
+  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
     return {
-      status: 'warning',
-      label,
-      toneClassName: 'text-[#B45309]',
+      articleCount: articles.length,
       totalSourceBlocks,
       preservedBlocks,
-      unsupportedBlocks,
       reviewRequiredBlocks,
+      unsupportedBlocks,
       unlinkedFootnotesCount,
       warningsCount,
+      inconsistentArticlesCount,
+      hasIssues: true,
+      status: 'review-required',
+      label: 'İnceleme Gerekli',
+      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
+      toneClass: 'text-[#B45309]',
     };
   }
 
   return {
-    status: 'clean',
-    label: '%100 (Sessiz silme yok)',
-    toneClassName: 'text-[#137A3B]',
+    articleCount: articles.length,
     totalSourceBlocks,
     preservedBlocks,
-    unsupportedBlocks,
-    reviewRequiredBlocks,
-    unlinkedFootnotesCount,
-    warningsCount,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warningsCount: 0,
+    inconsistentArticlesCount: 0,
+    hasIssues: false,
+    status: 'complete',
+    label: '%100 (Sessiz silme yok)',
+    detail: '',
+    toneClass: 'text-[#137A3B]',
+  };
+}
+
+export interface RenderStatusPresentation {
+  panelState: string;
+  statusClassName: string;
+  badgeLabel: string;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
+  notice: string | null;
+}
+
+export function getRenderStatusPresentation(
+  status: string,
+  jobState?: string,
+): RenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
+      notice: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
+      statusClassName: 'text-[#B45309] font-semibold',
+      badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      panelState: jobState ?? 'failed',
+      statusClassName: 'text-[#DC2626] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  return {
+    panelState: jobState ?? status,
+    statusClassName: 'text-[#B45309] font-semibold',
+    badgeLabel: status,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
+    notice: null,
   };
 }
 
@@ -898,11 +1004,14 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          <span
-            className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClassName}`}
-          >
+          <span className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClass}`}>
             {docxAccountability.label}
           </span>
+          {docxAccountability.detail && (
+            <span className="block mt-0.5 text-[11px] font-mono tabular-nums text-[#92400E]">
+              {docxAccountability.detail}
+            </span>
+          )}
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
@@ -984,13 +1093,19 @@ export const QualityControlView: React.FC<{
                     {a.sourceSha256.slice(0, 14)}…
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
-                    {a.lossAccounting.totalSourceBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.totalSourceBlocks)
+                      ? a.lossAccounting.totalSourceBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
-                    {a.lossAccounting.preservedBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.preservedBlocks)
+                      ? a.lossAccounting.preservedBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[var(--color-warning-text)]">
-                    {a.lossAccounting.reviewRequiredBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.reviewRequiredBlocks)
+                      ? a.lossAccounting.reviewRequiredBlocks
+                      : '—'}
                   </td>
                 </tr>
               ))}
@@ -1023,25 +1138,11 @@ export interface ExportRenderStatusPresentation {
 }
 
 export function describeExportRenderStatus(status: string): ExportRenderStatusPresentation {
-  if (status === 'visually-verified') {
-    return {
-      toneClassName: 'text-[#137A3B] font-semibold',
-      fallbackJobState: 'succeeded',
-      nativeVerificationNote: null,
-    };
-  }
-  if (status === 'structurally-validated') {
-    return {
-      toneClassName: 'text-[#B45309] font-semibold',
-      fallbackJobState: 'structurally-validated',
-      nativeVerificationNote:
-        'Yalnızca yapısal doğrulama — yerel Adobe InDesign doğrulaması çalıştırılmadı.',
-    };
-  }
+  const presentation = getRenderStatusPresentation(status);
   return {
-    toneClassName: 'text-[#B45309] font-semibold',
-    fallbackJobState: status,
-    nativeVerificationNote: null,
+    toneClassName: presentation.statusClassName,
+    fallbackJobState: presentation.panelState,
+    nativeVerificationNote: presentation.notice,
   };
 }
 
@@ -1056,25 +1157,25 @@ export type DurableInspectionResult = {
 export const ExportRenderResultPanel: React.FC<{
   result: DurableInspectionResult;
 }> = ({ result }) => {
-  const statusPresentation = describeExportRenderStatus(result.status);
+  const presentation = getRenderStatusPresentation(result.status, result.job?.state);
   return (
     <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
       <JobProgressPanel
         jobId={result.job?.jobId ?? result.jobId}
-        state={result.job?.state ?? statusPresentation.fallbackJobState}
+        state={presentation.panelState}
         jobVersion={result.job?.jobVersion}
         warnings={result.warnings}
       />
       <div>
         <strong>İş Kimliği (jobId):</strong> {result.jobId} ·{' '}
         <strong>Durum (RenderStatus):</strong>{' '}
-        <span className={statusPresentation.toneClassName}>
-          {result.status}
+        <span className={presentation.statusClassName}>
+          {presentation.badgeLabel}
         </span>
       </div>
-      {statusPresentation.nativeVerificationNote && (
+      {presentation.notice && (
         <div className="text-[#92400E] bg-[#FEF3C7] border border-[#F59E0B] rounded px-2.5 py-1.5">
-          {statusPresentation.nativeVerificationNote}
+          {presentation.notice}
         </div>
       )}
       <div>

@@ -81,6 +81,6 @@ test('comparison banners emit valid closed Tailwind arbitrary color classes', ()
   }));
   assert.match(html, /text-\[#1E3A8A\]/);
   assert.match(html, /text-\[#92400E\]/);
-  assert.doesNotMatch(html, /text-\[#1E3A8A(?:\s|")/);
-  assert.doesNotMatch(html, /text-\[#92400E(?:\s|")/);
+  assert.doesNotMatch(html, /text-\[#1E3A8A(?=["\s])/);
+  assert.doesNotMatch(html, /text-\[#92400E(?=["\s])/);
 });

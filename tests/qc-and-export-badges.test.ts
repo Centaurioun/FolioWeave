@@ -52,31 +52,31 @@ function makeArticle(
 test('summarizeDocxAccountability returns neutral empty state when no articles exist', () => {
   const summary = summarizeDocxAccountability([]);
   assert.equal(summary.status, 'empty');
-  assert.notEqual(summary.toneClassName, 'text-[#137A3B]');
+  assert.notEqual(summary.toneClass, 'text-[#137A3B]');
 });
 
 test('summarizeDocxAccountability returns green clean state only when all articles have zero issues', () => {
   const summary = summarizeDocxAccountability([makeArticle('clean-1'), makeArticle('clean-2')]);
-  assert.equal(summary.status, 'clean');
-  assert.equal(summary.toneClassName, 'text-[#137A3B]');
+  assert.equal(summary.status, 'complete');
+  assert.equal(summary.toneClass, 'text-[#137A3B]');
   assert.match(summary.label, /%100/);
 });
 
 test('summarizeDocxAccountability returns amber warning for unsupported blocks, review-required blocks, unlinked footnotes, warnings, or partial preservation', () => {
   const cases: Array<{ name: string; overrides: Partial<DocxLossAccounting>; expectedText: RegExp }> = [
     { name: 'unsupportedBlocks', overrides: { unsupportedBlocks: 2 }, expectedText: /2 desteklenmeyen blok/ },
-    { name: 'reviewRequiredBlocks', overrides: { reviewRequiredBlocks: 3 }, expectedText: /3 inceleme bloğu/ },
-    { name: 'unlinkedFootnotesCount', overrides: { unlinkedFootnotesCount: 1 }, expectedText: /1 bağlantısız dipnot/ },
+    { name: 'reviewRequiredBlocks', overrides: { reviewRequiredBlocks: 3 }, expectedText: /3 inceleme gereken blok/ },
+    { name: 'unlinkedFootnotesCount', overrides: { unlinkedFootnotesCount: 1 }, expectedText: /1 eşleşmemiş dipnot/ },
     { name: 'warnings', overrides: { warnings: ['Tablo karmaşık birleştirme içeriyor'] }, expectedText: /1 uyarı/ },
-    { name: 'partialPreservation', overrides: { totalSourceBlocks: 10, preservedBlocks: 8 }, expectedText: /18\/20 blok/ },
+    { name: 'partialPreservation', overrides: { totalSourceBlocks: 10, preservedBlocks: 8 }, expectedText: /tutarsız blok muhasebesi/ },
   ];
 
   for (const testCase of cases) {
     const summary = summarizeDocxAccountability([makeArticle('clean'), makeArticle(testCase.name, testCase.overrides)]);
-    assert.equal(summary.status, 'warning', `${testCase.name} must trigger warning status`);
-    assert.equal(summary.toneClassName, 'text-[#B45309]', `${testCase.name} must use amber warning color`);
-    assert.notEqual(summary.toneClassName, 'text-[#137A3B]', `${testCase.name} must never use green`);
-    assert.match(summary.label, testCase.expectedText);
+    assert.equal(summary.status, 'review-required', `${testCase.name} must trigger review-required status`);
+    assert.equal(summary.toneClass, 'text-[#B45309]', `${testCase.name} must use amber warning color`);
+    assert.notEqual(summary.toneClass, 'text-[#137A3B]', `${testCase.name} must never use green`);
+    assert.match(summary.detail, testCase.expectedText);
   }
 });
 
@@ -113,7 +113,7 @@ test('ExportRenderResultPanel styles structurally-validated in amber and clarifi
   assert.doesNotMatch(html, /text-\[#137A3B\]/);
   assert.match(html, /text-\[#B45309\]/);
   assert.match(html, /structurally-validated/);
-  assert.match(html, /yerel Adobe InDesign doğrulaması çalıştırılmadı/i);
+  assert.match(html, /yerel Adobe InDesign doğrulaması henüz yapılmadı/i);
   assert.doesNotMatch(html, /İş durumu: Tamamlandı/);
 });
 
