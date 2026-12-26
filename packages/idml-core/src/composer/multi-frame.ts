@@ -1311,6 +1311,27 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
 
 export interface ComposeMultiFrameFromOverflowLayoutResult extends ComposeMultiFrameIdmlResult {
   binding: OverflowLayoutBinding;
+  /** Deterministic map of original generated ID -> remapped non-colliding ID scoped to `layout.storyId`. */
+  remappedIds: Record<string, string>;
+}
+
+function allocateScopedRemapId(
+  originalId: string,
+  storyId: string,
+  allocated: Set<string>
+): string {
+  const baseCandidate = `${originalId}__${storyId}`;
+  if (!allocated.has(baseCandidate)) {
+    allocated.add(baseCandidate);
+    return baseCandidate;
+  }
+  let suffix = 2;
+  while (allocated.has(`${baseCandidate}__${suffix}`)) {
+    suffix += 1;
+  }
+  const candidate = `${baseCandidate}__${suffix}`;
+  allocated.add(candidate);
+  return candidate;
 }
 
 /**
@@ -1620,7 +1641,39 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
     }
   }
 
+  assertSafeId(layout.storyId, 'Story');
+
+  // Inspect existing archive IDs before building MultiFrameSlotSpec[] so colliding
+  // generated IDs can be deterministically remapped scoped to layout.storyId.
+  const sourceReport = await inspectIdmlBuffer(sourceIdmlBuffer, {
+    fileId: 'multiframe-overflow-source',
+    fileName: 'source.idml',
+  });
+  const existingFrameIds = new Set(sourceReport.textFrames.map((f) => f.frameId));
+  const existingSpreadIds = new Set(sourceReport.spreads.map((s) => s.spreadId));
+  const existingPageIds = new Set(
+    sourceReport.spreads.flatMap((s) => s.pages.map((p) => p.pageId))
+  );
+
+  const allocatedFrameIds = new Set<string>([
+    ...existingFrameIds,
+    ...layout.frameAssignments.map((a) => a.frameId),
+  ]);
+  const allocatedPageIds = new Set<string>([
+    ...existingPageIds,
+    ...layout.frameAssignments.map((a) => a.pageId),
+  ]);
+  const allocatedSpreadIds = new Set<string>([
+    ...existingSpreadIds,
+    ...layout.frameAssignments.map((a) => a.spreadId),
+  ]);
+
   const generatedPagesById = new Map(layout.generatedPages.map((p) => [p.pageId, p]));
+  const generatedSpreadIds = new Set(layout.generatedPages.map((p) => p.spreadId));
+  const frameIdRemap = new Map<string, string>();
+  const pageIdRemap = new Map<string, string>();
+  const spreadIdRemap = new Map<string, string>();
+
   const frameSpecs: MultiFrameSlotSpec[] = layout.frameAssignments.map((assignment, idx) => {
     const geomBounds: GeometricBoundsTuple | undefined = assignment.boundsPt
       ? [
@@ -1668,10 +1721,44 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
       }
     }
 
+    // Never remap non-generated existing IDs; only remap colliding generated IDs.
+    let resolvedFrameId = assignment.frameId;
+    let resolvedPageId = assignment.pageId;
+    let resolvedSpreadId = assignment.spreadId;
+
+    if (assignment.isGenerated) {
+      if (existingFrameIds.has(assignment.frameId)) {
+        let mapped = frameIdRemap.get(assignment.frameId);
+        if (!mapped) {
+          mapped = allocateScopedRemapId(assignment.frameId, layout.storyId, allocatedFrameIds);
+          frameIdRemap.set(assignment.frameId, mapped);
+        }
+        resolvedFrameId = mapped;
+      }
+
+      if (generatedPagesById.has(assignment.pageId) && existingPageIds.has(assignment.pageId)) {
+        let mapped = pageIdRemap.get(assignment.pageId);
+        if (!mapped) {
+          mapped = allocateScopedRemapId(assignment.pageId, layout.storyId, allocatedPageIds);
+          pageIdRemap.set(assignment.pageId, mapped);
+        }
+        resolvedPageId = mapped;
+      }
+
+      if (generatedSpreadIds.has(assignment.spreadId) && existingSpreadIds.has(assignment.spreadId)) {
+        let mapped = spreadIdRemap.get(assignment.spreadId);
+        if (!mapped) {
+          mapped = allocateScopedRemapId(assignment.spreadId, layout.storyId, allocatedSpreadIds);
+          spreadIdRemap.set(assignment.spreadId, mapped);
+        }
+        resolvedSpreadId = mapped;
+      }
+    }
+
     return {
-      frameId: assignment.frameId,
-      spreadId: assignment.spreadId,
-      pageId: assignment.pageId,
+      frameId: resolvedFrameId,
+      spreadId: resolvedSpreadId,
+      pageId: resolvedPageId,
       pageName: String(assignment.pageIndex + 1),
       ...(geomBounds ? { geometricBounds: geomBounds } : {}),
       ...(pageBounds ? { pageBounds } : {}),
@@ -1680,6 +1767,13 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
       name: assignment.isGenerated ? `FW Continuation Frame ${idx + 1}` : assignment.frameId,
     };
   });
+
+  const remappedEntries: Array<[string, string]> = [
+    ...frameIdRemap.entries(),
+    ...pageIdRemap.entries(),
+    ...spreadIdRemap.entries(),
+  ].sort(([a], [b]) => a.localeCompare(b, 'en'));
+  const remappedIds: Record<string, string> = Object.fromEntries(remappedEntries);
 
   // Resolve exact paragraphs and verify zero text drift if caller supplied explicit paragraphs.
   let paragraphs: ComposeIdmlParagraph[];
@@ -1746,5 +1840,6 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
   return {
     ...composed,
     binding,
+    remappedIds,
   };
 }

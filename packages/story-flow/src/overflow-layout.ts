@@ -755,7 +755,7 @@ function isIndivisibleBlock(block: EditorialFlowBlock): boolean {
 function validateExistingLinks(
   initialFrames: readonly LayoutFrameGeometry[],
   existingLinks: readonly ExistingFrameThreadLink[]
-): { valid: boolean; diagnostics: string[] } {
+): { valid: boolean; diagnostics: string[]; orderedFrameIds: string[] } {
   const diagnostics: string[] = [];
   const frameIds = new Set(initialFrames.map((f) => f.frameId));
   const linkById = new Map<string, ExistingFrameThreadLink>();
@@ -813,8 +813,10 @@ function validateExistingLinks(
     );
   }
 
+  let orderedFrameIds: string[] = [];
   for (const head of heads) {
     const visited = new Set<string>();
+    const chain: string[] = [];
     let current: string | null = head.frameId;
     let hitUnknownFrame = false;
     while (current !== null) {
@@ -828,6 +830,7 @@ function validateExistingLinks(
         break;
       }
       visited.add(current);
+      chain.push(current);
       current = node.nextFrameId;
     }
     if (!hitUnknownFrame && heads.length === 1 && visited.size !== linkById.size) {
@@ -835,9 +838,12 @@ function validateExistingLinks(
         `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
       );
     }
+    if (heads.length === 1) {
+      orderedFrameIds = chain;
+    }
   }
 
-  return { valid: diagnostics.length === 0, diagnostics };
+  return { valid: diagnostics.length === 0, diagnostics, orderedFrameIds };
 }
 
 /**
@@ -1328,7 +1334,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     return buildRefused(orderedBlocks, [], [], []);
   }
 
-  // 1. Validate existing frame links (if provided)
+  // 1. Validate existing frame links (if provided) and enforce head-to-tail order on initialFrames
   if (input.existingLinks && input.existingLinks.length > 0) {
     const linkCheck = validateExistingLinks(input.initialFrames, input.existingLinks);
     if (!linkCheck.valid) {
@@ -1342,6 +1348,25 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
         blockedByConstraint: 'story-thread-integrity',
       });
       return buildRefused(orderedBlocks, [], [], [], [], linkCheck.diagnostics);
+    }
+
+    const expectedPrefix = linkCheck.orderedFrameIds;
+    const actualPrefix = input.initialFrames.slice(0, expectedPrefix.length).map((f) => f.frameId);
+    const matchesThreadOrder =
+      actualPrefix.length === expectedPrefix.length &&
+      expectedPrefix.every((frameId, idx) => actualPrefix[idx] === frameId);
+    if (!matchesThreadOrder) {
+      const orderMessage = `initialFrames order [${input.initialFrames.map((f) => f.frameId).join(' -> ')}] does not match existingLinks head-to-tail thread order [${expectedPrefix.join(' -> ')}].`;
+      diagnostics.push({
+        code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
+        severity: 'error',
+        message: orderMessage,
+        storyId: input.storyId,
+        suggestedAction:
+          'Sort initialFrames to match the head-to-tail order of existingLinks before running layout.',
+        blockedByConstraint: 'story-thread-integrity',
+      });
+      return buildRefused(orderedBlocks, [], [], [], [], [orderMessage]);
     }
   }
 

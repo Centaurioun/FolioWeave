@@ -2376,3 +2376,227 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
     );
   }
 });
+
+// ---------------------------------------------------------------------------
+// Solution 2/3: Fail closed on unsorted initialFrames & remap colliding generated IDs
+// ---------------------------------------------------------------------------
+test('S2-01: solveOverflowLayout fails closed on unsorted initialFrames relative to existingLinks and succeeds when sorted', () => {
+  const f1 = makeBaseFrame({ frameId: 'f1', pageIndex: 0, pageId: 'p1', spreadId: 's1', widthPt: 220, heightPt: 140 });
+  const f2 = makeBaseFrame({ frameId: 'f2', pageIndex: 1, pageId: 'p2', spreadId: 's2', widthPt: 220, heightPt: 140 });
+  const existingLinks = [
+    { frameId: 'f1', previousFrameId: null, nextFrameId: 'f2' },
+    { frameId: 'f2', previousFrameId: 'f1', nextFrameId: null },
+  ] as const;
+  const blocks = makeTurkishFeatureBlocks().slice(0, 3);
+
+  // Unsorted initialFrames ([f2, f1]) must fail closed with CYCLIC_OR_AMBIGUOUS_THREAD
+  const refused = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [f2, f1],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy(),
+    existingLinks,
+  });
+
+  assert.equal(refused.status, 'overflow-refused');
+  assert.equal(refused.hasOverset, true);
+  assert.equal(refused.threadCheck.status, 'invalid');
+  assert.ok(
+    refused.diagnostics.some(
+      (d) =>
+        d.code === 'CYCLIC_OR_AMBIGUOUS_THREAD' &&
+        d.message.includes('f2 -> f1') &&
+        d.message.includes('f1 -> f2') &&
+        d.suggestedAction.includes('Sort initialFrames')
+    ),
+    `Expected CYCLIC_OR_AMBIGUOUS_THREAD order diagnostic, got: ${JSON.stringify(refused.diagnostics)}`
+  );
+
+  // Sorted initialFrames ([f1, f2]) must succeed cleanly and preserve head-to-tail links
+  const fitted = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [f1, f2],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy(),
+    existingLinks,
+  });
+
+  assert.equal(fitted.status, 'fit');
+  assert.equal(fitted.hasOverset, false);
+  assert.equal(fitted.threadCheck.status, 'verified-structural-chain');
+  assert.deepEqual(fitted.binding.orderedFrameIds.slice(0, 2), ['f1', 'f2']);
+  assert.equal(fitted.frameAssignments[0]!.frameId, 'f1');
+  assert.equal(fitted.frameAssignments[0]!.previousFrameId, null);
+  assert.equal(fitted.frameAssignments[0]!.nextFrameId, 'f2');
+  assert.equal(fitted.frameAssignments[1]!.frameId, 'f2');
+  assert.equal(fitted.frameAssignments[1]!.previousFrameId, 'f1');
+});
+
+test('S2-02: composeMultiFrameIdmlFromOverflowLayout deterministically remaps colliding generated IDs for a second overflowing story', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('three-active-stories');
+  const blocksA = makeTurkishFeatureBlocks();
+  const blocksB = makeTurkishFeatureBlocks().map((b, idx) => ({
+    ...b,
+    text: idx === 0 ? `İkinci Makale Başlığı: ${b.text}` : b.text,
+  }));
+
+  const expansionPolicy = makeBasePolicy({
+    allowFrameExpansion: false,
+    allowPageExpansion: true,
+    maxContinuationFrames: 0,
+    maxContinuationPages: 5,
+    targetPageBudget: 10,
+    templatePageGeometry: {
+      pageWidthPt: 600,
+      pageHeightPt: 800,
+      frameWidthPt: 220,
+      frameHeightPt: 110,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+  });
+
+  // 1. Compose first overflowing story (batch_a) -> creates cont-frame-1, cont-page-1, cont-spread-1
+  const layoutA = solveOverflowLayout({
+    storyId: 'batch_a',
+    blocks: blocksA,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'frame_batch_a',
+        pageIndex: 0,
+        pageId: 'page_batch',
+        spreadId: 'spread_batch',
+        topPt: 10,
+        leftPt: 10,
+        widthPt: 220,
+        heightPt: 110,
+        pageBoundsPt: { top: 0, left: 0, bottom: 800, right: 600 },
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    sourceDocumentSha256: sha256(baseIdml),
+    policy: expansionPolicy,
+  });
+  assert.equal(layoutA.status, 'fit');
+  assert.ok(layoutA.generatedPages.some((p) => p.pageId === 'cont-page-1' && p.spreadId === 'cont-spread-1'));
+  assert.ok(layoutA.generatedFrames.some((f) => f.frameId === 'cont-frame-1'));
+
+  const composedA = await composeMultiFrameIdmlFromOverflowLayout(baseIdml, layoutA, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+  assert.deepEqual(composedA.remappedIds, {});
+  assert.deepEqual(composedA.orderedFrameIds, layoutA.binding.orderedFrameIds);
+
+  // 2. Compose second overflowing story (batch_b) into composedA.buffer (which already has cont-frame-1/page-1/spread-1)
+  const layoutB = solveOverflowLayout({
+    storyId: 'batch_b',
+    blocks: blocksB,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'frame_batch_b',
+        pageIndex: 0,
+        pageId: 'page_batch',
+        spreadId: 'spread_batch',
+        topPt: 10,
+        leftPt: 310,
+        widthPt: 220,
+        heightPt: 110,
+        pageBoundsPt: { top: 0, left: 0, bottom: 800, right: 600 },
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    existingTotalPageCount: 1 + layoutA.generatedPages.length,
+    sourceDocumentSha256: sha256(composedA.buffer),
+    policy: expansionPolicy,
+  });
+  assert.equal(layoutB.status, 'fit');
+  assert.ok(layoutB.generatedPages.some((p) => p.pageId === 'cont-page-1' && p.spreadId === 'cont-spread-1'));
+  assert.ok(layoutB.generatedFrames.some((f) => f.frameId === 'cont-frame-1'));
+
+  const composedB = await composeMultiFrameIdmlFromOverflowLayout(composedA.buffer, layoutB, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+
+  // Colliding generated IDs must be deterministically remapped scoped to batch_b
+  assert.equal(composedB.remappedIds['cont-frame-1'], 'cont-frame-1__batch_b');
+  assert.equal(composedB.remappedIds['cont-page-1'], 'cont-page-1__batch_b');
+  assert.equal(composedB.remappedIds['cont-spread-1'], 'cont-spread-1__batch_b');
+
+  // Reconciled orderedFrameIds must match composer output
+  const reconciledB = layoutB.binding.orderedFrameIds.map((id) => composedB.remappedIds[id] ?? id);
+  assert.deepEqual(composedB.orderedFrameIds, reconciledB);
+  assert.equal(composedB.orderedFrameIds[0], 'frame_batch_b');
+  assert.equal(composedB.orderedFrameIds[1], 'cont-frame-1__batch_b');
+
+  // Determinism: repeating the exact same composition yields identical remappedIds and outputSha256
+  const composedBRepeat = await composeMultiFrameIdmlFromOverflowLayout(composedA.buffer, layoutB, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+  assert.deepEqual(composedBRepeat.remappedIds, composedB.remappedIds);
+  assert.equal(composedBRepeat.outputSha256, composedB.outputSha256);
+
+  // Independent reinspection must confirm BOTH stories thread independently with zero collisions
+  const finalReport = await inspectIdmlBuffer(composedB.buffer, {
+    fileId: 'two-story-final',
+    fileName: 'two-story-final.idml',
+  });
+  const flows = analyzeStoryFlows(finalReport);
+  const flowA = flows.find((f) => f.storyId === 'batch_a');
+  const flowB = flows.find((f) => f.storyId === 'batch_b');
+  assert.ok(flowA, 'Story batch_a flow must exist after composing batch_b');
+  assert.ok(flowB, 'Story batch_b flow must exist after composing batch_b');
+  assert.equal(flowA.status, 'verified-structural-chain');
+  assert.equal(flowB.status, 'verified-structural-chain');
+  assert.deepEqual(flowA.orderedFrameIds, composedA.orderedFrameIds);
+  assert.deepEqual(flowB.orderedFrameIds, composedB.orderedFrameIds);
+
+  // Zero frame overlap between story A and story B
+  const frameSetA = new Set(flowA.orderedFrameIds);
+  for (const frameIdB of flowB.orderedFrameIds) {
+    assert.equal(frameSetA.has(frameIdB), false, `Frame "${frameIdB}" must not be shared between stories`);
+  }
+
+  // Guardrail: non-generated existing frame ID belonging to another story must NEVER be remapped
+  const foreignFrameLayout = solveOverflowLayout({
+    storyId: 'batch_b',
+    blocks: blocksB.slice(0, 1),
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'frame_batch_b',
+        pageIndex: 0,
+        pageId: 'page_batch',
+        spreadId: 'spread_batch',
+        topPt: 10,
+        leftPt: 310,
+        widthPt: 280,
+        heightPt: 380,
+        pageBoundsPt: { top: 0, left: 0, bottom: 800, right: 600 },
+      }),
+      makeBaseFrame({
+        frameId: 'frame_batch_a', // owned by batch_a, NOT batch_b
+        pageIndex: 0,
+        pageId: 'page_batch',
+        spreadId: 'spread_batch',
+        topPt: 10,
+        leftPt: 10,
+        widthPt: 280,
+        heightPt: 380,
+        pageBoundsPt: { top: 0, left: 0, bottom: 800, right: 600 },
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    sourceDocumentSha256: sha256(baseIdml),
+    policy: makeBasePolicy(),
+  });
+  assert.equal(foreignFrameLayout.status, 'fit');
+  await assert.rejects(
+    () =>
+      composeMultiFrameIdmlFromOverflowLayout(baseIdml, foreignFrameLayout, {
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      }),
+    /belongs to a different Story/
+  );
+});
+

@@ -202,8 +202,20 @@ export async function composeOverflowSafeV1(input: {
   const outputReport = await inspectIdmlBuffer(composed.buffer, { fileId: 'composition-output', fileName: 'composition-output.idml' });
   const outStory = outputReport.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const outputFlow = analyzeStoryFlows(outputReport).find((entry) => entry.storyId === item.targetStoryId);
-  if (outStory.length !== 1 || !outputFlow || outputFlow.status !== 'verified-structural-chain' ||
-      outputFlow.orderedFrameIds.length !== layout.totalFramesUsed || outputFlow.pageIds.length !== layout.totalPagesUsed) {
+  const expectedOrderedFrameIds = layout.binding.orderedFrameIds.map(
+    (frameId) => composed.remappedIds[frameId] ?? frameId
+  );
+  if (
+    outStory.length !== 1 ||
+    !outputFlow ||
+    outputFlow.status !== 'verified-structural-chain' ||
+    expectedOrderedFrameIds.length !== layout.totalFramesUsed ||
+    composed.orderedFrameIds.length !== expectedOrderedFrameIds.length ||
+    composed.orderedFrameIds.some((frameId, index) => frameId !== expectedOrderedFrameIds[index]) ||
+    outputFlow.orderedFrameIds.length !== expectedOrderedFrameIds.length ||
+    outputFlow.orderedFrameIds.some((frameId, index) => frameId !== expectedOrderedFrameIds[index]) ||
+    outputFlow.pageIds.length !== layout.totalPagesUsed
+  ) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
   const [sourceZip, outputZip] = await Promise.all([JSZip.loadAsync(sourceIdmlBytes), JSZip.loadAsync(composed.buffer)]);
@@ -231,14 +243,14 @@ export async function composeOverflowSafeV1(input: {
   const producerBinding: OverflowSafeCompositionResult['producerBinding'] = {
     producer: 'overflow-safe-v1', implementationId: profile.implementationId, profileRef: { ...reference },
     sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
-    typographyHash: layout.binding.typographyHash, overflowLayoutSha256, orderedFrameIds: [...layout.binding.orderedFrameIds],
+    typographyHash: layout.binding.typographyHash, overflowLayoutSha256, orderedFrameIds: [...composed.orderedFrameIds],
     totalPagesUsed: layout.totalPagesUsed, totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount,
   };
   return {
     buffer: composed.buffer, outputSha256: composed.outputSha256,
     sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
     typographyHash: layout.binding.typographyHash, overflowLayoutSha256,
-    orderedFrameIds: [...layout.binding.orderedFrameIds], totalPagesUsed: layout.totalPagesUsed,
+    orderedFrameIds: [...composed.orderedFrameIds], totalPagesUsed: layout.totalPagesUsed,
     totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount, producerBinding,
     warnings: [...composed.warnings, 'Approximate structural output only; native layout and overset were not measured.'],
     structuralValidationReport: { status: 'passed', sourceSha256: request.idmlSourceSha256, outputSha256: composed.outputSha256,
