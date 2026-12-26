@@ -164,6 +164,7 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
   t.after(async () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${port}`;
+  const tokenHeader = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
 
   const uploadTmpDir = path.join(dataRoot, 'upload-tmp');
   const tmpStat = await lstat(uploadTmpDir);
@@ -176,7 +177,7 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
   const pdfBytes = buildSampleSourceProofPdfBuffer();
   const okForm = new FormData();
   okForm.set('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), 'proof.pdf');
-  const okRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', body: okForm });
+  const okRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers: tokenHeader, body: okForm });
   assert.equal(okRes.status, 201);
   const okBody = await okRes.json() as { file: { fileId: string; sha256: string }; artifact: { sha256: string } };
   assert.equal(okBody.file.sha256, okBody.artifact.sha256);
@@ -184,7 +185,7 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
 
   // Verify on-demand download returns exact bytes.
   const downloadRes = await fetch(`${baseUrl}/api/files/${okBody.file.fileId}/download`, {
-    headers: { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+    headers: { Origin: baseUrl, 'Sec-Fetch-Site': 'same-origin', ...tokenHeader },
   });
   assert.equal(downloadRes.status, 200);
   assert.deepEqual(Buffer.from(await downloadRes.arrayBuffer()), pdfBytes);
@@ -192,21 +193,21 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
   // 2. Error path: invalid PDF header.
   const badPdfForm = new FormData();
   badPdfForm.set('file', new Blob([new Uint8Array(Buffer.from('not-a-pdf'))], { type: 'application/pdf' }), 'broken.pdf');
-  const badPdfRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', body: badPdfForm });
+  const badPdfRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers: tokenHeader, body: badPdfForm });
   assert.equal(badPdfRes.status, 422);
   assert.deepEqual(await readdir(uploadTmpDir), [], 'upload-tmp must be empty after rejected upload');
 
   // 3. Error path: unsupported extension.
   const badExtForm = new FormData();
   badExtForm.set('file', new Blob([new Uint8Array(Buffer.from('hello'))], { type: 'text/plain' }), 'notes.txt');
-  const badExtRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', body: badExtForm });
+  const badExtRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers: tokenHeader, body: badExtForm });
   assert.equal(badExtRes.status, 422);
   assert.deepEqual(await readdir(uploadTmpDir), [], 'upload-tmp must be empty after unsupported file upload');
 
   // 4. Error path: unknown project ID.
   const badProjForm = new FormData();
   badProjForm.set('file', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), 'proof.pdf');
-  const badProjRes = await fetch(`${baseUrl}/api/projects/nonexistent-proj/files`, { method: 'POST', body: badProjForm });
+  const badProjRes = await fetch(`${baseUrl}/api/projects/nonexistent-proj/files`, { method: 'POST', headers: tokenHeader, body: badProjForm });
   assert.equal(badProjRes.status, 422);
   assert.deepEqual(await readdir(uploadTmpDir), [], 'upload-tmp must be empty after unknown project upload');
 });

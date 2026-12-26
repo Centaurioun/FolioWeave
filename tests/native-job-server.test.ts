@@ -16,7 +16,7 @@ async function listen(app: Express) {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, tokenHeader: { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) } };
 }
 
 function uploadBlob(bytes: Buffer): Blob {
@@ -34,12 +34,12 @@ test('validated uploads persist immutable source artifacts before returning succ
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
   const project = await projectRepository.createProject({ name: 'G0-State test', publicationTitle: 'Synthetic test' });
   const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
-  const { server, baseUrl } = await listen(app);
+  const { server, baseUrl, tokenHeader } = await listen(app);
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   try {
     const form = new FormData();
     form.set('file', uploadBlob(bytes), 'synthetic.idml');
-    const response = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', body: form });
+    const response = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers: tokenHeader, body: form });
     assert.equal(response.status, 201);
     const body = await response.json() as { file: { sha256: string }; artifact: { artifactId: string; sha256: string } };
     assert.equal(body.artifact.sha256, body.file.sha256);
@@ -59,12 +59,12 @@ test('render job requests with stable idempotency keys persist a single read-onl
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
   const project = await projectRepository.createProject({ name: 'G0-State jobs', publicationTitle: 'Synthetic test' });
   const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
-  const { server, baseUrl } = await listen(app);
+  const { server, baseUrl, tokenHeader } = await listen(app);
   try {
     const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
     const form = new FormData();
     form.set('file', uploadBlob(bytes), 'synthetic.idml');
-    const upload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', body: form });
+    const upload = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers: tokenHeader, body: form });
     const uploaded = await upload.json() as { file: { fileId: string }; artifact: { artifactId: string } };
     assert.equal(upload.status, 201);
     const request = {
@@ -74,9 +74,9 @@ test('render job requests with stable idempotency keys persist a single read-onl
       sourceFileId: uploaded.file.fileId,
       idempotencyKey: 'retry-key-1',
     };
-    const first = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
+    const first = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify(request) });
     const firstBody = await first.json() as { job?: { jobId: string; state: string; resultArtifactIds?: string[] }; artifacts: Array<{ fileId: string; sha256: string }>; nativeMutationEnabled?: boolean };
-    const retry = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request) });
+    const retry = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify(request) });
     const retryBody = await retry.json() as { job?: { jobId: string; state: string }; artifacts: Array<{ fileId: string; sha256: string }>; nativeMutationEnabled?: boolean };
     assert.equal(first.status, 201);
     assert.equal(retry.status, 200);
@@ -91,7 +91,7 @@ test('render job requests with stable idempotency keys persist a single read-onl
     assert.match(storedReport.toString('utf8'), /folio-weave-dry-run-summary/);
     assert.equal((await artifactStore.get(firstBody.artifacts[0]!.fileId))?.sha256, firstBody.artifacts[0]!.sha256);
 
-    const conflict = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, adapterId: 'different-dry-run' }) });
+    const conflict = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ ...request, adapterId: 'different-dry-run' }) });
     assert.equal(conflict.status, 409);
   } finally {
     await stop(server);
@@ -124,13 +124,13 @@ test('server startup recovers interrupted running jobs without retrying them', a
   });
   const restarted = new NativeJobStore(jobRoot);
   const app = await createAppServer({ jobStore: restarted, artifactStore: new LocalArtifactStore(path.join(directory, 'artifacts')), pairingSecret: '' });
-  const { server, baseUrl } = await listen(app);
+  const { server, baseUrl, tokenHeader } = await listen(app);
   try {
     const job = await restarted.get(created.jobId);
     assert.equal(job?.state, 'reconciliation-required');
     assert.equal(job?.jobVersion, 6);
     assert.equal(restarted.getRecoveryDiagnostics().length, 0);
-    const response = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`);
+    const response = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`, { headers: tokenHeader });
     assert.equal(response.status, 200);
     const body = await response.json() as { jobs: Array<Record<string, unknown>> };
     assert.equal(body.jobs.length, 1);
@@ -142,7 +142,7 @@ test('server startup recovers interrupted running jobs without retrying them', a
       updatedAt: job!.updatedAt,
       resultArtifactIds: [],
     });
-    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent((await projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' })).projectId)}`);
+    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent((await projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' })).projectId)}`, { headers: tokenHeader });
     assert.deepEqual(await otherProject.json(), { jobs: [] });
   } finally {
     await stop(server);
@@ -155,9 +155,9 @@ test('native adapter selection never enables native mutation or dispatches a mut
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
   const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
-  const { server, baseUrl } = await listen(app);
+  const { server, baseUrl, tokenHeader } = await listen(app);
   try {
-    const response = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adapterId: 'adobe-indesign-uxp-bridge' }) });
+    const response = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ adapterId: 'adobe-indesign-uxp-bridge' }) });
     const body = await response.json() as { status: string; nativeMutationEnabled: boolean };
     assert.equal(body.status, 'not-configured');
     assert.equal(body.nativeMutationEnabled, false);
