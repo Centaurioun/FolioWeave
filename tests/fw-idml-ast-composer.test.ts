@@ -5,8 +5,10 @@ import { XMLParser } from 'fast-xml-parser';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
+  analyzeStoryXml,
   composeIdmlStories,
   composeIdmlStory,
+  inspectStoryRichObjectGuards,
   rewriteStoryXml,
 } from '../packages/idml-core/src/composer/index.ts';
 
@@ -287,4 +289,123 @@ test('retains strict fail-closed rejection for unsupported rich markup (Table, F
       }),
     /Partial multi-run formatting is not supported/i,
   );
+});
+
+test('inspectIdmlBuffer and composer guards agree on XML-wrapped stories, rich constructs, and anchored shapes', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+
+  // 1. XML-wrapped story reports unsupported-read-only while still extracting decoded text
+  const xmlWrappedStory = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201">
+    <XMLElement Self="di1" MarkupTag="XMLTag/Root">
+      <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+        <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+          <Content>&#x130;çerik &amp; özet</Content>
+        </CharacterStyleRange>
+      </ParagraphStyleRange>
+    </XMLElement>
+  </Story>
+</idPkg:Story>`;
+
+  const wrappedZip = await JSZip.loadAsync(base);
+  wrappedZip.file('Stories/Story_u201.xml', xmlWrappedStory);
+  const wrappedReport = await inspectIdmlBuffer(await wrappedZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'xml-wrapped',
+    fileName: 'xml-wrapped.idml',
+  });
+  const wrappedStory = wrappedReport.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(wrappedStory.editSafety, 'unsupported-read-only');
+  assert.ok(wrappedStory.unsupportedConstructs.includes('XMLElement'));
+  assert.equal(wrappedStory.sampleExcerpt, 'İçerik & özet');
+  assert.equal(wrappedStory.characterCount, 'İçerik & özet'.length);
+  assert.equal(wrappedStory.wordCount, 3);
+  assert.equal(inspectStoryRichObjectGuards(xmlWrappedStory).safeToCompose, false);
+  assert.throws(
+    () => rewriteStoryXml(xmlWrappedStory, [{ text: 'Refused', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' }]),
+    /unsupported|ambiguous/i,
+  );
+
+  // 2. Rich constructs and anchored shapes all return unsupported-read-only in inspectIdmlBuffer and fail closed in rewriteStoryXml
+  const richCases: Array<{ tag: string; snippet: string }> = [
+    { tag: 'TextVariable', snippet: '<TextVariable Self="tv1"/>' },
+    { tag: 'TextVariableInstance', snippet: '<TextVariableInstance Self="tvi1" Name="Page Number"/>' },
+    { tag: 'Change', snippet: '<Change Self="ch1" ChangeType="InsertedText"><CharacterStyleRange><Content>ek</Content></CharacterStyleRange></Change>' },
+    { tag: 'HiddenText', snippet: '<HiddenText Self="ht1"><CharacterStyleRange><Content>gizli</Content></CharacterStyleRange></HiddenText>' },
+    { tag: 'Oval', snippet: '<Oval Self="ov1"/>' },
+    { tag: 'Polygon', snippet: '<Polygon Self="pg1"/>' },
+    { tag: 'GraphicLine', snippet: '<GraphicLine Self="gl1"/>' },
+    { tag: 'Group', snippet: '<Group Self="gr1"/>' },
+    { tag: 'CrossReferenceSource', snippet: '<CrossReferenceSource Self="cr1"/>' },
+  ];
+
+  for (const { tag, snippet } of richCases) {
+    const storyXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Metin</Content>
+        ${snippet}
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`;
+    const zip = await JSZip.loadAsync(base);
+    zip.file('Stories/Story_u201.xml', storyXml);
+    const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+      fileId: `rich-${tag}`,
+      fileName: `rich-${tag}.idml`,
+    });
+    const story = report.stories.find((s) => s.storyId === 'u201')!;
+    assert.equal(story.editSafety, 'unsupported-read-only', `${tag} must be unsupported-read-only`);
+    assert.ok(story.unsupportedConstructs.includes(tag), `${tag} must be listed in unsupportedConstructs`);
+    assert.equal(inspectStoryRichObjectGuards(storyXml).safeToCompose, false, `${tag} must fail guard report`);
+    assert.throws(
+      () => rewriteStoryXml(storyXml, [{ text: 'Refused', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' }]),
+      /unsupported|ambiguous/i,
+      `${tag} must be rejected by rewriteStoryXml`,
+    );
+  }
+});
+
+test('rewriteStoryXml normalizes pre-escaped style IDs without corrupting already-decoded style IDs', () => {
+  const sourceXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="u201">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana">
+      <CharacterStyleRange><Content>Eski</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`;
+
+  const rewritten = rewriteStoryXml(sourceXml, [
+    {
+      text: 'Pre-escaped',
+      paragraphStyleId: 'ParagraphStyle/Q&amp;A',
+      characterStyleId: 'CharacterStyle/A&amp;B',
+    },
+    {
+      text: 'Already decoded with bare ampersand',
+      paragraphStyleId: 'ParagraphStyle/Q&A',
+      characterStyleId: 'CharacterStyle/A & B &lt; C',
+    },
+    {
+      text: 'Already decoded with literal entity-like prefix without semicolon',
+      paragraphStyleId: 'ParagraphStyle/Q&amp',
+      characterStyleId: 'CharacterStyle/<Tag>&amp;1',
+    },
+  ]);
+
+  assert.ok(rewritten.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+  assert.ok(rewritten.includes('AppliedCharacterStyle="CharacterStyle/A&amp;B"'));
+  assert.equal(rewritten.includes('ParagraphStyle/Q&amp;amp;A'), false);
+  assert.ok(rewritten.includes('AppliedCharacterStyle="CharacterStyle/A &amp; B &amp;lt; C"'));
+  assert.ok(rewritten.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;amp"'));
+  assert.ok(rewritten.includes('AppliedCharacterStyle="CharacterStyle/&lt;Tag&gt;&amp;amp;1"'));
+
+  const analysis = analyzeStoryXml(rewritten);
+  assert.ok(analysis);
+  assert.deepEqual(analysis.unsupportedConstructs, []);
+  assert.equal(analysis.paragraphMarkCount, 2);
 });

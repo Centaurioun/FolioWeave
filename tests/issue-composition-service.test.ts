@@ -161,7 +161,7 @@ function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
     fault: async (point) => fail(point),
     now: () => new Date('2026-01-02T00:00:00.000Z'),
   };
-  return { deps, jobs, records, artifacts, artifactBytes, getComposeCount: () => composeCount };
+  return { deps, context, jobs, records, artifacts, artifactBytes, getComposeCount: () => composeCount };
 }
 
 test('stores pending record before job success, then returns only a verified completed record', async () => {
@@ -349,4 +349,135 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
   assert.equal(composeCalls, 1, 'recovery uses the persisted output instead of recomposing');
   assert.equal((await reopenedArtifacts.list()).length, publishedCount, 'recovery does not republish either artifact');
   assert.equal((await reopenedJobs.findIdempotent(project.projectId, request.idempotencyKey))?.state, 'succeeded');
+});
+
+test('IssueCompositionService validates and composes two same-role source styles with independent paragraph and conditional character styles', async () => {
+  const f = fixture();
+  const baseSegment = f.context.articles[0].article.segments[0];
+  f.context.articles[0].article.segments = [
+    {
+      ...baseSegment,
+      sourceBlockId: 'block-1',
+      orderIndex: 0,
+      role: 'body',
+      styleName: 'BodyIntro',
+      text: 'Vurgulu giriş paragrafı',
+      inlineFormatting: {
+        ...baseSegment.inlineFormatting,
+        hasItalic: true,
+      },
+    },
+    {
+      ...baseSegment,
+      sourceBlockId: 'block-2',
+      orderIndex: 1,
+      role: 'body',
+      styleName: 'BodyStandard',
+      text: 'Düz gövde paragrafı',
+      inlineFormatting: {
+        ...baseSegment.inlineFormatting,
+        hasItalic: false,
+      },
+    },
+  ];
+  // Use a single-article context for mode: 'single'
+  f.context.articles = [f.context.articles[0]];
+  f.context.plan.articles = [f.context.plan.articles[0]];
+  f.deps.compose = ({ articles, request, sourceIdmlBytes }) => {
+    assert.equal(articles.length, 1);
+    const bytes = Buffer.from('one synthetic scoped IDML');
+    return {
+      bytes,
+      warnings: [],
+      overset: 'not-measured',
+      nativeLayoutVerified: false,
+      classification: 'structurally-composed',
+      structuralValidationReport: qcReport(request, sourceIdmlBytes, bytes),
+    };
+  };
+
+  const makeScopedRequest = async (
+    roleStyleMappings: IssueCompositionRequest['articles'][number]['roleStyleMappings'],
+    idempotencyKey: string
+  ): Promise<IssueCompositionRequest> => {
+    const base = {
+      schemaVersion: SCHEMA_VERSION,
+      projectId: f.context.project.projectId,
+      idmlSourceFileId: f.context.sourceIdml.fileId,
+      idmlSourceSha256: f.context.sourceIdml.sha256,
+      planId: f.context.plan.planId,
+      planVersion: f.context.plan.version,
+      mode: 'single' as const,
+      articles: [
+        {
+          articleId: f.context.articles[0].article.articleId,
+          docxFileId: f.context.articles[0].sourceDocx.fileId,
+          docxSha256: f.context.articles[0].sourceDocx.sha256,
+          targetStoryId: 'story-1',
+          roleStyleMappings,
+          blocks: f.context.articles[0].article.segments.map(
+            (seg: { sourceBlockId: string; role: 'body'; preservationStatus: 'preserved' }, idx: number) => ({
+              sourceBlockId: seg.sourceBlockId,
+              orderIndex: idx,
+              role: seg.role,
+              preservationStatus: seg.preservationStatus,
+            })
+          ),
+        },
+      ],
+      idempotencyKey,
+    };
+    return { ...base, proposalDigest: await digestIssueCompositionProposal(base) } as IssueCompositionRequest;
+  };
+
+  // 1. Distinct sourceStyleName mappings with characterStyleId ONLY on italic BodyIntro => succeeds!
+  const validReq = await makeScopedRequest(
+    [
+      {
+        role: 'body',
+        sourceStyleName: 'BodyIntro',
+        paragraphStyleId: 'ParagraphStyle/BodyIntro',
+        characterStyleId: 'CharacterStyle/Italic',
+      },
+      {
+        role: 'body',
+        sourceStyleName: 'BodyStandard',
+        paragraphStyleId: 'ParagraphStyle/Body',
+      },
+    ],
+    'scoped-valid-key'
+  );
+  const completed = await new IssueCompositionService(f.deps).compose(validReq);
+  assert.equal(completed.lifecycleStatus, 'completed');
+
+  // 2. Missing characterStyleId on italic BodyIntro => rejected with COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED
+  const missingCharReq = await makeScopedRequest(
+    [
+      { role: 'body', sourceStyleName: 'BodyIntro', paragraphStyleId: 'ParagraphStyle/BodyIntro' },
+      { role: 'body', sourceStyleName: 'BodyStandard', paragraphStyleId: 'ParagraphStyle/Body' },
+    ],
+    'scoped-missing-char-key'
+  );
+  await assert.rejects(
+    new IssueCompositionService(f.deps).compose(missingCharReq),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/
+  );
+
+  // 3. Unscoped role default cannot silently cover BodyStandard when BodyIntro is scoped => COMPOSITION_STYLE_MAPPING_MISSING
+  const partialScopedReq = await makeScopedRequest(
+    [
+      {
+        role: 'body',
+        sourceStyleName: 'BodyIntro',
+        paragraphStyleId: 'ParagraphStyle/BodyIntro',
+        characterStyleId: 'CharacterStyle/Italic',
+      },
+      { role: 'body', paragraphStyleId: 'ParagraphStyle/Body' },
+    ],
+    'scoped-partial-default-key'
+  );
+  await assert.rejects(
+    new IssueCompositionService(f.deps).compose(partialScopedReq),
+    /COMPOSITION_STYLE_MAPPING_MISSING/
+  );
 });
