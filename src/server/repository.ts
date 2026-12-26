@@ -122,6 +122,7 @@ export class ProjectRepository {
 
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
+    this.derivedArchetypesCache.clear();
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -360,12 +361,25 @@ export class ProjectRepository {
     };
   }
 
-  getProjectArchetypes(projectId: string): LayoutArchetype[] | null {
-    if (!this.projects.has(projectId)) return null;
+  getProjectOverview(projectId: string): {
+    project: ProjectRecord;
+    files: UploadedFileRecord[];
+    issuePlans: VersionedIssuePlan[];
+    counts: { idmlReports: number; articles: number; compositions: number };
+  } | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+    return {
+      project,
+      files: this.listProjectFiles(projectId),
+      issuePlans: this.listProjectIssuePlans(projectId),
+      counts: this.getProjectCounts(projectId) ?? { idmlReports: 0, articles: 0, compositions: 0 },
+    };
+  }
+
+  getProjectArchetypes(projectId: string): LayoutArchetype[] {
     const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
-      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
-    }
+    if (!designProfile) return [];
     const derivedArchetypes: LayoutArchetype[] = [];
     const reports = this.idmlReportsByProject.get(projectId);
     if (reports) {
@@ -382,7 +396,7 @@ export class ProjectRepository {
     if (!designProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
-    const archetypes = this.getProjectArchetypes(projectId) ?? [];
+    const archetypes = this.getProjectArchetypes(projectId);
     return {
       ...designProfile,
       archetypes,

@@ -6,6 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import type { Express } from 'express';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   SCHEMA_VERSION,
   type IdmlInspectionReport,
@@ -21,6 +23,7 @@ import {
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 import { api, clearProjectSnapshotCache } from '../src/lib/api.ts';
 import { createAppServer } from '../server.ts';
 
@@ -424,6 +427,21 @@ test('narrow and existence-only routes do not invoke getWorkspaceSnapshot', asyn
     assert.equal(suggestRes.status, 200);
     const suggested = await suggestRes.json() as { proposal: { articleId: string } };
     assert.equal(suggested.proposal.articleId, docx.article!.articleId);
+
+    // MCP get_project_overview
+    const mcpServer = createFolioWeaveMcpServer(repo);
+    const mcpClient = new Client({ name: 'narrow-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpServer.connect(serverTransport), mcpClient.connect(clientTransport)]);
+    const overview = await mcpClient.callTool({
+      name: 'get_project_overview',
+      arguments: { projectId: project.projectId },
+    });
+    assert.equal(overview.isError, undefined);
+    const overviewJson = JSON.parse((overview.content as Array<{ text: string }>)[0]!.text);
+    assert.equal(overviewJson.project.projectId, project.projectId);
+    assert.equal(overviewJson.counts.idmlReports, 1);
+    assert.equal(overviewJson.counts.articles, 1);
   } finally {
     repo.getWorkspaceSnapshot = originalSnapshot;
     await closeServer(server);

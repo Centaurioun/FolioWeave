@@ -31,6 +31,7 @@ import {
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
   SCHEMA_VERSION,
+  type StructuredArticle,
   validateStoryTarget,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
@@ -1634,7 +1635,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         throw error;
       }
     })();
-    const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
+    const archetypes = repository.getProjectArchetypes(file.projectId);
     const semanticContext = getOperationContext(report, file.sha256,
       new Set(archetypes.map(a => a.archetypeId)), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
@@ -1889,7 +1890,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativePublish === true,
         nativeScope,
       );
-      const archetypes = repository.getProjectArchetypes(targetFile.projectId) ?? [];
+      const archetypes = repository.getProjectArchetypes(targetFile.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
@@ -1952,7 +1953,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
+      const archetypes = repository.getProjectArchetypes(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -2164,7 +2165,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
               'SOURCE_ARTIFACT_NOT_FOUND',
             );
           }
-          const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
+          const archetypes = repository.getProjectArchetypes(file.projectId);
           const semanticContext = getOperationContext(
             report,
             file.sha256,
@@ -2495,8 +2496,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
       : undefined;
     if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
     if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
-    const archetypes = repository.getProjectArchetypes(project.projectId) ?? [];
     try {
+      const archetypes = repository.getProjectArchetypes(project.projectId);
       const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
       return res.json({ proposal });
     } catch {
