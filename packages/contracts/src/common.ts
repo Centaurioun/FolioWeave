@@ -39,6 +39,7 @@ export const ContentSegmentRoleSchema = z.enum([
   'caption',
   'table',
   'footnote',
+  'endnote',
   'unsupported',
 ]);
 
