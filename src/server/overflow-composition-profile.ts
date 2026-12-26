@@ -158,6 +158,9 @@ export async function composeOverflowSafeV1(input: {
   const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
   const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
   const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
+  const reservedFrameIds = new Set(report.textFrames.map((frame) => frame.frameId));
+  const reservedPageIds = new Set(report.spreads.flatMap((candidate) => candidate.pages.map((candidatePage) => candidatePage.pageId)));
+  const reservedSpreadIds = new Set(report.spreads.map((candidate) => candidate.spreadId));
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
     initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
@@ -165,6 +168,7 @@ export async function composeOverflowSafeV1(input: {
       columnGutterPt: profile.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
       pageBoundsPt: page.rawBounds }],
     typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+    reservedFrameIds, reservedPageIds, reservedSpreadIds,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
     policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
       maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,

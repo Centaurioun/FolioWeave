@@ -294,6 +294,9 @@ export interface SolveOverflowLayoutInput {
   readonly pageBoundsPt?: BoundsPt;
   readonly reservedRegions?: readonly ReservedRegion[];
   readonly occupiedFrames?: readonly OccupiedFrame[];
+  readonly reservedFrameIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedPageIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedSpreadIds?: ReadonlySet<string> | readonly string[];
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
@@ -752,10 +755,31 @@ function isIndivisibleBlock(block: EditorialFlowBlock): boolean {
   return block.role === 'pullQuote';
 }
 
+/**
+ * Deterministically encode a storyId into XML-safe IDML `Self` attribute
+ * characters (`[A-Za-z0-9_-]`) using an injective scheme so distinct storyIds
+ * can never collide after sanitization.
+ */
+function sanitizeStoryIdForIdmlSelf(storyId: string): string {
+  if (storyId.length === 0) {
+    return '_empty_';
+  }
+  let encoded = '';
+  for (const ch of storyId) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '-') {
+      encoded += ch;
+    } else {
+      const cp = ch.codePointAt(0);
+      encoded += `_${(cp ?? 0).toString(16)}_`;
+    }
+  }
+  return encoded;
+}
+
 function validateExistingLinks(
   initialFrames: readonly LayoutFrameGeometry[],
   existingLinks: readonly ExistingFrameThreadLink[]
-): { valid: boolean; diagnostics: string[] } {
+): { valid: boolean; orderedFrameIds: string[]; diagnostics: string[] } {
   const diagnostics: string[] = [];
   const frameIds = new Set(initialFrames.map((f) => f.frameId));
   const linkById = new Map<string, ExistingFrameThreadLink>();
@@ -770,6 +794,14 @@ function validateExistingLinks(
       continue;
     }
     linkById.set(link.frameId, link);
+  }
+
+  for (const frameId of frameIds) {
+    if (!linkById.has(frameId)) {
+      diagnostics.push(
+        `Initial frame "${frameId}" is missing a thread link entry in existingLinks.`
+      );
+    }
   }
 
   for (const link of linkById.values()) {
@@ -813,8 +845,10 @@ function validateExistingLinks(
     );
   }
 
+  const orderedFrameIds: string[] = [];
   for (const head of heads) {
     const visited = new Set<string>();
+    const chain: string[] = [];
     let current: string | null = head.frameId;
     let hitUnknownFrame = false;
     while (current !== null) {
@@ -828,6 +862,7 @@ function validateExistingLinks(
         break;
       }
       visited.add(current);
+      chain.push(current);
       current = node.nextFrameId;
     }
     if (!hitUnknownFrame && heads.length === 1 && visited.size !== linkById.size) {
@@ -835,9 +870,13 @@ function validateExistingLinks(
         `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
       );
     }
+    if (heads.length === 1) {
+      orderedFrameIds.push(...chain);
+    }
   }
 
-  return { valid: diagnostics.length === 0, diagnostics };
+  const valid = diagnostics.length === 0;
+  return { valid, orderedFrameIds: valid ? orderedFrameIds : [], diagnostics };
 }
 
 /**
@@ -1328,7 +1367,8 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     return buildRefused(orderedBlocks, [], [], []);
   }
 
-  // 1. Validate existing frame links (if provided)
+  // 1. Validate existing frame links (if provided) and capture canonical head-to-tail order
+  let canonicalFrameOrder: string[] | null = null;
   if (input.existingLinks && input.existingLinks.length > 0) {
     const linkCheck = validateExistingLinks(input.initialFrames, input.existingLinks);
     if (!linkCheck.valid) {
@@ -1343,6 +1383,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       });
       return buildRefused(orderedBlocks, [], [], [], [], linkCheck.diagnostics);
     }
+    canonicalFrameOrder = linkCheck.orderedFrameIds;
   }
 
   // 2. Check blocks for duplicate IDs or unsupported roles
@@ -1390,10 +1431,9 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     return buildRefused(orderedBlocks, [], [], []);
   }
 
-  const seenFrameIds = new Set<string>();
-  const frames: ActiveFrameState[] = [];
+  const framesById = new Map<string, LayoutFrameGeometry>();
   for (const frameGeom of input.initialFrames) {
-    if (seenFrameIds.has(frameGeom.frameId)) {
+    if (framesById.has(frameGeom.frameId)) {
       diagnostics.push({
         code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
         severity: 'error',
@@ -1405,8 +1445,15 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       });
       return buildRefused(orderedBlocks, [], [], []);
     }
-    seenFrameIds.add(frameGeom.frameId);
+    framesById.set(frameGeom.frameId, frameGeom);
+  }
 
+  const orderedInitialFrames: LayoutFrameGeometry[] = canonicalFrameOrder
+    ? canonicalFrameOrder.map((frameId) => framesById.get(frameId)!)
+    : [...input.initialFrames];
+
+  const frames: ActiveFrameState[] = [];
+  for (const frameGeom of orderedInitialFrames) {
     const cap = estimateFrameCapacity(frameGeom, snapshot);
     if (!cap.ok) {
       diagnostics.push({ ...cap.diagnostic, storyId: input.storyId });
@@ -1531,6 +1578,53 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
   let totalPagesAvailable = baseTotalPages;
   let generatedFrameCounter = 0;
   let generatedPageCounter = 0;
+  let generatedSpreadCounter = 0;
+
+  const sanitizedStoryPrefix = sanitizeStoryIdForIdmlSelf(input.storyId);
+  const usedFrameIds = new Set<string>(input.reservedFrameIds ?? []);
+  const usedPageIds = new Set<string>(input.reservedPageIds ?? []);
+  const usedSpreadIds = new Set<string>(input.reservedSpreadIds ?? []);
+  for (const f of frames) {
+    usedFrameIds.add(f.geometry.frameId);
+    usedPageIds.add(f.geometry.pageId);
+    usedSpreadIds.add(f.geometry.spreadId);
+  }
+  for (const occ of occupiedFramesInput) {
+    usedFrameIds.add(occ.frameId);
+  }
+
+  const allocateContinuationFrameId = (): string => {
+    while (true) {
+      generatedFrameCounter += 1;
+      const candidate = `cont-${sanitizedStoryPrefix}-frame-${generatedFrameCounter}`;
+      if (!usedFrameIds.has(candidate)) {
+        usedFrameIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
+
+  const allocateContinuationPageId = (): string => {
+    while (true) {
+      generatedPageCounter += 1;
+      const candidate = `cont-${sanitizedStoryPrefix}-page-${generatedPageCounter}`;
+      if (!usedPageIds.has(candidate)) {
+        usedPageIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
+
+  const allocateContinuationSpreadId = (): string => {
+    while (true) {
+      generatedSpreadCounter += 1;
+      const candidate = `cont-${sanitizedStoryPrefix}-spread-${generatedSpreadCounter}`;
+      if (!usedSpreadIds.has(candidate)) {
+        usedSpreadIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
 
   const isFrameLocked = (f: ActiveFrameState): boolean =>
     lockedFrameSet.has(f.geometry.frameId) || lockedPageSet.has(f.geometry.pageIndex);
@@ -1602,8 +1696,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       return { expanded: false, exhaustedOnPage: true };
     }
 
-    generatedFrameCounter += 1;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const frameId = allocateContinuationFrameId();
     const newGeom: LayoutFrameGeometry = {
       frameId,
       pageIndex,
@@ -1686,13 +1779,11 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     }
     nextPageIndex = candidatePageIndex + 1;
 
-    generatedPageCounter += 1;
-    generatedFrameCounter += 1;
     const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
-    const pageId = `cont-page-${generatedPageCounter}`;
-    const spreadId = `cont-spread-${generatedPageCounter}`;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const pageId = allocateContinuationPageId();
+    const spreadId = allocateContinuationSpreadId();
+    const frameId = allocateContinuationFrameId();
 
     const newGeom: LayoutFrameGeometry = {
       frameId,

@@ -594,7 +594,7 @@ test('R13 M5 Test 1: buildTurkishMultiPageSyntheticPair determinism, 3-page layo
     u201Flow.orderedFrameIds,
     pair1.overflowLayout.frameAssignments.map((a) => a.frameId),
   );
-  assert.deepEqual(u201Flow.orderedFrameIds, ['tf_article_1', 'cont-frame-1', 'cont-frame-2']);
+  assert.deepEqual(u201Flow.orderedFrameIds, ['tf_article_1', 'cont-u201-frame-1', 'cont-u201-frame-2']);
 
   // Fonts.xml & Preferences.xml registration + Georgia/Arial only
   const zip = await JSZip.loadAsync(pair1.composedIdmlBuffer);
@@ -817,7 +817,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
     assert.equal(mapping.frameMappings.length, 3);
     assert.deepEqual(
       mapping.frameMappings.map((m) => m.idmlFrameId),
-      ['tf_article_1', 'cont-frame-1', 'cont-frame-2'],
+      ['tf_article_1', 'cont-u201-frame-1', 'cont-u201-frame-2'],
     );
     assert.deepEqual(
       mapping.frameMappings.map((m) => m.nativePageIndex),

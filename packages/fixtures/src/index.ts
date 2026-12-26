@@ -1431,6 +1431,9 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
     typography,
     existingTotalPageCount: baseReport.counts.pages,
     pageBoundsPt: basePage.rawBounds,
+    reservedFrameIds: baseReport.textFrames.map((frame) => frame.frameId),
+    reservedPageIds: baseReport.spreads.flatMap((spread) => spread.pages.map((page) => page.pageId)),
+    reservedSpreadIds: baseReport.spreads.map((spread) => spread.spreadId),
     planRevision,
     sourceDocumentSha256: baseIdmlSha256,
     policy: {
