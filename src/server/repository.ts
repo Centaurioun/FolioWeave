@@ -79,6 +79,7 @@ export class ProjectRepository {
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private aiProposalAuditLog = new Map<string, PersistedAIProposalAuditRecord>();
+  private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private persistenceUncertain = false;
@@ -120,6 +121,7 @@ export class ProjectRepository {
 
   private async initializeWorkspace(): Promise<void> {
     if (this.initialized) return;
+    this.derivedArchetypeCache.clear();
     mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
     const rootStat = lstatSync(this.dataRoot);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -324,6 +326,72 @@ export class ProjectRepository {
     return Array.from(this.projects.values());
   }
 
+  hasProject(projectId: string): boolean {
+    return this.projects.has(projectId);
+  }
+
+  getProject(projectId: string): ProjectRecord | undefined {
+    return this.projects.get(projectId);
+  }
+
+  private getDerivedArchetypesForReport(report: IdmlInspectionReport): LayoutArchetype[] {
+    const cached = this.derivedArchetypeCache.get(report.fileId);
+    if (cached && cached.sha256 === report.sha256) {
+      return cached.archetypes;
+    }
+    const archetypes = deriveArchetypesFromIdml(report);
+    this.derivedArchetypeCache.set(report.fileId, { sha256: report.sha256, archetypes });
+    return archetypes;
+  }
+
+  getProjectArchetypes(projectId: string): LayoutArchetype[] {
+    const designProfile = this.designProfiles.get(projectId);
+    if (!designProfile) return [];
+    const derived: LayoutArchetype[] = [];
+    for (const file of this.files.values()) {
+      if (file.projectId !== projectId) continue;
+      const report = this.idmlReports.get(file.fileId);
+      if (report) {
+        derived.push(...this.getDerivedArchetypesForReport(report));
+      }
+    }
+    return [...designProfile.archetypes, ...derived];
+  }
+
+  getProjectOverview(projectId: string): {
+    project: ProjectRecord;
+    files: UploadedFileRecord[];
+    issuePlans: VersionedIssuePlan[];
+    counts: { idmlReports: number; articles: number; compositions: number };
+  } | null {
+    const project = this.projects.get(projectId);
+    if (!project) return null;
+    const files: UploadedFileRecord[] = [];
+    const fileIds = new Set<string>();
+    let idmlReports = 0;
+    for (const file of this.files.values()) {
+      if (file.projectId !== projectId) continue;
+      files.push(file);
+      fileIds.add(file.fileId);
+      if (this.idmlReports.has(file.fileId)) idmlReports++;
+    }
+    let articles = 0;
+    for (const article of this.articles.values()) {
+      if (fileIds.has(article.sourceFileId)) articles++;
+    }
+    const issuePlans = Array.from(this.issuePlans.values()).filter((p) => p.projectId === projectId);
+    let compositions = 0;
+    for (const record of this.issueCompositions.values()) {
+      if (record.projectId === projectId) compositions++;
+    }
+    return {
+      project,
+      files,
+      issuePlans,
+      counts: { idmlReports, articles, compositions },
+    };
+  }
+
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
   getProjectMetadataSummary(projectId: string) {
     if (!this.initialized) return null;
@@ -424,7 +492,9 @@ export class ProjectRepository {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
 
-    const derivedArchetypes = Object.values(idmlReports).flatMap((report) => deriveArchetypesFromIdml(report));
+    const derivedArchetypes = Object.values(idmlReports).flatMap((report) =>
+      this.getDerivedArchetypesForReport(report)
+    );
     const workspaceDesignProfile: DesignProfile = {
       ...designProfile,
       archetypes: [...designProfile.archetypes, ...derivedArchetypes],
@@ -778,9 +848,11 @@ export class ProjectRepository {
     consentGrantId: string;
     proposal: AIArticleProposal;
   }): PersistedAIProposalAuditRecord {
-    const snap = this.getWorkspaceSnapshot(input.projectId);
-    const article = snap?.articles.find((candidate) => candidate.articleId === input.articleId);
-    if (!snap || !article) throw new Error('AI_ARTICLE_NOT_FOUND');
+    const project = this.projects.get(input.projectId);
+    const candidateArticle = this.articles.get(input.articleId);
+    const sourceFile = candidateArticle ? this.files.get(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === input.projectId ? candidateArticle : undefined;
+    if (!project || !article) throw new Error('AI_ARTICLE_NOT_FOUND');
     const validatedProposal = AIArticleProposalSchema.parse(input.proposal);
     const now = new Date().toISOString();
     const record = PersistedAIProposalAuditRecordSchema.parse({
@@ -812,8 +884,9 @@ export class ProjectRepository {
     if (!existing || existing.projectId !== input.projectId) {
       throw new Error('AI_PROPOSAL_NOT_FOUND');
     }
-    const snap = this.getWorkspaceSnapshot(input.projectId);
-    const article = snap?.articles.find((candidate) => candidate.articleId === existing.articleId);
+    const candidateArticle = this.articles.get(existing.articleId);
+    const sourceFile = candidateArticle ? this.files.get(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === input.projectId ? candidateArticle : undefined;
     if (input.decision === 'accepted') {
       if (!article || article.sourceSha256 !== existing.sourceDigest) {
         throw new Error('AI_PROPOSAL_STALE');
@@ -926,6 +999,7 @@ export class ProjectRepository {
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
     this.aiProposalAuditLog = new Map(state.aiProposalAuditLog ?? []);
+    this.derivedArchetypeCache.clear();
   }
 }
 

@@ -3,6 +3,10 @@
   "private": true,
   "version": "0.1.5-phase-a5",
   "packageManager": "bun@1.4.0",
+  "engines": {
+    "node": ">=22.23.3 <23",
+    "bun": "1.4.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -13,11 +17,13 @@
     "pilot:prepare": "tsx tools/native-inspector/prepare-synthetic-pilot.ts",
     "pilot:activate": "tsx tools/native-inspector/activate-synthetic-pilot.ts",
     "goal-a:inspect-native": "tsx tools/native-inspector/run-goal-a-task-02.ts",
-    "native:publish": "tsx tools/native-inspector/run-native-publishing-engine.ts",
     "native:approval-key:init": "tsx tools/native-inspector/init-native-approval-key.ts",
-    "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
+    "backup:local": "tsx tools/local-backup.ts",
+    "authority:provision": "node --import tsx tools/native-inspector/provision-execution-authority.ts",
+    "native:recover": "tsx tools/native-inspector/run-coordinated-recovery.ts",
+    "clean": "rm -rf dist",
+    "hygiene:check": "tsx scripts/check-toolchain-hygiene.ts",
+    "lint": "tsc --noEmit && tsx scripts/check-toolchain-hygiene.ts",
     "test": "tsx scripts/run-unit-tests.ts",
     "e2e": "node tests/e2e/run.mjs"
   },
@@ -31,7 +37,6 @@
     "fast-xml-parser": "^5.11.2",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "multer": "^2.5.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
@@ -46,8 +51,7 @@
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
