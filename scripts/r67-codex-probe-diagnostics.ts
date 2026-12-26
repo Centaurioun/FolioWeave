@@ -19,6 +19,7 @@ export function consumeProbeJournal(journal: ProbeJournal, root: string, runId: 
 
 import { z } from 'zod';
 import { ProbeStageSchema, ProbeCodeSchema } from './r66-codex-probe-diagnostics.ts';
+import type { R67StartupStatusContractDecision } from './r67-codex-protocol-contract.ts';
 const R68ContractDiagnosticSchema = z.object({
   classification:z.enum(['INVALID_PROTOCOL_SHAPE','VALID_PROTOCOL_POLICY_DENIED','VALID_PROTOCOL_POLICY_ALLOWED']),
   field:z.enum(['status','serverName','installationId','environmentId','none','unknown','envelope']),
@@ -133,20 +134,41 @@ export const R67KnownServerMethods = [
 export const R67DiagnosticMethodSchema = z.enum(['NONE','UNKNOWN', ...R67KnownServerMethods]);
 export const R67DiagnosticSchema = z.object({
   stage: ProbeStageSchema,
-  category: ProbeCodeSchema,
+  category: z.union([ProbeCodeSchema,z.literal('startup_status_diagnostic')]),
   messageClass: z.enum(['none','notification','server_request','response','invalid']),
   method: R67DiagnosticMethodSchema,
-  lifecycle: z.enum(['none','thread_started','thread_status_changed','remote_control_status_changed']),
+  lifecycle: z.enum(['none','thread_started','thread_status_changed','remote_control_status_changed','startup_status_updated']),
   allowedInLifecycle: z.boolean(),
   parameterShape: z.enum(['missing','object','array','null','scalar']),
-  validation: z.enum(['unknown_method','disallowed','invalid_params','identity_mismatch','invalid_envelope','invalid_encoding','limit','other']),
+  validation: z.enum(['unknown_method','disallowed','invalid_params','identity_mismatch','invalid_envelope','invalid_encoding','limit','diagnostic_only','other']),
   encodedBytes: z.number().int().min(0).max(1024 * 1024),
   correlation: z.enum(['none','matched','mismatched','unusable']),
   requestId: z.number().int().min(1).max(9).nullable(),
   contract: R68ContractDiagnosticSchema.optional(),
+  startupStatus: z.object({
+    classification:z.enum(['INVALID_PROTOCOL_SHAPE','VALID_PROTOCOL_POLICY_DENIED','VALID_PROTOCOL_POLICY_ALLOWED']),
+    field:z.enum(['name','threadId','environmentId','status','durationMs','error','failureReason','envelope','unknown','lifecycle','none']),
+    reason:z.enum(['none','missing','type','nullability','enum','integer','minimum','uint64','source_projection_mismatch','unexpected_field','length','identity_mismatch','lifecycle','invalid_envelope']),
+    unknownFieldCount:z.number().int().min(0).max(32),
+    sourceTypescript:z.object({
+      classification:z.enum(['SOURCE_SHAPE_VALID','SOURCE_SHAPE_INVALID']),
+      fields:z.object({name:z.enum(['absent','null','valid','invalid']),threadId:z.enum(['absent','null','valid','invalid']),environmentId:z.enum(['absent','null','valid','invalid']),status:z.enum(['absent','null','valid','invalid']),durationMs:z.enum(['absent','null','valid','invalid']),error:z.enum(['absent','null','valid','invalid']),failureReason:z.enum(['absent','null','valid','invalid'])}).strict(),
+      field:z.enum(['name','threadId','environmentId','status','durationMs','error','failureReason','envelope','unknown','lifecycle','none']),
+      reason:z.enum(['none','missing','type','nullability','enum','integer','minimum','uint64']),
+      additionalFieldCount:z.number().int().min(0).max(32),
+    }).strict(),
+    sourceJsonSchema:z.object({
+      classification:z.enum(['SOURCE_SHAPE_VALID','SOURCE_SHAPE_INVALID']),
+      fields:z.object({name:z.enum(['absent','null','valid','invalid']),threadId:z.enum(['absent','null','valid','invalid']),environmentId:z.enum(['absent','null','valid','invalid']),status:z.enum(['absent','null','valid','invalid']),durationMs:z.enum(['absent','null','valid','invalid']),error:z.enum(['absent','null','valid','invalid']),failureReason:z.enum(['absent','null','valid','invalid'])}).strict(),
+      field:z.enum(['name','threadId','environmentId','status','durationMs','error','failureReason','envelope','unknown','lifecycle','none']),
+      reason:z.enum(['none','missing','type','nullability','enum','integer','minimum','uint64']),
+      additionalFieldCount:z.number().int().min(0).max(32),
+    }).strict(),
+  }).strict().optional(),
 }).strict();
 export type R67Diagnostic = z.infer<typeof R67DiagnosticSchema>;
 export type R67DiagnosticMethod = z.infer<typeof R67DiagnosticMethodSchema>;
+export type R67StartupStatusDiagnostic = R67StartupStatusContractDecision;
 const knownMethods = new Set<string>(R67KnownServerMethods);
 export function classifyR67Method(value: unknown): R67DiagnosticMethod {
   return typeof value === 'string' && knownMethods.has(value) ? value as R67DiagnosticMethod : 'UNKNOWN';

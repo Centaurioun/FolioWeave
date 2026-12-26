@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { classifyRemoteControlStatus } from '../scripts/r68-codex-protocol-contract.ts';
+import { classifyMcpServerStartupStatus, projectMcpServerStartupStatusJsonSchema, projectMcpServerStartupStatusTypescript } from '../scripts/r67-codex-protocol-contract.ts';
 import { createMessageRouter } from '../scripts/r67-codex-message-router.ts';
 import { R67DiagnosticSchema, type R67Diagnostic } from '../scripts/r67-codex-probe-diagnostics.ts';
 
 const base = { status: 'disabled', serverName: 'synthetic', installationId: 'synthetic-id', environmentId: null };
+const startup = {name:'synthetic-server',threadId:'thread-1',environmentId:null,status:'starting',durationMs:null,error:null,failureReason:null};
 test('protocol shape and offline policy are separate', () => {
   assert.deepEqual(classifyRemoteControlStatus(base), {
     classification:'VALID_PROTOCOL_POLICY_ALLOWED', field:'none', reason:'none', unknownFieldCount:0
@@ -84,4 +86,114 @@ test('remote envelope cannot smuggle additional fields', async () => {
   assert.equal(records[0].contract?.reason,'invalid_envelope');
   assert.doesNotMatch(JSON.stringify(records),/SECRET_CANARY/);
   input.end();
+});
+test('startup-status JSON-valid but incomplete notification is denied and sanitized', async () => {
+  // JSON Schema permits extras and nullable omissions, while the generated TS
+  // projection requires its nullable fields. The common policy denies here.
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input, () => {}, record => records.push(record));
+  const pending = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},1000);
+  input.write(JSON.stringify({
+    method:'mcpServer/startupStatus/updated',
+    params:{name:'synthetic-server',environmentId:null,status:'starting',durationMs:null,error:null,failureReason:null,SECRET_CANARY:'SECRET_CANARY'},
+  })+'\n');
+  await assert.rejects(pending, (error: any) => error.code === 'unexpected_notification');
+  assert.equal(records.length,1);
+  assert.equal(R67DiagnosticSchema.safeParse(records[0]).success,true);
+  assert.equal(records[0].method,'mcpServer/startupStatus/updated');
+  assert.equal(records[0].lifecycle,'startup_status_updated');
+  assert.equal(records[0].allowedInLifecycle,false);
+  assert.equal(records[0].validation,'disallowed');
+  assert.equal(records[0].startupStatus?.classification,'VALID_PROTOCOL_POLICY_DENIED');
+  assert.equal(records[0].startupStatus?.sourceJsonSchema.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(records[0].startupStatus?.reason,'source_projection_mismatch');
+  assert.doesNotMatch(JSON.stringify(records),/SECRET_CANARY/);
+  input.end();
+});
+
+test('startup status preserves distinct TypeScript and JSON Schema projections', () => {
+  const ts = projectMcpServerStartupStatusTypescript(startup);
+  const json = projectMcpServerStartupStatusJsonSchema(startup);
+  assert.equal(ts.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(json.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(ts.fields.threadId,'valid');
+  assert.equal(json.fields.threadId,'valid');
+
+  for (const field of ['threadId','environmentId','error','failureReason'] as const) {
+    const omitted = {...startup};
+    delete (omitted as Record<string,unknown>)[field];
+    const tsOmitted = projectMcpServerStartupStatusTypescript(omitted);
+    const jsonOmitted = projectMcpServerStartupStatusJsonSchema(omitted);
+    assert.equal(tsOmitted.classification,'SOURCE_SHAPE_INVALID',field);
+    assert.equal(tsOmitted.field,field);
+    assert.equal(tsOmitted.fields[field],'absent');
+    assert.equal(jsonOmitted.classification,'SOURCE_SHAPE_VALID',field);
+    assert.equal(jsonOmitted.fields[field],'absent');
+    const common = classifyMcpServerStartupStatus(omitted,{expectedName:'synthetic-server',expectedThreadId:'thread-1'});
+    assert.equal(common.classification,'VALID_PROTOCOL_POLICY_DENIED');
+    assert.equal(common.reason,'source_projection_mismatch');
+    assert.equal(common.sourceJsonSchema.classification,'SOURCE_SHAPE_VALID');
+  }
+  const nulls = {...startup,threadId:null,environmentId:null,error:null,failureReason:null};
+  assert.equal(projectMcpServerStartupStatusTypescript(nulls).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema(nulls).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,name:null}).fields.name,'null');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,name:null}).reason,'nullability');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,status:null}).fields.status,'null');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,status:null}).reason,'nullability');
+  const multiInvalid = {...startup,name:null,durationMs:'bad',error:7};
+  const tsMulti = projectMcpServerStartupStatusTypescript(multiInvalid);
+  const jsonMulti = projectMcpServerStartupStatusJsonSchema(multiInvalid);
+  for (const projection of [tsMulti,jsonMulti]) {
+    assert.equal(projection.field,'name');
+    assert.equal(projection.reason,'nullability');
+    assert.equal(projection.fields.name,'null');
+    assert.equal(projection.fields.threadId,'valid');
+    assert.equal(projection.fields.environmentId,'null');
+    assert.equal(projection.fields.durationMs,'invalid');
+    assert.equal(projection.fields.error,'invalid');
+    assert.equal(projection.fields.failureReason,'null');
+  }
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,threadId:7}).reason,'type');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,threadId:7}).reason,'type');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,failureReason:'secret'}).reason,'enum');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,failureReason:'secret'}).reason,'enum');
+});
+
+test('startup duration retains source-specific constraints and local safe-integer policy', () => {
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:1.5}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:1.5}).reason,'integer');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:-1}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:-1}).reason,'minimum');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:1}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:Number.MAX_SAFE_INTEGER + 2}).classification,'SOURCE_SHAPE_VALID');
+  assert.equal(classifyMcpServerStartupStatus({...startup,durationMs:Number.MAX_SAFE_INTEGER + 2},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).reason,'integer');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:null}).fields.durationMs,'null');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:null}).fields.durationMs,'null');
+  assert.equal(projectMcpServerStartupStatusTypescript({...startup,durationMs:'1'}).reason,'type');
+  assert.equal(projectMcpServerStartupStatusJsonSchema({...startup,durationMs:'1'}).reason,'type');
+});
+
+test('JSON-schema-permitted extras stay source-valid and are denied only by local policy', () => {
+  const withExtra = {...startup,SECRET_CANARY:'SECRET_CANARY'};
+  const ts = projectMcpServerStartupStatusTypescript(withExtra);
+  const json = projectMcpServerStartupStatusJsonSchema(withExtra);
+  const common = classifyMcpServerStartupStatus(withExtra,{expectedName:'synthetic-server',expectedThreadId:'thread-1'});
+  assert.equal(ts.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(json.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(json.additionalFieldCount,1);
+  assert.equal(common.classification,'VALID_PROTOCOL_POLICY_DENIED');
+  assert.equal(common.field,'unknown');
+  assert.doesNotMatch(JSON.stringify(common),/SECRET_CANARY/);
+});
+
+test('startup diagnostic policy checks bounded server and thread identity', () => {
+  assert.equal(classifyMcpServerStartupStatus(startup,{expectedName:'other',expectedThreadId:'thread-1'}).reason,'identity_mismatch');
+  assert.equal(classifyMcpServerStartupStatus({...startup,threadId:null},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).reason,'identity_mismatch');
+  assert.equal(classifyMcpServerStartupStatus({...startup,name:'x'.repeat(257)},{expectedName:'x'.repeat(257),expectedThreadId:'thread-1'}).reason,'length');
+  for (const status of ['starting','ready','failed','cancelled']) {
+    assert.equal(classifyMcpServerStartupStatus({...startup,status},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).classification,'VALID_PROTOCOL_POLICY_ALLOWED');
+  }
+  assert.equal(classifyMcpServerStartupStatus({...startup,status:'secret'},{expectedName:'synthetic-server',expectedThreadId:'thread-1'}).classification,'INVALID_PROTOCOL_SHAPE');
 });

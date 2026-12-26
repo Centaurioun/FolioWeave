@@ -1,5 +1,6 @@
 import type { Readable } from 'node:stream';
 import { classifyRemoteControlStatus, type R68ContractDecision } from './r68-codex-protocol-contract.ts';
+import { classifyMcpServerStartupStatus, denyMcpServerStartupStatus, type R67StartupStatusContractDecision } from './r67-codex-protocol-contract.ts';
 import { ProbeFailure, R67DiagnosticSchema, classifyR67Method, type R67Diagnostic, type ProbeCode, type ProbeStage } from './r67-codex-probe-diagnostics.ts';
 
 type ObjectValue = Record<string, unknown>;
@@ -10,7 +11,7 @@ const MAX_NOTIFICATIONS = 32;
 const MAX_FRAME_FRAGMENTS = 4096;
 const MAX_TOTAL_BYTES = 8 * MAX_FRAME;
 type Pending = {
-  stage: ProbeStage; method: string; id: number; started: number; timeoutMs: number;
+  stage: ProbeStage; method: string; params: ObjectValue; id: number; started: number; timeoutMs: number;
   resolve(value: ObjectValue): void; reject(error: ProbeFailure): void;
   cleanup(): void;
 };
@@ -44,6 +45,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
   let startedSeen = false;
   let idleSeen = false;
   let remoteStatusSeen = false;
+  let activeStartupStatus: R67StartupStatusContractDecision | undefined;
   let ended = false;
   let closing = false;
   let finishResolve: (() => void) | undefined;
@@ -64,7 +66,8 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
     info.method = hasMethod ? classifyR67Method(message.method) : 'NONE';
     info.lifecycle = info.method === 'thread/started' ? 'thread_started' :
       info.method === 'thread/status/changed' ? 'thread_status_changed' :
-      info.method === 'remoteControl/status/changed' ? 'remote_control_status_changed' : 'none';
+      info.method === 'remoteControl/status/changed' ? 'remote_control_status_changed' :
+      info.method === 'mcpServer/startupStatus/updated' ? 'startup_status_updated' : 'none';
     // This describes the method's lifecycle permission independently of its
     // parameter shape. A malformed payload can still name a permitted method.
     if (!hasId && info.lifecycle === 'thread_started') {
@@ -79,6 +82,12 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       info.allowedInLifecycle = !closing && !idleSeen && !!threadId &&
         ['thread','discovery','status','projects','overview','job','denial'].includes(stage) &&
         (!params || typeof params.threadId !== 'string' || params.threadId === threadId);
+    } else if (!hasId && info.lifecycle === 'startup_status_updated') {
+      const params = object(message.params) ? message.params : null;
+      const requested = pending?.params;
+      info.allowedInLifecycle = !closing && pending?.stage === 'discovery' && pending.method === 'mcpServerStatus/list' &&
+        !!threadId && !!requested && requested.threadId === threadId && !!params &&
+        params.name === requested.serverName && params.threadId === threadId;
     }
     info.parameterShape = !('params' in message) ? 'missing' : message.params === null ? 'null' :
       Array.isArray(message.params) ? 'array' : object(message.params) ? 'object' : 'scalar';
@@ -108,7 +117,8 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
         // Only bounded values assembled above reach the callback. A failing
         // observer cannot change the refusal or authorize a frame.
         const record = R67DiagnosticSchema.parse({stage:pending?.stage ?? stage, category:code, ...frame, validation,
-          ...(activeContract ? {contract:activeContract} : {})});
+          ...(activeContract ? {contract:activeContract} : {}),
+          ...(activeStartupStatus ? {startupStatus:activeStartupStatus} : {})});
         try { onDiagnostic(record); } catch { /* diagnostic delivery is best effort */ }
       }
       if (pending) {
@@ -140,6 +150,41 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
         }
         activeContract = undefined;
         remoteStatusSeen = true;
+        return;
+      }
+      if (message.method === 'mcpServer/startupStatus/updated') {
+        const request = pending;
+        const params = message.params;
+        const expectedName = request?.params.serverName;
+        const expectedThreadId = request?.params.threadId;
+        if (typeof expectedName !== 'string' || typeof expectedThreadId !== 'string') {
+          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName:'',expectedThreadId:''});
+        } else {
+          activeStartupStatus = classifyMcpServerStartupStatus(params,{expectedName,expectedThreadId});
+        }
+        const topLevelKeys = Object.keys(message);
+        const envelopeValid = topLevelKeys.every(key => key === 'method' || key === 'params' || key === 'jsonrpc') &&
+          (!Object.hasOwn(message,'jsonrpc') || message.jsonrpc === '2.0');
+        if (!envelopeValid) activeStartupStatus = {...activeStartupStatus,classification:'INVALID_PROTOCOL_SHAPE',field:'envelope',reason:'invalid_envelope'};
+        else if (!request || request.stage !== 'discovery' || request.method !== 'mcpServerStatus/list') {
+          if (activeStartupStatus.classification !== 'INVALID_PROTOCOL_SHAPE') {
+            activeStartupStatus = denyMcpServerStartupStatus(activeStartupStatus,'lifecycle','lifecycle');
+          }
+        }
+        if (activeStartupStatus.classification !== 'VALID_PROTOCOL_POLICY_ALLOWED') {
+          const sourceInvalid = activeStartupStatus.classification === 'INVALID_PROTOCOL_SHAPE';
+          fail('unexpected_notification', sourceInvalid ? 'invalid_params' : 'disallowed'); return;
+        }
+        if (!request) { fail('unexpected_notification','disallowed'); return; }
+        // A bounded diagnostic receipt is the only effect of this notification.
+        // Its status never changes readiness, request timers, discovery, or results.
+        if (onDiagnostic) {
+          const frame = activeFrame ?? emptyFrame();
+          const record = R67DiagnosticSchema.parse({stage:request.stage,category:'startup_status_diagnostic',...frame,
+            validation:'diagnostic_only',startupStatus:activeStartupStatus});
+          try { onDiagnostic(record); } catch { /* diagnostic delivery is best effort */ }
+        }
+        activeStartupStatus = undefined;
         return;
       }
       if (message.method !== 'thread/started' && message.method !== 'thread/status/changed') {
@@ -265,7 +310,7 @@ export function createMessageRouter(input: Readable, send: (message: ObjectValue
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => fail('timeout'), timeoutMs);
         const abort = () => fail('cancelled');
-        pending = {stage:next,method,id,started:performance.now(),timeoutMs,resolve,reject,
+        pending = {stage:next,method,params,id,started:performance.now(),timeoutMs,resolve,reject,
           cleanup() { clearTimeout(timer); signal?.removeEventListener('abort',abort); }};
         signal?.addEventListener('abort',abort,{once:true});
         try { send({id,method,params}); } catch { fail('process_error'); }

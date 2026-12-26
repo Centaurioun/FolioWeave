@@ -1,10 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
+import { createMessageRouter } from '../scripts/r67-codex-message-router.ts';
 import { createProbeReceipt, runOwnedProbeProtocol, runIsolatedCodexProbe, validateR67SyntheticInputs, R67_BRIDGE_SHA256 } from '../scripts/r67-codex-app-server-probe.ts';
 import { ProbeFailure, type R67Diagnostic } from '../scripts/r67-codex-probe-diagnostics.ts';
+import { R67DiagnosticSchema } from '../scripts/r67-codex-probe-diagnostics.ts';
 const fixture = {projectId:'project-1',jobId:'job-1',forbiddenProjectId:'project-2'};
 const options = {serverName:'folio',expectedCommand:'bridge',expectedArgs:['shim'],fixture,timeoutMs:5000,stageTimeoutMs:800};
+async function establishRouterThread(router: ReturnType<typeof createMessageRouter>, input: PassThrough) {
+  const pending = router.request('thread','thread/start',{},1000);
+  input.write(JSON.stringify({id:1,result:{thread:{id:'thread-1'}}})+'\n');
+  await pending;
+}
 // The child only speaks a synthetic local protocol. Its secret appears in every
 // response and stderr to detect accidental copying into receipts or errors.
 function mock(stage = '', fault = '', stuck = false) {
@@ -205,6 +213,108 @@ test('uncertain cleanup retains the primary failure without signalling the group
       await closed;
     }
   }
+});
+
+test('startup-status values are bounded diagnostics and do not change discovery results', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input,() => {},record => records.push(record));
+  await establishRouterThread(router,input);
+  const pending = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},1000);
+  for (const status of ['starting','ready','failed','cancelled','starting']) {
+    input.write(JSON.stringify({method:'mcpServer/startupStatus/updated',params:{
+      name:'synthetic-server',threadId:'thread-1',environmentId:null,status,durationMs:null,error:null,failureReason:null,
+    }})+'\n');
+  }
+  input.write(JSON.stringify({id:2,result:{data:[{name:'synthetic-server',tools:{system_status:{}}}],opaque:'result-canary'}})+'\n');
+  const result = await pending;
+  assert.deepEqual(result.data,[{name:'synthetic-server',tools:{system_status:{}}}]);
+  assert.equal(records.length,5);
+  for (const record of records) {
+    assert.equal(R67DiagnosticSchema.safeParse(record).success,true);
+    assert.equal(record.category,'startup_status_diagnostic');
+    assert.equal(record.lifecycle,'startup_status_updated');
+    assert.equal(record.allowedInLifecycle,true);
+    assert.equal(record.validation,'diagnostic_only');
+    assert.equal(record.startupStatus?.classification,'VALID_PROTOCOL_POLICY_ALLOWED');
+  }
+  assert.doesNotMatch(JSON.stringify(records),/starting|ready|failed|cancelled|synthetic-server|thread-1|result-canary/);
+  input.end();
+});
+
+test('startup status requires the narrow discovery lifecycle and matching identities', async () => {
+  for (const [stage,method,params,field,reason] of [
+    ['config','config/read',{threadId:'thread-1',serverName:'synthetic-server'},'lifecycle','lifecycle'],
+    ['discovery','mcpServerStatus/list',{threadId:'other',serverName:'synthetic-server'},'threadId','identity_mismatch'],
+    ['discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'other'},'name','identity_mismatch'],
+  ] as const) {
+    const input = new PassThrough();
+    const records: R67Diagnostic[] = [];
+    const router = createMessageRouter(input,() => {},record => records.push(record));
+    await establishRouterThread(router,input);
+    const pending = router.request(stage,method,params,1000);
+    input.write(JSON.stringify({method:'mcpServer/startupStatus/updated',params:{
+      name:'synthetic-server',threadId:'thread-1',environmentId:null,status:'ready',error:null,failureReason:null,
+    }})+'\n');
+    await assert.rejects(pending,(error: unknown) => error instanceof ProbeFailure && error.code === 'unexpected_notification');
+    assert.equal(records.length,1);
+    assert.equal(records[0].startupStatus?.classification,'VALID_PROTOCOL_POLICY_DENIED');
+    assert.equal(records[0].startupStatus?.field,field);
+    assert.equal(records[0].startupStatus?.reason,reason);
+    assert.doesNotMatch(JSON.stringify(records),/synthetic-server|thread-1|other|ready/);
+    input.end();
+  }
+});
+
+test('startup status extras remain JSON-schema-valid but are locally denied and sanitized', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input,() => {},record => records.push(record));
+  await establishRouterThread(router,input);
+  const pending = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},1000);
+  input.write(JSON.stringify({method:'mcpServer/startupStatus/updated',params:{
+    name:'synthetic-server',threadId:'thread-1',environmentId:null,status:'ready',durationMs:0,error:null,failureReason:null,SECRET_CANARY:'SECRET_CANARY',
+  }})+'\n');
+  await assert.rejects(pending,(error: unknown) => error instanceof ProbeFailure && error.code === 'unexpected_notification');
+  const diagnostic = records[0].startupStatus;
+  assert.equal(diagnostic?.classification,'VALID_PROTOCOL_POLICY_DENIED');
+  assert.equal(diagnostic?.reason,'unexpected_field');
+  assert.equal(diagnostic?.sourceJsonSchema.classification,'SOURCE_SHAPE_VALID');
+  assert.equal(diagnostic?.sourceJsonSchema.additionalFieldCount,1);
+  assert.doesNotMatch(JSON.stringify(records),/SECRET_CANARY|synthetic-server|thread-1|ready/);
+  input.end();
+});
+
+test('startup envelope failure is separated from recognized method and params projections', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input,() => {},record => records.push(record));
+  await establishRouterThread(router,input);
+  const pending = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},1000);
+  input.write(JSON.stringify({method:'mcpServer/startupStatus/updated',unexpected:'secret'} )+'\n');
+  await assert.rejects(pending,(error: unknown) => error instanceof ProbeFailure && error.code === 'unexpected_notification');
+  assert.equal(records[0].method,'mcpServer/startupStatus/updated');
+  assert.equal(records[0].startupStatus?.classification,'INVALID_PROTOCOL_SHAPE');
+  assert.equal(records[0].startupStatus?.field,'envelope');
+  assert.equal(records[0].startupStatus?.reason,'invalid_envelope');
+  assert.equal(records[0].startupStatus?.sourceJsonSchema.classification,'SOURCE_SHAPE_INVALID');
+  assert.doesNotMatch(JSON.stringify(records),/secret|synthetic-server|thread-1/);
+  input.end();
+});
+
+test('valid startup diagnostics neither complete a request nor extend its deadline', async () => {
+  const input = new PassThrough();
+  const records: R67Diagnostic[] = [];
+  const router = createMessageRouter(input,() => {},record => records.push(record));
+  await establishRouterThread(router,input);
+  const pending = router.request('discovery','mcpServerStatus/list',{threadId:'thread-1',serverName:'synthetic-server'},80);
+  setTimeout(() => input.write(JSON.stringify({method:'mcpServer/startupStatus/updated',params:{
+    name:'synthetic-server',threadId:'thread-1',environmentId:null,status:'ready',error:null,failureReason:null,
+  }})+'\n'),20);
+  await assert.rejects(pending,(error: unknown) => error instanceof ProbeFailure && error.code === 'timeout');
+  assert.equal(records.length,2); // one status receipt and one timeout refusal
+  assert.equal(records[0].validation,'diagnostic_only');
+  input.end();
 });
 test('isolated launch rejects a forged attempt before accessing the host', async () => {
   const receipt = createProbeReceipt();
