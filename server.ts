@@ -83,6 +83,7 @@ import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthe
 import { NativeHostChannelService, MAX_CHANNEL_REPORT_BYTES } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
+import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
@@ -526,16 +527,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf, encoding) => {
-      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
-      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
-        throw new Error('INVALID_UTF8_ENCODING');
-      }
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(buf);
-    },
+    verify: captureRawBodyText,
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
   app.post('/api/native-discovery/activation', async (req, res) => {
@@ -1803,7 +1795,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
