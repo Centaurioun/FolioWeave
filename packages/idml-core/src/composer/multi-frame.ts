@@ -1620,10 +1620,11 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
 
   // Inspect existing archive IDs before building MultiFrameSlotSpec[] so colliding
   // generated IDs can be deterministically remapped scoped to layout.storyId.
-  const sourceReport = await inspectIdmlBuffer(sourceIdmlBuffer, {
+  const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBuffer, {
     fileId: 'multiframe-overflow-source',
     fileName: 'source.idml',
   });
+  const sourceReport = sourceSession.report;
   const existingFrameIds = new Set(sourceReport.textFrames.map((f) => f.frameId));
   const existingSpreadIds = new Set(sourceReport.spreads.map((s) => s.spreadId));
   const existingPageIds = new Set(
