@@ -31,6 +31,7 @@ import {
   type TraversedTable,
 } from './ooxml-traversal.ts';
 
+export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
 export type {
   ContentLedgerBlock,

@@ -7,7 +7,6 @@ import {
 import {
   collectAcceptedText,
   collectAllText,
-  decodeXmlAttribute,
   extractDirectText,
   extractRawNotes,
   extractSpecialInlineToken,
@@ -262,8 +261,7 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
           const startCodePoint = codePointCursor;
           walk(children(child), style, revision, hyperlinkTarget);
           const cachedResult = out.text.slice(startUtf16);
-          const rawInstruction = attr(child, 'instr');
-          const instruction = rawInstruction === null ? null : decodeXmlAttribute(rawInstruction);
+          const instruction = attr(child, 'instr');
           if (instruction) {
             out.fieldReferences.push({
               instruction,

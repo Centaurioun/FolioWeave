@@ -1,4 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
+import { decodeXmlEntities } from './xml-entities.ts';
 
 export interface OrderedXmlNode {
   [tagName: string]: any;
@@ -47,10 +48,12 @@ export function getChildren(node: OrderedXmlNode): OrderedXmlNode[] {
 export function getAttr(node: OrderedXmlNode, attrName: string): string | null {
   const attrs = node[':@'];
   if (!attrs) return null;
-  if (attrs[`@_${attrName}`] !== undefined) return String(attrs[`@_${attrName}`]);
+  if (attrs[`@_${attrName}`] !== undefined) {
+    return decodeXmlEntities(String(attrs[`@_${attrName}`]));
+  }
   for (const [k, v] of Object.entries(attrs)) {
     if (k.endsWith(`:${attrName}`) || k === `@_${attrName}`) {
-      return String(v);
+      return decodeXmlEntities(String(v));
     }
   }
   return null;
@@ -69,7 +72,7 @@ export function extractDirectText(nodes: OrderedXmlNode[]): string {
   let out = '';
   for (const n of nodes) {
     if ('#text' in n && n['#text'] !== undefined) {
-      out += String(n['#text']);
+      out += decodeXmlEntities(String(n['#text']));
     }
   }
   return out;
@@ -78,17 +81,6 @@ export function extractDirectText(nodes: OrderedXmlNode[]): string {
 export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
   const value = getAttr(node, 'val');
   return value !== '0' && value !== 'false' && value !== 'none';
-}
-
-export function decodeXmlAttribute(value: string): string {
-  const entities: Record<string, string> = {
-    '&quot;': '"',
-    '&apos;': "'",
-    '&amp;': '&',
-    '&lt;': '<',
-    '&gt;': '>',
-  };
-  return value.replace(/&(?:quot|apos|amp|lt|gt);/g, (entity) => entities[entity] ?? entity);
 }
 
 export function collectAllText(nodes: OrderedXmlNode[]): string {
@@ -391,7 +383,7 @@ export function traverseTableNode<TParagraph>(
 
       for (const item of getChildren(cell)) {
         if ('#text' in item) {
-          const directText = String(item['#text'] ?? '');
+          const directText = decodeXmlEntities(String(item['#text'] ?? ''));
           if (directText.trim()) {
             const construct = 'table-cell-child-unsupported:#text';
             localUnsupported.push(construct);
