@@ -562,4 +562,16 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
   assert.equal(cookieInlineRes.status, 200);
   assert.equal(cookieInlineRes.headers['x-content-type-options'], 'nosniff');
   assert.equal(cookieInlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
+
+  const mixedCaseDownloadPath = `/API/FILES/${encodeURIComponent(ingested.file.fileId)}/DOWNLOAD?inline=1`;
+  const mixedCaseWithoutCookie = await sendRawHttp(f.port, {
+    method: 'GET', path: mixedCaseDownloadPath,
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(mixedCaseWithoutCookie.status, 403, 'mixed-case download route must still require its download capability');
+  const mixedCaseWithCookie = await sendRawHttp(f.port, {
+    method: 'GET', path: mixedCaseDownloadPath,
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
+  });
+  assert.equal(mixedCaseWithCookie.status, 200, 'mixed-case route must preserve the existing browser-download cookie contract');
 });
