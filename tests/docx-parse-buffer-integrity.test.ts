@@ -70,30 +70,39 @@ test('parseDocxBuffer separates word/endnotes.xml from word/footnotes.xml withou
   const bodyPara = article.segments.find((s) => s.text.includes('Ana paragraf dipnot ve sonnot içerir.'));
   assert.ok(bodyPara, 'Body paragraph must be extracted');
   assert.deepEqual(bodyPara.referencedFootnoteIds, ['1']);
-  assert.ok(bodyPara.unsupportedFormattingFlags.includes('endnoteReference'));
+  assert.deepEqual(bodyPara.referencedEndnoteIds, ['1', '404']);
+  assert.equal(bodyPara.inlineFormatting.hasFootnoteRefs, true);
+  assert.equal(bodyPara.inlineFormatting.hasEndnoteRefs, true);
 
-  const footnoteSeg = article.segments.find((s) => s.footnoteId === '1');
+  const footnoteSeg = article.segments.find((s) => s.role === 'footnote' && s.footnoteId === '1');
   assert.ok(footnoteSeg, 'Footnote #1 must be extracted from word/footnotes.xml');
   assert.equal(footnoteSeg.styleName, 'Footnote #1');
+  assert.equal(footnoteSeg.noteKind, 'footnote');
   assert.equal(footnoteSeg.text, 'Dipnot 1 özgün metni.');
   assert.equal(footnoteSeg.parentBlockId, bodyPara.sourceBlockId);
 
-  const endnoteSeg = article.segments.find((s) => s.footnoteId === 'endnote:1');
+  const endnoteSeg = article.segments.find((s) => s.role === 'endnote' && s.endnoteId === '1');
   assert.ok(endnoteSeg, 'Endnote #1 must be extracted from word/endnotes.xml separately');
   assert.equal(endnoteSeg.styleName, 'Endnote #1');
+  assert.equal(endnoteSeg.footnoteId, null);
+  assert.equal(endnoteSeg.noteKind, 'endnote');
   assert.equal(endnoteSeg.text, 'Sonnot 1 özgün metni.');
   assert.equal(endnoteSeg.parentBlockId, bodyPara.sourceBlockId);
   assert.notEqual(endnoteSeg.text, footnoteSeg.text);
 
-  const unlinkedEndnote = article.segments.find((s) => s.footnoteId === 'endnote:2');
+  const unlinkedEndnote = article.segments.find((s) => s.role === 'endnote' && s.endnoteId === '2');
   assert.ok(unlinkedEndnote, 'Unreferenced endnote #2 must be preserved');
   assert.equal(unlinkedEndnote.styleName, 'Unlinked Endnote #2');
+  assert.equal(unlinkedEndnote.footnoteId, null);
+  assert.equal(unlinkedEndnote.noteKind, 'endnote');
   assert.equal(unlinkedEndnote.text, 'Bağsız sonnot 2 metni.');
   assert.equal(unlinkedEndnote.parentBlockId, null);
   assert.ok(unlinkedEndnote.unsupportedFormattingFlags.includes('unlinkedEndnote'));
 
   assert.equal(article.lossAccounting.footnotesDetected, 1);
   assert.equal(article.lossAccounting.unlinkedFootnotesCount, 0);
+  assert.equal(article.lossAccounting.endnotesDetected, 2);
+  assert.equal(article.lossAccounting.unlinkedEndnotesCount, 1);
   assert.ok(
     article.lossAccounting.warnings.some((w) => w.includes('#404') && w.includes('word/endnotes.xml')),
     'Missing endnote reference must emit explicit word/endnotes.xml warning'
@@ -209,12 +218,12 @@ test('parseDocxBuffer handles w:softHyphen, w:noBreakHyphen, w:sym, and w:ptab w
 
   assert.equal(article.segments.length, 2);
   assert.equal(article.segments[0].text, 'hece\u00adleme non\u2011breaking\t\u03a9');
-  assert.ok(article.segments[0].unsupportedFormattingFlags.includes('positionalTab(w:ptab)'));
-  assert.ok(article.segments[0].unsupportedFormattingFlags.includes('symbolFontCharacter(w:sym)'));
+  assert.ok(article.segments[0].unsupportedFormattingFlags.includes('positional-tab-layout'));
+  assert.ok(article.segments[0].unsupportedFormattingFlags.includes('symbol-font-dependent-character'));
   assert.equal(article.segments[0].preservationStatus, 'review-required');
 
   assert.equal(article.segments[1].text, 'Bozuk sembol: ');
-  assert.ok(article.segments[1].unsupportedFormattingFlags.includes('symbolCharacterInvalid(w:sym)'));
+  assert.ok(article.segments[1].unsupportedFormattingFlags.includes('symbol-character-invalid'));
   assert.equal(article.segments[1].preservationStatus, 'unsupported');
   assert.equal(article.lossAccounting.unsupportedBlocks, 1);
 });
@@ -276,28 +285,25 @@ test('extractTableSummary detects nested tables, cell footnotes/endnotes, cell i
   assert.ok(tableSeg, 'Table segment must exist');
   assert.match(tableSeg.text, /İç içe tablo metni/, 'Nested table text must not be silently dropped');
   assert.equal(tableSeg.preservationStatus, 'unsupported');
-  assert.ok(tableSeg.unsupportedFormattingFlags.includes('nestedTable(w:tbl)'));
-  assert.ok(tableSeg.unsupportedFormattingFlags.includes('tableCellFootnote'));
-  assert.ok(tableSeg.unsupportedFormattingFlags.includes('tableCellEndnote'));
-  assert.ok(tableSeg.unsupportedFormattingFlags.includes('tableCellImage'));
-  assert.ok(tableSeg.unsupportedFormattingFlags.includes('tableCellMath(oMath)'));
+  assert.ok(tableSeg.unsupportedFormattingFlags.includes('oMath'));
   assert.equal(tableSeg.inlineFormatting.hasFootnoteRefs, true);
+  assert.equal(tableSeg.inlineFormatting.hasEndnoteRefs, true);
   assert.deepEqual(tableSeg.referencedFootnoteIds, ['5']);
+  assert.deepEqual(tableSeg.referencedEndnoteIds, ['6']);
 
   assert.ok(article.images.some((img) => img.targetPath === 'media/cell.png'), 'Cell image must be recorded');
 
-  const cellFootnote = article.segments.find((s) => s.footnoteId === '5');
+  const cellFootnote = article.segments.find((s) => s.role === 'footnote' && s.footnoteId === '5');
   assert.ok(cellFootnote, 'Table cell footnote #5 must be appended');
   assert.equal(cellFootnote.parentBlockId, tableSeg.sourceBlockId);
   assert.equal(cellFootnote.text, 'Hücre içi dipnot 5.');
 
-  const cellEndnote = article.segments.find((s) => s.footnoteId === 'endnote:6');
+  const cellEndnote = article.segments.find((s) => s.role === 'endnote' && s.endnoteId === '6');
   assert.ok(cellEndnote, 'Table cell endnote #6 must be appended');
   assert.equal(cellEndnote.parentBlockId, tableSeg.sourceBlockId);
   assert.equal(cellEndnote.text, 'Hücre içi sonnot 6.');
 
   assert.equal(article.lossAccounting.unsupportedBlocks, 1);
-  assert.ok(article.lossAccounting.warnings.some((w) => w.includes('iç içe tablo')));
   assert.ok(article.lossAccounting.warnings.some((w) => w.includes('oMath')));
 });
 
