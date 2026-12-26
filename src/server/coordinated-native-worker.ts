@@ -3,6 +3,7 @@ import {
   executeCoordinatedNativePublishingPipeline,
   type NativePublishingRequest,
   type NativeJobDispatchTransitionReceipt,
+  type VerifyNativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { TrustedExecutionInput, TrustedExecutionWorker } from './execution-coordinator.ts';
 
@@ -30,6 +31,7 @@ export interface ResolvedCoordinatedNativeRequest {
 export interface CoordinatedNativeWorkerOptions<Scope> {
   readonly trustedDataRoot: string;
   readonly resolveRequest: (input: TrustedExecutionInput<Scope>) => Promise<ResolvedCoordinatedNativeRequest>;
+  readonly verifyApproval?: VerifyNativePublishingApproval;
 }
 
 /** Construct once in trusted server configuration. The engine owns the host
@@ -39,7 +41,7 @@ export interface CoordinatedNativeWorkerOptions<Scope> {
 export function createCoordinatedNativeWorker<Scope>(
   options: CoordinatedNativeWorkerOptions<Scope>,
 ): TrustedExecutionWorker<Scope> {
-  const { trustedDataRoot, resolveRequest } = options;
+  const { trustedDataRoot, resolveRequest, verifyApproval } = options;
   return async (input) => {
     const { request, binding, assertFresh } = await resolveRequest(input);
     if (binding.runId !== input.runId || binding.actorId !== input.actorId ||
@@ -69,7 +71,7 @@ export function createCoordinatedNativeWorker<Scope>(
         jobId: info.jobId, previousState: 'queued', nextState: 'running',
         jobVersion: 2, transitionDigest, hostLockId: info.hostLockId, committedAt,
       };
-    }, trustedDataRoot, (info) => input.prepareHostLock(info), assertFresh);
+    }, trustedDataRoot, (info) => input.prepareHostLock(info), assertFresh, verifyApproval);
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }

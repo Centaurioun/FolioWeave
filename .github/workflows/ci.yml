@@ -59,6 +59,31 @@ jobs:
       - name: Run TypeScript typecheck (lint)
         run: bun run lint
 
+      - name: Resolve pinned Playwright version
+        id: playwright-version
+        run: |
+          PW_VERSION="$(node --input-type=module -e "import { readFileSync } from 'node:fs'; const pkg = JSON.parse(readFileSync('package.json', 'utf8')); console.log(pkg.devDependencies?.['@playwright/test'] ?? '');")"
+          if [ -z "$PW_VERSION" ]; then
+            echo "Failed to resolve pinned @playwright/test version from package.json" >&2
+            exit 1
+          fi
+          echo "version=${PW_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium binaries
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install pinned Playwright Chromium and OS deps (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: bunx playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium OS deps (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: bunx playwright install-deps chromium
+
       - name: Run deterministic unit, security & contract tests
         run: bun run test
 

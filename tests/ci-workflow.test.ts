@@ -85,13 +85,25 @@ test('ci.yml enforces deduplicated triggers, concurrency, split jobs, Playwright
   assert.match(yaml, /\n  changes:\n/);
   assert.match(yaml, /node scripts\/ci-detect-changes\.mjs/);
 
-  // Requirement 4: split lint-and-unit (no Playwright install) and build-and-e2e (Playwright cache + OS deps)
+  // Requirement 4: split lint-and-unit (lint fast-fail, then cached Playwright Chromium before unit/security tests)
+  // and build-and-e2e (build fast-fail, then cached Playwright Chromium before E2E)
   const lintUnitMatch = yaml.match(/\n  lint-and-unit:\n([\s\S]*?)\n  build-and-e2e:\n/);
   assert.ok(lintUnitMatch, 'Expected lint-and-unit job before build-and-e2e');
   const lintUnitSection = lintUnitMatch[1];
   assert.match(lintUnitSection, /bun run lint/);
+  assert.match(lintUnitSection, /path:\s*~\/\.cache\/ms-playwright/);
+  assert.match(lintUnitSection, /key:\s*playwright-chromium-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*steps\.playwright-version\.outputs\.version\s*\}\}/);
+  assert.match(lintUnitSection, /bunx playwright install --with-deps chromium/);
+  assert.match(lintUnitSection, /bunx playwright install-deps chromium/);
   assert.match(lintUnitSection, /bun run test/);
-  assert.doesNotMatch(lintUnitSection, /playwright/);
+  assert.ok(
+    lintUnitSection.indexOf('bun run lint') < lintUnitSection.indexOf('playwright-cache'),
+    'Expected bun run lint to fail fast before Playwright Chromium cache/install',
+  );
+  assert.ok(
+    lintUnitSection.indexOf('bunx playwright install-deps chromium') < lintUnitSection.indexOf('bun run test'),
+    'Expected Playwright Chromium setup before bun run test for browser-backed security tests',
+  );
 
   const buildE2eMatch = yaml.match(/\n  build-and-e2e:\n([\s\S]*?)\n  verify:\n/);
   assert.ok(buildE2eMatch, 'Expected build-and-e2e job before verify');
