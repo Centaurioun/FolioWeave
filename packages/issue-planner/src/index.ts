@@ -460,9 +460,42 @@ export {
   planWholeIssue,
   type WholeIssuePlanningInput,
 } from './whole-issue-planner.ts';
-// Note: layout-constraint-contract.ts and script-typography-checks.ts are Node/server-only
-// modules (they import `node:crypto`) and must be imported directly rather than re-exported
-// from this browser-imported barrel.
+export {
+  sha256Hex,
+  type Sha256HexProvider,
+} from './sha256.ts';
+export {
+  WritingDirectionSchema,
+  type WritingDirection,
+  LayoutConstraintContractSchema,
+  type LayoutConstraintContract,
+  canonicalizeLayoutConstraintContract,
+  computeLayoutConstraintHash,
+  verifyLayoutConstraintContractIntegrity,
+} from './layout-constraint-contract.ts';
+export {
+  DetectedScriptDirectionSchema,
+  type DetectedScriptDirection,
+  ScriptDirectionDiagnosticCodeSchema,
+  type ScriptDirectionDiagnosticCode,
+  ScriptDirectionDiagnosticSchema,
+  type ScriptDirectionDiagnostic,
+  ScriptDirectionalityReportSchema,
+  type ScriptDirectionalityReport,
+  detectUnicodeScriptsAndDirection,
+  TURKISH_LOWER_DIACRITICS,
+  TURKISH_UPPER_DIACRITICS,
+  TURKISH_TARGET_DIACRITICS,
+  TurkishTypographyDiagnosticCodeSchema,
+  type TurkishTypographyDiagnosticCode,
+  TurkishTypographyDiagnosticSchema,
+  type TurkishTypographyDiagnostic,
+  TurkishTypographyAuditReportSchema,
+  type TurkishTypographyAuditReport,
+  toTurkishLowerCase,
+  toTurkishUpperCase,
+  auditTurkishTypography,
+} from './script-typography-checks.ts';
 export {
   ArticleRoleSchema,
   type ArticleRole,

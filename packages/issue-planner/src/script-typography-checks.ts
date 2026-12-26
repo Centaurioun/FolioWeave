@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { SCHEMA_VERSION } from '../../contracts/src/index.ts';
 import { WritingDirectionSchema, type WritingDirection } from './layout-constraint-contract.ts';
+import { sha256Hex, type Sha256HexProvider } from './sha256.ts';
 
 export const DetectedScriptDirectionSchema = z.enum(['ltr', 'rtl', 'mixed', 'neutral']);
 export type DetectedScriptDirection = z.infer<typeof DetectedScriptDirectionSchema>;
@@ -245,8 +245,12 @@ export function toTurkishUpperCase(value: string): string {
  * sensitivity (`i/İ`, `ı/I`), and soft-hyphen sanity (FW-05-002).
  * Does NOT mutate source prose and never claims native InDesign hyphenation verification.
  */
-export function auditTurkishTypography(text: string): TurkishTypographyAuditReport {
-  const sourceSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
+export function auditTurkishTypography(
+  text: string,
+  options?: { sha256Hex?: Sha256HexProvider }
+): TurkishTypographyAuditReport {
+  const hashFn = options?.sha256Hex ?? sha256Hex;
+  const sourceSha256 = hashFn(text);
   const nfc = text.normalize('NFC');
   const isNfcNormalized = text === nfc;
   const diagnostics: TurkishTypographyDiagnostic[] = [];

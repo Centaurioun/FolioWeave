@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   IssueSectionConstraintSchema,
@@ -6,6 +5,7 @@ import {
   OfflinePageFitEvidenceClassificationSchema,
   SCHEMA_VERSION,
 } from '../../contracts/src/index.ts';
+import { sha256Hex, type Sha256HexProvider } from './sha256.ts';
 
 export const WritingDirectionSchema = z.enum(['ltr', 'rtl', 'auto', 'mixed']);
 export type WritingDirection = z.infer<typeof WritingDirectionSchema>;
@@ -72,9 +72,13 @@ export function canonicalizeLayoutConstraintContract(contract: LayoutConstraintC
 /**
  * Compute a deterministic SHA-256 hex digest of a validated layout constraint contract.
  */
-export function computeLayoutConstraintHash(contract: LayoutConstraintContract): string {
+export function computeLayoutConstraintHash(
+  contract: LayoutConstraintContract,
+  options?: { sha256Hex?: Sha256HexProvider }
+): string {
   const canonical = canonicalizeLayoutConstraintContract(contract);
-  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+  const hashFn = options?.sha256Hex ?? sha256Hex;
+  return hashFn(canonical);
 }
 
 /**
@@ -83,9 +87,10 @@ export function computeLayoutConstraintHash(contract: LayoutConstraintContract):
  */
 export function verifyLayoutConstraintContractIntegrity(
   contract: LayoutConstraintContract,
-  expectedSha256: string
+  expectedSha256: string,
+  options?: { sha256Hex?: Sha256HexProvider }
 ): { valid: true; canonicalSha256: string } {
-  const actual = computeLayoutConstraintHash(contract);
+  const actual = computeLayoutConstraintHash(contract, options);
   const expected = expectedSha256.trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(expected)) {
     throw new Error(

@@ -37,8 +37,19 @@ import {
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
+  computeLayoutConstraintHash,
+  detectUnicodeScriptsAndDirection,
+  LayoutConstraintContractSchema,
   validateIssuePlanProposal,
+  verifyLayoutConstraintContractIntegrity,
+  type LayoutConstraintContract,
+  type WritingDirection,
 } from './packages/issue-planner/src/index.ts';
+import {
+  guardPaginationPlanProposal,
+  type PaginationGuardResult,
+  type SourceProseSnapshot,
+} from './packages/story-flow/src/index.ts';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
@@ -112,6 +123,12 @@ const upload = multer({
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
 
+const SourceProseSnapshotRequestSchema = z.object({
+  articleId: z.string().min(1),
+  blockIds: z.array(z.string().min(1)),
+  wordCount: z.number().int().min(0),
+}).strict();
+
 const IssuePlanCreateRequestSchema = z.object({
   projectId: z.string().min(1),
   planId: z.string().optional(),
@@ -122,6 +139,7 @@ const IssuePlanCreateRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.optional(),
+  proposedProse: z.array(SourceProseSnapshotRequestSchema).optional(),
   isSampleData: z.boolean().optional(),
 }).strict();
 
@@ -134,7 +152,96 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  proposedProse: z.array(SourceProseSnapshotRequestSchema).optional(),
 }).strict();
+
+const nodeSha256Hex = (utf8Text: string): string =>
+  crypto.createHash('sha256').update(utf8Text, 'utf8').digest('hex');
+
+function evaluateIssuePlanPreflightGuards(
+  repository: ProjectRepository,
+  plan: VersionedIssuePlan,
+  expectedVersion: number,
+  proposedProseOverride?: readonly SourceProseSnapshot[]
+): {
+  paginationGuard: PaginationGuardResult;
+  layoutConstraintContract: LayoutConstraintContract;
+  layoutConstraintHash: string;
+} {
+  const sourceProse: SourceProseSnapshot[] = [];
+  const sourceDocumentFingerprints: Record<string, string> = {};
+  const detectedDirections = new Set<'ltr' | 'rtl' | 'mixed'>();
+
+  for (const item of plan.articles) {
+    const article = repository.getArticle(item.articleId);
+    if (!article) continue;
+    sourceProse.push({
+      articleId: article.articleId,
+      blockIds: article.segments.map((segment) => segment.sourceBlockId),
+      wordCount: article.lossAccounting.totalWordsExtracted,
+    });
+    if (/^[a-f0-9]{64}$/i.test(article.sourceSha256)) {
+      sourceDocumentFingerprints[article.articleId] = article.sourceSha256.toLowerCase();
+    }
+    const combinedText = article.segments.map((segment) => segment.text).join('\n');
+    const directionReport = detectUnicodeScriptsAndDirection(combinedText);
+    if (directionReport.detectedDirection !== 'neutral') {
+      detectedDirections.add(directionReport.detectedDirection);
+    }
+  }
+
+  const paginationGuard = guardPaginationPlanProposal({
+    plan,
+    expectedVersion,
+    sourceProse,
+    proposedProse: proposedProseOverride ?? sourceProse,
+  });
+
+  const writingDirection: WritingDirection =
+    detectedDirections.has('mixed') || (detectedDirections.has('ltr') && detectedDirections.has('rtl'))
+      ? 'mixed'
+      : detectedDirections.has('rtl')
+      ? 'rtl'
+      : 'ltr';
+
+  const layoutConstraintContract = LayoutConstraintContractSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    planId: plan.planId,
+    projectId: plan.projectId,
+    expectedPlanVersion: plan.version,
+    targetPageBudget: plan.targetPageBudget,
+    writingDirection,
+    typographyLocale: 'tr-TR',
+    evidenceClassification: 'heuristic-unmeasured',
+    nativeLayoutVerified: false,
+    sourceDocumentFingerprints,
+    sectionConstraints: plan.sectionConstraints ?? [],
+    lockedArticles: plan.articles
+      .filter((item) => item.locked)
+      .map((item) => ({
+        articleId: item.articleId,
+        lockedPosition: item.position,
+        ...(item.sectionLabel ? { lockedSectionLabel: item.sectionLabel } : {}),
+        ...(item.archetypeCandidates[0] ? { lockedArchetypeId: item.archetypeCandidates[0] } : {}),
+        ...(item.targetIssueFileId !== undefined ? { targetIssueFileId: item.targetIssueFileId } : {}),
+        ...(item.targetStoryId !== undefined ? { targetStoryId: item.targetStoryId } : {}),
+      })),
+    notes: paginationGuard.warnings,
+  });
+
+  const layoutConstraintHash = computeLayoutConstraintHash(layoutConstraintContract, {
+    sha256Hex: nodeSha256Hex,
+  });
+  verifyLayoutConstraintContractIntegrity(layoutConstraintContract, layoutConstraintHash, {
+    sha256Hex: nodeSha256Hex,
+  });
+
+  return {
+    paginationGuard,
+    layoutConstraintContract,
+    layoutConstraintHash,
+  };
+}
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
   if (!acceptEncoding) return false;
@@ -1131,9 +1238,18 @@ export async function createAppServer(options: AppServerOptions = {}) {
         ...(payload.compositionProfileRef ? { compositionProfileRef: payload.compositionProfileRef } : {}),
       };
 
-      const { warnings } = validateIssuePlanProposal(newPlan, context);
+      const { warnings: validationWarnings } = validateIssuePlanProposal(newPlan, context);
+      const { paginationGuard, layoutConstraintContract, layoutConstraintHash } =
+        evaluateIssuePlanPreflightGuards(repository, newPlan, 1, payload.proposedProse);
+      const warnings = Array.from(new Set([...validationWarnings, ...paginationGuard.warnings]));
       repository.saveIssuePlan(newPlan);
-      return res.status(201).json({ plan: newPlan, warnings });
+      return res.status(201).json({
+        plan: newPlan,
+        warnings,
+        paginationGuard,
+        layoutConstraintContract,
+        layoutConstraintHash,
+      });
     } catch (err) {
       return res.status(422).json({ error: (err as Error).message });
     }
@@ -1166,7 +1282,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       }
 
       const context = repository.getValidationContextForProject(existing.projectId);
-      const { plan, warnings } = applyIssuePlanUpdate(
+      const { plan, warnings: validationWarnings } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
@@ -1180,9 +1296,23 @@ export async function createAppServer(options: AppServerOptions = {}) {
         },
         context
       );
+      const { paginationGuard, layoutConstraintContract, layoutConstraintHash } =
+        evaluateIssuePlanPreflightGuards(
+          repository,
+          plan,
+          payload.expectedVersion + 1,
+          payload.proposedProse
+        );
+      const warnings = Array.from(new Set([...validationWarnings, ...paginationGuard.warnings]));
 
       repository.saveIssuePlan(plan);
-      return res.json({ plan, warnings });
+      return res.json({
+        plan,
+        warnings,
+        paginationGuard,
+        layoutConstraintContract,
+        layoutConstraintHash,
+      });
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;

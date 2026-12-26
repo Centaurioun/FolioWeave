@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
 import type { NativeJobSummary } from '../lib/api.ts';
 import {
@@ -20,7 +20,16 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { HealthResponse } from '../lib/api.ts';
-import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
+import {
+  auditTurkishTypography,
+  detectUnicodeScriptsAndDirection,
+  recommendArchetypes,
+} from '../../packages/issue-planner/src/index.ts';
+import {
+  guardPaginationPlanProposal,
+  type PaginationGuardResult,
+  type SourceProseSnapshot,
+} from '../../packages/story-flow/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 
 export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {
@@ -266,6 +275,68 @@ export const QualityControlView: React.FC<{
     0
   );
 
+  // Memoized read-only browser preflight audits over loaded articles (proseUnchanged: true, non-native)
+  const articlePreflightAudits = useMemo(
+    () =>
+      articles.map((article) => {
+        const combinedText = article.segments.map((segment) => segment.text).join('\n');
+        const typography = auditTurkishTypography(combinedText);
+        const directionality = detectUnicodeScriptsAndDirection(combinedText);
+        return {
+          articleId: article.articleId,
+          title: article.title,
+          typography,
+          directionality,
+        };
+      }),
+    [articles]
+  );
+
+  const totalTypographyWarnings = useMemo(
+    () =>
+      articlePreflightAudits.reduce(
+        (sum, entry) =>
+          sum + entry.typography.diagnostics.filter((d) => d.severity === 'warning').length,
+        0
+      ),
+    [articlePreflightAudits]
+  );
+
+  const bidiReviewArticleCount = useMemo(
+    () => articlePreflightAudits.filter((entry) => entry.directionality.reviewRequired).length,
+    [articlePreflightAudits]
+  );
+
+  // Memoized deterministic pagination & overset guard over current plan and loaded articles
+  const paginationPreflight = useMemo<{
+    result: PaginationGuardResult | null;
+    error: string | null;
+  }>(() => {
+    if (!plan) return { result: null, error: null };
+    const articlesById = new Map(articles.map((article) => [article.articleId, article]));
+    const sourceProse: SourceProseSnapshot[] = [];
+    for (const item of plan.articles) {
+      const article = articlesById.get(item.articleId);
+      if (!article) continue;
+      sourceProse.push({
+        articleId: article.articleId,
+        blockIds: article.segments.map((segment) => segment.sourceBlockId),
+        wordCount: article.lossAccounting.totalWordsExtracted,
+      });
+    }
+    try {
+      const result = guardPaginationPlanProposal({
+        plan,
+        expectedVersion: plan.version,
+        sourceProse,
+        proposedProse: sourceProse,
+      });
+      return { result, error: null };
+    } catch (err) {
+      return { result: null, error: (err as Error).message };
+    }
+  }, [plan, articles]);
+
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
@@ -278,7 +349,7 @@ export const QualityControlView: React.FC<{
       </div>
 
       {/* Summary Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs">
         <div>
           <span className="text-[#625C56] block">IDML Yapısal Bulgular</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
@@ -295,6 +366,12 @@ export const QualityControlView: React.FC<{
           <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
           <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
             {totalDocxWarnings} uyarı
+          </span>
+        </div>
+        <div>
+          <span className="text-[#625C56] block">Tipografi / BiDi (Sentetik)</span>
+          <span className="text-base font-mono tabular-nums font-semibold text-[#1C1917]">
+            {totalTypographyWarnings} uyarı · {bidiReviewArticleCount} BiDi inceleme
           </span>
         </div>
         <div>
@@ -381,10 +458,172 @@ export const QualityControlView: React.FC<{
         </div>
       </div>
 
+      {/* Turkish Typography & BiDi Preflight (Synthetic / Non-Native) */}
+      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold text-[#1C1917]">
+            3. Türkçe Tipografi, NFC ve BiDi Yönelme Ön Denetimi ({articlePreflightAudits.length} Makale)
+          </h2>
+          <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F3EFE6] border border-[#D6CEBE] text-[11px] font-mono text-[#57534E]">
+            Yerel Olmayan Sentetik Ön Denetim · nativeHyphenationVerified: false · proseUnchanged: true
+          </span>
+        </div>
+        {articlePreflightAudits.length === 0 ? (
+          <p className="text-xs text-[#625C56]">
+            Denetlenecek yüklü makale bulunmuyor.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {articlePreflightAudits.map(({ articleId, title, typography, directionality }) => {
+              const warningCount =
+                typography.diagnostics.filter((d) => d.severity === 'warning').length +
+                directionality.diagnostics.filter((d) => d.severity === 'warning').length;
+              return (
+                <div
+                  key={articleId}
+                  className="p-3 bg-white border border-[#E7E2D8] rounded text-xs space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-[#1C1917]">{title}</div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span className={typography.isNfcNormalized ? 'text-[#137A3B]' : 'text-[#DC2626]'}>
+                        NFC: {typography.isNfcNormalized ? 'Tamam' : `Bozuk (${typography.nonNfcSequenceCount})`}
+                      </span>
+                      <span className="text-[#57534E]">
+                        Yumuşak Tire: {typography.hyphenation.softHyphenCount}
+                      </span>
+                      <span className={directionality.reviewRequired ? 'text-[#D97706]' : 'text-[#137A3B]'}>
+                        Yön/BiDi: {directionality.detectedDirection.toUpperCase()} → {directionality.resolvedDirection.toUpperCase()}
+                        {directionality.reviewRequired ? ' (İnceleme Gerekli)' : ''}
+                      </span>
+                      <span className="text-[#625C56]">
+                        SHA-256: {typography.sourceSha256.slice(0, 12)}…
+                      </span>
+                    </div>
+                  </div>
+                  {warningCount === 0 && directionality.diagnostics.length === 0 && typography.diagnostics.length === 0 ? (
+                    <p className="text-[#137A3B] flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Türkçe NFC, yumuşak tire ve yönelme ön denetiminde uyarı tespit edilmedi (sentetik kontrol).
+                    </p>
+                  ) : (
+                    <ul className="space-y-1">
+                      {typography.diagnostics.map((d, idx) => (
+                        <li
+                          key={`tr-${articleId}-${d.code}-${idx}`}
+                          className={`flex items-start gap-1.5 ${
+                            d.severity === 'warning' ? 'text-[#B45309]' : 'text-[#57534E]'
+                          }`}
+                        >
+                          {d.severity === 'warning' ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+                          ) : (
+                            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#625C56]" />
+                          )}
+                          <span>
+                            <span className="font-mono font-semibold">[{d.code}]</span> {d.detail}
+                          </span>
+                        </li>
+                      ))}
+                      {directionality.diagnostics.map((d, idx) => (
+                        <li
+                          key={`bidi-${articleId}-${d.code}-${idx}`}
+                          className={`flex items-start gap-1.5 ${
+                            d.severity === 'warning' ? 'text-[#B45309]' : 'text-[#57534E]'
+                          }`}
+                        >
+                          {d.severity === 'warning' ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+                          ) : (
+                            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#625C56]" />
+                          )}
+                          <span>
+                            <span className="font-mono font-semibold">[{d.code}]</span> {d.detail}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Pagination & Overset Preflight Guard (Synthetic / Non-Native) */}
+      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold text-[#1C1917]">
+            4. Sayfalama Bütçesi ve Taşma (Overset) Ön Denetimi
+          </h2>
+          <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F3EFE6] border border-[#D6CEBE] text-[11px] font-mono text-[#57534E]">
+            Yerel Olmayan Sentetik Ön Denetim · nativeLayoutVerified: false
+          </span>
+        </div>
+        {!plan ? (
+          <p className="text-xs text-[#625C56]">
+            Aktif sayı planı bulunmadığı için sayfalama taşma ön denetimi çalıştırılmadı.
+          </p>
+        ) : paginationPreflight.error ? (
+          <div className="p-3 bg-white border border-[#FCA5A5] rounded text-xs text-[#B91C1C] flex items-start gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold">Sayfalama Koruma Hatası (Sentetik Ön Denetim)</div>
+              <p className="mt-0.5 font-mono">{paginationPreflight.error}</p>
+            </div>
+          </div>
+        ) : paginationPreflight.result ? (
+          <div className="p-3 bg-white border border-[#E7E2D8] rounded text-xs space-y-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono">
+              <div>
+                <span className="text-[#625C56] block font-sans">Plan Sürümü</span>
+                <span className="font-semibold text-[#1C1917]">v{paginationPreflight.result.planVersion}</span>
+              </div>
+              <div>
+                <span className="text-[#625C56] block font-sans">Hedef Sayfa Bütçesi</span>
+                <span className="font-semibold text-[#1C1917]">{plan.targetPageBudget} s.</span>
+              </div>
+              <div>
+                <span className="text-[#625C56] block font-sans">Sezgisel Sayfa Aralığı</span>
+                <span className="font-semibold text-[#1C1917]">
+                  {paginationPreflight.result.totalEstimatedMinPages}–{paginationPreflight.result.totalEstimatedMaxPages} s.
+                </span>
+              </div>
+              <div>
+                <span className="text-[#625C56] block font-sans">Taşma (Overset) Riski</span>
+                <span
+                  className={`font-semibold ${
+                    paginationPreflight.result.oversetDetected ? 'text-[#DC2626]' : 'text-[#137A3B]'
+                  }`}
+                >
+                  {paginationPreflight.result.oversetDetected ? 'TAŞMA TESPİT EDİLDİ' : 'Bütçe İçinde'}
+                </span>
+              </div>
+            </div>
+            {paginationPreflight.result.warnings.length > 0 ? (
+              <ul className="space-y-1 pt-1 border-t border-[#E7E2D8]">
+                {paginationPreflight.result.warnings.map((warning, idx) => (
+                  <li key={`overset-${idx}`} className="flex items-start gap-1.5 text-[#B45309]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+                    <span>{warning}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[#137A3B] flex items-center gap-1.5 pt-1 border-t border-[#E7E2D8]">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Sezgisel sayfa tahmini hedef bütçe içinde; sessiz metin kaybı yok (proseLossDetected: false).
+              </p>
+            )}
+          </div>
+        ) : null}
+      </div>
+
       {/* Native InDesign Preflight Notice */}
       <div className="p-4 bg-white border border-[#E7E2D8] rounded-md text-xs text-[#57534E] space-y-1">
         <div className="font-semibold text-[#1C1917]">
-          3. Yerel Baskı Öncesi Kontrol (DPI, CMYK Renk Profilleri ve Metin Taşması / Overset)
+          5. Yerel Baskı Öncesi Kontrol (DPI, CMYK Renk Profilleri ve Metin Taşması / Overset)
         </div>
         <p>
           Gerçek satır sonu taşma (overset text) ölçümü, efektif görsel DPI kontrolü ve lisanslı font doğrulaması yalnızca yerel Adobe InDesign UXP adaptörü (Faz D) bağlandığında kesinleşir. Tarayıcı içinden sahte &quot;Baskıya Hazır (Press Ready)&quot; onayı verilmez.
