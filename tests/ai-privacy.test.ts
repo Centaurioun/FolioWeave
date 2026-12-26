@@ -45,7 +45,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const base = `http://127.0.0.1:${address.port}`;
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())));
-  const headers = { Origin: base, 'Content-Type': 'application/json' };
+  const headers = { Origin: base, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
   const article = imported.article;
   const request = (url: string, body: unknown) => fetch(`${base}${url}`, { method: 'POST', headers, body: JSON.stringify(body) });
   const denied = await request('/api/ai/suggest-article', { projectId: project.projectId, articleId: article.articleId });
@@ -70,7 +70,7 @@ test('AI endpoint denies by default, requires disclosure, and consumes explicit 
   const errorAddress = errorServer.address(); assert.ok(errorAddress && typeof errorAddress !== 'string');
   t.after(async () => new Promise<void>((resolve, reject) => errorServer.close((error) => error ? reject(error) : resolve())));
   const errorBase = `http://127.0.0.1:${errorAddress.port}`;
-  const errorHeaders = { Origin: errorBase, 'Content-Type': 'application/json' };
+  const errorHeaders = { Origin: errorBase, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': String(errorApp.locals.localApiToken) };
   const errorConsent = await fetch(`${errorBase}/api/ai/consent`, { method: 'POST', headers: errorHeaders, body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, confirmed: true, disclosureVersion: 'gemini-minimized-v1' }) });
   const { grant: errorGrant } = await errorConsent.json() as { grant: string };
   const failed = await fetch(`${errorBase}/api/ai/suggest-article`, { method: 'POST', headers: errorHeaders, body: JSON.stringify({ projectId: project.projectId, articleId: article.articleId, grant: errorGrant }) });
@@ -185,7 +185,14 @@ test('GET /api/ai/disclosure returns Turkish copy and POST /api/ai/suggest-artic
   const base = `http://127.0.0.1:${address.port}`;
   t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
 
-  const disclosureRes = await fetch(`${base}/api/ai/disclosure`);
+  const headers = {
+    Origin: base,
+    'Content-Type': 'application/json',
+    'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+  };
+  const disclosureRes = await fetch(`${base}/api/ai/disclosure`, {
+    headers: { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) },
+  });
   assert.equal(disclosureRes.status, 200);
   const disclosure = await disclosureRes.json() as {
     provider: string;
@@ -199,7 +206,6 @@ test('GET /api/ai/disclosure returns Turkish copy and POST /api/ai/suggest-artic
   assert.match(disclosure.scope, /asla gönderilmez/i);
   assert.match(disclosure.retention, /Google Gemini API koşulları/i);
 
-  const headers = { Origin: base, 'Content-Type': 'application/json' };
   for (const testCase of cases) {
     nextErrorToThrow = testCase.thrownMessage;
     const consentRes: Response = await fetch(`${base}/api/ai/consent`, {
