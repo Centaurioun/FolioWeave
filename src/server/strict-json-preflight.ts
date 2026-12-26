@@ -18,8 +18,16 @@ export function captureRawBodyText(
   req: IncomingMessage,
   _res: ServerResponse,
   buf: Buffer,
+  encoding?: string,
 ): void {
-  (req as IncomingMessage & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+  const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
+  if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
+    throw new Error('INVALID_UTF8_ENCODING');
+  }
+  (req as IncomingMessage & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true,
+  }).decode(buf);
 }
 
 /**
