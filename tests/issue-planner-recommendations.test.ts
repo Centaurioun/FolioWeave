@@ -76,3 +76,53 @@ test('IDML spreads become evidence-linked candidates for real project recommenda
   assert.ok(candidates.every((candidate) => candidate.sourceEvidence[0]?.sourceFileHash === report.sha256));
   assert.ok(candidates.every((candidate) => candidate.expectedSlots.length > 0));
 });
+
+test('deriveArchetypesFromIdml distinguishes altbaşlık, ara başlık, başlık, retains body slot, and infers contentRole', async () => {
+  const bytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const baseReport = await inspectIdmlBuffer(bytes, { fileId: 'turkish-issue', fileName: 'turkish-issue.idml', isSampleData: false });
+  const docSpread = baseReport.spreads.find((s) => s.spreadType === 'document-spread')!;
+  const templateFrame = baseReport.textFrames[0]!;
+  const templateStory = baseReport.stories.find((s) => s.isActive)!;
+
+  const customReport = {
+    ...baseReport,
+    spreads: [{ ...docSpread, spreadId: 'sp-turkish' }],
+    textFrames: [
+      { ...templateFrame, frameId: 'tf-title', spreadId: 'sp-turkish', parentStoryId: 'st-title', isVisible: true, columnCount: 1 },
+      { ...templateFrame, frameId: 'tf-body', spreadId: 'sp-turkish', parentStoryId: 'st-body', isVisible: true, columnCount: 2 },
+    ],
+    imageFrames: [],
+    stories: [
+      {
+        ...templateStory,
+        storyId: 'st-title',
+        isActive: true,
+        wordCount: 20,
+        appliedParagraphStyles: ['Başlık', 'Altbaşlık', 'Yazar'],
+      },
+      {
+        ...templateStory,
+        storyId: 'st-body',
+        isActive: true,
+        wordCount: 650,
+        appliedParagraphStyles: ['Ara Başlık', 'Gövde Metin', 'Alıntı', 'Dipnot'],
+      },
+    ],
+  };
+
+  const [derived] = deriveArchetypesFromIdml(customReport);
+  assert.ok(derived);
+  assert.ok(derived.expectedSlots.includes('headline'), 'Başlık must emit headline');
+  assert.ok(derived.expectedSlots.includes('subtitle'), 'Altbaşlık must emit subtitle without being shadowed by başlık');
+  assert.ok(derived.expectedSlots.includes('heading'), 'Ara Başlık must emit heading without being shadowed by başlık');
+  assert.ok(derived.expectedSlots.includes('body'), 'Active body text frame must retain body slot alongside headline');
+  assert.ok(derived.expectedSlots.includes('byline'));
+  assert.ok(derived.expectedSlots.includes('pullQuote'));
+  assert.ok(derived.expectedSlots.includes('footnote'));
+  assert.notEqual(derived.contentRole, 'other', 'Editorial spread should infer a non-other contentRole');
+  assert.equal(derived.contentRole, 'essay');
+
+  const recommendations = recommendArchetypes(article, [derived]);
+  assert.equal(recommendations.length, 1);
+  assert.ok(recommendations[0]!.evidence.some((line) => line.includes('(eşleşti)')));
+});

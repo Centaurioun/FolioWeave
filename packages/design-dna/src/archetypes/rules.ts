@@ -97,7 +97,19 @@ export function synthesizeDesignRules(
   if (columns) {
     emit('grid', 'grid-cols', 'Observed column count', 'defaultColumns', columns.value, 'count', columns.sources);
   }
-  const heading = numericAgreement((p) => p.spreads[0]?.typography.primaryHeadingPointSizePt ?? null);
+  const publicationHeadlineSize = (p: ExtractedPublicationFeatures): number | null => {
+    const counts = new Map<number, number>();
+    for (const spread of p.spreads) {
+      const size = spread.typography.primaryHeadingPointSizePt;
+      if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
+        counts.set(size, (counts.get(size) ?? 0) + 1);
+      }
+    }
+    if (counts.size === 0) return null;
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
+  };
+
+  const heading = numericAgreement(publicationHeadlineSize);
   if (heading) {
     emit('hierarchy', 'hierarchy-head', 'Observed headline point size', 'headingPointSizePt', heading.value, 'pt', heading.sources);
   }

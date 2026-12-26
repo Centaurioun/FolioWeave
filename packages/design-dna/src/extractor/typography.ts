@@ -1,5 +1,52 @@
-import { IdmlStoryRecord, IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
+import {
+  IdmlStoryRecord,
+  IdmlStyleRecord,
+  IdmlTextFrameRecord,
+  classifyEditorialStyleRole,
+  normalizeEditorialStyleName,
+} from '../../../contracts/src/index.ts';
 import { ExtractedTypographyHierarchy } from './types.ts';
+
+interface WeightedDetectedRole {
+  role: string;
+  styleName: string;
+  fontFamily: string | null;
+  pointSize: number | null;
+  leading: number | null;
+  storyCount: number;
+  wordWeight: number;
+  completeness: number;
+}
+
+const BODY_VARIANT_HINT = /(?:first|[iı]lk|drop\s*cap|dropcap|[iı]ndent|g[iı]r[iı]nt[iı]|lead|s[iı]debar|kutu|box|alt)/;
+
+function pickPrimaryBody(candidates: WeightedDetectedRole[]): WeightedDetectedRole | null {
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  return [...candidates].sort((a, b) => {
+    if (b.storyCount !== a.storyCount) return b.storyCount - a.storyCount;
+    if (b.wordWeight !== a.wordWeight) return b.wordWeight - a.wordWeight;
+    if (b.completeness !== a.completeness) return b.completeness - a.completeness;
+    const aVariant = BODY_VARIANT_HINT.test(normalizeEditorialStyleName(a.styleName)) ? 1 : 0;
+    const bVariant = BODY_VARIANT_HINT.test(normalizeEditorialStyleName(b.styleName)) ? 1 : 0;
+    if (aVariant !== bVariant) return aVariant - bVariant;
+    if (a.styleName.length !== b.styleName.length) return a.styleName.length - b.styleName.length;
+    return a.styleName.localeCompare(b.styleName);
+  })[0];
+}
+
+function pickPrimaryHeadline(candidates: WeightedDetectedRole[]): WeightedDetectedRole | null {
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  return [...candidates].sort((a, b) => {
+    const aSize = a.pointSize ?? -1;
+    const bSize = b.pointSize ?? -1;
+    if (bSize !== aSize) return bSize - aSize;
+    if (b.storyCount !== a.storyCount) return b.storyCount - a.storyCount;
+    if (b.completeness !== a.completeness) return b.completeness - a.completeness;
+    return a.styleName.localeCompare(b.styleName);
+  })[0];
+}
 
 export function extractTypographyHierarchy(
   stories: IdmlStoryRecord[],
@@ -18,29 +65,51 @@ export function extractTypographyHierarchy(
   const appliedParagraphStyles = styles.filter((s) => s.kind === 'paragraph' && (appliedParagraphIds.has(s.styleId) || appliedParagraphIds.has(s.name)));
   const appliedCharacterStyles = styles.filter((s) => s.kind === 'character' && (appliedCharacterIds.has(s.styleId) || appliedCharacterIds.has(s.name)));
 
-  const detectedRoles = appliedParagraphStyles.map((style) => {
-    const name = style.name.toLowerCase();
+  const weightedRoles: WeightedDetectedRole[] = appliedParagraphStyles.map((style) => {
     const size = typeof style.pointSize === 'number' && Number.isFinite(style.pointSize) && style.pointSize > 0 ? style.pointSize : null;
     const parsedLeading = style.leading === null ? null : Number.parseFloat(style.leading);
     const leading = parsedLeading !== null && Number.isFinite(parsedLeading) && parsedLeading > 0 ? parsedLeading : null;
-    let role = 'body';
-    if (/baslik|head|title/i.test(name) || (size !== null && size >= 20)) role = 'headline';
-    else if (/spot|alt|subhead|deck/i.test(name) || (size !== null && size >= 12 && size < 20)) role = 'subtitle';
-    else if (/yazar|imza|byline/i.test(name)) role = 'byline';
-    else if (/ara|h2|h3|heading/i.test(name)) role = 'heading';
-    else if (/alinti|quote|pullquote/i.test(name)) role = 'pullquote';
-    else if (/resim alti|caption/i.test(name) || (size !== null && size < 8.5)) role = 'caption';
-    else if (/dipnot|footnote/i.test(name)) role = 'footnote';
-    return { role, styleName: style.name, fontFamily: style.fontFamily, pointSize: size, leading };
+    const role = classifyEditorialStyleRole(style.name, { pointSize: size });
+
+    let storyCount = 0;
+    let wordWeight = 0;
+    for (const story of activeStories) {
+      if (story.appliedParagraphStyles.includes(style.styleId) || story.appliedParagraphStyles.includes(style.name)) {
+        storyCount += 1;
+        wordWeight += Math.max(1, story.wordCount);
+      }
+    }
+    const completeness =
+      (style.fontFamily ? 1 : 0) +
+      (size !== null ? 1 : 0) +
+      (leading !== null ? 1 : 0);
+
+    return {
+      role,
+      styleName: style.name,
+      fontFamily: style.fontFamily,
+      pointSize: size,
+      leading,
+      storyCount,
+      wordWeight,
+      completeness,
+    };
   });
 
-  const body = detectedRoles.filter((r) => r.role === 'body');
-  const headline = detectedRoles.filter((r) => r.role === 'headline');
-  // Do not infer a publication-wide token from a lone unrelated style or a missing value.
-  const primary = body.length === 1 ? body[0] : null;
-  const heading = headline.length === 1 ? headline[0] : null;
+  const body = weightedRoles.filter((r) => r.role === 'body');
+  const headline = weightedRoles.filter((r) => r.role === 'headline');
+  const primary = pickPrimaryBody(body);
+  const heading = pickPrimaryHeadline(headline);
   const ratio = heading?.pointSize && primary?.pointSize ? Number((heading.pointSize / primary.pointSize).toFixed(2)) : null;
   const leadingRatio = primary?.leading && primary.pointSize ? Number((primary.leading / primary.pointSize).toFixed(2)) : null;
+
+  const detectedRoles = weightedRoles.map(({ role, styleName, fontFamily, pointSize, leading }) => ({
+    role,
+    styleName,
+    fontFamily,
+    pointSize,
+    leading,
+  }));
 
   return {
     primaryBodyFontFamily: primary?.fontFamily ?? null,

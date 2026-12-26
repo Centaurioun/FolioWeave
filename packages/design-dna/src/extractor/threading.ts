@@ -1,9 +1,31 @@
-import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import {
+  IdmlStoryRecord,
+  IdmlTextFrameRecord,
+  classifyEditorialStyleRole,
+} from '../../../contracts/src/index.ts';
+import { ExtractedStoryThreading, ExtractedTypographyHierarchy } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
+
+const BASELINE_WORDS_PER_PT2 = 0.0042; // 10pt body on 14pt leading
+
+function computeWordDensity(
+  typography?: Pick<ExtractedTypographyHierarchy, 'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'>
+): number {
+  const size = typography?.primaryBodyPointSizePt;
+  const leading = typography?.primaryBodyLeadingPt;
+  if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
+    if (typeof leading === 'number' && Number.isFinite(leading) && leading > 0) {
+      return BASELINE_WORDS_PER_PT2 * (10 / size) * (14 / leading);
+    }
+    return BASELINE_WORDS_PER_PT2 * (10 / size) * (10 / size);
+  }
+  return BASELINE_WORDS_PER_PT2;
+}
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  typography?: Pick<ExtractedTypographyHierarchy, 'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'>
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
   for (const f of textFrames) {
@@ -15,6 +37,7 @@ export function extractStoryThreading(
     (s) => s.isActive && s.storyContext === 'document-active'
   );
 
+  const wordDensity = computeWordDensity(typography);
   const results: ExtractedStoryThreading[] = [];
 
   for (const story of activeStories) {
@@ -81,19 +104,26 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity strictly from usable frame bounds
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
+      const b = usableFrameBounds(f);
+      if (b) {
+        const w = Math.max(0, b.right - b.left);
+        const h = Math.max(0, b.bottom - b.top);
         totalAreaPt2 += w * h;
       }
     }
 
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
+    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordDensity) : 0;
     const estimatedCharacterCapacity = estimatedWordCapacity * 6;
+
+    const hasTables =
+      story.unsupportedConstructs.some((c) => c.normalize('NFC').toLocaleLowerCase('tr-TR') === 'table') ||
+      story.appliedParagraphStyles.some((styleName) => classifyEditorialStyleRole(styleName) === 'table');
+    const hasFootnotes =
+      story.unsupportedConstructs.some((c) => c.normalize('NFC').toLocaleLowerCase('tr-TR') === 'footnote') ||
+      story.appliedParagraphStyles.some((styleName) => classifyEditorialStyleRole(styleName) === 'footnote');
 
     results.push({
       storyId: story.storyId,
@@ -107,6 +137,8 @@ export function extractStoryThreading(
       isReciprocal,
       estimatedWordCapacity,
       estimatedCharacterCapacity,
+      hasTables,
+      hasFootnotes,
     });
   }
 

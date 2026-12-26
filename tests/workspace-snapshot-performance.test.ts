@@ -56,7 +56,7 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole: stories.length > 0 ? 'essay' as const : 'other' as const,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],

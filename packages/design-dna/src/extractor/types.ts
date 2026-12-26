@@ -108,6 +108,8 @@ export interface ExtractedStoryThreading {
   isReciprocal: boolean;
   estimatedWordCapacity: number;
   estimatedCharacterCapacity: number;
+  hasTables?: boolean;
+  hasFootnotes?: boolean;
 }
 
 export interface ExtractedSpreadFeatures {

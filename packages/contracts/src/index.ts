@@ -2130,7 +2130,7 @@ export const DesignEraSchema = z.object({
       bottom: z.number().nonnegative(),
       inside: z.number().nonnegative(),
       outside: z.number().nonnegative(),
-    }),
+    }).nullable(),
   }),
   baselineTypography: z.object({
     primaryBodyFontFamily: z.string().min(1),
@@ -3693,3 +3693,11 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
     'AC-CONSUME-12',
   ],
 } as const;
+
+export {
+  type EditorialStyleRole,
+  type ClassifyEditorialStyleRoleOptions,
+  normalizeEditorialStyleName,
+  classifyEditorialStyleRole,
+  inferEditorialContentRoleHint,
+} from './editorial-roles.ts';

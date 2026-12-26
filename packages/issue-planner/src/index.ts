@@ -1,5 +1,8 @@
 import {
+  EditorialContentRole,
+  EditorialStyleRole,
   IdmlInspectionReport,
+  IdmlStyleRecord,
   IssueSectionConstraint,
   IssuePlanArticleItem,
   LayoutArchetype,
@@ -8,13 +11,34 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  classifyEditorialStyleRole,
+  inferEditorialContentRoleHint,
 } from '../../contracts/src/index.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
+const STYLE_ROLE_TO_SLOT: Record<EditorialStyleRole, string> = {
+  headline: 'headline',
+  subtitle: 'subtitle',
+  heading: 'heading',
+  byline: 'byline',
+  pullquote: 'pullQuote',
+  caption: 'caption',
+  footnote: 'footnote',
+  table: 'table',
+  body: 'body',
+};
+
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
+
+  const paragraphStyleByKey = new Map<string, IdmlStyleRecord>();
+  for (const style of report.styles) {
+    if (style.kind !== 'paragraph') continue;
+    paragraphStyleByKey.set(style.styleId, style);
+    paragraphStyleByKey.set(style.name, style);
+  }
 
   const visibleTextFramesBySpread = new Map<string, IdmlInspectionReport['textFrames']>();
   for (const frame of report.textFrames) {
@@ -58,25 +82,70 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
       for (const frame of textFrames) {
         if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
       }
+
       const expectedSlots = new Set<string>();
+      const observedStyleNames: string[] = [];
+      let activeStoryCount = 0;
+      let totalActiveWords = 0;
+
       for (const storyId of storyIds) {
         const stories = activeStoriesById.get(storyId);
         if (!stories) continue;
         for (const story of stories) {
-          for (const styleName of story.appliedParagraphStyles) {
-            const normalized = normalizeSlot(styleName);
-            if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
-            else if (/subtitle|dek|spot|altbaşlık/.test(normalized)) expectedSlots.add('subtitle');
-            else if (/byline|author|yazar/.test(normalized)) expectedSlots.add('byline');
-            else if (/quote|alıntı/.test(normalized)) expectedSlots.add('pullQuote');
-            else if (/caption|altyazı/.test(normalized)) expectedSlots.add('caption');
-            else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
+          activeStoryCount += 1;
+          totalActiveWords += story.wordCount;
+
+          if (story.unsupportedConstructs.some((c) => c.normalize('NFC').toLocaleLowerCase('tr-TR') === 'table')) {
+            expectedSlots.add('table');
+          }
+          if (story.unsupportedConstructs.some((c) => c.normalize('NFC').toLocaleLowerCase('tr-TR') === 'footnote')) {
+            expectedSlots.add('footnote');
+          }
+
+          if (story.appliedParagraphStyles.length === 0) {
+            expectedSlots.add('body');
+          } else {
+            for (const styleRef of story.appliedParagraphStyles) {
+              const matchedStyle = paragraphStyleByKey.get(styleRef);
+              const resolvedName = matchedStyle?.name ?? styleRef;
+              observedStyleNames.push(resolvedName);
+              const role = classifyEditorialStyleRole(resolvedName, {
+                pointSize: matchedStyle?.pointSize,
+              });
+              expectedSlots.add(STYLE_ROLE_TO_SLOT[role]);
+            }
           }
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+
+      // Conservative contentRole inference from observed spread structure
+      const styleRoleHint = inferEditorialContentRoleHint(observedStyleNames);
+      let contentRole: EditorialContentRole = 'other';
+      if (styleRoleHint) {
+        contentRole = styleRoleHint;
+      } else if (imageFrames.length > 0 && !expectedSlots.has('body') && !expectedSlots.has('headline')) {
+        contentRole = 'photo-essay';
+      } else if (imageFrames.length >= 2 && totalActiveWords < 200 && activeStoryCount > 0) {
+        contentRole = 'photo-essay';
+      } else if (activeStoryCount > 0) {
+        if (expectedSlots.has('table') || totalActiveWords > 1500) {
+          contentRole = 'dossier';
+        } else if (spread.pages.length === 1 && expectedSlots.has('body') && totalActiveWords <= 900) {
+          contentRole = 'column';
+        } else if (
+          expectedSlots.has('body') ||
+          expectedSlots.has('headline') ||
+          expectedSlots.has('subtitle') ||
+          expectedSlots.has('heading') ||
+          expectedSlots.has('pullQuote')
+        ) {
+          contentRole = 'essay';
+        }
+      }
+
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -86,7 +155,7 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
