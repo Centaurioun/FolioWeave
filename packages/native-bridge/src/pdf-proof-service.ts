@@ -598,6 +598,13 @@ export function normalizePdfExtractionText(text: string): string {
 export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
 ): PdfTextCoverageResult {
+  if (input.expectedTextParagraphs.length === 0) {
+    throw new PdfProofExportError(
+      'PDF_TEXT_COVERAGE_FAILED',
+      'Exported PDF ordered text coverage failed: expectedTextParagraphs must not be empty.',
+    );
+  }
+
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
 
   const pageStreams: Array<{
@@ -664,8 +671,28 @@ export function verifyOrderedPdfTextCoverage(
       continue;
     }
 
-    const matchStart = combinedText.indexOf(expectedPara, cursor);
-    if (matchStart === -1) {
+    let matchStart = combinedText.indexOf(expectedPara, cursor);
+    if (cursor > 0) {
+      let fusedMatchFound = false;
+      while (
+        matchStart !== -1 &&
+        (matchStart === cursor || !/\s/.test(combinedText[matchStart - 1]!))
+      ) {
+        fusedMatchFound = true;
+        matchStart = combinedText.indexOf(expectedPara, matchStart + 1);
+      }
+      if (matchStart === -1) {
+        if (fusedMatchFound) {
+          ambiguousMatches.push({
+            paragraphIndex: i,
+            reason: 'missing-whitespace-paragraph-boundary',
+          });
+        } else {
+          reorderedParagraphIndices.push(i);
+        }
+        continue;
+      }
+    } else if (matchStart === -1) {
       reorderedParagraphIndices.push(i);
       continue;
     }
@@ -873,7 +900,13 @@ export async function inspectExportedPdfFile(
     if (rawPages.length > pageCount && rawPages[rawPages.length - 1] === '') {
       rawPages.pop();
     }
-    const pagesText = rawPages.slice(0, pageCount);
+    if (rawPages.length > pageCount) {
+      throw new PdfProofExportError(
+        'PDF_INSPECTION_FAILED',
+        `pdftotext page segmentation mismatch for "${pdfPath}": extracted ${rawPages.length} form-feed segments for ${pageCount} reported PDF page(s).`,
+      );
+    }
+    const pagesText = [...rawPages];
     while (pagesText.length < pageCount) {
       pagesText.push('');
     }
@@ -1186,6 +1219,12 @@ export async function exportNativePdfProof(
     let coverageResult: PdfTextCoverageResult | undefined;
     let orderedCoveragePassed = false;
     if (request.expectedTextParagraphs !== undefined) {
+      if (request.expectedTextParagraphs.length === 0) {
+        throw new PdfProofExportError(
+          'PDF_TEXT_COVERAGE_FAILED',
+          'Exported PDF ordered text coverage failed: expectedTextParagraphs must not be empty.',
+        );
+      }
       coverageResult = verifyOrderedPdfTextCoverage({
         pagesText: inspected.pagesText,
         expectedTextParagraphs: request.expectedTextParagraphs,
