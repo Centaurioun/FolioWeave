@@ -2402,7 +2402,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
 
   // 16. Explicit, short-lived consent and single-use Gemini request.
+  const isAIProviderAvailable = () => Boolean(options.aiSuggestionProvider) || getAIProviderStatus().available;
   app.post('/api/ai/consent', (req, res) => {
+    if (!isAIProviderAvailable()) return res.status(503).json({ error: 'AI_PROVIDER_UNAVAILABLE' });
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
     const normalizedProjectId = String(projectId || '');
@@ -2419,6 +2421,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
   });
   app.post('/api/ai/suggest-article', async (req, res) => {
+    if (!isAIProviderAvailable()) return res.status(503).json({ error: 'AI_PROVIDER_UNAVAILABLE' });
     const { projectId, articleId, grant } = req.body ?? {};
     const normalizedProjectId = String(projectId || '');
     const project = repository.getProject(normalizedProjectId);
@@ -2431,8 +2434,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const archetypes = repository.getProjectArchetypes(project.projectId);
       const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
       return res.json({ proposal });
-    } catch {
+    } catch (err) {
       // Provider exceptions can contain request payloads, account identifiers, or credentials.
+      if (err instanceof Error && err.message === 'AI_REQUEST_TIMEOUT') {
+        return res.status(504).json({ error: 'AI_PROVIDER_TIMEOUT' });
+      }
       return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
     }
   });

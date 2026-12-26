@@ -981,22 +981,46 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         ...prev,
         [articleId]: res.proposal,
       }));
-      setStatusBanner({
-        type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
-      });
+      const isNoMatch =
+        res.proposal.matchStatus === 'no-match' || res.proposal.recommendedArchetypeIds.length === 0;
+      if (isNoMatch) {
+        setStatusBanner({
+          type: 'info',
+          text: 'Gemini bu makale için uygun kayıtlı arketip eşleşmesi bulamadı. Hiçbir şablon otomatik seçilmedi; Tasarım DNA’sı ve Sayı Planlayıcı üzerinden manuel inceleme yapın.',
+        });
+      } else {
+        setStatusBanner({
+          type: 'success',
+          text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
+        });
+      }
     } catch (err) {
       if (!op.isCurrent()) return;
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
+      const message = (err as Error).message;
+      if (message === 'AI_CONSENT_CANCELLED') {
         setStatusBanner({
           type: 'info',
           text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
         });
         return;
       }
+      if (message === 'AI_REQUEST_TIMEOUT' || message === 'AI_PROVIDER_TIMEOUT') {
+        setStatusBanner({
+          type: 'error',
+          text: 'Gemini öneri isteği zaman aşımına uğradı ve iptal edildi. Çalışma alanı kilidi serbest bırakıldı; dilerseniz yeniden deneyebilirsiniz.',
+        });
+        return;
+      }
+      if (message === 'AI_PROVIDER_UNAVAILABLE') {
+        setStatusBanner({
+          type: 'info',
+          text: 'Gemini sağlayıcısı yapılandırılmadığı için deterministik mod aktif (GEMINI_API_KEY yok). Yerel arketip sıralamaları için Tasarım DNA’sı ve Sayı Planlayıcı bölümlerini kullanın.',
+        });
+        return;
+      }
       setStatusBanner({
         type: 'info',
-        text: (err as Error).message,
+        text: message,
       });
     } finally {
       op.finish();

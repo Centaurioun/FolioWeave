@@ -120,9 +120,12 @@ test('Gemini empty or invalid choices produce explicit no-match and never select
   process.env.GEMINI_API_KEY = 'synthetic-test-key';
   t.after(() => { if (oldKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = oldKey; });
   for (const choices of [[], [0, 999, -1, 1.5], ['unknown-template']]) {
-    await assert.rejects(suggestArticleArchetypeWithGemini(article, getSampleArchetypes(), {
+    const proposal = await suggestArticleArchetypeWithGemini(article, getSampleArchetypes(), {
       generateContent: async () => ({ text: JSON.stringify({ suggestedEditorialType: 'essay', recommendedArchetypeIds: choices,
         rationale: 'No supported candidate', confidence: 0, unknowns: ['no-match'] }) }),
-    }), /AI_NO_MATCH/);
+    });
+    assert.equal(proposal.matchStatus, 'no-match');
+    assert.deepEqual(proposal.recommendedArchetypeIds, []);
+    assert.equal(proposal.reviewRequired, true);
   }
 });
