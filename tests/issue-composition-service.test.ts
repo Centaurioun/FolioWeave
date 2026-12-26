@@ -21,6 +21,7 @@ import {
   composeOverflowSafeV1,
   CompositionRefusalError,
 } from '../src/server/overflow-composition-profile.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
@@ -278,7 +279,7 @@ test('native job journal exposes after-append failures as discoverable idempoten
 test('restart resumes succeeded job from durable pending record and artifacts without republishing', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-restart-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic composition', publicationTitle: 'Synthetic Journal' });
   const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -346,7 +347,8 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
   assert.equal(composeCalls, 1);
   const publishedCount = (await firstArtifacts.list()).length;
 
-  const reopenedRepository = new ProjectRepository(path.join(root, 'projects'));
+  await releaseLeasedTestProjectRepository(repository);
+  const reopenedRepository = await createLeasedTestProjectRepository(root);
   await reopenedRepository.ensureInitialized();
   const reopenedJobs = new NativeJobStore(path.join(root, 'jobs'));
   await reopenedJobs.load();
