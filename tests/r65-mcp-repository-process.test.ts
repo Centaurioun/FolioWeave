@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createRepositoryReadSnapshotSource } from '../src/server/mcp/read-repository-projection.ts';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 import { listenReadIpc } from '../src/server/mcp/read-ipc-auth.ts';
@@ -33,7 +34,7 @@ function tree(root: string) {
 
 test('R65 real bridge reads initialized repository without opening editorial material or changing storage', { timeout: 25000 }, async () => {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'fw-r65-repo-')));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   const authority = createReadSessionAuthority({ binding });
   let host: Awaited<ReturnType<typeof listenReadIpc>> | undefined;
   const client = new Client({ name: 'r65-repository-test', version: '1.0.0' });
@@ -56,7 +57,7 @@ test('R65 real bridge reads initialized repository without opening editorial mat
     const socketPath = path.join(root, 'read.sock');
     host = await listenReadIpc({ socketPath, binding, authority, source,
       resolveSession: id => id === 'session-1' ? { secret, readCredential } : null });
-    const before = tree(path.join(root, 'projects'));
+    const before = tree(path.join(root, 'projects-v1'));
     await client.connect(new StdioClientTransport({ command: process.execPath,
       args: ['--experimental-strip-types', path.resolve('scripts/r65-read-ipc-bridge.ts')],
       env: { ...process.env, FW_READ_IPC_CONFIG: JSON.stringify({ socketPath, binding, sessionId: 'session-1', secret }) } as Record<string, string>,
@@ -77,11 +78,12 @@ test('R65 real bridge reads initialized repository without opening editorial mat
       }
     }
     assert.equal(editorialReads, 0);
-    assert.deepEqual(tree(path.join(root, 'projects')), before);
+    assert.deepEqual(tree(path.join(root, 'projects-v1')), before);
   } finally {
     await client.close().catch(() => {});
     await host?.close();
     authority.close();
+    await releaseLeasedTestProjectRepository(repository);
     rmSync(root, { recursive: true, force: true });
   }
 });

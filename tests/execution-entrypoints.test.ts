@@ -14,6 +14,7 @@ import { openExecutionAuthority } from '../src/server/execution-authority-store.
 import { ExecutionCoordinator } from '../src/server/execution-coordinator.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 import { callExecutionAuthority, ExecutionAuthorityClientError } from '../src/lib/execution-authority-client.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 function temporaryRoot(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-entrypoints-')));
@@ -53,7 +54,10 @@ test('supported application reports unprovisioned authority only to an authentic
   const root = temporaryRoot(t);
   const secret = 'synthetic-entrypoint-pairing-secret-32';
   const authorityRoot = join(root, 'not-provisioned');
-  const app = await createAppServer({ dataRoot: join(root, 'data'), executionAuthorityRoot: authorityRoot, pairingSecret: secret });
+  const dataRoot = join(root, 'data');
+  const projectRepository = await createLeasedTestProjectRepository(dataRoot);
+  await projectRepository.ensureInitialized();
+  const app = await createAppServer({ dataRoot, projectRepository, executionAuthorityRoot: authorityRoot, pairingSecret: secret });
   const base = await serve(t, app);
   assert.equal((await post(base, 'status', { runId: 'synthetic-run' })).status, 401);
   const pairing = await fetch(`${base}/api/local-identity/pair`, {
