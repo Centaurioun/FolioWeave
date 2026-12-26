@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PILOT_BASE_URL, PILOT_EVIDENCE_CLASSIFICATION } from './prepare-synthetic-pilot.ts';
+import { localApiTokenHeader } from './local-api-token.ts';
 import { HOST_CHANNEL_CAPABILITIES, HostChannelTicketSchema, canonicalJson, targetScopeDigest } from '@folioweave/native-bridge';
 
 export const PILOT_ACTIVATION_CONFIRMATION = 'I_AUTHORIZE_ONE_READ_ONLY_REPORT';
@@ -19,6 +20,8 @@ export interface ActivateSyntheticPilotOptions {
   readonly confirmation: string;
   readonly pairingSecret: string;
   readonly workspaceRoot?: string;
+  /** Test-only isolated data root; normal CLI use follows FOLIOWEAVE_DATA_DIR. */
+  readonly dataRoot?: string;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -60,7 +63,8 @@ export async function activateSyntheticPilot(options: ActivateSyntheticPilotOpti
   }
   const fetchImpl = options.fetchImpl ?? fetch;
   const origin = options.baseUrl;
-  const cookie = await pairLocalOwner(fetchImpl, origin, options.pairingSecret);
+  const tokenHeader = await localApiTokenHeader(options.dataRoot);
+  const cookie = await pairLocalOwner(fetchImpl, origin, options.pairingSecret, tokenHeader);
   let activation: Record<string, any>;
   try {
     activation = await postActivation(fetchImpl, origin, cookie, {
@@ -68,7 +72,7 @@ export async function activateSyntheticPilot(options: ActivateSyntheticPilotOpti
       expectedHostVersion: options.expectedHostVersion,
       expectedUxpVersion: options.expectedUxpVersion,
       confirmReadOnly: true,
-    });
+    }, tokenHeader);
   } catch {
     throw new Error('Activation response is unknown; do not repeat this command or reuse the job. Check owner session status and reconcile before creating a new readiness job.');
   }
@@ -138,9 +142,9 @@ async function readEvidence(evidencePath: string): Promise<Record<string, any>> 
   }
 }
 
-async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string): Promise<string> {
+async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: string, tokenHeader: Record<string, string>): Promise<string> {
   const response = await fetchImpl(`${origin}/api/local-identity/pair`, {
-    method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: secret }),
+    method: 'POST', redirect: 'error', headers: { Origin: origin, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ pairingSecret: secret }),
   });
   if (!response.ok) throw new Error('Local pairing was refused; verify the configured secret and running local server.');
   const value = response.headers.get('set-cookie')?.split(';', 1)[0];
@@ -148,9 +152,9 @@ async function pairLocalOwner(fetchImpl: typeof fetch, origin: string, secret: s
   return value;
 }
 
-async function postActivation(fetchImpl: typeof fetch, origin: string, cookie: string, body: unknown): Promise<Record<string, any>> {
+async function postActivation(fetchImpl: typeof fetch, origin: string, cookie: string, body: unknown, tokenHeader: Record<string, string>): Promise<Record<string, any>> {
   const response = await fetchImpl(`${origin}/api/native-channel/pilot-activation`, {
-    method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', redirect: 'error', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error('Activation was refused.');
   const value: unknown = await response.json();

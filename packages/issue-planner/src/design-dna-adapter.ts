@@ -215,8 +215,9 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
 
     const minThreshold = options?.minimumAffinityThreshold ?? 0.4;
 
-    // If custom queryArchetypes is provided without an archetype list, delegate and sanitize
-    if (this.archetypeMap.size === 0 && this.library?.queryArchetypes) {
+    // Always delegate to library.queryArchetypes when provided (e.g., toOfflinePlanningLibrary),
+    // then sanitize returned candidates against authoritative archetype metadata and era barriers.
+    if (this.library?.queryArchetypes) {
       const raw = this.library.queryArchetypes({
         schemaVersion: '1.0.0',
         requestId: `req-${eraId}-${role}-${metrics.wordCount}`,
