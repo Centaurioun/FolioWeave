@@ -8,6 +8,7 @@ import {
   IdmlStoryRecord,
   IdmlStyleRecord,
   IssueCompositionRequestSchema,
+  resolveIssueCompositionStyleMapping,
   SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
@@ -20,8 +21,10 @@ import {
   evaluateArticleReadiness,
   filterArticleBlocks,
   getActiveEditableStories,
+  getStyleGroupKey,
   seedArticleMappings,
   summarizeArticleRoles,
+  summarizeArticleStyleGroups,
 } from '../src/components/composerModel.ts';
 import { EditableIssueComposerPanel } from '../src/components/EditableIssueComposerPanel.tsx';
 
@@ -510,5 +513,285 @@ test('summarizeArticleRoles and evaluateArticleReadiness scale linearly on 1000-
   assert.equal(readiness.length, 5);
   assert.equal(readiness.every((item) => item.ready), true);
   assert.ok(elapsedMs < 100, `Expected 1000-block readiness evaluation under 100ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test('same-role distinct source styles stay separate through style groups, conditional character styles, and IssueCompositionRequest', async () => {
+  const mixedBodyArticle = makeArticle(
+    'art-mixed-body',
+    'Aynı Rolde İki Kaynak Stili',
+    [
+      makeBlock(0, { sourceBlockId: 'block-1', role: 'headline', styleName: 'Title', text: 'Kapak Başlığı' }),
+      makeBlock(1, {
+        sourceBlockId: 'block-2',
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'Vurgulu giriş gövdesi',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(2, {
+        sourceBlockId: 'block-3',
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Düz standart gövde metni',
+      }),
+      makeBlock(3, {
+        sourceBlockId: 'block-4',
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'İkinci vurgulu giriş paragrafı',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(4, {
+        sourceBlockId: 'block-5',
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Son standart gövde paragrafı',
+      }),
+    ],
+    SHA_A
+  );
+
+  const styleGroups = summarizeArticleStyleGroups(mixedBodyArticle.segments);
+  assert.equal(styleGroups.length, 3);
+  assert.equal(styleGroups[0]?.role, 'headline');
+  assert.equal(styleGroups[0]?.sourceStyleName, 'Title');
+  assert.equal(styleGroups[0]?.hasSiblingSourceStyles, false);
+  assert.equal(styleGroups[0]?.needsCharacterStyle, false);
+
+  assert.equal(styleGroups[1]?.role, 'body');
+  assert.equal(styleGroups[1]?.sourceStyleName, 'BodyIntro');
+  assert.equal(styleGroups[1]?.hasSiblingSourceStyles, true);
+  assert.equal(styleGroups[1]?.blockCount, 2);
+  assert.equal(styleGroups[1]?.needsCharacterStyle, true);
+
+  assert.equal(styleGroups[2]?.role, 'body');
+  assert.equal(styleGroups[2]?.sourceStyleName, 'BodyStandard');
+  assert.equal(styleGroups[2]?.hasSiblingSourceStyles, true);
+  assert.equal(styleGroups[2]?.blockCount, 2);
+  assert.equal(styleGroups[2]?.needsCharacterStyle, false);
+
+  const sortedBlocksByArticleId = new Map([[mixedBodyArticle.articleId, mixedBodyArticle.segments]]);
+  const roleSummariesByArticleId = new Map([
+    [mixedBodyArticle.articleId, summarizeArticleRoles(mixedBodyArticle.segments)],
+  ]);
+  const styleGroupsByArticleId = new Map([[mixedBodyArticle.articleId, styleGroups]]);
+  const activeEditableStoryIds = new Set(['u1a4']);
+
+  // An unscoped role-level `body` default MUST NOT silently satisfy distinguishable source styles.
+  const roleDefaultOnly = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: 'CharacterStyle/Italic' },
+      },
+    },
+  };
+  const roleDefaultReadiness = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: roleDefaultOnly,
+    activeEditableStoryIds,
+  });
+  assert.equal(roleDefaultReadiness[0]?.ready, false);
+  assert.equal(roleDefaultReadiness[0]?.missingRolesCount, 2);
+
+  // Missing character style on italic BodyIntro (while plain BodyStandard has none) => still not ready.
+  const missingCharOnIntro = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('headline', 'Title')]: {
+          paragraphStyleId: 'ParagraphStyle/H1',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyIntro')]: {
+          paragraphStyleId: 'ParagraphStyle/H2',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyStandard')]: {
+          paragraphStyleId: 'ParagraphStyle/Body',
+          characterStyleId: null,
+        },
+      },
+    },
+  };
+  const missingCharReadiness = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: missingCharOnIntro,
+    activeEditableStoryIds,
+  });
+  assert.equal(missingCharReadiness[0]?.ready, false);
+  assert.equal(missingCharReadiness[0]?.missingRolesCount, 1);
+
+  // Distinct paragraph & character style for BodyIntro, distinct paragraph style (no char style) for BodyStandard => ready.
+  const distinctMappings = {
+    [mixedBodyArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('headline', 'Title')]: {
+          paragraphStyleId: 'ParagraphStyle/H1',
+          characterStyleId: null,
+        },
+        [getStyleGroupKey('body', 'BodyIntro')]: {
+          paragraphStyleId: 'ParagraphStyle/H2',
+          characterStyleId: 'CharacterStyle/Italic',
+        },
+        [getStyleGroupKey('body', 'BodyStandard')]: {
+          paragraphStyleId: 'ParagraphStyle/Body',
+          characterStyleId: null,
+        },
+      },
+    },
+  };
+  const readyState = evaluateArticleReadiness({
+    selectedArticles: [mixedBodyArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    articleMappings: distinctMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(readyState[0]?.ready, true);
+  assert.equal(readyState[0]?.missingRolesCount, 0);
+
+  const plan = makePlan([{ articleId: mixedBodyArticle.articleId, targetStoryId: 'u1a4' }]);
+  const { digest, request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan,
+    mode: 'single',
+    articleReadiness: readyState,
+    articleMappings: distinctMappings,
+    idempotencyKey: 'same-role-distinct-styles-key',
+  });
+
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.equal(parsed.articles.length, 1);
+  assert.deepEqual(parsed.articles[0]?.roleStyleMappings, [
+    { role: 'headline', paragraphStyleId: 'ParagraphStyle/H1' },
+    {
+      role: 'body',
+      sourceStyleName: 'BodyIntro',
+      paragraphStyleId: 'ParagraphStyle/H2',
+      characterStyleId: 'CharacterStyle/Italic',
+    },
+    {
+      role: 'body',
+      sourceStyleName: 'BodyStandard',
+      paragraphStyleId: 'ParagraphStyle/Body',
+    },
+  ]);
+
+  // Exact sourceBlockIds and contiguous orderIndex preserved
+  assert.deepEqual(
+    parsed.articles[0]?.blocks.map((b) => ({ id: b.sourceBlockId, order: b.orderIndex, role: b.role })),
+    [
+      { id: 'block-1', order: 0, role: 'headline' },
+      { id: 'block-2', order: 1, role: 'body' },
+      { id: 'block-3', order: 2, role: 'body' },
+      { id: 'block-4', order: 3, role: 'body' },
+      { id: 'block-5', order: 4, role: 'body' },
+    ]
+  );
+
+  // Per-segment resolution preserves each source style without cross-bleed
+  const resolvedIntro = resolveIssueCompositionStyleMapping(
+    parsed.articles[0]!.roleStyleMappings,
+    mixedBodyArticle.segments[1]!
+  );
+  const resolvedStandard = resolveIssueCompositionStyleMapping(
+    parsed.articles[0]!.roleStyleMappings,
+    mixedBodyArticle.segments[2]!
+  );
+  assert.equal(resolvedIntro?.paragraphStyleId, 'ParagraphStyle/H2');
+  assert.equal(resolvedIntro?.characterStyleId, 'CharacterStyle/Italic');
+  assert.equal(resolvedStandard?.paragraphStyleId, 'ParagraphStyle/Body');
+  assert.equal(resolvedStandard?.characterStyleId, undefined);
+
+  const { proposalDigest: _, ...proposalWithoutDigest } = parsed;
+  assert.equal(digest, await digestIssueCompositionProposal(proposalWithoutDigest));
+});
+
+test('EditableIssueComposerPanel renders separate Column 2 controls and Column 3 summary rows for same-role source styles', () => {
+  const article = makeArticle(
+    'art-same-role-ui',
+    'İki Gövde Stili Makalesi',
+    [
+      makeBlock(0, { role: 'headline', styleName: 'Title', text: 'Başlık' }),
+      makeBlock(1, {
+        role: 'body',
+        styleName: 'BodyIntro',
+        text: 'İtalik giriş paragrafı',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(2, {
+        role: 'body',
+        styleName: 'BodyStandard',
+        text: 'Düz gövde paragrafı',
+      }),
+    ],
+    SHA_A
+  );
+  const stories = [makeStory('u1a4')];
+  const plan = makePlan([{ articleId: article.articleId, targetStoryId: 'u1a4' }]);
+
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan,
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [article],
+      activeStories: stories,
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+
+  // Column 2 header indicates 3 source styles across 2 semantic roles
+  assert.match(html, /Stil ve rol bazlı eşleme \(3 kaynak stili · 2 rol\)/);
+  assert.match(html, /Kaynak stili: BodyIntro/);
+  assert.match(html, /Kaynak stili: BodyStandard/);
+
+  // Conditional character style selector appears ONLY for BodyIntro, not BodyStandard
+  assert.match(html, /id="char-art-same-role-ui-body-1"[^>]*data-source-style="BodyIntro"/);
+  assert.doesNotMatch(html, /id="char-art-same-role-ui-body-2"/);
+
+  // Column 3 summary table lists both same-role source styles separately
+  assert.match(html, /body · BodyIntro \(1\)/);
+  assert.match(html, /body · BodyStandard \(1\)/);
 });
 

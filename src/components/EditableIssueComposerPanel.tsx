@@ -23,7 +23,6 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import {
   blockIsBlocked,
-  blockNeedsCharacterStyle,
   COMPOSER_BLOCKS_PER_PAGE,
   ComposerArticleMappings,
   computeOtherArticleStoryIds,
@@ -32,8 +31,11 @@ import {
   filterArticleBlocks,
   formatEditorialRoleLabel,
   getActiveEditableStories,
+  getMappingForStyleGroup,
+  getStyleGroupKey,
   seedArticleMappings,
   summarizeArticleRoles,
+  summarizeArticleStyleGroups,
 } from './composerModel.ts';
 
 export interface EditableIssueComposerPanelProps {
@@ -262,6 +264,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     return map;
   }, [selectedArticles, sortedBlocksByArticleId]);
 
+  const styleGroupsByArticleId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof summarizeArticleStyleGroups>>();
+    for (const article of selectedArticles) {
+      const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
+      map.set(article.articleId, summarizeArticleStyleGroups(blocks));
+    }
+    return map;
+  }, [selectedArticles, sortedBlocksByArticleId]);
+
   const currentBlocks = useMemo(
     () => (currentArticle ? sortedBlocksByArticleId.get(currentArticle.articleId) ?? [] : []),
     [currentArticle, sortedBlocksByArticleId]
@@ -270,6 +281,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const currentRoleSummaries = useMemo(
     () => (currentArticle ? roleSummariesByArticleId.get(currentArticle.articleId) ?? [] : []),
     [currentArticle, roleSummariesByArticleId]
+  );
+
+  const currentStyleGroups = useMemo(
+    () => (currentArticle ? styleGroupsByArticleId.get(currentArticle.articleId) ?? [] : []),
+    [currentArticle, styleGroupsByArticleId]
   );
 
   const currentBlockedCount = useMemo(
@@ -315,6 +331,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         selectedArticles,
         sortedBlocksByArticleId,
         roleSummariesByArticleId,
+        styleGroupsByArticleId,
         articleMappings,
         activeEditableStoryIds,
       }),
@@ -322,6 +339,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       selectedArticles,
       sortedBlocksByArticleId,
       roleSummariesByArticleId,
+      styleGroupsByArticleId,
       articleMappings,
       activeEditableStoryIds,
     ]
@@ -356,18 +374,22 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         projectId,
         planId: plan.planId,
         planVersion: plan.version,
-        articles: articleReadiness.map(({ article, blocks, roleSummaries, targetStoryId }) => {
-          const roleStyles = articleMappings[article.articleId]?.roleStyles ?? {};
+        articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
+          const articleMapping = articleMappings[article.articleId];
           return {
             id: article.articleId,
             docxId: article.sourceFileId,
             hash: article.sourceSha256,
             targetStoryId,
-            roles: roleSummaries.map((roleSummary) => ({
-              role: roleSummary.role,
-              p: roleStyles[roleSummary.role]?.paragraphStyleId ?? null,
-              c: roleSummary.needsCharacterStyle ? roleStyles[roleSummary.role]?.characterStyleId ?? null : null,
-            })),
+            styles: styleGroups.map((styleGroup) => {
+              const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
+              return {
+                role: styleGroup.role,
+                sourceStyleName: styleGroup.hasSiblingSourceStyles ? styleGroup.sourceStyleName : null,
+                p: mapped?.paragraphStyleId ?? null,
+                c: styleGroup.needsCharacterStyle ? mapped?.characterStyleId ?? null : null,
+              };
+            }),
             blocks: blocks.map((block) => block.sourceBlockId),
           };
         }),
@@ -791,9 +813,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             </span>
                           )}
                         </div>
-                        <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
-                          {block.role}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {block.styleName && (
+                            <span className="rounded border border-[#E7E2D8] bg-[#FBF9F5] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#625C56]">
+                              {block.styleName}
+                            </span>
+                          )}
+                          <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
+                            {block.role}
+                          </span>
+                        </div>
                       </div>
                       <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-[#1C1917]">
                         {block.text || '(Boş kaynak bloğu)'}
@@ -890,38 +919,56 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               <div className="space-y-3">
                 <div className="flex items-center justify-between text-xs text-[#57534E]">
                   <span className="font-semibold">
-                    Rol bazlı stil eşlemesi ({currentRoleSummaries.length} benzersiz rol)
+                    {currentStyleGroups.length === currentRoleSummaries.length
+                      ? `Rol bazlı stil eşlemesi (${currentRoleSummaries.length} benzersiz rol)`
+                      : `Stil ve rol bazlı eşleme (${currentStyleGroups.length} kaynak stili · ${currentRoleSummaries.length} rol)`}
                   </span>
                   <span className="font-mono-tabular">{currentBlocks.length} blok</span>
                 </div>
 
-                {currentRoleSummaries.map((roleSummary) => {
-                  const roleMapping = currentArticleMapping?.roleStyles[roleSummary.role];
-                  const hasBlocked = roleSummary.blockedCount > 0;
+                {currentStyleGroups.map((styleGroup, groupIndex) => {
+                  const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
+                  const hasBlocked = styleGroup.blockedCount > 0;
+                  const controlSuffix = styleGroup.hasSiblingSourceStyles
+                    ? `${styleGroup.role}-${groupIndex}`
+                    : styleGroup.role;
                   return (
                     <fieldset
-                      key={roleSummary.role}
+                      key={styleGroup.groupKey}
+                      data-role={styleGroup.role}
+                      data-source-style={styleGroup.sourceStyleName ?? ''}
                       className={`space-y-2.5 rounded-md border bg-white p-3.5 ${
                         hasBlocked
                           ? 'border-[#F59E0B] bg-[#FFFBEB]/40'
-                          : roleSummary.needsCharacterStyle
+                          : styleGroup.needsCharacterStyle
                           ? 'border-[#9A3412]/50'
                           : 'border-[#E7E2D8]'
                       }`}
                       disabled={busy || disabled}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <legend className="text-sm font-semibold text-[#1C1917]">
-                          {formatEditorialRoleLabel(roleSummary.role)}
-                        </legend>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <legend className="text-sm font-semibold text-[#1C1917]">
+                            {formatEditorialRoleLabel(styleGroup.role)}
+                          </legend>
+                          {styleGroup.hasSiblingSourceStyles ? (
+                            <span className="rounded border border-[#D6CEBE] bg-[#FBF9F5] px-2 py-0.5 font-mono-tabular text-xs font-medium text-[#1C1917]">
+                              Kaynak stili: {styleGroup.sourceStyleName ?? 'Adsız (varsayılan)'}
+                            </span>
+                          ) : styleGroup.sourceStyleName ? (
+                            <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#625C56]">
+                              {styleGroup.sourceStyleName}
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="flex items-center gap-1.5">
                           <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-xs text-[#57534E]">
-                            {roleSummary.blockCount} blok
+                            {styleGroup.blockCount} blok
                           </span>
                           {hasBlocked && (
                             <span className="inline-flex items-center gap-1 rounded border border-[#F59E0B] bg-[#FEF3C7] px-2 py-0.5 font-mono-tabular text-xs font-semibold text-[#92400E]">
                               <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                              {roleSummary.blockedCount} engelli
+                              {styleGroup.blockedCount} engelli
                             </span>
                           )}
                         </div>
@@ -930,18 +977,20 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                       <div>
                         <label
                           className="mb-1 block text-xs font-medium text-[#57534E]"
-                          htmlFor={`style-${currentArticle.articleId}-${roleSummary.role}`}
+                          htmlFor={`style-${currentArticle.articleId}-${controlSuffix}`}
                         >
                           Mevcut paragraf stili
                         </label>
                         <select
-                          id={`style-${currentArticle.articleId}-${roleSummary.role}`}
+                          id={`style-${currentArticle.articleId}-${controlSuffix}`}
+                          data-role={styleGroup.role}
+                          data-source-style={styleGroup.sourceStyleName ?? ''}
                           className={inputClass}
-                          value={roleMapping?.paragraphStyleId ?? ''}
+                          value={groupMapping?.paragraphStyleId ?? ''}
                           onChange={(event) =>
                             updateRoleStyle(
                               currentArticle.articleId,
-                              roleSummary.role,
+                              styleGroup.groupKey,
                               'paragraphStyleId',
                               event.target.value
                             )
@@ -956,22 +1005,24 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </select>
                       </div>
 
-                      {roleSummary.needsCharacterStyle && (
+                      {styleGroup.needsCharacterStyle && (
                         <div className="border-t border-[#E7E2D8]/70 pt-2">
                           <label
                             className="mb-1 block text-xs font-medium text-[#57534E]"
-                            htmlFor={`char-${currentArticle.articleId}-${roleSummary.role}`}
+                            htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
                           >
                             Mevcut karakter stili (satır içi vurgu)
                           </label>
                           <select
-                            id={`char-${currentArticle.articleId}-${roleSummary.role}`}
+                            id={`char-${currentArticle.articleId}-${controlSuffix}`}
+                            data-role={styleGroup.role}
+                            data-source-style={styleGroup.sourceStyleName ?? ''}
                             className={inputClass}
-                            value={roleMapping?.characterStyleId ?? ''}
+                            value={groupMapping?.characterStyleId ?? ''}
                             onChange={(event) =>
                               updateRoleStyle(
                                 currentArticle.articleId,
-                                roleSummary.role,
+                                styleGroup.groupKey,
                                 'characterStyleId',
                                 event.target.value
                               )
@@ -989,7 +1040,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                       {hasBlocked && (
                         <p className="text-xs font-medium text-[#9A3412]">
-                          Bu rolde {roleSummary.blockedCount} desteklenmeyen veya inceleme bekleyen blok var. Oluşturma reddedilir.
+                          Bu rolde {styleGroup.blockedCount} desteklenmeyen veya inceleme bekleyen blok var. Oluşturma reddedilir.
                         </p>
                       )}
                     </fieldset>
@@ -1034,9 +1085,10 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             tabIndex={0}
           >
             {articleReadiness.map(
-              ({ article, blocks, roleSummaries, targetStoryId, ready, blockedCount, missingRolesCount }) => {
+              ({ article, blocks, styleGroups, targetStoryId, ready, blockedCount, missingRolesCount }) => {
                 const story = targetStoryId ? storiesById.get(targetStoryId) : undefined;
-                const roleStyles = articleMappings[article.articleId]?.roleStyles ?? {};
+                const articleMapping = articleMappings[article.articleId];
+                const styleGroupByKey = new Map(styleGroups.map((group) => [group.groupKey, group]));
                 const expandedLimit = expandedArticleBlocks[article.articleId] ?? 0;
                 const isExpanded = expandedLimit > 0;
                 const expandedBlocks = isExpanded ? blocks.slice(0, expandedLimit) : [];
@@ -1070,27 +1122,28 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                     <table className="w-full border-collapse text-left text-xs">
                       <thead>
                         <tr className="border-b border-[#E7E2D8] text-[#625C56]">
-                          <th className="py-1 font-medium">Rol</th>
+                          <th className="py-1 font-medium">Rol / Kaynak stili</th>
                           <th className="py-1 font-medium">Paragraf / Karakter stili</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
-                        {roleSummaries.map((roleSummary) => {
-                          const mapped = roleStyles[roleSummary.role];
+                        {styleGroups.map((styleGroup) => {
+                          const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
                           const paragraphStyle = mapped?.paragraphStyleId
                             ? stylesById.get(mapped.paragraphStyleId)
                             : undefined;
                           const characterStyle = mapped?.characterStyleId
                             ? stylesById.get(mapped.characterStyleId)
                             : undefined;
-                          const styleSummary = roleSummary.needsCharacterStyle
+                          const styleSummary = styleGroup.needsCharacterStyle
                             ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                             : paragraphStyle?.name ?? 'atanmadı';
+                          const rowLabel = styleGroup.hasSiblingSourceStyles
+                            ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
+                            : `${styleGroup.role} (${styleGroup.blockCount})`;
                           return (
-                            <tr key={roleSummary.role}>
-                              <td className="py-1.5 pr-2 text-[#57534E]">
-                                {roleSummary.role} ({roleSummary.blockCount})
-                              </td>
+                            <tr key={styleGroup.groupKey}>
+                              <td className="py-1.5 pr-2 text-[#57534E]">{rowLabel}</td>
                               <td className="py-1.5 break-words">{styleSummary}</td>
                             </tr>
                           );
@@ -1128,10 +1181,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           aria-label={`${article.title} genişletilmiş blok listesi`}
                         >
                           {expandedBlocks.map((block) => {
-                            const mapped = roleStyles[block.role];
+                            const blockGroup = styleGroupByKey.get(getStyleGroupKey(block.role, block.styleName));
+                            const mapped = blockGroup
+                              ? getMappingForStyleGroup(articleMapping, blockGroup)
+                              : undefined;
                             const paragraphStyle = mapped?.paragraphStyleId
                               ? stylesById.get(mapped.paragraphStyleId)
                               : undefined;
+                            const characterStyle = mapped?.characterStyleId
+                              ? stylesById.get(mapped.characterStyleId)
+                              : undefined;
+                            const styleText = blockGroup?.needsCharacterStyle
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
+                              : paragraphStyle?.name ?? 'atanmadı';
                             const blocked = blockIsBlocked(block);
                             return (
                               <li
@@ -1141,7 +1203,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                                 }`}
                               >
                                 <span className="min-w-0 truncate">
-                                  {block.sourceBlockId} ({block.role}) → {paragraphStyle?.name ?? 'atanmadı'}
+                                  {block.sourceBlockId} ({block.role}
+                                  {blockGroup?.hasSiblingSourceStyles
+                                    ? ` · ${block.styleName || 'adsız'}`
+                                    : ''}
+                                  ) → {styleText}
                                 </span>
                                 <span className="shrink-0 font-semibold">
                                   {blocked ? 'Engelli' : 'OK'}

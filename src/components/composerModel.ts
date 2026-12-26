@@ -32,10 +32,24 @@ export interface ArticleRoleSummary {
   needsCharacterStyle: boolean;
 }
 
+export interface ArticleStyleGroupSummary {
+  /** Stable unique key for this (role, sourceStyleName) group within an article. */
+  groupKey: string;
+  role: ContentSegment['role'];
+  /** Exact source DOCX styleName (null when the source block has no named style). */
+  sourceStyleName: string | null;
+  /** True when more than one distinct sourceStyleName exists for this semantic role in the article. */
+  hasSiblingSourceStyles: boolean;
+  blockCount: number;
+  blockedCount: number;
+  needsCharacterStyle: boolean;
+}
+
 export interface ArticleReadinessSummary {
   article: StructuredArticle;
   blocks: ContentSegment[];
   roleSummaries: ArticleRoleSummary[];
+  styleGroups: ArticleStyleGroupSummary[];
   targetStoryId: string;
   seededFromPlan: boolean;
   ready: boolean;
@@ -105,10 +119,38 @@ export function getActiveEditableStories(stories: IdmlStoryRecord[]): IdmlStoryR
   );
 }
 
+export function normalizeSourceStyleName(styleName: string | null | undefined): string | null {
+  return typeof styleName === 'string' && styleName.length > 0 ? styleName : null;
+}
+
+export function getStyleGroupKey(role: string, sourceStyleName: string | null | undefined): string {
+  const normalized = normalizeSourceStyleName(sourceStyleName);
+  return normalized !== null ? `${role}::style:${normalized}` : `${role}::default`;
+}
+
+/**
+ * Resolves the UI mapping for a `(role, sourceStyleName)` group.
+ * Role-level defaults (`roleStyles[group.role]`) are used ONLY when the semantic
+ * role is unambiguous (`!group.hasSiblingSourceStyles`) and never silently
+ * override distinguishable source styles.
+ */
+export function getMappingForStyleGroup(
+  articleMapping: ArticleComposerMappingState | undefined,
+  group: Pick<ArticleStyleGroupSummary, 'groupKey' | 'role' | 'hasSiblingSourceStyles'>
+): RoleStyleMappingState | undefined {
+  if (!articleMapping) return undefined;
+  const exact = articleMapping.roleStyles[group.groupKey];
+  if (exact) return exact;
+  if (!group.hasSiblingSourceStyles) {
+    return articleMapping.roleStyles[group.role];
+  }
+  return undefined;
+}
+
 /**
  * Single O(B) pass over sorted blocks producing distinct editorial roles in
  * first-seen block order along with block counts, blocked counts, and inline
- * character-style requirements.
+ * character-style requirements. Used for semantic role filtering.
  */
 export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRoleSummary[] {
   const byRole = new Map<ContentSegment['role'], ArticleRoleSummary>();
@@ -132,6 +174,55 @@ export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRo
     }
   }
   return [...byRole.values()];
+}
+
+/**
+ * Single O(B) pass over sorted blocks producing distinct `(role, sourceStyleName)`
+ * groups in first-seen block order. Keeps semantic role separate from source DOCX
+ * `styleName` identity so same-role source styles (e.g. two distinct `body` styles)
+ * are never collapsed into a single style choice.
+ */
+export function summarizeArticleStyleGroups(sortedBlocks: ContentSegment[]): ArticleStyleGroupSummary[] {
+  const byKey = new Map<string, ArticleStyleGroupSummary>();
+  const groupKeysByRole = new Map<ContentSegment['role'], Set<string>>();
+
+  for (const block of sortedBlocks) {
+    const sourceStyleName = normalizeSourceStyleName(block.styleName);
+    const groupKey = getStyleGroupKey(block.role, sourceStyleName);
+    let keysForRole = groupKeysByRole.get(block.role);
+    if (!keysForRole) {
+      keysForRole = new Set<string>();
+      groupKeysByRole.set(block.role, keysForRole);
+    }
+    keysForRole.add(groupKey);
+
+    let summary = byKey.get(groupKey);
+    if (!summary) {
+      summary = {
+        groupKey,
+        role: block.role,
+        sourceStyleName,
+        hasSiblingSourceStyles: false,
+        blockCount: 0,
+        blockedCount: 0,
+        needsCharacterStyle: false,
+      };
+      byKey.set(groupKey, summary);
+    }
+    summary.blockCount += 1;
+    if (blockIsBlocked(block)) {
+      summary.blockedCount += 1;
+    }
+    if (!summary.needsCharacterStyle && blockNeedsCharacterStyle(block)) {
+      summary.needsCharacterStyle = true;
+    }
+  }
+
+  for (const summary of byKey.values()) {
+    summary.hasSiblingSourceStyles = (groupKeysByRole.get(summary.role)?.size ?? 0) > 1;
+  }
+
+  return [...byKey.values()];
 }
 
 export function seedArticleMappings(input: {
@@ -206,6 +297,7 @@ export function evaluateArticleReadiness(input: {
   selectedArticles: StructuredArticle[];
   sortedBlocksByArticleId: ReadonlyMap<string, ContentSegment[]>;
   roleSummariesByArticleId: ReadonlyMap<string, ArticleRoleSummary[]>;
+  styleGroupsByArticleId?: ReadonlyMap<string, ArticleStyleGroupSummary[]>;
   articleMappings: ComposerArticleMappings;
   activeEditableStoryIds: ReadonlySet<string>;
 }): ArticleReadinessSummary[] {
@@ -213,6 +305,7 @@ export function evaluateArticleReadiness(input: {
     selectedArticles,
     sortedBlocksByArticleId,
     roleSummariesByArticleId,
+    styleGroupsByArticleId,
     articleMappings,
     activeEditableStoryIds,
   } = input;
@@ -220,19 +313,21 @@ export function evaluateArticleReadiness(input: {
   return selectedArticles.map((article) => {
     const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
     const roleSummaries = roleSummariesByArticleId.get(article.articleId) ?? [];
+    const styleGroups =
+      styleGroupsByArticleId?.get(article.articleId) ?? summarizeArticleStyleGroups(blocks);
     const mapping = articleMappings[article.articleId];
     const rawTargetStoryId = mapping?.targetStoryId ?? '';
     const targetStoryId = activeEditableStoryIds.has(rawTargetStoryId) ? rawTargetStoryId : '';
-    const roleStyles = mapping?.roleStyles ?? {};
 
     let blockedCount = 0;
     let missingRolesCount = 0;
 
-    for (const roleSummary of roleSummaries) {
-      blockedCount += roleSummary.blockedCount;
-      const roleMapping = roleStyles[roleSummary.role];
-      const hasParagraphStyle = Boolean(roleMapping?.paragraphStyleId);
-      const hasCharacterStyle = !roleSummary.needsCharacterStyle || Boolean(roleMapping?.characterStyleId);
+    for (const styleGroup of styleGroups) {
+      blockedCount += styleGroup.blockedCount;
+      const groupMapping = getMappingForStyleGroup(mapping, styleGroup);
+      const hasParagraphStyle = Boolean(groupMapping?.paragraphStyleId);
+      const hasCharacterStyle =
+        !styleGroup.needsCharacterStyle || Boolean(groupMapping?.characterStyleId);
       if (!hasParagraphStyle || !hasCharacterStyle) {
         missingRolesCount += 1;
       }
@@ -242,13 +337,14 @@ export function evaluateArticleReadiness(input: {
       blocks.length > 0 &&
       blockedCount === 0 &&
       Boolean(targetStoryId) &&
-      roleSummaries.length > 0 &&
+      styleGroups.length > 0 &&
       missingRolesCount === 0;
 
     return {
       article,
       blocks,
       roleSummaries,
+      styleGroups,
       targetStoryId,
       seededFromPlan: Boolean(mapping?.seededFromPlan && targetStoryId),
       ready,
@@ -300,13 +396,16 @@ export function buildIssueCompositionProposal(input: {
     planId: plan.planId,
     planVersion: plan.version,
     mode,
-    articles: articleReadiness.map(({ article, blocks, roleSummaries, targetStoryId }) => {
-      const roleStyles = articleMappings[article.articleId]?.roleStyles ?? {};
-      const roleStyleMappings = roleSummaries.map((roleSummary) => {
-        const mapped = roleStyles[roleSummary.role];
-        const characterStyleId = roleSummary.needsCharacterStyle ? mapped?.characterStyleId : null;
+    articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
+      const articleMapping = articleMappings[article.articleId];
+      const roleStyleMappings = styleGroups.map((styleGroup) => {
+        const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
+        const characterStyleId = styleGroup.needsCharacterStyle ? mapped?.characterStyleId : null;
+        const includeSourceStyleName =
+          styleGroup.hasSiblingSourceStyles && styleGroup.sourceStyleName !== null;
         return {
-          role: roleSummary.role,
+          role: styleGroup.role,
+          ...(includeSourceStyleName ? { sourceStyleName: styleGroup.sourceStyleName! } : {}),
           paragraphStyleId: mapped!.paragraphStyleId!,
           ...(characterStyleId ? { characterStyleId } : {}),
         };
