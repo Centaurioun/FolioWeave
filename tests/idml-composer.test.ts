@@ -242,3 +242,44 @@ test('DOCX entities round-trip through composeIdmlStories without &amp;amp; doub
   assert.ok(storyXml.includes('<Content>InDesign &amp; Ofset</Content>'), 'expected single-escaped InDesign &amp; Ofset');
   assert.ok(!storyXml.includes('&amp;amp;'), 'IDML output must not contain double-escaped &amp;amp;');
 });
+
+test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStories without double-escaping', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const article = await parseDocxBuffer(docxBuffer, {
+    articleId: 'article-roundtrip',
+    sourceFileId: 'docx-roundtrip',
+    fileName: 'complex.docx',
+  });
+  const tableSegment = article.segments.find((segment) => segment.role === 'table')!;
+  const tableRows = tableSegment.text.split('\n');
+  const linotypeCell = tableRows[1].split(' | ')[1];
+  const indesignCell = tableRows[2].split(' | ')[1];
+  assert.equal(linotypeCell, 'Linotype & Tipo');
+  assert.equal(indesignCell, 'InDesign & Ofset');
+
+  const idmlSource = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const composed = await composeIdmlStories({
+    source: idmlSource,
+    replacements: [
+      {
+        storyId: 'u310',
+        paragraphs: [linotypeCell],
+        paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+      },
+      {
+        storyId: 'u320',
+        paragraphs: [indesignCell],
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const story310Xml = await outZip.file('Stories/Story_u310.xml')!.async('string');
+  const story320Xml = await outZip.file('Stories/Story_u320.xml')!.async('string');
+
+  assert.ok(story310Xml.includes('<Content>Linotype &amp; Tipo</Content>'));
+  assert.ok(!story310Xml.includes('&amp;amp;'));
+  assert.ok(story320Xml.includes('<Content>InDesign &amp; Ofset</Content>'));
+  assert.ok(!story320Xml.includes('&amp;amp;'));
+});
