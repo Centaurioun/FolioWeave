@@ -336,3 +336,43 @@ test('Whole-Issue Planner allows explicitly unconstrained articles beside persis
   assert.equal(unconstrained?.sectionId, undefined);
   assert.notEqual(result.placements.find((item) => item.articleId === unconstrainedArticle.articleId)?.sectionId, 'saved-section-1');
 });
+
+test('Whole-Issue Planner versioned replan succeeds when expectedVersion matches existingPlanVersion and rejects mismatches', () => {
+  const articles = buildTwentyArticleCorpus();
+  const replanned = planWholeIssue({
+    planId: 'issue-88-replan',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88 (Yeniden Planlandı)',
+    issueNumber: '88',
+    targetPageBudget: 80,
+    articles,
+    existingPlanVersion: 3,
+    expectedVersion: 3,
+  });
+
+  WholeIssuePlanningResultSchema.parse(replanned);
+  assert.equal(replanned.plan.version, 4);
+  assert.equal(replanned.budgetReport.valid, true);
+  assert.equal(
+    replanned.budgetReport.diagnostics.some((d) => d.code === 'STALE_PLAN_VERSION'),
+    false,
+    'Matching expectedVersion === existingPlanVersion must not emit STALE_PLAN_VERSION'
+  );
+
+  assert.throws(
+    () =>
+      planWholeIssue({
+        planId: 'issue-88-replan-stale',
+        projectId: 'proj-karabatak-88',
+        publicationId: 'pub-karabatak',
+        issueTitle: 'Karabatak Sayı 88 (Eski Sürüm)',
+        issueNumber: '88',
+        targetPageBudget: 80,
+        articles,
+        existingPlanVersion: 3,
+        expectedVersion: 2,
+      }),
+    /SURUM_CAKISMASI/
+  );
+});

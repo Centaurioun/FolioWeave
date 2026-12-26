@@ -150,3 +150,15 @@ test('removing optional numeric constraints changes the canonical plan and inval
   assert.notEqual(await digestIssueCompositionProposal(result.plan), beforeDigest);
   assert.throws(() => applyIssuePlanUpdate(result.plan, 1, {}, context), /VERSION_CONFLICT/);
 });
+
+test('applyIssuePlanUpdate rejects forged native-verified status transitions', () => {
+  const existing = makePlan('proposed');
+  assert.throws(
+    () => applyIssuePlanUpdate(existing, 1, { status: 'native-verified' }, context),
+    /FABRICATED_NATIVE_FIT_REJECTED/
+  );
+  // Offline-allowed patch statuses continue to succeed
+  const validated = applyIssuePlanUpdate(existing, 1, { status: 'structurally-validated' }, context);
+  assert.equal(validated.plan.status, 'structurally-validated');
+  assert.equal(validated.plan.nativeLayoutVerified, false);
+});

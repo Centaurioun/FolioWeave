@@ -186,3 +186,94 @@ test('budget scheduling does not resolve persisted constraints by a duplicate di
     lockedStartPage: 5,
   }], [], true), /UNKNOWN_SECTION_MEMBERSHIP/);
 });
+
+test('computePlacementSchedule reports section.endPageMin >= last.endPageMin with interior parity padding and locked page gaps', () => {
+  const baseArticles = buildTwentyArticleCorpus().slice(0, 3);
+  const seeded = planWholeIssue({
+    planId: 'section-end-page-min-seed',
+    projectId: 'proj-1',
+    publicationId: 'pub-1',
+    issueTitle: 'Issue',
+    issueNumber: '1',
+    targetPageBudget: 80,
+    articles: baseArticles,
+  });
+  const basePlacements = seeded.placements.map((placement, idx) => ({
+    ...placement,
+    position: idx + 1,
+    sectionId: 'sec-features',
+    sectionLabel: 'Dosya',
+    sectionRole: 'focus' as const,
+    estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+  }));
+
+  // Interior parity padding: article 1 occupies page 1 (min=1), article 2 requires recto (odd -> page 3, padding=1),
+  // and article 3 has a locked start page at page 8 (locked gap).
+  const schedule = computePlacementSchedule(
+    basePlacements,
+    [
+      {
+        sectionId: 'sec-features',
+        sectionLabel: 'Dosya',
+        sectionRole: 'focus',
+        orderIndex: 0,
+        locked: false,
+        startPageParity: 'any',
+      },
+    ],
+    [
+      {
+        articleId: basePlacements[1]!.articleId,
+        startPageParity: 'recto',
+      },
+      {
+        articleId: basePlacements[2]!.articleId,
+        lockedStartPage: 8,
+      },
+    ]
+  );
+
+  const section = schedule.sections.find((s) => s.sectionId === 'sec-features');
+  assert.ok(section);
+  const second = schedule.scheduledPlacements[1]!;
+  const last = schedule.scheduledPlacements[schedule.scheduledPlacements.length - 1]!;
+  assert.equal(second.parityPaddingBeforeMin, 1);
+  assert.equal(second.startPageMin, 3);
+  assert.equal(last.startPageMin, 8);
+  assert.equal(last.endPageMin, 8);
+  assert.ok(
+    section.endPageMin >= last.endPageMin,
+    `Expected section.endPageMin (${section.endPageMin}) >= last.endPageMin (${last.endPageMin})`
+  );
+  assert.equal(section.endPageMin, 8);
+
+  // Also test interior parity padding alone (without lockedStartPage gap)
+  const parityOnlySchedule = computePlacementSchedule(
+    basePlacements.slice(0, 2),
+    [
+      {
+        sectionId: 'sec-features',
+        sectionLabel: 'Dosya',
+        sectionRole: 'focus',
+        orderIndex: 0,
+        locked: false,
+        startPageParity: 'any',
+      },
+    ],
+    [
+      {
+        articleId: basePlacements[1]!.articleId,
+        startPageParity: 'recto',
+      },
+    ]
+  );
+  const paritySection = parityOnlySchedule.sections[0]!;
+  const parityLast = parityOnlySchedule.scheduledPlacements[1]!;
+  assert.equal(parityLast.parityPaddingBeforeMin, 1);
+  assert.equal(parityLast.endPageMin, 3);
+  assert.ok(
+    paritySection.endPageMin >= parityLast.endPageMin,
+    `Expected paritySection.endPageMin (${paritySection.endPageMin}) >= parityLast.endPageMin (${parityLast.endPageMin})`
+  );
+  assert.equal(paritySection.endPageMin, 3);
+});

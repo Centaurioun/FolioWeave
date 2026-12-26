@@ -198,3 +198,36 @@ test('issue-plan POST rejects article identities belonging to another project', 
   assert.equal(response.response.status, 422);
   assert.match(String(response.json.error), /BILINMEYEN_MAKALE_REFERANSI/);
 });
+
+test('issue-plan PATCH rejects forged native-verified status with HTTP 400 without mutating the saved plan', async (t) => {
+  const { baseUrl, project, repository } = await makeContext(t);
+  const created = await request(baseUrl, 'POST', '/api/issue-plans', {
+    projectId: project.projectId,
+    planId: 'forged-native-verified-plan',
+    targetPageBudget: 32,
+    articles: [],
+    sectionConstraints: [],
+  });
+  assert.equal(created.response.status, 201, JSON.stringify(created.json));
+
+  const before = repository.getIssuePlan('forged-native-verified-plan')!;
+  const forged = await request(baseUrl, 'PATCH', '/api/issue-plans/forged-native-verified-plan', {
+    expectedVersion: before.version,
+    status: 'native-verified',
+  });
+  assert.equal(forged.response.status, 400);
+  assert.equal(forged.json.error, 'INVALID_ISSUE_PLAN_PATCH');
+
+  const after = repository.getIssuePlan('forged-native-verified-plan')!;
+  assert.equal(after.version, before.version);
+  assert.equal(after.status, before.status);
+  assert.equal(after.nativeLayoutVerified, false);
+
+  const allowed = await request(baseUrl, 'PATCH', '/api/issue-plans/forged-native-verified-plan', {
+    expectedVersion: before.version,
+    status: 'structurally-validated',
+  });
+  assert.equal(allowed.response.status, 200, JSON.stringify(allowed.json));
+  assert.equal(allowed.json.plan.status, 'structurally-validated');
+  assert.equal(allowed.json.plan.nativeLayoutVerified, false);
+});

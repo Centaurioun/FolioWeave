@@ -588,7 +588,6 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     inspectedIdmlByFileId: input.inspectedIdmlByFileId,
     designDnaProvider: designDna,
     targetDesignEraId: targetEraId,
-    expectedVersion: input.expectedVersion,
     humanApprovalGranted: input.humanApprovalGranted,
   });
 
