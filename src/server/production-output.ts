@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import {
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  normalizeUploadedFileProofKind,
   StructuredArticle,
   StructuredArticleSchema,
   UploadedFileRecord,
@@ -200,6 +201,7 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     previewMode: 'approximate-structural-idml',
     nativeLayoutVerified: false,
   };
+  const normalizedSourceLayoutProofKind = normalizeUploadedFileProofKind(input.layoutFile.proofKind);
   const manifest = {
     format: 'folioweave-issue-production-bundle',
     formatVersion: 1,
@@ -209,7 +211,8 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     issuePlan: plan,
     sourceLayout: {
       path: 'sources/layout.idml', fileId: input.layoutFile.fileId, fileName: input.layoutFile.originalName,
-      sha256: input.layoutFile.sha256, sizeBytes: input.layoutFile.sizeBytes, proofKind: input.layoutFile.proofKind,
+      sha256: input.layoutFile.sha256, sizeBytes: input.layoutFile.sizeBytes,
+      proofKind: normalizedSourceLayoutProofKind === 'none' ? 'approximate-structural-idml' : normalizedSourceLayoutProofKind,
     },
     articleLedgers,
     placements,

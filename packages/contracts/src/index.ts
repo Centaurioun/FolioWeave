@@ -1894,6 +1894,61 @@ export function safeParseNativeInspectionEnvelope(
 // 7. PROJECT & FILE METADATA CONTRACTS
 // ---------------------------------------------------------------------------
 
+export const CanonicalProofKindSchema = z.enum([
+  'approximate-structural-idml',
+  'source-proof-pdf',
+  'native-produced-unreviewed',
+  'native-app-verified',
+]);
+
+export type CanonicalProofKind = z.infer<typeof CanonicalProofKindSchema>;
+
+export const LegacyUploadedFileProofKindSchema = z.literal('approximate-idml-preview');
+export type LegacyUploadedFileProofKind = z.infer<typeof LegacyUploadedFileProofKindSchema>;
+
+export const UploadedFileCanonicalProofKindSchema = CanonicalProofKindSchema.extract([
+  'source-proof-pdf',
+  'approximate-structural-idml',
+]);
+export type UploadedFileCanonicalProofKind = z.infer<typeof UploadedFileCanonicalProofKindSchema>;
+
+export const UploadedFileProofKindInputSchema = z.union([
+  UploadedFileCanonicalProofKindSchema,
+  z.literal('none'),
+  LegacyUploadedFileProofKindSchema,
+]);
+export type UploadedFileProofKindInput = z.infer<typeof UploadedFileProofKindInputSchema>;
+
+export type UploadedFileProofKind = UploadedFileCanonicalProofKind | 'none';
+
+export function normalizeProofKind(
+  value:
+    | CanonicalProofKind
+    | LegacyUploadedFileProofKind
+    | 'source-proof'
+    | 'structural-approximation',
+): CanonicalProofKind {
+  if (value === 'approximate-idml-preview' || value === 'structural-approximation') {
+    return 'approximate-structural-idml';
+  }
+  if (value === 'source-proof') {
+    return 'source-proof-pdf';
+  }
+  return value;
+}
+
+export function normalizeUploadedFileProofKind(
+  value: UploadedFileProofKindInput | 'source-proof' | 'structural-approximation',
+): UploadedFileProofKind {
+  if (value === 'none') return 'none';
+  if (value === 'source-proof' || value === 'source-proof-pdf') return 'source-proof-pdf';
+  return 'approximate-structural-idml';
+}
+
+export const UploadedFileProofKindSchema = UploadedFileProofKindInputSchema.transform((value) =>
+  normalizeUploadedFileProofKind(value),
+);
+
 export const UploadedFileRecordSchema = z.object({
   fileId: z.string().min(1),
   projectId: z.string().min(1),
@@ -1905,12 +1960,13 @@ export const UploadedFileRecordSchema = z.object({
   sha256: z.string().min(1),
   uploadedAt: z.string(),
   status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']),
-  proofKind: z.enum(['source-proof-pdf', 'approximate-idml-preview', 'none']),
+  proofKind: UploadedFileProofKindSchema,
   statusMessage: z.string().optional(),
   isSampleData: z.boolean(),
 });
 
-export type UploadedFileRecord = z.infer<typeof UploadedFileRecordSchema>;
+export type UploadedFileRecord = z.input<typeof UploadedFileRecordSchema>;
+export type NormalizedUploadedFileRecord = z.output<typeof UploadedFileRecordSchema>;
 
 export const ProjectRecordSchema = z.object({
   projectId: z.string().min(1),
@@ -2605,9 +2661,7 @@ export type ArticleClassificationReport = z.infer<typeof ArticleClassificationRe
  */
 export const PageFitEvidenceClassificationSchema = z.enum([
   'heuristic-unmeasured',
-  'approximate-structural-idml',
-  'source-proof-pdf',
-  'native-app-verified',
+  ...CanonicalProofKindSchema.options,
 ]);
 export type PageFitEvidenceClassification = z.infer<typeof PageFitEvidenceClassificationSchema>;
 

@@ -36,6 +36,9 @@ test('issue output packages source bytes unchanged with ordered article ledgers 
     sourceDocxBytesByFileId: new Map([['docx-1', docxBytes]]),
   });
   const zip = await JSZip.loadAsync(output.bytes);
+  const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+  assert.equal(manifest.proofKind, 'approximate-structural-idml');
+  assert.equal(manifest.sourceLayout.proofKind, 'approximate-structural-idml');
   assert.deepEqual(await zip.file('sources/layout.idml')!.async('nodebuffer'), layoutBytes);
   const key = crypto.createHash('sha256').update('article-1').digest('hex').slice(0, 20);
   assert.deepEqual(await zip.file(`sources/article-${key}.docx`)!.async('nodebuffer'), docxBytes);
