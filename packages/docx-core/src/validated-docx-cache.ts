@@ -5,6 +5,7 @@ import {
   buildArchiveCacheKey,
   buildSecurityLimitKey,
   computeSha256Hex,
+  createImmutableMap,
   deepFreeze,
   loadAndValidateZipArchive,
   type BoundedLruCacheStats,
@@ -82,8 +83,10 @@ export async function getOrLoadValidatedDocx(
     cache?: BoundedLruByteCache<ValidatedDocxArchiveSnapshot>;
   }
 ): Promise<Readonly<ValidatedDocxArchiveSnapshot>> {
+  // Copy caller input up front so mutating the original Buffer cannot poison validation or cache state.
+  const isolatedInput = Buffer.from(buffer);
   const cache = options?.cache ?? sharedValidatedDocxCache;
-  const sha256 = computeSha256Hex(buffer);
+  const sha256 = computeSha256Hex(isolatedInput);
   const limitsKey = buildSecurityLimitKey(limits);
   const cacheKey = buildArchiveCacheKey(sha256, limits);
 
@@ -92,7 +95,7 @@ export async function getOrLoadValidatedDocx(
     return cached;
   }
 
-  const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
+  const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(isolatedInput, limits);
   if (!entries.has('word/document.xml')) {
     throw new Error(options?.missingDocumentError ?? 'Invalid DOCX: word/document.xml is missing.');
   }
@@ -105,15 +108,40 @@ export async function getOrLoadValidatedDocx(
   }
 
   const docXml = entries.get('word/document.xml')!.buffer.toString('utf8');
-  const documentAst = docxOrderedParser.parse(docXml) as DocxOrderedXmlNode[];
+  const documentAst = deepFreeze(docxOrderedParser.parse(docXml) as DocxOrderedXmlNode[]);
+
+  // Store isolated entry copies internally and return fresh Buffer copies on every read so
+  // mutating any returned entry.buffer or casting entries to Map cannot poison the cache.
+  const isolatedEntries: Array<[string, Readonly<ValidatedZipEntry>]> = [];
+  for (const [name, entry] of entries.entries()) {
+    isolatedEntries.push([
+      name,
+      Object.freeze({
+        path: entry.path,
+        compressedBytes: entry.compressedBytes,
+        uncompressedBytes: entry.uncompressedBytes,
+        compressionRatio: entry.compressionRatio,
+        buffer: Buffer.from(entry.buffer),
+      }),
+    ]);
+  }
+  const immutableEntries = createImmutableMap(isolatedEntries, (entry) =>
+    Object.freeze({
+      path: entry.path,
+      compressedBytes: entry.compressedBytes,
+      uncompressedBytes: entry.uncompressedBytes,
+      compressionRatio: entry.compressionRatio,
+      buffer: Buffer.from(entry.buffer),
+    })
+  );
 
   // Estimate memory footprint: uncompressed entries + parsed AST overhead
   const estimatedBytes = totalUncompressedBytes * 2 + docXml.length * 4 + 4096;
 
-  const snapshot = deepFreeze<ValidatedDocxArchiveSnapshot>({
+  const snapshot: Readonly<ValidatedDocxArchiveSnapshot> = Object.freeze({
     sha256,
     limitsKey,
-    entries,
+    entries: immutableEntries,
     documentAst,
     totalUncompressedBytes,
     estimatedBytes,

@@ -4,6 +4,24 @@ import type { ZipSecurityLimits } from './index.ts';
 export const DETERMINISTIC_ZIP_DOS_TIME = 0x0000; // 00:00:00
 export const DETERMINISTIC_ZIP_DOS_DATE = ((2000 - 1980) << 9) | (1 << 5) | 1; // 2000-01-01 = 0x2821
 
+/**
+ * Explicit ZIP-format compatibility limits for this opt-in streaming reader/writer.
+ * Synthetic FolioWeave fixtures do NOT establish compatibility with Adobe InDesign-produced
+ * IDML archives or broad third-party DOCX archives.
+ */
+export const STREAMING_ZIP_COMPATIBILITY_LIMITS = Object.freeze({
+  supportedCompressionMethods: Object.freeze([0, 8] as const), // STORE (0) and DEFLATE (8) only
+  singleDiskOnly: true,
+  zip64Supported: false,
+  encryptedEntriesSupported: false,
+  utf8EntryPathsAssumed: true,
+  legacyCp437FilenameDecodingSupported: false,
+  dataDescriptorWithoutCentralDirectorySupported: false,
+  indesignProducedIdmlVerified: false,
+  broadDocxArchivesVerified: false,
+  validationScope: 'synthetic-folioweave-fixtures-only' as const,
+});
+
 export interface RawZipEntry {
   path: string;
   compressionMethod: number;
@@ -13,7 +31,7 @@ export interface RawZipEntry {
   uncompressedSize: number;
   localHeaderOffset: number;
   dataOffset: number;
-  /** Zero-copy view into the source archive buffer covering the raw compressed payload. */
+  /** Isolated copy of the raw compressed payload so caller input mutation cannot corrupt this entry. */
   compressedData: Buffer;
 }
 
@@ -218,6 +236,12 @@ export function parseRawZipArchive(
     // Skip explicit directory entries (consistent with loadAndValidateZipArchive)
     if (rawEntryName.endsWith('/')) continue;
 
+    if ((generalPurposeBitFlag & 0x0001) !== 0) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" şifreli ZIP girdileri desteklenmiyor.`
+      );
+    }
+
     if (compressionMethod !== 0 && compressionMethod !== 8) {
       throw new Error(
         `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" desteklenmeyen sıkıştırma yöntemi kullanıyor (${compressionMethod}).`
@@ -246,7 +270,8 @@ export function parseRawZipArchive(
       );
     }
 
-    const compressedData = buffer.subarray(dataOffset, dataOffset + compressedSize);
+    // Copy the compressed slice so mutating the caller's input Buffer cannot corrupt this entry.
+    const compressedData = Buffer.from(buffer.subarray(dataOffset, dataOffset + compressedSize));
     entryOrder.push(rawEntryName);
     entries.set(rawEntryName, {
       path: rawEntryName,

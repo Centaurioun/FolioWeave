@@ -10,14 +10,16 @@ import {
   type IdmlParseOptions,
 } from '../../packages/idml-core/src/index.ts';
 import {
-  buildDocxContentLedger,
   getOrLoadValidatedDocx,
   resolveDocxSecurityLimits,
   sharedValidatedDocxCache,
-  type ContentLedgerOptions,
-  type DocxContentLedger,
   type ValidatedDocxArchiveSnapshot,
 } from '../../packages/docx-core/src/index.ts';
+import {
+  buildDocxContentLedgerFromEntries,
+  type ContentLedgerOptions,
+  type DocxContentLedger,
+} from '../../packages/docx-core/src/content-ledger.ts';
 
 export interface ParsedArchiveCacheOptions {
   /** Max total cached bytes for IDML snapshots (default 64 MiB). */
@@ -104,8 +106,9 @@ export class ParsedArchiveCache {
     buffer: Buffer,
     options: ContentLedgerOptions = {}
   ): Promise<Readonly<DocxContentLedger>> {
+    const isolatedInput = Buffer.from(buffer);
     const limits = resolveDocxSecurityLimits(options);
-    const sha256 = computeSha256Hex(buffer);
+    const sha256 = computeSha256Hex(isolatedInput);
     const qualifier = [
       options.articleId ?? '',
       options.sourceFileId ?? '',
@@ -118,11 +121,16 @@ export class ParsedArchiveCache {
       return cached;
     }
 
-    const validatedDocx = await this.getOrLoadDocxArchive(buffer, options);
-    const ledger = await buildDocxContentLedger(buffer, {
-      ...options,
-      validatedDocx,
-    });
+    const validatedDocx = await this.getOrLoadDocxArchive(isolatedInput, options);
+    const ledger = buildDocxContentLedgerFromEntries(
+      {
+        entries: validatedDocx.entries,
+        sourceBytesSha256: validatedDocx.sha256,
+        byteLength: isolatedInput.length,
+        parsedDocumentXml: validatedDocx.documentAst,
+      },
+      options
+    );
     const frozen = deepFreeze(ledger);
     const estimatedBytes = Buffer.byteLength(JSON.stringify(ledger), 'utf8') + 2048;
     this.docxLedgerCache.set(cacheKey, frozen, estimatedBytes);

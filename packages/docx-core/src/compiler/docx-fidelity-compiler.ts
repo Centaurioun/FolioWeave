@@ -1,7 +1,11 @@
 import crypto from 'node:crypto';
-import { XMLBuilder } from 'fast-xml-parser';
-import { buildDocxContentLedger, DocxContentLedger } from '../content-ledger.ts';
-import { getOrLoadValidatedDocx, resolveDocxSecurityLimits } from '../validated-docx-cache.ts';
+import { XMLParser, XMLBuilder } from 'fast-xml-parser';
+import {
+  assertXmlSafeNoEntities,
+  loadAndValidateZipArchive,
+  ZipSecurityLimits,
+} from '../../../idml-core/src/index.ts';
+import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -61,27 +65,40 @@ export async function compileDocxFidelity(
   options: DocxFidelityCompilerOptions = {},
 ): Promise<DocxFidelityCompilationResult> {
   const initialHash = digest(docxBuffer);
-  const limits = resolveDocxSecurityLimits(options);
 
-  // 1. Load & validate DOCX once via the content-addressed cache (ZIP bounds + XML/RELS entity safety + AST)
-  const validatedDocx = await getOrLoadValidatedDocx(docxBuffer, limits, {
-    missingDocumentError: 'GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.',
+  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
+  const limits: ZipSecurityLimits = {
+    archiveLabel: 'DOCX',
+    maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
+    maxUncompressedBytes: maxUncompressed,
+    maxSingleEntryUncompressedBytes:
+      options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
+    maxEntries: options.maxEntries ?? 1000,
+    maxCompressionRatio: options.maxCompressionRatio ?? 120,
+  };
+
+  // 1. Unpack ZIP and validate security invariants
+  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
+  if (!entries.has('word/document.xml')) {
+    throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
+  }
+
+  for (const [name, entry] of entries) {
+    if (name.endsWith('.xml') || name.endsWith('.rels')) {
+      assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+    }
+  }
+
+  // 2. Parse word/document.xml once and share validated entries + AST with the content ledger
+  const docXml = entries.get('word/document.xml')!.buffer.toString('utf8');
+  const xmlParser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+    preserveOrder: true,
+    processEntities: false,
+    trimValues: false,
+    parseTagValue: false,
   });
-
-  // 2. Build base content ledger reusing the already-validated entries and parsed AST
-  const ledger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
-    articleId: options.articleId,
-    sourceFileId: options.sourceFileId,
-    fileName: options.fileName,
-    maxCompressedBytes: options.maxCompressedBytes,
-    maxUncompressedBytes: options.maxUncompressedBytes,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes,
-    maxEntries: options.maxEntries,
-    maxCompressionRatio: options.maxCompressionRatio,
-    validatedDocx,
-  });
-
-  // 3. Reuse the cached word/document.xml AST to extract table XML nodes in exact body child order
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
@@ -89,7 +106,24 @@ export async function compileDocxFidelity(
     processEntities: false,
   });
 
-  const parsedDoc = validatedDocx.documentAst as XmlNode[];
+  const parsedDoc = xmlParser.parse(docXml) as XmlNode[];
+
+  // 3. Build base content ledger (PR #20 + PR #39) from pre-validated entries and AST
+  const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
+    {
+      entries,
+      sourceBytesSha256: initialHash,
+      byteLength: docxBuffer.length,
+      parsedDocumentXml: parsedDoc,
+    },
+    {
+      articleId: options.articleId,
+      sourceFileId: options.sourceFileId,
+      fileName: options.fileName,
+    },
+  );
+
+  // Extract table XML nodes in exact body child order from the same parsed AST
   let bodyNode: XmlNode | undefined;
   for (const root of parsedDoc) {
     for (const child of children(root)) {

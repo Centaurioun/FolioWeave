@@ -154,8 +154,99 @@ export function buildArchiveCacheKey(
 }
 
 /**
- * Recursively freezes plain objects, arrays, Maps, and Sets while skipping
- * typed arrays / Buffers (which Node.js does not allow Object.freeze on).
+ * Creates a runtime-immutable ReadonlyMap facade backed by a private Map copy.
+ * Unlike `Object.freeze(new Map())` (which still allows `.set()`/`.delete()`/`.clear()`
+ * because JS Map data lives in internal slots), the returned object does not expose
+ * any mutator methods and optionally transforms/clones values on every read.
+ */
+export function createImmutableMap<K, V>(
+  entries: Iterable<readonly [K, V]>,
+  cloneValue?: (value: V) => V
+): ReadonlyMap<K, V> {
+  const inner = new Map<K, V>();
+  for (const [k, v] of entries) {
+    inner.set(k, v);
+  }
+  const readValue = (v: V): V => (cloneValue ? cloneValue(v) : v);
+
+  const facade: ReadonlyMap<K, V> = {
+    get size(): number {
+      return inner.size;
+    },
+    get(key: K): V | undefined {
+      if (!inner.has(key)) return undefined;
+      return readValue(inner.get(key)!);
+    },
+    has(key: K): boolean {
+      return inner.has(key);
+    },
+    keys(): MapIterator<K> {
+      return inner.keys();
+    },
+    *values(): MapIterator<V> {
+      for (const v of inner.values()) {
+        yield readValue(v);
+      }
+    },
+    *entries(): MapIterator<[K, V]> {
+      for (const [k, v] of inner.entries()) {
+        yield [k, readValue(v)];
+      }
+    },
+    forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void {
+      for (const [k, v] of inner.entries()) {
+        callbackfn.call(thisArg, readValue(v), k, facade);
+      }
+    },
+    [Symbol.iterator](): MapIterator<[K, V]> {
+      return facade.entries();
+    },
+  };
+
+  return Object.freeze(facade);
+}
+
+/**
+ * Creates a runtime-immutable ReadonlySet facade backed by a private Set copy.
+ * Unlike `Object.freeze(new Set())` (which still allows `.add()`/`.delete()`/`.clear()`),
+ * the returned object exposes no mutator methods.
+ */
+export function createImmutableSet<T>(values: Iterable<T>): ReadonlySet<T> {
+  const inner = new Set<T>(values);
+
+  const facade: ReadonlySet<T> = {
+    get size(): number {
+      return inner.size;
+    },
+    has(value: T): boolean {
+      return inner.has(value);
+    },
+    keys(): SetIterator<T> {
+      return inner.keys();
+    },
+    values(): SetIterator<T> {
+      return inner.values();
+    },
+    entries(): SetIterator<[T, T]> {
+      return inner.entries();
+    },
+    forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown): void {
+      for (const v of inner.values()) {
+        callbackfn.call(thisArg, v, v, facade);
+      }
+    },
+    [Symbol.iterator](): SetIterator<T> {
+      return inner.values();
+    },
+  };
+
+  return Object.freeze(facade);
+}
+
+/**
+ * Recursively freezes plain objects and arrays while skipping typed arrays / Buffers
+ * (which Node.js does not allow Object.freeze on). Note: callers must wrap Maps/Sets
+ * with `createImmutableMap` / `createImmutableSet` for runtime immutability.
  */
 export function deepFreeze<T>(value: T, seen = new WeakSet<object>()): Readonly<T> {
   if (value === null || typeof value !== 'object') return value;

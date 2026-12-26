@@ -510,7 +510,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     composition: { compositionId: string; derivativeSha256: string; producerBinding: { profileRef: typeof OVERFLOW_SAFE_V1_PROFILE_REF; sourceTextHash: string; frameAssignmentsHash: string; typographyHash: string; overflowLayoutSha256: string; totalPagesUsed: number; totalFramesUsed: number; paragraphCount: number; characterCount: number } };
     idmlDownloadUrl: string;
   };
-  assert.equal(body.composition.derivativeSha256, 'c773700355a5c8130d6c26c6489f9859ad67224edb118b6d5dd0a9ad09176654');
+  assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
   assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
   assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');

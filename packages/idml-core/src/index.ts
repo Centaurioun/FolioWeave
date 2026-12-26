@@ -23,25 +23,8 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
-import {
-  buildArchiveCacheKey,
-  buildSecurityLimitKey,
-  computeSha256Hex,
-  deepFreeze,
-  sharedIdmlSnapshotCache,
-  type BoundedLruByteCache,
-  type CachedIdmlSnapshot,
-  type CachedRawZipEntryMeta,
-} from './archive-cache.ts';
-import {
-  parseRawZipArchive,
-  readRawZipEntryDecompressed,
-  type ParsedRawZipArchive,
-} from './streaming-zip.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
-export * from './streaming-zip.ts';
-export * from './archive-cache.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -69,6 +52,27 @@ export interface ValidatedZipEntry {
   uncompressedBytes: number;
   compressionRatio: number;
   buffer: Buffer;
+}
+
+export interface ValidatedArchiveSession {
+  readonly sha256: string;
+  readonly totalUncompressedBytes: number;
+  readonly entries: ReadonlyMap<string, ValidatedZipEntry>;
+  readonly report: IdmlInspectionReport;
+  readonly storiesById: ReadonlyMap<string, readonly IdmlStoryRecord[]>;
+  readonly storyIdByPath: ReadonlyMap<string, string>;
+  readonly paragraphStyleIds: ReadonlySet<string>;
+  readonly characterStyleIds: ReadonlySet<string>;
+  readonly objectStyleIds: ReadonlySet<string>;
+  readonly tableStyleIds: ReadonlySet<string>;
+  readonly spreadsById: ReadonlyMap<string, IdmlSpreadRecord>;
+  readonly textFramesById: ReadonlyMap<string, IdmlTextFrameRecord>;
+  readonly pagesById: ReadonlyMap<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >;
+  readonly spreadPageTransforms: ReadonlyMap<string, string>;
+  readonly duplicateSpreadPageIds: ReadonlySet<string>;
 }
 
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
@@ -647,36 +651,24 @@ function collectFramesRecursively(
   return acc;
 }
 
-export function resolveIdmlSecurityLimits(options: Partial<IdmlParseOptions> = {}): ZipSecurityLimits {
-  const maxUncompressedBytes = options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES;
-  return {
+export async function inspectIdmlArchiveSession(
+  buffer: Buffer,
+  options: IdmlParseOptions
+): Promise<ValidatedArchiveSession> {
+  const limits: ZipSecurityLimits = {
     archiveLabel: 'IDML',
     maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
-    maxUncompressedBytes,
+    maxUncompressedBytes: options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES,
     maxSingleEntryUncompressedBytes:
       options.maxSingleEntryUncompressedBytes ??
-      Math.min(maxUncompressedBytes, DEFAULT_MAX_SINGLE_ENTRY_BYTES),
+      Math.min(options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES, DEFAULT_MAX_SINGLE_ENTRY_BYTES),
     maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
     maxCompressionRatio: options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
   };
-}
 
-interface InternalIdmlInspectionOutput {
-  report: IdmlInspectionReport;
-  pageTransformsById: Map<string, string>;
-  duplicatePageIds: Set<string>;
-}
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
 
-/**
- * Inspects already-validated IDML archive entries (ZIP bounds already enforced).
- * Verifies all `.xml` and `.rels` entries with `assertXmlSafeNoEntities` before parsing.
- */
-export function inspectValidatedIdmlEntries(
-  entries: ReadonlyMap<string, ValidatedZipEntry>,
-  totalUncompressedBytes: number,
-  sha256: string,
-  options: Pick<IdmlParseOptions, 'fileId' | 'fileName' | 'isSampleData'>
-): InternalIdmlInspectionOutput {
   const zipManifest: ZipManifestEntry[] = [];
   const rawFiles = new Map<string, string>();
 
@@ -792,6 +784,8 @@ export function inspectValidatedIdmlEntries(
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
+  const spreadPageTransforms = new Map<string, string>();
+  const duplicateSpreadPageIds = new Set<string>();
 
   const docStoryToFramesMap = new Map<string, Set<string>>();
   const docStoryToSpreadsMap = new Map<string, Set<string>>();
@@ -799,8 +793,6 @@ export function inspectValidatedIdmlEntries(
   const masterStoryToFramesMap = new Map<string, Set<string>>();
   const masterStoryToSpreadsMap = new Map<string, Set<string>>();
   let nestedGroupFramesCount = 0;
-  const pageTransformsById = new Map<string, string>();
-  const duplicatePageIds = new Set<string>();
 
   const spreadEntries = zipManifest.filter(
     (e) => e.category === 'spread' || e.category === 'master-spread'
@@ -826,15 +818,19 @@ export function inspectValidatedIdmlEntries(
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
     const pageNodes = toArray(spreadNode.Page);
-    if (spreadType === 'document-spread') {
+    if (
+      spreadType === 'document-spread' &&
+      entry.path.endsWith('.xml') &&
+      parsed['idPkg:Spread']?.Spread
+    ) {
       for (const p of pageNodes) {
         const pageId = p?.['@_Self'];
         const pageTransform = p?.['@_ItemTransform'];
         if (typeof pageId === 'string' && typeof pageTransform === 'string') {
-          if (pageTransformsById.has(pageId)) {
-            duplicatePageIds.add(pageId);
+          if (spreadPageTransforms.has(pageId)) {
+            duplicateSpreadPageIds.add(pageId);
           } else {
-            pageTransformsById.set(pageId, pageTransform);
+            spreadPageTransforms.set(pageId, pageTransform);
           }
         }
       }
@@ -1596,26 +1592,146 @@ export function inspectValidatedIdmlEntries(
     isSampleData: Boolean(options.isSampleData),
   };
 
-  return {
-    report: IdmlInspectionReportSchema.parse(report),
-    pageTransformsById,
-    duplicatePageIds,
-  };
+  const validatedReport = IdmlInspectionReportSchema.parse(report);
+
+  const storiesById = new Map<string, IdmlStoryRecord[]>();
+  const storyIdByPath = new Map<string, string>();
+  for (const story of validatedReport.stories) {
+    const bucket = storiesById.get(story.storyId);
+    if (bucket) {
+      bucket.push(story);
+    } else {
+      storiesById.set(story.storyId, [story]);
+    }
+    storyIdByPath.set(story.filePath, story.storyId);
+  }
+
+  const paragraphStyleIds = new Set<string>();
+  const characterStyleIds = new Set<string>();
+  const objectStyleIds = new Set<string>();
+  const tableStyleIds = new Set<string>();
+  for (const style of validatedReport.styles) {
+    if (style.kind === 'paragraph') paragraphStyleIds.add(style.styleId);
+    else if (style.kind === 'character') characterStyleIds.add(style.styleId);
+    else if (style.kind === 'object') objectStyleIds.add(style.styleId);
+    else if (style.kind === 'table') tableStyleIds.add(style.styleId);
+  }
+
+  const spreadsById = new Map<string, IdmlSpreadRecord>();
+  const pagesById = new Map<
+    string,
+    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
+  >();
+  for (const spread of validatedReport.spreads) {
+    spreadsById.set(spread.spreadId, spread);
+    for (const page of spread.pages) {
+      pagesById.set(page.pageId, Object.freeze({ page, spreadId: spread.spreadId }));
+    }
+  }
+
+  const textFramesById = new Map<string, IdmlTextFrameRecord>();
+  for (const frame of validatedReport.textFrames) {
+    textFramesById.set(frame.frameId, frame);
+  }
+
+  return Object.freeze({
+    sha256,
+    totalUncompressedBytes,
+    entries,
+    report: validatedReport,
+    storiesById,
+    storyIdByPath,
+    paragraphStyleIds,
+    characterStyleIds,
+    objectStyleIds,
+    tableStyleIds,
+    spreadsById,
+    textFramesById,
+    pagesById,
+    spreadPageTransforms,
+    duplicateSpreadPageIds,
+  });
 }
 
+export async function inspectIdmlBuffer(
+  buffer: Buffer,
+  options: IdmlParseOptions
+): Promise<IdmlInspectionReport> {
+  const session = await inspectIdmlArchiveSession(buffer, options);
+  return session.report;
+}
+
+import {
+  BoundedLruByteCache,
+  buildArchiveCacheKey,
+  buildSecurityLimitKey,
+  computeSha256Hex,
+  createImmutableMap,
+  createImmutableSet,
+  deepFreeze,
+  sharedIdmlSnapshotCache,
+  type CachedIdmlSnapshot,
+  type CachedRawZipEntryMeta,
+} from './archive-cache.ts';
+import { parseRawZipArchive } from './streaming-zip.ts';
+
+export {
+  BoundedLruByteCache,
+  buildArchiveCacheKey,
+  buildSecurityLimitKey,
+  clearSharedIdmlSnapshotCache,
+  computeSha256Hex,
+  createImmutableMap,
+  createImmutableSet,
+  deepFreeze,
+  DEFAULT_IDML_CACHE_MAX_BYTES,
+  DEFAULT_IDML_CACHE_MAX_ENTRIES,
+  getSharedIdmlSnapshotCacheStats,
+  sharedIdmlSnapshotCache,
+  type BoundedLruCacheOptions,
+  type BoundedLruCacheStats,
+  type CachedIdmlSnapshot,
+  type CachedRawZipEntryMeta,
+} from './archive-cache.ts';
+
+export {
+  computeCrc32,
+  DETERMINISTIC_ZIP_DOS_DATE,
+  DETERMINISTIC_ZIP_DOS_TIME,
+  parseRawZipArchive,
+  readRawZipEntryDecompressed,
+  STREAMING_ZIP_COMPATIBILITY_LIMITS,
+  writeDeterministicZip,
+  type ParsedRawZipArchive,
+  type RawZipEntry,
+  type ZipWriteEntry,
+} from './streaming-zip.ts';
+
 /**
- * Loads, validates, inspects, and caches an immutable IDML snapshot keyed by
- * full SHA-256 digest and ZipSecurityLimits. Security validation (raw central
- * directory bounds, zip-bomb ratios, Zip-Slip paths, CRC32, and XML/RELS entity
- * checks) always executes before any entry is inserted into the cache.
+ * Opt-in content-addressed IDML inspection snapshot backed by a bounded LRU cache.
+ * Delegates validation and indexing to `inspectIdmlArchiveSession` on cache miss,
+ * copies the caller's input buffer up front, and encapsulates all Maps/Sets behind
+ * runtime-immutable facades so neither caller input mutation nor returned-value
+ * mutation can poison a later cache read.
  */
 export async function getOrInspectIdmlSnapshot(
   buffer: Buffer,
   options: IdmlParseOptions,
   cache: BoundedLruByteCache<CachedIdmlSnapshot> = sharedIdmlSnapshotCache
 ): Promise<Readonly<CachedIdmlSnapshot>> {
-  const limits = resolveIdmlSecurityLimits(options);
-  const sha256 = computeSha256Hex(buffer);
+  // Copy caller input up front so mutating the original Buffer cannot race or poison cache state.
+  const isolatedInput = Buffer.from(buffer);
+  const limits: ZipSecurityLimits = {
+    archiveLabel: 'IDML',
+    maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
+    maxUncompressedBytes: options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    maxSingleEntryUncompressedBytes:
+      options.maxSingleEntryUncompressedBytes ?? DEFAULT_MAX_SINGLE_ENTRY_BYTES,
+    maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
+    maxCompressionRatio: options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
+  };
+
+  const sha256 = computeSha256Hex(isolatedInput);
   const limitsKey = buildSecurityLimitKey(limits);
   const cacheKey = buildArchiveCacheKey(sha256, limits);
 
@@ -1624,127 +1740,79 @@ export async function getOrInspectIdmlSnapshot(
     return cached;
   }
 
-  const rawZip: ParsedRawZipArchive = parseRawZipArchive(buffer, limits);
-  const entries = new Map<string, ValidatedZipEntry>();
-  const rawEntryMeta = new Map<string, CachedRawZipEntryMeta>();
-  let totalUncompressedBytes = 0;
+  const session = await inspectIdmlArchiveSession(isolatedInput, options);
+  const rawArchive = parseRawZipArchive(isolatedInput, limits);
 
-  for (const entryPath of rawZip.entryOrder) {
-    const rawEntry = rawZip.entries.get(entryPath)!;
-    const decompressed = await readRawZipEntryDecompressed(rawEntry, limits, totalUncompressedBytes);
-    const uncompressedBytes = decompressed.byteLength;
-    const compressedBytes =
-      rawEntry.compressedSize > 0
-        ? rawEntry.compressedSize
-        : Math.max(1, Math.min(uncompressedBytes, buffer.byteLength));
-    const ratio = uncompressedBytes / Math.max(1, compressedBytes);
+  const frozenReport = deepFreeze(structuredClone(session.report));
 
-    if (uncompressedBytes > 65536 && ratio > limits.maxCompressionRatio) {
-      throw new Error(
-        `ZIP_BOMBASI_TESPITI: "${entryPath}" girdisi aşırı sıkıştırma oranına sahip (${ratio.toFixed(1)}:1).`
-      );
+  const storiesByIdEntries: Array<[string, Readonly<IdmlStoryRecord>]> = [];
+  const storyCountsByIdEntries: Array<[string, number]> = [];
+  const storyByPathEntries: Array<[string, Readonly<IdmlStoryRecord>]> = [];
+  const storyCounts = new Map<string, number>();
+  for (const story of frozenReport.stories) {
+    const count = (storyCounts.get(story.storyId) ?? 0) + 1;
+    storyCounts.set(story.storyId, count);
+    if (count === 1) {
+      storiesByIdEntries.push([story.storyId, story]);
     }
-
-    totalUncompressedBytes += uncompressedBytes;
-    if (totalUncompressedBytes > limits.maxUncompressedBytes) {
-      throw new Error(
-        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${totalUncompressedBytes} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
-      );
-    }
-
-    entries.set(entryPath, {
-      path: entryPath,
-      compressedBytes,
-      uncompressedBytes,
-      compressionRatio: Number(ratio.toFixed(2)),
-      buffer: decompressed,
-    });
-    rawEntryMeta.set(entryPath, {
-      path: entryPath,
-      compressionMethod: rawEntry.compressionMethod,
-      crc32: rawEntry.crc32,
-      compressedSize: rawEntry.compressedSize,
-      uncompressedSize: uncompressedBytes,
-      localHeaderOffset: rawEntry.localHeaderOffset,
-      dataOffset: rawEntry.dataOffset,
-      uncompressedSha256: computeSha256Hex(decompressed),
-    });
+    storyByPathEntries.push([story.filePath, story]);
+  }
+  for (const [storyId, count] of storyCounts.entries()) {
+    storyCountsByIdEntries.push([storyId, count]);
   }
 
-  const { report, pageTransformsById, duplicatePageIds } = inspectValidatedIdmlEntries(
-    entries,
-    totalUncompressedBytes,
-    sha256,
-    { fileId: options.fileId, fileName: options.fileName, isSampleData: options.isSampleData }
+  const stylesByIdEntries: Array<[string, Readonly<IdmlStyleRecord>]> = frozenReport.styles.map(
+    (style) => [style.styleId, style]
   );
+  const spreadsByIdEntries: Array<[string, Readonly<IdmlSpreadRecord>]> = frozenReport.spreads.map(
+    (spread) => [spread.spreadId, spread]
+  );
+  const framesByIdEntries: Array<[string, Readonly<IdmlTextFrameRecord>]> =
+    frozenReport.textFrames.map((frame) => [frame.frameId, frame]);
 
-  const storiesById = new Map<string, IdmlStoryRecord>();
-  const storyCountsById = new Map<string, number>();
-  const storyByPath = new Map<string, IdmlStoryRecord>();
-  for (const story of report.stories) {
-    storyCountsById.set(story.storyId, (storyCountsById.get(story.storyId) ?? 0) + 1);
-    if (!storiesById.has(story.storyId)) {
-      storiesById.set(story.storyId, story);
-    }
-    storyByPath.set(story.filePath, story);
-  }
-
-  const paragraphStyleIds = new Set<string>();
-  const characterStyleIds = new Set<string>();
-  const stylesById = new Map<string, IdmlStyleRecord>();
-  for (const style of report.styles) {
-    stylesById.set(style.styleId, style);
-    if (style.kind === 'paragraph') paragraphStyleIds.add(style.styleId);
-    else if (style.kind === 'character') characterStyleIds.add(style.styleId);
-  }
-
-  const spreadsById = new Map<string, IdmlSpreadRecord>();
-  for (const spread of report.spreads) {
-    spreadsById.set(spread.spreadId, spread);
-  }
-
-  const framesById = new Map<string, IdmlTextFrameRecord>();
-  for (const frame of report.textFrames) {
-    framesById.set(frame.frameId, frame);
+  const rawEntryMetaEntries: Array<[string, Readonly<CachedRawZipEntryMeta>]> = [];
+  for (const [entryPath, rawEntry] of rawArchive.entries.entries()) {
+    const validatedEntry = session.entries.get(entryPath);
+    const uncompressedSha256 = validatedEntry ? computeSha256Hex(validatedEntry.buffer) : '';
+    rawEntryMetaEntries.push([
+      entryPath,
+      Object.freeze({
+        path: rawEntry.path,
+        compressionMethod: rawEntry.compressionMethod,
+        crc32: rawEntry.crc32,
+        compressedSize: rawEntry.compressedSize,
+        uncompressedSize: rawEntry.uncompressedSize,
+        localHeaderOffset: rawEntry.localHeaderOffset,
+        dataOffset: rawEntry.dataOffset,
+        uncompressedSha256,
+      }),
+    ]);
   }
 
   const estimatedBytes =
-    Buffer.byteLength(JSON.stringify(report), 'utf8') +
-    rawEntryMeta.size * 256 +
-    pageTransformsById.size * 64 +
+    Buffer.byteLength(JSON.stringify(frozenReport), 'utf8') +
+    rawEntryMetaEntries.length * 256 +
     4096;
 
-  const snapshot = deepFreeze<CachedIdmlSnapshot>({
+  const snapshot: Readonly<CachedIdmlSnapshot> = Object.freeze({
     sha256,
     limitsKey,
-    report,
-    storiesById,
-    storyCountsById,
-    storyByPath,
-    paragraphStyleIds,
-    characterStyleIds,
-    stylesById,
-    spreadsById,
-    framesById,
-    pageTransformsById,
-    duplicatePageIds,
-    rawEntryMeta,
+    report: frozenReport,
+    storiesById: createImmutableMap(storiesByIdEntries),
+    storyCountsById: createImmutableMap(storyCountsByIdEntries),
+    storyByPath: createImmutableMap(storyByPathEntries),
+    paragraphStyleIds: createImmutableSet(session.paragraphStyleIds),
+    characterStyleIds: createImmutableSet(session.characterStyleIds),
+    stylesById: createImmutableMap(stylesByIdEntries),
+    spreadsById: createImmutableMap(spreadsByIdEntries),
+    framesById: createImmutableMap(framesByIdEntries),
+    pageTransformsById: createImmutableMap(session.spreadPageTransforms),
+    duplicatePageIds: createImmutableSet(session.duplicateSpreadPageIds),
+    rawEntryMeta: createImmutableMap(rawEntryMetaEntries),
     allXmlAndRelsSafe: true,
     estimatedBytes,
   });
 
   cache.set(cacheKey, snapshot, estimatedBytes);
   return snapshot;
-}
-
-export async function inspectIdmlBuffer(
-  buffer: Buffer,
-  options: IdmlParseOptions
-): Promise<IdmlInspectionReport> {
-  const snapshot = await getOrInspectIdmlSnapshot(buffer, options);
-  const cloned = structuredClone(snapshot.report) as IdmlInspectionReport;
-  cloned.fileId = options.fileId;
-  cloned.fileName = options.fileName;
-  cloned.isSampleData = Boolean(options.isSampleData);
-  return cloned;
 }
