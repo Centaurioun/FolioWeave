@@ -9,13 +9,29 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  acquireProjectWriterLease,
+  bindProjectRepository,
+} from '../src/server/writer-authority.ts';
 import { createAppServer } from '../server.ts';
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
 
 async function makeContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-optimize-preview-api-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  let lease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
+  let server: Server | undefined;
+  t.after(async () => {
+    if (server?.listening) {
+      await new Promise<void>((resolve, reject) =>
+        server!.close((error) => (error ? reject(error) : resolve()))
+      );
+    }
+    if (lease) await lease.release();
+    await rm(root, { recursive: true, force: true });
+  });
+  lease = await acquireProjectWriterLease(root, { createRoot: false, adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({
     name: 'Synthetic Optimizer Preview',
@@ -44,16 +60,10 @@ async function makeContext(t: test.TestContext) {
     projectRepository: repository,
     dataRoot: path.join(root, 'runtime'),
   });
-  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  t.after(
-    async () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve()))
-      )
-  );
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     localApiToken: String(app.locals.localApiToken),
@@ -426,8 +436,8 @@ test('IssuePlannerView hides draft remove button for persisted sections and keep
     })
   );
 
-  assert.doesNotMatch(html, /Taslak bölümü kaldır/);
+  assert.doesNotMatch(html, /Taslak kısıtı kaldır/);
   assert.doesNotMatch(html, /Taslağı bırak/);
-  assert.match(html, /Optimizasyon Önizle/);
+  assert.match(html, /Bütçe ve Yerleşim Önizle/);
   assert.match(html, /<select[^>]*disabled=""[^>]*aria-label="Bölüm kimliği sıra 1"/);
 });

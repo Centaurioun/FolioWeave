@@ -7,6 +7,7 @@ import {
   EditOperation,
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraint,
   IssueCompositionRecord,
   IssueCompositionRecordV2,
@@ -16,6 +17,7 @@ import {
   PlannedSectionSummary,
   ProjectRecord,
   ProvenanceRichLayoutArchetype,
+  ReviewedSectionTransition,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
   StructuredArticle,
@@ -134,28 +136,6 @@ export interface ValidateEditOperationResponse {
   error?: string;
 }
 
-export interface IssuePlanOptimizePreviewRequest {
-  planId?: string;
-  expectedVersion?: number;
-  issueTitle?: string;
-  issueNumber?: string;
-  targetPageBudget: number;
-  articles: IssuePlanArticleItem[];
-  sectionConstraints?: IssueSectionConstraint[];
-}
-
-export interface IssuePlanOptimizePreviewResponse {
-  readOnlyPreview: true;
-  evidenceClassification: 'heuristic-unmeasured';
-  nativeLayoutVerified: false;
-  humanApprovalRequired: true;
-  planVersion: number | null;
-  placements: PlannedArticlePlacement[];
-  sections: PlannedSectionSummary[];
-  budgetReport: BudgetValidationAndOptimizationReport;
-  candidatePlans: AlternativeIssuePlanProposal[];
-}
-
 export interface StoryFlowAnalysisResponse {
   projectId: string;
   planId: string;
@@ -192,6 +172,26 @@ export interface StoryFlowRequestIdentity {
   expectedPlanVersion: number;
   expectedIdmlSha256: string;
   expectedArticleSha256: string;
+}
+
+export interface IssuePlanOptimizePreviewPayload {
+  planId?: string;
+  expectedVersion?: number;
+  issueTitle: string;
+  issueNumber: string;
+  targetPageBudget: number;
+  articles: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+}
+
+export interface IssuePlanOptimizePreviewResponse {
+  dryRun: true;
+  evidenceClassification: 'heuristic-unmeasured';
+  nativeLayoutVerified: false;
+  placements: PlannedArticlePlacement[];
+  sections: PlannedSectionSummary[];
+  budgetReport: BudgetValidationAndOptimizationReport;
+  candidatePlans: AlternativeIssuePlanProposal[];
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -332,6 +332,18 @@ export const api = {
     );
   },
 
+  previewIssuePlanOptimization(
+    projectId: string,
+    payload: IssuePlanOptimizePreviewPayload
+  ): Promise<IssuePlanOptimizePreviewResponse> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/optimize-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+  },
+
   updateIssuePlan(
     planId: string,
     payload: {
@@ -342,24 +354,16 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      reviewedTransition?: ReviewedSectionTransition;
     }
-  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {
     return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
-  },
-
-  previewIssuePlanOptimization(
-    projectId: string,
-    payload: IssuePlanOptimizePreviewRequest
-  ): Promise<IssuePlanOptimizePreviewResponse> {
-    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/optimize-preview`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+    }).then((r) =>
+      handleJson<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }>(r)
+    );
   },
 
   validateEditOperation(payload: {

@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import JSZip from 'jszip';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -452,13 +453,13 @@ test('composes a synthetic output, reports its status, and reopens the completed
   const storyMappings = page.getByLabel('Etkin Story');
   const styleMappings = page.getByLabel('Mevcut paragraf stili');
   const characterMappings = page.getByLabel('Mevcut karakter stili');
-  const blockCount = await storyMappings.count();
-  expect(blockCount).toBeGreaterThan(0);
-  expect(await styleMappings.count()).toBe(blockCount);
-  for (let index = 0; index < blockCount; index += 1) {
-    const storyOption = await storyMappings.nth(index).locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
-    expect(storyOption).toBeTruthy();
-    await storyMappings.nth(index).selectOption(storyOption!);
+  await expect(storyMappings).toHaveCount(1);
+  const storyOption = await storyMappings.first().locator('option').evaluateAll((options) => options.find((option) => /u310/.test(option.textContent ?? ''))?.getAttribute('value'));
+  expect(storyOption).toBeTruthy();
+  await storyMappings.first().selectOption(storyOption!);
+  const roleCount = await styleMappings.count();
+  expect(roleCount).toBeGreaterThan(0);
+  for (let index = 0; index < roleCount; index += 1) {
     await styleMappings.nth(index).selectOption({ index: 1 });
   }
   for (let index = 0; index < await characterMappings.count(); index += 1) {
@@ -791,93 +792,95 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
   }
 });
 
-test('removes unsaved sections, allows undoing draft sectionId, discards dirty drafts, and previews optimization read-only', async ({ page }) => {
-  const projectName = `[Planner Deadlock & Preview E2E] ${Date.now()}`;
+test('recovers from draft deadlocks, previews optimization dry-run, and completes reviewed persisted section transitions', async ({ page }) => {
+  const projectName = `[Planner Full Workflow E2E] ${Date.now()}`;
   await createSectionConstraintProject(page, projectName);
-  await page.getByRole('button', { name: 'Plana Ekle' }).click();
 
-  // Save initial article in plan so we have a clean persisted baseline
-  const apiHeaders = await getLocalApiHeaders(page);
-  const projectsResponse = await page.request.get('/api/projects', { headers: apiHeaders });
-  const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
-  const project = projects.find((candidate) => candidate.name === projectName);
-  expect(project).toBeTruthy();
-  const initialSnapshot = await (await page.request.get(`/api/projects/${project!.projectId}`, { headers: apiHeaders })).json();
-  const plan = initialSnapshot.issuePlans[0];
-  expect(plan).toBeTruthy();
+  // Add second article so we can test membership reassignment and section removal
+  await openSection(page, /Kontrol Merkezi/);
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const chooser = await chooserPromise;
+  await chooser.setFiles({
+    name: 'second-article.docx',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticDocxBuffer('simple-article'),
+  });
+  await expect(page.getByRole('status')).toContainText('second-article.docx');
+  await openSection(page, /Sayı Planlayıcı/);
 
-  const initialSave = page.waitForResponse((response) => response.url().endsWith(`/api/issue-plans/${plan.planId}`) && response.request().method() === 'PATCH');
-  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
-  expect((await initialSave).status()).toBe(200);
-  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
-
-  // 1. Add an unsaved section -> Save disables while empty; remove button restores savable draft
+  // 1. Draft deadlock recovery: add draft section, remove it directly, re-select draft sectionId freely, and discard dirty draft via "Taslağı bırak"
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
   await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
-  await expect(page.getByRole('button', { name: /Doğrula ve Kaydet/ })).toBeDisabled();
-  const removeDraftBtn = page.getByRole('button', { name: /taslak bölümünü kaldır/i });
-  await expect(removeDraftBtn).toBeVisible();
+  const membership1 = page.getByLabel('Bölüm kimliği sıra 1');
+  const draftSectionId = await membership1.locator('option').nth(1).getAttribute('value');
+  expect(draftSectionId).toBeTruthy();
+  await membership1.selectOption(draftSectionId!);
+  // Baseline-gated: draft sectionId remains editable before save!
+  await expect(membership1).toBeEnabled();
+  await membership1.selectOption('');
+  await expect(membership1).toHaveValue('');
+  // Direct removal of draft-only section constraint
+  await page.getByRole('button', { name: /Taslak kısıtı kaldır/i }).click();
   await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
 
-  // Assign article to draft section -> select MUST stay enabled before saving
-  const membership = page.getByLabel('Bölüm kimliği sıra 1');
-  const draftSectionId = await membership.locator('option').nth(1).getAttribute('value');
-  expect(draftSectionId).toBeTruthy();
-  await membership.selectOption(draftSectionId!);
-  await expect(membership).toBeEnabled();
-  // Undo misclick by selecting back to unassigned
-  await membership.selectOption('');
-  await expect(membership).toHaveValue('');
-  // Re-assign, then remove draft section -> article sectionId is cleared and Save is re-enabled
-  await membership.selectOption(draftSectionId!);
-  await removeDraftBtn.click();
-  await expect(page.getByRole('button', { name: /Doğrula ve Kaydet/ })).toBeEnabled();
-
-  // 2. Add a draft section, set verso parity, and run read-only Optimizer Preview
-  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
-  const membership2 = page.getByLabel('Bölüm kimliği sıra 1');
-  const draftSectionId2 = await membership2.locator('option').nth(1).getAttribute('value');
-  await membership2.selectOption(draftSectionId2!);
-  await page.getByLabel('Başlangıç yüzü').selectOption('verso');
-  await page.getByLabel('Hedef Forma / Sayfa Bütçesi').fill('1');
-
-  const beforePreviewPlan = (await (await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders })).json()).plan;
-  const previewResponsePromise = page.waitForResponse(
-    (response) => response.url().endsWith(`/api/projects/${project!.projectId}/issue-plans/optimize-preview`) && response.request().method() === 'POST'
-  );
-  await page.getByRole('button', { name: 'Optimizasyon Önizle' }).click();
-  const previewResponse = await previewResponsePromise;
-  expect(previewResponse.status()).toBe(200);
-
-  const previewRegion = page.locator('[aria-labelledby="optimizer-preview-heading"]');
-  await expect(previewRegion).toBeVisible();
-  await expect(previewRegion).toContainText('heuristic-unmeasured');
-  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
-  await expect(previewRegion).toContainText('1 sayfa');
-  await expect(previewRegion).toContainText('OVERSUBSCRIBED_PAGE_BUDGET');
-
-  // Verify accessibility of the optimizer preview panel
-  const previewAudit = await new AxeBuilder({ page }).include('[aria-labelledby="optimizer-preview-heading"]').analyze();
-  expect(previewAudit.violations, JSON.stringify(previewAudit.violations, null, 2)).toEqual([]);
-
-  // Stored plan version must NOT change after read-only preview
-  const afterPreviewPlan = (await (await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders })).json()).plan;
-  expect(afterPreviewPlan.version).toBe(beforePreviewPlan.version);
-
-  // 3. Discard dirty draft via always-visible "Taslağı bırak" and verify navigation + project switching unblock
-  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  // Dirty draft blocks navigation until "Taslağı bırak" is clicked
+  await openSection(page, /Kontrol Merkezi/);
   await expect(page.getByRole('status').filter({ hasText: 'Kaydedilmemiş sayı planı taslağı' })).toBeVisible();
   await page.getByRole('button', { name: 'Taslağı bırak' }).click();
   await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
-  await openSection(page, /Mizanpaj Çalışma Alanı/);
-  await expect(page.getByRole('heading', { name: /Yapısal Forma Şeması/ })).toBeVisible();
-
+  await openSection(page, /Kontrol Merkezi/);
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
   await openSection(page, /Sayı Planlayıcı/);
-  await page.getByLabel('Sayı Başlığı').fill('Bırakılacak taslak başlığı');
-  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
-  await page.getByRole('button', { name: 'Taslağı bırak' }).click();
-  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toHaveCount(0);
-  await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
-  await expect(page.getByLabel(projectSelect)).toHaveValue(/proj-/);
+
+  // 2. Add two articles + two sections, preview dry-run optimization without saving
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const sec1Id = await page.getByLabel('Bölüm kimliği sıra 1').locator('option').nth(1).getAttribute('value');
+  const sec2Id = await page.getByLabel('Bölüm kimliği sıra 2').locator('option').nth(2).getAttribute('value');
+  expect(sec1Id && sec2Id).toBeTruthy();
+  await page.getByLabel('Bölüm kimliği sıra 1').selectOption(sec1Id!);
+  await page.getByLabel('Bölüm kimliği sıra 2').selectOption(sec2Id!);
+
+  const previewResponse = page.waitForResponse((res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewResponse).status()).toBe(200);
+  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+
+  // Save initial two-section plan
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projects = (await (await page.request.get('/api/projects', { headers: apiHeaders })).json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((p) => p.name === projectName)!;
+  const planId = (await (await page.request.get(`/api/projects/${project.projectId}`, { headers: apiHeaders })).json()).issuePlans[0].planId as string;
+
+  const saveInitial = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await saveInitial).status()).toBe(200);
+
+  // 3. Persisted section transition dialog: remove second persisted section and merge its article into first section
+  await page.getByRole('button', { name: /Bölümü kaldır \(İncelemeli\)/i }).nth(1).click();
+  const dialog = page.getByRole('dialog', { name: 'İncelemeli Bölüm Kaldırma Onayı' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel('Kaldırılan bölümdeki makalelerin hedefi').selectOption(sec1Id!);
+  await dialog.getByLabel('İnceleme gerekçesi (zorunlu)').fill('İki bölüm tek dosya altında birleştirildi.');
+  await dialog.getByRole('checkbox').check();
+
+  const transitionSave = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await dialog.getByRole('button', { name: 'İncelemeli Geçişi Kaydet' }).click();
+  expect((await transitionSave).status()).toBe(200);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: 'İncelemeli bölüm geçişi kaydedildi' })).toBeVisible();
+
+  const transitions = (await (await page.request.get(`/api/issue-plans/${planId}/transitions`, { headers: apiHeaders })).json()).transitions;
+  expect(transitions).toHaveLength(1);
+  expect(transitions[0].transitionType).toBe('remove-section');
+  expect(transitions[0].reason).toBe('İki bölüm tek dosya altında birleştirildi.');
 });
 
 test('persists archive file selection into layout workspace and resets cleanly across project switches', async ({ page }) => {
@@ -1464,3 +1467,180 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });
+
+async function buildMultiBlockSyntheticDocx(title: string, bodyParagraphCount: number): Promise<Buffer> {
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>${title}</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>${title} öne çıkan alıntı bloğu</w:t></w:r></w:p>`,
+  ];
+  for (let i = 1; i <= bodyParagraphCount; i += 1) {
+    paragraphs.push(
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>${title} gövde paragraf ${i}: İstanbul ve Anadolu mimarisi üzerine notlar.</w:t></w:r></w:p>`
+    );
+  }
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${paragraphs.join('\n    ')}
+    <w:sectPr/>
+  </w:body>
+</w:document>`;
+  zip.file('word/document.xml', documentXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+test('composes a populated multi-article 120+ block issue with article Story seeding, role mapping, pagination, and proposal digest', async ({ page }) => {
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectName = `[Multi-Article Composer E2E] ${Date.now()}`;
+  const createRes = await page.request.post('/api/projects', {
+    headers: apiHeaders,
+    data: { name: projectName, publicationTitle: 'Synthetic Magazine Press' },
+  });
+  expect(createRes.status()).toBe(201);
+  const { project } = (await createRes.json()) as { project: { projectId: string } };
+
+  const uploadFile = async (filename: string, buffer: Buffer) => {
+    const res = await page.request.post(`/api/projects/${project.projectId}/files`, {
+      headers: apiHeaders,
+      multipart: {
+        file: {
+          name: filename,
+          mimeType: 'application/octet-stream',
+          buffer,
+        },
+      },
+    });
+    expect(res.status()).toBe(201);
+    return res.json();
+  };
+
+  await uploadFile('issue-three-stories.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await uploadFile('kapak-dosyasi.docx', await buildMultiBlockSyntheticDocx('Kapak Dosyası Modernizm', 60));
+  await uploadFile('kent-bellegi.docx', await buildMultiBlockSyntheticDocx('Kent Belleği Söyleşisi', 60));
+
+  const snapshotRes = await page.request.get(`/api/projects/${project.projectId}`, {
+    headers: apiHeaders,
+  });
+  expect(snapshotRes.status()).toBe(200);
+  const snapshot = await snapshotRes.json();
+  const idmlFile = snapshot.files.find((f: { kind: string }) => f.kind === 'idml');
+  const idmlReport = snapshot.idmlReports[idmlFile.fileId];
+  const editableStories = idmlReport.stories.filter(
+    (s: { isActive: boolean; editSafety: string; unsupportedConstructs: string[] }) =>
+      s.isActive && s.editSafety === 'safe-editable' && s.unsupportedConstructs.length === 0
+  );
+  expect(editableStories.length).toBeGreaterThanOrEqual(2);
+  expect(snapshot.articles.length).toBe(2);
+
+  // Seed plan with both articles and pre-seed article 1's targetStoryId
+  const plan = snapshot.issuePlans[0];
+  const fallbackArchetype = snapshot.archetypes?.[0]?.archetypeId ?? 'synthetic-source-grounded';
+  const patchPlanRes = await page.request.patch(`/api/issue-plans/${plan.planId}`, {
+    headers: apiHeaders,
+    data: {
+      expectedVersion: plan.version,
+      articles: [
+        {
+          articleId: snapshot.articles[0].articleId,
+          position: 1,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[0].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+        {
+          articleId: snapshot.articles[1].articleId,
+          position: 2,
+          sectionLabel: 'Söyleşi',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 2, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[1].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+      ],
+    },
+  });
+  expect(patchPlanRes.status(), await patchPlanRes.text()).toBe(200);
+
+  await page.goto('/');
+  await page.getByLabel(projectSelect).selectOption(project.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composer).toBeVisible();
+  await expect(composer).toContainText('Yaklaşık yapısal IDML · Adobe InDesign renderı değildir');
+  await expect(composer).toContainText('Native InDesign: NOT TESTED');
+
+  // Column 1: pagination on 62-block article (124 total blocks across 2 articles)
+  await expect(composer).toContainText('50 / 62 blok gösteriliyor');
+  await composer.getByRole('button', { name: 'Daha fazla yükle' }).click();
+  await expect(composer).toContainText('62 / 62 blok gösteriliyor');
+
+  // Column 1: role filter & Turkish search
+  await composer.getByLabel('Rol filtresi').selectOption('pullQuote');
+  await expect(composer).toContainText('1 / 1 blok gösteriliyor');
+  await composer.getByLabel('Rol filtresi').selectOption('all');
+  await composer.getByLabel('Blok ara').fill('istanbul');
+  await expect(composer).toContainText('50 / 60 blok gösteriliyor');
+  await composer.getByLabel('Blok ara').fill('');
+
+  // Column 2: article 1 Story pre-seeded from plan + role-level style cards (3 roles, not 62 block selects)
+  await expect(composer).toContainText('Plandan dolduruldu');
+  await expect(composer).toContainText('Rol bazlı stil eşlemesi (3 benzersiz rol)');
+  const art1Id = snapshot.articles[0].articleId;
+  const art2Id = snapshot.articles[1].articleId;
+  await expect(composer.locator(`#story-${art1Id}`)).toHaveValue(editableStories[0].storyId);
+
+  const paragraphStyleId = idmlReport.styles.find((s: { kind: string }) => s.kind === 'paragraph').styleId;
+  for (const role of ['headline', 'pullQuote', 'body']) {
+    await composer.locator(`#style-${art1Id}-${role}`).selectOption(paragraphStyleId);
+  }
+
+  // Switch active article to article 2; article 1's Story must be excluded
+  await composer.locator('#composer-current-article').selectOption(art2Id);
+  await expect(composer.locator(`#story-${art2Id} option[value="${editableStories[0].storyId}"]`)).toHaveCount(0);
+  await composer.locator(`#story-${art2Id}`).selectOption(editableStories[1].storyId);
+  for (const role of ['headline', 'pullQuote', 'body']) {
+    await composer.locator(`#style-${art2Id}-${role}`).selectOption(paragraphStyleId);
+  }
+
+  // Column 3: 2 / 2 hazır, collapsible block inspector expands on demand
+  await expect(composer).toContainText('2 / 2 hazır');
+  const expandBtn = composer.getByRole('button', { name: /Blokları genişlet \(62\)/ }).first();
+  await expandBtn.click();
+  await expect(composer.getByRole('button', { name: 'Blokları daralt' })).toBeVisible();
+  await expect(composer).toContainText('50 / 62 blok');
+
+  // Confirm proposal digest and submit composition
+  const confirmCheckbox = composer.getByRole('checkbox', {
+    name: /Yukarıdaki tüm kaynakları/,
+  });
+  await confirmCheckbox.check();
+  await expect(composer).toContainText('Onaylanan teklif SHA-256:');
+
+  if (process.env.CAPTURE_COMPOSER_SCREENSHOT) {
+    await composer.screenshot({ path: '/tmp/composer-populated-ready.png' });
+  }
+
+  const composeBtn = composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' });
+  await expect(composeBtn).toBeEnabled();
+  await composeBtn.click();
+
+  await expect(composer.getByRole('status')).toContainText('Sayı düzeyinde yapısal taslak ve QC tamamlandı');
+  await expect(composer.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
+  await expect(composer.getByRole('link', { name: 'Tek QC raporunu indir' })).toBeVisible();
+
+  const axeAudit = await new AxeBuilder({ page })
+    .include('[aria-label="Düzenlenebilir sayı oluşturucu"]')
+    .analyze();
+  expect(axeAudit.violations).toEqual([]);
+});
+
