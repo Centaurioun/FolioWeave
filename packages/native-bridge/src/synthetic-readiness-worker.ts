@@ -3,6 +3,7 @@ import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { access, lstat, open, realpath, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { buildScrubbedChildEnv } from './child-env.ts';
 
 const MAX_REQUEST_BYTES = 16 * 1024;
 const MAX_RESPONSE_BYTES = 4096;
@@ -197,7 +198,7 @@ export async function runSyntheticReadinessWorker(input: SyntheticWorkerInput, o
   let responseError: Error | undefined;
   const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose, rejectClose) => {
     try {
-      child = (options.spawn ?? nodeSpawn)(process.execPath, ['-e', CHILD], { shell: false, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, cwd: dirname(prepared.path), env: {} });
+      child = (options.spawn ?? nodeSpawn)(process.execPath, ['-e', CHILD], { shell: false, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, cwd: dirname(prepared.path), env: buildScrubbedChildEnv([]) });
     } catch (error) { rejectClose(error); return; }
     spawned = new Promise<void>((resolveSpawn, rejectSpawn) => {
       child!.once('spawn', resolveSpawn);

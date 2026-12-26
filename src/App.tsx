@@ -53,7 +53,11 @@ export default function App() {
     selectedProjectId,
     snapshot,
     selectedFileId,
-    setSelectedFileId,
+    selectArchiveFile,
+    selectedIdmlFileId,
+    setSelectedIdmlFileId,
+    selectedPdfFileId,
+    setSelectedPdfFileId,
     selectedArticleId,
     setSelectedArticleId,
     designerSelection,
@@ -85,6 +89,10 @@ export default function App() {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
 
   return (
@@ -545,7 +553,7 @@ export default function App() {
               files={snapshot.files}
               idmlReports={snapshot.idmlReports}
               selectedFileId={selectedFileId}
-              onSelectFile={setSelectedFileId}
+              onSelectFile={selectArchiveFile}
               onUploadFile={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               isBusy={isBusy}
@@ -554,7 +562,17 @@ export default function App() {
 
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} /></Suspense>
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView
+              designProfile={snapshot.designProfile}
+              designDna={snapshot.designDna}
+              articles={snapshot.articles}
+              idmlCount={Object.keys(snapshot.idmlReports).length}
+              isBusy={isBusy}
+              onExtractDesignDna={handleExtractDesignDna}
+              onReviewRule={handleReviewDesignDnaRule}
+              onReviewArchetype={handleReviewDesignDnaArchetype}
+              onRecordOverride={handleRecordDesignDnaOverride}
+            /></Suspense>
           )}
 
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
@@ -588,18 +606,22 @@ export default function App() {
           )}
 
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
-          {activeNav === 'mizanpaj-calisma-alani' && snapshot && (
+          {activeNav === 'mizanpaj-calisma-alani' && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
               projectId={selectedProjectId}
-              files={snapshot.files}
-              idmlReports={snapshot.idmlReports}
-              articles={snapshot.articles}
+              files={snapshot?.files ?? []}
+              idmlReports={snapshot?.idmlReports ?? {}}
+              articles={snapshot?.articles ?? []}
+              selectedIdmlFileId={selectedIdmlFileId}
+              onSelectIdmlFile={setSelectedIdmlFileId}
+              selectedPdfFileId={selectedPdfFileId}
+              onSelectPdfFile={setSelectedPdfFileId}
               onValidateOperation={handleValidateOperation}
               onRequestAISuggestion={handleRequestAISuggestion}
               aiAvailable={Boolean(health?.aiProvider.available)}
               isBusy={isBusy}
               plan={activeIssuePlan ?? undefined}
-              issueCompositions={snapshot.issueCompositions}
+              issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
