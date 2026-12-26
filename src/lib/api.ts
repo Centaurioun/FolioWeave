@@ -132,12 +132,12 @@ async function handleJson<T>(res: Response): Promise<T> {
 }
 
 export const api = {
-  getHealth(): Promise<HealthResponse> {
-    return apiFetch('/api/health').then((r) => handleJson<HealthResponse>(r));
+  getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+    return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
   },
 
-  listProjects(): Promise<{ projects: ProjectRecord[] }> {
-    return apiFetch('/api/projects').then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
+  listProjects(signal?: AbortSignal): Promise<{ projects: ProjectRecord[] }> {
+    return apiFetch('/api/projects', { signal }).then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
   },
 
   createProject(payload: {
@@ -152,8 +152,8 @@ export const api = {
     }).then((r) => handleJson<{ project: ProjectRecord }>(r));
   },
 
-  getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
-    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
+  getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
   },
