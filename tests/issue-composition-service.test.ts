@@ -15,7 +15,18 @@ import { IdempotencyConflictError, NativeJobStore } from '../src/server/native-j
 import { IssueCompositionService, type IssueCompositionServiceDependencies } from '../src/server/issue-composition-service.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+  assertOverflowStoryTextAccounting,
+  composeOverflowSafeV1,
+  CompositionRefusalError,
+} from '../src/server/overflow-composition-profile.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
+import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import JSZip from 'jszip';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 const qcReport = (request: IssueCompositionRequest, source: Buffer, output: Buffer) => ({
@@ -348,3 +359,221 @@ test('restart resumes succeeded job from durable pending record and artifacts wi
   assert.equal((await reopenedArtifacts.list()).length, publishedCount, 'recovery does not republish either artifact');
   assert.equal((await reopenedJobs.findIdempotent(project.projectId, request.idempotencyKey))?.state, 'succeeded');
 });
+
+async function buildCenteredTemplateIdml(marginPt: number): Promise<Buffer> {
+  const baseIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const zip = await JSZip.loadAsync(baseIdml);
+  const pageWidth = 595.28;
+  const pageHeight = 841.89;
+  const halfFrameW = Number(((pageWidth - marginPt * 2) / 2).toFixed(4));
+  const halfFrameH = Number(((pageHeight - marginPt * 2) / 2).toFixed(4));
+  const spreadXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u101">
+    <Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 ${pageHeight} ${pageWidth}" ItemTransform="1 0 0 1 -${pageWidth} -${Number((pageHeight / 2).toFixed(4))}"/>
+    <TextFrame Self="tf_article_1" Name="tf_article_1" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" ItemTransform="1 0 0 1 -${Number((pageWidth / 2).toFixed(4))} 0">
+      <Properties>
+        <PathGeometry>
+          <GeometryPathType PathOpen="false">
+            <PathPointArray>
+              <PathPointType Anchor="-${halfFrameW} -${halfFrameH}" LeftDirection="-${halfFrameW} -${halfFrameH}" RightDirection="-${halfFrameW} -${halfFrameH}"/>
+              <PathPointType Anchor="-${halfFrameW} ${halfFrameH}" LeftDirection="-${halfFrameW} ${halfFrameH}" RightDirection="-${halfFrameW} ${halfFrameH}"/>
+              <PathPointType Anchor="${halfFrameW} ${halfFrameH}" LeftDirection="${halfFrameW} ${halfFrameH}" RightDirection="${halfFrameW} ${halfFrameH}"/>
+              <PathPointType Anchor="${halfFrameW} -${halfFrameH}" LeftDirection="${halfFrameW} -${halfFrameH}" RightDirection="${halfFrameW} -${halfFrameH}"/>
+            </PathPointArray>
+          </GeometryPathType>
+        </PathGeometry>
+      </Properties>
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`;
+  zip.file('Spreads/Spread_u101.xml', spreadXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function buildDocxWithForcedLineBreaks(): Promise<Buffer> {
+  const baseDocx = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  const zip = await JSZip.loadAsync(baseDocx);
+  const docXml = await zip.file('word/document.xml')!.async('string');
+  const breakParagraph =
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>' +
+    '<w:r><w:t>Birinci dize İstanbul</w:t><w:br/><w:t>İkinci dize şair</w:t><w:cr/><w:t>Üçüncü dize ölçüm</w:t></w:r>' +
+    '</w:p>';
+  const updatedXml = docXml.replace('</w:body>', `${breakParagraph}</w:body>`);
+  assert.notEqual(updatedXml, docXml);
+  zip.file('word/document.xml', updatedXml);
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+async function buildOverflowRequestForBuffers(idmlBytes: Buffer, docxBytes: Buffer) {
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'article-overflow-test',
+    sourceFileId: 'docx-overflow-test',
+    fileName: 'overflow-test.docx',
+  });
+  const styleForRole = (role: string) =>
+    role === 'headline' || role === 'heading'
+      ? 'ParagraphStyle/Baslik_Ana'
+      : ['subtitle', 'byline', 'lead', 'pullQuote'].includes(role)
+        ? 'ParagraphStyle/Spot_Giris'
+        : 'ParagraphStyle/Govde_Metin';
+  const roles = [...new Set(article.segments.map((s) => s.role))];
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'project-overflow-unit',
+    idmlSourceFileId: 'idml-overflow-test',
+    idmlSourceSha256: hash(idmlBytes),
+    planId: 'plan-overflow-test',
+    planVersion: 2,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [{
+      articleId: article.articleId,
+      docxFileId: article.sourceFileId,
+      docxSha256: article.sourceSha256,
+      targetStoryId: 'u201',
+      roleStyleMappings: roles.map((role) => ({ role, paragraphStyleId: styleForRole(role) })),
+      blocks: article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'overflow-unit-key',
+  };
+  const request = {
+    ...unsigned,
+    proposalDigest: await digestIssueCompositionProposal(unsigned),
+  } as IssueCompositionRequest;
+  return { request, article };
+}
+
+for (const marginPt of [36, 48] as const) {
+  test(`composeOverflowSafeV1 handles centered ${marginPt}pt-margin template and forced w:br/w:cr line breaks without geometry corruption`, async () => {
+    const idmlBytes = await buildCenteredTemplateIdml(marginPt);
+    const docxBytes = await buildDocxWithForcedLineBreaks();
+    const { request, article } = await buildOverflowRequestForBuffers(idmlBytes, docxBytes);
+
+    const result = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes: idmlBytes,
+      article,
+      sourceDocxBytes: docxBytes,
+    });
+
+    assert.ok(result.totalPagesUsed >= 2, `expected continuation pages for ${marginPt}pt template`);
+    assert.equal(result.totalFramesUsed, result.totalPagesUsed);
+
+    const outZip = await JSZip.loadAsync(result.buffer);
+    const outSpreadXml = await outZip.file('Spreads/Spread_u101.xml')!.async('string');
+    const existingFrameXml = outSpreadXml.match(/<TextFrame Self="tf_article_1"[\s\S]*?<\/TextFrame>/)?.[0];
+    assert.ok(existingFrameXml);
+    assert.match(existingFrameXml, /ItemTransform="1 0 0 1 -297\.64 0"/);
+    assert.doesNotMatch(existingFrameXml, /GeometricBounds=/);
+
+    const outReport = await inspectIdmlBuffer(result.buffer, {
+      fileId: `out-${marginPt}`,
+      fileName: `out-${marginPt}.idml`,
+    });
+    const flow = analyzeStoryFlows(outReport).find((entry) => entry.storyId === 'u201');
+    assert.ok(flow && flow.status === 'verified-structural-chain');
+    assert.equal(flow.orderedFrameIds.length, result.totalFramesUsed);
+    assert.equal(flow.pageIds.length, result.totalPagesUsed);
+
+    const contFrame = outReport.textFrames.find((frame) => frame.frameId === 'cont-frame-1')!;
+    assert.equal(contFrame.geometry?.pageAssignment?.status, 'resolved');
+    assert.deepEqual(contFrame.worldBounds, {
+      top: marginPt,
+      left: marginPt,
+      bottom: Number((841.89 - marginPt).toFixed(4)),
+      right: Number((595.28 - marginPt).toFixed(4)),
+    });
+
+    const outStory = outReport.stories.find((story) => story.storyId === 'u201')!;
+    const outStoryXml = await outZip.file(outStory.filePath)!.async('string');
+    const paragraphs = extractStoryParagraphsFromXml(outStoryXml);
+    const lastParagraph = paragraphs[paragraphs.length - 1]!;
+    assert.equal(lastParagraph.text, 'Birinci dize İstanbul\u2028İkinci dize şair\u2028Üçüncü dize ölçüm');
+  });
+}
+
+test('composeOverflowSafeV1 fails closed when initialFrame worldBounds are missing or ambiguous', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const zip = await JSZip.loadAsync(baseIdml);
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const spreadXml = await zip.file(spreadPath)!.async('string');
+  const brokenSpreadXml = spreadXml.replace(
+    'ItemTransform="1 0 0 1 0 0">',
+    'ItemTransform="not-a-valid-transform">'
+  );
+  assert.notEqual(brokenSpreadXml, spreadXml);
+  zip.file(spreadPath, brokenSpreadXml);
+  const brokenIdml = await zip.generateAsync({ type: 'nodebuffer' });
+  const docxBytes = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  const { request, article } = await buildOverflowRequestForBuffers(brokenIdml, docxBytes);
+
+  await assert.rejects(
+    () => composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes: brokenIdml,
+      article,
+      sourceDocxBytes: docxBytes,
+    }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      (error.refusalCode === 'OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE' ||
+       error.refusalCode === 'OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME')
+  );
+});
+
+test('assertOverflowStoryTextAccounting accepts U+2028 break normalization and fails closed on true text or style drift', () => {
+  const blocks = [
+    { role: 'headline', text: 'Başlık\nAlt Satır' },
+    { role: 'body', text: 'Satır 1\r\nSatır 2\rSatır 3' },
+  ];
+  const expectedStyleForRole = (role: string) =>
+    role === 'headline' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin';
+
+  const ok = assertOverflowStoryTextAccounting({
+    blocks,
+    paragraphs: [
+      { text: 'Başlık\u2028Alt Satır', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+      { text: 'Satır 1\u2028Satır 2\u2028Satır 3', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    ],
+    expectedStyleForRole,
+  });
+  assert.equal(ok.paragraphCount, 2);
+  assert.equal(ok.characterCount, 'Başlık\u2028Alt SatırSatır 1\u2028Satır 2\u2028Satır 3'.length);
+
+  assert.throws(
+    () => assertOverflowStoryTextAccounting({
+      blocks,
+      paragraphs: [
+        { text: 'Başlık\u2028Alt Satı', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+        { text: 'Satır 1\u2028Satır 2\u2028Satır 3', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+      ],
+      expectedStyleForRole,
+    }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED'
+  );
+
+  assert.throws(
+    () => assertOverflowStoryTextAccounting({
+      blocks,
+      paragraphs: [
+        { text: 'Başlık\u2028Alt Satır', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+        { text: 'Satır 1\u2028Satır 2\u2028Satır 3', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+      ],
+      expectedStyleForRole,
+    }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED'
+  );
+});
+

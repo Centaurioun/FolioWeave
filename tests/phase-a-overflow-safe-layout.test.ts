@@ -2376,3 +2376,134 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
     );
   }
 });
+
+test('composeMultiFrameIdmlFromOverflowLayout preserves existing centered PathGeometry and ItemTransform while placing generated continuation frames', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const zip = await JSZip.loadAsync(baseIdml);
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const originalTransform = '1 0 0 1 -297.64 0';
+  const centeredSpreadXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u101">
+    <Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -595.28 -420.945"/>
+    <TextFrame Self="tf_article_1" Name="tf_article_1" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" ItemTransform="${originalTransform}">
+      <Properties>
+        <PathGeometry>
+          <GeometryPathType PathOpen="false">
+            <PathPointArray>
+              <PathPointType Anchor="-261.64 -384.945" LeftDirection="-261.64 -384.945" RightDirection="-261.64 -384.945"/>
+              <PathPointType Anchor="-261.64 384.945" LeftDirection="-261.64 384.945" RightDirection="-261.64 384.945"/>
+              <PathPointType Anchor="261.64 384.945" LeftDirection="261.64 384.945" RightDirection="261.64 384.945"/>
+              <PathPointType Anchor="261.64 -384.945" LeftDirection="261.64 -384.945" RightDirection="261.64 -384.945"/>
+            </PathPointArray>
+          </GeometryPathType>
+        </PathGeometry>
+      </Properties>
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`;
+  zip.file(spreadPath, centeredSpreadXml);
+  const centeredIdml = await zip.generateAsync({ type: 'nodebuffer' });
+  const sourceSha = crypto.createHash('sha256').update(centeredIdml).digest('hex');
+
+  const baseBlocks = makeTurkishFeatureBlocks();
+  const blocks = [
+    ...baseBlocks,
+    ...Array.from({ length: 24 }, (_, idx) => ({
+      sourceBlockId: `block-extra-${idx + 1}`,
+      orderIndex: baseBlocks.length + idx,
+      role: 'body' as const,
+      text: `İstanbul dergi mizanpajında çerçeve geometrisi korunurken uzun paragraf ${idx + 1} devam sayfalarına taşar; Türkçe karakterler ğüşıöç ĞÜŞİÖÇ eksiksiz aktarılır. `.repeat(3),
+      styleName: 'Normal',
+      headingLevel: null,
+    })),
+  ];
+  const layout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [
+      {
+        frameId: 'tf_article_1',
+        pageIndex: 0,
+        pageId: 'p1',
+        spreadId: 'u101',
+        widthPt: 523.28,
+        heightPt: 769.89,
+        columnCount: 1,
+        columnGutterPt: 0,
+        topPt: 36,
+        leftPt: 36,
+        pageBoundsPt: { top: 0, left: 0, bottom: 841.89, right: 595.28 },
+      },
+    ],
+    typography: {
+      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      fontSizePt: 10,
+      leadingPt: 14,
+      marginsPt: { top: 36, right: 36, bottom: 36, left: 36 },
+      paragraphSpaceAfterPt: 6,
+      avgCharWidthRatio: 0.56,
+    },
+    existingTotalPageCount: 1,
+    pageBoundsPt: { top: 0, left: 0, bottom: 841.89, right: 595.28 },
+    planRevision: 1,
+    sourceDocumentSha256: sourceSha,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt: 595.28,
+        pageHeightPt: 841.89,
+        frameWidthPt: 523.28,
+        frameHeightPt: 769.89,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+
+  assert.equal(layout.status, 'fit');
+  assert.ok(layout.totalPagesUsed >= 2, 'must expand onto continuation pages');
+
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(centeredIdml, layout, {
+    expectedStoryId: 'u201',
+    expectedSourceTextHash: layout.binding.sourceTextHash,
+    expectedPlanRevision: 1,
+    expectedSourceDocumentSha256: sourceSha,
+    expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outSpreadXml = await outZip.file(spreadPath)!.async('string');
+  const existingFrameXml = outSpreadXml.match(/<TextFrame Self="tf_article_1"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(existingFrameXml, 'existing frame must remain in Spread_u101.xml');
+  assert.match(existingFrameXml, new RegExp(`ItemTransform="${originalTransform}"`));
+  assert.match(existingFrameXml, /Anchor="-261\.64 -384\.945"/);
+  assert.match(existingFrameXml, /Anchor="261\.64 384\.945"/);
+  assert.match(existingFrameXml, /NextTextFrame="cont-frame-1"/);
+  assert.doesNotMatch(existingFrameXml, /GeometricBounds=/);
+
+  const outReport = await inspectIdmlBuffer(composed.buffer, {
+    fileId: 'centered-composed',
+    fileName: 'centered-composed.idml',
+  });
+  const outFlow = analyzeStoryFlows(outReport).find((f) => f.storyId === 'u201');
+  assert.ok(outFlow && outFlow.status === 'verified-structural-chain');
+  assert.equal(outFlow.orderedFrameIds.length, layout.totalFramesUsed);
+  assert.equal(outFlow.pageIds.length, layout.totalPagesUsed);
+
+  const firstFrame = outReport.textFrames.find((f) => f.frameId === 'tf_article_1')!;
+  assert.equal(firstFrame.pageId, 'p1');
+  assert.equal(firstFrame.geometry?.pageAssignment?.status, 'resolved');
+  assert.deepEqual(firstFrame.worldBounds, { top: -384.945, left: -559.28, bottom: 384.945, right: -36 });
+
+  const contFrame = outReport.textFrames.find((f) => f.frameId === 'cont-frame-1')!;
+  assert.equal(contFrame.geometry?.pageAssignment?.status, 'resolved');
+  assert.deepEqual(contFrame.worldBounds, { top: 36, left: 36, bottom: 805.89, right: 559.28 });
+});
+

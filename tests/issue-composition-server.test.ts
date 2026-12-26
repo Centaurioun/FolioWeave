@@ -515,7 +515,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     composition: { compositionId: string; derivativeSha256: string; producerBinding: { profileRef: typeof OVERFLOW_SAFE_V1_PROFILE_REF; sourceTextHash: string; frameAssignmentsHash: string; typographyHash: string; overflowLayoutSha256: string; totalPagesUsed: number; totalFramesUsed: number; paragraphCount: number; characterCount: number } };
     idmlDownloadUrl: string;
   };
-  assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
+  assert.equal(body.composition.derivativeSha256, 'e05706f88534d95e0a05d605352538ffbc79e5da719d6cc537ff1e0527a7e106');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
   assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
   assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
@@ -544,6 +544,11 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(flow.pageIds.length, 3);
   const outputStory = outputReport.stories.find((item) => item.storyId === pair.targetStoryId)!;
   const zip = await JSZip.loadAsync(output);
+  const spread1Xml = await zip.file('Spreads/Spread_u101.xml')!.async('string');
+  const firstFrameXml = spread1Xml.match(/<TextFrame Self="tf_article_1"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(firstFrameXml);
+  assert.match(firstFrameXml, /GeometricBounds="56 56 785\.89 539\.28"/);
+  assert.match(firstFrameXml, /ItemTransform="1 0 0 1 0 0"/);
   const paragraphs = extractStoryParagraphsFromXml(await zip.file(outputStory.filePath)!.async('string'));
   assert.equal(paragraphs.length, 20);
   assert.equal(paragraphs.reduce((total, paragraph) => total + paragraph.text.length, 0), 9504);
@@ -715,3 +720,160 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(repository.getIssueComposition(barrierRecord.compositionId)?.lifecycleStatus, 'reconciliation-required');
   assert.equal((await jobs.get(barrierRecord.jobId))?.state, 'reconciliation-required');
 });
+
+test('overflow-safe-v1 route composes centered 36pt-margin template with DOCX forced line breaks', async (t) => {
+  const baseIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const idmlZip = await JSZip.loadAsync(baseIdml);
+  idmlZip.file(
+    'Spreads/Spread_u101.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="u101">
+    <Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -595.28 -420.945"/>
+    <TextFrame Self="tf_article_1" Name="tf_article_1" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" ItemTransform="1 0 0 1 -297.64 0">
+      <Properties>
+        <PathGeometry>
+          <GeometryPathType PathOpen="false">
+            <PathPointArray>
+              <PathPointType Anchor="-261.64 -384.945" LeftDirection="-261.64 -384.945" RightDirection="-261.64 -384.945"/>
+              <PathPointType Anchor="-261.64 384.945" LeftDirection="-261.64 384.945" RightDirection="-261.64 384.945"/>
+              <PathPointType Anchor="261.64 384.945" LeftDirection="261.64 384.945" RightDirection="261.64 384.945"/>
+              <PathPointType Anchor="261.64 -384.945" LeftDirection="261.64 -384.945" RightDirection="261.64 -384.945"/>
+            </PathPointArray>
+          </GeometryPathType>
+        </PathGeometry>
+      </Properties>
+      <TextFramePreference TextColumnCount="1"/>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`
+  );
+  const centeredIdmlBuffer = await idmlZip.generateAsync({ type: 'nodebuffer' });
+
+  const baseDocx = await buildSyntheticDocxBuffer('turkish-multipage-article');
+  const docxZip = await JSZip.loadAsync(baseDocx);
+  const docXml = await docxZip.file('word/document.xml')!.async('string');
+  docxZip.file(
+    'word/document.xml',
+    docXml.replace(
+      '</w:body>',
+      '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Şiir satırı 1</w:t><w:br/><w:t>Şiir satırı 2</w:t><w:cr/><w:t>Şiir satırı 3</w:t></w:r></w:p></w:body>'
+    )
+  );
+  const breaksDocxBuffer = await docxZip.generateAsync({ type: 'nodebuffer' });
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-overflow-centered-route-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'projects'));
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Centered 36pt', publicationTitle: 'Centered 36pt' });
+  const layout = await repository.ingestBuffer(project.projectId, 'centered-36pt.idml', centeredIdmlBuffer, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'forced-breaks.docx', breaksDocxBuffer, false);
+  assert.ok(layout.idmlReport && docx.article);
+
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const basePlan = snapshot.issuePlans[0]!;
+  const plan = {
+    ...basePlan,
+    version: basePlan.version + 1,
+    updatedAt: new Date().toISOString(),
+    compositionProfileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [{
+      articleId: docx.article.articleId,
+      position: 1,
+      sectionLabel: 'Centered 36pt',
+      archetypeCandidates: ['synthetic-source-grounded'],
+      estimatedPages: { min: 1, max: 3, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: layout.file.fileId,
+      targetStoryId: 'u201',
+      bindingStatus: 'confirmed' as const,
+      locked: false,
+      reviewRequired: false,
+    }],
+  };
+  repository.saveIssuePlan(plan);
+
+  const styleForRole = (role: string) => role === 'headline' || role === 'heading'
+    ? 'ParagraphStyle/Baslik_Ana'
+    : ['subtitle', 'byline', 'lead', 'pullQuote'].includes(role)
+      ? 'ParagraphStyle/Spot_Giris'
+      : 'ParagraphStyle/Govde_Metin';
+  const roles = [...new Set(docx.article.segments.map((segment) => segment.role))];
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: layout.file.fileId,
+    idmlSourceSha256: layout.file.sha256,
+    planId: plan.planId,
+    planVersion: plan.version,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: 'u201',
+      roleStyleMappings: roles.map((role) => ({ role, paragraphStyleId: styleForRole(role) })),
+      blocks: docx.article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'centered-36pt-forced-breaks-001',
+  };
+  const request = { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
+
+  const jobs = new NativeJobStore(path.join(root, 'jobs'));
+  const approvals = new LocalApprovalStore(path.join(root, 'runtime', 'approval-records.json'));
+  const claimJournal = new ApprovalClaimJournal(path.join(root, 'runtime', 'approval-claims'), { approvalStorePath: approvals.getStoragePath() });
+  const compositionArtifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
+  const executionAuthorityRoot = await initializeAuthority(root);
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore: compositionArtifacts,
+    jobStore: jobs,
+    approvalStore: approvals,
+    claimJournal,
+    executionAuthorityRoot,
+    dataRoot: path.join(root, 'runtime'),
+    pairingSecret: PAIRING_SECRET,
+    approvalHmacKey: APPROVAL_KEY,
+  });
+  const target = await listen(app);
+  t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));
+
+  const response = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/compose-idml`, {
+    method: 'POST',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  assert.equal(response.status, 201, await response.clone().text());
+  const body = await response.json() as {
+    composition: { producerBinding: { totalPagesUsed: number; totalFramesUsed: number } };
+    idmlDownloadUrl: string;
+  };
+  assert.ok(body.composition.producerBinding.totalPagesUsed >= 2);
+  assert.equal(body.composition.producerBinding.totalFramesUsed, body.composition.producerBinding.totalPagesUsed);
+
+  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`);
+  assert.equal(downloaded.status, 200);
+  const outputBuffer = Buffer.from(await downloaded.arrayBuffer());
+  const outputZip = await JSZip.loadAsync(outputBuffer);
+  const outSpreadXml = await outputZip.file('Spreads/Spread_u101.xml')!.async('string');
+  const firstFrameXml = outSpreadXml.match(/<TextFrame Self="tf_article_1"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(firstFrameXml);
+  assert.match(firstFrameXml, /ItemTransform="1 0 0 1 -297\.64 0"/);
+  assert.match(firstFrameXml, /Anchor="-261\.64 -384\.945"/);
+  assert.doesNotMatch(firstFrameXml, /GeometricBounds=/);
+
+  const outReport = await inspectIdmlBuffer(outputBuffer, { fileId: 'centered-route-out', fileName: 'centered-route-out.idml' });
+  const flow = analyzeStoryFlows(outReport).find((entry) => entry.storyId === 'u201');
+  assert.ok(flow && flow.status === 'verified-structural-chain');
+  const outStory = outReport.stories.find((story) => story.storyId === 'u201')!;
+  const paragraphs = extractStoryParagraphsFromXml(await outputZip.file(outStory.filePath)!.async('string'));
+  assert.equal(paragraphs[paragraphs.length - 1]!.text, 'Şiir satırı 1\u2028Şiir satırı 2\u2028Şiir satırı 3');
+});
+
