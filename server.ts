@@ -42,7 +42,14 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
-import { signNativePublishingApproval, type NativePublishingApproval, type NativePublishingRequest, type AdmissionClaimBinding } from './packages/native-bridge/src/native-publishing-engine.ts';
+import {
+  signNativePublishingApproval,
+  verifyNativePublishingApprovalWithKey,
+  type NativePublishingApproval,
+  type NativePublishingRequest,
+  type AdmissionClaimBinding,
+  type VerifyNativePublishingApproval,
+} from './packages/native-bridge/src/native-publishing-engine.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -1628,11 +1635,30 @@ export async function createAppServer(options: AppServerOptions = {}) {
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.
-      if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+      if (!approvalHmacKey) {
         throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
       }
+      const verifyApproval: VerifyNativePublishingApproval = (
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+      ) => verifyNativePublishingApprovalWithKey(
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+        approvalHmacKey,
+      );
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
         trustedDataRoot: executionAuthorityRoot,
+        verifyApproval,
         resolveRequest: async (execution) => {
           // Capture before any asynchronous resolver work. Repository records
           // are application-owned and changed cooperatively on this JS thread.
@@ -2433,10 +2459,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const { key: approvalKey } = await resolveNativeApprovalKeyForDataRoot({ dataRoot });
-  if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
-    const app = await createAppServer({ dataRoot });
+    const app = await createAppServer({
+      dataRoot,
+      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+    });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
