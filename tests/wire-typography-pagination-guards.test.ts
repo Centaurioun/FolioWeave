@@ -57,6 +57,8 @@ async function buildCustomDocxBuffer(paragraphs: string[]): Promise<Buffer> {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
+const tokensByBaseUrl = new Map<string, string>();
+
 async function createTestServer(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-guards-wiring-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
@@ -81,8 +83,13 @@ async function createTestServer(t: test.TestContext) {
         server.close((error) => (error ? reject(error) : resolve()))
       )
   );
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localToken = String(app.locals.localApiToken);
+  tokensByBaseUrl.set(baseUrl, localToken);
+  t.after(() => tokensByBaseUrl.delete(baseUrl));
   return {
-    baseUrl: `http://127.0.0.1:${address.port}`,
+    baseUrl,
+    localToken,
     project,
     repository,
     projectsRoot,
@@ -97,7 +104,10 @@ async function jsonRequest(
 ) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
+    },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: (await response.json()) as Record<string, any> };
@@ -120,7 +130,7 @@ test('server-guards barrel exports server-only guards while browser barrel stays
 });
 
 test('POST /api/projects/:projectId/files runs Turkish typography & BiDi audits without mutating prose and hydrates snapshot + legacy workspace-v1.json', async (t) => {
-  const { baseUrl, project, projectsRoot } = await createTestServer(t);
+  const { baseUrl, localToken, project, projectsRoot } = await createTestServer(t);
 
   // Decomposed NFD Turkish diacritics + bad soft hyphens + undeclared Arabic RTL text
   const nfdHeadline = 'I\u0307stanbul ve c\u0327ag\u0306das\u0327 mizanpaj';
@@ -138,6 +148,7 @@ test('POST /api/projects/:projectId/files runs Turkish typography & BiDi audits 
 
   const uploadRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
     method: 'POST',
+    headers: { 'X-FolioWeave-Local-Token': localToken },
     body: form,
   });
   assert.equal(uploadRes.status, 201);
