@@ -53,6 +53,121 @@ export const PersistedProjectDesignDnaStateSchema = z.object({
 });
 export type PersistedProjectDesignDnaState = z.infer<typeof PersistedProjectDesignDnaStateSchema>;
 
+export type AutoDesignDnaExtractionStatus =
+  | { status: 'completed'; stateVersion: number }
+  | { status: 'failed'; retryable: boolean; error: string }
+  | { status: 'skipped' };
+
+export function expectedDesignDnaLibraryId(projectId: string): string {
+  return `lib-${projectId}`;
+}
+
+/**
+ * Validates that a persisted Design DNA state entry is bound to its owning project
+ * (libraryId, publicationName, non-sample status) and that every era, archetype,
+ * and rule source-provenance hash corresponds to an IDML report owned by that project.
+ * Fails closed by throwing on any mismatch.
+ */
+export function validatePersistedProjectDesignDnaState(params: {
+  projectId: string;
+  publicationName: string;
+  isSampleData: boolean;
+  ownedIdmlReports: IdmlInspectionReport[];
+  state: PersistedProjectDesignDnaState;
+}): void {
+  const { projectId, publicationName, isSampleData, ownedIdmlReports, state } = params;
+  if (isSampleData) {
+    throw new Error(
+      `PERSISTED_DESIGN_DNA_INVALID: Sample project "${projectId}" cannot own persisted Design DNA state.`
+    );
+  }
+  const expectedLibId = expectedDesignDnaLibraryId(projectId);
+  if (state.library.libraryId !== expectedLibId) {
+    throw new Error(
+      `PERSISTED_DESIGN_DNA_PROJECT_MISMATCH: Library ID "${state.library.libraryId}" does not match owning project "${projectId}" (expected "${expectedLibId}").`
+    );
+  }
+  if (state.library.publicationName !== publicationName) {
+    throw new Error(
+      `PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Library publication "${state.library.publicationName}" does not match owning project "${projectId}" publication "${publicationName}".`
+    );
+  }
+
+  const ownedIdmlSha256s = new Set(
+    ownedIdmlReports.map((report) => report.sha256.toLowerCase())
+  );
+  if (ownedIdmlSha256s.size === 0) {
+    throw new Error(
+      `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Project "${projectId}" has no owned IDML records for persisted Design DNA state.`
+    );
+  }
+
+  // Validate library internal consistency (duplicate IDs / schema invariants)
+  ArchetypeLibraryStore.fromJSON(state.library);
+
+  const seenEraIds = new Set<string>();
+  for (const era of state.eras) {
+    if (seenEraIds.has(era.eraId)) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_DUPLICATE_ERA: Duplicate era "${era.eraId}" in project "${projectId}".`
+      );
+    }
+    seenEraIds.add(era.eraId);
+    if (era.publicationName !== publicationName) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Era "${era.eraId}" publication "${era.publicationName}" does not match owning project "${projectId}" publication "${publicationName}".`
+      );
+    }
+    if (era.contributingIssueHashes.length === 0) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" in project "${projectId}" has no contributing issue hashes.`
+      );
+    }
+    for (const hash of era.contributingIssueHashes) {
+      if (!ownedIdmlSha256s.has(hash.toLowerCase())) {
+        throw new Error(
+          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" references source hash "${hash}" not owned by project "${projectId}".`
+        );
+      }
+    }
+  }
+
+  for (const archetype of state.library.archetypes) {
+    const primaryHash = archetype.provenance.sourceSha256.toLowerCase();
+    if (!ownedIdmlSha256s.has(primaryHash)) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" references source hash "${archetype.provenance.sourceSha256}" not owned by project "${projectId}".`
+      );
+    }
+    for (const sec of archetype.secondaryEvidence ?? []) {
+      if (!ownedIdmlSha256s.has(sec.sourceSha256.toLowerCase())) {
+        throw new Error(
+          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" secondary evidence references source hash "${sec.sourceSha256}" not owned by project "${projectId}".`
+        );
+      }
+    }
+  }
+
+  for (const rule of state.library.rules) {
+    const primaryHash = rule.provenance.sourceSha256.toLowerCase();
+    if (!ownedIdmlSha256s.has(primaryHash)) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" references source hash "${rule.provenance.sourceSha256}" not owned by project "${projectId}".`
+      );
+    }
+    for (const src of rule.supportingSources ?? []) {
+      if (!ownedIdmlSha256s.has(src.sourceFileHash.toLowerCase())) {
+        throw new Error(
+          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" supporting source references hash "${src.sourceFileHash}" not owned by project "${projectId}".`
+        );
+      }
+    }
+  }
+
+  // Verify override trace hash chain on load
+  EditorialOverrideTraceLedger.fromJSON(state.overrideTraces);
+}
+
 export function assertDesignDnaStateVersion(
   state: PersistedProjectDesignDnaState,
   expectedStateVersion: number
@@ -378,9 +493,23 @@ export function extractProjectDesignDna(params: {
   const eraId = (params.eraId?.trim() || params.existingState?.activeEraId || DEFAULT_DESIGN_ERA_ID);
   const extractedAt = params.extractedAt ?? new Date().toISOString();
 
+  const expectedLibId = expectedDesignDnaLibraryId(params.projectId);
+  if (params.existingState) {
+    if (params.existingState.library.libraryId !== expectedLibId) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PROJECT_MISMATCH: Existing library "${params.existingState.library.libraryId}" does not match project "${params.projectId}".`
+      );
+    }
+    if (params.existingState.library.publicationName !== params.publicationName) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Existing library publication "${params.existingState.library.publicationName}" does not match project "${params.projectId}".`
+      );
+    }
+  }
+
   const store = params.existingState
     ? ArchetypeLibraryStore.fromJSON(params.existingState.library)
-    : new ArchetypeLibraryStore(`lib-${params.projectId}`, params.publicationName, extractedAt);
+    : new ArchetypeLibraryStore(expectedLibId, params.publicationName, extractedAt);
 
   const featuresList = sortedReports.map((report) => extractPublicationLayoutFeatures(report));
 

@@ -27,6 +27,7 @@ import {
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
 import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
@@ -1014,6 +1015,266 @@ test('6. Two-project isolation regression: extraction, review, overrides, and qu
     } finally {
       server.close();
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('7. Post-commit automatic Design DNA extraction failure does not report committed IDML ingest as rejected, preserves artifact-store coherence, and allows retry without duplicate ingest', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-ingest-fault-'));
+  try {
+    let armed = false;
+    let manifestWriteCount = 0;
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const artifactsRoot = path.join(tmpDir, 'artifacts-v1');
+    const repo = new ProjectRepository(projectsRoot, (stage) => {
+      if (armed && stage === 'manifest-write') {
+        manifestWriteCount += 1;
+        // Allow write #1 (base IDML commit) to succeed; fail write #2 (automatic DNA-state persist)
+        if (manifestWriteCount === 2) {
+          armed = false;
+          throw new Error('injected DNA-state manifest-write failure');
+        }
+      }
+    });
+    const artifactStore = new LocalArtifactStore(artifactsRoot);
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+      artifactStore,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const project = repo.createProject({
+        name: 'DNA Persistence Fault Project',
+        publicationTitle: 'Tutarlılık Dergisi',
+      });
+
+      const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+      const form = new FormData();
+      form.append(
+        'file',
+        new Blob([new Uint8Array(idmlBuf)], { type: 'application/octet-stream' }),
+        'sayi90_forma01.idml'
+      );
+
+      // Arm fault: base IDML persist succeeds (write #1), DNA-state persist fails (write #2)
+      armed = true;
+      manifestWriteCount = 0;
+      const uploadRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+        method: 'POST',
+        headers: {
+          Origin: baseUrl,
+          [LOCAL_API_TOKEN_HEADER]: localApiToken,
+        },
+        body: form,
+      });
+
+      // 1. API response semantics must match durable repository state (201 Accepted, NOT 422 Rejected)
+      assert.equal(uploadRes.status, 201, 'Committed IDML ingest must not be reported as rejected when post-commit DNA persist fails');
+      assert.equal(manifestWriteCount, 2, 'Fixture must have executed base IDML persist and failed DNA-state persist');
+      const uploadBody = await uploadRes.json();
+      assert.ok(uploadBody.file?.fileId);
+      assert.ok(uploadBody.idmlReport?.fileId === uploadBody.file.fileId);
+      assert.equal(uploadBody.designDnaExtraction?.status, 'failed');
+      assert.equal(uploadBody.designDnaExtraction?.retryable, true);
+      assert.match(uploadBody.designDnaExtraction?.error ?? '', /injected DNA-state manifest-write failure/);
+
+      // 2. Artifact-store source and repository file identity remain coherent
+      assert.ok(uploadBody.artifact?.artifactId);
+      assert.equal(uploadBody.artifact.sha256, uploadBody.file.sha256);
+      assert.equal(uploadBody.artifact.sizeBytes, uploadBody.file.sizeBytes);
+      const storedArtifactMeta = await artifactStore.get(uploadBody.artifact.artifactId);
+      assert.ok(storedArtifactMeta);
+      assert.equal(storedArtifactMeta.projectId, project.projectId);
+      assert.equal(storedArtifactMeta.sha256, uploadBody.file.sha256);
+      assert.equal(storedArtifactMeta.sizeBytes, uploadBody.file.sizeBytes);
+      const storedArtifactBytes = await artifactStore.read(uploadBody.artifact.artifactId);
+      const repoBytes = repo.getFileBuffer(uploadBody.file.fileId);
+      assert.ok(repoBytes);
+      assert.equal(Buffer.compare(storedArtifactBytes, repoBytes), 0);
+
+      // 3. Durable repository state matches API response both live and after disk reload
+      assert.equal(repo.getDesignDnaSummary(project.projectId), null);
+      const reloadedBeforeRetry = new ProjectRepository(projectsRoot);
+      await reloadedBeforeRetry.ensureInitialized();
+      const reloadedSnap = reloadedBeforeRetry.getWorkspaceSnapshot(project.projectId);
+      assert.ok(reloadedSnap);
+      const reloadedIdmlFiles = reloadedSnap.files.filter((f) => f.kind === 'idml');
+      assert.equal(reloadedIdmlFiles.length, 1);
+      assert.equal(reloadedIdmlFiles[0]?.fileId, uploadBody.file.fileId);
+      assert.equal(reloadedIdmlFiles[0]?.sha256, uploadBody.file.sha256);
+      assert.equal(reloadedSnap.designDna, undefined);
+
+      // 4. Client retries extraction (not file re-upload): succeeds without creating a duplicate accepted ingest
+      const retryRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(retryRes.status, 200);
+      const retryBody = await retryRes.json();
+      assert.equal(retryBody.designDna.stateVersion, 1);
+      assert.ok(retryBody.designDna.rules.length > 0);
+      assert.ok(retryBody.designDna.archetypes.length > 0);
+
+      const finalSnap = repo.getWorkspaceSnapshot(project.projectId);
+      assert.ok(finalSnap);
+      assert.equal(
+        finalSnap.files.filter((f) => f.kind === 'idml' && f.status !== 'rejected').length,
+        1,
+        'Retrying extraction must not create a duplicate accepted IDML ingest'
+      );
+      assert.equal(finalSnap.files.filter((f) => f.kind === 'idml')[0]?.fileId, uploadBody.file.fileId);
+    } finally {
+      server.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('8. Reload fails closed when persisted Design DNA state is swapped, duplicated, or carries foreign source provenance, and exposes neither summary nor bundle', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-provenance-bind-'));
+  try {
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const repo = new ProjectRepository(projectsRoot);
+    await repo.ensureInitialized();
+
+    const projectA = repo.createProject({
+      name: 'Proje A — Mimarlık',
+      publicationTitle: 'Mimarlık Dergisi',
+    });
+    const projectB = repo.createProject({
+      name: 'Proje B — Edebiyat',
+      publicationTitle: 'Edebiyat Dergisi',
+    });
+
+    await repo.ingestBuffer(
+      projectA.projectId,
+      'mimarlik_01.idml',
+      await buildSyntheticIdmlBuffer('minimal-valid'),
+      false
+    );
+    await repo.ingestBuffer(
+      projectB.projectId,
+      'edebiyat_01.idml',
+      await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+      false
+    );
+
+    const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+    const originalManifestText = await fs.readFile(manifestPath, 'utf8');
+    const originalManifest = JSON.parse(originalManifestText) as {
+      designDnaStates: Array<[string, Record<string, unknown>]>;
+    };
+    const entryA = originalManifest.designDnaStates.find(([id]) => id === projectA.projectId);
+    const entryB = originalManifest.designDnaStates.find(([id]) => id === projectB.projectId);
+    assert.ok(entryA && entryB, 'Both projects must have persisted Design DNA states');
+
+    // Control: untouched manifest reloads cleanly and keeps states bound to their own projects
+    const cleanReload = new ProjectRepository(projectsRoot);
+    await cleanReload.ensureInitialized();
+    const cleanBundleA = cleanReload.buildProjectDesignDnaBundle(projectA.projectId);
+    const cleanBundleB = cleanReload.buildProjectDesignDnaBundle(projectB.projectId);
+    assert.ok(cleanBundleA && cleanBundleB);
+    assert.equal(cleanBundleA.publicationName, 'Mimarlık Dergisi');
+    assert.equal(cleanBundleB.publicationName, 'Edebiyat Dergisi');
+
+    const writeTamperedAndVerifyFailClosed = async (
+      mutator: (manifest: { designDnaStates: Array<[string, Record<string, unknown>]> }) => void,
+      expectedError: RegExp,
+      label: string
+    ) => {
+      const tampered = JSON.parse(originalManifestText) as {
+        designDnaStates: Array<[string, Record<string, unknown>]>;
+      };
+      mutator(tampered);
+      await fs.writeFile(manifestPath, JSON.stringify(tampered), { mode: 0o600 });
+      const tamperedRepo = new ProjectRepository(projectsRoot);
+      await assert.rejects(
+        () => tamperedRepo.ensureInitialized(),
+        expectedError,
+        `${label}: reload must fail closed`
+      );
+      // Neither summary nor bundle export may expose any project's state after failed reload
+      assert.equal(tamperedRepo.getDesignDnaSummary(projectA.projectId), null, `${label}: summary A must be null`);
+      assert.equal(tamperedRepo.getDesignDnaSummary(projectB.projectId), null, `${label}: summary B must be null`);
+      assert.equal(tamperedRepo.buildProjectDesignDnaBundle(projectA.projectId), null, `${label}: bundle A must be null`);
+      assert.equal(tamperedRepo.buildProjectDesignDnaBundle(projectB.projectId), null, `${label}: bundle B must be null`);
+    };
+
+    // Case 1: Swapped state entries between Project A and Project B
+    await writeTamperedAndVerifyFailClosed(
+      (manifest) => {
+        manifest.designDnaStates = [
+          [projectA.projectId, structuredClone(entryB[1])],
+          [projectB.projectId, structuredClone(entryA[1])],
+        ];
+      },
+      /PERSISTED_DESIGN_DNA_PROJECT_MISMATCH/,
+      'swapped project states'
+    );
+
+    // Case 2: Duplicate state key in manifest
+    await writeTamperedAndVerifyFailClosed(
+      (manifest) => {
+        manifest.designDnaStates = [
+          [projectA.projectId, structuredClone(entryA[1])],
+          [projectA.projectId, structuredClone(entryA[1])],
+        ];
+      },
+      /duplicate project key/i,
+      'duplicate state key'
+    );
+
+    // Case 3: Rewritten libraryId to match Project A while keeping Project B's publicationName
+    await writeTamperedAndVerifyFailClosed(
+      (manifest) => {
+        const forgedB = structuredClone(entryB[1]) as {
+          library: { libraryId: string; publicationName: string };
+        };
+        forgedB.library.libraryId = `lib-${projectA.projectId}`;
+        manifest.designDnaStates = [
+          [projectA.projectId, forgedB],
+          [projectB.projectId, structuredClone(entryB[1])],
+        ];
+      },
+      /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/,
+      'mismatched publicationName'
+    );
+
+    // Case 4: Rewritten libraryId AND publicationName on Project B's state, but carrying Project B's IDML source hashes
+    await writeTamperedAndVerifyFailClosed(
+      (manifest) => {
+        const forgedB = structuredClone(entryB[1]) as {
+          library: { libraryId: string; publicationName: string };
+          eras: Array<{ publicationName: string }>;
+        };
+        forgedB.library.libraryId = `lib-${projectA.projectId}`;
+        forgedB.library.publicationName = projectA.publicationTitle;
+        for (const era of forgedB.eras) {
+          era.publicationName = projectA.publicationTitle;
+        }
+        manifest.designDnaStates = [
+          [projectA.projectId, forgedB],
+          [projectB.projectId, structuredClone(entryB[1])],
+        ];
+      },
+      /PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH/,
+      'foreign source provenance hashes'
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

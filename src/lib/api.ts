@@ -230,6 +230,10 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?:
+      | { status: 'completed'; stateVersion: number }
+      | { status: 'failed'; retryable: boolean; error: string }
+      | { status: 'skipped' };
   }> {
     const form = new FormData();
     form.append('file', file);
@@ -241,6 +245,10 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        designDnaExtraction?:
+          | { status: 'completed'; stateVersion: number }
+          | { status: 'failed'; retryable: boolean; error: string }
+          | { status: 'skipped' };
       }>(r)
     );
   },

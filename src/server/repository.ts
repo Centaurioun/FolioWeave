@@ -35,10 +35,10 @@ import {
 import {
   ArchetypeLibraryStore,
   EditorialOverrideTrace,
-  EditorialOverrideTraceLedger,
   type DesignDnaConstraintBundle,
 } from '../../packages/design-dna/src/index.ts';
 import {
+  AutoDesignDnaExtractionStatus,
   PersistedProjectDesignDnaState,
   PersistedProjectDesignDnaStateSchema,
   ProjectDesignDnaSummary,
@@ -48,6 +48,7 @@ import {
   buildProjectDesignDnaSummary,
   extractProjectDesignDna,
   syncDesignProfileFromLibrary,
+  validatePersistedProjectDesignDnaState,
 } from './design-dna-state.ts';
 
 export interface ProjectWorkspaceSnapshot {
@@ -341,10 +342,26 @@ export class ProjectRepository {
       if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
       this.issueCompositions.set(id, value);
     }
+    const seenDesignDnaProjectIds = new Set<string>();
     for (const [id, value] of parsed.designDnaStates ?? []) {
-      if (!projectIds.has(id)) throw new Error('Persisted Design DNA state project reference is invalid');
-      // Verify override trace hash chain on load
-      EditorialOverrideTraceLedger.fromJSON(value.overrideTraces);
+      if (seenDesignDnaProjectIds.has(id)) {
+        throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
+      }
+      const ownerProject = this.projects.get(id);
+      if (!ownerProject) {
+        throw new Error('Persisted Design DNA state project reference is invalid');
+      }
+      seenDesignDnaProjectIds.add(id);
+      const ownedIdmlReports = Array.from(this.idmlReports.values()).filter(
+        (report) => filesById.get(report.fileId)?.projectId === id
+      );
+      validatePersistedProjectDesignDnaState({
+        projectId: ownerProject.projectId,
+        publicationName: ownerProject.publicationTitle,
+        isSampleData: ownerProject.isSampleData,
+        ownedIdmlReports,
+        state: value,
+      });
       this.designDnaStates.set(id, value);
     }
     return parsed;
@@ -795,6 +812,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     if (!this.initialized) await this.ensureInitialized();
@@ -810,6 +828,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
     if (!this.projects.has(projectId)) {
@@ -911,15 +930,28 @@ export class ProjectRepository {
       this.idmlReports.set(fileId, report);
       this.persistWithBlobCleanup(blobPath, byteLength);
       const ownerProject = this.projects.get(projectId);
+      let designDnaExtraction: AutoDesignDnaExtractionStatus = { status: 'skipped' };
       if (
         !isSampleData &&
         ownerProject &&
         !ownerProject.isSampleData &&
         report.spreads.some((spread) => spread.spreadType === 'document-spread')
       ) {
-        this.extractDesignDna(projectId);
+        try {
+          const extracted = this.extractDesignDna(projectId);
+          designDnaExtraction = {
+            status: 'completed',
+            stateVersion: extracted.designDna.stateVersion,
+          };
+        } catch (extractionError) {
+          designDnaExtraction = {
+            status: 'failed',
+            retryable: !this.persistenceUncertain,
+            error: (extractionError as Error).message,
+          };
+        }
       }
-      return { file: record, idmlReport: report };
+      return { file: record, idmlReport: report, designDnaExtraction };
     }
 
     if (lower.endsWith('.docx')) {
