@@ -64,15 +64,73 @@ export class IssuePlanOptimizePreviewError extends Error {
   }
 }
 
+export interface PreviewIssuePlanOptimizationOptions {
+  /** Optional IDML inspection seam for deterministic concurrency tests. */
+  inspectIdml?: typeof inspectIdmlBuffer;
+}
+
 function digestBytes(bytes: Buffer): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function resolveTargetPlan(
+  snapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>,
+  projectId: string,
+  planId: string | undefined
+): VersionedIssuePlan | undefined {
+  if (planId) {
+    const plan = snapshot.issuePlans.find((candidate) => candidate.planId === planId);
+    if (!plan || plan.projectId !== projectId) {
+      throw new IssuePlanOptimizePreviewError(
+        404,
+        'ISSUE_PLAN_NOT_FOUND',
+        'Önizleme için belirtilen sayı planı bu projede bulunamadı.'
+      );
+    }
+    return plan;
+  }
+  return snapshot.issuePlans[0];
+}
+
+function assertExpectedPlanVersion(
+  plan: VersionedIssuePlan | undefined,
+  expectedVersion: number | undefined
+): void {
+  if (
+    plan &&
+    expectedVersion !== undefined &&
+    plan.version !== expectedVersion
+  ) {
+    throw new IssuePlanOptimizePreviewError(
+      409,
+      'SURUM_CAKISMASI',
+      `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${plan.version}).`
+    );
+  }
+}
+
+function revalidatePlanFreshness(
+  repository: ProjectRepository,
+  projectId: string,
+  targetPlanId: string | undefined,
+  expectedVersion: number | undefined
+): VersionedIssuePlan | undefined {
+  const freshSnapshot = repository.getWorkspaceSnapshot(projectId);
+  if (!freshSnapshot) {
+    throw new IssuePlanOptimizePreviewError(404, 'PROJECT_NOT_FOUND', 'Proje bulunamadı.');
+  }
+  const freshPlan = resolveTargetPlan(freshSnapshot, projectId, targetPlanId);
+  assertExpectedPlanVersion(freshPlan, expectedVersion);
+  return freshPlan;
 }
 
 export async function previewIssuePlanOptimization(
   repository: ProjectRepository,
   projectId: string,
-  rawBody: unknown
+  rawBody: unknown,
+  options?: PreviewIssuePlanOptimizationOptions
 ): Promise<IssuePlanOptimizePreviewResult> {
+  const inspectIdml = options?.inspectIdml ?? inspectIdmlBuffer;
   const snapshot = repository.getWorkspaceSnapshot(projectId);
   if (!snapshot) {
     throw new IssuePlanOptimizePreviewError(404, 'PROJECT_NOT_FOUND', 'Proje bulunamadı.');
@@ -89,31 +147,10 @@ export async function previewIssuePlanOptimization(
   }
   const payload = parsed.data;
 
-  let existingPlan: VersionedIssuePlan | undefined;
-  if (payload.planId) {
-    existingPlan = snapshot.issuePlans.find((candidate) => candidate.planId === payload.planId);
-    if (!existingPlan || existingPlan.projectId !== projectId) {
-      throw new IssuePlanOptimizePreviewError(
-        404,
-        'ISSUE_PLAN_NOT_FOUND',
-        'Önizleme için belirtilen sayı planı bu projede bulunamadı.'
-      );
-    }
-  } else {
-    existingPlan = snapshot.issuePlans[0];
-  }
-
-  if (
-    existingPlan &&
-    payload.expectedVersion !== undefined &&
-    existingPlan.version !== payload.expectedVersion
-  ) {
-    throw new IssuePlanOptimizePreviewError(
-      409,
-      'SURUM_CAKISMASI',
-      `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${payload.expectedVersion}, mevcut: v${existingPlan.version}).`
-    );
-  }
+  const existingPlan = resolveTargetPlan(snapshot, projectId, payload.planId);
+  assertExpectedPlanVersion(existingPlan, payload.expectedVersion);
+  const targetPlanId = payload.planId ?? existingPlan?.planId;
+  const expectedVersionForFreshness = payload.expectedVersion ?? existingPlan?.version;
 
   if (payload.articles.length === 0) {
     throw new IssuePlanOptimizePreviewError(
@@ -200,7 +237,7 @@ export async function previewIssuePlanOptimization(
       );
     }
     try {
-      const fresh = await inspectIdmlBuffer(bytes, {
+      const fresh = await inspectIdml(bytes, {
         fileId: file.fileId,
         fileName: file.sanitizedName,
         isSampleData: file.isSampleData,
@@ -222,6 +259,9 @@ export async function previewIssuePlanOptimization(
       );
     }
   }
+
+  // Revalidate current plan version after asynchronous IDML reinspection
+  revalidatePlanFreshness(repository, projectId, targetPlanId, expectedVersionForFreshness);
 
   const sectionConstraints = payload.sectionConstraints ?? [];
   const hasSectionConstraints = sectionConstraints.length > 0;
@@ -325,13 +365,21 @@ export async function previewIssuePlanOptimization(
       ...(payload.expectedVersion !== undefined ? { expectedVersion: payload.expectedVersion } : {}),
     });
 
+    // Final freshness check immediately before returning the preview
+    const finalPlan = revalidatePlanFreshness(
+      repository,
+      projectId,
+      targetPlanId,
+      expectedVersionForFreshness
+    );
+
     return {
       dryRun: true,
       readOnlyPreview: true,
       evidenceClassification: 'heuristic-unmeasured',
       nativeLayoutVerified: false,
       humanApprovalRequired: true,
-      planVersion: existingPlan?.version ?? null,
+      planVersion: finalPlan?.version ?? null,
       placements: planned.placements,
       sections: planned.sections,
       budgetReport,

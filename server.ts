@@ -105,6 +105,7 @@ import { IssueCompositionService } from './src/server/issue-composition-service.
 import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
+  type PreviewIssuePlanOptimizationOptions,
 } from './src/server/issue-plan-optimizer-preview.ts';
 import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
@@ -228,6 +229,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 function getDefaultDataRoot(): string {
@@ -1556,7 +1559,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const result = await previewIssuePlanOptimization(repository, req.params.id, req.body);
+      const result = await previewIssuePlanOptimization(
+        repository,
+        req.params.id,
+        req.body,
+        options.inspectIdmlForPreview ? { inspectIdml: options.inspectIdmlForPreview } : undefined
+      );
       return res.json(result);
     } catch (error) {
       if (error instanceof IssuePlanOptimizePreviewError) {

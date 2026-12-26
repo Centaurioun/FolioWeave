@@ -17,6 +17,7 @@ import {
   type IssuePlanValidationContext,
 } from '../packages/issue-planner/src/index.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
   IssuePlanOptimizePreviewError,
@@ -1024,4 +1025,128 @@ test('PATCH /api/issue-plans/:id rolls back both plan and transition audit recor
   assert.equal(persistedPlan.version, planBefore.version);
   assert.equal(persistedPlan.sectionConstraints?.length, 2);
   assert.deepEqual(reopenedRepo.listIssuePlanTransitions('audit-cap-plan'), []);
+});
+
+test('POST /api/projects/:id/issue-plans/optimize-preview rejects with 409 SURUM_CAKISMASI when plan version advances during awaited IDML reinspection', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-preview-concurrency-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = new ProjectRepository(path.join(root, 'projects'));
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Preview Concurrency', publicationTitle: 'Synthetic Press' });
+  const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
+  const docx = await repository.ingestBuffer(project.projectId, 'art1.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  assert.ok(idml.idmlReport && docx.article);
+
+  let holdInspection = true;
+  let notifyInspectionStarted!: () => void;
+  const inspectionStarted = new Promise<void>((resolve) => {
+    notifyInspectionStarted = resolve;
+  });
+  let releaseInspection!: () => void;
+  const inspectionGate = new Promise<void>((resolve) => {
+    releaseInspection = resolve;
+  });
+
+  const app = await createAppServer({
+    projectRepository: repository,
+    dataRoot: path.join(root, 'runtime'),
+    inspectIdmlForPreview: async (buffer, metadata) => {
+      if (holdInspection) {
+        notifyInspectionStarted();
+        await inspectionGate;
+      }
+      return inspectIdmlBuffer(buffer, metadata);
+    },
+  });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(async () => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByBaseUrl.set(baseUrl, String(app.locals.localApiToken));
+  t.after(() => tokensByBaseUrl.delete(baseUrl));
+
+  // Create issue plan at version N (= 1)
+  const created = await apiRequest(baseUrl, 'POST', '/api/issue-plans', {
+    projectId: project.projectId,
+    planId: 'concurrency-preview-plan',
+    issueTitle: 'Concurrency Issue v1',
+    issueNumber: '1',
+    targetPageBudget: 16,
+    articles: [
+      makeDraftArticleItem(docx.article.articleId, 1, {
+        sectionId: 'sec-dosya',
+        sectionLabel: 'Dosya',
+        targetIssueFileId: idml.file.fileId,
+      }),
+    ],
+    sectionConstraints: [
+      { sectionId: 'sec-dosya', sectionLabel: 'Dosya', orderIndex: 0, locked: false, startPageParity: 'any' },
+    ],
+  });
+  assert.equal(created.response.status, 201, JSON.stringify(created.json));
+  const versionN = created.json.plan.version as number;
+  assert.equal(versionN, 1);
+
+  // Start optimize-preview at version N; it will pause inside awaited IDML reinspection
+  const previewPromise = apiRequest(
+    baseUrl,
+    'POST',
+    `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
+    {
+      planId: 'concurrency-preview-plan',
+      expectedVersion: versionN,
+      issueTitle: 'Concurrency Issue v1',
+      issueNumber: '1',
+      targetPageBudget: 16,
+      articles: created.json.plan.articles,
+      sectionConstraints: created.json.plan.sectionConstraints,
+    }
+  );
+
+  // Wait deterministically until IDML reinspection is in flight (past initial version check)
+  await inspectionStarted;
+
+  // Concurrently advance plan from version N to N+1 while inspection is pending
+  const updated = await apiRequest(baseUrl, 'PATCH', '/api/issue-plans/concurrency-preview-plan', {
+    expectedVersion: versionN,
+    issueTitle: 'Concurrency Issue v2',
+  });
+  assert.equal(updated.response.status, 200, JSON.stringify(updated.json));
+  assert.equal(updated.json.plan.version, versionN + 1);
+
+  // Release deferred IDML reinspection and verify the stale preview request rejects with 409
+  releaseInspection();
+  const stalePreview = await previewPromise;
+  assert.equal(stalePreview.response.status, 409, JSON.stringify(stalePreview.json));
+  assert.equal(stalePreview.json.error, 'SURUM_CAKISMASI');
+  assert.match(String(stalePreview.json.message), new RegExp(`beklenen: v${versionN}.*mevcut: v${versionN + 1}`));
+  assert.equal(stalePreview.json.dryRun, undefined);
+  assert.equal(stalePreview.json.planVersion, undefined);
+  assert.equal(stalePreview.json.placements, undefined);
+  assert.equal(stalePreview.json.sections, undefined);
+  assert.equal(stalePreview.json.budgetReport, undefined);
+  assert.equal(stalePreview.json.candidatePlans, undefined);
+
+  // Confirm repository plan stays at N+1 and a fresh preview at N+1 succeeds
+  assert.equal(repository.getIssuePlan('concurrency-preview-plan')?.version, versionN + 1);
+  holdInspection = false;
+  const freshPreview = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
+    {
+      planId: 'concurrency-preview-plan',
+      expectedVersion: versionN + 1,
+      issueTitle: 'Concurrency Issue v2',
+      issueNumber: '1',
+      targetPageBudget: 16,
+      articles: updated.json.plan.articles,
+      sectionConstraints: updated.json.plan.sectionConstraints,
+    }
+  );
+  assert.equal(freshPreview.response.status, 200, JSON.stringify(freshPreview.json));
+  assert.equal(freshPreview.json.dryRun, true);
+  assert.equal(freshPreview.json.planVersion, versionN + 1);
 });
