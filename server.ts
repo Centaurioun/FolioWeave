@@ -221,7 +221,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
     isDiscoveryRequest: security.isDiscoveryRequest,
     isDiscoveryStatusReadRequest: security.isDiscoveryStatusReadRequest,
   };
-
   const nativeReadiness = new NativeReadinessService(ctx);
   const operationAdmission = new OperationAdmissionService(ctx);
   const executionAuthority = new ExecutionAuthorityFacade(ctx, operationAdmission);
@@ -233,7 +232,6 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.use(security.apiSecurityMiddleware);
 
   registerPreJsonNativeRoutes(app, ctx);
-
   app.use(express.json({
     limit: '5mb',
     verify: captureRawBodyText,
