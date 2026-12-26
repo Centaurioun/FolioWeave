@@ -52,21 +52,34 @@ test('CLI token reader accepts only a private active token file and does not dis
 test('pilot preparation fails closed before any request when the documented token file is absent or unsafe', async (t) => {
   const { root, pilotRoot, dataRoot } = await workspace();
   t.after(() => rm(root, { recursive: true, force: true }));
-  await rm(path.join(dataRoot, 'local-api-token'));
-  let calls = 0;
-  const fetchImpl: typeof fetch = async () => { calls += 1; return new Response(); };
-  await assert.rejects(
-    () => prepareSyntheticPilot({
-      baseUrl: BASE_URL,
-      pairingSecret: SECRET,
-      outputDir: path.join(pilotRoot, 'missing-token'),
-      workspaceRoot: root,
-      dataRoot,
-      fetchImpl,
-    }),
-    /active local API token is unavailable or unsafe/,
-  );
-  assert.equal(calls, 0, 'missing token must fail before the first API request');
+  const tokenPath = path.join(dataRoot, 'local-api-token');
+  const targetPath = path.join(dataRoot, 'token-target');
+  const cases: Array<{ name: string; setup: () => Promise<void> }> = [
+    { name: 'absent token', setup: async () => undefined },
+    { name: 'group/world-readable token', setup: async () => { await writeFile(tokenPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o644, flag: 'wx' }); } },
+    { name: 'symlink token', setup: async () => { await writeFile(targetPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o600, flag: 'wx' }); await symlink(targetPath, tokenPath); } },
+    { name: 'malformed token content', setup: async () => { await writeFile(tokenPath, 'not-a-valid-token\n', { mode: 0o600, flag: 'wx' }); } },
+  ];
+  for (const item of cases) {
+    await rm(tokenPath, { force: true });
+    await rm(targetPath, { force: true });
+    await item.setup();
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => { calls += 1; return new Response(); };
+    await assert.rejects(
+      () => prepareSyntheticPilot({
+        baseUrl: BASE_URL,
+        pairingSecret: SECRET,
+        outputDir: path.join(pilotRoot, `invalid-token-${item.name.replace(/[^a-z0-9-]/gi, '-')}`),
+        workspaceRoot: root,
+        dataRoot,
+        fetchImpl,
+      }),
+      /active local API token is unavailable or unsafe/,
+      item.name,
+    );
+    assert.equal(calls, 0, `${item.name} must fail before the first API request`);
+  }
 });
 
 async function mkdirPrivate(directory: string) {
