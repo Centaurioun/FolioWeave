@@ -1003,6 +1003,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
+    const fetchSite = req.get('sec-fetch-site');
+    const sameOriginContext = hasSameOriginLoopbackRequest(req) || fetchSite === 'same-origin';
+    if (!sameOriginContext || (fetchSite !== undefined && fetchSite !== 'same-origin')) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     const file = repository.getFile(req.params.fileId);
     if (!file) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });

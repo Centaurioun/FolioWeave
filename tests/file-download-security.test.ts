@@ -68,35 +68,48 @@ test('source downloads block rejected files and apply safe browser headers and i
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) =>
     target.server.close((error) => error ? reject(error) : resolve())));
+  const sameOriginHeaders = { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' };
+  const localFetch = (url: string, init: RequestInit = {}) => fetch(url, {
+    ...init,
+    headers: { ...sameOriginHeaders, ...(init.headers as Record<string, string> | undefined) },
+  });
 
-  const inlinePdf = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download?inline=1`);
+  const crossOriginDownload = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download`, {
+    headers: { Origin: 'https://attacker.invalid', 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(crossOriginDownload.status, 403, 'same-origin loopback middleware blocks a cross-origin download request');
+
+  const missingOriginDownload = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download`);
+  assert.equal(missingOriginDownload.status, 403, 'download rejects requests without same-origin loopback context');
+
+  const inlinePdf = await localFetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download?inline=1`);
   assert.equal(inlinePdf.status, 200);
   assert.match(inlinePdf.headers.get('content-disposition') ?? '', /^inline; filename="[a-zA-Z0-9._-]+"$/);
   assert.equal(inlinePdf.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(inlinePdf.headers.get('content-security-policy'), "default-src 'none'; sandbox");
 
-  const blockedRejected = await fetch(
+  const blockedRejected = await localFetch(
     `${target.baseUrl}/api/files/${rejectedFile.fileId}/download?inline=1`,
   );
   assert.equal(blockedRejected.status, 403);
 
-  const attachment = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download`);
+  const attachment = await localFetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download`);
   assert.equal(attachment.status, 200);
   assert.match(attachment.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
 
-  const inlineDocx = await fetch(`${target.baseUrl}/api/files/${docx.file.fileId}/download?inline=1`);
+  const inlineDocx = await localFetch(`${target.baseUrl}/api/files/${docx.file.fileId}/download?inline=1`);
   assert.equal(inlineDocx.status, 200);
   assert.match(inlineDocx.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/);
 
   assert.equal(masqueradingImage.file.status, 'parsed', 'current ingest labels image files from extension without decoding');
-  const inlineMasqueradingImage = await fetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
+  const inlineMasqueradingImage = await localFetch(`${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
   assert.equal(inlineMasqueradingImage.status, 200);
   assert.match(inlineMasqueradingImage.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'unvalidated SVG bytes must not enter an inline image path');
 
   const pdfRecord = repository.getFile(pdf.file.fileId)!;
   const originalMimeType = pdfRecord.mimeType;
   pdfRecord.mimeType = 'text/html';
-  const inconsistentLegacyPdf = await fetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download?inline=1`);
+  const inconsistentLegacyPdf = await localFetch(`${target.baseUrl}/api/files/${pdf.file.fileId}/download?inline=1`);
   assert.equal(inconsistentLegacyPdf.status, 200);
   assert.match(inconsistentLegacyPdf.headers.get('content-disposition') ?? '', /^attachment; filename="[a-zA-Z0-9._-]+"$/, 'inconsistent stored MIME metadata must not enter the inline path');
   pdfRecord.mimeType = originalMimeType;
