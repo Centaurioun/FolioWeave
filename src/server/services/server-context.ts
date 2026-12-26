@@ -38,7 +38,7 @@ export interface AppServerOptions {
   projectRepository?: ProjectRepository;
   now?: () => number;
   nativeDiscoveryEnabled?: boolean;
-  /** Test-only origin override; production discovery remains fixed to 127.0.0.1:3000. */
+  /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:3000` for discovery/status checks when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
@@ -65,7 +65,11 @@ export interface ServerRuntimeContext {
   indesignAdapter: AdobeInDesignUxpRendererAdapter;
   upload: multer.Multer;
   discoveryEndpointOrigin: string;
-  discoveryHost: string;
+  isStandardLoopbackApiRequest: (req: express.Request) => boolean;
+  isSameOriginLoopbackBrowserRequest: (req: express.Request) => boolean;
+  isSupportedDownloadRequest: (req: express.Request) => boolean;
+  isDiscoveryRequest: (req: express.Request) => boolean;
+  isDiscoveryStatusReadRequest: (req: express.Request) => boolean;
 }
 
 export function getDefaultDataRoot(): string {
@@ -149,64 +153,6 @@ export function getCookie(req: express.Request, name: string): string | undefine
     }
   }
   return undefined;
-}
-
-export function hasSameOriginLoopbackRequest(req: express.Request): boolean {
-  const origin = req.get('origin');
-  const host = req.get('host');
-  if (!origin || !host) return false;
-  try {
-    const url = new URL(origin);
-    const isLoopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]';
-    return url.protocol === 'http:' && isLoopback && url.host.toLowerCase() === host.toLowerCase();
-  } catch {
-    return false;
-  }
-}
-
-export function hasSupportedDownloadRequestContext(req: express.Request): boolean {
-  const origin = req.get('origin');
-  const fetchSite = req.get('sec-fetch-site');
-  const host = req.get('host');
-  const referer = req.get('referer');
-
-  // Explicit contradictory or invalid evidence always rejects. Fetch Metadata
-  // is not allowed to override a present Origin header.
-  if (fetchSite !== undefined && fetchSite !== 'same-origin') return false;
-  if (origin !== undefined) {
-    if (!hasSameOriginLoopbackRequest(req)) return false;
-    if (referer === undefined) return true;
-    try {
-      const url = new URL(referer);
-      return url.protocol === 'http:' && url.username === '' && url.password === '' &&
-        ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) && url.host.toLowerCase() === host?.toLowerCase();
-    } catch {
-      return false;
-    }
-  }
-
-  // Supported no-Origin browser requests must still identify a loopback Host
-  // and explicitly claim same-origin. Address-bar/legacy requests with
-  // Sec-Fetch-Site: none or no Fetch Metadata are intentionally unsupported.
-  if (fetchSite !== 'same-origin' || !host) return false;
-  if (referer !== undefined) {
-    try {
-      const url = new URL(referer);
-      if (url.protocol !== 'http:' || url.username !== '' || url.password !== '' ||
-          !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.host.toLowerCase() !== host.toLowerCase()) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-  try {
-    const url = new URL(`http://${host}`);
-    return url.username === '' && url.password === '' && url.pathname === '/' && !url.search && !url.hash &&
-      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) && url.port !== '';
-  } catch {
-    return false;
-  }
 }
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';

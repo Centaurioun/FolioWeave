@@ -1,7 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import type express from 'express';
 import { getAIProviderStatus } from '../../../packages/ai-provider/src/index.ts';
-import { isSafeLocalMutationRequest } from '../request-origin.ts';
 import { StoryFlowServiceError } from '../story-flow-service.ts';
 import type { ServerRuntimeContext } from '../services/server-context.ts';
 
@@ -21,7 +20,7 @@ function acceptsGzip(acceptEncoding: string | undefined): boolean {
 }
 
 export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
-  const { repository, storyFlowReviewService, localPairing, jobStore, claimJournal, dryRunAdapter, indesignAdapter } = ctx;
+  const { repository, storyFlowReviewService, localPairing, jobStore, claimJournal, dryRunAdapter, indesignAdapter, isStandardLoopbackApiRequest } = ctx;
 
   // 1. GET /api/health
   app.get('/api/health', async (_req, res) => {
@@ -105,7 +104,7 @@ export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeCo
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.analyze(req.params.projectId, req.body);
@@ -121,7 +120,7 @@ export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeCo
 
   // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
   app.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
-    if (!isSafeLocalMutationRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
+    if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await storyFlowReviewService.continuation(req.params.projectId, req.body);

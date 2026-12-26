@@ -6,10 +6,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../../../packages/fixtures/src/index.ts';
 import { sanitizeFilename } from '../repository.ts';
-import {
-  hasSupportedDownloadRequestContext,
-  type ServerRuntimeContext,
-} from '../services/server-context.ts';
+import type { ServerRuntimeContext } from '../services/server-context.ts';
 
 function expectedSourceMimeType(kind: string): string | undefined {
   switch (kind) {
@@ -22,7 +19,7 @@ function expectedSourceMimeType(kind: string): string | undefined {
 }
 
 export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
-  const { repository, artifactStore, upload } = ctx;
+  const { repository, artifactStore, upload, isSupportedDownloadRequest } = ctx;
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
@@ -153,7 +150,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
-    if (!hasSupportedDownloadRequestContext(req)) {
+    if (!isSupportedDownloadRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
     const file = repository.getFile(req.params.fileId);
@@ -218,6 +215,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
         'Content-Type',
         isIdml ? 'application/vnd.adobe.indesign-idml-package' : isZip ? 'application/zip' : isJson ? 'application/json; charset=utf-8' : 'application/octet-stream',
       );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('X-Artifact-SHA256', metadata.sha256);
       res.setHeader('X-Validation-Status', metadata.validationStatus);
       const fileName = metadata.kind === 'report' ? `folio-${metadata.artifactId}-qc.${extension}` : `folio-${metadata.artifactId}.${extension}`;

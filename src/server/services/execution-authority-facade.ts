@@ -33,7 +33,6 @@ import type { OperationAdmissionService } from './operation-admission-service.ts
 import {
   getCookie,
   getOperationContext,
-  hasSameOriginLoopbackRequest,
   type ServerRuntimeContext,
 } from './server-context.ts';
 
@@ -404,9 +403,9 @@ export class ExecutionAuthorityFacade {
   }
 
   registerRoutes(app: express.Express): void {
-    const { localPairing, options } = this.ctx;
+    const { localPairing, options, isSameOriginLoopbackBrowserRequest } = this.ctx;
     registerExecutionAuthorityRoutes(app, {
-      authenticate: (req) => hasSameOriginLoopbackRequest(req)
+      authenticate: (req) => isSameOriginLoopbackBrowserRequest(req)
         ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null
         : null,
       resolveScope: async (value) => this.executionProjection(await this.resolveExecutionDescriptor(value)),

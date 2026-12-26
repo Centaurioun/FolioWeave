@@ -1,18 +1,16 @@
 import type express from 'express';
 import {
   getCookie,
-  hasSameOriginLoopbackRequest,
   type ServerRuntimeContext,
 } from '../services/server-context.ts';
 
 export function registerLocalIdentityRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
-  const { localPairing, options, discoveryHost, discoveryEndpointOrigin } = ctx;
+  const { localPairing, options, isDiscoveryStatusReadRequest, isSameOriginLoopbackBrowserRequest } = ctx;
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
   app.get('/api/local-identity/status', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (req.get('host') !== discoveryHost || req.get('sec-fetch-site') !== 'same-origin' ||
-        (req.get('origin') !== undefined && req.get('origin') !== discoveryEndpointOrigin)) {
+    if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -21,7 +19,7 @@ export function registerLocalIdentityRoutes(app: express.Express, ctx: ServerRun
 
   app.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     if (!localPairing.enabled) {
@@ -43,7 +41,7 @@ export function registerLocalIdentityRoutes(app: express.Express, ctx: ServerRun
 
   app.post('/api/local-identity/unpair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
     }
     const sessionToken = getCookie(req, 'folio_local_session');

@@ -1,8 +1,8 @@
 import type express from 'express';
+import { strictJsonPreflightMiddleware } from '../strict-json-preflight.ts';
 import type { OperationAdmissionService } from '../services/operation-admission-service.ts';
 import {
   getCookie,
-  hasSameOriginLoopbackRequest,
   type ServerRuntimeContext,
 } from '../services/server-context.ts';
 
@@ -11,11 +11,11 @@ export function registerOperationRoutes(
   ctx: ServerRuntimeContext,
   operationAdmission: OperationAdmissionService,
 ): void {
-  const { localPairing } = ctx;
+  const { localPairing, isSameOriginLoopbackBrowserRequest } = ctx;
 
-  app.post('/api/operations/approvals', async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -27,7 +27,7 @@ export function registerOperationRoutes(
 
   app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -48,7 +48,7 @@ export function registerOperationRoutes(
   app.post('/api/operations/admit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
-    if (!hasSameOriginLoopbackRequest(req)) {
+    if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_ADMISSION_ORIGIN_REQUIRED', ...disabled });
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));

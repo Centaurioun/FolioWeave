@@ -20,7 +20,8 @@ import { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
-import { isSafeLocalMutationRequest } from './src/server/request-origin.ts';
+import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
+import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
@@ -185,13 +186,40 @@ export async function createAppServer(options: AppServerOptions = {}) {
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
-  const discoveryEndpointOrigin = options.nativeDiscoveryEndpointOrigin ?? 'http://127.0.0.1:3000';
-  const discoveryEndpoint = new URL(discoveryEndpointOrigin);
-  if (discoveryEndpoint.protocol !== 'http:' || discoveryEndpoint.hostname !== '127.0.0.1' ||
-      discoveryEndpoint.username || discoveryEndpoint.password || discoveryEndpoint.pathname !== '/' ||
-      discoveryEndpoint.search || discoveryEndpoint.hash || !discoveryEndpoint.port) {
+  const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
+    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
+    : null;
+  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
     throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
   }
+  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin;
+  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
+  const isStandardLoopbackApiRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'standard-api',
+      requireHost: true,
+      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+    });
+  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'same-origin-browser',
+      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+    });
+  const isSupportedDownloadRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'source-download',
+      ...(configuredLoopbackOrigin ? { expectedOrigin: configuredLoopbackOrigin } : {}),
+    });
+  const isDiscoveryRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'discovery-mutation',
+      expectedOrigin: discoveryEndpointOrigin,
+    });
+  const isDiscoveryStatusReadRequest = (req: express.Request): boolean =>
+    isSafeLocalLoopbackRequest(req, {
+      policy: 'discovery-status-read',
+      expectedOrigin: discoveryEndpointOrigin,
+    });
 
   const ctx: ServerRuntimeContext = {
     options,
@@ -214,7 +242,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
     indesignAdapter,
     upload,
     discoveryEndpointOrigin,
-    discoveryHost: discoveryEndpoint.host,
+    isStandardLoopbackApiRequest,
+    isSameOriginLoopbackBrowserRequest,
+    isSupportedDownloadRequest,
+    isDiscoveryRequest,
+    isDiscoveryStatusReadRequest,
   };
 
   const nativeReadiness = new NativeReadinessService(ctx);
@@ -225,12 +257,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const app = express();
   app.use((req, res, next) => {
     if (req.path === '/api' || req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
-    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isSafeLocalMutationRequest({
-      method: req.method,
-      host: req.get('host'),
-      origin: req.get('origin'),
-      fetchSite: req.get('sec-fetch-site'),
-    })) {
+    if ((req.path === '/api' || req.path.startsWith('/api/')) && !isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
     next();
@@ -240,16 +267,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf, encoding) => {
-      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
-      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
-        throw new Error('INVALID_UTF8_ENCODING');
-      }
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
-        fatal: true,
-        ignoreBOM: true,
-      }).decode(buf);
-    },
+    verify: captureRawBodyText,
   }));
 
   registerAiRoutes(app, ctx);
@@ -280,11 +298,13 @@ async function startServer() {
   }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
+    const parsedPort = Number(process.env.PORT);
+    const port = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 ? parsedPort : 3000;
     const app = await createAppServer({
       dataRoot,
+      nativeDiscoveryEndpointOrigin: `http://${LOCAL_SERVER_HOST}:${port}`,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
-    const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
