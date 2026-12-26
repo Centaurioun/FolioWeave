@@ -22,9 +22,11 @@ const port = Number(process.env.E2E_PORT);
 
 async function start() {
   const lease = await acquireProjectWriterLease(dataRoot, { createRoot: false, adjustRootPermissions: false });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
-  bindProjectRepository(lease, repository);
+  let closeAfterStartupFailure: (() => Promise<void>) | undefined;
+  let closeSpaAfterStartupFailure: (() => Promise<void>) | undefined;
   try {
+    const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+    bindProjectRepository(lease, repository);
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
@@ -55,29 +57,77 @@ async function start() {
     });
 
     const spa = await attachSpaFrontend(app, { mode: 'vite', hmr: false });
+    closeSpaAfterStartupFailure = () => spa.close();
     const listener = app.listen(port, '127.0.0.1');
+    closeAfterStartupFailure = async () => {
+      await closeServerAndDrainWriter(listener, spa, lease);
+    };
+    await new Promise<void>((resolve, reject) => {
+      const onListening = () => {
+        listener.off('error', onError);
+        resolve();
+      };
+      const onError = (error: Error) => {
+        listener.off('listening', onListening);
+        reject(error);
+      };
+      listener.once('listening', onListening);
+      listener.once('error', onError);
+    });
     let shutdownStarted = false;
     const shutdown = () => {
       if (shutdownStarted) return;
       shutdownStarted = true;
       void closeServerAndDrainWriter(listener, spa, lease).then(() => {
-        rmSync(dataRoot, { recursive: true, force: true });
+        try {
+          rmSync(dataRoot, { recursive: true, force: true });
+        } catch (error) {
+          console.error('FolioWeave E2E data-root cleanup failed after writer drain.', error);
+          process.exitCode = 1;
+        }
       }, (error) => {
         console.error('FolioWeave E2E shutdown failed; writer lease remains held.', error);
         process.exitCode = 1;
       });
     };
-    process.once('SIGTERM', shutdown);
-    process.once('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
   } catch (error) {
-    await lease.release();
-    rmSync(dataRoot, { recursive: true, force: true });
+    try {
+      if (closeAfterStartupFailure) await closeAfterStartupFailure();
+      else {
+        if (closeSpaAfterStartupFailure) {
+          try {
+            await closeSpaAfterStartupFailure();
+          } catch (spaError) {
+            console.error('FolioWeave E2E startup cleanup could not close the SPA server.', spaError);
+          }
+        }
+        await lease.release();
+      }
+    } catch (cleanupError) {
+      console.error('FolioWeave E2E startup failed and writer cleanup also failed; data root preserved.', {
+        startupError: error,
+        cleanupError,
+      });
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      rmSync(dataRoot, { recursive: true, force: true });
+    } catch (cleanupError) {
+      console.error('FolioWeave E2E startup failed and data-root cleanup also failed.', {
+        startupError: error,
+        cleanupError,
+      });
+      process.exitCode = 1;
+      return;
+    }
     throw error;
   }
 }
 
 void start().catch((error) => {
-  rmSync(dataRoot, { recursive: true, force: true });
   console.error(error);
   process.exitCode = 1;
 });
