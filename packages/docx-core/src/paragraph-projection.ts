@@ -1,5 +1,4 @@
-import type { ContentSegmentRole } from '../../contracts/src/index.ts';
-import type { EditorialFlowBlock } from '../../story-flow/src/index.ts';
+import type { EditorialFlowBlock, EditorialFlowBlockRole } from '../../story-flow/src/index.ts';
 import type { ContentLedgerBlock } from './content-ledger.ts';
 
 export interface ParagraphContentPresence {
@@ -20,7 +19,7 @@ export interface ProjectedDocxBlock {
   ledgerSourceOrder: number;
   /** Contiguous 0-based projected order index matching `StructuredArticle.segments[i].orderIndex`. */
   orderIndex: number;
-  role: ContentSegmentRole;
+  role: EditorialFlowBlockRole;
   headingLevel: number | null;
   text: string;
   styleName: string | null;
@@ -82,7 +81,7 @@ export function inferDocxParagraphRoleAndHeading(
   styleVal: string | null,
   text: string,
   nonEmptyParagraphIndex: number
-): { role: ContentSegmentRole; headingLevel: number | null } {
+): { role: EditorialFlowBlockRole; headingLevel: number | null } {
   const s = (styleVal ?? '').toLowerCase();
   const trimmedForHeuristic = text.trim();
   if (s === 'title' || s === 'baslik' || s === 'headline') {
@@ -154,7 +153,7 @@ export function projectDocxLedgerParagraphs(
     const orderIndex = blocks.length;
     const segmentBlockId = formatDocxSourceBlockId(orderIndex);
 
-    let role: ContentSegmentRole;
+    let role: EditorialFlowBlockRole;
     let headingLevel: number | null;
 
     if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
