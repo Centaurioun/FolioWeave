@@ -431,7 +431,6 @@ export class IssueCompositionService {
         return !segment || block.orderIndex !== index || block.sourceBlockId !== segment.sourceBlockId ||
           block.role !== segment.role || block.preservationStatus !== segment.preservationStatus;
       })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
-
       const compiled = await validateAndResolveCompiledArticle({
         article: resolved.article,
         sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),

@@ -4,6 +4,7 @@ import {
   CompiledManuscriptCompositionContractSchema,
   CompositionCapabilityFlagsSchema,
   DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+  resolveIssueCompositionStyleMapping,
   SCHEMA_VERSION,
   type CompiledManuscriptBlock,
   type CompiledManuscriptCompositionContract,
@@ -296,7 +297,7 @@ export async function validateAndResolveCompiledArticle(input: {
       throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
     }
 
-    const roleMapping = requested.roleStyleMappings.find((item) => item.role === segment.role);
+    const roleMapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
     if (!roleMapping?.paragraphStyleId) {
       throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
     }
