@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile, readdir, mkdir, symlink, link, unlink } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile, readdir, mkdir, symlink, link, unlink, chmod, lstat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { ProjectRepository, WorkspaceNotInitializedError } from '../src/server/repository.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { SCHEMA_VERSION, type IssueCompositionRecord } from '../packages/contracts/src/index.ts';
 
@@ -803,3 +803,69 @@ test('unexpected symlinks, non-regular entries, hard-linked blobs, and metadata 
     assert.deepEqual(new Set(await readdir(blobsDir)), entriesBeforeReopen, `${testCase.name}: failed write must not create new blobs`);
   }
 });
+
+test('FW-STITCH-REF-004-R2: read-only ProjectRepository fails closed on uninitialized roots, refuses writes, and preserves ordinary read-write app behavior', async (t) => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r2-repo-ro-'));
+  t.after(async () => rm(base, { recursive: true, force: true }));
+
+  // 1. Missing root fails closed with WorkspaceNotInitializedError without creating anything
+  const missingRoot = path.join(base, 'missing-projects-v1');
+  const roMissing = new ProjectRepository(missingRoot, undefined, { accessMode: 'read-only' });
+  assert.equal(roMissing.isReadOnly, true);
+  assert.equal(roMissing.accessMode, 'read-only');
+  await assert.rejects(
+    () => roMissing.ensureInitialized(),
+    (error: unknown) => error instanceof WorkspaceNotInitializedError && error.code === 'WORKSPACE_NOT_INITIALIZED',
+  );
+  assert.deepEqual(await readdir(base), []);
+
+  // 2. Ordinary read-write app repository initializes, seeds sample data, and persists writes normally
+  const appRoot = path.join(base, 'app-projects-v1');
+  const appRepo = new ProjectRepository(appRoot);
+  assert.equal(appRepo.isReadOnly, false);
+  assert.equal(appRepo.accessMode, 'read-write');
+  await appRepo.ensureInitialized();
+  const project = appRepo.createProject({ name: 'App Writer Project', publicationTitle: 'App Journal' });
+  const pngBytes = makeValidPng(512);
+  const uploaded = await appRepo.ingestBuffer(project.projectId, 'cover.png', pngBytes, false);
+  const plan = appRepo.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  appRepo.saveIssuePlan({ ...plan, issueTitle: 'Updated by App', version: plan.version + 1 });
+
+  const manifestPath = path.join(appRoot, 'workspace-v1.json');
+  const blobsDir = path.join(appRoot, 'source-bytes');
+  const manifestBefore = await readFile(manifestPath);
+  const blobsBefore = (await readdir(blobsDir)).sort();
+
+  // 3. Read-only repository loads initialized workspace without modifying manifest or blobs
+  const roLoaded = new ProjectRepository(appRoot, undefined, { accessMode: 'read-only' });
+  await roLoaded.ensureInitialized();
+  assert.equal(roLoaded.isInitialized, true);
+  assert.equal(roLoaded.getWorkspaceSnapshot(project.projectId)?.issuePlans[0]?.issueTitle, 'Updated by App');
+  assert.deepEqual(roLoaded.getFileBuffer(uploaded.file.fileId), pngBytes);
+  assert.equal(roLoaded.getSourceStorageAccounting().reliable, true);
+
+  // All mutating APIs fail closed on read-only repository
+  assert.throws(() => roLoaded.createProject({ name: 'No', publicationTitle: 'No' }), /REPOSITORY_READ_ONLY/);
+  await assert.rejects(() => roLoaded.ingestBuffer(project.projectId, 'no.png', pngBytes, false), /REPOSITORY_READ_ONLY/);
+  assert.throws(() => roLoaded.saveIssuePlan({ ...plan, version: plan.version + 2 }), /REPOSITORY_READ_ONLY/);
+  assert.throws(
+    () => roLoaded.saveIssueComposition({} as IssueCompositionRecord),
+    /REPOSITORY_READ_ONLY/,
+  );
+
+  assert.deepEqual(await readFile(manifestPath), manifestBefore);
+  assert.deepEqual((await readdir(blobsDir)).sort(), blobsBefore);
+
+  // 4. Read-only repository refuses loose source-bytes permissions without calling chmod
+  await chmod(blobsDir, 0o755);
+  t.after(async () => {
+    try { await chmod(blobsDir, 0o700); } catch { /* ignore cleanup error */ }
+  });
+  const roLooseBlobs = new ProjectRepository(appRoot, undefined, { accessMode: 'read-only' });
+  await assert.rejects(
+    () => roLooseBlobs.ensureInitialized(),
+    /Unsafe project source storage directory permissions/i,
+  );
+  assert.equal((await lstat(blobsDir)).mode & 0o777, 0o755);
+});
+

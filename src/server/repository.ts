@@ -67,9 +67,21 @@ const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 
+export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
+
 export interface ProjectRepositoryLimits {
   maxStoredFiles?: number;
   maxStoredBytes?: number;
+  accessMode?: ProjectRepositoryAccessMode;
+}
+
+export class WorkspaceNotInitializedError extends Error {
+  readonly code = 'WORKSPACE_NOT_INITIALIZED' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkspaceNotInitializedError';
+  }
 }
 
 export type ProjectRepositoryFaultStage =
@@ -132,6 +144,11 @@ export interface SourceStorageAccountingSnapshot {
  * incremental byte accounting inside non-yielding synchronous critical sections. Cross-process
  * concurrent writes to the same `dataRoot` are not coordinated by a filesystem lock and are not
  * claimed to enforce cross-process storage quotas.
+ *
+ * Read-only consumers (such as the STDIO MCP facade) MUST open the repository with
+ * `{ accessMode: 'read-only' }`, which loads an already-initialized workspace without creating
+ * directories, repairing permissions, seeding sample data, or persisting manifests, and rejects
+ * all write operations with `REPOSITORY_READ_ONLY`.
  */
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
@@ -160,6 +177,7 @@ export class ProjectRepository {
 
   private readonly maxStoredFiles: number;
   private readonly maxStoredBytes: number;
+  private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
@@ -170,10 +188,19 @@ export class ProjectRepository {
     this.dataRoot = path.resolve(dataRoot);
     this.maxStoredFiles = limits.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
     this.maxStoredBytes = limits.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
+    this.accessModeValue = limits.accessMode ?? 'read-write';
   }
 
   get isInitialized(): boolean {
     return this.initialized;
+  }
+
+  get accessMode(): ProjectRepositoryAccessMode {
+    return this.accessModeValue;
+  }
+
+  get isReadOnly(): boolean {
+    return this.accessModeValue === 'read-only';
   }
 
   configureDataRoot(root: string): void {
@@ -189,10 +216,176 @@ export class ProjectRepository {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    const initTask = this.accessModeValue === 'read-only'
+      ? this.initializeWorkspaceReadOnly()
+      : this.initializeWorkspace();
+    this.initializationPromise = initTask.finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
+  }
+
+  private assertWritable(): void {
+    if (this.accessModeValue === 'read-only') {
+      throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
+    }
+  }
+
+  private resetInMemoryState(): void {
+    this.projects.clear();
+    this.files.clear();
+    this.fileBuffers.clear();
+    this.idmlReports.clear();
+    this.articles.clear();
+    this.issuePlans.clear();
+    this.designProfiles.clear();
+    this.issueCompositions.clear();
+    this.activeBlobBytes = 0;
+    this.retainedLegacyBlobBytes = 0;
+    this.retainedLegacyBlobCount = 0;
+    this.unreferencedBlobBytes = 0;
+    this.unreferencedBlobCount = 0;
+    this.accountingReliable = false;
+    this.accountingUnreliableReason = null;
+  }
+
+  private loadPersistedWorkspace(
+    blobsDir: string,
+    manifestPath: string,
+    validateBlobsDirBeforeReading?: () => void,
+  ): PersistedWorkspace {
+    const manifestStat = lstatSync(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
+      throw new Error('Unsafe persisted project manifest');
+    }
+    if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
+    const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let manifestBytes: string;
+    try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
+    const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
+    if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
+        !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
+      throw new Error('Invalid project workspace manifest');
+    }
+    const parsed: PersistedWorkspace = {
+      schemaVersion: 1,
+      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
+      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
+      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
+      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
+      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
+      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
+      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
+    };
+    validateBlobsDirBeforeReading?.();
+    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
+    const filesById = new Map<string, UploadedFileRecord>();
+    if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
+    for (const project of parsed.projects) this.projects.set(project.projectId, project);
+    for (const file of parsed.files) {
+      if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
+        throw new Error('Persisted source file identity or project reference is invalid');
+      }
+      filesById.set(file.fileId, file);
+      this.files.set(file.fileId, file);
+      if (file.status === 'rejected' || file.status === 'unsupported') {
+        continue;
+      }
+      const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+      const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      let bytes: Buffer;
+      try {
+        const st = fstatSync(blobFd);
+        if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
+        bytes = readFileSync(blobFd);
+      } finally { closeSync(blobFd); }
+      if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
+        throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+      }
+      this.fileBuffers.set(file.fileId, bytes);
+    }
+    for (const [id, value] of parsed.idmlReports) {
+      const source = filesById.get(id);
+      if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
+      this.idmlReports.set(id, value);
+    }
+    for (const [id, value] of parsed.articles) {
+      const source = filesById.get(value.sourceFileId);
+      if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
+      this.articles.set(id, value);
+    }
+    for (const [id, value] of parsed.issuePlans) {
+      if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
+      for (const item of value.articles) {
+        const article = this.articles.get(item.articleId);
+        if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
+        if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
+      }
+      this.issuePlans.set(id, value);
+    }
+    for (const [id, value] of parsed.designProfiles) {
+      if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
+      this.designProfiles.set(id, value);
+    }
+    for (const [id, value] of parsed.issueCompositions) {
+      if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
+      this.issueCompositions.set(id, value);
+    }
+    return parsed;
+  }
+
+  private async initializeWorkspaceReadOnly(): Promise<void> {
+    if (this.initialized) return;
+    let rootStat;
+    try {
+      rootStat = lstatSync(this.dataRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new WorkspaceNotInitializedError(
+          'WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (projects-v1 directory is missing); start the application once before launching MCP.',
+        );
+      }
+      throw error;
+    }
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
+    if ((rootStat.mode & 0o077) !== 0) {
+      throw new Error('Unsafe project persistence root permissions (read-only mode will not repair permissions)');
+    }
+
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    const validateBlobsDir = () => {
+      let blobStat;
+      try {
+        blobStat = lstatSync(blobsDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new WorkspaceNotInitializedError(
+            'WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (source-bytes directory is missing); start the application once before launching MCP.',
+          );
+        }
+        throw error;
+      }
+      if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
+      if ((blobStat.mode & 0o077) !== 0) {
+        throw new Error('Unsafe project source storage directory permissions (read-only mode will not repair permissions)');
+      }
+    };
+
+    try {
+      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath, validateBlobsDir);
+      this.reconcileSourceStorageDirectory();
+      this.initialized = true;
+      this.rememberCommittedWorkspace(parsed);
+    } catch (error) {
+      this.resetInMemoryState();
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath)) {
+        throw new WorkspaceNotInitializedError(
+          'WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.',
+        );
+      }
+      throw error;
+    }
   }
 
   private async initializeWorkspace(): Promise<void> {
@@ -208,88 +401,16 @@ export class ProjectRepository {
     if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
     try {
-      const manifestStat = lstatSync(manifestPath);
-      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted project manifest');
-      }
-      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
-      const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      let manifestBytes: string;
-      try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      };
-      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-      const filesById = new Map<string, UploadedFileRecord>();
-      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
-      for (const project of parsed.projects) this.projects.set(project.projectId, project);
-      for (const file of parsed.files) {
-        if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-          throw new Error('Persisted source file identity or project reference is invalid');
-        }
-        filesById.set(file.fileId, file);
-        this.files.set(file.fileId, file);
-        if (file.status === 'rejected' || file.status === 'unsupported') {
-          continue;
-        }
-        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
-        const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        let bytes: Buffer;
-        try {
-          const st = fstatSync(blobFd);
-          if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
-          bytes = readFileSync(blobFd);
-        } finally { closeSync(blobFd); }
-        if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
-          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-        }
-        this.fileBuffers.set(file.fileId, bytes);
-      }
-      for (const [id, value] of parsed.idmlReports) {
-        const source = filesById.get(id);
-        if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
-        this.idmlReports.set(id, value);
-      }
-      for (const [id, value] of parsed.articles) {
-        const source = filesById.get(value.sourceFileId);
-        if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
-        this.articles.set(id, value);
-      }
-      for (const [id, value] of parsed.issuePlans) {
-        if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
-        for (const item of value.articles) {
-          const article = this.articles.get(item.articleId);
-          if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
-          if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
-        }
-        this.issuePlans.set(id, value);
-      }
-      for (const [id, value] of parsed.designProfiles) {
-        if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
-        this.designProfiles.set(id, value);
-      }
-      for (const [id, value] of parsed.issueCompositions) {
-        if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
-        this.issueCompositions.set(id, value);
-      }
+      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
       this.reconcileSourceStorageDirectory();
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) {
+        this.resetInMemoryState();
+        throw error;
+      }
     }
 
     this.reconcileSourceStorageDirectory();
@@ -419,6 +540,7 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): ProjectRecord {
+    this.assertWritable();
     const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const record: ProjectRecord = {
@@ -567,6 +689,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.initialized) await this.ensureInitialized();
     return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
   }
@@ -581,6 +704,7 @@ export class ProjectRepository {
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
   }> {
+    this.assertWritable();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
@@ -830,6 +954,7 @@ export class ProjectRepository {
   }
 
   saveIssueComposition(record: IssueCompositionRecord): void {
+    this.assertWritable();
     const parsed = IssueCompositionRecordSchema.parse(record);
     const project = this.projects.get(parsed.projectId);
     if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
@@ -888,6 +1013,7 @@ export class ProjectRepository {
   }
 
   saveIssuePlan(plan: VersionedIssuePlan): void {
+    this.assertWritable();
     // Validate the persisted contract before mutating repository state. In particular,
     // section identity and membership must survive both the in-memory and manifest paths.
     const parsed = VersionedIssuePlanSchema.parse(plan);
@@ -918,6 +1044,7 @@ export class ProjectRepository {
   }
 
   private persist(): void {
+    this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
