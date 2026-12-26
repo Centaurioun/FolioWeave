@@ -9,6 +9,7 @@ import {
   SCHEMA_VERSION,
   VersionedIssuePlanSchema,
   isIssueCompositionRecordComplete,
+  type StructuredArticle,
   type VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
 import {
@@ -241,23 +242,29 @@ export function registerIssuePlanRoutes(
       if (projectId !== plan.projectId || !layoutFileId || !idempotencyKey || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const layoutFile = snapshot?.files.find((file) => file.fileId === layoutFileId && file.kind === 'idml');
+      const hasProject = repository.hasProject(projectId);
+      const rawLayoutFile = repository.getFile(layoutFileId);
+      const layoutFile = rawLayoutFile && rawLayoutFile.projectId === projectId && rawLayoutFile.kind === 'idml' ? rawLayoutFile : undefined;
       const layoutBytes = repository.getFileBuffer(layoutFileId);
       const layoutReport = repository.getIdmlReport(layoutFileId);
-      if (!snapshot || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
+      if (!hasProject || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
       if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
         return res.status(422).json({ error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' });
       }
       const articleIds = new Set(plan.articles.map((item) => item.articleId));
-      const articles = snapshot.articles.filter((article) => articleIds.has(article.articleId));
+      const articles: StructuredArticle[] = [];
+      for (const articleId of articleIds) {
+        const article = repository.getArticle(articleId);
+        const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
+        if (article && sourceFile?.projectId === projectId) {
+          articles.push(article);
+        }
+      }
       if (articles.length !== articleIds.size) return res.status(422).json({ error: 'ISSUE_PLAN_REFERENCES_MISSING_ARTICLE' });
       const sourceDocxBytesByFileId = new Map<string, Buffer>();
       for (const article of articles) {
-        if (snapshot.files.some((file) => file.fileId === article.sourceFileId && file.projectId === projectId)) {
-          const bytes = repository.getFileBuffer(article.sourceFileId);
-          if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
-        }
+        const bytes = repository.getFileBuffer(article.sourceFileId);
+        if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
       }
       const sourceArtifacts = await artifactStore.list();
       let sourceArtifact = sourceArtifacts.find((item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === layoutFile.sha256);

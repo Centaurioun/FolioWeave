@@ -1,23 +1,28 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { types as nodeTypes } from 'node:util';
 import { realpathSync, statSync } from 'node:fs';
 import type express from 'express';
 import { z } from 'zod';
 import {
+  CanonicalizationError,
   EditOperationSchema,
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
   buildResolvedTargetProjection,
   canonicalizeIssueCompositionProposal,
+  canonicalizeUtf8NfcJson,
   isIssueCompositionRecordComplete,
   validateStoryTarget,
 } from '../../../packages/contracts/src/index.ts';
 import { validateOverflowLayoutBinding } from '../../../packages/idml-core/src/index.ts';
 import {
   signNativePublishingApproval,
+  verifyNativePublishingApprovalWithKey,
   type AdmissionClaimBinding,
   type NativePublishingRequest,
+  type VerifyNativePublishingApproval,
 } from '../../../packages/native-bridge/src/index.ts';
 import { computeTargetSafetyFacts, sha256Utf8NfcJson } from '../approval-claim-journal.ts';
 import type { ApprovalScope } from '../approval-store.ts';
@@ -34,8 +39,6 @@ import type { LocalPairing } from '../local-pairing.ts';
 import { resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import type { ProjectRepository } from '../repository.ts';
 import {
-  canonicalJson,
-  digestOperation,
   getCookie,
   getOperationContext,
   hasSameOriginLoopbackRequest,
@@ -151,7 +154,7 @@ export function createScopeResolvers(deps: Pick<
     }
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
-    const operationDigest = digestOperation(effectiveOperation);
+    const operationDigest = sha256Utf8NfcJson(effectiveOperation);
     let resolvedTargetDigest: string | undefined;
     if (admissionBinding) {
       const targetSafetyFacts = computeTargetSafetyFacts(report, plan, effectiveOperation);
@@ -234,12 +237,28 @@ export function registerExecutionAuthorityWiring(
   });
 
   async function resolveExecutionDescriptor(value: unknown) {
+    try {
+      canonicalizeUtf8NfcJson(value, { isProxy: nodeTypes.isProxy });
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const parsed = executionDescriptorSchema.parse(value);
     // The server derives the stable production identity; callers cannot mint
     // another run for the same composition, source article and target story.
-    const productionRunId = 'r59-' + crypto.createHash('sha256').update(canonicalJson([
-      parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
-    ])).digest('hex');
+    let productionRunId: string;
+    try {
+      productionRunId = 'r59-' + sha256Utf8NfcJson([
+        parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
+      ]);
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const descriptor = parsed;
     const operation = { ...descriptor.operation, requiresApproval: true };
     if (operation.operation !== 'replace_story_content' || !operation.target.storyId) {
@@ -261,7 +280,8 @@ export function registerExecutionAuthorityWiring(
         expectedFrameAssignmentsHash: binding.frameAssignmentsHash,
       });
       if (validated.binding.typographyHash !== binding.typographyHash ||
-          canonicalJson(validated.binding.orderedFrameIds) !== canonicalJson(binding.orderedFrameIds) ||
+          canonicalizeUtf8NfcJson(validated.binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) !==
+            canonicalizeUtf8NfcJson(binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) ||
           validated.layout.totalPagesUsed !== binding.totalPagesUsed ||
           validated.layout.totalFramesUsed !== binding.totalFramesUsed) {
         throw new Error('EXECUTION_AUTHORITY_OVERFLOW_BINDING_MISMATCH');
@@ -279,11 +299,22 @@ export function registerExecutionAuthorityWiring(
     const matches = (await artifactStore.list()).filter(a => a.kind === 'source' && a.projectId === file.projectId && a.sha256 === file.sha256);
     if (matches.length !== 1) throw new Error('EXECUTION_AUTHORITY_SOURCE_AMBIGUOUS');
     const sourceArtifact = matches[0]!;
-    const { scope, report } = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
-      operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
-    const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+    const { scope, report } = (() => {
+      try {
+        const built = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
+          operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
+        canonicalizeUtf8NfcJson(built.scope, { isProxy: nodeTypes.isProxy });
+        return built;
+      } catch (error) {
+        if (error instanceof CanonicalizationError) {
+          throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+        }
+        throw error;
+      }
+    })();
+    const archetypes = repository.getProjectArchetypes(file.projectId);
     const semanticContext = getOperationContext(report, file.sha256,
-      new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
+      new Set(archetypes.map(a => a.archetypeId)), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
     // Persist only JSON data; the same projection is recomputed before dispatch.
     return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
@@ -317,11 +348,30 @@ export function registerExecutionAuthorityWiring(
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.
-      if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+      if (!approvalHmacKey) {
         throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
       }
+      const verifyApproval: VerifyNativePublishingApproval = (
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+      ) => verifyNativePublishingApprovalWithKey(
+        approval,
+        request,
+        sourceDocxSha256,
+        templateInddSha256,
+        outputScope,
+        approvedPdfExportPreset,
+        composedIdmlSha256,
+        approvalHmacKey,
+      );
       const worker = createCoordinatedNativeWorker<ReturnType<typeof executionProjection>>({
         trustedDataRoot: executionAuthorityRoot,
+        verifyApproval,
         resolveRequest: async (execution) => {
           // Capture before any asynchronous resolver work. Repository records
           // are application-owned and changed cooperatively on this JS thread.
@@ -358,15 +408,16 @@ export function registerExecutionAuthorityWiring(
           assertFresh();
           // An async resolver may have observed an intermediate record even
           // when the final snapshot has returned to its original value.
-          if (canonicalJson(resolved.native.nativeComposition) !==
-              canonicalJson(repository.getIssueComposition(descriptor.compositionId))) {
+          if (canonicalizeUtf8NfcJson(resolved.native.nativeComposition, { isProxy: nodeTypes.isProxy }) !==
+              canonicalizeUtf8NfcJson(repository.getIssueComposition(descriptor.compositionId), { isProxy: nodeTypes.isProxy })) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
           const sourceBytes = repository.getFileBuffer(descriptor.fileId);
           if (!sourceBytes || crypto.createHash('sha256').update(sourceBytes).digest('hex') !== resolved.scope.sourceSha256) {
             throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
           }
-          if (canonicalJson(executionProjection(resolved)) !== canonicalJson(execution.scope)) {
+          if (canonicalizeUtf8NfcJson(executionProjection(resolved), { isProxy: nodeTypes.isProxy }) !==
+              canonicalizeUtf8NfcJson(execution.scope, { isProxy: nodeTypes.isProxy })) {
             throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
           }
           const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
@@ -417,7 +468,7 @@ export function registerExecutionAuthorityWiring(
               pdfExportPreset: native.nativePdfExportPreset },
             state: 'job_admitted' as const,
           };
-          const claimJson = canonicalJson(admissionClaim);
+          const claimJson = canonicalizeUtf8NfcJson(admissionClaim, { isProxy: nodeTypes.isProxy });
           const request: NativePublishingRequest = {
             jobId: admission.jobId, docxPath, composedIdmlPath, targetStoryId: native.nativeStoryId,
             semanticContext, expectedVersion: descriptor.expectedVersion, currentPlanVersion: descriptor.expectedVersion,
@@ -427,7 +478,9 @@ export function registerExecutionAuthorityWiring(
             options: {
               runId: resolved.productionRunId, workspaceRoot, pdfExportPreset: native.nativePdfExportPreset,
               admissionClaimVerifier: (claim) => {
-                if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+                if (canonicalizeUtf8NfcJson(claim, { isProxy: nodeTypes.isProxy }) !== claimJson) {
+                  throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+                }
               },
               // Dispatch and terminal transitions are recorded by the coordinator.
               jobLifecycleHooks: {

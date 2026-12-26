@@ -79,10 +79,13 @@ export function registerLocalIdentityAndAiRoutes(
   app.post('/api/ai/consent', (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(snap.project.projectId, article.articleId, article.sourceSha256);
+    const normalizedProjectId = String(projectId || '');
+    const project = repository.getProject(normalizedProjectId);
+    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
 
@@ -93,12 +96,16 @@ export function registerLocalIdentityAndAiRoutes(
 
   app.post('/api/ai/suggest-article', async (req, res) => {
     const { projectId, articleId, grant } = req.body ?? {};
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, snap.project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
+    const normalizedProjectId = String(projectId || '');
+    const project = repository.getProject(normalizedProjectId);
+    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
+    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
     try {
-      const proposal = await (deps.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, snap.archetypes);
+      const archetypes = repository.getProjectArchetypes(project.projectId);
+      const proposal = await (deps.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
       return res.json({ proposal });
     } catch {
       // Provider exceptions can contain request payloads, account identifiers, or credentials.

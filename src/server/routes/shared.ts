@@ -22,10 +22,6 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function digestOperation(operation: unknown): string {
-  return crypto.createHash('sha256').update(canonicalJson(operation)).digest('hex');
-}
-
 export function getOperationContext(
   report: NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>,
   sourceSha256: string,

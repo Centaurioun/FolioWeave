@@ -31,7 +31,7 @@ export function registerRenderJobRoutes(
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
     }
-    if (!repository.getWorkspaceSnapshot(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
     const jobs = (await jobStore.list())
       .filter((job) => job.projectId === projectId)
       .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
@@ -70,11 +70,13 @@ export function registerRenderJobRoutes(
           !idempotencyKey.trim() || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
-      const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
+      const hasProject = repository.hasProject(projectId);
+      const rawPlan = repository.getIssuePlan(issuePlanId);
+      const plan = rawPlan?.projectId === projectId ? rawPlan : undefined;
+      const rawSourceFile = repository.getFile(sourceFileId);
+      const sourceFile = rawSourceFile && rawSourceFile.projectId === projectId && rawSourceFile.kind === 'idml' ? rawSourceFile : undefined;
       const sourceBytes = repository.getFileBuffer(sourceFileId);
-      if (!snapshot || !plan || !sourceFile || !sourceBytes) {
+      if (!hasProject || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }
       let sourceArtifact = (await artifactStore.list()).find((item) =>

@@ -1,9 +1,13 @@
 import path from 'node:path';
+import { types as nodeTypes } from 'node:util';
 import type express from 'express';
 import {
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
   APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
+  assertNoDuplicateRawJsonKeys,
+  CanonicalizationError,
+  canonicalizeUtf8NfcJson,
   EditOperationSchema,
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
@@ -17,6 +21,7 @@ import {
 import {
   ApprovalAdmissionError,
   admitApprovedNativeOperation,
+  sha256Utf8NfcJson,
   type ApprovalClaimJournal,
 } from '../approval-claim-journal.ts';
 import type { LocalApprovalStore } from '../approval-store.ts';
@@ -26,7 +31,6 @@ import { IdempotencyConflictError, type NativeJobStore } from '../native-job-sto
 import type { ProjectRepository } from '../repository.ts';
 import type { ScopeResolvers } from './execution-authority-wiring.ts';
 import {
-  digestOperation,
   getCookie,
   getOperationContext,
   hasSameOriginLoopbackRequest,
@@ -69,11 +73,28 @@ export function registerOperationRoutes(
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
     try {
+      const rawBodyText = (req as express.Request & { rawBodyText?: string }).rawBodyText;
+      if (rawBodyText !== undefined) {
+        assertNoDuplicateRawJsonKeys(rawBodyText);
+      }
+      if (req.body !== undefined) {
+        canonicalizeUtf8NfcJson(req.body, { isProxy: nodeTypes.isProxy });
+      }
       const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
         return res.status(400).json({ error: 'INVALID_NATIVE_PUBLISH_SCOPE' });
       }
       if (nativePublish === true) return res.status(409).json({ error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled: false });
+      canonicalizeUtf8NfcJson(operation, { isProxy: nodeTypes.isProxy });
+      canonicalizeUtf8NfcJson(
+        {
+          fileId: fileId ?? null,
+          planId: planId ?? null,
+          ...(compositionId !== undefined ? { compositionId } : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        },
+        { isProxy: nodeTypes.isProxy },
+      );
       const parsedOperation = EditOperationSchema.parse(operation);
       if (!isMutatingOperation(parsedOperation.operation)) {
         return res.status(400).json({ error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' });
@@ -104,11 +125,11 @@ export function registerOperationRoutes(
         nativePublish === true,
         nativeScope,
       );
-      const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
+      const archetypes = repository.getProjectArchetypes(targetFile.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
-        new Set(snapshot?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+        new Set(archetypes.map((archetype) => archetype.archetypeId)),
         new Set()
       );
       // Approval recording follows a full preflight, but never executes a native mutation.
@@ -117,6 +138,7 @@ export function registerOperationRoutes(
       if (!Number.isInteger(requestedTtl) || requestedTtl < 1 || requestedTtl > 900) {
         return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
       }
+      canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
       const approval = await approvalStore.create(
         scope,
         identity.actorId,
@@ -132,6 +154,9 @@ export function registerOperationRoutes(
         nativeMutationEnabled: false,
       });
     } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled: false });
+      }
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
   });
@@ -163,7 +188,7 @@ export function registerOperationRoutes(
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const snap = repository.getWorkspaceSnapshot(file.projectId);
+      const archetypes = repository.getProjectArchetypes(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -172,7 +197,7 @@ export function registerOperationRoutes(
         getOperationContext(
           report,
           file.sha256,
-          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set(archetypes.map((archetype) => archetype.archetypeId)),
           new Set()
         )
       );
@@ -375,11 +400,11 @@ export function registerOperationRoutes(
               'SOURCE_ARTIFACT_NOT_FOUND',
             );
           }
-          const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+          const archetypes = repository.getProjectArchetypes(file.projectId);
           const semanticContext = getOperationContext(
             report,
             file.sha256,
-            new Set((snapshot?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+            new Set(archetypes.map((archetype) => archetype.archetypeId)),
             new Set(),
           );
           return { file, report, plan, sourceArtifact, semanticContext };
@@ -402,7 +427,7 @@ export function registerOperationRoutes(
       if (record.nativePublish === true && result.job && result.claim && nativeScope) {
         const approval = await approvalStore.get(result.claim.approvalId);
         const operation = EditOperationSchema.parse(record.operation);
-        const operationDigest = digestOperation(record.operation);
+        const operationDigest = sha256Utf8NfcJson(record.operation);
         if (!approval || approval.consumedAt === null || approval.revokedAt !== null || approval.actorId !== identity.actorId ||
             approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish') ||
             approval.scope.operationDigest !== result.claim.operationDigest || result.claim.operationDigest !== operationDigest ||
