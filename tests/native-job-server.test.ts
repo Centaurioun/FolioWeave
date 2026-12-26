@@ -8,8 +8,8 @@ import type { Express } from 'express';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { projectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
@@ -30,10 +30,12 @@ async function stop(server: Server) {
 
 test('validated uploads persist immutable source artifacts before returning success', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
-  const project = await projectRepository.createProject({ name: 'G0-State test', publicationTitle: 'Synthetic test' });
-  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
+  const project = await repository.createProject({ name: 'G0-State test', publicationTitle: 'Synthetic test' });
+  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '', dataRoot, projectRepository: repository });
   const { server, baseUrl, tokenHeader } = await listen(app);
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
   try {
@@ -55,10 +57,12 @@ test('validated uploads persist immutable source artifacts before returning succ
 
 test('render job requests with stable idempotency keys persist a single read-only job', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
-  const project = await projectRepository.createProject({ name: 'G0-State jobs', publicationTitle: 'Synthetic test' });
-  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
+  const project = await repository.createProject({ name: 'G0-State jobs', publicationTitle: 'Synthetic test' });
+  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '', dataRoot, projectRepository: repository });
   const { server, baseUrl, tokenHeader } = await listen(app);
   try {
     const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -101,9 +105,11 @@ test('render job requests with stable idempotency keys persist a single read-onl
 
 test('server startup recovers interrupted running jobs without retrying them', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const jobRoot = path.join(directory, 'jobs');
   const writer = new NativeJobStore(jobRoot);
-  const project = await projectRepository.createProject({ name: 'G0 recovery history', publicationTitle: 'Synthetic test' });
+  const project = await repository.createProject({ name: 'G0 recovery history', publicationTitle: 'Synthetic test' });
   await writer.load();
   const created = await writer.create({
     projectId: project.projectId,
@@ -123,7 +129,7 @@ test('server startup recovers interrupted running jobs without retrying them', a
     deadlineAt: '2026-10-26T10:00:00.000Z', updatedAt: '2026-10-26T09:59:00.000Z', hostContacted: false,
   });
   const restarted = new NativeJobStore(jobRoot);
-  const app = await createAppServer({ jobStore: restarted, artifactStore: new LocalArtifactStore(path.join(directory, 'artifacts')), pairingSecret: '' });
+  const app = await createAppServer({ jobStore: restarted, artifactStore: new LocalArtifactStore(path.join(directory, 'artifacts')), pairingSecret: '', dataRoot, projectRepository: repository });
   const { server, baseUrl, tokenHeader } = await listen(app);
   try {
     const job = await restarted.get(created.jobId);
@@ -142,7 +148,8 @@ test('server startup recovers interrupted running jobs without retrying them', a
       updatedAt: job!.updatedAt,
       resultArtifactIds: [],
     });
-    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent((await projectRepository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' })).projectId)}`, { headers: tokenHeader });
+    const otherProjectRecord = await repository.createProject({ name: 'G0 other project', publicationTitle: 'Synthetic test' });
+    const otherProject = await fetch(`${baseUrl}/api/render-jobs?projectId=${encodeURIComponent(otherProjectRecord.projectId)}`, { headers: tokenHeader });
     assert.deepEqual(await otherProject.json(), { jobs: [] });
   } finally {
     await stop(server);
@@ -152,9 +159,11 @@ test('server startup recovers interrupted running jobs without retrying them', a
 
 test('native adapter selection never enables native mutation or dispatches a mutation job', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-g0-state-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const artifactStore = new LocalArtifactStore(path.join(directory, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(directory, 'jobs'));
-  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '' });
+  const app = await createAppServer({ artifactStore, jobStore, pairingSecret: '', dataRoot, projectRepository: repository });
   const { server, baseUrl, tokenHeader } = await listen(app);
   try {
     const response = await fetch(`${baseUrl}/api/render-jobs`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...tokenHeader }, body: JSON.stringify({ adapterId: 'adobe-indesign-uxp-bridge' }) });

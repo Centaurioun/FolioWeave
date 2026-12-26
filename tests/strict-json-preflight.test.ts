@@ -12,7 +12,8 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
-import { projectRepository } from '../src/server/repository.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   captureRawBodyText,
   strictJsonPreflightMiddleware,
@@ -72,7 +73,7 @@ function countSqliteRuns(authorityRoot: string): number {
   }
 }
 
-async function prepareApprovalFixtures() {
+async function prepareApprovalFixtures(projectRepository: ProjectRepository) {
   await projectRepository.ensureInitialized();
   const project = projectRepository.listProjects()[0]!;
   const snapshot = projectRepository.getWorkspaceSnapshot(project.projectId)!;
@@ -110,9 +111,13 @@ async function prepareApprovalFixtures() {
 
 test('POST /api/operations/approvals rejects duplicate keys, non-NFC, -0, lone surrogate, NUL, and forbidden keys with HTTP 422 before writing to approvalStore', async (t) => {
   const root = createTempDir(t, 'fw-strict-preflight-approvals-');
+  const dataRoot = path.join(root, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   const approvalStore = new LocalApprovalStore(path.join(root, 'approvals.json'));
   const app = await createAppServer({
-    dataRoot: path.join(root, 'data'),
+    dataRoot,
+    projectRepository: repository,
     approvalStore,
     pairingSecret: PAIRING_SECRET,
   });
@@ -122,7 +127,7 @@ test('POST /api/operations/approvals rejects duplicate keys, non-NFC, -0, lone s
   assert.equal(paired.response.status, 200);
   const cookie = paired.response.headers.get('set-cookie')!.split(';', 1)[0]!;
 
-  const { file, plan, operation } = await prepareApprovalFixtures();
+  const { file, plan, operation } = await prepareApprovalFixtures(repository);
   const validPayload = {
     fileId: file.fileId,
     operation,

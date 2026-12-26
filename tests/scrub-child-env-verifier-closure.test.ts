@@ -47,7 +47,7 @@ import {
   openExecutionAuthority,
 } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 
 const SYNTHETIC_HMAC_KEY = 'synthetic-test-hmac-key-for-closure-verification-0123456789';
@@ -729,7 +729,8 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   await chmod(executionAuthorityRoot, 0o700);
   provisionExecutionAuthority(['--data-root', executionAuthorityRoot, '--confirm-initialize-execution-authority']);
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   await jobStore.load();

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, openSync, closeSync, readFileSync, lstatSync, fstatSync, readdirSync } from 'node:fs';
+import { constants as fsConstants, existsSync, openSync, closeSync, readFileSync, lstatSync, fstatSync, readdirSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import {
   DesignProfile,
@@ -53,6 +53,7 @@ import {
   syncDesignProfileFromLibrary,
   validatePersistedProjectDesignDnaState,
 } from './design-dna-state.ts';
+import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
@@ -265,7 +266,11 @@ export class ProjectRepository {
     return this.accessModeValue === 'read-only';
   }
 
+  /** Internal authority binding target; this path does not itself grant write access. */
+  writerAuthorityDataRoot(): string { return this.dataRoot; }
+
   configureDataRoot(root: string): void {
+    assertProjectRepositoryStoreRoot(this, root);
     if (this.initialized) {
       if (path.resolve(root) !== this.dataRoot) throw new Error('Project data root cannot change after repository initialization');
       return;
@@ -275,10 +280,21 @@ export class ProjectRepository {
   }
 
   async ensureInitialized(): Promise<void> {
+    if (this.isReadOnly) return this.ensureInitializedInternal();
+    return withProjectWriterOperation(this, () => this.ensureInitializedInternal());
+  }
+
+  private async ensureInitializedInternal(): Promise<void> {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
+    // An unbound instance may read an existing workspace without repairs or writes.
+    // Creating a workspace or seeding its initial data requires the server lease.
+    const unbound = !this.isReadOnly && !isProjectRepositoryBound(this);
+    if (unbound && !existsSync(path.join(this.dataRoot, 'workspace-v1.json'))) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace(this.isReadOnly).finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly || unbound).finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
@@ -294,6 +310,7 @@ export class ProjectRepository {
       await this.requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
       await this.requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
     } else {
+      this.assertWritable();
       await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
       const rootStat = await lstat(this.dataRoot);
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
@@ -582,6 +599,7 @@ export class ProjectRepository {
     if (this.isReadOnly) {
       throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
     }
+    assertProjectRepositoryWritable(this);
   }
 
   listProjects(): ProjectRecord[] {
@@ -839,9 +857,13 @@ export class ProjectRepository {
     article?: StructuredArticle;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
-    this.assertWritable();
-    if (!this.initialized) await this.ensureInitialized();
-    return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+    const ingest = async () => {
+      this.assertWritable();
+      if (!this.initialized) await this.ensureInitialized();
+      return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+    };
+    if (this.isReadOnly) return ingest();
+    return withProjectWriterOperation(this, ingest);
   }
 
   private async ingestBufferInternal(
@@ -947,8 +969,27 @@ export class ProjectRepository {
     article?: StructuredArticle;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
+    const ingest = async () => {
+      this.assertWritable();
+      if (!this.initialized && !this.initializing) await this.ensureInitialized();
+      return this.ingestFileInternal(projectId, originalName, sourceFilePath, isSampleData);
+    };
+    if (this.isReadOnly) return ingest();
+    return withProjectWriterOperation(this, ingest);
+  }
+
+  private async ingestFileInternal(
+    projectId: string,
+    originalName: string,
+    sourceFilePath: string,
+    isSampleData: boolean
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
+  }> {
     this.assertWritable();
-    if (!this.initialized && !this.initializing) await this.ensureInitialized();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
@@ -1704,16 +1745,20 @@ export class ProjectRepository {
   }
 
   private async serializeWrite<T>(operation: () => Promise<T>): Promise<T> {
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => { release = resolve; });
-    const prior = this.writeQueue;
-    this.writeQueue = prior.then(() => next);
-    await prior;
-    try {
-      return await operation();
-    } finally {
-      release();
-    }
+    const run = async () => {
+      let release!: () => void;
+      const next = new Promise<void>((resolve) => { release = resolve; });
+      const prior = this.writeQueue;
+      this.writeQueue = prior.then(() => next);
+      await prior;
+      try {
+        return await operation();
+      } finally {
+        release();
+      }
+    };
+    if (this.isReadOnly) return run();
+    return withProjectWriterOperation(this, run);
   }
 
   private async syncDirectory(directoryPath: string): Promise<void> {
@@ -2035,6 +2080,7 @@ export class ProjectRepository {
     fileId: string,
     buffer: Buffer,
   ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+    this.assertWritable();
     this.assertWorkspaceQuota(buffer.byteLength);
     const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
     const hash = crypto.createHash('sha256');
@@ -2071,6 +2117,7 @@ export class ProjectRepository {
     sourceFilePath: string,
     expectedBytes: number,
   ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+    this.assertWritable();
     this.assertWorkspaceQuota(expectedBytes);
     const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
     const srcHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
@@ -2120,6 +2167,7 @@ export class ProjectRepository {
   }
 
   private async cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): Promise<void> {
+    this.assertWritable();
     try {
       await this.fault?.('blob-cleanup');
       await unlink(blobPath);

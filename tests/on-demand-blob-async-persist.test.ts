@@ -9,6 +9,10 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { createAppServer, listenLocalOnly } from '../server.ts';
 import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
+import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -18,7 +22,7 @@ test('startup initializeWorkspace verifies persisted blobs via streaming SHA-256
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-ondemand-startup-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
-  const first = new ProjectRepository(root);
+  const first = await createLeasedTestProjectRepository(root);
   await first.ensureInitialized();
   const project = await first.createProject({ name: 'On-demand Startup', publicationTitle: 'Journal' });
   const idml = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
@@ -29,8 +33,9 @@ test('startup initializeWorkspace verifies persisted blobs via streaming SHA-256
   const docxRes = await first.ingestBuffer(project.projectId, 'article.docx', docx, false);
   const pdfRes = await first.ingestBuffer(project.projectId, 'proof.pdf', pdf, false);
   assert.equal(first.getBlobCacheStats().entryCount, 0, 'ingestBuffer must not eagerly retain source buffers in cache');
+  await releaseLeasedTestProjectRepository(first);
 
-  const reopened = new ProjectRepository(root);
+  const reopened = await createLeasedTestProjectRepository(root);
   await reopened.ensureInitialized();
   assert.equal(reopened.getBlobCacheStats().entryCount, 0, 'initializeWorkspace must not retain blobs in RAM');
   assert.equal(reopened.getBlobCacheStats().totalBytes, 0);
@@ -52,7 +57,7 @@ test('bounded LRU cache evicts oldest blobs and re-verifies SHA-256 on disk relo
 
   // Budget fits at most 2 of the ~4 KiB PDFs.
   const maxBlobCacheBytes = pdfA.byteLength * 2 + 128;
-  const repo = new ProjectRepository(root, undefined, { maxBlobCacheBytes });
+  const repo = await createLeasedTestProjectRepository(root, { limits: { maxBlobCacheBytes } });
   await repo.ensureInitialized();
   const project = await repo.createProject({ name: 'LRU Test', publicationTitle: 'Journal' });
 
@@ -72,7 +77,7 @@ test('bounded LRU cache evicts oldest blobs and re-verifies SHA-256 on disk relo
   assert.ok(repo.getBlobCacheStats().totalBytes <= maxBlobCacheBytes);
 
   // Tamper B on disk; reading evicted B must fail integrity verification.
-  await writeFile(path.join(root, 'source-bytes', `${b.file.fileId}.blob`), Buffer.from('%PDF-1.4\ntampered'), { mode: 0o600 });
+  await writeFile(path.join(root, 'projects-v1', 'source-bytes', `${b.file.fileId}.blob`), Buffer.from('%PDF-1.4\ntampered'), { mode: 0o600 });
   await assert.rejects(() => repo.readFileBuffer(b.file.fileId), /integrity check failed/i);
   assert.throws(() => repo.getFileBuffer(b.file.fileId), /integrity check failed/i);
 });
@@ -87,12 +92,14 @@ test('serialized async persist handles concurrent mutations and keeps reads resp
   let releaseWrite!: () => void;
   const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
 
-  const repo = new ProjectRepository(root, async (stage) => {
-    if (stage === 'manifest-write' && holdWrite) {
-      holdWrite = false;
-      writeStartedResolve();
-      await writeGate;
-    }
+  const repo = await createLeasedTestProjectRepository(root, {
+    fault: async (stage) => {
+      if (stage === 'manifest-write' && holdWrite) {
+        holdWrite = false;
+        writeStartedResolve();
+        await writeGate;
+      }
+    },
   });
   await repo.ensureInitialized();
 
@@ -110,8 +117,9 @@ test('serialized async persist handles concurrent mutations and keeps reads resp
 
   const [p1, p2] = await Promise.all([pendingCreate, queuedCreate]);
   assert.notEqual(p1.projectId, p2.projectId);
+  await releaseLeasedTestProjectRepository(repo);
 
-  const reopened = new ProjectRepository(root);
+  const reopened = await createLeasedTestProjectRepository(root);
   await reopened.ensureInitialized();
   const names = reopened.listProjects().map((p) => p.name);
   assert.ok(names.includes('Async Project 1'));
@@ -157,7 +165,7 @@ test('multipart uploads use private 0700 temp directory and clean up temp files 
   const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-upload-tmp-'));
   t.after(async () => rm(dataRoot, { recursive: true, force: true }));
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'), undefined, { maxBlobCacheBytes: 0 });
+  const repository = await createLeasedTestProjectRepository(dataRoot, { limits: { maxBlobCacheBytes: 0 } });
   const app = await createAppServer({ dataRoot, projectRepository: repository });
   const server = listenLocalOnly(app, 0);
   await new Promise<void>((resolve) => server.once('listening', resolve));

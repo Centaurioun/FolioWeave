@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import JSZip from 'jszip';
 import {
   buildDocxContentLedger,
@@ -13,7 +16,7 @@ import { inspectTrackedChangesAndConflicts } from '../packages/docx-core/src/rev
 import { buildAcademicRichObjectInventory } from '../packages/docx-core/src/rich-objects.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { composeIdmlStories, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
-import { projectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function buildCustomDocx(parts: {
   documentXml: string;
@@ -342,7 +345,11 @@ test('Recursive table traversal preserves nested w:tbl prose, cell footnotes/end
   assert.equal(article.images[0]!.targetPath, 'media/cell-fig.png');
 });
 
-test('Live upload via projectRepository.ingestBuffer marks unsupported DOCX constructs as partially-parsed and clean prose as parsed', async () => {
+test('Live upload via ProjectRepository.ingestBuffer marks unsupported DOCX constructs as partially-parsed and clean prose as parsed', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-docx-ooxml-live-upload-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const projectRepository = await createLeasedTestProjectRepository(root);
+  t.after(async () => releaseLeasedTestProjectRepository(projectRepository));
   await projectRepository.ensureInitialized();
   const project = await projectRepository.createProject({
     name: 'DOCX Parser Status Verification',
