@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, lstat, readFile } from 'node:fs/promises';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -150,6 +151,50 @@ function getDefaultDataRoot(): string {
 }
 
 const LOCAL_SERVER_HOST = '127.0.0.1' as const;
+
+function negotiateSnapshotEncoding(headerValue: string | string[] | undefined): 'br' | 'gzip' | null {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  if (!raw) return null;
+  let brQuality = -1;
+  let gzipQuality = -1;
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const [rawToken, ...params] = trimmed.split(';');
+    const token = rawToken?.trim().toLowerCase();
+    if (token !== 'br' && token !== 'gzip') continue;
+    let q = 1;
+    for (const param of params) {
+      const [key, val] = param.split('=').map((s) => s.trim().toLowerCase());
+      if (key === 'q' && val !== undefined) {
+        const parsed = Number(val);
+        q = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    if (token === 'br') brQuality = Math.max(brQuality, q);
+    if (token === 'gzip') gzipQuality = Math.max(gzipQuality, q);
+  }
+  if (brQuality <= 0 && gzipQuality <= 0) return null;
+  return brQuality >= gzipQuality ? 'br' : 'gzip';
+}
+
+function normalizeWeakEtag(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function matchesIfNoneMatch(headerValue: string | string[] | undefined, currentEtag: string): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue;
+  if (!raw) return false;
+  const normalizedCurrent = normalizeWeakEtag(currentEtag);
+  for (const candidate of raw.split(',')) {
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (trimmed === '*') return true;
+    if (normalizeWeakEtag(trimmed) === normalizedCurrent) return true;
+  }
+  return false;
+}
 
 export function listenLocalOnly(app: express.Express, port: number, callback?: () => void) {
   return app.listen(port, LOCAL_SERVER_HOST, callback);
@@ -314,8 +359,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
     artifacts: artifactStore,
     jobs: jobStore,
     lookupCurrent: async (projectId) => {
-      const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
-      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+      if (options.readinessSnapshotLookup) {
+        const snapshot = options.readinessSnapshotLookup(projectId);
+        return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+      }
+      const project = repository.getProject(projectId);
+      if (!project) return null;
+      return { project, files: repository.listProjectFiles(projectId), plans: repository.listProjectIssuePlans(projectId) };
     },
     materializationWorkspace,
     now: options.now,
@@ -328,20 +378,22 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
-        const snapshot = repository.getWorkspaceSnapshot(request.projectId);
-        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.idmlSourceFileId);
+        const project = repository.getProject(request.projectId);
+        const sourceIdmlCandidate = repository.getFile(request.idmlSourceFileId);
+        const sourceIdml = sourceIdmlCandidate?.projectId === request.projectId ? sourceIdmlCandidate : undefined;
         const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
         const plan = repository.getIssuePlan(request.planId);
-        if (!snapshot || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+        if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
         const articles = request.articles.map((item) => {
-          const sourceDocx = snapshot.files.find((file) => file.fileId === item.docxFileId);
+          const sourceDocxCandidate = repository.getFile(item.docxFileId);
+          const sourceDocx = sourceDocxCandidate?.projectId === request.projectId ? sourceDocxCandidate : undefined;
           const article = repository.getArticle(item.articleId);
           const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
           return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
         });
         const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
         if (resolvedArticles.length !== articles.length) return undefined;
-        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
+        return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
       },
       findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
       findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
@@ -614,8 +666,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
       artifacts: artifactStore,
       jobs: jobStore,
       lookupCurrent: async (projectId) => {
-        const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
-        return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+        if (options.readinessSnapshotLookup) {
+          const snapshot = options.readinessSnapshotLookup(projectId);
+          return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+        }
+        const project = repository.getProject(projectId);
+        if (!project) return null;
+        return { project, files: repository.listProjectFiles(projectId), plans: repository.listProjectIssuePlans(projectId) };
       },
       dispatch: async (resolution) => {
         if (identity.expiresAt <= new Date((options.now ?? Date.now)()).toISOString()) throw new Error('Paired local session expired before dispatch');
@@ -795,11 +852,53 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   // 4. GET /api/projects/:projectId
   app.get('/api/projects/:projectId', (req, res) => {
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
+    const projectId = req.params.projectId;
+    const revision = repository.getProjectRevision(projectId);
+    if (revision === null) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const projectionMode = req.query.projection === 'compact' ? 'compact' : 'full';
+    const etag = `W/"${projectId}:${revision}:${projectionMode}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Cache-Control', 'no-cache');
+    if (matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+      return res.status(304).end();
+    }
+    const snap = repository.getWorkspaceSnapshot(projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    return res.json(snap);
+    const payload = projectionMode === 'compact'
+      ? {
+          project: snap.project,
+          files: snap.files,
+          idmlReports: snap.idmlReports,
+          articles: snap.articles,
+          issuePlans: snap.issuePlans,
+          issueCompositions: snap.issueCompositions,
+          designProfile: snap.designProfile,
+        }
+      : snap;
+    const rawJson = Buffer.from(JSON.stringify(payload), 'utf8');
+    const encoding = negotiateSnapshotEncoding(req.headers['accept-encoding']);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (encoding === 'br') {
+      const compressed = brotliCompressSync(rawJson, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      res.setHeader('Content-Encoding', 'br');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).end(compressed);
+    }
+    if (encoding === 'gzip') {
+      const compressed = gzipSync(rawJson);
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).end(compressed);
+    }
+    res.setHeader('Content-Length', String(rawJson.byteLength));
+    return res.status(200).end(rawJson);
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
@@ -1185,20 +1284,21 @@ export async function createAppServer(options: AppServerOptions = {}) {
       if (projectId !== plan.projectId || !layoutFileId || !idempotencyKey || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const layoutFile = snapshot?.files.find((file) => file.fileId === layoutFileId && file.kind === 'idml');
+      if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
+      const layoutFileCandidate = repository.getFile(layoutFileId);
+      const layoutFile = layoutFileCandidate?.projectId === projectId && layoutFileCandidate.kind === 'idml' ? layoutFileCandidate : undefined;
       const layoutBytes = repository.getFileBuffer(layoutFileId);
       const layoutReport = repository.getIdmlReport(layoutFileId);
-      if (!snapshot || !layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
+      if (!layoutFile || !layoutBytes || !layoutReport) return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
       if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
         return res.status(422).json({ error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' });
       }
       const articleIds = new Set(plan.articles.map((item) => item.articleId));
-      const articles = snapshot.articles.filter((article) => articleIds.has(article.articleId));
+      const articles = repository.listProjectArticles(projectId).filter((article) => articleIds.has(article.articleId));
       if (articles.length !== articleIds.size) return res.status(422).json({ error: 'ISSUE_PLAN_REFERENCES_MISSING_ARTICLE' });
       const sourceDocxBytesByFileId = new Map<string, Buffer>();
       for (const article of articles) {
-        if (snapshot.files.some((file) => file.fileId === article.sourceFileId && file.projectId === projectId)) {
+        if (repository.getFile(article.sourceFileId)?.projectId === projectId) {
           const bytes = repository.getFileBuffer(article.sourceFileId);
           if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
         }
@@ -1492,9 +1592,9 @@ export async function createAppServer(options: AppServerOptions = {}) {
     const sourceArtifact = matches[0]!;
     const { scope, report } = buildApprovalScope(file.fileId, descriptor.planId, descriptor.expectedVersion,
       operation, { sourceArtifactId: sourceArtifact.artifactId }, true, native);
-    const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+    const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
     const semanticContext = getOperationContext(report, file.sha256,
-      new Set(snapshot?.archetypes.map(a => a.archetypeId) ?? []), new Set());
+      new Set(archetypes.map(a => a.archetypeId)), new Set());
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
     // Persist only JSON data; the same projection is recomputed before dispatch.
     return { descriptor, productionRunId, scope, operation, native, semanticContext, sourceArtifact, overflowLayout };
@@ -1540,7 +1640,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
           const assertFresh = createExecutionDispatchFence(() => {
             const composition = repository.getIssueComposition(descriptor.compositionId);
             const complete = isIssueCompositionRecordComplete(composition) ? composition : undefined;
-            const workspace = composition && repository.getWorkspaceSnapshot(composition.projectId);
+            const project = composition ? repository.getProject(composition.projectId) ?? null : null;
+            const designProfile = composition ? repository.getProjectWorkspaceDesignProfile(composition.projectId) : null;
             const fileIds = [...new Set([
               descriptor.fileId,
               ...(complete ? [complete.idmlSourceFileId, ...complete.articles.map(a => a.docxFileId)] : []),
@@ -1559,8 +1660,8 @@ export async function createAppServer(options: AppServerOptions = {}) {
               files: fileIds.map(id => ({ id, record: repository.getFile(id) ?? null,
                 bytesSha256: hashBytes(repository.getFileBuffer(id)) })),
               articles: articleIds.map(id => ({ id, record: repository.getArticle(id) ?? null })),
-              project: workspace?.project ?? null,
-              designProfile: workspace?.designProfile ?? null,
+              project,
+              designProfile,
             };
           });
           const resolved = await resolveExecutionDescriptor(descriptor);
@@ -1707,11 +1808,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
         nativePublish === true,
         nativeScope,
       );
-      const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
+      const archetypes = repository.getProjectArchetypes(targetFile.projectId) ?? [];
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
-        new Set(snapshot?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+        new Set(archetypes.map((archetype) => archetype.archetypeId)),
         new Set()
       );
       // Approval recording follows a full preflight, but never executes a native mutation.
@@ -1766,7 +1867,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const snap = repository.getWorkspaceSnapshot(file.projectId);
+      const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -1775,7 +1876,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
         getOperationContext(
           report,
           file.sha256,
-          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set(archetypes.map((archetype) => archetype.archetypeId)),
           new Set()
         )
       );
@@ -1978,11 +2079,11 @@ export async function createAppServer(options: AppServerOptions = {}) {
               'SOURCE_ARTIFACT_NOT_FOUND',
             );
           }
-          const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+          const archetypes = repository.getProjectArchetypes(file.projectId) ?? [];
           const semanticContext = getOperationContext(
             report,
             file.sha256,
-            new Set((snapshot?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+            new Set(archetypes.map((archetype) => archetype.archetypeId)),
             new Set(),
           );
           return { file, report, plan, sourceArtifact, semanticContext };
@@ -2128,7 +2229,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
     }
-    if (!repository.getWorkspaceSnapshot(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+    if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
     const jobs = (await jobStore.list())
       .filter((job) => job.projectId === projectId)
       .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
@@ -2167,11 +2268,12 @@ export async function createAppServer(options: AppServerOptions = {}) {
           !idempotencyKey.trim() || idempotencyKey.length > 256) {
         return res.status(400).json({ error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false });
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
-      const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
+      const planCandidate = repository.getIssuePlan(issuePlanId);
+      const plan = planCandidate?.projectId === projectId ? planCandidate : undefined;
+      const sourceFileCandidate = repository.getFile(sourceFileId);
+      const sourceFile = sourceFileCandidate?.projectId === projectId && sourceFileCandidate.kind === 'idml' ? sourceFileCandidate : undefined;
       const sourceBytes = repository.getFileBuffer(sourceFileId);
-      if (!snapshot || !plan || !sourceFile || !sourceBytes) {
+      if (!repository.hasProject(projectId) || !plan || !sourceFile || !sourceBytes) {
         return res.status(404).json({ error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false });
       }
       let sourceArtifact = (await artifactStore.list()).find((item) =>
@@ -2286,10 +2388,13 @@ export async function createAppServer(options: AppServerOptions = {}) {
   app.post('/api/ai/consent', (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(snap.project.projectId, article.articleId, article.sourceSha256);
+    const project = repository.getProject(String(projectId || ''));
+    const articleCandidate = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const article = articleCandidate && project && repository.getFile(articleCandidate.sourceFileId)?.projectId === project.projectId
+      ? articleCandidate
+      : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
   app.post('/api/ai/consent/revoke', (req, res) => {
@@ -2298,12 +2403,16 @@ export async function createAppServer(options: AppServerOptions = {}) {
   });
   app.post('/api/ai/suggest-article', async (req, res) => {
     const { projectId, articleId, grant } = req.body ?? {};
-    const snap = repository.getWorkspaceSnapshot(String(projectId || ''));
-    const article = snap?.articles.find((candidate) => candidate.articleId === articleId);
-    if (!snap || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, snap.project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
+    const project = repository.getProject(String(projectId || ''));
+    const articleCandidate = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
+    const article = articleCandidate && project && repository.getFile(articleCandidate.sourceFileId)?.projectId === project.projectId
+      ? articleCandidate
+      : undefined;
+    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
+    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
+    const archetypes = repository.getProjectArchetypes(project.projectId) ?? [];
     try {
-      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, snap.archetypes);
+      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
       return res.json({ proposal });
     } catch {
       // Provider exceptions can contain request payloads, account identifiers, or credentials.

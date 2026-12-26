@@ -15,15 +15,50 @@ export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
-  return report.spreads
-    .filter((spread) => spread.spreadType === 'document-spread')
-    .map((spread, pageIndex) => {
-      const textFrames = report.textFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const imageFrames = report.imageFrames.filter((frame) => frame.spreadId === spread.spreadId && frame.isVisible);
-      const storyIds = new Set(textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id)));
-      const stories = report.stories.filter((story) => storyIds.has(story.storyId) && story.isActive);
-      const expectedSlots = new Set<string>();
-      for (const story of stories) {
+
+  const visibleTextFramesBySpread = new Map<string, IdmlInspectionReport['textFrames']>();
+  for (const frame of report.textFrames) {
+    if (!frame.isVisible) continue;
+    let bucket = visibleTextFramesBySpread.get(frame.spreadId);
+    if (!bucket) {
+      bucket = [];
+      visibleTextFramesBySpread.set(frame.spreadId, bucket);
+    }
+    bucket.push(frame);
+  }
+
+  const visibleImageCountBySpread = new Map<string, number>();
+  for (const frame of report.imageFrames) {
+    if (!frame.isVisible) continue;
+    visibleImageCountBySpread.set(frame.spreadId, (visibleImageCountBySpread.get(frame.spreadId) ?? 0) + 1);
+  }
+
+  const activeStoriesById = new Map<string, IdmlInspectionReport['stories']>();
+  for (const story of report.stories) {
+    if (!story.isActive) continue;
+    let bucket = activeStoriesById.get(story.storyId);
+    if (!bucket) {
+      bucket = [];
+      activeStoriesById.set(story.storyId, bucket);
+    }
+    bucket.push(story);
+  }
+
+  const archetypes: LayoutArchetype[] = [];
+  let pageIndex = 0;
+  for (const spread of report.spreads) {
+    if (spread.spreadType !== 'document-spread') continue;
+    const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
+    const imageFrameCount = visibleImageCountBySpread.get(spread.spreadId) ?? 0;
+    const storyIds = new Set<string>();
+    for (const frame of textFrames) {
+      if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
+    }
+    const expectedSlots = new Set<string>();
+    for (const storyId of storyIds) {
+      const matchedStories = activeStoriesById.get(storyId);
+      if (!matchedStories) continue;
+      for (const story of matchedStories) {
         for (const styleName of story.appliedParagraphStyles) {
           const normalized = normalizeSlot(styleName);
           if (/headline|title|başlık/.test(normalized)) expectedSlots.add('headline');
@@ -34,28 +69,41 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
           else if (/heading|ara başlık/.test(normalized)) expectedSlots.add('heading');
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
-      if (imageFrames.length > 0) expectedSlots.add('image');
-      if (expectedSlots.size === 0) expectedSlots.add('body');
-      const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
-      const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
-      const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-      return {
-        schemaVersion: SCHEMA_VERSION,
-        archetypeId,
-        label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
-        description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
-        sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
-        expectedSlots: [...expectedSlots].sort(),
-        hardConstraints: [],
-        softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
-        ...(recommendedColumns ? { recommendedColumns } : {}),
-        adjustableGeometry: true,
-        confidence: null,
-        status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
-      };
+    }
+    if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+    if (imageFrameCount > 0) expectedSlots.add('image');
+    if (expectedSlots.size === 0) expectedSlots.add('body');
+    let columnSum = 0;
+    let columnCount = 0;
+    for (const frame of textFrames) {
+      const count = frame.columnCount;
+      if (Number.isInteger(count) && count !== undefined && count > 0) {
+        columnSum += count;
+        columnCount += 1;
+      }
+    }
+    const recommendedColumns = columnCount > 0
+      ? Math.max(1, Math.min(6, Math.round(columnSum / columnCount)))
+      : undefined;
+    const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    archetypes.push({
+      schemaVersion: SCHEMA_VERSION,
+      archetypeId,
+      label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
+      description: `${textFrames.length} görünür metin ve ${imageFrameCount} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
+      sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
+      contentRole: 'other' as const,
+      expectedSlots: [...expectedSlots].sort(),
+      hardConstraints: [],
+      softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
+      ...(recommendedColumns ? { recommendedColumns } : {}),
+      adjustableGeometry: true,
+      confidence: null,
+      status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
     });
+    pageIndex += 1;
+  }
+  return archetypes;
 }
 
 export interface ArchetypeRecommendation {

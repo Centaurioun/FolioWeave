@@ -122,6 +122,20 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
+type CompactWorkspaceSnapshot = Omit<WorkspaceSnapshot, 'archetypes'> & {
+  archetypes?: LayoutArchetype[];
+};
+
+const snapshotEtagCache = new Map<string, { etag: string; snapshot: WorkspaceSnapshot }>();
+
+export function clearProjectSnapshotCache(projectId?: string): void {
+  if (projectId !== undefined) {
+    snapshotEtagCache.delete(projectId);
+    return;
+  }
+  snapshotEtagCache.clear();
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -151,10 +165,32 @@ export const api = {
     }).then((r) => handleJson<{ project: ProjectRecord }>(r));
   },
 
-  getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
-    return fetch(`/api/projects/${encodeURIComponent(projectId)}`).then((r) =>
-      handleJson<WorkspaceSnapshot>(r)
-    );
+  async getProjectSnapshot(projectId: string): Promise<WorkspaceSnapshot> {
+    const cached = snapshotEtagCache.get(projectId);
+    const headers: Record<string, string> = {};
+    if (cached?.etag) {
+      headers['If-None-Match'] = cached.etag;
+    }
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}?projection=compact`, {
+      headers,
+    });
+    if (response.status === 304 && cached) {
+      const nextEtag = response.headers.get('etag');
+      if (nextEtag && nextEtag !== cached.etag) {
+        snapshotEtagCache.set(projectId, { etag: nextEtag, snapshot: cached.snapshot });
+      }
+      return cached.snapshot;
+    }
+    const payload = await handleJson<CompactWorkspaceSnapshot>(response);
+    const snapshot: WorkspaceSnapshot = {
+      ...payload,
+      archetypes: payload.archetypes ?? payload.designProfile.archetypes,
+    };
+    const etag = response.headers.get('etag');
+    if (etag) {
+      snapshotEtagCache.set(projectId, { etag, snapshot });
+    }
+    return snapshot;
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {

@@ -61,12 +61,14 @@ test('project and overview arrays succeed at their caps and fail closed above th
 
 test('overview file and plan arrays succeed at caps and fail closed above them', async () => withRepository(async (repo) => {
   const project = repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
-  const original = repo.getWorkspaceSnapshot.bind(repo);
+  const basePlans = repo.listProjectIssuePlans(project.projectId);
+  const originalFiles = repo.listProjectFiles.bind(repo);
+  const originalPlans = repo.listProjectIssuePlans.bind(repo);
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
-  const fakePlan = base.issuePlans[0];
+  const fakePlan = basePlans[0];
   const setCounts = (files: number, plans: number) => {
-    repo.getWorkspaceSnapshot = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getWorkspaceSnapshot;
+    repo.listProjectFiles = (() => Array(files).fill(fakeFile)) as typeof repo.listProjectFiles;
+    repo.listProjectIssuePlans = (() => Array(plans).fill(fakePlan)) as typeof repo.listProjectIssuePlans;
   };
   const { client } = await connected(repo);
   setCounts(MCP_OUTPUT_LIMITS.filesPerProject, MCP_OUTPUT_LIMITS.plansPerProject);
@@ -75,19 +77,21 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   setCounts(0, MCP_OUTPUT_LIMITS.plansPerProject + 1);
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
-  repo.getWorkspaceSnapshot = original;
+  repo.listProjectFiles = originalFiles;
+  repo.listProjectIssuePlans = originalPlans;
 }));
 
 test('oversized and invalid repository output records fail closed', async () => withRepository(async (repo) => {
   const { client } = await connected(repo);
   const original = repo.listProjects.bind(repo);
+  const originalFiles = repo.listProjectFiles.bind(repo);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
-  repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;
+  repo.listProjectFiles = (() => [fakeFile]) as unknown as typeof repo.listProjectFiles;
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  repo.listProjectFiles = originalFiles;
   repo.listProjects = original;
 }));

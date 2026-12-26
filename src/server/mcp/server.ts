@@ -40,20 +40,23 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
     description: 'Return bounded project, file identity, and issue-plan metadata. Never returns manuscript text, source bytes, or binary assets.',
     inputSchema: z.object({ projectId: ProjectId }).strict(),
   }, async ({ projectId }) => {
-    const snapshot = repository.getWorkspaceSnapshot(projectId);
-    if (!snapshot) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
-    if (snapshot.files.length > MCP_OUTPUT_LIMITS.filesPerProject || snapshot.issuePlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
+    const project = repository.getProject(projectId);
+    if (!project) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
+    const projectFiles = repository.listProjectFiles(projectId);
+    const projectPlans = repository.listProjectIssuePlans(projectId);
+    if (projectFiles.length > MCP_OUTPUT_LIMITS.filesPerProject || projectPlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
       return { isError: true, content: [{ type: 'text', text: `Project overview exceeds result limits (files ${MCP_OUTPUT_LIMITS.filesPerProject}, plans ${MCP_OUTPUT_LIMITS.plansPerProject})` }] };
     }
+    const counts = repository.getProjectCounts(projectId) ?? { idmlReports: 0, articles: 0, compositions: 0 };
     const result = {
-      project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({ projectId, name, publicationTitle, createdAt, isSampleData }))(snapshot.project),
-      files: snapshot.files.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
+      project: (({ projectId: id, name, publicationTitle, createdAt, isSampleData }) => ({ projectId: id, name, publicationTitle, createdAt, isSampleData }))(project),
+      files: projectFiles.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
         fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData,
       })),
-      issuePlans: snapshot.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
+      issuePlans: projectPlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
         planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData,
       })),
-      counts: { idmlReports: Object.keys(snapshot.idmlReports).length, articles: snapshot.articles.length, compositions: snapshot.issueCompositions.length },
+      counts,
     };
     return { content: [{ type: 'text', text: JSON.stringify(OverviewOutput.parse(result)) }] };
   });
