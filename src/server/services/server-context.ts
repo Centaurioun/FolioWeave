@@ -22,6 +22,7 @@ import type { NativeDiscoverySessionStore } from '../native-discovery-session.ts
 import type { IssueCompositionService } from '../issue-composition-service.ts';
 import type { StoryFlowReviewService } from '../story-flow-service.ts';
 import type { AIConsentGrants } from '../ai-consent.ts';
+import type { PreviewIssuePlanOptimizationOptions } from '../issue-plan-optimizer-preview.ts';
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
@@ -46,6 +47,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 export interface ServerRuntimeContext {
