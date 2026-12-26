@@ -14,6 +14,8 @@ import {
   IssueCompositionRecordV2Schema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
+  NormalizedUploadedFileRecord,
+  normalizeUploadedFileProofKind,
   PaginatedArticleDetail,
   PaginatedIdmlInspectionReport,
   PaginationMeta,
@@ -1138,7 +1140,7 @@ export class ProjectRepository {
     let stopped = false;
 
     const nextOffsets: Record<string, number> = { ...offsets };
-    const files: UploadedFileRecord[] = [];
+    const files: NormalizedUploadedFileRecord[] = [];
     const idmlReports: Record<string, IdmlInspectionReportSummary> = {};
     const articles: ArticleSummary[] = [];
     const issuePlans: VersionedIssuePlan[] = [];
@@ -1174,9 +1176,13 @@ export class ProjectRepository {
         nextOffsets.files = i + 1;
         continue;
       }
-      const delta = Buffer.byteLength(JSON.stringify(file), 'utf8') + (files.length > 0 ? 1 : 0);
+      const normalizedFile: NormalizedUploadedFileRecord = {
+        ...file,
+        proofKind: normalizeUploadedFileProofKind(file.proofKind),
+      };
+      const delta = Buffer.byteLength(JSON.stringify(normalizedFile), 'utf8') + (files.length > 0 ? 1 : 0);
       if (!tryAcceptBytes(delta, 'files')) break;
-      files.push(file);
+      files.push(normalizedFile);
       nextOffsets.files = i + 1;
     }
 

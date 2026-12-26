@@ -805,7 +805,7 @@ const isNonNegativeInt = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
 
 export function summarizeDocxAccountability(
-  articles: readonly StructuredArticle[],
+  articles: readonly (StructuredArticle | ArticleSummary)[],
 ): DocxAccountabilitySummary {
   if (articles.length === 0) {
     return {

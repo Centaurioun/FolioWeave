@@ -126,7 +126,7 @@ function makeSummaryFixture(overrides?: { articleSha?: string; idmlSha?: string 
         sha256: idmlSha,
         uploadedAt: '2026-10-25T00:00:00Z',
         status: 'parsed',
-        proofKind: 'approximate-idml-preview',
+        proofKind: 'approximate-structural-idml',
         isSampleData: false,
       },
       {
