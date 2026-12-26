@@ -2005,13 +2005,43 @@ async function executeNativePublishingPipelineInternal(
         }
       }
 
+      const escalateHostLockBarrier = async (reason: string, stage: string): Promise<void> => {
+        try {
+          if (lock.state === 'dispatched' || lock.state === 'response-received') {
+            await lock.transitionState('unknown-outcome', { error: reason, step: stage });
+          }
+          if (lock.state === 'unknown-outcome') {
+            await lock.transitionState('reconciliation-required', { error: reason, step: stage });
+          }
+        } catch {
+          // Preserve primary integrity/cleanup error; withDurableHostLock will not release uncertain locks.
+        }
+      };
+
       // Verify original template / composed IDML / source DOCX bytes after close
       if (templateStatBefore && request.templateInddPath) {
         const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
         if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-          throw new Error(
-            `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
-          );
+          const errorMessage = `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`;
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+            nativeDocId,
+            workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+            destinationInddPath: derivativeReceipt?.derivativeInddPath,
+            destinationPdfPath: pdfReceipt?.pdfPath,
+            details: {
+              error: 'Source template mutated during run.',
+              step: 'source-immutability-check',
+              beforeSha256: templateStatBefore.sha256,
+              afterSha256: templateStatAfter.sha256,
+            },
+          });
+          await jobLifecycleHooks?.onUnknownOutcome?.({
+            jobId: request.jobId,
+            error: 'Source template mutated during run.',
+            stage: 'source-immutability-check',
+          });
+          await escalateHostLockBarrier(errorMessage, 'source-immutability-check');
+          throw new Error(errorMessage);
         }
       }
 
@@ -2030,6 +2060,7 @@ async function executeNativePublishingPipelineInternal(
             error: 'Source DOCX mutated during composed IDML run.',
             stage: 'source-immutability-check',
           });
+          await escalateHostLockBarrier('Source DOCX mutated during composed IDML run.', 'source-immutability-check');
           throw new Error(
             `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
           );
@@ -2046,6 +2077,7 @@ async function executeNativePublishingPipelineInternal(
             error: 'Composed IDML mutated during run.',
             stage: 'source-immutability-check',
           });
+          await escalateHostLockBarrier('Composed IDML mutated during run.', 'source-immutability-check');
           throw new Error(
             `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
           );
@@ -2063,6 +2095,7 @@ async function executeNativePublishingPipelineInternal(
           error: `${postCloseCount} document(s) remained open after close.`,
           stage: 'target-cleanup-incomplete',
         });
+        await escalateHostLockBarrier(`${postCloseCount} document(s) remained open after close.`, 'target-cleanup-incomplete');
         throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
       }
 

@@ -566,3 +566,64 @@ test('Durable Host Lock: withDurableHostLock preserves primary error when dispat
   }
 });
 
+test('Durable Host Lock: response-received transitions cleanly to unknown-outcome and reconciliation-required', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-postclose-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const handle = await acquireDurableHostLock('postclose-integrity-job', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    await handle.transitionState('dispatched');
+    await handle.transitionState('response-received');
+    assert.equal(handle.state, 'response-received');
+
+    await handle.transitionState('unknown-outcome', { step: 'source-immutability-check' });
+    assert.equal(handle.state, 'unknown-outcome');
+
+    await handle.transitionState('reconciliation-required', { step: 'source-immutability-check' });
+    assert.equal(handle.state, 'reconciliation-required');
+
+    await assert.rejects(() => handle.release(), HostLockStateError);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.state, 'reconciliation-required');
+    assert.equal(onDisk.jobId, 'postclose-integrity-job');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: withDurableHostLock retains lock in reconciliation-required on post-close barrier after response-received', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-with-postclose-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    let releaseCalls = 0;
+    await assert.rejects(
+      () => withDurableHostLock(
+        'postclose-barrier-job',
+        async (lock) => {
+          const originalRelease = lock.release.bind(lock);
+          lock.release = async (reason?: string) => {
+            releaseCalls += 1;
+            return originalRelease(reason);
+          };
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          await lock.transitionState('unknown-outcome', { step: 'source-immutability-check' });
+          throw new Error('POST_CLOSE_INTEGRITY_FAILURE');
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      /POST_CLOSE_INTEGRITY_FAILURE/,
+    );
+
+    assert.equal(releaseCalls, 0);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'postclose-barrier-job');
+    assert.equal(onDisk.state, 'reconciliation-required');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+

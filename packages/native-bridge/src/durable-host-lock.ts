@@ -138,7 +138,7 @@ const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> =
   unreserved: ['reserved'],
   reserved: ['dispatched', 'released'],
   dispatched: ['response-received', 'unknown-outcome'],
-  'response-received': ['dispatched', 'released'],
+  'response-received': ['dispatched', 'unknown-outcome', 'released'],
   'unknown-outcome': ['reconciliation-required'],
   'reconciliation-required': ['reconciled'],
   reconciled: ['released'],
@@ -860,6 +860,12 @@ export async function withDurableHostLock<T>(
       try {
         await lock.transitionState('unknown-outcome', { error: String(err) });
         await lock.transitionState('reconciliation-required');
+      } catch (_transErr) {
+        // preserve original error
+      }
+    } else if (lock.state === 'unknown-outcome') {
+      try {
+        await lock.transitionState('reconciliation-required', { error: String(err) });
       } catch (_transErr) {
         // preserve original error
       }

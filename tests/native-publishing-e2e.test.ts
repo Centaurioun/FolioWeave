@@ -8,7 +8,10 @@ import {
   canonicalizeUtf8NfcJson,
   type SemanticDocumentContext,
 } from '../packages/contracts/src/index.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildTurkishMultiPageSyntheticPair } from '../packages/fixtures/src/index.ts';
+import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import type { HostLockPayload } from '../packages/native-bridge/src/durable-host-lock.ts';
+import { inspectExportedPdfFile } from '../packages/native-bridge/src/pdf-proof-service.ts';
 import {
   ensureSafePublishingDirectory,
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
@@ -49,6 +52,7 @@ interface ApprovalParams {
   sourceDocxSha256: string;
   sourceIdmlSha256?: string;
   templateInddSha256?: string | null;
+  composedIdmlSha256?: string;
   documentFingerprint: string;
   targetStoryId: string;
   expectedVersion: number;
@@ -72,6 +76,7 @@ function signApproval(params: ApprovalParams): NativePublishingApproval {
     sourceDocxSha256: params.sourceDocxSha256,
     sourceIdmlSha256: params.sourceIdmlSha256 ?? params.sourceDocxSha256,
     templateInddSha256: params.templateInddSha256 ?? null,
+    ...(params.composedIdmlSha256 !== undefined ? { composedIdmlSha256: params.composedIdmlSha256 } : {}),
     documentFingerprint: params.documentFingerprint,
     targetStoryId: params.targetStoryId,
     expectedVersion: params.expectedVersion,
@@ -1429,6 +1434,366 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
     } else {
       process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     }
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, and retains host lock in reconciliation-required', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-template-mut-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockFilePath = path.join(lockDir, 'machine.lock');
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    const sourceDocxPath = path.join(tempDir, 'article.docx');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+
+    const templatePath = path.join(tempDir, 'source-template.indd');
+    const initialTemplateBytes = Buffer.from('IMMUTABLE-TEMPLATE-BYTES-V1');
+    await writeFile(templatePath, initialTemplateBytes);
+    const templateSha = sha256Hex(initialTemplateBytes);
+
+    const jobId = 'job-template-mutation-barrier';
+    const opId = 'op-template-mutation-barrier';
+    const runId = 'run-template-mutation-barrier';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-template-mut',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId,
+      operationId: opId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: '401',
+      expectedVersion: 1,
+      planVersion: 1,
+      outputScope: outputDir,
+    });
+
+    const unknownEvents: Array<{ jobId: string; error: string; stage: string }> = [];
+    const baseHooks = makeTestJobLifecycleHooks();
+    const hooks: NativeJobLifecycleHooks = {
+      ...baseHooks,
+      async onUnknownOutcome(ev) {
+        unknownEvents.push(ev);
+      },
+    };
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+
+    const mutatingRunner: typeof host.runDispatch = async (input) => {
+      const res = await host.runDispatch(input);
+      if (input.stepName === 'safe-close-target-document') {
+        await writeFile(templatePath, Buffer.from('TAMPERED-TEMPLATE-BYTES-V2'));
+      }
+      return res;
+    };
+
+    await assert.rejects(
+      () => executeNativePublishingPipeline({
+        jobId,
+        docxPath: sourceDocxPath,
+        templateInddPath: templatePath,
+        targetStoryId: '401',
+        semanticContext,
+        expectedVersion: 1,
+        currentPlanVersion: 1,
+        approvedOperationId: opId,
+        approval: signApproval({
+          jobId,
+          operationId: opId,
+          sourceDocxSha256: docxSha,
+          templateInddSha256: templateSha,
+          documentFingerprint: semanticContext.fingerprint,
+          targetStoryId: '401',
+          expectedVersion: 1,
+          planVersion: 1,
+          outputScope: outputDir,
+        }),
+        admissionClaim: claim,
+        options: {
+          workspaceRoot: tempDir,
+          outputDir,
+          runId,
+          runner: mutatingRunner,
+          recoveryStore,
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          jobLifecycleHooks: hooks,
+        },
+      }),
+      /TEMPLATE MUTATION DETECTED/,
+    );
+
+    const record = await recoveryStore.getJobRecord(jobId);
+    assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+    assert.equal(unknownEvents.length, 1);
+    assert.equal(unknownEvents[0]?.stage, 'source-immutability-check');
+
+    const lockOnDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(lockOnDisk.jobId, jobId);
+    assert.equal(lockOnDisk.state, 'reconciliation-required');
+  } finally {
+    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_BARRIER, invoke onUnknownOutcome, and retain host lock in reconciliation-required', async () => {
+  for (const mutateTarget of ['docx', 'composed-idml'] as const) {
+    const host = createMockExtendScriptHost();
+    const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), `fw-pub-${mutateTarget}-mut-`)));
+    const lockDir = path.join(tempDir, 'locks');
+    await mkdir(lockDir, { mode: 0o700 });
+    const lockFilePath = path.join(lockDir, 'machine.lock');
+    const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+    try {
+      const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 1 });
+      const composedReport = await inspectIdmlBuffer(pair.composedIdmlBuffer, {
+        fileId: `composed-${mutateTarget}`,
+        fileName: 'composed.idml',
+      });
+      const docxPath = path.join(tempDir, 'source.docx');
+      const composedIdmlPath = path.join(tempDir, 'composed.idml');
+      await writeFile(docxPath, pair.docxBuffer);
+      await writeFile(composedIdmlPath, pair.composedIdmlBuffer);
+
+      const jobId = `job-${mutateTarget}-mut-barrier`;
+      const opId = `op-${mutateTarget}-mut-barrier`;
+      const runId = `run-${mutateTarget}-mut-barrier`;
+      const outputDir = publishingOutputDir(tempDir, runId);
+      const semanticContext: SemanticDocumentContext = {
+        fingerprint: composedReport.documentFingerprint,
+        activeStoryIds: new Set(['u201']),
+        orphanStoryIds: new Set(),
+        knownFrameIds: new Set(['tf_article_1']),
+        knownArchetypeIds: new Set(),
+        approvedOperationIds: new Set(),
+      };
+      const baseClaim = makeAdmissionClaim({
+        jobId,
+        operationId: opId,
+        sourceSha256: pair.docxSha256,
+        documentFingerprint: semanticContext.fingerprint,
+        targetStoryId: 'u201',
+        expectedVersion: 1,
+        planVersion: 1,
+        outputScope: outputDir,
+      });
+      const claim: AdmissionClaimBinding = {
+        ...baseClaim,
+        composedIdmlSha256: pair.composedIdmlSha256,
+        nativePublishScope: {
+          ...baseClaim.nativePublishScope!,
+          composedIdmlSha256: pair.composedIdmlSha256,
+        },
+      };
+
+      const unknownEvents: Array<{ jobId: string; error: string; stage: string }> = [];
+      const baseHooks = makeTestJobLifecycleHooks();
+      const hooks: NativeJobLifecycleHooks = {
+        ...baseHooks,
+        async onUnknownOutcome(ev) {
+          unknownEvents.push(ev);
+        },
+      };
+      const recoveryStore = new DurableRecoveryStore(tempDir);
+
+      const mutatingRunner: typeof host.runDispatch = async (input) => {
+        const res = await host.runDispatch(input);
+        if (input.stepName === 'safe-close-target-document') {
+          if (mutateTarget === 'docx') {
+            await writeFile(docxPath, Buffer.concat([pair.docxBuffer, Buffer.from('TAMPER')]));
+          } else {
+            await writeFile(composedIdmlPath, Buffer.concat([pair.composedIdmlBuffer, Buffer.from('TAMPER')]));
+          }
+        }
+        return res;
+      };
+
+      await assert.rejects(
+        () => executeNativePublishingPipeline({
+          jobId,
+          docxPath,
+          composedIdmlPath,
+          overflowLayout: pair.overflowLayout,
+          targetStoryId: 'u201',
+          semanticContext,
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          approvedOperationId: opId,
+          approval: signApproval({
+            jobId,
+            operationId: opId,
+            sourceDocxSha256: pair.docxSha256,
+            composedIdmlSha256: pair.composedIdmlSha256,
+            documentFingerprint: semanticContext.fingerprint,
+            targetStoryId: 'u201',
+            expectedVersion: 1,
+            planVersion: 1,
+            outputScope: outputDir,
+          }),
+          admissionClaim: claim,
+          options: {
+            workspaceRoot: tempDir,
+            outputDir,
+            runId,
+            runner: mutatingRunner,
+            recoveryStore,
+            composedVerificationMode: 'synthetic-harness',
+            pdfInspector: async (pdfPath: string) => ({
+              ...(await inspectExportedPdfFile(pdfPath, { searchDirs: [], allowDiagnosticFallback: true })),
+              extractionMethod: 'ci-poppler-equivalent-inspector',
+            }),
+            admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+            jobLifecycleHooks: hooks,
+          },
+        }),
+        mutateTarget === 'docx'
+          ? /SOURCE MUTATION DETECTED: Source DOCX/
+          : /SOURCE MUTATION DETECTED: Composed IDML/,
+      );
+
+      const record = await recoveryStore.getJobRecord(jobId);
+      assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+      assert.equal(unknownEvents.length, 1);
+      assert.equal(unknownEvents[0]?.stage, 'source-immutability-check');
+
+      const lockOnDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+      assert.equal(lockOnDisk.jobId, jobId);
+      assert.equal(lockOnDisk.state, 'reconciliation-required');
+    } finally {
+      if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+      else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+      host.cleanup();
+      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+});
+
+test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, and retains host lock in reconciliation-required', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-leaked-doc-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockFilePath = path.join(lockDir, 'machine.lock');
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    const sourceDocxPath = path.join(tempDir, 'article.docx');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+
+    const jobId = 'job-leaked-doc-barrier';
+    const opId = 'op-leaked-doc-barrier';
+    const runId = 'run-leaked-doc-barrier';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-leaked-doc',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId,
+      operationId: opId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: '401',
+      expectedVersion: 1,
+      planVersion: 1,
+      outputScope: outputDir,
+    });
+
+    const unknownEvents: Array<{ jobId: string; error: string; stage: string }> = [];
+    const baseHooks = makeTestJobLifecycleHooks();
+    const hooks: NativeJobLifecycleHooks = {
+      ...baseHooks,
+      async onUnknownOutcome(ev) {
+        unknownEvents.push(ev);
+      },
+    };
+    const recoveryStore = new DurableRecoveryStore(tempDir);
+
+    const leakingRunner: typeof host.runDispatch = async (input) => {
+      const res = await host.runDispatch(input);
+      if (input.stepName === 'safe-close-target-document') {
+        return {
+          ...res,
+          parsedResult: {
+            ...res.parsedResult,
+            remainingDocumentCount: 1,
+          },
+        };
+      }
+      return res;
+    };
+
+    await assert.rejects(
+      () => executeNativePublishingPipeline({
+        jobId,
+        docxPath: sourceDocxPath,
+        targetStoryId: '401',
+        semanticContext,
+        expectedVersion: 1,
+        currentPlanVersion: 1,
+        approvedOperationId: opId,
+        approval: signApproval({
+          jobId,
+          operationId: opId,
+          sourceDocxSha256: docxSha,
+          documentFingerprint: semanticContext.fingerprint,
+          targetStoryId: '401',
+          expectedVersion: 1,
+          planVersion: 1,
+          outputScope: outputDir,
+        }),
+        admissionClaim: claim,
+        options: {
+          workspaceRoot: tempDir,
+          outputDir,
+          runId,
+          runner: leakingRunner,
+          recoveryStore,
+          admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+          jobLifecycleHooks: hooks,
+        },
+      }),
+      /Host cleanup failed: 1 document\(s\) remained open after close/,
+    );
+
+    const record = await recoveryStore.getJobRecord(jobId);
+    assert.equal(record?.state, 'UNKNOWN_RECOVERY_BARRIER');
+    assert.equal(unknownEvents.length, 1);
+    assert.equal(unknownEvents[0]?.stage, 'target-cleanup-incomplete');
+
+    const lockOnDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(lockOnDisk.jobId, jobId);
+    assert.equal(lockOnDisk.state, 'reconciliation-required');
+  } finally {
+    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
