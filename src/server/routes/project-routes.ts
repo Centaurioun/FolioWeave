@@ -1,8 +1,24 @@
+import { gzipSync } from 'node:zlib';
 import type express from 'express';
 import { getAIProviderStatus } from '../../../packages/ai-provider/src/index.ts';
 import { isSafeLocalMutationRequest } from '../request-origin.ts';
 import { StoryFlowServiceError } from '../story-flow-service.ts';
 import type { ServerRuntimeContext } from '../services/server-context.ts';
+
+function acceptsGzip(acceptEncoding: string | undefined): boolean {
+  if (!acceptEncoding) return false;
+  for (const part of acceptEncoding.split(',')) {
+    const [encoding, ...params] = part.trim().toLowerCase().split(';');
+    if (encoding?.trim() !== 'gzip') continue;
+    const qParam = params.find((param) => param.trim().startsWith('q='));
+    if (qParam) {
+      const q = Number.parseFloat(qParam.trim().slice(2));
+      if (Number.isNaN(q) || q <= 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
   const { repository, storyFlowReviewService, localPairing, jobStore, claimJournal, dryRunAdapter, indesignAdapter } = ctx;
@@ -75,6 +91,14 @@ export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeCo
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (acceptsGzip(req.header('accept-encoding'))) {
+      const compressed = gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).end(compressed);
     }
     return res.json(snap);
   });

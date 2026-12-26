@@ -20,7 +20,8 @@ export function registerOperationRoutes(
     }
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
-    const outcome = await operationAdmission.createApproval((req.body ?? {}) as Record<string, unknown>, identity.actorId);
+    const rawBodyText = (req as express.Request & { rawBodyText?: string }).rawBodyText;
+    const outcome = await operationAdmission.createApproval(req.body, rawBodyText, identity.actorId);
     return res.status(outcome.statusCode).json(outcome.body);
   });
 

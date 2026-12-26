@@ -115,20 +115,22 @@ export async function createAppServer(options: AppServerOptions = {}) {
   const issueCompositionService = new IssueCompositionService({
     repository: {
       resolve: (request) => {
-        const snapshot = repository.getWorkspaceSnapshot(request.projectId);
-        const sourceIdml = snapshot?.files.find((file) => file.fileId === request.idmlSourceFileId);
+        const project = repository.getProject(request.projectId);
+        const rawSourceIdml = repository.getFile(request.idmlSourceFileId);
+        const sourceIdml = rawSourceIdml?.projectId === request.projectId ? rawSourceIdml : undefined;
         const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
         const plan = repository.getIssuePlan(request.planId);
-        if (!snapshot || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+        if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
         const articles = request.articles.map((item) => {
-          const sourceDocx = snapshot.files.find((file) => file.fileId === item.docxFileId);
+          const rawSourceDocx = repository.getFile(item.docxFileId);
+          const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
           const article = repository.getArticle(item.articleId);
           const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
           return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
         });
         const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
         if (resolvedArticles.length !== articles.length) return undefined;
-        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
+        return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
       },
       findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
       findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
@@ -239,8 +241,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
   app.use(express.json({
     limit: '5mb',
-    verify: (req, _res, buf) => {
-      (req as express.Request & { rawBodyText?: string }).rawBodyText = buf.toString('utf8');
+    verify: (req, _res, buf, encoding) => {
+      const normalizedEncoding = (encoding || 'utf-8').toLowerCase();
+      if (normalizedEncoding !== 'utf-8' && normalizedEncoding !== 'utf8') {
+        throw new Error('INVALID_UTF8_ENCODING');
+      }
+      (req as express.Request & { rawBodyText?: string }).rawBodyText = new TextDecoder('utf-8', {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(buf);
     },
   }));
 
@@ -267,10 +276,15 @@ export async function createAppServer(options: AppServerOptions = {}) {
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const approvalKey = await loadNativeApprovalKey({ dataRoot });
-  if (approvalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  }
   const lease = await acquireLocalDataLease(dataRoot, { createRoot: true });
   try {
-    const app = await createAppServer({ dataRoot });
+    const app = await createAppServer({
+      dataRoot,
+      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+    });
     const port = Number(process.env.PORT) || 3000;
 
     if (process.env.NODE_ENV !== 'production') {

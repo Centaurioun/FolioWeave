@@ -19,7 +19,7 @@ export class RenderJobService {
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return { statusCode: 400, body: { error: 'PROJECT_ID_REQUIRED' } };
     }
-    if (!repository.getWorkspaceSnapshot(projectId)) {
+    if (!repository.hasProject(projectId)) {
       return { statusCode: 404, body: { error: 'PROJECT_NOT_FOUND' } };
     }
     const jobs = (await jobStore.list())
@@ -62,11 +62,13 @@ export class RenderJobService {
           body: { error: 'PROJECT_PLAN_SOURCE_AND_IDEMPOTENCY_KEY_REQUIRED', nativeMutationEnabled: false },
         };
       }
-      const snapshot = repository.getWorkspaceSnapshot(projectId);
-      const plan = snapshot?.issuePlans.find((candidate) => candidate.planId === issuePlanId);
-      const sourceFile = snapshot?.files.find((candidate) => candidate.fileId === sourceFileId && candidate.kind === 'idml');
+      const hasProject = repository.hasProject(projectId);
+      const rawPlan = repository.getIssuePlan(issuePlanId);
+      const plan = rawPlan?.projectId === projectId ? rawPlan : undefined;
+      const rawSourceFile = repository.getFile(sourceFileId);
+      const sourceFile = rawSourceFile && rawSourceFile.projectId === projectId && rawSourceFile.kind === 'idml' ? rawSourceFile : undefined;
       const sourceBytes = repository.getFileBuffer(sourceFileId);
-      if (!snapshot || !plan || !sourceFile || !sourceBytes) {
+      if (!hasProject || !plan || !sourceFile || !sourceBytes) {
         return { statusCode: 404, body: { error: 'PROJECT_PLAN_OR_SOURCE_NOT_FOUND', nativeMutationEnabled: false } };
       }
       let sourceArtifact = (await artifactStore.list()).find(

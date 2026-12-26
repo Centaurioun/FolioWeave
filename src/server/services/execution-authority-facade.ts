@@ -1,21 +1,27 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
+import { types as nodeTypes } from 'node:util';
 import type express from 'express';
 import { z } from 'zod';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  CanonicalizationError,
+  canonicalizeUtf8NfcJson,
 } from '../../../packages/contracts/src/approval.ts';
 import { isIssueCompositionRecordComplete } from '../../../packages/contracts/src/composition.ts';
 import { EditOperationSchema, validateStoryTarget } from '../../../packages/contracts/src/native-authority.ts';
 import { validateOverflowLayoutBinding } from '../../../packages/idml-core/src/index.ts';
 import {
   signNativePublishingApproval,
+  verifyNativePublishingApprovalWithKey,
   type AdmissionClaimBinding,
   type NativePublishingRequest,
+  type VerifyNativePublishingApproval,
 } from '../../../packages/native-bridge/src/index.ts';
+import { sha256Utf8NfcJson } from '../approval-claim-journal.ts';
 import { openExecutionAuthority } from '../execution-authority-store.ts';
 import { registerExecutionAuthorityRoutes } from '../execution-authority-routes.ts';
 import { ExecutionCoordinator } from '../execution-coordinator.ts';
@@ -25,7 +31,6 @@ import { createExecutionDispatchFence } from '../execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from '../coordinated-recovery-verifier.ts';
 import type { OperationAdmissionService } from './operation-admission-service.ts';
 import {
-  canonicalJson,
   getCookie,
   getOperationContext,
   hasSameOriginLoopbackRequest,
@@ -65,12 +70,28 @@ export class ExecutionAuthorityFacade {
 
   async resolveExecutionDescriptor(value: unknown) {
     const { repository, artifactStore } = this.ctx;
+    try {
+      canonicalizeUtf8NfcJson(value, { isProxy: nodeTypes.isProxy });
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const parsed = executionDescriptorSchema.parse(value);
     // The server derives the stable production identity; callers cannot mint
     // another run for the same composition, source article and target story.
-    const productionRunId = 'r59-' + crypto.createHash('sha256').update(canonicalJson([
-      parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
-    ])).digest('hex');
+    let productionRunId: string;
+    try {
+      productionRunId = 'r59-' + sha256Utf8NfcJson([
+        parsed.compositionId, parsed.operation.sourceArticleId ?? null, parsed.operation.target.storyId ?? null,
+      ]);
+    } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+      }
+      throw error;
+    }
     const descriptor = parsed;
     const operation = { ...descriptor.operation, requiresApproval: true };
     if (operation.operation !== 'replace_story_content' || !operation.target.storyId) {
@@ -92,7 +113,8 @@ export class ExecutionAuthorityFacade {
         expectedFrameAssignmentsHash: binding.frameAssignmentsHash,
       });
       if (validated.binding.typographyHash !== binding.typographyHash ||
-          canonicalJson(validated.binding.orderedFrameIds) !== canonicalJson(binding.orderedFrameIds) ||
+          canonicalizeUtf8NfcJson(validated.binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) !==
+            canonicalizeUtf8NfcJson(binding.orderedFrameIds, { isProxy: nodeTypes.isProxy }) ||
           validated.layout.totalPagesUsed !== binding.totalPagesUsed ||
           validated.layout.totalFramesUsed !== binding.totalFramesUsed) {
         throw new Error('EXECUTION_AUTHORITY_OVERFLOW_BINDING_MISMATCH');
@@ -112,20 +134,31 @@ export class ExecutionAuthorityFacade {
     );
     if (matches.length !== 1) throw new Error('EXECUTION_AUTHORITY_SOURCE_AMBIGUOUS');
     const sourceArtifact = matches[0]!;
-    const { scope, report } = this.operationAdmission.buildApprovalScope(
-      file.fileId,
-      descriptor.planId,
-      descriptor.expectedVersion,
-      operation,
-      { sourceArtifactId: sourceArtifact.artifactId },
-      true,
-      native,
-    );
-    const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+    const { scope, report } = (() => {
+      try {
+        const built = this.operationAdmission.buildApprovalScope(
+          file.fileId,
+          descriptor.planId,
+          descriptor.expectedVersion,
+          operation,
+          { sourceArtifactId: sourceArtifact.artifactId },
+          true,
+          native,
+        );
+        canonicalizeUtf8NfcJson(built.scope, { isProxy: nodeTypes.isProxy });
+        return built;
+      } catch (error) {
+        if (error instanceof CanonicalizationError) {
+          throw new Error('EXECUTION_AUTHORITY_INVALID_SCOPE');
+        }
+        throw error;
+      }
+    })();
+    const archetypes = repository.getProjectArchetypes(file.projectId);
     const semanticContext = getOperationContext(
       report,
       file.sha256,
-      new Set(snapshot?.archetypes.map((a) => a.archetypeId) ?? []),
+      new Set(archetypes.map((a) => a.archetypeId)),
       new Set(),
     );
     validateStoryTarget({ ...operation, requiresApproval: false }, semanticContext);
@@ -163,11 +196,30 @@ export class ExecutionAuthorityFacade {
     const { approvalHmacKey, repository, artifactStore } = this.ctx;
     // The coordinator owns the durable reservation and terminal outcome. No
     // legacy job admission or caller supplied native request is accepted.
-    if (!approvalHmacKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY !== approvalHmacKey) {
+    if (!approvalHmacKey) {
       throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
     }
+    const verifyApproval: VerifyNativePublishingApproval = (
+      approval,
+      request,
+      sourceDocxSha256,
+      templateInddSha256,
+      outputScope,
+      approvedPdfExportPreset,
+      composedIdmlSha256,
+    ) => verifyNativePublishingApprovalWithKey(
+      approval,
+      request,
+      sourceDocxSha256,
+      templateInddSha256,
+      outputScope,
+      approvedPdfExportPreset,
+      composedIdmlSha256,
+      approvalHmacKey,
+    );
     const worker = createCoordinatedNativeWorker<ReturnType<ExecutionAuthorityFacade['executionProjection']>>({
       trustedDataRoot: this.executionAuthorityRoot,
+      verifyApproval,
       resolveRequest: async (execution) => {
         // Capture before any asynchronous resolver work. Repository records
         // are application-owned and changed cooperatively on this JS thread.
@@ -208,15 +260,16 @@ export class ExecutionAuthorityFacade {
         assertFresh();
         // An async resolver may have observed an intermediate record even
         // when the final snapshot has returned to its original value.
-        if (canonicalJson(resolved.native.nativeComposition) !==
-            canonicalJson(repository.getIssueComposition(descriptor.compositionId))) {
+        if (canonicalizeUtf8NfcJson(resolved.native.nativeComposition, { isProxy: nodeTypes.isProxy }) !==
+            canonicalizeUtf8NfcJson(repository.getIssueComposition(descriptor.compositionId), { isProxy: nodeTypes.isProxy })) {
           throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
         }
         const sourceBytes = repository.getFileBuffer(descriptor.fileId);
         if (!sourceBytes || crypto.createHash('sha256').update(sourceBytes).digest('hex') !== resolved.scope.sourceSha256) {
           throw new Error('EXECUTION_AUTHORITY_SOURCE_MISMATCH');
         }
-        if (canonicalJson(this.executionProjection(resolved)) !== canonicalJson(execution.scope)) {
+        if (canonicalizeUtf8NfcJson(this.executionProjection(resolved), { isProxy: nodeTypes.isProxy }) !==
+            canonicalizeUtf8NfcJson(execution.scope, { isProxy: nodeTypes.isProxy })) {
           throw new Error('EXECUTION_AUTHORITY_SCOPE_STALE');
         }
         const admission = authority.getAdmission(execution.runId, execution.actorId, execution.admissionId);
@@ -292,7 +345,7 @@ export class ExecutionAuthorityFacade {
           },
           state: 'job_admitted' as const,
         };
-        const claimJson = canonicalJson(admissionClaim);
+        const claimJson = canonicalizeUtf8NfcJson(admissionClaim, { isProxy: nodeTypes.isProxy });
         const request: NativePublishingRequest = {
           jobId: admission.jobId,
           docxPath,
@@ -311,7 +364,9 @@ export class ExecutionAuthorityFacade {
             workspaceRoot,
             pdfExportPreset: native.nativePdfExportPreset,
             admissionClaimVerifier: (claim) => {
-              if (canonicalJson(claim) !== claimJson) throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+              if (canonicalizeUtf8NfcJson(claim, { isProxy: nodeTypes.isProxy }) !== claimJson) {
+                throw new Error('EXECUTION_AUTHORITY_CLAIM_MISMATCH');
+              }
             },
             // Dispatch and terminal transitions are recorded by the coordinator.
             jobLifecycleHooks: {

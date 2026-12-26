@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { types as nodeTypes } from 'node:util';
 import {
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
@@ -7,7 +8,10 @@ import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  assertNoDuplicateRawJsonKeys,
   buildResolvedTargetProjection,
+  CanonicalizationError,
+  canonicalizeUtf8NfcJson,
 } from '../../../packages/contracts/src/approval.ts';
 import {
   canonicalizeIssueCompositionProposal,
@@ -29,7 +33,6 @@ import type { LocalPairingIdentity } from '../local-pairing.ts';
 import { IdempotencyConflictError } from '../native-job-store.ts';
 import { resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import {
-  digestOperation,
   getOperationContext,
   isMutatingOperation,
   mutatingOperationCapabilities,
@@ -172,7 +175,7 @@ export class OperationAdmissionService {
     }
     const capability = mutatingOperationCapabilities[effectiveOperation.operation];
     if (!capability) throw new Error('OPERATION_CAPABILITY_UNSUPPORTED');
-    const operationDigest = digestOperation(effectiveOperation);
+    const operationDigest = sha256Utf8NfcJson(effectiveOperation);
     let resolvedTargetDigest: string | undefined;
     if (admissionBinding) {
       const targetSafetyFacts = computeTargetSafetyFacts(report, plan, effectiveOperation);
@@ -225,9 +228,20 @@ export class OperationAdmissionService {
     };
   }
 
-  async createApproval(body: Record<string, unknown>, actorId: string): Promise<OperationHttpResult> {
+  async createApproval(
+    rawBody: unknown,
+    rawBodyText: string | undefined,
+    actorId: string,
+  ): Promise<OperationHttpResult> {
     const { repository, approvalStore, options } = this.ctx;
     try {
+      if (rawBodyText !== undefined) {
+        assertNoDuplicateRawJsonKeys(rawBodyText);
+      }
+      if (rawBody !== undefined) {
+        canonicalizeUtf8NfcJson(rawBody, { isProxy: nodeTypes.isProxy });
+      }
+      const body = (rawBody ?? {}) as Record<string, unknown>;
       const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = body;
       if (nativePublish !== undefined && typeof nativePublish !== 'boolean') {
         return { statusCode: 400, body: { error: 'INVALID_NATIVE_PUBLISH_SCOPE' } };
@@ -235,6 +249,16 @@ export class OperationAdmissionService {
       if (nativePublish === true) {
         return { statusCode: 409, body: { error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled: false } };
       }
+      canonicalizeUtf8NfcJson(operation, { isProxy: nodeTypes.isProxy });
+      canonicalizeUtf8NfcJson(
+        {
+          fileId: fileId ?? null,
+          planId: planId ?? null,
+          ...(compositionId !== undefined ? { compositionId } : {}),
+          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        },
+        { isProxy: nodeTypes.isProxy },
+      );
       const parsedOperation = EditOperationSchema.parse(operation);
       if (!isMutatingOperation(parsedOperation.operation)) {
         return { statusCode: 400, body: { error: 'READ_ONLY_OPERATION_DOES_NOT_NEED_APPROVAL' } };
@@ -257,11 +281,11 @@ export class OperationAdmissionService {
         false,
         undefined,
       );
-      const snapshot = repository.getWorkspaceSnapshot(targetFile.projectId);
+      const archetypes = repository.getProjectArchetypes(targetFile.projectId);
       const semanticContext = getOperationContext(
         report,
         scope.sourceSha256,
-        new Set(snapshot?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+        new Set(archetypes.map((archetype) => archetype.archetypeId)),
         new Set(),
       );
       // Approval recording follows a full preflight, but never executes a native mutation.
@@ -270,6 +294,7 @@ export class OperationAdmissionService {
       if (!Number.isInteger(requestedTtl) || requestedTtl < 1 || requestedTtl > 900) {
         return { statusCode: 400, body: { error: 'APPROVAL_TTL_OUT_OF_RANGE' } };
       }
+      canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
       const approval = await approvalStore.create(
         scope,
         actorId,
@@ -288,6 +313,12 @@ export class OperationAdmissionService {
         },
       };
     } catch (error) {
+      if (error instanceof CanonicalizationError) {
+        return {
+          statusCode: 422,
+          body: { error: error.code, detail: error.message, nativeMutationEnabled: false },
+        };
+      }
       return { statusCode: 422, body: { error: (error as Error).message, nativeMutationEnabled: false } };
     }
   }
@@ -316,7 +347,7 @@ export class OperationAdmissionService {
       const parsedOp = EditOperationSchema.parse(operation);
       const requiresApproval = isMutatingOperation(parsedOp.operation) || parsedOp.requiresApproval;
       const semanticOperation = { ...parsedOp, requiresApproval: false };
-      const snap = repository.getWorkspaceSnapshot(file.projectId);
+      const archetypes = repository.getProjectArchetypes(file.projectId);
       let authorizationStatus: 'not-required' | 'approval-required' | 'recorded-approval-verified' = 'not-required';
 
       // Complete the read-only semantic preflight before reporting any authorization success.
@@ -325,7 +356,7 @@ export class OperationAdmissionService {
         getOperationContext(
           report,
           file.sha256,
-          new Set((snap?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+          new Set(archetypes.map((archetype) => archetype.archetypeId)),
           new Set(),
         ),
       );
@@ -535,11 +566,11 @@ export class OperationAdmissionService {
               'SOURCE_ARTIFACT_NOT_FOUND',
             );
           }
-          const snapshot = repository.getWorkspaceSnapshot(file.projectId);
+          const archetypes = repository.getProjectArchetypes(file.projectId);
           const semanticContext = getOperationContext(
             report,
             file.sha256,
-            new Set((snapshot?.archetypes ?? []).map((archetype) => archetype.archetypeId)),
+            new Set(archetypes.map((archetype) => archetype.archetypeId)),
             new Set(),
           );
           return { file, report, plan, sourceArtifact, semanticContext };
@@ -565,7 +596,7 @@ export class OperationAdmissionService {
       if (record.nativePublish === true && result.job && result.claim && nativeScope) {
         const approval = await approvalStore.get(result.claim.approvalId);
         const operation = EditOperationSchema.parse(record.operation);
-        const operationDigest = digestOperation(record.operation);
+        const operationDigest = sha256Utf8NfcJson(record.operation);
         if (!approval || approval.consumedAt === null || approval.revokedAt !== null || approval.actorId !== identity.actorId ||
             approval.scope.nativePublish !== true || !approval.scope.capabilities.includes('native-publish') ||
             approval.scope.operationDigest !== result.claim.operationDigest || result.claim.operationDigest !== operationDigest ||
