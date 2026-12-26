@@ -104,10 +104,20 @@ export function setRestoreRenameForTest(fn: typeof rename | null): void {
   restoreRenameImpl = fn ?? rename;
 }
 
+export type RestoreFaultPoint =
+  | 'before-acquire-lease'
+  | 'after-acquire-lease-before-stage'
+  | 'before-publish-chmod'
+  | 'before-publish-staged-sync'
+  | 'before-publish-rename'
+  | 'after-publish-rename-before-parent-sync';
+
 export interface LocalBackupOptions {
   maxBytes?: number;
   maxFiles?: number;
   now?: () => Date;
+  /** Deterministic fault points used by focused recovery/atomicity tests. */
+  fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
 
 export interface LocalBackupResult {
@@ -145,6 +155,24 @@ export class LocalDataLeaseConflictError extends Error {
     );
     this.name = 'LocalDataLeaseConflictError';
     this.diagnostics = diagnostics;
+  }
+}
+
+export class RestorePostPublishSyncError extends Error {
+  readonly published = true as const;
+  readonly target: string;
+  readonly parent: string;
+
+  constructor(target: string, parent: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      'the restored destination is already in place and was not rolled back',
+      { cause },
+    );
+    this.name = 'RestorePostPublishSyncError';
+    this.target = target;
+    this.parent = parent;
   }
 }
 
@@ -425,7 +453,7 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     }
     await syncDirectory(join(staged, SOURCES));
     await new ProjectRepository(staged).ensureInitialized();
-  }, options.now);
+  }, options);
   return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
 }
 
@@ -437,6 +465,7 @@ export async function restoreLocalBackup(backupRoot: string, destination: string
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
   const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
   const leaseRoot = isConfiguredProjectsStore ? configuredDataRoot : dirname(target);
+  await options.fault?.('before-acquire-lease');
   const lease = await acquireLocalDataLease(leaseRoot, { adjustRootPermissions: false });
   try { return await restoreLocalBackupUnlocked(backupRoot, destination, options); }
   finally { await lease.release(); }
@@ -536,6 +565,7 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
   }
+  await options.fault?.('before-acquire-lease');
   const lease = await acquireLocalDataLease(target, { adjustRootPermissions: false });
   try {
     await publishStagedRestore(parent, target, async (staged) => {
@@ -553,7 +583,7 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
         authorizationResetRequired: true,
       })));
       await syncTreeDirectories(staged);
-    }, options.now);
+    }, options);
     return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
   } finally { await lease.release(); }
 }
@@ -871,8 +901,10 @@ async function publishStagedRestore(
   parent: string,
   target: string,
   populateStaged: (staged: string) => Promise<void>,
-  now: () => Date = () => new Date(),
+  options: LocalBackupOptions = {},
 ): Promise<void> {
+  const now = options.now ?? (() => new Date());
+  await options.fault?.('after-acquire-lease-before-stage');
   if (await realpath(parent) !== parent) throw new Error('Restore destination changed or already exists');
   await reconcileRestoreTransactionJournal(parent, target);
   if (await exists(target)) throw new Error('Restore destination already exists');
@@ -898,7 +930,9 @@ async function publishStagedRestore(
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
     await populateStaged(staged);
+    await options.fault?.('before-publish-chmod');
     await chmod(staged, 0o700);
+    await options.fault?.('before-publish-staged-sync');
     await syncDirectory(staged);
 
     journalIdentity = await updateRestoreTransactionJournal(journalPath, {
@@ -914,10 +948,16 @@ async function publishStagedRestore(
     if (finalParent !== parent || await exists(target)) {
       throw new Error('Restore destination changed or already exists');
     }
+    await options.fault?.('before-publish-rename');
     await restoreRenameImpl(staged, target);
     published = true;
-    await unlinkRestoreTransactionJournal(journalPath, journalIdentity);
-    await syncDirectory(parent);
+    try {
+      await unlinkRestoreTransactionJournal(journalPath, journalIdentity);
+      await options.fault?.('after-publish-rename-before-parent-sync');
+      await syncDirectory(parent);
+    } catch (error) {
+      throw new RestorePostPublishSyncError(target, parent, error);
+    }
   } catch (error) {
     if (!published) {
       if (stagedCreated) {
