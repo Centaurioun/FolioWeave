@@ -38,6 +38,7 @@ import {
   LOCAL_API_TOKEN_HEADER_LOWER,
 } from './src/server/local-api-token.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
@@ -94,6 +95,8 @@ export interface AppServerOptions {
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
+  /** Test seam; never configured by production callers. */
+  inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
 function getDefaultDataRoot(): string {
@@ -336,6 +339,7 @@ export async function createAppServer(options: AppServerOptions = {}) {
     artifactStore,
     jobStore,
     issueCompositionService,
+    inspectIdmlForPreview: options.inspectIdmlForPreview,
   });
   registerLocalIdentityAndAiRoutes(app, {
     repository,
