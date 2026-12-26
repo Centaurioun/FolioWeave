@@ -14,7 +14,7 @@ The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 record
 
 Candidate acceptance is separate from integration. Integration uses one canonical lane, exact head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. Under FW-STITCH-R19, the existing authenticated GitHub CLI was qualified as the canonical integration executor by the successful guarded #113 merge and post-merge CI. `FW-STITCH-BLOCKER-001` is retired for this campaign; the earlier connector HTTP 403 remains recorded as an unresolved connector-path incident, not a repository-wide restriction.
 
-Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Its existing branch includes the verified #113 merge and a forward merge through #190; the R26 amendment must be forward-merged onto current `main` before publication. Current `main` is `4a0164e119d143be5c049dffcbf6e3c184317f54`.
+Current governance artifact: [draft PR #185](https://github.com/Centaurioun/FolioWeave/pull/185), branch `codex/fw-adaptive-governance-v2`. Its published head `2baef9fac6f37b5610943577bf31fb5eafcdfc25` passed hosted CI `51904308141`; this local amendment is being prepared on a forward merge through current `main` and will require a new exact-head push and CI run. Current `main` is `50f7fa4be400bf1618113af244bd743f3e62651c` after #189 integration.
 
 ## Canonical records
 
@@ -81,3 +81,13 @@ Current `main` is `4a0164e119d143be5c049dffcbf6e3c184317f54`, with #188 integrat
 For #194 design, Trail and source review confirmed one active UI snapshot loader and broad use of the snapshot's full IDML report/article data. The client can use a single active-project cache slot, but async project-switch response ordering needs explicit protection. #195's summary/lazy-detail approach is a useful comparative input, not a server resource bound: summary collections can grow, and a single report/article detail can still be large. Multer caps each uploaded file at 25 MiB; IDML/DOCX archive limits are separate per-file safeguards. `MAX_WORKSPACE_MANIFEST_BYTES` (64 MiB) is enforced on workspace startup read, not on `persist()` writes. None of those existing limits establishes a bounded complete snapshot. Continue the R25 design gate before implementing a successor.
 
 Independent read-only comparison confirmed #194 still has no response/resource bound (hosted CI 51900729965 passed on its `bec4073` base). #195's current-main hosted CI 51901833447 passed and its summary/detail flow has project-switch abort/session ownership checks; however, summary collections and single-detail responses remain unbounded, loaded detail caches have no eviction, and the imperative export detail fetch lacks a session guard. A bounded refinement request was posted to #195. Treat it as a payload-reduction candidate with residual resource and stale-export findings, not as a complete #194 resolution. No tests were run locally for either PR.
+
+## Current checkpoint amendment — FW-STITCH-R27 (2026-12-26T05:58Z)
+
+The refreshed complete inventory returns 194 PRs: 104 open, 87 merged, 3 closed, 26 open drafts, 72 open Stitch-authored, and 32 other open; highest number is #195. #189 is integrated at main `50f7fa4be400bf1618113af244bd743f3e62651c`; expected and actual tree are `58de8898ab3f6761fc544f10dadcc2ca85dafa03`. Post-merge CI `51905668802` subsequently passed.
+
+R27 established `FW-SNAPSHOT-RESOURCE-ARCH-01` as a staged architecture program. [Its discovery record](snapshot-resource-architecture.md) captures the current full snapshot contract and consumers, eager materialization and synchronous response path, a synthetic baseline matrix, and explicit measurement limits. FW-SRA-01 remains in progress. No snapshot successor implementation, numeric product cap, or integration of #194/#195 is accepted.
+
+R27 states that R22–R24 continuity reconciliation remains outstanding in the visible controller record. Repository summaries do not close that obligation. Carry it into the next controller checkpoint without inferring historical authority.
+
+PR #185 is still a draft. Its published head `2baef9fac6f37b5610943577bf31fb5eafcdfc25` passed hosted CI `51904308141`. The R27 documentation changes in this worktree are not yet committed or pushed.

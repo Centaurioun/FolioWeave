@@ -102,3 +102,25 @@ Before the next substantive exchange, report the repository-backed R22–R24 rec
 Refresh the full paginated PR inventory on each portfolio checkpoint; number 195 is now present, so the original #112–#178 cohort is not the complete current Stitch portfolio. For #194, finish the contract/resource design before creating a successor. Assess #195 against the same response-size and materialization criteria; its default summary reduction is useful only if detail routes and aggregate collections are also bounded. Keep qualification work isolated from the root checkout and do not mix #194/#195 API alternatives until their contracts and consumers are compared.
 
 #189's current-target qualification must resolve the textual `package.json` conflict and retain a guarded `authority:provision` invocation; independent review found the #189 `tsx` command does not weaken the CLI guard. Run qualification under pinned Node 22.23.3. Compare local host-specific failures to an exact-target baseline; do not treat an out-of-range Node run as acceptance evidence. A separate passing R66 file run cannot replace aggregate suite evidence. Do not widen the 800 ms timeout or alter assertions without evidence identifying the cause.
+
+## Dated operating amendment — FW-STITCH-R27 (2026-12-26T05:58Z)
+
+### Staged snapshot architecture
+
+Treat `FW-SNAPSHOT-RESOURCE-ARCH-01` as a staged, dependency-aware program rather than a single cache/API/serialization/compression rewrite. Finish FW-SRA-01 consumer and resource discovery first. FW-SRA-02 client ownership can qualify independently if it preserves the existing full API. FW-SRA-03 bounded summary/detail contracts depend on SRA-01. FW-SRA-04 response execution controls may advance independently when interfaces allow. FW-SRA-05 is the independent integrated gate. The five work packages are not a PR quota.
+
+Keep complete editorial content and metadata retrievable. Reject cursors bound to incompatible projects, revisions, resource types, or queries. Define stable ordering, prove traversal without missing or duplicate source blocks, and bound invalidation retries. Measure underlying repository access as well as response bytes. Measure aggregate in-flight buffers and compression work as well as per-request ceilings. Distinguish enforced limits from empirical workload measurements. Arbitrary manuscript caps and silent truncation are prohibited.
+
+### R27 state and integration
+
+PR #189 is `INTEGRATED_VERIFIED` at `50f7fa4be400bf1618113af244bd743f3e62651c` with exact parents and expected tree. Exact-head CI `51903632673` and post-merge CI `51905668802` passed. The Node 22.23.3 local suite retained one matched host sandbox-preflight failure and is not described as fully passing.
+
+The complete inventory after merge is 194 total, 104 open, 87 merged, 3 closed, 26 drafts, 72 open Stitch-authored, and 32 other open through #195. Refresh counts and discover new candidates at future checkpoints.
+
+### Controller continuity item
+
+R27 states R22–R24 continuity reconciliation remains outstanding in the visible controller record. Keep that action open even though repository amendments contain summaries. Do not infer missing historical rulings or declare the controller record reconciled without actual controller-visible reconciliation.
+
+### Measurement status
+
+The FW-SRA-01 synthetic matrix records 5 warm-up runs and 15 measured runs per scenario, runtime/hardware, dataset shape, response bytes, snapshot/JSON/gzip latency, process max RSS, sampled heap/RSS watermarks, event-loop delay, and content counts. Stage-boundary samples are not continuous peak heap. Process max RSS includes fixture construction. The eight-request burst serializes synchronously on one Node event loop and retains returned buffers; it does not establish a process-wide concurrency bound or network behavior. Keep FW-SRA-01 open for the missing memory, global-scan, persistence, mutation, navigation, and backpressure evidence.
