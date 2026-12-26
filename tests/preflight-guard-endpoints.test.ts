@@ -92,6 +92,7 @@ async function makeTestServer(t: test.TestContext) {
   );
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
+    localApiToken: app.locals.localApiToken as string,
     repository,
     project,
     idml,
@@ -100,10 +101,13 @@ async function makeTestServer(t: test.TestContext) {
 }
 
 test('GET /api/projects/:projectId/typography-audit returns 404 for unknown project and 200 with Turkish + BiDi reports for valid project', async (t) => {
-  const { baseUrl, repository, project } = await makeTestServer(t);
+  const { baseUrl, localApiToken, repository, project } = await makeTestServer(t);
+  const authHeaders = { 'X-FolioWeave-Local-Token': localApiToken };
 
   // Unknown project -> 404 with Cache-Control: no-store
-  const missingRes = await fetch(`${baseUrl}/api/projects/non-existent-project/typography-audit`);
+  const missingRes = await fetch(`${baseUrl}/api/projects/non-existent-project/typography-audit`, {
+    headers: authHeaders,
+  });
   assert.equal(missingRes.status, 404);
   assert.equal(missingRes.headers.get('cache-control'), 'no-store');
 
@@ -115,7 +119,9 @@ test('GET /api/projects/:projectId/typography-audit returns 404 for unknown proj
   const ingested = await repository.ingestBuffer(project.projectId, 'tr-bidi-nfd.docx', trickyDocx, false);
   assert.ok(ingested.article);
 
-  const okRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/typography-audit`);
+  const okRes = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/typography-audit`, {
+    headers: authHeaders,
+  });
   assert.equal(okRes.status, 200);
   assert.equal(okRes.headers.get('cache-control'), 'no-store');
 
@@ -160,12 +166,17 @@ test('GET /api/projects/:projectId/typography-audit returns 404 for unknown proj
 });
 
 test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns overset warnings and canonicalSha256, and rejects version/prose/hash mismatches', async (t) => {
-  const { baseUrl, project, article } = await makeTestServer(t);
+  const { baseUrl, localApiToken, project, article } = await makeTestServer(t);
+  const jsonHeaders = {
+    'Content-Type': 'application/json',
+    Origin: baseUrl,
+    'X-FolioWeave-Local-Token': localApiToken,
+  };
 
   // Create an issue plan with intentional overset risk (estimated min 6 pages > budget 4 pages)
   const createRes = await fetch(`${baseUrl}/api/issue-plans`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       projectId: project.projectId,
       planId: 'plan-guard-verify',
@@ -191,7 +202,11 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Cross-origin request must be rejected with 403
   const crossOriginRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'https://evil.example',
+      'X-FolioWeave-Local-Token': localApiToken,
+    },
     body: JSON.stringify({}),
   });
   assert.equal(crossOriginRes.status, 403);
@@ -199,7 +214,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Unknown plan -> 404
   const notFoundRes = await fetch(`${baseUrl}/api/issue-plans/does-not-exist/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({}),
   });
   assert.equal(notFoundRes.status, 404);
@@ -208,7 +223,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Valid verify-guards request -> 200 with overset warning, canonicalSha256, and non-native flags
   const verifyRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({ expectedVersion: 1 }),
   });
   assert.equal(verifyRes.status, 200);
@@ -228,7 +243,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Version mismatch -> 409
   const staleRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({ expectedVersion: 99 }),
   });
   assert.equal(staleRes.status, 409);
@@ -236,7 +251,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Tampered expectedLayoutConstraintSha256 -> 422
   const tamperedHashRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({ expectedLayoutConstraintSha256: '0'.repeat(64) }),
   });
   assert.equal(tamperedHashRes.status, 422);
@@ -244,7 +259,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   // Prose loss in proposedProse -> 422
   const proseLossRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       proposedProse: [{ articleId: article.articleId, blockIds: ['block-1'], wordCount: 1 }],
     }),
@@ -253,11 +268,16 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
 });
 
 test('PATCH /api/issue-plans/:id supports opt-in expectedLayoutConstraintSha256 and enforcePaginationGuards without breaking legacy callers', async (t) => {
-  const { baseUrl, repository, project, article } = await makeTestServer(t);
+  const { baseUrl, localApiToken, repository, project, article } = await makeTestServer(t);
+  const jsonHeaders = {
+    'Content-Type': 'application/json',
+    Origin: baseUrl,
+    'X-FolioWeave-Local-Token': localApiToken,
+  };
 
   const createRes = await fetch(`${baseUrl}/api/issue-plans`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       projectId: project.projectId,
       planId: 'plan-patch-guards',
@@ -283,7 +303,7 @@ test('PATCH /api/issue-plans/:id supports opt-in expectedLayoutConstraintSha256 
   // 1. Legacy PATCH without new fields succeeds unchanged
   const legacyPatch = await fetch(`${baseUrl}/api/issue-plans/plan-patch-guards`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       expectedVersion: 1,
       issueTitle: 'Legacy Güncelleme',
@@ -296,7 +316,7 @@ test('PATCH /api/issue-plans/:id supports opt-in expectedLayoutConstraintSha256 
   // Fetch canonicalSha256 for v2
   const verifyRes = await fetch(`${baseUrl}/api/issue-plans/plan-patch-guards/verify-guards`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({}),
   });
   assert.equal(verifyRes.status, 200);
@@ -305,7 +325,7 @@ test('PATCH /api/issue-plans/:id supports opt-in expectedLayoutConstraintSha256 
   // 2. Mismatched expectedLayoutConstraintSha256 -> HTTP 422 and stored plan remains v2
   const badHashPatch = await fetch(`${baseUrl}/api/issue-plans/plan-patch-guards`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       expectedVersion: 2,
       issueTitle: 'Reddedilmeli',
@@ -319,7 +339,7 @@ test('PATCH /api/issue-plans/:id supports opt-in expectedLayoutConstraintSha256 
   // 3. Matching expectedLayoutConstraintSha256 + enforcePaginationGuards: true -> HTTP 200 with overset warning
   const strictPatch = await fetch(`${baseUrl}/api/issue-plans/plan-patch-guards`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    headers: jsonHeaders,
     body: JSON.stringify({
       expectedVersion: 2,
       issueTitle: 'Sıkı Koruma Güncellemesi',
