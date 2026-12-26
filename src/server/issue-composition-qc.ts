@@ -127,7 +127,8 @@ export async function validateIssueCompositionOutput(
       // decompress, verify XML/RELS entity safety, and verify exact uncompressed digest.
       const outBuf = await readRawZipEntryDecompressed(outRaw, LIMITS, totalOutputDecompressed);
       totalOutputDecompressed += outBuf.byteLength;
-      if (path.endsWith('.xml') || path.endsWith('.rels')) {
+      const lowerPath = path.toLowerCase();
+      if (lowerPath.endsWith('.xml') || lowerPath.endsWith('.rels')) {
         assertXmlSafeNoEntities(outBuf.toString('utf8'), path);
       }
       if (

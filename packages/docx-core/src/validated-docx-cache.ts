@@ -98,7 +98,8 @@ export async function getOrLoadValidatedDocx(
   }
 
   for (const [name, entry] of entries) {
-    if (name.endsWith('.xml') || name.endsWith('.rels')) {
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
       assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
     }
   }
