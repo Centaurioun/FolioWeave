@@ -4,6 +4,8 @@ import React from 'react';
 import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorialComparisonView } from '../src/components/EditorialComparisonView.tsx';
+import { FileUploadButton } from '../src/components/FileUploadButton.tsx';
+import { QualityControlView } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { DEFAULT_GEOMETRY_LAYERS, StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
 import App from '../src/App.tsx';
 import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
@@ -54,4 +56,49 @@ test('first keyboard bypass link targets a focusable main workspace', () => {
   const html = renderToStaticMarkup(React.createElement(App));
   assert.match(html, /^<div[^>]*><a[^>]*href="#main-content"[^>]*focus:translate-y-0[^>]*>Ana içeriğe geç<\/a>/);
   assert.match(html, /<main[^>]*id="main-content"[^>]*tabindex="-1"/);
+});
+
+test('FileUploadButton renders keyboard-focusable button with hidden file input and aria-describedby', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(FileUploadButton, {
+      label: 'DOCX Yazması Yükle',
+      accept: '.docx',
+      statusId: 'upload-status',
+      onSelectFile: () => {},
+    })
+  );
+  assert.match(html, /<button[^>]*type="button"[^>]*aria-describedby="upload-status"[^>]*>[\s\S]*DOCX Yazması Yükle<\/span><\/button>/);
+  assert.match(html, /<input[^>]*type="file"[^>]*accept="\.docx"[^>]*tabindex="-1"[^>]*aria-hidden="true"[^>]*class="hidden"/);
+
+  const disabledHtml = renderToStaticMarkup(
+    React.createElement(FileUploadButton, {
+      label: 'Yükle',
+      disabled: true,
+      onSelectFile: () => {},
+    })
+  );
+  assert.match(disabledHtml, /<button[^>]*disabled=""/);
+  assert.match(disabledHtml, /<input[^>]*type="file"[^>]*disabled=""/);
+});
+
+test('CSS defines semantic warning tokens and excludes file inputs from mobile display override', () => {
+  const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+  assert.match(css, /--color-warning-text:\s*#92400E;/);
+  assert.match(css, /--color-warning-accent:\s*#9A3412;/);
+  assert.match(css, /#main-content input:not\(\[type="checkbox"\]\):not\(\[type="file"\]\)/);
+});
+
+test('QualityControlView renders honest neutral states on empty projects instead of green verification badges', () => {
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(QualityControlView, {
+      idmlReports: {},
+      articles: [],
+      plan: null,
+    })
+  );
+  assert.match(emptyHtml, /Henüz DOCX yazması yok/);
+  assert.match(emptyHtml, /Henüz gerçek IDML sayısı içe aktarılmadı/);
+  assert.doesNotMatch(emptyHtml, /%100 \(Sessiz silme yok\)/);
+  assert.doesNotMatch(emptyHtml, /Tüm IDML paketleri hatasız doğrulandı/);
+  assert.match(emptyHtml, /text-\[var\(--color-warning-text\)\]/);
 });
