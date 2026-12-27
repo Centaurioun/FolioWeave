@@ -60,6 +60,7 @@ import {
   validateHostIdentity,
   withDurableHostLock,
   type DurableHostLockOptions,
+  type ReservationState,
 } from './durable-host-lock.ts';
 import {
   runSyntheticReadinessWorker,
@@ -158,6 +159,25 @@ export interface NativeJobDispatchTransitionReceipt {
   readonly transitionDigest: string;
   readonly hostLockId: string;
   readonly committedAt: string;
+}
+
+export interface PostDispatchBarrierDiagnostics {
+  readonly stage: string;
+  readonly recoveryBarrierPersisted: boolean;
+  readonly recoveryBarrierError?: string;
+  readonly unknownOutcomeNotified: boolean;
+  readonly unknownOutcomeHookError?: string;
+  readonly hostLockEscalated: boolean;
+  readonly hostLockStateAfter: ReservationState;
+  readonly hostLockEscalationError?: string;
+}
+
+function attachBarrierDiagnostics(primaryError: unknown, diagnostics: PostDispatchBarrierDiagnostics): void {
+  if (!primaryError || typeof primaryError !== 'object') return;
+  const target = primaryError as Record<string, unknown>;
+  if (!target.barrierDiagnostics) {
+    target.barrierDiagnostics = diagnostics;
+  }
 }
 
 export interface NativeJobLifecycleHooks {
@@ -1449,6 +1469,85 @@ async function executeNativePublishingPipelineInternal(
         hostLockId: lock.payload.lockId,
       });
 
+      const escalateHostLockBarrier = async (
+        reason: string,
+        stage: string,
+        extraDetails?: Record<string, unknown>,
+      ): Promise<{ escalated: boolean; error?: string }> => {
+        try {
+          const preservePreflightStep =
+            lock.payload.details?.operation === 'preflight-host' && typeof lock.payload.details?.step === 'string';
+          const transitionDetails: Record<string, unknown> = {
+            error: reason,
+            barrierStage: stage,
+            ...(preservePreflightStep ? {} : { step: stage }),
+            ...extraDetails,
+          };
+          if (lock.state === 'dispatched' || lock.state === 'response-received') {
+            await lock.transitionState('unknown-outcome', transitionDetails);
+          }
+          if (lock.state === 'unknown-outcome') {
+            await lock.transitionState('reconciliation-required', transitionDetails);
+          }
+          return { escalated: lock.state === 'reconciliation-required' };
+        } catch (escalationErr) {
+          return {
+            escalated: false,
+            error: escalationErr instanceof Error ? escalationErr.message : String(escalationErr),
+          };
+        }
+      };
+
+      const recordPostDispatchBarrier = async (params: {
+        readonly primaryError: unknown;
+        readonly reason: string;
+        readonly stage: string;
+        readonly recordMetadata?: Parameters<DurableRecoveryStore['recordTransition']>[2];
+      }): Promise<PostDispatchBarrierDiagnostics> => {
+        let recoveryBarrierPersisted = false;
+        let recoveryBarrierError: string | undefined;
+        try {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', params.recordMetadata);
+          recoveryBarrierPersisted = true;
+        } catch (storeErr) {
+          recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+        }
+
+        let unknownOutcomeNotified = false;
+        let unknownOutcomeHookError: string | undefined;
+        if (jobLifecycleHooks?.onUnknownOutcome) {
+          try {
+            await jobLifecycleHooks.onUnknownOutcome({
+              jobId: request.jobId,
+              error: params.reason,
+              stage: params.stage,
+            });
+            unknownOutcomeNotified = true;
+          } catch (hookErr) {
+            unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+          }
+        }
+
+        const escalation = await escalateHostLockBarrier(params.reason, params.stage, {
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        });
+
+        const diagnostics: PostDispatchBarrierDiagnostics = {
+          stage: params.stage,
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          unknownOutcomeNotified,
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+          hostLockEscalated: escalation.escalated,
+          hostLockStateAfter: lock.state,
+          ...(escalation.error ? { hostLockEscalationError: escalation.error } : {}),
+        };
+        attachBarrierDiagnostics(params.primaryError, diagnostics);
+        return diagnostics;
+      };
+
       // A read-only host event can still outlive its caller. Keep the
       // machine-wide lease if its outcome is unknown, just as for a mutation.
       const observeHost = async (stepName: 'preflight-idle-check' | 'preflight-dispatch-check') => {
@@ -1462,15 +1561,26 @@ async function executeNativePublishingPipelineInternal(
       };
       const recordObservationFailure = async (error: unknown, stage: string) => {
         if (lock.state === 'dispatched') {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+          await recordPostDispatchBarrier({
+            primaryError: error,
+            reason: String(error),
+            stage,
+            recordMetadata: {
+              details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+            },
           });
-          await jobLifecycleHooks.onUnknownOutcome({ jobId: request.jobId, error: String(error), stage });
         } else {
           await recoveryStore.recordTransition(request.jobId, 'FAILED', {
             details: { dispatchEvidence: 'no-native-document-command-dispatched', step: stage, error: String(error) },
           });
           await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage });
+          if (lock.state === 'response-received' || lock.state === 'reserved') {
+            try {
+              await lock.release('pre-dispatch-refused');
+            } catch {
+              // Preserve primary pre-dispatch refusal error; fail closed if lock release fails.
+            }
+          }
         }
       };
 
@@ -1526,6 +1636,13 @@ async function executeNativePublishingPipelineInternal(
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
         });
+        if (lock.state === 'response-received' || lock.state === 'reserved') {
+          try {
+            await lock.release('pre-dispatch-refused');
+          } catch {
+            // Preserve primary pre-dispatch error; fail closed if lock release fails.
+          }
+        }
         throw error;
       }
 
@@ -1635,16 +1752,16 @@ async function executeNativePublishingPipelineInternal(
       } catch (fixtureError) {
         // Dispatch may have created/opened a document before returning an
         // error or losing its response. Persist the barrier before unwinding.
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-          destinationInddPath: plannedDerivativeInddPath,
-          destinationPdfPath: plannedProofPdfPath,
-          details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: String(fixtureError),
+        await recordPostDispatchBarrier({
+          primaryError: fixtureError,
+          reason: String(fixtureError),
           stage: 'fixture-dispatch-outcome-ambiguous',
+          recordMetadata: {
+            workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+            destinationInddPath: plannedDerivativeInddPath,
+            destinationPdfPath: plannedProofPdfPath,
+            details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+          },
         });
         throw fixtureError;
       }
@@ -1932,20 +2049,20 @@ async function executeNativePublishingPipelineInternal(
       } catch (pipelineErr) {
         pipelineThrew = true;
         // Record recovery barrier on pipeline error
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-          destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
-          destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
-          details: { error: String(pipelineErr) },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: String(pipelineErr),
+        await recordPostDispatchBarrier({
+          primaryError: pipelineErr,
+          reason: String(pipelineErr),
           stage: 'publishing-pipeline',
+          recordMetadata: {
+            workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+            destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
+            destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
+            details: { error: String(pipelineErr) },
+          },
         });
         throw pipelineErr;
       } finally {
-        await lock.heartbeat({ step: 'closing-host-document' });
+        await lock.heartbeat({ step: 'closing-host-document' }).catch(() => undefined);
         // Step F: Safe Target Document Close
         const startClose = performance.now();
         let closeError: unknown = null;
@@ -1988,17 +2105,17 @@ async function executeNativePublishingPipelineInternal(
         }
         closeMs = Math.round((performance.now() - startClose) * 100) / 100;
         if (closeError) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-            destinationInddPath: derivativeReceipt?.derivativeInddPath,
-            destinationPdfPath: pdfReceipt?.pdfPath,
-            details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: String(closeError),
+          await recordPostDispatchBarrier({
+            primaryError: closeError,
+            reason: String(closeError),
             stage: 'target-cleanup-outcome-ambiguous',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
+            },
           });
         }
         if (closeError && !pipelineThrew) {
@@ -2008,63 +2125,148 @@ async function executeNativePublishingPipelineInternal(
 
       // Verify original template / composed IDML / source DOCX bytes after close
       if (templateStatBefore && request.templateInddPath) {
-        const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+        let templateStatAfter: FileDigestAndStat;
+        try {
+          templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close template integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'template-indd',
+                beforeSha256: templateStatBefore.sha256,
+              },
+            },
+          });
+          throw verifyErr;
+        }
         if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-          throw new Error(
+          const primaryError = new Error(
             `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
           );
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Source template mutated during run.',
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: 'Source template mutated during run.',
+                step: 'source-immutability-check',
+                beforeSha256: templateStatBefore.sha256,
+                afterSha256: templateStatAfter.sha256,
+              },
+            },
+          });
+          throw primaryError;
         }
       }
 
       let docxStatAfter: FileDigestAndStat | null = null;
       let composedStatAfter: FileDigestAndStat | null = null;
       if (composedIdmlStatBefore && request.composedIdmlPath) {
-        docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
-        if (docxStatAfter.sha256 !== docxStat.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Source DOCX mutated during composed IDML run.',
+        try {
+          docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close source DOCX integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
             stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'source-docx',
+                beforeSha256: docxStat.sha256,
+              },
+            },
           });
-          throw new Error(
+          throw verifyErr;
+        }
+        if (docxStatAfter.sha256 !== docxStat.sha256) {
+          const primaryError = new Error(
             `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
           );
-        }
-        composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
-        if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Composed IDML mutated during run.',
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Source DOCX mutated during composed IDML run.',
             stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
+            },
           });
-          throw new Error(
+          throw primaryError;
+        }
+        try {
+          composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close composed IDML integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'composed-idml',
+                beforeSha256: composedIdmlStatBefore.sha256,
+              },
+            },
+          });
+          throw verifyErr;
+        }
+        if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
+          const primaryError = new Error(
             `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
           );
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Composed IDML mutated during run.',
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
+            },
+          });
+          throw primaryError;
         }
       }
 
       if (postCloseCount !== 0) {
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          nativeDocId,
-          workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-          details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: `${postCloseCount} document(s) remained open after close.`,
+        const primaryError = new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+        await recordPostDispatchBarrier({
+          primaryError,
+          reason: `${postCloseCount} document(s) remained open after close.`,
           stage: 'target-cleanup-incomplete',
+          recordMetadata: {
+            nativeDocId,
+            workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+            details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+          },
         });
-        throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+        throw primaryError;
       }
 
       const composedReady =
@@ -2525,6 +2727,74 @@ export async function runSyntheticNativePublishingPilot(
     });
     await input.claimHooks?.onDispatched?.();
 
+    const recordSyntheticBarrier = async (params: {
+      readonly primaryError: unknown;
+      readonly reason: string;
+      readonly stage: string;
+      readonly extraRecordDetails?: Record<string, unknown>;
+    }): Promise<PostDispatchBarrierDiagnostics> => {
+      preserveLock = true;
+      let recoveryBarrierPersisted = false;
+      let recoveryBarrierError: string | undefined;
+      try {
+        await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          details: {
+            error: params.reason,
+            step: params.stage,
+            ...params.extraRecordDetails,
+          },
+        });
+        recoveryBarrierPersisted = true;
+      } catch (storeErr) {
+        recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+      }
+
+      let unknownOutcomeNotified = false;
+      let unknownOutcomeHookError: string | undefined;
+      if (input.claimHooks?.onUnknownOutcome) {
+        try {
+          await input.claimHooks.onUnknownOutcome(params.reason);
+          unknownOutcomeNotified = true;
+        } catch (hookErr) {
+          unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+        }
+      }
+
+      let hostLockEscalated = false;
+      let hostLockEscalationError: string | undefined;
+      try {
+        const lockDetails: Record<string, unknown> = {
+          error: params.reason,
+          step: params.stage,
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        };
+        if (lock.state === 'dispatched' || lock.state === 'response-received') {
+          await lock.transitionState('unknown-outcome', lockDetails);
+        }
+        if (lock.state === 'unknown-outcome') {
+          await lock.transitionState('reconciliation-required', lockDetails);
+        }
+        hostLockEscalated = lock.state === 'reconciliation-required';
+      } catch (escErr) {
+        hostLockEscalationError = escErr instanceof Error ? escErr.message : String(escErr);
+      }
+
+      const diagnostics: PostDispatchBarrierDiagnostics = {
+        stage: params.stage,
+        recoveryBarrierPersisted,
+        ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+        unknownOutcomeNotified,
+        ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        hostLockEscalated,
+        hostLockStateAfter: lock.state,
+        ...(hostLockEscalationError ? { hostLockEscalationError } : {}),
+      };
+      attachBarrierDiagnostics(params.primaryError, diagnostics);
+      return diagnostics;
+    };
+
     // 7. Run isolated synthetic readiness worker (hostContacted: false).
     let workerReceipt: SyntheticReadinessReceipt;
     try {
@@ -2569,64 +2839,87 @@ export async function runSyntheticNativePublishingPilot(
         },
       );
     } catch (workerErr) {
-      preserveLock = true;
       const reason = workerErr instanceof Error ? workerErr.message : String(workerErr);
-      try {
-        await lock.transitionState('unknown-outcome', { error: reason });
-        await lock.transitionState('reconciliation-required', { error: reason });
-      } catch {
-        // preserve original error
-      }
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: {
-          error: reason,
-          step: 'synthetic-worker-unknown-outcome',
-          nativeCommandDispatches: 0,
-        },
+      const diagnostics = await recordSyntheticBarrier({
+        primaryError: workerErr,
+        reason,
+        stage: 'synthetic-worker-unknown-outcome',
+        extraRecordDetails: { nativeCommandDispatches: 0 },
       });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError(
+      const barrierPhrase = diagnostics.recoveryBarrierPersisted
+        ? 'lock preserved and recovery barrier recorded'
+        : 'lock preserved (recovery barrier persistence failed; see diagnostics)';
+      const pilotErr = new SyntheticPilotError(
         'ERR_SYNTHETIC_WORKER_UNKNOWN_OUTCOME',
-        `Synthetic worker failed or timed out after dispatch; lock preserved and recovery barrier recorded (no auto-retry): ${reason}`,
-        { jobId: input.jobId, runId },
+        `Synthetic worker failed or timed out after dispatch; ${barrierPhrase} (no auto-retry): ${reason}`,
+        { jobId: input.jobId, runId, barrierDiagnostics: diagnostics },
       );
+      attachBarrierDiagnostics(pilotErr, diagnostics);
+      throw pilotErr;
     }
 
-    await input.afterWorkerHook?.();
+    try {
+      await input.afterWorkerHook?.();
+    } catch (hookErr) {
+      await recordSyntheticBarrier({
+        primaryError: hookErr,
+        reason: hookErr instanceof Error ? hookErr.message : String(hookErr),
+        stage: 'post-worker-verification',
+      });
+      throw hookErr;
+    }
 
     // 8. Re-verify source/materialization byte immutability (sha256_before === sha256_after).
-    const materializationAfter = await verifyAndHashRegularFile(input.materializationPath);
-    if (materializationAfter.sha256 !== materializationBefore.sha256) {
-      preserveLock = true;
-      const reason = `Materialization byte tampering detected: before=${materializationBefore.sha256}, after=${materializationAfter.sha256}`;
-      await lock.transitionState('unknown-outcome', { error: reason });
-      await lock.transitionState('reconciliation-required', { error: reason });
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: { error: reason, step: 'source-integrity-check-failed' },
+    let materializationAfter: FileDigestAndStat;
+    try {
+      materializationAfter = await verifyAndHashRegularFile(input.materializationPath);
+    } catch (verifyErr) {
+      await recordSyntheticBarrier({
+        primaryError: verifyErr,
+        reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+        stage: 'source-integrity-check-failed',
       });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
+      throw verifyErr;
+    }
+    if (materializationAfter.sha256 !== materializationBefore.sha256) {
+      const reason = `Materialization byte tampering detected: before=${materializationBefore.sha256}, after=${materializationAfter.sha256}`;
+      const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
         sha256Before: materializationBefore.sha256,
         sha256After: materializationAfter.sha256,
       });
+      await recordSyntheticBarrier({
+        primaryError: pilotErr,
+        reason,
+        stage: 'source-integrity-check-failed',
+      });
+      throw pilotErr;
     }
 
-    const sourceDocxAfter = input.sourceDocxPath
-      ? await verifyAndHashRegularFile(input.sourceDocxPath)
-      : null;
+    let sourceDocxAfter: FileDigestAndStat | null = null;
+    if (input.sourceDocxPath) {
+      try {
+        sourceDocxAfter = await verifyAndHashRegularFile(input.sourceDocxPath);
+      } catch (verifyErr) {
+        await recordSyntheticBarrier({
+          primaryError: verifyErr,
+          reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+          stage: 'source-docx-integrity-check-failed',
+        });
+        throw verifyErr;
+      }
+    }
     if (sourceDocxBefore && sourceDocxAfter && sourceDocxAfter.sha256 !== sourceDocxBefore.sha256) {
-      preserveLock = true;
       const reason = `Source DOCX byte tampering detected: before=${sourceDocxBefore.sha256}, after=${sourceDocxAfter.sha256}`;
-      await lock.transitionState('unknown-outcome', { error: reason });
-      await lock.transitionState('reconciliation-required', { error: reason });
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: { error: reason, step: 'source-docx-integrity-check-failed' },
-      });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
+      const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
         sha256Before: sourceDocxBefore.sha256,
         sha256After: sourceDocxAfter.sha256,
       });
+      await recordSyntheticBarrier({
+        primaryError: pilotErr,
+        reason,
+        stage: 'source-docx-integrity-check-failed',
+      });
+      throw pilotErr;
     }
 
     // 9. Build honestly labeled, deterministic synthetic evidence.
