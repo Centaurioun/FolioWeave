@@ -4,10 +4,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { constants as fsConstants, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
-import { chmod, mkdir, lstat, open, readFile, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
-import multer from 'multer';
 import { z } from 'zod';
 import {
   CompositionProfileRefSchema,
@@ -125,84 +124,11 @@ import { materializeExecutionInput } from './src/server/execution-input-material
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
-
-const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MB max upload size
-const MAX_UPLOAD_FILES = 5;
-
-async function writeAllToHandle(handle: FileHandle, data: Buffer): Promise<void> {
-  let offset = 0;
-  while (offset < data.byteLength) {
-    const { bytesWritten } = await handle.write(data, offset, data.byteLength - offset);
-    if (bytesWritten <= 0) throw new Error('Short write to temporary upload file');
-    offset += bytesWritten;
-  }
-}
-
-async function ensurePrivateUploadDir(dirPath: string): Promise<string> {
-  await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  const stat = await lstat(dirPath);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error('Unsafe upload temporary directory');
-  }
-  if ((stat.mode & 0o077) !== 0) {
-    await chmod(dirPath, 0o700);
-  }
-  return dirPath;
-}
-
-function createPrivateDiskUploadStorage(uploadTmpDir: string): multer.StorageEngine {
-  return {
-    _handleFile(_req, file, cb) {
-      const filename = `.upload-${crypto.randomUUID()}.tmp`;
-      const tempPath = path.join(uploadTmpDir, filename);
-      void (async () => {
-        let handle: FileHandle | null = null;
-        try {
-          await ensurePrivateUploadDir(uploadTmpDir);
-          handle = await open(
-            tempPath,
-            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-            0o600,
-          );
-          let size = 0;
-          for await (const rawChunk of file.stream) {
-            const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-            await writeAllToHandle(handle, chunk);
-            size += chunk.byteLength;
-          }
-          await handle.close();
-          handle = null;
-          cb(null, {
-            destination: uploadTmpDir,
-            filename,
-            path: tempPath,
-            size,
-          });
-        } catch (error) {
-          if (handle) {
-            try { await handle.close(); } catch { /* ignore */ }
-          }
-          try { await unlink(tempPath); } catch { /* ignore */ }
-          cb(error as Error);
-        }
-      })();
-    },
-    _removeFile(_req, file, cb) {
-      const filePath = file.path;
-      if (!filePath) {
-        cb(null);
-        return;
-      }
-      void unlink(filePath).then(
-        () => cb(null),
-        (err) => {
-          if ((err as NodeJS.ErrnoException).code === 'ENOENT') cb(null);
-          else cb(err);
-        },
-      );
-    },
-  };
-}
+import {
+  cleanupUploadTempFile,
+  createPrivateDiskUploader,
+  persistCommittedSourceArtifactHelper,
+} from './src/server/upload-temp-storage.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
@@ -459,14 +385,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const uploadTmpDir = readOnly ? path.join(dataRoot, 'upload-tmp') : await ensurePrivateUploadDir(path.join(dataRoot, 'upload-tmp'));
-  const upload = multer({
-    storage: createPrivateDiskUploadStorage(uploadTmpDir),
-    limits: {
-      fileSize: MAX_UPLOAD_FILE_BYTES,
-      files: MAX_UPLOAD_FILES,
-    },
-  });
+  const upload = await createPrivateDiskUploader(dataRoot, readOnly);
   const approvalHmacKey = readOnly ? undefined : await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
@@ -1217,17 +1136,21 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
+    const parsedEraId = hasEraId
+      ? z.string().trim().min(1).max(80).safeParse(req.query.eraId)
+      : null;
+    if (parsedEraId && !parsedEraId.success) {
+      return res.status(422).json({ error: 'Dönem kimliği geçersiz.' });
+    }
+    const eraId = parsedEraId?.success ? parsedEraId.data : undefined;
+    const projection = repository.getDesignDnaProjection(req.params.projectId, eraId);
+    if (!projection || (eraId && !projection.eraFound)) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
-      ? req.query.eraId.trim()
-      : undefined;
-    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
-      designDna,
+      designProfile: projection.designProfile,
+      designDna: projection.designDna,
     });
   });
 
@@ -1371,62 +1294,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  const persistCommittedSourceArtifact = async (
+  const persistCommittedSourceArtifact = (
     projectId: string,
     file: NonNullable<ReturnType<typeof repository.getFile>>,
-    source: Buffer | { filePath: string }
-  ): Promise<{
-    artifact: Awaited<ReturnType<typeof artifactStore.putSource>> | null;
-    artifactStorage:
-      | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
-      | { status: 'failed'; retryable: boolean; error: string };
-  }> => {
-    try {
-      const existing = (await artifactStore.list()).find(
-        (item) =>
-          item.kind === 'source' &&
-          item.projectId === projectId &&
-          item.sha256 === file.sha256 &&
-          item.sizeBytes === file.sizeBytes
-      );
-      if (existing) {
-        return {
-          artifact: existing,
-          artifactStorage: {
-            status: 'stored',
-            artifactId: existing.artifactId,
-            alreadyPresent: true,
-          },
-        };
-      }
-      assertWritable();
-      const artifact = Buffer.isBuffer(source)
-        ? await artifactStore.putSource({ projectId, bytes: source })
-        : await artifactStore.putSource({ projectId, filePath: source.filePath });
-      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return {
-        artifact,
-        artifactStorage: {
-          status: 'stored',
-          artifactId: artifact.artifactId,
-          alreadyPresent: false,
-        },
-      };
-    } catch (err) {
-      if (isProjectWriterAuthorityError(err)) throw err;
-      const message = (err as Error).message;
-      return {
-        artifact: null,
-        artifactStorage: {
-          status: 'failed',
-          retryable: !/poisoned/i.test(message),
-          error: message,
-        },
-      };
-    }
-  };
+    source: Buffer | { filePath: string },
+  ) =>
+    persistCommittedSourceArtifactHelper({
+      artifactStore,
+      assertWritable,
+      isWriterAuthorityError: isProjectWriterAuthorityError,
+      projectId,
+      file,
+      source,
+    });
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
   app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
@@ -1455,9 +1335,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         error: (err as Error).message,
       });
     } finally {
-      if (tempPath) {
-        try { await unlink(tempPath); } catch { /* already cleaned up */ }
-      }
+      await cleanupUploadTempFile(tempPath);
     }
   });
 
