@@ -702,6 +702,19 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
       });
       assert.equal(archiveLoadCalls, 2, 'Different ZipSecurityLimits must not reuse a cached session');
 
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key',
+        fileName: 'third.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 3, 'A scope may validate a third archive key without caching it');
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key-again',
+        fileName: 'third-again.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 4, 'The two-session cache cap must not retain a third key');
+
       // Stricter limit that violates archive size/entry count must fail closed (never reuse looser cached session)
       await assert.rejects(
         inspectIdmlArchiveSession(source, {

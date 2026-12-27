@@ -121,6 +121,7 @@ const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
 const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single entry
 const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
+const MAX_SCOPED_ARCHIVE_SESSIONS = 2;
 
 const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ValidatedArchiveSession>>();
 
@@ -141,17 +142,12 @@ function projectCachedSessionForOptions(
   options: IdmlParseOptions
 ): ValidatedArchiveSession {
   const isSampleData = Boolean(options.isSampleData);
-  const report =
-    cached.report.fileId === options.fileId &&
-    cached.report.fileName === options.fileName &&
-    cached.report.isSampleData === isSampleData
-      ? cached.report
-      : {
-          ...cached.report,
-          fileId: options.fileId,
-          fileName: options.fileName,
-          isSampleData,
-        };
+  const report = structuredClone({
+    ...cached.report,
+    fileId: options.fileId,
+    fileName: options.fileName,
+    isSampleData,
+  });
   const entries = new Map<string, ValidatedZipEntry>();
   for (const [entryPath, entry] of cached.entries) {
     entries.set(entryPath, {
@@ -163,13 +159,32 @@ function projectCachedSessionForOptions(
     ...cached,
     entries,
     report,
+    storiesById: new Map(
+      [...cached.storiesById].map(([storyId, stories]) => [storyId, structuredClone(stories)])
+    ),
+    storyIdByPath: new Map(cached.storyIdByPath),
+    paragraphStyleIds: new Set(cached.paragraphStyleIds),
+    characterStyleIds: new Set(cached.characterStyleIds),
+    objectStyleIds: new Set(cached.objectStyleIds),
+    tableStyleIds: new Set(cached.tableStyleIds),
+    spreadsById: new Map(
+      [...cached.spreadsById].map(([spreadId, spread]) => [spreadId, structuredClone(spread)])
+    ),
+    textFramesById: new Map(
+      [...cached.textFramesById].map(([frameId, frame]) => [frameId, structuredClone(frame)])
+    ),
+    pagesById: new Map(
+      [...cached.pagesById].map(([pageId, page]) => [pageId, structuredClone(page)])
+    ),
+    spreadPageTransforms: new Map(cached.spreadPageTransforms),
+    duplicateSpreadPageIds: new Set(cached.duplicateSpreadPageIds),
   });
 }
 
 /**
  * Runs an async operation inside an isolated, request-scoped IDML archive session cache.
  * Validated sessions are keyed by exact buffer SHA-256 and normalized ZipSecurityLimits,
- * and are discarded automatically when the scope settles (resolve or reject).
+ * capped at two distinct archives, and discarded when the scope settles (resolve or reject).
  */
 export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Promise<T> {
   const scopeCache = new Map<string, ValidatedArchiveSession>();
@@ -1325,8 +1340,10 @@ export async function inspectIdmlArchiveSession(
   });
 
   if (scopeCache && cacheKey) {
-    scopeCache.set(cacheKey, session);
-    return projectCachedSessionForOptions(session, options);
+    if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
+      scopeCache.set(cacheKey, session);
+      return projectCachedSessionForOptions(session, options);
+    }
   }
 
   return session;

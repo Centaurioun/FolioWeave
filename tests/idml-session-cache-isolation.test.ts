@@ -15,8 +15,16 @@ test('request-scoped IDML archive cache does not share mutable entry buffers wit
     const firstDesignmap = first.entries.get('designmap.xml');
     assert.ok(firstDesignmap, 'expected validated designmap.xml entry');
     const validatedBytes = Buffer.from(firstDesignmap.buffer);
+    const validatedPageCount = first.report.counts.pages;
+    const validatedManifestPath = first.report.zipManifest[0]?.path;
+    const validatedStoryCount = first.storiesById.size;
+    const validatedSpreadCount = first.spreadsById.size;
 
     firstDesignmap.buffer[0] = firstDesignmap.buffer[0]! ^ 0xff;
+    first.report.counts.pages = -1;
+    if (first.report.zipManifest[0]) first.report.zipManifest[0].path = 'mutated/path.xml';
+    (first.storiesById as Map<string, readonly unknown[]>).clear();
+    (first.spreadsById as Map<string, unknown>).clear();
 
     const cached = await inspectIdmlArchiveSession(source, options);
     const cachedDesignmap = cached.entries.get('designmap.xml');
@@ -26,5 +34,9 @@ test('request-scoped IDML archive cache does not share mutable entry buffers wit
       validatedBytes,
       'a consumer mutation must not poison the request-scoped cached archive entry',
     );
+    assert.equal(cached.report.counts.pages, validatedPageCount, 'nested report objects must be isolated');
+    assert.equal(cached.report.zipManifest[0]?.path, validatedManifestPath, 'report arrays must be isolated');
+    assert.equal(cached.storiesById.size, validatedStoryCount, 'session maps must be isolated');
+    assert.equal(cached.spreadsById.size, validatedSpreadCount, 'session maps must be isolated');
   });
 });
