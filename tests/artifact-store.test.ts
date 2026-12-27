@@ -220,3 +220,81 @@ test('retains a published but unmanifested file as a reported orphan after a pub
     assert.deepEqual(await readFile(join(root, 'objects', 'source', `${report.orphanFileIds[0]}.blob`)), Buffer.from('synthetic orphan'));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('indexed findSourceBySha256 and listByJobId remain accurate across writes, cleanups, and reloads', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root, {
+      jobStateLookup: async (jobId) => (jobId === 'job-cleanup' ? 'succeeded' : 'running'),
+    });
+    await store.load();
+
+    const sourceBytesA = Buffer.from('project-a-source');
+    const sourceBytesB = Buffer.from('project-b-source');
+    const sourceA1 = await store.putSource({ projectId: 'project-a', bytes: sourceBytesA });
+    const sourceA2 = await store.putSource({ projectId: 'project-a', bytes: sourceBytesA });
+    const sourceB = await store.putSource({ projectId: 'project-b', bytes: sourceBytesB });
+
+    const foundA = await store.findSourceBySha256('project-a', sourceA1.sha256);
+    assert.equal(foundA?.artifactId, sourceA1.artifactId, 'returns first matching source artifact in insertion order');
+    assert.notEqual(sourceA2.artifactId, sourceA1.artifactId);
+    assert.equal((await store.findSourceBySha256('project-b', sourceB.sha256))?.artifactId, sourceB.artifactId);
+    assert.equal(await store.findSourceBySha256('project-b', sourceA1.sha256), null, 'isolates source index by projectId');
+    assert.equal(await store.findSourceBySha256('project-a', '0'.repeat(64)), null);
+
+    // Mutating returned metadata must not corrupt internal store state.
+    foundA!.projectId = 'mutated';
+    assert.equal((await store.findSourceBySha256('project-a', sourceA1.sha256))?.projectId, 'project-a');
+
+    const keptDerivative = await store.putDerivative({
+      projectId: 'project-a',
+      sourceArtifactId: sourceA1.artifactId,
+      jobId: 'job-keep',
+      bytes: Buffer.from('kept-derivative'),
+      validationStatus: 'structural',
+    });
+    const keptReport = await store.putReport({
+      projectId: 'project-a',
+      sourceArtifactId: sourceA1.artifactId,
+      jobId: 'job-keep',
+      bytes: Buffer.from('kept-report'),
+    });
+    const eligibleDerivative = await store.putDerivative({
+      projectId: 'project-a',
+      sourceArtifactId: sourceA1.artifactId,
+      jobId: 'job-cleanup',
+      bytes: Buffer.from('cleanup-derivative'),
+      cleanupEligible: true,
+    });
+
+    assert.deepEqual(
+      (await store.listByJobId('job-keep')).map((item) => item.artifactId),
+      [keptDerivative.artifactId, keptReport.artifactId],
+    );
+    assert.deepEqual(
+      (await store.listByJobId('job-cleanup')).map((item) => item.artifactId),
+      [eligibleDerivative.artifactId],
+    );
+    assert.deepEqual(await store.listByJobId('job-unknown'), []);
+
+    assert.deepEqual(await store.cleanupEligibleDerivatives(), [eligibleDerivative.artifactId]);
+    assert.deepEqual(await store.listByJobId('job-cleanup'), [], 'cleanup removes deleted derivative from jobId index');
+    assert.deepEqual(
+      (await store.listByJobId('job-keep')).map((item) => item.artifactId),
+      [keptDerivative.artifactId, keptReport.artifactId],
+    );
+    assert.equal((await store.findSourceBySha256('project-a', sourceA1.sha256))?.artifactId, sourceA1.artifactId);
+
+    // Reload from disk and verify both secondary indexes are rebuilt accurately.
+    const reloaded = new LocalArtifactStore(root);
+    await reloaded.load();
+    assert.equal((await reloaded.findSourceBySha256('project-a', sourceA1.sha256))?.artifactId, sourceA1.artifactId);
+    assert.equal((await reloaded.findSourceBySha256('project-b', sourceB.sha256))?.artifactId, sourceB.artifactId);
+    assert.equal(await reloaded.findSourceBySha256('project-b', sourceA1.sha256), null);
+    assert.deepEqual(
+      (await reloaded.listByJobId('job-keep')).map((item) => item.artifactId),
+      [keptDerivative.artifactId, keptReport.artifactId],
+    );
+    assert.deepEqual(await reloaded.listByJobId('job-cleanup'), []);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

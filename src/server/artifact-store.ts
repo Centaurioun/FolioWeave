@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
+import { mkdir, open, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
@@ -26,11 +26,14 @@ export interface LocalArtifactStoreOptions {
  * inode checks, and no request-controlled paths; it is not a defense against same-UID races.
  */
 export class LocalArtifactStore {
+  readonly verifiesDigestOnRead = true;
   private root: string;
   private readonly now: () => number;
   private readonly fault: (point: string) => void | Promise<void>;
   private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
   private artifacts = new Map<string, NativeArtifactMetadata>();
+  private sourceByProjectAndSha256 = new Map<string, Map<string, string>>();
+  private artifactsByJobId = new Map<string, Set<string>>();
   private loaded = false;
   private poisoned = false;
   private queue: Promise<void> = Promise.resolve();
@@ -57,6 +60,7 @@ export class LocalArtifactStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       this.artifacts = new Map();
+      this.rebuildIndexes(this.artifacts);
       await this.persistManifest(this.artifacts);
     }
     this.loaded = true;
@@ -91,20 +95,32 @@ export class LocalArtifactStore {
     return value ? { ...value } : null;
   }
 
+  async findSourceBySha256(projectId: string, sha256: string): Promise<NativeArtifactMetadata | null> {
+    this.requireLoaded();
+    const artifactId = this.sourceByProjectAndSha256.get(projectId)?.get(sha256);
+    if (!artifactId) return null;
+    const value = this.artifacts.get(artifactId);
+    return value ? { ...value } : null;
+  }
+
+  async listByJobId(jobId: string): Promise<NativeArtifactMetadata[]> {
+    this.requireLoaded();
+    const ids = this.artifactsByJobId.get(jobId);
+    if (!ids || ids.size === 0) return [];
+    const results: NativeArtifactMetadata[] = [];
+    for (const artifactId of ids) {
+      const value = this.artifacts.get(artifactId);
+      if (value) results.push({ ...value });
+    }
+    return results;
+  }
+
   async read(artifactId: string): Promise<Buffer> {
     this.requireLoaded();
     const metadata = this.artifacts.get(artifactId);
     if (!metadata || !SAFE_ID.test(artifactId)) throw new Error('Artifact not found');
     const path = this.objectPath(metadata);
-    const before = await lstat(path);
-    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error('Unsafe artifact object');
-    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    let bytes: Buffer;
-    try {
-      const after = await file.stat();
-      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) throw new Error('Artifact object changed during read');
-      bytes = await file.readFile();
-    } finally { await file.close(); }
+    const bytes = await this.readSafeObjectFile(path, 'Unsafe artifact object', 'Artifact object changed during read');
     if (bytes.length !== metadata.sizeBytes || HASH(bytes) !== metadata.sha256) throw new Error('Artifact integrity check failed');
     return bytes;
   }
@@ -205,6 +221,10 @@ export class LocalArtifactStore {
       const next = new Map(this.artifacts);
       for (const artifactId of completed) next.delete(artifactId);
       await this.persistManifest(next);
+      for (const artifactId of completed) {
+        const removedEntry = this.artifacts.get(artifactId);
+        if (removedEntry) this.unindexArtifact(removedEntry);
+      }
       this.artifacts = next;
       return removed;
     });
@@ -229,8 +249,6 @@ export class LocalArtifactStore {
         await file.sync();
         await this.fault('artifact-sync');
       } finally { await file.close(); }
-      const check = await readFile(tempPath);
-      if (HASH(check) !== originalHash) throw new Error('Artifact changed before publication');
     } catch (error) {
       try { await unlink(tempPath); } catch { /* absent after an earlier failure */ }
       throw error;
@@ -240,9 +258,7 @@ export class LocalArtifactStore {
       await unlink(tempPath);
       await this.syncDirectory(folder);
       await this.fault('artifact-rename');
-      const stat = await lstat(finalPath);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe published artifact');
-      const stored = await readFile(finalPath);
+      const stored = await this.readSafeObjectFile(finalPath, 'Unsafe published artifact', 'Published artifact changed during verification');
       if (stored.length !== input.bytes.length || HASH(stored) !== originalHash) throw new Error('Published artifact integrity check failed');
       const metadata = NativeArtifactMetadataSchema.parse({
         schemaVersion: 1,
@@ -262,6 +278,7 @@ export class LocalArtifactStore {
       next.set(artifactId, metadata);
       await this.persistManifest(next);
       this.artifacts = next;
+      this.indexArtifact(metadata);
       return { ...metadata };
     } catch (error) {
       // A published but unmanifested blob is deliberately retained and reported as orphan.
@@ -327,8 +344,63 @@ export class LocalArtifactStore {
         if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) throw new Error('Invalid or duplicate artifact identity');
         map.set(entry.artifactId, { ...entry, cleanupState: entry.cleanupState ?? 'active' });
       }
+      this.rebuildIndexes(map);
       return map;
     } finally { await file.close(); }
+  }
+
+  private async readSafeObjectFile(path: string, unsafeError: string, changedError: string): Promise<Buffer> {
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) throw new Error(unsafeError);
+    const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const after = await file.stat();
+      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
+        throw new Error(changedError);
+      }
+      return await file.readFile();
+    } finally { await file.close(); }
+  }
+
+  private rebuildIndexes(entries: Map<string, NativeArtifactMetadata>): void {
+    this.sourceByProjectAndSha256.clear();
+    this.artifactsByJobId.clear();
+    for (const entry of entries.values()) {
+      this.indexArtifact(entry);
+    }
+  }
+
+  private indexArtifact(entry: NativeArtifactMetadata): void {
+    if (entry.kind === 'source') {
+      let bySha = this.sourceByProjectAndSha256.get(entry.projectId);
+      if (!bySha) {
+        bySha = new Map<string, string>();
+        this.sourceByProjectAndSha256.set(entry.projectId, bySha);
+      }
+      if (!bySha.has(entry.sha256)) {
+        bySha.set(entry.sha256, entry.artifactId);
+      }
+    }
+    if (entry.jobId) {
+      let byJob = this.artifactsByJobId.get(entry.jobId);
+      if (!byJob) {
+        byJob = new Set<string>();
+        this.artifactsByJobId.set(entry.jobId, byJob);
+      }
+      byJob.add(entry.artifactId);
+    }
+  }
+
+  private unindexArtifact(entry: NativeArtifactMetadata): void {
+    if (entry.jobId) {
+      const byJob = this.artifactsByJobId.get(entry.jobId);
+      if (byJob) {
+        byJob.delete(entry.artifactId);
+        if (byJob.size === 0) {
+          this.artifactsByJobId.delete(entry.jobId);
+        }
+      }
+    }
   }
 
   private async ensureSafeDirectory(path: string): Promise<void> {

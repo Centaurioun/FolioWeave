@@ -555,3 +555,61 @@ test('IssueCompositionService validates and composes two same-role source styles
     /COMPOSITION_STYLE_MAPPING_MISSING/
   );
 });
+
+test('normal compose invokes artifacts.list() zero times with indexed store, skips post-write read-backs, and preserves source buffers', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-indexed-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const f = fixture();
+  const realArtifacts = new LocalArtifactStore(root);
+  await realArtifacts.load();
+
+  // Seed unrelated artifacts to ensure indexed lookups do not scan the store.
+  await realArtifacts.putSource({ projectId: 'other-project', bytes: Buffer.from('unrelated-source-1') });
+  await realArtifacts.putSource({ projectId: 'project-live', bytes: Buffer.from('unrelated-source-2') });
+
+  let listCalls = 0;
+  let readCalls = 0;
+  const originalList = realArtifacts.list.bind(realArtifacts);
+  const originalRead = realArtifacts.read.bind(realArtifacts);
+  realArtifacts.list = async () => {
+    listCalls += 1;
+    return originalList();
+  };
+  realArtifacts.read = async (artifactId: string) => {
+    readCalls += 1;
+    return originalRead(artifactId);
+  };
+
+  const sourceIdmlBefore = Buffer.from(f.context.sourceIdmlBytes);
+  const sourceDocxBefore = f.context.articles.map((item: { sourceDocxBytes: Buffer }) => Buffer.from(item.sourceDocxBytes));
+
+  let observedIdmlRef: Buffer | undefined;
+  let observedDocxRefs: Buffer[] = [];
+  const originalCompose = f.deps.compose;
+  f.deps.artifacts = realArtifacts;
+  f.deps.compose = (input) => {
+    observedIdmlRef = input.sourceIdmlBytes;
+    observedDocxRefs = input.articles.map((item) => item.sourceDocxBytes);
+    return originalCompose(input);
+  };
+
+  const req = await proposal('indexed-zero-scan-0001');
+  const service = new IssueCompositionService(f.deps);
+  const completed = await service.compose(req);
+
+  assert.equal(completed.lifecycleStatus, 'completed');
+  assert.equal(listCalls, 0, 'normal compose must perform zero full-store artifacts.list() scans');
+  assert.equal(readCalls, 2, 'fresh writes skip redundant post-write reads; only completeRecord verifies derivative + QC');
+  assert.equal(observedIdmlRef, f.context.sourceIdmlBytes, 'passes sourceIdmlBytes without defensive Buffer.from() copy');
+  for (let index = 0; index < f.context.articles.length; index++) {
+    assert.equal(observedDocxRefs[index], f.context.articles[index].sourceDocxBytes, 'passes sourceDocxBytes without defensive Buffer.from() copy');
+    assert.deepEqual(f.context.articles[index].sourceDocxBytes, sourceDocxBefore[index], 'source DOCX buffer is not mutated');
+  }
+  assert.deepEqual(f.context.sourceIdmlBytes, sourceIdmlBefore, 'source IDML buffer is not mutated');
+
+  // Replaying the completed composition also performs zero full-store scans.
+  const replayed = await new IssueCompositionService(f.deps).compose(req);
+  assert.equal(replayed.compositionId, completed.compositionId);
+  assert.equal(listCalls, 0, 'completed replay must also perform zero full-store artifacts.list() scans');
+});
