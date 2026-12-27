@@ -31,3 +31,10 @@ On 2026-12-26, FW-STITCH-R62-A classified `FW-STORAGE-RESIDUAL-SHUTDOWN-001` as 
 ## R62 independent review clarification
 
 The first R62 final review found that the implementation's recurring keepalive warning does not repeat the phase-specific error. The statements above now distinguish the one-time terminal phase log from the recurring generic wait warning; runtime behavior and tests were not changed for this clarification.
+
+## HTTP async route drain wrapper and auxiliary store fencing
+
+Writer-mode HTTP endpoints wrap their async route handlers directly in `withProjectWriterOperation(repository, ...)` rather than ending the HTTP reservation on `res.once('close')`. Handler promise settlement now controls reservation release so abrupt client disconnects during shutdown cannot release `.folioweave-active.lock` while an admitted async route handler is still running. Execution authority routes participate in the same drain tracking via the `wrapRoute` dependency passed to `registerExecutionAuthorityRoutes`.
+
+Mutating HTTP routes in `server.ts` and `src/server/execution-authority-routes.ts` call `assertProjectRepositoryWritable(repository)` at the HTTP route boundary immediately before invoking auxiliary store write methods (`LocalArtifactStore`, `NativeJobStore`, `LocalApprovalStore`, `ApprovalClaimJournal`, `NativeDiscoverySessionStore`, `NativeHostChannelService`, and `openExecutionAuthority`). In addition, writer-mode `createAppServer()` injects `assertWritable: () => assertProjectRepositoryWritable(repository)` directly into `LocalArtifactStore`, `NativeJobStore`, `LocalApprovalStore`, `ApprovalClaimJournal`, and `openExecutionAuthority`, closing mid-request lock-loss windows at each internal disk/SQLite commit boundary for those five stores. `PROJECT_WRITER_AUTHORITY_RELEASED`, `PROJECT_WRITER_AUTHORITY_INVALIDATED`, and `PROJECT_WRITER_OPERATION_ENDED` errors are mapped to HTTP `503` responses when headers have not been sent.
+
