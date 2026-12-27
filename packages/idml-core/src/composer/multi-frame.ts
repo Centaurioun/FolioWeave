@@ -4,6 +4,7 @@ import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
   inspectIdmlArchiveSession,
+  type ValidatedArchiveSession,
 } from '../index.ts';
 import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import {
@@ -101,6 +102,8 @@ export interface ComposeMultiFrameIdmlRequest {
   characterStyleId?: string;
   /** Ordered chain of frames (existing and/or new) for `storyId`. */
   frames: MultiFrameSlotSpec[];
+  /** Optional pre-validated archive session for `source`; SHA-256 is verified against `source`. */
+  sourceSession?: ValidatedArchiveSession;
 }
 
 export interface ComposeMultiFrameIdmlResult {
@@ -125,6 +128,12 @@ export interface ComposeMultiFrameIdmlResult {
   overset: 'not-measured';
   nativeLayoutVerified: false;
   proofLabel: 'approximate-structural-idml';
+}
+
+export interface ComposeMultiFrameIdmlWithSessionsResult {
+  result: ComposeMultiFrameIdmlResult;
+  sourceSession: ValidatedArchiveSession;
+  outputSession: ValidatedArchiveSession;
 }
 
 type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
@@ -828,9 +837,9 @@ function registerSpreadsInDesignMap(
  * - independent re-inspection via `inspectIdmlBuffer` confirming unique page resolution
  *   and a cycle-free reciprocal thread chain.
  */
-export async function composeMultiFrameIdmlPackage(
+export async function composeMultiFrameIdmlPackageWithSessions(
   request: ComposeMultiFrameIdmlRequest
-): Promise<ComposeMultiFrameIdmlResult> {
+): Promise<ComposeMultiFrameIdmlWithSessionsResult> {
   if (!request || !Buffer.isBuffer(request.source)) {
     throw new Error('A source IDML Buffer is required.');
   }
@@ -850,10 +859,20 @@ export async function composeMultiFrameIdmlPackage(
     seenFrameIds.add(frame.frameId);
   }
 
-  const sourceSession = await inspectIdmlArchiveSession(request.source, {
-    fileId: 'multiframe-source',
-    fileName: 'source.idml',
-  });
+  let sourceSession: ValidatedArchiveSession;
+  if (request.sourceSession) {
+    if (request.sourceSession.sha256 !== sha256(request.source)) {
+      throw new Error(
+        'ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.'
+      );
+    }
+    sourceSession = request.sourceSession;
+  } else {
+    sourceSession = await inspectIdmlArchiveSession(request.source, {
+      fileId: 'multiframe-source',
+      fileName: 'source.idml',
+    });
+  }
   const sourceEntries = sourceSession.entries;
 
   const storyMatches = sourceSession.storiesById.get(request.storyId) ?? [];
@@ -1229,7 +1248,7 @@ export async function composeMultiFrameIdmlPackage(
   const extractedText = extractedParagraphs.map((p) => p.text).join('\n');
   modifiedPaths.sort((a, b) => a.localeCompare(b, 'en'));
 
-  return {
+  const result: ComposeMultiFrameIdmlResult = {
     buffer: output,
     sourceSha256: sourceSession.sha256,
     outputSha256: outputSession.sha256,
@@ -1250,6 +1269,15 @@ export async function composeMultiFrameIdmlPackage(
     nativeLayoutVerified: false,
     proofLabel: 'approximate-structural-idml',
   };
+
+  return { result, sourceSession, outputSession };
+}
+
+export async function composeMultiFrameIdmlPackage(
+  request: ComposeMultiFrameIdmlRequest
+): Promise<ComposeMultiFrameIdmlResult> {
+  const { result } = await composeMultiFrameIdmlPackageWithSessions(request);
+  return result;
 }
 
 export interface OverflowLayoutExpectedBinding {
@@ -1284,10 +1312,18 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
     characterStyleId?: string;
     characterRuns?: ComposeIdmlCharacterRun[];
   };
+  /** Optional pre-validated archive session for `sourceIdmlBuffer`; SHA-256 is verified against `sourceIdmlBuffer`. */
+  sourceSession?: ValidatedArchiveSession;
 }
 
 export interface ComposeMultiFrameFromOverflowLayoutResult extends ComposeMultiFrameIdmlResult {
   binding: OverflowLayoutBinding;
+}
+
+export interface ComposeMultiFrameFromOverflowLayoutWithSessionsResult {
+  result: ComposeMultiFrameFromOverflowLayoutResult;
+  sourceSession: ValidatedArchiveSession;
+  outputSession: ValidatedArchiveSession;
 }
 
 /**
@@ -1539,11 +1575,11 @@ export function validateOverflowLayoutBinding(
  * `boundsPt` (`GeometricBounds`), `typographyHash`, and exact source block text
  * without allowing silent caller drift or override.
  */
-export async function composeMultiFrameIdmlFromOverflowLayout(
+export async function composeMultiFrameIdmlFromOverflowLayoutWithSessions(
   sourceIdmlBuffer: Buffer,
   overflowLayout: OverflowLayoutResult,
   options: ComposeFromOverflowLayoutOptions
-): Promise<ComposeMultiFrameFromOverflowLayoutResult> {
+): Promise<ComposeMultiFrameFromOverflowLayoutWithSessionsResult> {
   if (!Buffer.isBuffer(sourceIdmlBuffer)) {
     throw new Error('A source IDML Buffer is required.');
   }
@@ -1554,6 +1590,11 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
   // R11-01: Always hash the actual sourceIdmlBuffer bytes before any XML/ZIP mutation.
   // Never trust caller-supplied expectedSourceDocumentSha256 as proof of buffer identity.
   const actualSourceSha256 = sha256(sourceIdmlBuffer);
+  if (options.sourceSession && options.sourceSession.sha256 !== actualSourceSha256) {
+    throw new Error(
+      'ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.'
+    );
+  }
   if (
     options.expectedSourceDocumentSha256 !== undefined &&
     options.expectedSourceDocumentSha256 !== actualSourceSha256
@@ -1713,17 +1754,35 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
     });
   }
 
-  const composed = await composeMultiFrameIdmlPackage({
+  const composed = await composeMultiFrameIdmlPackageWithSessions({
     source: sourceIdmlBuffer,
     storyId: layout.storyId,
     paragraphs,
     paragraphStyleId: options.paragraphStyleId,
     characterStyleId: options.characterStyleId,
     frames: frameSpecs,
+    ...(options.sourceSession ? { sourceSession: options.sourceSession } : {}),
   });
 
   return {
-    ...composed,
-    binding,
+    result: {
+      ...composed.result,
+      binding,
+    },
+    sourceSession: composed.sourceSession,
+    outputSession: composed.outputSession,
   };
+}
+
+export async function composeMultiFrameIdmlFromOverflowLayout(
+  sourceIdmlBuffer: Buffer,
+  overflowLayout: OverflowLayoutResult,
+  options: ComposeFromOverflowLayoutOptions
+): Promise<ComposeMultiFrameFromOverflowLayoutResult> {
+  const { result } = await composeMultiFrameIdmlFromOverflowLayoutWithSessions(
+    sourceIdmlBuffer,
+    overflowLayout,
+    options
+  );
+  return result;
 }

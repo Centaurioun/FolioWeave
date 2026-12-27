@@ -10,7 +10,10 @@ import {
 import {
   composeIdmlStories,
   composeIdmlStoriesWithSessions,
+  composeMultiFrameIdmlFromOverflowLayout,
+  composeMultiFrameIdmlFromOverflowLayoutWithSessions,
   composeMultiFrameIdmlPackage,
+  composeMultiFrameIdmlPackageWithSessions,
 } from '../packages/idml-core/src/composer/index.ts';
 import {
   buildDocxContentLedger,
@@ -21,10 +24,24 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+} from '../packages/story-flow/src/index.ts';
+import {
+  computeDocxLossReportDigest,
+  validateAndResolveCompiledArticle,
+} from '../src/server/compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+import {
+  composeOverflowSafeV1,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+} from '../src/server/overflow-composition-profile.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import {
+  digestIssueCompositionProposal,
   SCHEMA_VERSION,
+  type IssueCompositionRequest,
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
@@ -431,4 +448,313 @@ test('security invariants: .rels XXE, orphan story uc29, and mismatched Validate
     ),
     /QC_OUTPUT_SESSION_SHA256_MISMATCH/
   );
+});
+
+test('composeOverflowSafeV1 performs exactly 2 IDML JSZip.loadAsync calls (1 source + 1 output) with identical QC and deterministic bytes', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceDocxBytes = await buildSyntheticDocxBuffer('simple-article');
+  const article = await parseDocxBuffer(sourceDocxBytes, {
+    articleId: 'art-overflow-session-reuse',
+    sourceFileId: 'file-docx-overflow-session-reuse',
+    fileName: 'simple-article.docx',
+  });
+  const compiled = await compileDocxFidelity(sourceDocxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
+
+  const styleForRole = (role: string): string => {
+    if (role === 'headline' || role === 'heading') return 'ParagraphStyle/Baslik_Ana';
+    if (role === 'subtitle' || role === 'byline' || role === 'lead' || role === 'pullQuote') {
+      return 'ParagraphStyle/Spot_Giris';
+    }
+    return 'ParagraphStyle/Govde_Metin';
+  };
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'proj-overflow-session-reuse',
+    idmlSourceFileId: 'file-idml-overflow-base',
+    idmlSourceSha256: sha256(sourceIdmlBytes),
+    planId: 'plan-overflow-session-reuse',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [
+      {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId: 'u201',
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+        roleStyleMappings: roles.map((role) => ({
+          role,
+          paragraphStyleId: styleForRole(role),
+          characterStyleId: 'CharacterStyle/Vurgu_Italik',
+        })),
+        blocks: article.segments.map((segment, orderIndex) => ({
+          sourceBlockId: segment.sourceBlockId,
+          orderIndex,
+          role: segment.role,
+          preservationStatus: segment.preservationStatus,
+        })),
+      },
+    ],
+    idempotencyKey: 'overflow-session-reuse-1',
+  };
+  const request: IssueCompositionRequest = {
+    ...unsigned,
+    proposalDigest: await digestIssueCompositionProposal(unsigned),
+  };
+
+  const originalLoadAsync = JSZip.loadAsync;
+  const idmlLoadBuffers: Buffer[] = [];
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
+    ...args: Parameters<typeof JSZip.loadAsync>
+  ) => {
+    const firstArg = args[0];
+    if (Buffer.isBuffer(firstArg) && !firstArg.equals(sourceDocxBytes)) {
+      idmlLoadBuffers.push(firstArg);
+    }
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  try {
+    const first = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+
+    assert.equal(
+      idmlLoadBuffers.length,
+      2,
+      `Expected exactly 2 IDML JSZip.loadAsync calls (1 source + 1 output), got ${idmlLoadBuffers.length}`
+    );
+    assert.equal(idmlLoadBuffers[0]!.equals(sourceIdmlBytes), true, 'First IDML load must be source archive');
+    assert.equal(idmlLoadBuffers[1]!.equals(first.buffer), true, 'Second IDML load must be composed output archive');
+    assert.equal(first.structuralValidationReport.status, 'passed');
+    assert.equal(first.structuralValidationReport.sourceSha256, sha256(sourceIdmlBytes));
+    assert.equal(first.structuralValidationReport.outputSha256, sha256(first.buffer));
+    assert.equal(first.structuralValidationReport.nativeLayoutVerified, false);
+
+    // Determinism & standalone QC parity
+    idmlLoadBuffers.length = 0;
+    const second = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+    assert.equal(idmlLoadBuffers.length, 2);
+    assert.equal(second.buffer.equals(first.buffer), true);
+    assert.equal(second.outputSha256, first.outputSha256);
+    assert.deepEqual(second.structuralValidationReport, first.structuralValidationReport);
+
+    const validatedCompiled = await validateAndResolveCompiledArticle({
+      article,
+      sourceDocxBytes,
+      requested: request.articles[0]!,
+      capabilities: request.capabilities,
+    });
+    const standaloneQc = await validateIssueCompositionOutput(
+      sourceIdmlBytes,
+      first.buffer,
+      [
+        {
+          storyId: 'u201',
+          paragraphs: validatedCompiled.paragraphs,
+        },
+      ],
+      { allowLayoutSpreadChanges: true }
+    );
+    assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
+    assert.equal(first.structuralValidationReport.outputSha256, standaloneQc.outputSha256);
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+  }
+});
+
+test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOverflowLayoutWithSessions reuse valid sourceSession and reject mismatched sourceSession with ARCHIVE_SESSION_SHA256_MISMATCH', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const otherSource = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const sourceSession = await inspectIdmlArchiveSession(source, {
+    fileId: 'mf-src',
+    fileName: 'minimal.idml',
+  });
+  const mismatchedSession = await inspectIdmlArchiveSession(otherSource, {
+    fileId: 'mf-other',
+    fileName: 'other.idml',
+  });
+
+  const targetStory = sourceSession.report.stories.find(
+    (s) => s.isActive && s.editSafety === 'safe-editable'
+  )!;
+  const existingFrame = sourceSession.report.textFrames.find(
+    (f) => f.frameId === targetStory.referencedByFrameIds[0]
+  )!;
+  const spread = sourceSession.report.spreads.find((s) => s.spreadId === existingFrame.spreadId)!;
+  const page = spread.pages.find((p) => p.pageId === existingFrame.pageId)!;
+
+  const frames = [
+    {
+      frameId: existingFrame.frameId,
+      spreadId: existingFrame.spreadId,
+      pageId: existingFrame.pageId!,
+      geometricBounds: [48, 36, 760, 553] as const,
+    },
+    {
+      frameId: 'tf_cont_session_2',
+      spreadId: 'u_sp_session_extra_1',
+      pageId: 'u_pg_session_extra_1',
+      pageName: 'E1',
+      pageBounds: [0, 0, 841.89, 595.28] as const,
+      geometricBounds: [48, 36, 760, 553] as const,
+    },
+  ];
+  const paragraphs = [
+    { text: 'Oturum paylaşımı başlık: ŞĞÜÖÇİ', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { text: 'Çoklu çerçeve gövde metni: şğüöçı İ.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+  ];
+
+  // 1. Mismatched sourceSession fails closed in composeMultiFrameIdmlPackageWithSessions
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: mismatchedSession,
+    }),
+    /ARCHIVE_SESSION_SHA256_MISMATCH/
+  );
+
+  // 2. Valid sourceSession avoids source decompression (1 output decompression only)
+  const originalLoadAsync = JSZip.loadAsync;
+  let loadAsyncCalls = 0;
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
+    ...args: Parameters<typeof JSZip.loadAsync>
+  ) => {
+    loadAsyncCalls++;
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  try {
+    const withSessions = await composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession,
+    });
+    assert.equal(
+      loadAsyncCalls,
+      1,
+      `Expected 1 ZIP decompression (output only) when sourceSession is supplied, got ${loadAsyncCalls}`
+    );
+    assert.equal(withSessions.sourceSession, sourceSession);
+    assert.equal(withSessions.outputSession.sha256, withSessions.result.outputSha256);
+
+    // 3. Overflow layout helper: mismatched sourceSession fails closed, valid sourceSession reuses session
+    const frameWidthPt = Number((existingFrame.bounds!.right - existingFrame.bounds!.left).toFixed(4));
+    const frameHeightPt = Number((existingFrame.bounds!.bottom - existingFrame.bounds!.top).toFixed(4));
+    const pageWidthPt = Number((page.rawBounds!.right - page.rawBounds!.left).toFixed(4));
+    const pageHeightPt = Number((page.rawBounds!.bottom - page.rawBounds!.top).toFixed(4));
+    const layout = solveOverflowLayout({
+      storyId: targetStory.storyId,
+      blocks: [
+        { sourceBlockId: 'b1', orderIndex: 0, role: 'headline', text: paragraphs[0]!.text, styleName: null, headingLevel: null },
+        { sourceBlockId: 'b2', orderIndex: 1, role: 'body', text: paragraphs[1]!.text, styleName: null, headingLevel: null },
+      ],
+      initialFrames: [
+        {
+          frameId: existingFrame.frameId,
+          pageIndex: 0,
+          pageId: existingFrame.pageId!,
+          spreadId: existingFrame.spreadId,
+          widthPt: frameWidthPt,
+          heightPt: frameHeightPt,
+          columnCount: existingFrame.columnCount ?? 1,
+          columnGutterPt: 0,
+          topPt: existingFrame.bounds!.top,
+          leftPt: existingFrame.bounds!.left,
+          pageBoundsPt: page.rawBounds!,
+        },
+      ],
+      typography: {
+        ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+        fontSizePt: 10,
+        leadingPt: 14,
+        marginsPt: { top: 56, right: 56, bottom: 56, left: 56 },
+        paragraphSpaceAfterPt: 6,
+        avgCharWidthRatio: 0.56,
+      },
+      existingTotalPageCount: sourceSession.report.counts.pages,
+      pageBoundsPt: page.rawBounds!,
+      planRevision: 1,
+      sourceDocumentSha256: sourceSession.sha256,
+      policy: {
+        allowFrameExpansion: false,
+        allowPageExpansion: true,
+        maxContinuationFrames: 0,
+        maxContinuationPages: 5,
+        targetPageBudget: 6,
+        templatePageGeometry: {
+          pageWidthPt,
+          pageHeightPt,
+          frameWidthPt,
+          frameHeightPt,
+          columnCount: existingFrame.columnCount ?? 1,
+          columnGutterPt: 0,
+        },
+      },
+    });
+    assert.equal(layout.status, 'fit');
+
+    await assert.rejects(
+      composeMultiFrameIdmlFromOverflowLayoutWithSessions(source, layout, {
+        expectedStoryId: targetStory.storyId,
+        expectedSourceDocumentSha256: sourceSession.sha256,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        sourceSession: mismatchedSession,
+      }),
+      /ARCHIVE_SESSION_SHA256_MISMATCH/
+    );
+
+    loadAsyncCalls = 0;
+    const fromLayoutWithSessions = await composeMultiFrameIdmlFromOverflowLayoutWithSessions(
+      source,
+      layout,
+      {
+        expectedStoryId: targetStory.storyId,
+        expectedSourceDocumentSha256: sourceSession.sha256,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        sourceSession,
+      }
+    );
+    assert.equal(
+      loadAsyncCalls,
+      1,
+      `Expected 1 ZIP decompression (output only) in composeMultiFrameIdmlFromOverflowLayoutWithSessions, got ${loadAsyncCalls}`
+    );
+    assert.equal(fromLayoutWithSessions.sourceSession, sourceSession);
+    assert.equal(
+      fromLayoutWithSessions.outputSession.sha256,
+      fromLayoutWithSessions.result.outputSha256
+    );
+
+    // Backward-compatible wrapper produces byte-identical output
+    const fromLayoutPlain = await composeMultiFrameIdmlFromOverflowLayout(source, layout, {
+      expectedStoryId: targetStory.storyId,
+      expectedSourceDocumentSha256: sourceSession.sha256,
+      paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+    });
+    assert.equal(fromLayoutPlain.buffer.equals(fromLayoutWithSessions.result.buffer), true);
+    assert.equal(fromLayoutPlain.outputSha256, fromLayoutWithSessions.result.outputSha256);
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+  }
 });
