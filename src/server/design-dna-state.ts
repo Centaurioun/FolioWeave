@@ -188,6 +188,7 @@ export function assertDesignDnaStateVersion(
 export interface ProjectDesignDnaSummary {
   stateVersion: number;
   activeEraId: string;
+  availableEraIds?: string[];
   eras: DesignEra[];
   driftReports: StyleDriftReport[];
   archetypes: ProvenanceRichLayoutArchetype[];
@@ -369,12 +370,14 @@ function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype)
 export function syncDesignProfileFromLibrary(params: {
   existingProfile: DesignProfile;
   state: PersistedProjectDesignDnaState;
+  eraId?: string;
   featuresList?: ExtractedPublicationFeatures[];
   reports?: IdmlInspectionReport[];
 }): DesignProfile {
+  const targetEraId = params.eraId?.trim() || params.state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(params.state.library);
-  const eraArchetypes = store.getArchetypesForEra(params.state.activeEraId);
-  const eraRules = store.getRulesForEra(params.state.activeEraId);
+  const eraArchetypes = store.getArchetypesForEra(targetEraId);
+  const eraRules = store.getRulesForEra(targetEraId);
 
   let pageDimensionsMm = params.existingProfile.pageDimensionsMm;
   let fontFamilies = params.existingProfile.globalTokens.fontFamilies;
@@ -446,6 +449,25 @@ export function syncDesignProfileFromLibrary(params: {
     }
     if (gridParts.length > 0) {
       columnGrid = gridParts.join(' · ');
+    }
+  } else {
+    const targetEra = params.state.eras.find((era) => era.eraId === targetEraId);
+    if (targetEra) {
+      issueLineageCount = targetEra.issueCount;
+      pageDimensionsMm = {
+        width: targetEra.baselineGeometry.trimWidthMm,
+        height: targetEra.baselineGeometry.trimHeightMm,
+      };
+      primaryBodySizePt = targetEra.baselineTypography.primaryBodySizePt;
+      primaryLeadingPt = targetEra.baselineTypography.primaryLeadingPt;
+      if (targetEraId !== params.state.activeEraId || fontFamilies.length === 0) {
+        fontFamilies = uniqueSorted([
+          targetEra.baselineTypography.primaryBodyFontFamily,
+          targetEra.baselineTypography.primaryHeadlineFontFamily,
+        ]);
+      }
+      const margins = targetEra.baselineGeometry.defaultMarginsMm;
+      columnGrid = `${Math.round(targetEra.baselineGeometry.defaultColumns)} sütun · marj (üst ${margins.top} / alt ${margins.bottom} / iç ${margins.inside} / dış ${margins.outside} mm)`;
     }
   }
 
@@ -687,8 +709,17 @@ export function buildProjectDesignDnaSummary(
 ): ProjectDesignDnaSummary {
   const activeEraId = requestedEraId?.trim() || state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(state.library);
-  const eraArchetypes = filterByDesignEraStrict(activeEraId, store.getAllArchetypes());
-  const eraRules = filterByDesignEraStrict(activeEraId, store.getAllRules());
+  const allArchetypes = store.getAllArchetypes();
+  const allRules = store.getAllRules();
+  const eraArchetypes = filterByDesignEraStrict(activeEraId, allArchetypes);
+  const eraRules = filterByDesignEraStrict(activeEraId, allRules);
+  const availableEraIds = uniqueSorted([
+    state.activeEraId,
+    activeEraId,
+    ...state.eras.map((era) => era.eraId),
+    ...allArchetypes.map((arch) => arch.designEraId),
+    ...allRules.map((rule) => rule.designEraId),
+  ]);
 
   const ledger = EditorialOverrideTraceLedger.fromJSON(state.overrideTraces);
   const chainVerification = ledger.verifyChain();
@@ -708,6 +739,7 @@ export function buildProjectDesignDnaSummary(
   return {
     stateVersion: state.stateVersion,
     activeEraId,
+    availableEraIds,
     eras: state.eras,
     driftReports,
     archetypes: eraArchetypes,
