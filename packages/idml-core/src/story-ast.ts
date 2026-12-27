@@ -1,4 +1,4 @@
-import { XMLParser } from 'fast-xml-parser';
+import { createSafeXmlParser, type SafeXmlParser } from './xml-security-gate.ts';
 
 export type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
@@ -29,12 +29,11 @@ export const UNSUPPORTED_STORY_LOCAL_TAGS: ReadonlySet<string> = new Set([
   'CrossReferenceSource',
 ]);
 
-export function createOrderedStoryXmlParser(): XMLParser {
-  return new XMLParser({
+export function createOrderedStoryXmlParser(): SafeXmlParser {
+  return createSafeXmlParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder: true,
-    processEntities: false,
     trimValues: false,
     parseTagValue: false,
     cdataPropName: '__cdata',
