@@ -15,10 +15,12 @@ import {
   VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
 import {
+  buildIssueCompositionProposal,
   COMPOSER_BLOCKS_PER_PAGE,
   computeOtherArticleStoryIds,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
+  evaluateOverflowSafeEligibility,
   filterArticleBlocks,
   getActiveEditableStories,
   getStyleGroupKey,
@@ -1005,4 +1007,152 @@ test('R66: same-role same-source-style blocks differing in direct whole-paragrap
   );
   assert.match(ambiguousHtml, /birden fazla farklı doğrudan vurgu/);
   assert.match(ambiguousHtml, /desteklenmeyen karışık vurgu/);
+});
+
+test('buildIssueCompositionProposal and createSignedIssueCompositionRequest sign producer and profileRef for overflow-safe-v1', async () => {
+  const art = makeArticle('art-overflow', 'Taşma Dosyası', [
+    makeBlock(0, { role: 'headline', text: 'İstanbul Tipografi Dosyası' }),
+    makeBlock(1, { role: 'body', text: 'Uzun paragraf içeriği.' }),
+  ]);
+  const plan = makePlan([{ articleId: art.articleId, targetStoryId: 'u1a4' }]);
+  const mappings = {
+    [art.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+    },
+  };
+  const readiness = evaluateArticleReadiness({
+    selectedArticles: [art],
+    sortedBlocksByArticleId: new Map([[art.articleId, art.segments]]),
+    roleSummariesByArticleId: new Map([[art.articleId, summarizeArticleRoles(art.segments)]]),
+    styleGroupsByArticleId: new Map([[art.articleId, summarizeArticleStyleGroups(art.segments)]]),
+    articleMappings: mappings,
+    activeEditableStoryIds: new Set(['u1a4']),
+  });
+  const profileRef = {
+    profileId: 'overflow-safe-magazine-9pt-v1',
+    profileVersion: 1,
+    profileContentSha256: 'd'.repeat(64),
+  };
+
+  assert.throws(
+    () =>
+      buildIssueCompositionProposal({
+        projectId: 'proj-1',
+        sourceIdml: IDML_SOURCES[0]!,
+        plan,
+        mode: 'single',
+        producer: 'overflow-safe-v1',
+        articleReadiness: readiness,
+        articleMappings: mappings,
+        idempotencyKey: 'missing-profile-key',
+      }),
+    /OVERFLOW_PROFILE_REFERENCE_REQUIRED/,
+  );
+
+  const signed = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan,
+    mode: 'single',
+    producer: 'overflow-safe-v1',
+    profileRef,
+    articleReadiness: readiness,
+    articleMappings: mappings,
+    idempotencyKey: 'overflow-signed-key-1',
+  });
+  assert.equal(signed.request.producer, 'overflow-safe-v1');
+  assert.deepEqual(signed.request.profileRef, profileRef);
+  const { proposalDigest, ...unsigned } = signed.request;
+  assert.equal(proposalDigest, signed.digest);
+  assert.equal(await digestIssueCompositionProposal(unsigned), signed.digest);
+});
+
+test('evaluateOverflowSafeEligibility enforces single-article, single-frame, and paragraph-only constraints with Turkish guidance', () => {
+  const cleanArticle = makeArticle('art-clean', 'Temiz Makale', [
+    makeBlock(0, { role: 'headline', text: 'Başlık' }),
+    makeBlock(1, { role: 'body', text: 'Paragraf' }),
+  ]);
+  const secondArticle = makeArticle('art-second', 'İkinci Makale', [makeBlock(0)], SHA_B);
+  const singleFrameStory = makeStory('u1a4', { referencedByFrameIds: ['tf-1'] });
+  const multiFrameStory = makeStory('u2b8', { referencedByFrameIds: ['tf-1', 'tf-2'] });
+
+  const eligible = evaluateOverflowSafeEligibility({
+    mode: 'single',
+    selectedArticles: [cleanArticle],
+    targetStory: singleFrameStory,
+  });
+  assert.equal(eligible.eligible, true);
+  assert.equal(eligible.blockingReasons.length, 0);
+  assert.deepEqual(
+    eligible.badges.map((badge) => [badge.id, badge.status]),
+    [
+      ['single-article', 'pass'],
+      ['single-frame', 'pass'],
+      ['paragraph-only', 'pass'],
+    ],
+  );
+
+  const multiArticle = evaluateOverflowSafeEligibility({
+    mode: 'issue',
+    selectedArticles: [cleanArticle, secondArticle],
+    targetStory: singleFrameStory,
+  });
+  assert.equal(multiArticle.eligible, false);
+  assert.equal(multiArticle.badges.find((b) => b.id === 'single-article')?.status, 'fail');
+  assert.ok(multiArticle.blockingReasons.some((reason) => reason.includes('existing-story-v1')));
+
+  const multiFrame = evaluateOverflowSafeEligibility({
+    mode: 'single',
+    selectedArticles: [cleanArticle],
+    targetStory: multiFrameStory,
+  });
+  assert.equal(multiFrame.eligible, false);
+  assert.equal(multiFrame.badges.find((b) => b.id === 'single-frame')?.status, 'fail');
+  assert.ok(multiFrame.blockingReasons.some((reason) => reason.includes('2 çerçeveye')));
+
+  const tableArticle = makeArticle('art-table', 'Tablolu Makale', [makeBlock(0)]);
+  tableArticle.lossAccounting.tablesDetected = 1;
+  const tableResult = evaluateOverflowSafeEligibility({
+    mode: 'single',
+    selectedArticles: [tableArticle],
+    targetStory: singleFrameStory,
+  });
+  assert.equal(tableResult.eligible, false);
+  assert.equal(tableResult.badges.find((b) => b.id === 'paragraph-only')?.status, 'fail');
+  assert.ok(tableResult.blockingReasons.some((reason) => reason.includes('tablo')));
+
+  const endnoteArticle = makeArticle('art-endnote', 'Sonnotlu Makale', [makeBlock(0)]);
+  endnoteArticle.lossAccounting.endnotesDetected = 1;
+  const endnoteResult = evaluateOverflowSafeEligibility({
+    mode: 'single',
+    selectedArticles: [endnoteArticle],
+    targetStory: singleFrameStory,
+  });
+  assert.equal(endnoteResult.eligible, false);
+  assert.equal(endnoteResult.badges.find((b) => b.id === 'paragraph-only')?.status, 'fail');
+  assert.ok(endnoteResult.blockingReasons.some((reason) => reason.includes('sonnot')));
+
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan: makePlan([{ articleId: cleanArticle.articleId, targetStoryId: 'u1a4' }]),
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [cleanArticle],
+      activeStories: [singleFrameStory],
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    }),
+  );
+  assert.match(html, /Üretici ve taşma profili/);
+  assert.match(html, /existing-story-v1/);
+  assert.match(html, /overflow-safe-v1/);
 });

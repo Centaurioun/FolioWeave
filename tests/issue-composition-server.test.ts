@@ -22,7 +22,12 @@ import {
   projectDocxLedgerParagraphs,
 } from '../packages/docx-core/src/index.ts';
 import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
-import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
+import {
+  listOverflowSafeProfiles,
+  OVERFLOW_SAFE_V1_PROFILE_CONTENT,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+  resolveOverflowSafeProfile,
+} from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -728,4 +733,222 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.match((await barrierReplay.json() as { error: string }).error, /^COMPOSITION_REFUSAL_REQUIRES_OPERATOR_RECONCILIATION$/);
   assert.equal(repository.getIssueComposition(barrierRecord.compositionId)?.lifecycleStatus, 'reconciliation-required');
   assert.equal((await jobs.get(barrierRecord.jobId))?.state, 'reconciliation-required');
+});
+
+test('GET /api/composition-profiles exposes frozen curated presets and supports non-zero-gutter composition while rejecting tampered hashes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-curated-presets-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Curated Preset Project', publicationTitle: 'Dergi' });
+  const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 1 });
+  const importedIdml = await repository.ingestBuffer(project.projectId, 'layout.idml', pair.baseIdmlBuffer, false);
+  const importedDocx = await repository.ingestBuffer(project.projectId, 'feature.docx', pair.docxBuffer, false);
+  assert.ok(importedIdml.idmlReport && importedDocx.article);
+  const story = importedIdml.idmlReport.stories.find((item) => item.isActive && item.editSafety === 'safe-editable');
+  assert.ok(story);
+  const paragraphStyleId = importedIdml.idmlReport.styles.find((item) => item.kind === 'paragraph')?.styleId;
+  assert.ok(paragraphStyleId);
+
+  const jobs = new NativeJobStore(path.join(root, 'jobs'));
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore: new LocalArtifactStore(path.join(root, 'artifacts')),
+    jobStore: jobs,
+    approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json')),
+    claimJournal: new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+      approvalStorePath: path.join(dataRoot, 'approval-records-v1.json'),
+    }),
+    executionAuthorityRoot: await initializeAuthority(root),
+    pairingSecret: PAIRING_SECRET,
+    approvalHmacKey: APPROVAL_KEY,
+  });
+  const target = await listen(app);
+  t.after(() => new Promise<void>((resolve) => target.server.close(() => resolve())));
+
+  const catalogRes = await fetch(`${target.baseUrl}/api/composition-profiles`);
+  assert.equal(catalogRes.status, 200);
+  const catalogBody = await catalogRes.json() as {
+    producer: string;
+    nativeLayoutVerified: boolean;
+    overset: string;
+    outputClassification: string;
+    constraints: { singleArticleOnly: boolean; singleActiveSourceFrameOnly: boolean; paragraphOnlyDocx: boolean };
+    profiles: Array<{
+      profileRef: { profileId: string; profileVersion: number; profileContentSha256: string };
+      typography: { fontSizePt: number; leadingPt: number };
+      geometry: { columnGutterPt: number; targetPageBudget: number };
+      nativeLayoutVerified: boolean;
+      overset: string;
+      outputClassification: string;
+    }>;
+  };
+  assert.equal(catalogBody.producer, 'overflow-safe-v1');
+  assert.equal(catalogBody.nativeLayoutVerified, false);
+  assert.equal(catalogBody.overset, 'not-measured');
+  assert.equal(catalogBody.outputClassification, 'approximate-structural-idml');
+  assert.deepEqual(catalogBody.constraints, {
+    singleArticleOnly: true,
+    singleActiveSourceFrameOnly: true,
+    paragraphOnlyDocx: true,
+  });
+  assert.ok(catalogBody.profiles.length >= 2);
+  const legacyProfile = catalogBody.profiles.find((entry) => entry.profileRef.profileId === 'overflow-safe-v1');
+  assert.deepEqual(legacyProfile?.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
+  const magazinePreset = catalogBody.profiles.find(
+    (entry) => entry.profileRef.profileId === 'overflow-safe-magazine-9pt-v1',
+  );
+  assert.ok(magazinePreset, 'expected curated 9pt/12pt non-zero-gutter preset in catalog');
+  assert.equal(magazinePreset.typography.fontSizePt, 9);
+  assert.equal(magazinePreset.typography.leadingPt, 12);
+  assert.equal(magazinePreset.geometry.columnGutterPt, 12);
+  assert.equal(magazinePreset.nativeLayoutVerified, false);
+  assert.equal(magazinePreset.overset, 'not-measured');
+  assert.equal(magazinePreset.outputClassification, 'approximate-structural-idml');
+
+  // Verify every catalog entry is frozen and resolves to its exact SHA-256 content
+  for (const entry of listOverflowSafeProfiles()) {
+    assert.ok(Object.isFrozen(entry));
+    assert.ok(Object.isFrozen(entry.profileRef));
+    const resolved = resolveOverflowSafeProfile(entry.profileRef);
+    assert.ok(Object.isFrozen(resolved));
+    assert.ok(Object.isFrozen(resolved.typography));
+    assert.ok(Object.isFrozen(resolved.geometry));
+    assert.equal(await sha256Utf8NfcJson(resolved), entry.profileRef.profileContentSha256);
+  }
+
+  // POST /api/issue-plans rejects tampered preset hash with COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED
+  const tamperedRef = { ...magazinePreset.profileRef, profileContentSha256: 'f'.repeat(64) };
+  const badCreatePlanRes = await fetch(`${target.baseUrl}/api/issue-plans`, {
+    method: 'POST',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      projectId: project.projectId,
+      issueTitle: 'Tampered Plan',
+      issueNumber: '99',
+      targetPageBudget: 8,
+      compositionProfileRef: tamperedRef,
+      articles: [],
+    }),
+  });
+  assert.equal(badCreatePlanRes.status, 422);
+  const badCreatePlanBody = await badCreatePlanRes.json() as { error: string; refusalCode: string };
+  assert.equal(badCreatePlanBody.error, 'INVALID_COMPOSITION_PROFILE_REF');
+  assert.equal(badCreatePlanBody.refusalCode, 'COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+
+  // POST /api/issue-plans accepts curated non-zero-gutter preset
+  const registeredArchetypeId = repository.getProjectArchetypes(project.projectId)[0]?.archetypeId;
+  assert.ok(registeredArchetypeId, 'expected at least one derived archetype for imported IDML');
+  const planArticle = {
+    articleId: importedDocx.article.articleId,
+    position: 1,
+    sectionLabel: 'Dosya',
+    archetypeCandidates: [registeredArchetypeId],
+    estimatedPages: { min: 1, max: 4, source: 'heuristic-unmeasured' as const },
+    targetIssueFileId: importedIdml.file.fileId,
+    targetStoryId: story.storyId,
+    bindingStatus: 'confirmed' as const,
+    locked: false,
+    reviewRequired: false,
+  };
+  const createPlanRes = await fetch(`${target.baseUrl}/api/issue-plans`, {
+    method: 'POST',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      projectId: project.projectId,
+      issueTitle: 'Curated Preset Plan',
+      issueNumber: '12',
+      targetPageBudget: 8,
+      compositionProfileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+      articles: [planArticle],
+    }),
+  });
+  assert.equal(createPlanRes.status, 201, await createPlanRes.clone().text());
+  const { plan: createdPlan } = await createPlanRes.json() as { plan: { planId: string; version: number } };
+
+  // PATCH /api/issue-plans/:id rejects tampered hash and accepts curated 9pt/12pt/12pt-gutter preset
+  const badPatchRes = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(createdPlan.planId)}`, {
+    method: 'PATCH',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedVersion: createdPlan.version,
+      compositionProfileRef: tamperedRef,
+    }),
+  });
+  assert.equal(badPatchRes.status, 422);
+  assert.equal((await badPatchRes.json() as { refusalCode: string }).refusalCode, 'COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+
+  const patchRes = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(createdPlan.planId)}`, {
+    method: 'PATCH',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      expectedVersion: createdPlan.version,
+      compositionProfileRef: magazinePreset.profileRef,
+    }),
+  });
+  assert.equal(patchRes.status, 200, await patchRes.clone().text());
+  const { plan: patchedPlan } = await patchRes.json() as {
+    plan: { planId: string; version: number; compositionProfileRef: typeof magazinePreset.profileRef };
+  };
+  assert.deepEqual(patchedPlan.compositionProfileRef, magazinePreset.profileRef);
+
+  // Execute single-article overflow-safe composition using the curated non-zero-gutter preset
+  const compiled = await compileDocxFidelity(pair.docxBuffer, {
+    articleId: importedDocx.article.articleId,
+    sourceFileId: importedDocx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const unsignedRequest = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: importedIdml.file.fileId,
+    idmlSourceSha256: importedIdml.file.sha256,
+    planId: patchedPlan.planId,
+    planVersion: patchedPlan.version,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: magazinePreset.profileRef,
+    articles: [{
+      articleId: importedDocx.article.articleId,
+      docxFileId: importedDocx.file.fileId,
+      docxSha256: importedDocx.file.sha256,
+      targetStoryId: story.storyId,
+      lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+      roleStyleMappings: [...new Set(importedDocx.article.segments.map((segment) => segment.role))].map((role) => ({
+        role,
+        paragraphStyleId,
+      })),
+      blocks: importedDocx.article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'curated-preset-9pt-12pt-gutter-001',
+  };
+  const signedRequest = {
+    ...unsignedRequest,
+    proposalDigest: await digestIssueCompositionProposal(unsignedRequest),
+  };
+  const composeRes = await fetch(`${target.baseUrl}/api/issue-plans/${encodeURIComponent(patchedPlan.planId)}/compose-idml`, {
+    method: 'POST',
+    headers: { Origin: target.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify(signedRequest),
+  });
+  assert.equal(composeRes.status, 201, await composeRes.clone().text());
+  const composedBody = await composeRes.json() as {
+    composition: {
+      producer: string;
+      producerBinding: { profileRef: typeof magazinePreset.profileRef; totalFramesUsed: number; totalPagesUsed: number };
+      warnings: string[];
+    };
+  };
+  assert.equal(composedBody.composition.producer, 'overflow-safe-v1');
+  assert.deepEqual(composedBody.composition.producerBinding.profileRef, magazinePreset.profileRef);
+  assert.ok(composedBody.composition.producerBinding.totalFramesUsed >= 1);
+  assert.ok(
+    composedBody.composition.warnings.some((warning) => warning.includes('native layout and overset were not measured')),
+  );
 });

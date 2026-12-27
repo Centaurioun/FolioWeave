@@ -67,7 +67,12 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
-import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import {
+  CompositionRefusalError,
+  composeOverflowSafeV1,
+  listOverflowSafeProfiles,
+  resolveOverflowSafeProfile,
+} from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -1645,6 +1650,23 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       job,
       idmlDownloadUrl: `/api/artifacts/${encodeURIComponent(record.derivativeArtifactId)}/download`,
       qcDownloadUrl: `/api/artifacts/${encodeURIComponent(record.qcArtifactId)}/download`,
+    });
+  });
+
+  // 9d. GET /api/composition-profiles (read-only immutable server-owned overflow preset catalog)
+  app.get('/api/composition-profiles', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      producer: 'overflow-safe-v1',
+      nativeLayoutVerified: false,
+      overset: 'not-measured',
+      outputClassification: 'approximate-structural-idml',
+      constraints: {
+        singleArticleOnly: true,
+        singleActiveSourceFrameOnly: true,
+        paragraphOnlyDocx: true,
+      },
+      profiles: listOverflowSafeProfiles(),
     });
   });
 

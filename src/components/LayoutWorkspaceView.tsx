@@ -10,6 +10,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  CompositionProfileRef,
   EditOperation,
   IdmlInspectionReport,
   IdmlValidationFinding,
@@ -20,7 +21,7 @@ import {
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
-import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
+import { EditableIssueComposerPanel, type OverflowComposerHandoff } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
@@ -287,6 +288,11 @@ interface LayoutWorkspaceViewProps {
   plan?: VersionedIssuePlan;
   issueCompositions?: IssueCompositionRecord[];
   onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
+  onBindCompositionProfile?: (
+    planId: string,
+    expectedVersion: number,
+    profileRef: CompositionProfileRef | null,
+  ) => Promise<VersionedIssuePlan | void>;
   workspaceSelection?: DesignerWorkspaceSelection | null;
   onWorkspaceSelectionChange?: (selection: DesignerWorkspaceSelection | null) => void;
 }
@@ -307,6 +313,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   plan,
   issueCompositions = [],
   onComposeIssue,
+  onBindCompositionProfile,
   workspaceSelection,
   onWorkspaceSelectionChange,
 }) => {
@@ -329,6 +336,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     record: IssueCompositionRecord;
   } | null>(null);
   const [selectedCompositionId, setSelectedCompositionId] = useState('');
+  const [overflowHandoff, setOverflowHandoff] = useState<OverflowComposerHandoff | null>(null);
+  const composerSectionRef = useRef<HTMLElement | null>(null);
 
   // Semantic EditOperation tester state
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
@@ -525,6 +534,15 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     setSelectedFrameId(null);
     setSelectedSpreadIndex(0);
   }, [onSelectIdmlFile]);
+
+  const handleOpenOverflowComposer = useCallback((handoff: { articleId: string; storyId: string }) => {
+    setOverflowHandoff({
+      articleId: handoff.articleId,
+      storyId: handoff.storyId,
+      nonce: Date.now(),
+    });
+    composerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
 
   const completedCompositions = [...issueCompositions]
     .filter(isCompletedIssueCompositionRecord)
@@ -855,6 +873,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}
+                  onOpenOverflowComposer={onComposeIssue && plan ? handleOpenOverflowComposer : undefined}
                 />
               )}
 
@@ -945,7 +964,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           )}
         </div>
       </div>
-      {activeReport && onComposeIssue && plan && <section className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
+      {activeReport && onComposeIssue && plan && <section ref={composerSectionRef} className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
         {completedCompositions.length > 0 && <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
           <label htmlFor="reopen-composition" className="text-xs font-semibold text-[#57534E]">Tamamlanmış yapısal sayıyı yeniden aç</label>
           <select id="reopen-composition" className="w-full min-w-0 max-w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
@@ -960,10 +979,13 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           onSourceIdmlFileIdChange={handleComposerSourceIdmlChange}
           articles={nonSampleArticles}
           activeStories={activeReport.stories}
+          textFrames={activeReport.textFrames}
           styles={activeReport.styles}
           confirmed={composerConfirmed}
           onConfirmationChange={setComposerConfirmed}
           onCompose={handleCompose}
+          onBindCompositionProfile={onBindCompositionProfile}
+          overflowHandoff={overflowHandoff}
           status={composerStatus === 'idle' && shownComposition ? 'success' : composerStatus}
           statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki tamamlanmış kayıt: ${shownComposition.compositionId} · ${shownCompositionArticleCount} makale` : undefined)}
           structuralDownloadUrl={shownComposition?.derivativeArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}

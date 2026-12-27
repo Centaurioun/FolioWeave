@@ -3,6 +3,7 @@ import {
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
+  CompositionProfileRef,
   DesignEra,
   DesignProfile,
   EditOperation,
@@ -216,6 +217,52 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
+export interface CompositionProfileCatalogItem {
+  profileRef: CompositionProfileRef;
+  label: string;
+  description: string;
+  isLegacyDefault: boolean;
+  policyVersion: string;
+  implementationId: string;
+  typography: {
+    fontSizePt: number;
+    leadingPt: number;
+    paragraphSpaceAfterPt: number;
+    avgCharWidthRatio: number;
+    marginsPt: {
+      top: number;
+      right: number;
+      bottom: number;
+      left: number;
+    };
+  };
+  geometry: {
+    continuationPage: string;
+    allowFrameExpansion: false;
+    allowPageExpansion: true;
+    maxContinuationFrames: 0;
+    maxContinuationPages: number;
+    targetPageBudget: number;
+    columnGutterPt: number;
+  };
+  nativeLayoutVerified: false;
+  overset: 'not-measured';
+  outputClassification: 'approximate-structural-idml';
+}
+
+export interface CompositionProfilesResponse {
+  producer: 'overflow-safe-v1';
+  nativeLayoutVerified: false;
+  overset: 'not-measured';
+  outputClassification: 'approximate-structural-idml';
+  constraints: {
+    singleArticleOnly: true;
+    singleActiveSourceFrameOnly: true;
+    paragraphOnlyDocx: true;
+  };
+  profiles: CompositionProfileCatalogItem[];
+}
+
 export interface IssuePlanOptimizePreviewPayload {
   planId?: string;
   expectedVersion?: number;
@@ -384,6 +431,12 @@ export const api = {
     );
   },
 
+  listCompositionProfiles(signal?: AbortSignal): Promise<CompositionProfilesResponse> {
+    return apiFetch('/api/composition-profiles', { cache: 'no-store', signal }).then((r) =>
+      handleJson<CompositionProfilesResponse>(r)
+    );
+  },
+
   previewIssuePlanOptimization(
     projectId: string,
     payload: IssuePlanOptimizePreviewPayload
@@ -406,6 +459,7 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      compositionProfileRef?: CompositionProfileRef | null;
       reviewedTransition?: ReviewedSectionTransition;
     }
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {

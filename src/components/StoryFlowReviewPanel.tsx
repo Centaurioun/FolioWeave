@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
 import { api, StoryFlowAnalysisResponse, StoryFlowContinuationResponse } from '../lib/api.ts';
+import { articleHasNonParagraphDocxContent } from './composerModel.ts';
 
 interface StoryFlowReviewPanelProps {
   projectId: string;
@@ -9,6 +10,7 @@ interface StoryFlowReviewPanelProps {
   sourceFile?: UploadedFileRecord;
   report?: IdmlInspectionReport;
   storyId?: string;
+  onOpenOverflowComposer?: (handoff: { articleId: string; storyId: string }) => void;
 }
 
 type PanelStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -115,6 +117,7 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
   sourceFile,
   report,
   storyId,
+  onOpenOverflowComposer,
 }) => {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [analysisStatus, setAnalysisStatus] = useState<PanelStatus>('idle');
@@ -203,6 +206,36 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
     currentAnalysis.articleId === article?.articleId && currentAnalysis.articleSha256 === article?.sourceSha256
   );
   const graphVerified = currentAnalysis?.analysis.status === 'verified-structural-chain';
+  const singleFrameSource = Boolean(
+    currentAnalysis &&
+      currentAnalysis.analysis.orderedFrameIds.length === 1 &&
+      currentAnalysis.analysis.pageIds.length === 1
+  );
+  const articleDocxCheck = article ? articleHasNonParagraphDocxContent(article) : { blocked: true, reasons: [] };
+  const isNonSampleWorkspace = Boolean(
+    plan && article && sourceFile && !plan.isSampleData && !article.isSampleData && !sourceFile.isSampleData
+  );
+  const overflowHandoffEligible = Boolean(
+    onOpenOverflowComposer &&
+      bindingMatches &&
+      graphVerified &&
+      singleFrameSource &&
+      !articleDocxCheck.blocked &&
+      isNonSampleWorkspace &&
+      article &&
+      storyId
+  );
+  const overflowHandoffReason = !isNonSampleWorkspace
+    ? 'Taşma korumalı oluşturma yalnızca gerçek (örnek olmayan) projelerde kullanılabilir.'
+    : !bindingMatches
+    ? 'Taşma korumalı oluşturucu için makale–Story bağlantısı onaylı olmalıdır.'
+    : !graphVerified
+    ? 'Story zinciri yapısal olarak doğrulanamadı.'
+    : !singleFrameSource
+    ? `Story ${currentAnalysis?.targetStoryId ?? ''} zaten ${currentAnalysis?.analysis.orderedFrameIds.length ?? 0} çerçeveye yayılıyor (yalnızca tek çerçeveli kaynak öykü desteklenir; existing-story-v1 kullanın).`
+    : articleDocxCheck.blocked
+    ? `${articleDocxCheck.reasons.join(' ')} Yalnızca paragraf içeren DOCX makaleleri taşma korumalı akışa aktarılabilir.`
+    : null;
 
   const handlePlanContinuation = () => {
     if (!currentAnalysis || !plan || !article || !sourceFile || !storyId || !bindingMatches || !graphVerified) return;
@@ -286,9 +319,26 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={handlePlanContinuation} disabled={!bindingMatches || !graphVerified || planningStatus === 'loading'} className="rounded bg-[#9A3412] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">Devam önerilerini hesapla</button>
+            {onOpenOverflowComposer && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (overflowHandoffEligible && article && storyId) {
+                    onOpenOverflowComposer({ articleId: article.articleId, storyId });
+                  }
+                }}
+                disabled={!overflowHandoffEligible}
+                className="rounded border border-[#1C1917] bg-white px-3 py-1.5 text-xs font-medium text-[#1C1917] hover:bg-[#F3EFE6] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Taşma korumalı oluşturucuda aç
+              </button>
+            )}
             {planningStatus === 'loading' && <span role="status" className="text-xs text-[#57534E]">Güncel plan ve bütçe yeniden denetleniyor…</span>}
             <span className="text-[11px] text-[#57534E]">Bu işlem onay vermez ve InDesign’da değişiklik yapmaz.</span>
           </div>
+          {onOpenOverflowComposer && overflowHandoffReason && (
+            <p className="text-[11px] text-[#92400E]">{overflowHandoffReason}</p>
+          )}
 
           {planningError && <p role="alert" className="text-xs text-[#991B1B]">{planningError}</p>}
           {currentContinuation && (

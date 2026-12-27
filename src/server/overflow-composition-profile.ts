@@ -36,6 +36,116 @@ export { CompositionRefusalError };
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');
 
+export interface OverflowSafeProfileContent {
+  readonly profileId: string;
+  readonly profileVersion: number;
+  readonly policyVersion: 'folioweave-overflow-policy-v1';
+  readonly implementationId: 'story-flow-solver-v1+idml-multi-frame-composer-v1';
+  readonly typography: Readonly<
+    typeof DEFAULT_TURKISH_TYPOGRAPHY_LOCK & {
+      readonly insetPt: Readonly<typeof DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt>;
+      readonly fontSizePt: number;
+      readonly leadingPt: number;
+      readonly marginsPt: Readonly<{
+        readonly top: number;
+        readonly right: number;
+        readonly bottom: number;
+        readonly left: number;
+      }>;
+      readonly paragraphSpaceAfterPt: number;
+      readonly avgCharWidthRatio: number;
+    }
+  >;
+  readonly geometry: Readonly<{
+    readonly continuationPage: 'match-inspected-initial-page-v1';
+    readonly allowFrameExpansion: false;
+    readonly allowPageExpansion: true;
+    readonly maxContinuationFrames: 0;
+    readonly maxContinuationPages: number;
+    readonly targetPageBudget: number;
+    readonly columnGutterPt: number;
+  }>;
+}
+
+export interface OverflowSafeProfileCatalogEntry {
+  readonly profileRef: CompositionProfileRef;
+  readonly label: string;
+  readonly description: string;
+  readonly isLegacyDefault: boolean;
+  readonly policyVersion: OverflowSafeProfileContent['policyVersion'];
+  readonly implementationId: OverflowSafeProfileContent['implementationId'];
+  readonly typography: {
+    readonly fontSizePt: number;
+    readonly leadingPt: number;
+    readonly paragraphSpaceAfterPt: number;
+    readonly avgCharWidthRatio: number;
+    readonly marginsPt: {
+      readonly top: number;
+      readonly right: number;
+      readonly bottom: number;
+      readonly left: number;
+    };
+  };
+  readonly geometry: {
+    readonly continuationPage: OverflowSafeProfileContent['geometry']['continuationPage'];
+    readonly allowFrameExpansion: false;
+    readonly allowPageExpansion: true;
+    readonly maxContinuationFrames: 0;
+    readonly maxContinuationPages: number;
+    readonly targetPageBudget: number;
+    readonly columnGutterPt: number;
+  };
+  readonly nativeLayoutVerified: false;
+  readonly overset: 'not-measured';
+  readonly outputClassification: 'approximate-structural-idml';
+}
+
+function freezeOverflowSafeProfileContent(input: {
+  profileId: string;
+  profileVersion: number;
+  fontSizePt: number;
+  leadingPt: number;
+  marginsPt: { top: number; right: number; bottom: number; left: number };
+  paragraphSpaceAfterPt: number;
+  avgCharWidthRatio: number;
+  maxContinuationPages: number;
+  targetPageBudget: number;
+  columnGutterPt: number;
+}): OverflowSafeProfileContent {
+  return Object.freeze({
+    profileId: input.profileId,
+    profileVersion: input.profileVersion,
+    policyVersion: 'folioweave-overflow-policy-v1',
+    implementationId: 'story-flow-solver-v1+idml-multi-frame-composer-v1',
+    typography: Object.freeze({
+      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
+      fontSizePt: input.fontSizePt,
+      leadingPt: input.leadingPt,
+      marginsPt: Object.freeze({ ...input.marginsPt }),
+      paragraphSpaceAfterPt: input.paragraphSpaceAfterPt,
+      avgCharWidthRatio: input.avgCharWidthRatio,
+    }),
+    geometry: Object.freeze({
+      continuationPage: 'match-inspected-initial-page-v1',
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: input.maxContinuationPages,
+      targetPageBudget: input.targetPageBudget,
+      columnGutterPt: input.columnGutterPt,
+    }),
+  });
+}
+
+function createProfileRef(content: OverflowSafeProfileContent): CompositionProfileRef {
+  return Object.freeze({
+    profileId: content.profileId,
+    profileVersion: content.profileVersion,
+    profileContentSha256: sha256(canonicalizeIssueCompositionProposal(content)),
+  });
+}
+
 /** Complete server-owned policy: no client geometry or typography values are accepted. */
 export const OVERFLOW_SAFE_V1_PROFILE_CONTENT = Object.freeze({
   profileId: 'overflow-safe-v1',
@@ -62,19 +172,148 @@ export const OVERFLOW_SAFE_V1_PROFILE_CONTENT = Object.freeze({
   }),
 } as const);
 
-export const OVERFLOW_SAFE_V1_PROFILE_REF: CompositionProfileRef = Object.freeze({
-  profileId: OVERFLOW_SAFE_V1_PROFILE_CONTENT.profileId,
-  profileVersion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.profileVersion,
-  profileContentSha256: sha256(canonicalizeIssueCompositionProposal(OVERFLOW_SAFE_V1_PROFILE_CONTENT)),
-});
+export const OVERFLOW_SAFE_V1_PROFILE_REF: CompositionProfileRef = createProfileRef(OVERFLOW_SAFE_V1_PROFILE_CONTENT);
 
-export function resolveOverflowSafeProfile(reference: CompositionProfileRef): typeof OVERFLOW_SAFE_V1_PROFILE_CONTENT {
-  if (reference.profileId !== OVERFLOW_SAFE_V1_PROFILE_REF.profileId ||
-      reference.profileVersion !== OVERFLOW_SAFE_V1_PROFILE_REF.profileVersion ||
-      reference.profileContentSha256 !== OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256) {
+interface InternalOverflowProfileRecord {
+  readonly content: OverflowSafeProfileContent;
+  readonly catalogEntry: OverflowSafeProfileCatalogEntry;
+}
+
+function buildCatalogRecord(input: {
+  content: OverflowSafeProfileContent;
+  profileRef?: CompositionProfileRef;
+  label: string;
+  description: string;
+  isLegacyDefault: boolean;
+}): InternalOverflowProfileRecord {
+  const profileRef = input.profileRef ?? createProfileRef(input.content);
+  const catalogEntry: OverflowSafeProfileCatalogEntry = Object.freeze({
+    profileRef,
+    label: input.label,
+    description: input.description,
+    isLegacyDefault: input.isLegacyDefault,
+    policyVersion: input.content.policyVersion,
+    implementationId: input.content.implementationId,
+    typography: Object.freeze({
+      fontSizePt: input.content.typography.fontSizePt,
+      leadingPt: input.content.typography.leadingPt,
+      paragraphSpaceAfterPt: input.content.typography.paragraphSpaceAfterPt,
+      avgCharWidthRatio: input.content.typography.avgCharWidthRatio,
+      marginsPt: Object.freeze({ ...input.content.typography.marginsPt }),
+    }),
+    geometry: Object.freeze({ ...input.content.geometry }),
+    nativeLayoutVerified: false,
+    overset: 'not-measured',
+    outputClassification: 'approximate-structural-idml',
+  });
+  return Object.freeze({ content: input.content, catalogEntry });
+}
+
+const CURATED_OVERFLOW_PROFILE_RECORDS: readonly InternalOverflowProfileRecord[] = Object.freeze([
+  buildCatalogRecord({
+    content: OVERFLOW_SAFE_V1_PROFILE_CONTENT,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    label: 'Standart 10pt / 14pt (0pt sütun boşluğu · varsayılan)',
+    description: 'Geriye dönük uyumlu temel taşma profili: 10pt gövde, 14pt satır aralığı, 56pt kenar boşluğu, en fazla 6 sayfa.',
+    isLegacyDefault: true,
+  }),
+  buildCatalogRecord({
+    content: freezeOverflowSafeProfileContent({
+      profileId: 'overflow-safe-magazine-9pt-v1',
+      profileVersion: 1,
+      fontSizePt: 9,
+      leadingPt: 12,
+      marginsPt: { top: 48, right: 48, bottom: 48, left: 48 },
+      paragraphSpaceAfterPt: 5,
+      avgCharWidthRatio: 0.56,
+      maxContinuationPages: 6,
+      targetPageBudget: 8,
+      columnGutterPt: 12,
+    }),
+    label: 'Dergi 2 Sütun 9pt / 12pt (12pt sütun boşluğu)',
+    description: 'Uzun dergi yazıları için dengeli iki sütun düzeni: 9pt gövde, 12pt satır aralığı, 12pt sütun boşluğu, en fazla 8 sayfa.',
+    isLegacyDefault: false,
+  }),
+  buildCatalogRecord({
+    content: freezeOverflowSafeProfileContent({
+      profileId: 'overflow-safe-feature-10pt-v1',
+      profileVersion: 1,
+      fontSizePt: 10,
+      leadingPt: 13.5,
+      marginsPt: { top: 52, right: 52, bottom: 52, left: 52 },
+      paragraphSpaceAfterPt: 6,
+      avgCharWidthRatio: 0.56,
+      maxContinuationPages: 8,
+      targetPageBudget: 10,
+      columnGutterPt: 12,
+    }),
+    label: 'Dosya Yazısı 10pt / 13.5pt (12pt sütun boşluğu)',
+    description: 'Geniş kapsamlı dosya yazıları için 10pt gövde, 13.5pt satır aralığı, 12pt sütun boşluğu ve en fazla 10 sayfa bütçesi.',
+    isLegacyDefault: false,
+  }),
+  buildCatalogRecord({
+    content: freezeOverflowSafeProfileContent({
+      profileId: 'overflow-safe-compact-8_5pt-v1',
+      profileVersion: 1,
+      fontSizePt: 8.5,
+      leadingPt: 11.5,
+      marginsPt: { top: 44, right: 44, bottom: 44, left: 44 },
+      paragraphSpaceAfterPt: 4,
+      avgCharWidthRatio: 0.56,
+      maxContinuationPages: 6,
+      targetPageBudget: 8,
+      columnGutterPt: 10,
+    }),
+    label: 'Sıkı Bülten 8.5pt / 11.5pt (10pt sütun boşluğu)',
+    description: 'Yoğun metin ve inceleme sayfaları için 8.5pt gövde, 11.5pt satır aralığı, 10pt sütun boşluğu, en fazla 8 sayfa.',
+    isLegacyDefault: false,
+  }),
+  buildCatalogRecord({
+    content: freezeOverflowSafeProfileContent({
+      profileId: 'overflow-safe-editorial-11pt-v1',
+      profileVersion: 1,
+      fontSizePt: 11,
+      leadingPt: 15,
+      marginsPt: { top: 60, right: 60, bottom: 60, left: 60 },
+      paragraphSpaceAfterPt: 7,
+      avgCharWidthRatio: 0.56,
+      maxContinuationPages: 6,
+      targetPageBudget: 8,
+      columnGutterPt: 14,
+    }),
+    label: 'Geniş Editoryal 11pt / 15pt (14pt sütun boşluğu)',
+    description: 'Ferah editoryal makaleler için 11pt gövde, 15pt satır aralığı, 14pt sütun boşluğu ve 60pt kenar boşluğu.',
+    isLegacyDefault: false,
+  }),
+]);
+
+export const OVERFLOW_SAFE_PROFILE_CATALOG: readonly OverflowSafeProfileCatalogEntry[] = Object.freeze(
+  CURATED_OVERFLOW_PROFILE_RECORDS.map((record) => record.catalogEntry),
+);
+
+const OVERFLOW_SAFE_PROFILE_BY_KEY = new Map<string, InternalOverflowProfileRecord>(
+  CURATED_OVERFLOW_PROFILE_RECORDS.map((record) => [
+    `${record.catalogEntry.profileRef.profileId}@${record.catalogEntry.profileRef.profileVersion}`,
+    record,
+  ]),
+);
+
+export function listOverflowSafeProfiles(): readonly OverflowSafeProfileCatalogEntry[] {
+  return OVERFLOW_SAFE_PROFILE_CATALOG;
+}
+
+export function resolveOverflowSafeProfile(reference: CompositionProfileRef): OverflowSafeProfileContent {
+  const key = `${reference.profileId}@${reference.profileVersion}`;
+  const record = OVERFLOW_SAFE_PROFILE_BY_KEY.get(key);
+  if (
+    !record ||
+    reference.profileId !== record.catalogEntry.profileRef.profileId ||
+    reference.profileVersion !== record.catalogEntry.profileRef.profileVersion ||
+    reference.profileContentSha256 !== record.catalogEntry.profileRef.profileContentSha256
+  ) {
     throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
   }
-  return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
+  return record.content;
 }
 
 export function assertCompiledBlocksMatchProjection(

@@ -1799,3 +1799,163 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('overflow-safe UI exposes curated presets, preflight eligibility badges, plan binding, and Story Flow handoff', async ({ page }) => {
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projectName = `[Overflow Safe Presets E2E] ${Date.now()}`;
+  const createRes = await page.request.post('/api/projects', {
+    headers: apiHeaders,
+    data: { name: projectName, publicationTitle: 'Synthetic Overflow Review' },
+  });
+  expect(createRes.status()).toBe(201);
+  const { project } = await createRes.json();
+
+  const idmlBuffer = await buildSyntheticIdmlBuffer('three-active-stories');
+  const docx1 = await buildSyntheticDocxBuffer('plain-article');
+  const docx2 = await buildSyntheticDocxBuffer('plain-article');
+
+  const upload = async (name: string, buffer: Buffer) => {
+    const res = await page.request.post(`/api/projects/${encodeURIComponent(project.projectId)}/files`, {
+      headers: apiHeaders,
+      multipart: { file: { name, mimeType: 'application/octet-stream', buffer } },
+    });
+    expect(res.status(), await res.text()).toBe(201);
+    return res.json();
+  };
+
+  const { file: idmlFile, idmlReport } = await upload('overflow-layout.idml', idmlBuffer);
+  const { article: art1 } = await upload('overflow-article-1.docx', docx1);
+  const { article: art2 } = await upload('overflow-article-2.docx', docx2);
+
+  const editableStories = idmlReport.stories.filter(
+    (s: { isActive: boolean; editSafety: string }) => s.isActive && s.editSafety === 'safe-editable',
+  );
+  expect(editableStories.length).toBeGreaterThanOrEqual(2);
+  const paragraphStyleId = idmlReport.styles.find((s: { kind: string }) => s.kind === 'paragraph').styleId;
+
+  const snapRes = await page.request.get(`/api/projects/${encodeURIComponent(project.projectId)}`, {
+    headers: apiHeaders,
+  });
+  expect(snapRes.status()).toBe(200);
+  const snapshot = await snapRes.json();
+  const plan = snapshot.issuePlans[0];
+  const fallbackArchetype = snapshot.archetypes?.[0]?.archetypeId ?? 'synthetic-source-grounded';
+
+  const patchPlanRes = await page.request.patch(`/api/issue-plans/${encodeURIComponent(plan.planId)}`, {
+    headers: apiHeaders,
+    data: {
+      expectedVersion: plan.version,
+      articles: [
+        {
+          articleId: art1.articleId,
+          position: 1,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 1, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[0].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+        {
+          articleId: art2.articleId,
+          position: 2,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [fallbackArchetype],
+          estimatedPages: { min: 1, max: 4, source: 'heuristic-unmeasured' },
+          targetIssueFileId: idmlFile.fileId,
+          targetStoryId: editableStories[1].storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+      ],
+    },
+  });
+  expect(patchPlanRes.status(), await patchPlanRes.text()).toBe(200);
+
+  await page.goto('/');
+  await page.getByLabel(projectSelect).selectOption(project.projectId);
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+
+  const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composer).toBeVisible();
+
+  // 1. Multi-article mode + overflow-safe-v1 shows ineligible preflight badge & Turkish guidance
+  await composer.getByRole('radio', { name: /Taşma korumalı çoklu çerçeve/ }).check();
+  const overflowControls = composer.getByTestId('overflow-safe-controls');
+  await expect(overflowControls).toBeVisible();
+  await expect(overflowControls.locator('[data-eligibility-badge="single-article"]')).toHaveAttribute(
+    'data-eligibility-status',
+    'fail',
+  );
+  await expect(overflowControls).toContainText('Taşma korumalı ön ayar bu seçim için devre dışı');
+  await expect(overflowControls).toContainText('existing-story-v1');
+  await expect(composer.locator('#composer-overflow-profile')).toBeDisabled();
+
+  if (process.env.CAPTURE_OVERFLOW_SCREENSHOT) {
+    await composer.screenshot({ path: '/tmp/overflow-safe-ineligible.png' });
+  }
+
+  // 2. Switch to single-article mode: all 3 preflight badges pass
+  await composer.getByRole('radio', { name: 'Tek makale', exact: true }).check();
+  await expect(overflowControls.locator('[data-eligibility-badge="single-article"]')).toHaveAttribute(
+    'data-eligibility-status',
+    'pass',
+  );
+  await expect(overflowControls.locator('[data-eligibility-badge="single-frame"]')).toHaveAttribute(
+    'data-eligibility-status',
+    'pass',
+  );
+  await expect(overflowControls.locator('[data-eligibility-badge="paragraph-only"]')).toHaveAttribute(
+    'data-eligibility-status',
+    'pass',
+  );
+
+  // 3. Select curated 9pt/12pt 12pt-gutter preset and bind to plan via PATCH /api/issue-plans/:id
+  const presetSelect = composer.locator('#composer-overflow-profile');
+  await expect(presetSelect).toBeEnabled();
+  await presetSelect.selectOption('overflow-safe-magazine-9pt-v1');
+  await expect(overflowControls).toContainText('sütun boşluğu 12pt');
+  await expect(overflowControls).toContainText('nativeLayoutVerified: false');
+  await expect(overflowControls).toContainText('overset: not-measured');
+
+  const bindResponse = page.waitForResponse(
+    (response) => response.url().includes('/api/issue-plans/') && response.request().method() === 'PATCH',
+  );
+  await overflowControls.getByRole('button', { name: 'Seçili profili plana bağla' }).click();
+  expect((await bindResponse).status()).toBe(200);
+  await expect(overflowControls).toContainText('Profil sayı planına bağlı');
+
+  // 4. Map styles, confirm signed proposal digest, and run overflow-safe composition
+  const styleSelects = composer.locator(`select[id^="style-${art1.articleId}-"]`);
+  const styleCount = await styleSelects.count();
+  for (let i = 0; i < styleCount; i += 1) {
+    await styleSelects.nth(i).selectOption(paragraphStyleId);
+  }
+  await expect(composer).toContainText('1 / 1 hazır');
+
+  const confirmCheckbox = composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ });
+  await expect(confirmCheckbox).toBeEnabled();
+  await confirmCheckbox.check();
+  await expect(composer).toContainText('Onaylanan teklif SHA-256:');
+
+  if (process.env.CAPTURE_OVERFLOW_SCREENSHOT) {
+    await composer.screenshot({ path: '/tmp/overflow-safe-ready-bound.png' });
+  }
+
+  const composeBtn = composer.getByRole('button', { name: 'Tek makale taslağı oluştur' });
+  await expect(composeBtn).toBeEnabled();
+  await composeBtn.click();
+
+  await expect(composer.getByRole('status')).toContainText('Tek makale yapısal taslağı ve QC tamamlandı');
+  await expect(composer.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
+  await expect(composer.getByRole('link', { name: 'Tek QC raporunu indir' })).toBeVisible();
+
+  const axeAudit = await new AxeBuilder({ page })
+    .include('[aria-label="Düzenlenebilir sayı oluşturucu"]')
+    .analyze();
+  expect(axeAudit.violations).toEqual([]);
+});
+
+
