@@ -306,7 +306,7 @@ export function verifyIssuePlanGuards(
   }
 
   const { contract, canonicalSha256 } = buildLayoutConstraintContractForPlan(plan, repository);
-  let contractIntegrityVerified = true;
+  let contractIntegrityVerified = false;
   if (expectedLayoutConstraintSha256 !== undefined) {
     try {
       verifyLayoutConstraintContractIntegrity(contract, expectedLayoutConstraintSha256);

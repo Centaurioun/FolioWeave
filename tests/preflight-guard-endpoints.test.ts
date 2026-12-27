@@ -231,6 +231,7 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   assert.equal(verifyRes.headers.get('cache-control'), 'no-store');
   const verified = (await verifyRes.json()) as Record<string, any>;
   assert.equal(verified.proseUnchanged, true);
+  assert.equal(verified.contractIntegrityVerified, false);
   assert.equal(verified.nativeLayoutVerified, false);
   assert.equal(verified.nativeHyphenationVerified, false);
   assert.equal(verified.paginationGuard.valid, true);
@@ -240,6 +241,16 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
   assert.ok(verified.paginationGuard.warnings.some((w: string) => w.includes('TASMA_RISKI')));
   assert.match(verified.canonicalSha256, /^[a-f0-9]{64}$/);
   assert.equal(verified.layoutConstraintContract.nativeLayoutVerified, false);
+
+  // A matching caller-provided digest is the only path that verifies contract integrity.
+  const matchingHashRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ expectedLayoutConstraintSha256: verified.canonicalSha256 }),
+  });
+  assert.equal(matchingHashRes.status, 200);
+  const matchingHash = (await matchingHashRes.json()) as Record<string, any>;
+  assert.equal(matchingHash.contractIntegrityVerified, true);
 
   // Version mismatch -> 409
   const staleRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
@@ -256,6 +267,13 @@ test('POST /api/issue-plans/:id/verify-guards enforces loopback origin, returns 
     body: JSON.stringify({ expectedLayoutConstraintSha256: '0'.repeat(64) }),
   });
   assert.equal(tamperedHashRes.status, 422);
+
+  const malformedHashRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ expectedLayoutConstraintSha256: 'not-a-sha256-digest' }),
+  });
+  assert.equal(malformedHashRes.status, 422);
 
   // Prose loss in proposedProse -> 422
   const proseLossRes = await fetch(`${baseUrl}/api/issue-plans/plan-guard-verify/verify-guards`, {
