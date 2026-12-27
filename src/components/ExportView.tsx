@@ -5,7 +5,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
-import type { NativeJobSummary } from '../lib/api.ts';
+import { OperatorStatusAndDiagnosticsPanel } from './OperatorStatusAndDiagnosticsPanel.tsx';
+import type { HealthResponse, NativeJobSummary } from '../lib/api.ts';
 import type {
   IdmlInspectionReport,
   UploadedFileRecord,
@@ -92,6 +93,7 @@ export const ExportView: React.FC<{
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
+  health?: HealthResponse | null;
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
@@ -102,7 +104,7 @@ export const ExportView: React.FC<{
   }>;
   onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
   isBusy: boolean;
-}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, health = null, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     projectId: string;
     result: DurableInspectionResult;
@@ -381,6 +383,7 @@ export const ExportView: React.FC<{
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
             </button>
+            <OperatorStatusAndDiagnosticsPanel health={health} mode="compact" />
           </div>
         </div>
 

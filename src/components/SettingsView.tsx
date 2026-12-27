@@ -4,7 +4,9 @@ import {
   HardDrive,
   Server,
 } from 'lucide-react';
+import { OperatorStatusAndDiagnosticsPanel } from './OperatorStatusAndDiagnosticsPanel.tsx';
 import type { HealthResponse } from '../lib/api.ts';
+import { normalizeHealthDiagnostics } from '../lib/health-diagnostics.ts';
 
 // ---------------------------------------------------------------------------
 // 09. AYARLAR (SETTINGS, PRIVACY & MCP ARCHITECTURE) VIEW
@@ -13,6 +15,8 @@ import type { HealthResponse } from '../lib/api.ts';
 export const SettingsView: React.FC<{
   health: HealthResponse | null;
 }> = ({ health }) => {
+  const healthVm = normalizeHealthDiagnostics(health);
+
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
@@ -26,62 +30,78 @@ export const SettingsView: React.FC<{
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
         {/* Server-Side AI Provider Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <Server className="w-4 h-4 text-[#9A3412]" />
+            <Server className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Sunucu Taraflı Gemini Sağlayıcısı</span>
           </div>
           <div className="font-mono tabular-nums text-[#44403C] space-y-1">
             <div>
               Durum:{' '}
-              <strong className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#B45309]'}>
-                {health?.aiProvider.available
+              <strong
+                className={
+                  healthVm.aiStatus.isNeutral
+                    ? 'text-[#625C56]'
+                    : healthVm.aiStatus.available
+                    ? 'text-[#137A3B]'
+                    : 'text-[#B45309]'
+                }
+              >
+                {healthVm.aiStatus.isNeutral
+                  ? 'Sunucu Durumu Bekleniyor'
+                  : healthVm.aiStatus.available
                   ? 'AI Hazır (Server Key Mevcut)'
                   : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
               </strong>
             </div>
-            <div>Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}</div>
-            <div>Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}</div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}
+            </div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}
+            </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             {health?.aiProvider.notice ??
               'GEMINI_API_KEY yalnızca sunucu ortamında okunur; tarayıcıya asla gönderilmez ve uygulama açılışında otomatik model çağrısı yapılmaz.'}
           </p>
         </div>
 
         {/* Ephemeral Storage Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <HardDrive className="w-4 h-4 text-[#9A3412]" />
+            <HardDrive className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Yerel Kalıcı Saklama & Dağıtım Sınırı</span>
           </div>
           <div className="font-mono text-[#44403C] space-y-1">
-            <div>
-              Depolama Modu: <strong>{health?.storageMode ?? 'yerel-kalıcı'}</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Depolama Modu: <strong>{healthVm.storageModeLabel}</strong>
             </div>
-            <div>
-              Dağıtım Kapsamı: <strong>Özel Tek Kullanıcılı Geliştirme (Kimlik Doğrulama Yok)</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Dağıtım Kapsamı: <strong>{healthVm.deploymentScopeLabel}</strong>
             </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             Projeler, özgün kaynak baytları ve üretim çıktıları bu bilgisayarda SHA-256 doğrulamasıyla kalıcı tutulur. Depolama yerel kullanıcı hesabı kapsamındadır ve şifrelenmiş değildir; uygulama yalnızca loopback üzerinde çalışır.
           </p>
         </div>
 
-        {/* MCP v2 & External Control Agents */}
+        {/* Read-Only STDIO MCP Server Card */}
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <FileCode2 className="w-4 h-4 text-[#9A3412]" />
-            <span>Harici Ajan & MCP v2 Köprüsü (Faz E)</span>
+            <span>Harici Ajan &amp; Salt Okunur STDIO MCP Sunucusu</span>
           </div>
-          <div className="font-mono text-[#B45309] font-semibold">
-            Durum: Sözleşme Hazır · Sunucu Faz E&apos;de Etkinleşecek
+          <div className="font-mono text-[#1C1917] font-semibold">
+            Durum: Salt Okunur STDIO MCP Hazır · İsteğe Bağlı Yerel Başlatma
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Codex, Claude Code ve Antigravity ajanları Faz E&apos;de <code className="font-mono">@modelcontextprotocol/server</code> (v2) üzerinden web arayüzünün kullandığı aynı servisleri (<code className="font-mono">inspectIdmlBuffer</code>, <code className="font-mono">parseDocxBuffer</code>, <code className="font-mono">validateIssuePlanProposal</code>) çağıracaktır.
+            <code className="font-mono">@modelcontextprotocol/sdk</code> tabanlı isteğe bağlı salt okunur STDIO MCP sunucusu (<code className="font-mono">bun run mcp:stdio</code> / <code className="font-mono">bun run mcp:stdio:dev</code>, <code className="font-mono">src/server/mcp/stdio.ts</code>) yerel <code className="font-mono">FOLIOWEAVE_DATA_DIR</code> ön kontrolüyle <code className="font-mono">list_projects</code> ve <code className="font-mono">get_project_overview</code> araçlarını sunar; yazma metinlerini veya ikili kaynakları dışa açmaz ve yerel belge değişikliği yapmaz.
           </p>
         </div>
       </div>
+
+      <OperatorStatusAndDiagnosticsPanel health={health} mode="full" />
     </div>
   );
 };
