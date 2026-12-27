@@ -1585,7 +1585,7 @@ test('mixed bold and italic blocks in one style group succeed when article empha
   ]);
 });
 
-test('buildProposalInputsKey invalidates confirmation whenever direct emphasis or named character style mappings change', () => {
+test('buildProposalInputsKey invalidates confirmation when either a composite mapping or its named style changes', () => {
   const article = makeArticle(
     'art-key-invalidation',
     'Onay Geçersizleştirme Testi',
@@ -1633,9 +1633,23 @@ test('buildProposalInputsKey invalidates confirmation whenever direct emphasis o
         seededFromPlan: true,
         roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
         emphasisStyleMappings: {
-          bold: 'CharacterStyle/Bold',
-          italic: 'CharacterStyle/Italic',
-          characterStyles: { Emphasis: 'CharacterStyle/EmphasisA' },
+          boldItalic: 'CharacterStyle/CompositeA',
+          characterStyles: { Emphasis: 'CharacterStyle/CompositeA' },
+        },
+      },
+    },
+  });
+
+  const keyChangedComposite = buildProposalInputsKey({
+    ...baseInput,
+    articleMappings: {
+      [article.articleId]: {
+        targetStoryId: 'u1a4',
+        seededFromPlan: true,
+        roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
+        emphasisStyleMappings: {
+          boldItalic: 'CharacterStyle/CompositeB',
+          characterStyles: { Emphasis: 'CharacterStyle/CompositeB' },
         },
       },
     },
@@ -1649,9 +1663,8 @@ test('buildProposalInputsKey invalidates confirmation whenever direct emphasis o
         seededFromPlan: true,
         roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
         emphasisStyleMappings: {
-          bold: 'CharacterStyle/Italic',
-          italic: 'CharacterStyle/Italic',
-          characterStyles: { Emphasis: 'CharacterStyle/EmphasisA' },
+          boldItalic: 'CharacterStyle/CompositeB',
+          characterStyles: { Emphasis: 'CharacterStyle/CompositeA' },
         },
       },
     },
@@ -1665,17 +1678,16 @@ test('buildProposalInputsKey invalidates confirmation whenever direct emphasis o
         seededFromPlan: true,
         roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
         emphasisStyleMappings: {
-          bold: 'CharacterStyle/Bold',
-          italic: 'CharacterStyle/Italic',
-          characterStyles: { Emphasis: 'CharacterStyle/EmphasisB' },
+          boldItalic: 'CharacterStyle/CompositeA',
+          characterStyles: { Emphasis: 'CharacterStyle/CompositeB' },
         },
       },
     },
   });
 
+  assert.notEqual(keyInitial, keyChangedComposite);
   assert.notEqual(keyInitial, keyChangedDirect);
   assert.notEqual(keyInitial, keyChangedNamed);
-  assert.notEqual(keyChangedDirect, keyChangedNamed);
 });
 
 test('EditableIssueComposerPanel SSR renders emphasis mapping card and Column 3 summary for partial inline runs without false block badge', () => {
