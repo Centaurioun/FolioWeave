@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
+import { OperatorStatusAndDiagnosticsPanel } from './OperatorStatusAndDiagnosticsPanel.tsx';
 import type { NativeJobSummary, ProjectDesignDnaSummaryDto } from '../lib/api.ts';
+import { normalizeHealthDiagnostics } from '../lib/health-diagnostics.ts';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
-  ExternalLink,
   FileCode2,
   HardDrive,
   Info,
@@ -1145,6 +1146,7 @@ export const ExportView: React.FC<{
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
+  health?: HealthResponse | null;
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
@@ -1155,7 +1157,7 @@ export const ExportView: React.FC<{
   }>;
   onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
   isBusy: boolean;
-}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, health = null, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     projectId: string;
     result: DurableInspectionResult;
@@ -1434,27 +1436,7 @@ export const ExportView: React.FC<{
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
             </button>
-            <div className="pt-2 border-t border-[#E7E2D8] space-y-1.5">
-              <p className="text-[11px] text-[#57534E]">
-                Operatör konsolları (yalnızca Stage 0 keşif ve yerel tarayıcı eşleştirme; yerel InDesign dizgisi ve belge değişikliği kapalıdır):
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <a
-                  href="/native-discovery"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-[#1C1917] bg-[#F3EFE6] hover:bg-[#E7E2D8] border border-[#D6CEBE] rounded transition-colors"
-                >
-                  <ExternalLink className="w-3 h-3 shrink-0" />
-                  <span>Stage 0 Yerel Keşif Konsolu</span>
-                </a>
-                <a
-                  href="/local-pairing"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-[#1C1917] bg-[#F3EFE6] hover:bg-[#E7E2D8] border border-[#D6CEBE] rounded transition-colors"
-                >
-                  <ExternalLink className="w-3 h-3 shrink-0" />
-                  <span>Yerel Tarayıcı Eşleştirme</span>
-                </a>
-              </div>
-            </div>
+            <OperatorStatusAndDiagnosticsPanel health={health} mode="compact" />
           </div>
         </div>
 
@@ -1517,9 +1499,7 @@ export const ExportView: React.FC<{
 export const SettingsView: React.FC<{
   health: HealthResponse | null;
 }> = ({ health }) => {
-  const jobDiagnostics = health?.jobRecoveryDiagnostics ?? [];
-  const claimDiagnostics = health?.approvalClaimDiagnostics ?? [];
-  const totalRecoveryDiagnostics = jobDiagnostics.length + claimDiagnostics.length;
+  const healthVm = normalizeHealthDiagnostics(health);
 
   return (
     <div className="space-y-8">
@@ -1542,15 +1522,21 @@ export const SettingsView: React.FC<{
           <div className="font-mono tabular-nums text-[#44403C] space-y-1">
             <div>
               Durum:{' '}
-              {health === null ? (
-                <strong className="text-[#625C56]">Sunucu sağlık verisi bekleniyor…</strong>
-              ) : (
-                <strong className={health.aiProvider.available ? 'text-[#137A3B]' : 'text-[#B45309]'}>
-                  {health.aiProvider.available
-                    ? 'AI Hazır (Server Key Mevcut)'
-                    : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
-                </strong>
-              )}
+              <strong
+                className={
+                  healthVm.aiStatus.isNeutral
+                    ? 'text-[#625C56]'
+                    : healthVm.aiStatus.available
+                    ? 'text-[#137A3B]'
+                    : 'text-[#B45309]'
+                }
+              >
+                {healthVm.aiStatus.isNeutral
+                  ? 'Sunucu Durumu Bekleniyor'
+                  : healthVm.aiStatus.available
+                  ? 'AI Hazır (Server Key Mevcut)'
+                  : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
+              </strong>
             </div>
             <div className="break-words [overflow-wrap:anywhere]">
               Model: {health?.aiProvider.configuredModel ?? 'Durum bekleniyor'}
@@ -1571,32 +1557,12 @@ export const SettingsView: React.FC<{
             <HardDrive className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Yerel Kalıcı Saklama &amp; Güvenlik Sınırı</span>
           </div>
-          <div className="font-mono text-[#44403C] space-y-1.5">
+          <div className="font-mono text-[#44403C] space-y-1">
             <div className="break-words [overflow-wrap:anywhere]">
-              Depolama Modu: <strong>{health?.storageMode ?? 'Sunucu durumu bekleniyor…'}</strong>
+              Depolama Modu: <strong>{healthVm.storageModeLabel}</strong>
             </div>
             <div className="break-words [overflow-wrap:anywhere]">
-              Dağıtım Kapsamı: <strong>{health?.deploymentScope ?? 'Sunucu durumu bekleniyor…'}</strong>
-            </div>
-            <div>
-              Yerel Eşleştirme:{' '}
-              {health === null ? (
-                <strong className="text-[#625C56]">Durum bekleniyor</strong>
-              ) : (
-                <strong className="text-[#1C1917]">
-                  {health.localPairingEnabled ? 'Etkin (Yapılandırılmış)' : 'Devre Dışı'}
-                </strong>
-              )}
-            </div>
-            <div>
-              Yerel Belge Değişikliği:{' '}
-              {health === null ? (
-                <strong className="text-[#625C56]">Durum bekleniyor</strong>
-              ) : (
-                <strong className={health.nativeMutationEnabled ? 'text-[#9A3412]' : 'text-[#B45309]'}>
-                  {health.nativeMutationEnabled ? 'Etkin' : 'Devre Dışı (Salt-okunur)'}
-                </strong>
-              )}
+              Dağıtım Kapsamı: <strong>{healthVm.deploymentScopeLabel}</strong>
             </div>
           </div>
           <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
@@ -1605,143 +1571,22 @@ export const SettingsView: React.FC<{
           </p>
         </div>
 
-        {/* Read-Only Local STDIO MCP Server Card */}
+        {/* Read-Only STDIO MCP Server Card */}
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <FileCode2 className="w-4 h-4 text-[#9A3412] shrink-0" />
-            <span>Yerel Salt-Okunur STDIO MCP Sunucusu</span>
+            <span>Harici Ajan &amp; Salt Okunur STDIO MCP Sunucusu</span>
           </div>
-          <div className="font-mono text-[#92400E] font-semibold break-words [overflow-wrap:anywhere]">
-            Durum: Yerel STDIO Çalıştırılabilir (Salt-okunur) · Yazma İşlemleri Devre Dışı
+          <div className="font-mono text-[#1C1917] font-semibold">
+            Durum: Salt Okunur STDIO MCP Hazır · İsteğe Bağlı Yerel Başlatma
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Salt-okunur STDIO MCP sunucusu (<code className="font-mono">npm run mcp:stdio</code> /{' '}
-            <code className="font-mono">npm run mcp:stdio:dev</code>,{' '}
-            <code className="font-mono">src/server/mcp/stdio.ts</code>) yerel ortamda{' '}
-            <code className="font-mono">list_projects</code> ve{' '}
-            <code className="font-mono">get_project_overview</code> araçlarıyla çalıştırılabilir. Yazma ve yerel belge değiştirme işlemleri devre dışı kalmaya devam eder.
+            <code className="font-mono">@modelcontextprotocol/sdk</code> tabanlı isteğe bağlı salt okunur STDIO MCP sunucusu (<code className="font-mono">bun run mcp:stdio</code> / <code className="font-mono">bun run mcp:stdio:dev</code>, <code className="font-mono">src/server/mcp/stdio.ts</code>) yerel <code className="font-mono">FOLIOWEAVE_DATA_DIR</code> ön kontrolüyle <code className="font-mono">list_projects</code> ve <code className="font-mono">get_project_overview</code> araçlarını sunar; yazma metinlerini veya ikili kaynakları dışa açmaz ve yerel belge değişikliği yapmaz.
           </p>
         </div>
       </div>
 
-      {/* Recovery Diagnostics & Operator Consoles */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
-        {/* Recovery Diagnostics Card */}
-        <section
-          aria-label="Kurtarma Tanıları"
-          className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-              {totalRecoveryDiagnostics > 0 ? (
-                <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0" />
-              ) : (
-                <Info className="w-4 h-4 text-[#625C56] shrink-0" />
-              )}
-              <span>Kurtarma Tanıları</span>
-            </div>
-            {health !== null && (
-              <span
-                className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border ${
-                  totalRecoveryDiagnostics > 0
-                    ? 'bg-[#FFFBEB] border-[#F59E0B] text-[#92400E]'
-                    : 'bg-[#F3EFE6] border-[#D6CEBE] text-[#57534E]'
-                }`}
-              >
-                {totalRecoveryDiagnostics > 0
-                  ? `${totalRecoveryDiagnostics} kurtarma uyarısı`
-                  : '0 uyarı'}
-              </span>
-            )}
-          </div>
-
-          {health === null ? (
-            <p className="text-[#625C56] leading-relaxed">
-              Sunucu sağlık verisi ve kurtarma tanıları bekleniyor…
-            </p>
-          ) : totalRecoveryDiagnostics === 0 ? (
-            <p className="text-[#57534E] leading-relaxed">
-              İş deposu (<code className="font-mono">jobRecoveryDiagnostics</code>) ve onay talebi günlüğü (
-              <code className="font-mono">approvalClaimDiagnostics</code>) için aktif kurtarma uyarısı bildirilmedi.
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {jobDiagnostics.length > 0 && (
-                <div className="space-y-1.5">
-                  <h2 className="font-mono font-semibold text-[#92400E]">
-                    İş Deposu Kurtarma Tanıları ({jobDiagnostics.length})
-                  </h2>
-                  <ul className="space-y-1.5 list-disc pl-4 text-[#44403C] font-mono">
-                    {jobDiagnostics.map((item, idx) => (
-                      <li key={`job-diag-${idx}`} className="break-words [overflow-wrap:anywhere]">
-                        {item}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {claimDiagnostics.length > 0 && (
-                <div className="space-y-1.5">
-                  <h2 className="font-mono font-semibold text-[#92400E]">
-                    Onay Talebi Günlüğü Tanıları ({claimDiagnostics.length})
-                  </h2>
-                  <ul className="space-y-1.5 list-disc pl-4 text-[#44403C] font-mono">
-                    {claimDiagnostics.map((item, idx) => (
-                      <li key={`claim-diag-${idx}`} className="break-words [overflow-wrap:anywhere]">
-                        {item}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Operator Consoles Card */}
-        <section
-          aria-label="Operatör Konsolları"
-          className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0"
-        >
-          <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <ShieldAlert className="w-4 h-4 text-[#9A3412] shrink-0" />
-            <span>Operatör Konsolları</span>
-          </div>
-          <p className="text-[#57534E] leading-relaxed">
-            Yerel tarayıcı eşleştirme ve Stage 0 salt-okunur yerel keşif oturumlarını yönetmek için aşağıdaki operatör rotalarını açabilirsiniz. Yerel Adobe InDesign belge değişikliği bu sürümde devre dışıdır.
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-            <a
-              href="/local-pairing"
-              className="flex flex-col gap-1 p-3 bg-white border border-[#D6CEBE] hover:border-[#9A3412] rounded transition-colors"
-            >
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[#1C1917]">
-                <ExternalLink className="w-3.5 h-3.5 text-[#9A3412] shrink-0" />
-                <span>Yerel Eşleştirme Konsolu</span>
-              </span>
-              <span className="font-mono text-[11px] text-[#625C56]">/local-pairing</span>
-              <span className="text-[11px] text-[#57534E]">
-                Bu iş istasyonunda tarayıcı oturumu eşleştirme (yerel InDesign değişikliği kapalıdır).
-              </span>
-            </a>
-
-            <a
-              href="/native-discovery"
-              className="flex flex-col gap-1 p-3 bg-white border border-[#D6CEBE] hover:border-[#9A3412] rounded transition-colors"
-            >
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[#1C1917]">
-                <ExternalLink className="w-3.5 h-3.5 text-[#9A3412] shrink-0" />
-                <span>Stage 0 Yerel Keşif Konsolu</span>
-              </span>
-              <span className="font-mono text-[11px] text-[#625C56]">/native-discovery</span>
-              <span className="text-[11px] text-[#57534E]">
-                Salt-okunur Stage 0 keşif oturumları (yerel InDesign belge değişikliği devre dışıdır).
-              </span>
-            </a>
-          </div>
-        </section>
-      </div>
+      <OperatorStatusAndDiagnosticsPanel health={health} mode="full" />
     </div>
   );
 };
