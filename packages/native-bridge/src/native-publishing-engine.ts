@@ -87,11 +87,26 @@ import { assertHostIdleAndClean } from './preflight.ts';
 import { assertNoAutoRetryAllowed, DurableRecoveryStore } from './recovery-engine.ts';
 import { createFirstDocumentSpawnFence } from './native-dispatch-fence.ts';
 import {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+  type ExhaustivePlacementGuardFields,
+  type PlacementGuardFields,
+} from './placement-guard-builder.ts';
+import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
-  validateOverflowLayoutBeforePlacement,
+  validateDirectDocxOverflowPreDispatch,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
+
+export type {
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+export {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+} from './placement-guard-builder.ts';
 
 
 export interface AdmissionClaimBinding {
@@ -255,7 +270,7 @@ export interface NativePublishingEngineOptions {
   readonly popplerSearchDirs?: readonly string[];
 }
 
-export interface NativePublishingRequest {
+export interface NativePublishingRequest extends PlacementGuardFields {
   readonly jobId: string;
   readonly docxPath: string;
   readonly targetStoryId: string;
@@ -910,6 +925,7 @@ function buildComposedIdmlPageLookup(idmlReport: IdmlInspectionReport): {
 
 async function runComposedIdmlPreDispatchGate(input: {
   readonly request: NativePublishingRequest;
+  readonly guards: ExhaustivePlacementGuardFields;
   readonly docxBuffer: Buffer;
   readonly docxStat: FileDigestAndStat;
   readonly composedIdmlBuffer: Buffer;
@@ -917,19 +933,20 @@ async function runComposedIdmlPreDispatchGate(input: {
   readonly fingerprint: string;
   readonly effectiveContext: SemanticDocumentContext;
 }): Promise<ComposedIdmlPreDispatchResult> {
-  const { request, docxBuffer, docxStat, composedIdmlBuffer, composedIdmlStat, fingerprint, effectiveContext } = input;
+  const { request, guards, docxBuffer, docxStat, composedIdmlBuffer, composedIdmlStat, fingerprint, effectiveContext } = input;
 
-  if (request.expectedVersion !== request.currentPlanVersion) {
+  if (guards.expectedVersion !== guards.currentPlanVersion) {
     throw new DocxPlacementError(
       'SURUM_CAKISMASI',
-      `Plan version conflict (expected: v${request.expectedVersion}, current: v${request.currentPlanVersion})`,
+      `Plan version conflict (expected: v${guards.expectedVersion}, current: v${guards.currentPlanVersion})`,
     );
   }
 
+  const effectiveFingerprint = guards.expectedDocumentFingerprint ?? fingerprint;
   const op: EditOperation = {
     schemaVersion: SCHEMA_VERSION,
     operationId: request.approvedOperationId ?? request.approval!.operationId,
-    documentFingerprint: fingerprint,
+    documentFingerprint: effectiveFingerprint,
     operation: 'replace_story_content',
     target: { storyId: request.targetStoryId },
     bindingState: 'confirmed',
@@ -1006,7 +1023,7 @@ async function runComposedIdmlPreDispatchGate(input: {
     );
   }
 
-  if (request.overflowLayout !== undefined) {
+  if (guards.overflowLayout !== undefined) {
     const expectedSourceTextHash = computeOverflowSourceTextHash(
       ledgerParagraphBlocks.map((b) => ({
         sourceBlockId: b.id,
@@ -1014,10 +1031,13 @@ async function runComposedIdmlPreDispatchGate(input: {
         text: b.text,
       })),
     );
-    const validated = validateOverflowLayoutBinding(request.overflowLayout, {
+    const validated = validateOverflowLayoutBinding(guards.overflowLayout, {
       expectedStoryId: request.targetStoryId,
       expectedSourceTextHash,
-      expectedPlanRevision: request.currentPlanVersion,
+      expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.currentPlanVersion,
+      ...(guards.expectedOverflowFrameAssignmentsHash !== undefined
+        ? { expectedFrameAssignmentsHash: guards.expectedOverflowFrameAssignmentsHash }
+        : {}),
     });
     const assignments = validated.layout.frameAssignments;
     if (
@@ -1374,6 +1394,8 @@ async function executeNativePublishingPipelineInternal(
   // verification at pipeline entry above.
   approvedSet.add(request.approval.operationId);
 
+  const placementGuards = buildPlacementGuardFields(request);
+
   let composedPreDispatch: ComposedIdmlPreDispatchResult | null = null;
   if (composedIdmlStatBefore) {
     const composedIdmlBuffer = await readFile(composedIdmlStatBefore.canonicalPath);
@@ -1387,6 +1409,7 @@ async function executeNativePublishingPipelineInternal(
     };
     composedPreDispatch = await runComposedIdmlPreDispatchGate({
       request,
+      guards: placementGuards,
       docxBuffer,
       docxStat,
       composedIdmlBuffer,
@@ -1394,60 +1417,13 @@ async function executeNativePublishingPipelineInternal(
       fingerprint,
       effectiveContext: preDispatchContext,
     });
-  } else if (request.overflowLayout !== undefined) {
-    // R10-04: Enforce fail-closed overflow validation in direct DOCX mode BEFORE
-    // directory creation, host lock acquisition, onBeforeDispatch, or fixture creation.
-    const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
-      articleId: `art-${request.targetStoryId}`,
-      sourceFileId: `file-${docxStat.sha256.slice(0, 12)}`,
+  } else if (placementGuards.overflowLayout !== undefined) {
+    await validateDirectDocxOverflowPreDispatch({
+      docxBuffer,
+      docxSha256: docxStat.sha256,
+      targetStoryId: request.targetStoryId,
+      guards: placementGuards,
     });
-    const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
-    if (
-      unsupportedBlocks.length > 0 ||
-      contentLedger.accounting.unsupportedBlocks > 0 ||
-      contentLedger.accounting.unsupportedConstructCount > 0 ||
-      contentLedger.unsupportedConstructs.length > 0
-    ) {
-      throw new DocxPlacementError(
-        'DESTEKLENMEYEN_ICERIK',
-        'DOCX contains unsupported block(s) or constructs. Cannot place silently without content loss.',
-      );
-    }
-    const paragraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
-    if (paragraphBlocks.length === 0) {
-      throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
-    }
-    if (paragraphBlocks.length !== contentLedger.blocks.length) {
-      throw new DocxPlacementError(
-        'ICERIK_KAYBI',
-        `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${paragraphBlocks.length} could be placed. Silent loss is forbidden.`,
-      );
-    }
-    const expectedSourceTextHash = computeOverflowSourceTextHash(
-      paragraphBlocks.map((b) => ({
-        sourceBlockId: b.id,
-        orderIndex: b.sourceOrder,
-        text: b.text,
-      })),
-    );
-    const expectedOverflowPlanRevision = request.expectedOverflowPlanRevision ?? request.currentPlanVersion;
-    const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
-      ...(request.targetStoryId !== 'auto' ? { expectedStoryId: request.targetStoryId } : {}),
-      expectedBlockCount: paragraphBlocks.length,
-      expectedSourceDocumentSha256: docxStat.sha256,
-      expectedSourceTextHash,
-      expectedPlanRevision: expectedOverflowPlanRevision,
-      ...(request.expectedOverflowFrameAssignmentsHash !== undefined
-        ? { expectedFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash }
-        : {}),
-      requireZeroOverset: true,
-    });
-    if (!preflight.ok) {
-      throw new DocxPlacementError(
-        'OVERFLOW_YERLESIM_REDDEDILDI',
-        `Pre-flight overflow layout validation refused placement: ${preflight.reasons.join(' | ')}`,
-      );
-    }
   }
 
   const runDir = await ensureSafePublishingDirectory(
@@ -2038,32 +2014,25 @@ async function executeNativePublishingPipelineInternal(
         } else {
           // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
           const startPlacement = performance.now();
-          placementReceipt = await placeDocxIntoNativeStory({
-            runDir,
-            docxBuffer,
-            docxSha256: docxStat.sha256,
-            targetDocument: {
-              nativeDocumentId: nativeDocId,
-              filePath: workingInddPath!,
-            },
-            targetStoryId: effectiveStoryId,
-            semanticContext: effectiveContext,
-            expectedVersion: request.expectedVersion,
-            currentPlanVersion: request.currentPlanVersion,
-            expectedDocumentFingerprint: request.expectedDocumentFingerprint,
-            operationId: request.approvedOperationId,
-            ...(request.overflowLayout !== undefined
-              ? {
-                  overflowLayout: request.overflowLayout,
-                  expectedOverflowPlanRevision: request.expectedOverflowPlanRevision ?? request.currentPlanVersion,
-                  ...(request.expectedOverflowFrameAssignmentsHash !== undefined
-                    ? { expectedOverflowFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash }
-                    : {}),
-                }
-              : {}),
-            runner,
-            timeoutMs: request.options?.timeoutMs,
-          });
+          placementReceipt = await placeDocxIntoNativeStory(
+            buildDirectDocxPlacementRequest(
+              {
+                runDir,
+                docxBuffer,
+                docxSha256: docxStat.sha256,
+                targetDocument: {
+                  nativeDocumentId: nativeDocId,
+                  filePath: workingInddPath!,
+                },
+                targetStoryId: effectiveStoryId,
+                semanticContext: effectiveContext,
+                operationId: request.approvedOperationId,
+                runner,
+                timeoutMs: request.options?.timeoutMs,
+              },
+              placementGuards,
+            ),
+          );
           placementMs = Math.round((performance.now() - startPlacement) * 100) / 100;
 
           await lock.heartbeat({ step: 'saving-derivative-indd' });
