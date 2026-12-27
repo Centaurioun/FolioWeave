@@ -123,6 +123,12 @@ import { materializeExecutionInput } from './src/server/execution-input-material
 import { createExecutionDispatchFence } from './src/server/execution-dispatch-fence.ts';
 import { createCoordinatedRecoveryReceipts } from './src/server/coordinated-recovery-verifier.ts';
 import { validateOverflowLayoutBinding } from './packages/idml-core/src/composer/multi-frame.ts';
+import {
+  auditProjectTypography,
+  PreflightGuardError,
+  verifyIssuePlanGuards,
+  verifyOptionalPlanPatchGuards,
+} from './src/server/preflight-guard-service.ts';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -167,6 +173,8 @@ const IssuePlanPatchRequestSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
+  enforcePaginationGuards: z.boolean().optional(),
   reviewedTransition: ReviewedSectionTransitionSchema.optional(),
 }).strict();
 
@@ -1021,6 +1029,16 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.json(snap);
   });
 
+  // 4b. GET /api/projects/:projectId/typography-audit (Read-only Turkish typography & BiDi preflight)
+  app.get('/api/projects/:projectId/typography-audit', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const report = auditProjectTypography(repository, req.params.projectId);
+    if (!report) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    return res.json(report);
+  });
+
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
@@ -1630,7 +1648,28 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.json({ plan });
   });
 
-  // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
+  // 11b. POST /api/issue-plans/:id/verify-guards (Read-only pagination & layout constraint contract preflight)
+  app.post('/api/issue-plans/:id/verify-guards', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const report = verifyIssuePlanGuards(repository, req.params.id, req.body);
+      if (!report) {
+        return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
+      }
+      return res.json(report);
+    } catch (error) {
+      if (error instanceof PreflightGuardError) {
+        return res.status(error.status).json({
+          error: error.message,
+          code: error.code,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({ error: (error as Error).message });
+    }
+  });
+
+  // 11c. GET /api/issue-plans/:id/transitions (read-only audit history)
   app.get('/api/issue-plans/:id/transitions', (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
@@ -1639,7 +1678,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
   });
 
-  // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
+  // 11d. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
   app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1699,6 +1738,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         context
       );
 
+      const hasOptInGuards =
+        payload.expectedLayoutConstraintSha256 !== undefined ||
+        payload.enforcePaginationGuards === true;
+      const optInResult = hasOptInGuards
+        ? verifyOptionalPlanPatchGuards({
+            existingPlan: existing,
+            updatedPlan: plan,
+            repository,
+            expectedLayoutConstraintSha256: payload.expectedLayoutConstraintSha256,
+            enforcePaginationGuards: payload.enforcePaginationGuards,
+          })
+        : null;
+
       const transitionRecord: IssuePlanTransitionAuditRecord | undefined = reviewedTransition
         ? {
             transitionId: `transition-${crypto.randomUUID()}`,
@@ -1714,10 +1766,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         : undefined;
 
       repository.saveIssuePlan(plan, transitionRecord);
+      const combinedWarnings = optInResult
+        ? Array.from(new Set([...warnings, ...optInResult.warnings]))
+        : warnings;
       return res.json({
         plan,
-        warnings,
+        warnings: combinedWarnings,
         ...(transitionRecord ? { transitionRecord } : {}),
+        ...(optInResult?.paginationGuard ? { paginationGuard: optInResult.paginationGuard } : {}),
+        ...(optInResult?.canonicalSha256 ? { canonicalSha256: optInResult.canonicalSha256 } : {}),
       });
     } catch (err) {
       const msg = (err as Error).message;

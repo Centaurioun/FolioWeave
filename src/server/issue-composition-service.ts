@@ -21,6 +21,7 @@ import type {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
+import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
   CompositionRefusalError,
   validateAndResolveCompiledArticle,
@@ -413,6 +414,13 @@ export class IssueCompositionService {
     }
     const byId = new Map(articles.map((item) => [item.article.articleId, item]));
     if (byId.size !== articles.length || articles.length !== request.articles.length) throw new Error('COMPOSITION_ARTICLE_SET_MISMATCH');
+    const sourceIdmlReport = await inspectIdmlBuffer(Buffer.from(sourceIdmlBytes), {
+      fileId: sourceIdml.fileId,
+      fileName: sourceIdml.originalName ?? 'composition-source.idml',
+    });
+    const validCharacterStyleIds = new Set(
+      sourceIdmlReport.styles.filter((style) => style.kind === 'character').map((style) => style.styleId),
+    );
     const compiledArticles: ValidatedCompiledArticle[] = [];
     for (const requested of request.articles) {
       const resolved = byId.get(requested.articleId);
@@ -431,6 +439,25 @@ export class IssueCompositionService {
         return !segment || block.orderIndex !== index || block.sourceBlockId !== segment.sourceBlockId ||
           block.role !== segment.role || block.preservationStatus !== segment.preservationStatus;
       })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+      const emphasisMappings = requested.emphasisStyleMappings ?? requested.compiledManuscript?.emphasisStyleMappings;
+      if (emphasisMappings) {
+        for (const [key, value] of Object.entries(emphasisMappings)) {
+          if (key === 'characterStyles' && value && typeof value === 'object') {
+            for (const [name, styleId] of Object.entries(value as Record<string, string>)) {
+              if (!validCharacterStyleIds.has(styleId)) {
+                throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:characterStyle:${name}:${styleId}`);
+              }
+            }
+          } else if (typeof value === 'string' && !validCharacterStyleIds.has(value)) {
+            throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:emphasis:${key}:${value}`);
+          }
+        }
+      }
+      for (const roleMapping of requested.roleStyleMappings) {
+        if (roleMapping.characterStyleId !== undefined && !validCharacterStyleIds.has(roleMapping.characterStyleId)) {
+          throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:role:${roleMapping.role}:${roleMapping.characterStyleId}`);
+        }
+      }
       const compiled = await validateAndResolveCompiledArticle({
         article: resolved.article,
         sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),
