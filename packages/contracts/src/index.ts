@@ -1,4 +1,21 @@
 import { z } from 'zod';
+import {
+  CompositionEmphasisStyleMappingsSchema,
+  ContentSegmentRoleSchema,
+  IssueCompositionRoleStyleMappingSchema,
+} from './content-segment-style-contracts.ts';
+
+export {
+  ContentSegmentRoleSchema,
+  IssueCompositionRoleStyleMappingSchema,
+  IssueCompositionEmphasisStyleMappingsSchema,
+  CompositionEmphasisStyleMappingsSchema,
+} from './content-segment-style-contracts.ts';
+export type {
+  ContentSegmentRole,
+  IssueCompositionEmphasisStyleMappings,
+  CompositionEmphasisStyleMappings,
+} from './content-segment-style-contracts.ts';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
 
@@ -381,23 +398,6 @@ export type StoryFlowAnalysis = z.infer<typeof StoryFlowAnalysisSchema>;
 // ---------------------------------------------------------------------------
 // 3. DOCX CONTENT MODEL CONTRACTS (Section 5.3 & 6.2)
 // ---------------------------------------------------------------------------
-
-export const ContentSegmentRoleSchema = z.enum([
-  'headline',
-  'subtitle',
-  'byline',
-  'lead',
-  'heading',
-  'body',
-  'pullQuote',
-  'caption',
-  'table',
-  'footnote',
-  'endnote',
-  'unsupported',
-]);
-
-export type ContentSegmentRole = z.infer<typeof ContentSegmentRoleSchema>;
 
 export const DocxTrackedRevisionSchema = z.object({
   type: z.enum(['insertion', 'deletion']),
@@ -2067,29 +2067,6 @@ export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;
 // 9. ISSUE COMPOSITION CONTRACTS
 // ---------------------------------------------------------------------------
 
-export const IssueCompositionRoleStyleMappingSchema = z.object({
-  role: ContentSegmentRoleSchema,
-  /** Optional exact source DOCX styleName when multiple source styles share one semantic role. */
-  sourceStyleName: z.string().min(1).optional(),
-  paragraphStyleId: z.string().min(1).optional(),
-  characterStyleId: z.string().min(1).optional(),
-}).refine((mapping) => mapping.paragraphStyleId !== undefined || mapping.characterStyleId !== undefined,
-  'A role mapping must name at least one target style.');
-
-const NonBlankStyleIdSchema = z.string().min(1).refine(
-  (value) => value.trim().length > 0,
-  'Character style ID must not be blank.',
-);
-
-export const IssueCompositionEmphasisStyleMappingsSchema = z.object({
-  bold: NonBlankStyleIdSchema.optional(),
-  italic: NonBlankStyleIdSchema.optional(),
-  underline: NonBlankStyleIdSchema.optional(),
-  boldItalic: NonBlankStyleIdSchema.optional(),
-}).strict();
-
-export type IssueCompositionEmphasisStyleMappings = z.infer<typeof IssueCompositionEmphasisStyleMappingsSchema>;
-
 /**
  * Resolves the target style mapping for a source segment while keeping semantic
  * role separate from source style identity (`styleName`).
@@ -2151,18 +2128,6 @@ export const DEFAULT_COMPOSITION_CAPABILITY_FLAGS: Readonly<CompositionCapabilit
   media: false,
   hyperlinks: false,
 });
-
-export const CompositionEmphasisStyleMappingsSchema = z.object({
-  bold: NonBlankStyleIdSchema.optional(),
-  italic: NonBlankStyleIdSchema.optional(),
-  underline: NonBlankStyleIdSchema.optional(),
-  boldItalic: NonBlankStyleIdSchema.optional(),
-  boldUnderline: NonBlankStyleIdSchema.optional(),
-  italicUnderline: NonBlankStyleIdSchema.optional(),
-  boldItalicUnderline: NonBlankStyleIdSchema.optional(),
-  characterStyles: z.record(NonBlankStyleIdSchema, NonBlankStyleIdSchema).optional(),
-}).strict();
-export type CompositionEmphasisStyleMappings = z.infer<typeof CompositionEmphasisStyleMappingsSchema>;
 
 export const CompiledManuscriptRunFormattingSchema = z.object({
   bold: z.boolean(),
