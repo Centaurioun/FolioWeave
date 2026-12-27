@@ -12,6 +12,7 @@ const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.arra
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
 type ValidationStatus = 'unverified' | 'structural';
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 export interface LocalArtifactStoreOptions {
   now?: () => number;
@@ -33,11 +34,17 @@ export class LocalArtifactStore {
   private readonly now: () => number;
   private readonly fault: (point: string) => void | Promise<void>;
   private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
-  private readonly fenceToken?: WriterFenceToken;
+  private fenceToken?: WriterFenceToken;
   private artifacts = new Map<string, NativeArtifactMetadata>();
   private loaded = false;
   private poisoned = false;
   private queue: Promise<void> = Promise.resolve();
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.fenceToken = token;
+  }
 
   constructor(rootDir: string, options: LocalArtifactStoreOptions = {}) {
     if (!rootDir || !isAbsolute(rootDir)) throw new Error('Artifact root must be absolute');
@@ -374,4 +381,14 @@ export class LocalArtifactStore {
     await prior;
     try { return await operation(); } finally { release(); }
   }
+}
+
+export function bindArtifactStoreWriterFence(store: LocalArtifactStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalArtifactStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertArtifactStoreWriterFenceBinding(store: LocalArtifactStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalArtifactStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
 }

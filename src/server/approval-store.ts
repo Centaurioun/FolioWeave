@@ -67,6 +67,7 @@ const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
 const NATIVE_PUBLISH_SCOPE_KEY = 'nativePublish';
 const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeProducerBindingSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
 const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -222,9 +223,15 @@ export class LocalApprovalStore {
   private readonly persistenceHook?: PersistenceHook;
   private readonly beforeRenameHook?: () => void | Promise<void>;
   private readonly afterRenameHook?: AfterRenameHook;
-  private readonly fenceToken?: WriterFenceToken;
+  private fenceToken?: WriterFenceToken;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.fenceToken = token;
+  }
 
   constructor(
     private readonly storagePath: string,
@@ -559,4 +566,14 @@ export class LocalApprovalStore {
       throw error;
     }
   }
+}
+
+export function bindApprovalStoreWriterFence(store: LocalApprovalStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalApprovalStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertApprovalStoreWriterFenceBinding(store: LocalApprovalStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalApprovalStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
 }

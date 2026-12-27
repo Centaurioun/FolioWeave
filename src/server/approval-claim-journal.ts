@@ -291,13 +291,21 @@ function cloneClaim(record: ApprovalClaimRecord): ApprovalClaimRecord {
  * Lock acquisition follows strict total order:
  * `claims.writer-lock -> approval.writer-lock -> jobs.writer-lock`.
  */
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
+
 export class ApprovalClaimJournal {
   private readonly root: string;
   private readonly now: () => number;
   private readonly lockTimeoutMs: number;
   private readonly approvalStorePath?: string;
   private readonly fault?: (point: string) => void | Promise<void>;
-  private readonly fenceToken?: WriterFenceToken;
+  private fenceToken?: WriterFenceToken;
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.fenceToken = token;
+  }
   private readonly claims = new Map<string, ApprovalClaimRecord>();
   private readonly claimByIdempotency = new Map<string, string>();
   private readonly consumedApprovalToClaim = new Map<string, string>();
@@ -1737,4 +1745,14 @@ export async function admitApprovedNativeOperation(
     expectedBindingDigest: input.expectedBindingDigest,
     fault: input.fault,
   });
+}
+
+export function bindApprovalClaimJournalWriterFence(store: ApprovalClaimJournal, token: WriterFenceToken): void {
+  if (!(store instanceof ApprovalClaimJournal)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertApprovalClaimJournalWriterFenceBinding(store: ApprovalClaimJournal, token: WriterFenceToken): void {
+  if (!(store instanceof ApprovalClaimJournal)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
 }

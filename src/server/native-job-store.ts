@@ -16,6 +16,7 @@ import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLi
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
@@ -78,6 +79,13 @@ export class NativeJobStore {
   private loaded = false;
   private poisoned = false;
   private writeQueue: Promise<unknown> = Promise.resolve();
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    const current = this.options.fenceToken;
+    if (current && current !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.options.fenceToken = token;
+  }
 
   constructor(rootDir: string, options: NativeJobStoreOptions = {}) {
     if (!path.isAbsolute(rootDir)) throw new Error('Native job store root must be absolute');
@@ -708,3 +716,13 @@ async function acquireWriterLock(lockPath: string) {
   throw new Error('Unable to acquire native job writer lock');
 }
 function isAlreadyExists(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST'; }
+
+export function bindNativeJobStoreWriterFence(store: NativeJobStore, token: WriterFenceToken): void {
+  if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertNativeJobStoreWriterFenceBinding(store: NativeJobStore, token: WriterFenceToken): void {
+  if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
+}
