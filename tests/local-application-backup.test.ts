@@ -17,6 +17,7 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
+const contentArtifactRelPath = (sha256: string) => `artifacts-v1/objects/sha256/${sha256.slice(0, 2)}/${sha256}.blob`;
 const repositoriesByDataRoot = new Map<string, ProjectRepository>();
 
 async function releaseWorkspace(dataRoot: string): Promise<void> {
@@ -140,7 +141,7 @@ test('application backup includes durable content and restores uncertain jobs on
   const backup = await createApplicationBackup(dataRoot, bundle);
   const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as { stores: Array<{ id: string; disposition: string }>; files: Array<{ path: string }> };
   assert.equal((await lstat(backup.manifestPath)).mode & 0o777, 0o600);
-  assert.ok(manifest.files.some((item) => item.path === 'artifacts-v1/objects/derivative/' + derivative.artifactId + '.blob'));
+  assert.ok(manifest.files.some((item) => item.path === contentArtifactRelPath(derivative.sha256)));
   assert.ok(manifest.files.some((item) => item.path === 'native-jobs-v1/jobs.journal'));
   assert.ok(manifest.files.some((item) => item.path === `native-jobs-v1/${recoveryTail}`));
   assert.equal(manifest.files.some((item) => item.path.startsWith('native-discovery-v1/')), false);
@@ -290,7 +291,7 @@ test('application restore rejects a corrupt referenced report and leaves destina
   t.after(() => rm(root, { recursive: true, force: true }));
   const { bundle, report } = await applicationBackupWithReport(root);
   const target = path.join(root, 'restored');
-  const filePath = `artifacts-v1/objects/report/${report.artifactId}.blob`;
+  const filePath = contentArtifactRelPath(report.sha256);
   const corruptBytes = Buffer.alloc(report.sizeBytes, 0x78);
   await writeFile(path.join(bundle, 'payload', filePath), corruptBytes);
   await updateApplicationBackupFileEntry(bundle, filePath, corruptBytes);
@@ -303,7 +304,7 @@ test('application restore rejects a missing referenced report and leaves destina
   t.after(() => rm(root, { recursive: true, force: true }));
   const { bundle, report } = await applicationBackupWithReport(root);
   const target = path.join(root, 'restored');
-  const filePath = `artifacts-v1/objects/report/${report.artifactId}.blob`;
+  const filePath = contentArtifactRelPath(report.sha256);
   await rm(path.join(bundle, 'payload', filePath));
   await updateApplicationBackupFileEntry(bundle, filePath);
   await assert.rejects(restoreApplicationBackup(bundle, target), /Artifact backup failed integrity or orphan checks/i);
@@ -477,8 +478,8 @@ test('createApplicationBackup verifies persisted payload bytes and delta-rehashe
   assert.ok(transferBlobs.length >= 3);
   assert.deepEqual(verifyBlobs.map((event) => event.path).sort(), transferBlobs.map((event) => event.path).sort());
   assert.ok(verifyBlobs.some((event) => event.path === `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`));
-  assert.ok(verifyBlobs.some((event) => event.path === `artifacts-v1/objects/source/${source.artifactId}.blob`));
-  assert.ok(verifyBlobs.some((event) => event.path === `artifacts-v1/objects/derivative/${derivative.artifactId}.blob`));
+  assert.ok(verifyBlobs.some((event) => event.path === contentArtifactRelPath(source.sha256)));
+  assert.ok(verifyBlobs.some((event) => event.path === contentArtifactRelPath(derivative.sha256)));
   assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'projects-v1/workspace-v1.json'));
   assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'artifacts-v1/artifact-manifest-v1.json'));
   assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'native-jobs-v1/jobs.journal'));
@@ -565,8 +566,8 @@ test('verifyAndNormalizeApplicationPayload enforces parity with LocalArtifactSto
     onFileHashed: (relPath) => hashedStandalone.push(relPath),
   });
   assert.deepEqual(delta, { modifiedPaths: [], addedPaths: [] });
-  assert.ok(hashedStandalone.includes(`artifacts-v1/objects/source/${sourceA.artifactId}.blob`));
-  assert.ok(hashedStandalone.includes(`artifacts-v1/objects/derivative/${derivativeA.artifactId}.blob`));
+  assert.ok(hashedStandalone.includes(contentArtifactRelPath(sourceA.sha256)));
+  assert.ok(hashedStandalone.includes(contentArtifactRelPath(derivativeA.sha256)));
 
   // 1. Corrupted artifact manifest (duplicate artifactId)
   const dupManifestCopy = await clonePayload('dup-artifact-manifest');
@@ -579,7 +580,7 @@ test('verifyAndNormalizeApplicationPayload enforces parity with LocalArtifactSto
 
   // 2. Mismatched artifact blob SHA-256 hash
   const corruptBlobCopy = await clonePayload('corrupt-artifact-blob');
-  const sourceBlobPath = path.join(corruptBlobCopy, 'artifacts-v1', 'objects', 'source', `${sourceA.artifactId}.blob`);
+  const sourceBlobPath = path.join(corruptBlobCopy, ...contentArtifactRelPath(sourceA.sha256).split('/'));
   await writeFile(sourceBlobPath, Buffer.alloc(sourceA.sizeBytes, 0x5a), { mode: 0o600 });
   const storeForCorrupt = new LocalArtifactStore(path.join(corruptBlobCopy, 'artifacts-v1'));
   await storeForCorrupt.load();
@@ -746,7 +747,7 @@ test('createApplicationBackup fails closed when an output artifact blob is mutat
   const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   await jobs.load();
 
-  const targetRelPath = `artifacts-v1/objects/source/${source.artifactId}.blob`;
+  const targetRelPath = contentArtifactRelPath(source.sha256);
   let mutated = false;
   let sameSize = false;
 
@@ -905,9 +906,9 @@ test('createApplicationBackup fails closed on same-size post-verification mutati
 
   const cases: Array<{ name: string; relPath: string; mutate: (original: Buffer) => Buffer; expectedError: RegExp }> = [
     { name: 'project-source-blob', relPath: `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
-    { name: 'artifact-source-blob', relPath: `artifacts-v1/objects/source/${source.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
-    { name: 'artifact-derivative-blob', relPath: `artifacts-v1/objects/derivative/${derivative.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
-    { name: 'artifact-report-blob', relPath: `artifacts-v1/objects/report/${report.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-source-blob', relPath: contentArtifactRelPath(source.sha256), mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-derivative-blob', relPath: contentArtifactRelPath(derivative.sha256), mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-report-blob', relPath: contentArtifactRelPath(report.sha256), mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
     {
       name: 'workspace-manifest',
       relPath: 'projects-v1/workspace-v1.json',
@@ -1188,7 +1189,7 @@ test('createApplicationBackup and restoreApplicationBackup stream multi-chunk no
   const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
     files: Array<{ path: string; sizeBytes: number; sha256: string }>;
   };
-  const blobEntry = manifest.files.find((entry) => entry.path === `artifacts-v1/objects/source/${source.artifactId}.blob`);
+  const blobEntry = manifest.files.find((entry) => entry.path === contentArtifactRelPath(source.sha256));
   assert.ok(blobEntry);
   assert.equal(blobEntry.sizeBytes, multiChunkBytes.length);
   assert.equal(blobEntry.sha256, createHash('sha256').update(multiChunkBytes).digest('hex'));
@@ -1414,4 +1415,68 @@ test('application restore rejects corrupt issuePlanTransitions and designDnaStat
     await assert.rejects(restoreApplicationBackup(badBundle, target), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
     await assertRestoreFailureLeavesNoResidue(root, target);
   }
+});
+
+test('application backup and restore maintain strict parity across mixed legacy UUID and content-addressed SHA-256 artifact layouts', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-dual-layout-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { project } = await workspace(dataRoot);
+  const artifactRoot = path.join(dataRoot, 'artifacts-v1');
+  const artifacts = new LocalArtifactStore(artifactRoot);
+  await artifacts.load();
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  // Content-addressed source + deduplicated second reference.
+  const modernBytes = Buffer.from('content-addressed-dual-layout-source');
+  const modernSource1 = await artifacts.putSource({ projectId: project.projectId, bytes: modernBytes });
+  const modernSource2 = await artifacts.putSource({ projectId: project.projectId, bytes: modernBytes });
+  assert.equal(modernSource1.sha256, modernSource2.sha256);
+
+  // Inject a legacy UUID-addressed source artifact (without storageLayout) directly on disk + manifest.
+  const legacyId = `art_${randomUUID()}`;
+  const legacyBytes = Buffer.from('legacy-uuid-dual-layout-source');
+  const legacyHash = createHash('sha256').update(legacyBytes).digest('hex');
+  await writeFile(path.join(artifactRoot, 'objects', 'source', `${legacyId}.blob`), legacyBytes, { mode: 0o600 });
+  const manifestPath = path.join(artifactRoot, 'artifact-manifest-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { schemaVersion: number; artifacts: Array<Record<string, unknown>> };
+  manifest.artifacts.push({
+    schemaVersion: 1,
+    artifactId: legacyId,
+    kind: 'source',
+    sha256: legacyHash,
+    sizeBytes: legacyBytes.length,
+    createdAt: new Date().toISOString(),
+    projectId: project.projectId,
+    validationStatus: 'unverified',
+    cleanupEligible: false,
+  });
+  await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+
+  // Backup and restore must succeed with both layouts present and deduplicated content-addressed blobs.
+  const backup = await createApplicationBackup(dataRoot, bundle);
+  const backupManifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as { files: Array<{ path: string }> };
+  assert.ok(backupManifest.files.some((f) => f.path === `artifacts-v1/objects/source/${legacyId}.blob`));
+  assert.ok(backupManifest.files.some((f) => f.path === contentArtifactRelPath(modernSource1.sha256)));
+
+  await restoreApplicationBackup(bundle, restored);
+  const restoredArtifacts = new LocalArtifactStore(path.join(restored, 'artifacts-v1'));
+  await restoredArtifacts.load();
+  assert.deepEqual(await restoredArtifacts.read(legacyId), legacyBytes);
+  assert.deepEqual(await restoredArtifacts.read(modernSource1.artifactId), modernBytes);
+  assert.deepEqual(await restoredArtifacts.read(modernSource2.artifactId), modernBytes);
+  assert.deepEqual(await restoredArtifacts.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+
+  // Content-addressed orphan blob in restored payload must be detected by both audit() and verifyAndNormalizeApplicationPayload().
+  const orphanBytes = Buffer.from('orphan-content-addressed-blob');
+  const orphanHash = createHash('sha256').update(orphanBytes).digest('hex');
+  const orphanDir = path.join(restored, 'artifacts-v1', 'objects', 'sha256', orphanHash.slice(0, 2));
+  await mkdir(orphanDir, { recursive: true, mode: 0o700 });
+  await writeFile(path.join(orphanDir, `${orphanHash}.blob`), orphanBytes, { mode: 0o600 });
+  assert.deepEqual((await restoredArtifacts.audit()).orphanFileIds, [`sha256:${orphanHash}`]);
+  await assert.rejects(verifyAndNormalizeApplicationPayload(restored), /Artifact backup failed integrity or orphan checks/i);
 });

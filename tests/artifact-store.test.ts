@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const contentBlobPath = (root: string, sha256: string) => join(root, 'objects', 'sha256', sha256.slice(0, 2), `${sha256}.blob`);
 async function temporaryRoot() { return await mkdtemp(join(tmpdir(), 'folioweave-artifacts-')); }
 
  test('stores source bytes immutably and verifies reads by digest', async () => {
@@ -71,7 +72,7 @@ test('audit reports missing, corrupt, and orphan objects without deleting them',
     const store = new LocalArtifactStore(root);
     await store.load();
     const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('good') });
-    const sourcePath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    const sourcePath = contentBlobPath(root, source.sha256);
     await writeFile(sourcePath, Buffer.from('bad'));
     const report = await store.audit();
     assert.deepEqual(report.corruptArtifactIds, [source.artifactId]);
@@ -130,12 +131,12 @@ test('audit classifies corrupt and missing referenced report bytes without chang
     const missing = await store.putReport({ projectId: 'p', sourceArtifactId: source.artifactId, jobId: 'j', bytes: Buffer.from('missing') });
     const manifestPath = join(root, 'artifact-manifest-v1.json');
     const manifestBefore = await readFile(manifestPath);
-    await writeFile(join(root, 'objects', 'report', `${corrupt.artifactId}.blob`), Buffer.from('changed'));
-    await rm(join(root, 'objects', 'report', `${missing.artifactId}.blob`));
+    await writeFile(contentBlobPath(root, corrupt.sha256), Buffer.from('changed'));
+    await rm(contentBlobPath(root, missing.sha256));
     const result = await store.audit();
     assert.deepEqual(result.corruptArtifactIds, [corrupt.artifactId]);
     assert.deepEqual(result.missingArtifactIds, [missing.artifactId]);
-    assert.deepEqual(await readFile(join(root, 'objects', 'report', `${corrupt.artifactId}.blob`)), Buffer.from('changed'));
+    assert.deepEqual(await readFile(contentBlobPath(root, corrupt.sha256)), Buffer.from('changed'));
     assert.deepEqual(await readFile(manifestPath), manifestBefore);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -148,14 +149,16 @@ test('fails closed on symlinked artifact leaves and rejects unrelated hard links
     const victim = join(root, 'outside');
     await writeFile(victim, Buffer.from('untouched'));
     const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('ok') });
-    const objectPath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    const objectPath = contentBlobPath(root, source.sha256);
     await rm(objectPath);
     await symlink(victim, objectPath);
     await assert.rejects(store.read(source.artifactId));
+    await assert.rejects(store.verifyIntegrity(source.artifactId));
     assert.deepEqual(await readFile(victim), Buffer.from('untouched'));
     await rm(objectPath);
     await link(victim, objectPath);
     await assert.rejects(store.read(source.artifactId));
+    await assert.rejects(store.verifyIntegrity(source.artifactId));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -192,7 +195,7 @@ test('reports missing and orphan objects, rejects traversal IDs, and leaves unkn
     const store = new LocalArtifactStore(root);
     await store.load();
     const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('known') });
-    const sourcePath = join(root, 'objects', 'source', `${source.artifactId}.blob`);
+    const sourcePath = contentBlobPath(root, source.sha256);
     await rm(sourcePath);
     const orphanId = 'art_00000000-0000-4000-8000-000000000000';
     const orphanPath = join(root, 'objects', 'source', `${orphanId}.blob`);
@@ -214,9 +217,96 @@ test('retains a published but unmanifested file as a reported orphan after a pub
   try {
     const store = new LocalArtifactStore(root, { fault(point) { if (point === 'artifact-rename') throw new Error('post-publication fault'); } });
     await store.load();
-    await assert.rejects(store.putSource({ projectId: 'p', bytes: Buffer.from('synthetic orphan') }), /post-publication fault/);
+    const orphanBytes = Buffer.from('synthetic orphan');
+    await assert.rejects(store.putSource({ projectId: 'p', bytes: orphanBytes }), /post-publication fault/);
     const report = await store.audit();
-    assert.equal(report.orphanFileIds.length, 1);
-    assert.deepEqual(await readFile(join(root, 'objects', 'source', `${report.orphanFileIds[0]}.blob`)), Buffer.from('synthetic orphan'));
+    assert.deepEqual(report.orphanFileIds, [`sha256:${hash(orphanBytes)}`]);
+    assert.deepEqual(await readFile(contentBlobPath(root, hash(orphanBytes))), orphanBytes);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('streaming verifyIntegrity detects single-byte corruption across multi-chunk blobs and rejects inode swaps', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    // Multi-chunk (> 64 KiB) payload to exercise chunked streaming SHA-256 verification.
+    const multiChunk = Buffer.alloc(64 * 1024 * 2 + 317);
+    for (let i = 0; i < multiChunk.length; i += 1) multiChunk[i] = (i * 19 + 3) & 0xff;
+    const source = await store.putSource({ projectId: 'p', bytes: multiChunk });
+    const verified = await store.verifyIntegrity(source.artifactId);
+    assert.equal(verified.sha256, hash(multiChunk));
+    assert.equal(verified.storageLayout, 'content-addressed-sha256');
+
+    // Flip a single byte in the second chunk (same file size).
+    const blobPath = contentBlobPath(root, source.sha256);
+    const corrupted = Buffer.from(multiChunk);
+    corrupted[64 * 1024 + 42] ^= 0x01;
+    await writeFile(blobPath, corrupted);
+    await assert.rejects(store.verifyIntegrity(source.artifactId), /integrity check failed/i);
+    assert.deepEqual((await store.audit()).corruptArtifactIds, [source.artifactId]);
+
+    // Replace with a hardlinked inode (nlink === 2) containing valid bytes -> must still fail closed.
+    const external = join(root, 'external-copy');
+    await writeFile(external, multiChunk);
+    await rm(blobPath);
+    await link(external, blobPath);
+    await assert.rejects(store.verifyIntegrity(source.artifactId), /Unsafe artifact object/i);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('deduplicates identical content-addressed blobs, supports O(1) lookups, and preserves legacy UUID dual-read compatibility', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root);
+    await store.load();
+    const sharedBytes = Buffer.from('identical-idml-binary-payload');
+    const source1 = await store.putSource({ projectId: 'proj-1', bytes: sharedBytes });
+    const source2 = await store.putSource({ projectId: 'proj-2', bytes: sharedBytes });
+    assert.notEqual(source1.artifactId, source2.artifactId);
+    assert.equal(source1.sha256, source2.sha256);
+    assert.deepEqual(await readFile(contentBlobPath(root, source1.sha256)), sharedBytes);
+
+    // O(1) findSourceBySha256 and listByJobId
+    const found = await store.findSourceBySha256('proj-1', source1.sha256);
+    assert.equal(found?.artifactId, source1.artifactId);
+    assert.equal(await store.findSourceBySha256('proj-missing', source1.sha256), null);
+
+    const derivative = await store.putDerivative({
+      projectId: 'proj-1',
+      sourceArtifactId: source1.artifactId,
+      jobId: 'job-indexed-1',
+      bytes: Buffer.from('composed-derivative'),
+    });
+    const byJob = await store.listByJobId('job-indexed-1');
+    assert.deepEqual(byJob.map((item) => item.artifactId), [derivative.artifactId]);
+    assert.deepEqual(await store.listByJobId('job-missing'), []);
+
+    // Inject a legacy UUID-addressed artifact (no storageLayout field) directly into the manifest + objects/source/.
+    const legacyId = 'art_11111111-1111-4111-8111-111111111111';
+    const legacyBytes = Buffer.from('legacy-uuid-source-bytes');
+    await writeFile(join(root, 'objects', 'source', `${legacyId}.blob`), legacyBytes, { mode: 0o600 });
+    const manifestPath = join(root, 'artifact-manifest-v1.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { schemaVersion: number; artifacts: Array<Record<string, unknown>> };
+    manifest.artifacts.push({
+      schemaVersion: 1,
+      artifactId: legacyId,
+      kind: 'source',
+      sha256: hash(legacyBytes),
+      sizeBytes: legacyBytes.length,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      projectId: 'proj-legacy',
+      validationStatus: 'unverified',
+      cleanupEligible: false,
+    });
+    await writeFile(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+
+    const reopened = new LocalArtifactStore(root);
+    await reopened.load();
+    assert.deepEqual(await reopened.read(legacyId), legacyBytes);
+    assert.equal((await reopened.verifyIntegrity(legacyId)).artifactId, legacyId);
+    assert.equal((await reopened.findSourceBySha256('proj-legacy', hash(legacyBytes)))?.artifactId, legacyId);
+    assert.deepEqual(await reopened.read(source1.artifactId), sharedBytes);
+    assert.deepEqual(await reopened.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
   } finally { await rm(root, { recursive: true, force: true }); }
 });

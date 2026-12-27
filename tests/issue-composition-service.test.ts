@@ -555,3 +555,53 @@ test('IssueCompositionService validates and composes two same-role source styles
     /COMPOSITION_STYLE_MAPPING_MISSING/
   );
 });
+
+test('IssueCompositionService uses streaming verifyIntegrity for derivatives and performs zero list() scans with LocalArtifactStore', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-composition-streaming-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const store = new LocalArtifactStore(path.join(root, 'artifacts'));
+  await store.load();
+  const f = fixture();
+
+  let listCalls = 0;
+  const readArtifactIds: string[] = [];
+  const verifiedArtifactIds: string[] = [];
+  f.deps.artifacts = {
+    list: async () => {
+      listCalls += 1;
+      return store.list();
+    },
+    read: async (artifactId) => {
+      readArtifactIds.push(artifactId);
+      return store.read(artifactId);
+    },
+    get: (artifactId) => store.get(artifactId),
+    findSourceBySha256: (projectId, digest) => store.findSourceBySha256(projectId, digest),
+    listByJobId: (jobId) => store.listByJobId(jobId),
+    verifyIntegrity: async (artifactId) => {
+      verifiedArtifactIds.push(artifactId);
+      return store.verifyIntegrity(artifactId);
+    },
+    putSource: (input) => store.putSource(input),
+    putDerivative: (input) => store.putDerivative(input),
+    putReport: (input) => store.putReport(input),
+  };
+
+  const req = await proposal('streaming-verify-0001');
+  const service = new IssueCompositionService(f.deps);
+  const completed = await service.compose(req);
+  assert.equal(completed.lifecycleStatus, 'completed');
+  assert.ok(completed.derivativeArtifactId);
+  assert.ok(completed.qcArtifactId);
+  assert.equal(listCalls, 0, 'compose must not perform full-store list() scans');
+  assert.equal(readArtifactIds.includes(completed.derivativeArtifactId), false, 'compose must not read full derivative bytes into RAM');
+  assert.equal(verifiedArtifactIds.includes(completed.derivativeArtifactId), true, 'compose must verify derivative via streaming verifyIntegrity');
+
+  // Reopen verification (verifyCompletedRecord -> verifyRecordArtifacts) also uses streaming verifyIntegrity with zero list() scans.
+  readArtifactIds.length = 0;
+  verifiedArtifactIds.length = 0;
+  await service.verifyCompletedRecord(completed);
+  assert.equal(listCalls, 0, 'verifyCompletedRecord must not perform full-store list() scans');
+  assert.deepEqual(readArtifactIds, [completed.qcArtifactId], 'verifyRecordArtifacts must read only the small JSON QC report');
+  assert.deepEqual(verifiedArtifactIds, [completed.derivativeArtifactId], 'verifyRecordArtifacts must stream-verify the derivative');
+});

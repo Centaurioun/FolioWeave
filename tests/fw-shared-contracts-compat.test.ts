@@ -1186,7 +1186,7 @@ test('C:FW-0.4.2>FW-5.3.1: Preserves PR #83 AC01-AC08 & AC11-AC15 manifest/repor
   assert.deepEqual(await store.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
 
   // AC04: Tampered report -> corruptArtifactIds (bytes left unchanged)
-  const reportBlob = join(root, 'objects', 'report', `${report.artifactId}.blob`);
+  const reportBlob = join(root, 'objects', 'sha256', report.sha256.slice(0, 2), `${report.sha256}.blob`);
   await writeFile(reportBlob, Buffer.from('tampered-report'));
   const afterTamper = await store.audit();
   assert.deepEqual(afterTamper.corruptArtifactIds, [report.artifactId]);

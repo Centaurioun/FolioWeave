@@ -139,7 +139,7 @@ test('failed unlink keeps a durable pending metadata record and can be safely re
       artifacts: Array<{ artifactId: string; cleanupState?: string }>;
     };
     assert.equal(manifest.artifacts.find(item => item.artifactId === derivative.artifactId)?.cleanupState, 'pending');
-    assert.deepEqual(await readFile(join(root, 'objects', 'derivative', `${derivative.artifactId}.blob`)), derivativeBytes);
+    assert.deepEqual(await readFile(join(root, 'objects', 'sha256', derivative.sha256.slice(0, 2), `${derivative.sha256}.blob`)), derivativeBytes);
     assert.deepEqual(await store.read(source.artifactId), sourceBytes);
 
     const restarted = new LocalArtifactStore(root, { jobStateLookup: async () => 'succeeded' });
@@ -147,6 +147,41 @@ test('failed unlink keeps a durable pending metadata record and can be safely re
     assert.deepEqual(await restarted.cleanupEligibleDerivatives(), [derivative.artifactId]);
     assert.deepEqual(await restarted.read(source.artifactId), sourceBytes);
     await assert.rejects(restarted.read(derivative.artifactId));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('deleting an eligible derivative never unlinks a shared content-addressed blob still referenced by another active artifact', async () => {
+  const root = await temporaryRoot();
+  try {
+    const store = new LocalArtifactStore(root, {
+      jobStateLookup: async (jobId) => (jobId === 'job-cleanup' ? 'succeeded' : 'running'),
+    });
+    await store.load();
+    const sharedBytes = Buffer.from('shared-content-addressed-payload');
+    const source = await store.putSource({ projectId: 'p', bytes: Buffer.from('source-bytes') });
+    const retained = await store.putDerivative({
+      projectId: 'p',
+      sourceArtifactId: source.artifactId,
+      jobId: 'job-active',
+      bytes: sharedBytes,
+      cleanupEligible: false,
+    });
+    const eligible = await store.putDerivative({
+      projectId: 'p',
+      sourceArtifactId: source.artifactId,
+      jobId: 'job-cleanup',
+      bytes: sharedBytes,
+      cleanupEligible: true,
+    });
+    assert.equal(retained.sha256, eligible.sha256);
+
+    assert.deepEqual(await store.cleanupEligibleDerivatives(), [eligible.artifactId]);
+    await assert.rejects(store.read(eligible.artifactId));
+    assert.deepEqual(await store.read(retained.artifactId), sharedBytes);
+    assert.equal((await store.verifyIntegrity(retained.artifactId)).artifactId, retained.artifactId);
+    assert.deepEqual(await store.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

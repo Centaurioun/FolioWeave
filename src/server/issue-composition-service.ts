@@ -54,6 +54,10 @@ export interface IssueCompositionRepositoryPort {
 export interface IssueCompositionArtifactStorePort {
   list(): Promise<NativeArtifactMetadata[]>;
   read(artifactId: string): Promise<Buffer>;
+  get?(artifactId: string): Promise<NativeArtifactMetadata | null>;
+  findSourceBySha256?(projectId: string, sha256: string): Promise<NativeArtifactMetadata | null>;
+  listByJobId?(jobId: string): Promise<NativeArtifactMetadata[]>;
+  verifyIntegrity?(artifactId: string): Promise<NativeArtifactMetadata | void>;
   putSource(input: { projectId: string; bytes: Buffer }): Promise<NativeArtifactMetadata>;
   putDerivative(input: {
     projectId: string;
@@ -227,8 +231,8 @@ export class IssueCompositionService {
     try {
       const output = await this.dependencies.compose({
         request,
-        sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
-        articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
+        sourceIdmlBytes: context.sourceIdmlBytes,
+        articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes })),
         compiledArticles: validated.compiledArticles,
       });
       if (request.producer === 'overflow-safe-v1') {
@@ -321,7 +325,7 @@ export class IssueCompositionService {
   private async markReconciliation(request: IssueCompositionRequest, digest: string, job: NativeJobRecord,
     currentRecord?: CompleteCompositionRecord, derivative?: NativeArtifactMetadata, qcArtifact?: NativeArtifactMetadata): Promise<void> {
     const persisted = this.findRecord(request.projectId, digest, job.jobId) ?? currentRecord;
-    const visible = await this.dependencies.artifacts.list().catch(() => []);
+    const visible = derivative && qcArtifact ? [] : await this.listJobArtifacts(job.jobId).catch(() => []);
     const derivativeRecord = derivative ?? visible.find((item) => item.jobId === job.jobId && item.kind === 'derivative');
     const qcRecord = qcArtifact ?? visible.find((item) => item.jobId === job.jobId && item.kind === 'report');
     if (persisted?.lifecycleStatus !== 'completed') {
@@ -433,7 +437,7 @@ export class IssueCompositionService {
       })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
       const compiled = await validateAndResolveCompiledArticle({
         article: resolved.article,
-        sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),
+        sourceDocxBytes: resolved.sourceDocxBytes,
         requested,
         capabilities: request.capabilities,
       });
@@ -452,33 +456,82 @@ export class IssueCompositionService {
     return { compiledArticles, compositionMetadata };
   }
 
+  private async getArtifact(artifactId: string): Promise<NativeArtifactMetadata | undefined> {
+    if (this.dependencies.artifacts.get) {
+      return (await this.dependencies.artifacts.get(artifactId)) ?? undefined;
+    }
+    return (await this.dependencies.artifacts.list()).find((item) => item.artifactId === artifactId);
+  }
+
+  private async listJobArtifacts(jobId: string): Promise<NativeArtifactMetadata[]> {
+    if (this.dependencies.artifacts.listByJobId) {
+      return this.dependencies.artifacts.listByJobId(jobId);
+    }
+    return (await this.dependencies.artifacts.list()).filter((item) => item.jobId === jobId);
+  }
+
+  private async findSourceArtifact(projectId: string, digest: string): Promise<NativeArtifactMetadata | undefined> {
+    if (this.dependencies.artifacts.findSourceBySha256) {
+      return (await this.dependencies.artifacts.findSourceBySha256(projectId, digest)) ?? undefined;
+    }
+    return (await this.dependencies.artifacts.list()).find(
+      (artifact) => artifact.kind === 'source' && artifact.projectId === projectId && artifact.sha256 === digest,
+    );
+  }
+
   private async ensureSourceArtifact(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<NativeArtifactMetadata> {
-    const list = await this.dependencies.artifacts.list();
-    const existing = list.find((artifact) => artifact.kind === 'source' && artifact.projectId === request.projectId && artifact.sha256 === request.idmlSourceSha256);
-    const source = existing ?? await this.dependencies.artifacts.putSource({ projectId: request.projectId, bytes: Buffer.from(context.sourceIdmlBytes) });
-    const read = await this.dependencies.artifacts.read(source.artifactId);
-    if (source.sha256 !== request.idmlSourceSha256 || source.sizeBytes !== context.sourceIdmlBytes.length || !read.equals(context.sourceIdmlBytes)) {
+    const existing = await this.findSourceArtifact(request.projectId, request.idmlSourceSha256);
+    const source = existing ?? await this.dependencies.artifacts.putSource({ projectId: request.projectId, bytes: context.sourceIdmlBytes });
+    if (source.sha256 !== request.idmlSourceSha256 || source.sizeBytes !== context.sourceIdmlBytes.length) {
       throw new Error('COMPOSITION_SOURCE_ARTIFACT_INTEGRITY_FAILURE');
+    }
+    if (this.dependencies.artifacts.verifyIntegrity) {
+      const verified = await this.dependencies.artifacts.verifyIntegrity(source.artifactId);
+      if (verified && (verified.sha256 !== request.idmlSourceSha256 || verified.sizeBytes !== context.sourceIdmlBytes.length)) {
+        throw new Error('COMPOSITION_SOURCE_ARTIFACT_INTEGRITY_FAILURE');
+      }
+    } else {
+      const read = await this.dependencies.artifacts.read(source.artifactId);
+      if (!read.equals(context.sourceIdmlBytes)) {
+        throw new Error('COMPOSITION_SOURCE_ARTIFACT_INTEGRITY_FAILURE');
+      }
     }
     return source;
   }
 
   private async getOrPutArtifact(kind: 'derivative' | 'report', projectId: string, sourceArtifactId: string, jobId: string, bytes: Buffer): Promise<NativeArtifactMetadata> {
     const digest = sha256(bytes);
-    const entries = await this.dependencies.artifacts.list();
+    const entries = await this.listJobArtifacts(jobId);
     const byJob = entries.filter((item) => item.jobId === jobId && item.projectId === projectId && item.kind === kind);
     if (byJob.length > 1) throw new Error('COMPOSITION_DUPLICATE_ARTIFACTS_REQUIRE_RECONCILIATION');
     const existing = byJob.find((item) => item.sha256 === digest && item.sourceArtifactId === sourceArtifactId);
     if (existing) {
-      if (!(await this.dependencies.artifacts.read(existing.artifactId)).equals(bytes)) throw new Error('COMPOSITION_ARTIFACT_CONTENT_MISMATCH');
+      if (kind === 'derivative' && this.dependencies.artifacts.verifyIntegrity) {
+        if (existing.sizeBytes !== bytes.length) throw new Error('COMPOSITION_ARTIFACT_CONTENT_MISMATCH');
+        const verified = await this.dependencies.artifacts.verifyIntegrity(existing.artifactId);
+        if (verified && (verified.sha256 !== digest || verified.sizeBytes !== bytes.length)) {
+          throw new Error('COMPOSITION_ARTIFACT_CONTENT_MISMATCH');
+        }
+      } else if (!(await this.dependencies.artifacts.read(existing.artifactId)).equals(bytes)) {
+        throw new Error('COMPOSITION_ARTIFACT_CONTENT_MISMATCH');
+      }
       return existing;
     }
     if (byJob.length) throw new Error('COMPOSITION_JOB_ARTIFACT_IDENTITY_CONFLICT');
     const artifact = kind === 'derivative'
-      ? await this.dependencies.artifacts.putDerivative({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes), validationStatus: 'structural' })
-      : await this.dependencies.artifacts.putReport({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes) });
-    if (artifact.sha256 !== digest || artifact.sizeBytes !== bytes.length ||
-        !(await this.dependencies.artifacts.read(artifact.artifactId)).equals(bytes)) throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
+      ? await this.dependencies.artifacts.putDerivative({ projectId, sourceArtifactId, jobId, bytes, validationStatus: 'structural' })
+      : await this.dependencies.artifacts.putReport({ projectId, sourceArtifactId, jobId, bytes });
+    if (artifact.sha256 !== digest || artifact.sizeBytes !== bytes.length) {
+      throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
+    }
+    if (kind === 'derivative' && this.dependencies.artifacts.verifyIntegrity) {
+      const verified = await this.dependencies.artifacts.verifyIntegrity(artifact.artifactId);
+      if (verified && (verified.sha256 !== digest || verified.sizeBytes !== bytes.length)) {
+        throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
+      }
+    } else if (!(await this.dependencies.artifacts.read(artifact.artifactId)).equals(bytes)) {
+      throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
+    }
     return artifact;
   }
 
@@ -575,8 +628,10 @@ export class IssueCompositionService {
     if (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId) {
       throw new Error('COMPOSITION_RECORD_ARTIFACTS_INCOMPLETE');
     }
-    const derivative = await this.dependencies.artifacts.list().then((items) => items.find((item) => item.artifactId === record.derivativeArtifactId));
-    const qc = await this.dependencies.artifacts.list().then((items) => items.find((item) => item.artifactId === record.qcArtifactId));
+    const [derivative, qc] = await Promise.all([
+      this.getArtifact(record.derivativeArtifactId),
+      this.getArtifact(record.qcArtifactId),
+    ]);
     if (!derivative || !qc || derivative.kind !== 'derivative' || qc.kind !== 'report' ||
         derivative.projectId !== record.projectId || qc.projectId !== record.projectId ||
         derivative.sourceArtifactId !== job.sourceArtifactId || qc.sourceArtifactId !== job.sourceArtifactId ||
@@ -587,9 +642,19 @@ export class IssueCompositionService {
         job.state === 'succeeded' && (job.resultArtifactIds?.length !== 2 || new Set(job.resultArtifactIds).size !== 2)) {
       throw new Error('COMPOSITION_ARTIFACT_JOB_LINEAGE_MISMATCH');
     }
-    const derivativeBytes = await this.dependencies.artifacts.read(derivative.artifactId);
+    if (this.dependencies.artifacts.verifyIntegrity) {
+      const verified = await this.dependencies.artifacts.verifyIntegrity(derivative.artifactId);
+      if (verified && (verified.sha256 !== record.derivativeSha256 || verified.sizeBytes !== derivative.sizeBytes)) {
+        throw new Error('COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE');
+      }
+    } else {
+      const derivativeBytes = await this.dependencies.artifacts.read(derivative.artifactId);
+      if (sha256(derivativeBytes) !== record.derivativeSha256) {
+        throw new Error('COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE');
+      }
+    }
     const qcBytes = await this.dependencies.artifacts.read(qc.artifactId);
-    if (sha256(derivativeBytes) !== record.derivativeSha256 || sha256(qcBytes) !== qc.sha256) {
+    if (sha256(qcBytes) !== qc.sha256) {
       throw new Error('COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE');
     }
     let report: unknown;
@@ -621,7 +686,7 @@ export class IssueCompositionService {
   }
 
   private async hasVisibleJobArtifacts(jobId: string): Promise<boolean> {
-    return (await this.dependencies.artifacts.list()).some((item) => item.jobId === jobId && (item.kind === 'derivative' || item.kind === 'report'));
+    return (await this.listJobArtifacts(jobId)).some((item) => item.jobId === jobId && (item.kind === 'derivative' || item.kind === 'report'));
   }
 
   private async recoverSucceededJob(request: IssueCompositionRequest, digest: string, context: ResolvedIssueComposition,
@@ -631,19 +696,35 @@ export class IssueCompositionService {
       return this.completeRecord(request, digest, record, job);
     }
     const resultIds = job.resultArtifactIds ?? [];
-    const available = await this.dependencies.artifacts.list();
+    const available = this.dependencies.artifacts.get
+      ? (await Promise.all(resultIds.map((id) => this.getArtifact(id)))).filter((item): item is NativeArtifactMetadata => Boolean(item))
+      : await this.listJobArtifacts(job.jobId);
     const derivative = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'derivative');
     const qc = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'report');
     if (!derivative || !qc) throw new Error('COMPOSITION_SUCCEEDED_JOB_ARTIFACTS_MISSING');
-    const [derivativeBytes, qcBytes] = await Promise.all([
-      this.dependencies.artifacts.read(derivative.artifactId), this.dependencies.artifacts.read(qc.artifactId),
-    ]);
+    let derivativeSha256: string;
+    let qcBytes: Buffer;
+    if (this.dependencies.artifacts.verifyIntegrity) {
+      const [, loadedQcBytes] = await Promise.all([
+        this.dependencies.artifacts.verifyIntegrity(derivative.artifactId),
+        this.dependencies.artifacts.read(qc.artifactId),
+      ]);
+      derivativeSha256 = derivative.sha256;
+      qcBytes = loadedQcBytes;
+    } else {
+      const [derivativeBytes, loadedQcBytes] = await Promise.all([
+        this.dependencies.artifacts.read(derivative.artifactId),
+        this.dependencies.artifacts.read(qc.artifactId),
+      ]);
+      derivativeSha256 = sha256(derivativeBytes);
+      qcBytes = loadedQcBytes;
+    }
     const report = JSON.parse(qcBytes.toString('utf8')) as {
       classification?: CompleteCompositionRecord['classification']; warnings?: string[];
       producerBinding?: CompositionProducerBinding;
     };
     const pending = this.buildRecord(request, digest, job.jobId, 'artifacts-published', {
-      derivativeArtifactId: derivative.artifactId, derivativeSha256: sha256(derivativeBytes), qcArtifactId: qc.artifactId,
+      derivativeArtifactId: derivative.artifactId, derivativeSha256, qcArtifactId: qc.artifactId,
       classification: report.classification, warnings: report.warnings ?? [],
       ...(report.producerBinding ? { producerBinding: report.producerBinding } : {}),
     }, record);

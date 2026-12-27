@@ -31,6 +31,8 @@ const SOURCES = 'source-bytes';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
+const CONTENT_BLOB_NAME = /^([a-f0-9]{64})\.blob$/;
+const SHARD_PREFIX_NAME = /^[a-f0-9]{2}$/;
 function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
   return kind === 'source' || kind === 'derivative' || kind === 'report';
 }
@@ -624,6 +626,12 @@ export async function verifyAndNormalizeApplicationPayload(
     ['derivative', new Map()],
     ['report', new Map()],
   ]);
+  const legacyByKind = new Map<ArtifactKind, Map<string, NativeArtifactMetadata>>([
+    ['source', new Map()],
+    ['derivative', new Map()],
+    ['report', new Map()],
+  ]);
+  const expectedContentBlobs = new Map<string, { sha256: string; sizeBytes: number }>();
 
   for (const entry of artifactRecords) {
     if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
@@ -631,6 +639,17 @@ export async function verifyAndNormalizeApplicationPayload(
     }
     artifactsById.set(entry.artifactId, entry);
     artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
+    if (entry.storageLayout === 'content-addressed-sha256') {
+      const existing = expectedContentBlobs.get(entry.sha256);
+      if (existing && existing.sizeBytes !== entry.sizeBytes) {
+        throw new Error('Artifact backup manifest is invalid');
+      }
+      if (!existing) {
+        expectedContentBlobs.set(entry.sha256, { sha256: entry.sha256, sizeBytes: entry.sizeBytes });
+      }
+    } else {
+      legacyByKind.get(entry.kind)!.set(entry.artifactId, entry);
+    }
   }
 
   const normalizedArtifactBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: artifactRecords }));
@@ -643,7 +662,7 @@ export async function verifyAndNormalizeApplicationPayload(
   for (const kind of ARTIFACT_KINDS) {
     const kindDir = await ensurePrivateDirectory(join(objectsRoot, kind), `artifact ${kind} directory`);
     const names = await readdir(kindDir);
-    const expected = artifactsByKind.get(kind)!;
+    const expected = legacyByKind.get(kind)!;
     if (names.length !== expected.size) {
       throw new Error('Artifact backup failed integrity or orphan checks');
     }
@@ -655,23 +674,81 @@ export async function verifyAndNormalizeApplicationPayload(
     }
   }
 
-  const sourceArtifacts = artifactsByKind.get('source')!;
-  for (const artifact of artifactsById.values()) {
-    const relPath = `artifacts-v1/objects/${artifact.kind}/${artifact.artifactId}.blob`;
-    const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
-    let valid: boolean;
-    try {
-      valid = await verifyPrivateBlobDigest(blobPath, artifact.sizeBytes, artifact.sha256, relPath, {
-        verifiedDigests: options.verifiedDigests,
-        maxFileBytes,
-        label: relPath,
-        onFileHashed: options.onFileHashed,
-      });
-    } catch {
+  const shaRootPath = join(objectsRoot, 'sha256');
+  let shaRootExists = false;
+  try {
+    await requirePrivateDirectory(shaRootPath, 'artifact sha256 directory');
+    shaRootExists = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (expectedContentBlobs.size > 0) {
       throw new Error('Artifact backup failed integrity or orphan checks');
     }
-    if (!valid) {
+  }
+
+  if (shaRootExists) {
+    const seenContentHashes = new Set<string>();
+    const shardNames = await readdir(shaRootPath);
+    for (const shard of shardNames) {
+      if (!SHARD_PREFIX_NAME.test(shard)) {
+        throw new Error('Artifact backup failed integrity or orphan checks');
+      }
+      const shardDir = await requirePrivateDirectory(join(shaRootPath, shard), `artifact sha256 shard ${shard}`);
+      const names = await readdir(shardDir);
+      for (const name of names) {
+        const match = CONTENT_BLOB_NAME.exec(name);
+        if (!match || !match[1]!.startsWith(shard) || !expectedContentBlobs.has(match[1]!)) {
+          throw new Error('Artifact backup failed integrity or orphan checks');
+        }
+        seenContentHashes.add(match[1]!);
+      }
+    }
+    if (seenContentHashes.size !== expectedContentBlobs.size) {
       throw new Error('Artifact backup failed integrity or orphan checks');
+    }
+  }
+
+  const verifiedContentHashes = new Set<string>();
+  const sourceArtifacts = artifactsByKind.get('source')!;
+  for (const artifact of artifactsById.values()) {
+    if (artifact.storageLayout === 'content-addressed-sha256') {
+      if (!verifiedContentHashes.has(artifact.sha256)) {
+        const prefix = artifact.sha256.slice(0, 2);
+        const relPath = `artifacts-v1/objects/sha256/${prefix}/${artifact.sha256}.blob`;
+        const blobPath = join(shaRootPath, prefix, `${artifact.sha256}.blob`);
+        let valid: boolean;
+        try {
+          valid = await verifyPrivateBlobDigest(blobPath, artifact.sizeBytes, artifact.sha256, relPath, {
+            verifiedDigests: options.verifiedDigests,
+            maxFileBytes,
+            label: relPath,
+            onFileHashed: options.onFileHashed,
+          });
+        } catch {
+          throw new Error('Artifact backup failed integrity or orphan checks');
+        }
+        if (!valid) {
+          throw new Error('Artifact backup failed integrity or orphan checks');
+        }
+        verifiedContentHashes.add(artifact.sha256);
+      }
+    } else {
+      const relPath = `artifacts-v1/objects/${artifact.kind}/${artifact.artifactId}.blob`;
+      const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
+      let valid: boolean;
+      try {
+        valid = await verifyPrivateBlobDigest(blobPath, artifact.sizeBytes, artifact.sha256, relPath, {
+          verifiedDigests: options.verifiedDigests,
+          maxFileBytes,
+          label: relPath,
+          onFileHashed: options.onFileHashed,
+        });
+      } catch {
+        throw new Error('Artifact backup failed integrity or orphan checks');
+      }
+      if (!valid) {
+        throw new Error('Artifact backup failed integrity or orphan checks');
+      }
     }
 
     if (!projectIds.has(artifact.projectId)) {

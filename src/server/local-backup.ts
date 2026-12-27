@@ -939,6 +939,7 @@ function validateApplicationFilePath(value: string): void {
   if (store === 'artifacts-v1') {
     if (parts.length === 1 && parts[0] === 'artifact-manifest-v1.json') return;
     if (parts.length === 3 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[2]!)) return;
+    if (parts.length === 4 && parts[0] === 'objects' && parts[1] === 'sha256' && /^[a-f0-9]{2}$/.test(parts[2]!) && /^[a-f0-9]{64}\.blob$/.test(parts[3]!) && parts[3]!.startsWith(parts[2]!)) return;
   }
   if (store === 'native-jobs-v1') {
     if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
@@ -953,7 +954,8 @@ function validateApplicationPath(value: string): void {
   if (APP_STORE_ROOTS.includes(store as typeof APP_STORE_ROOTS[number]) && parts.length === 0) return;
   if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
   if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
-  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
+  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report', 'sha256'].includes(parts[1]!)) return;
+  if (store === 'artifacts-v1' && parts.length === 3 && parts[0] === 'objects' && parts[1] === 'sha256' && /^[a-f0-9]{2}$/.test(parts[2]!)) return;
   validateApplicationFilePath(value);
 }
 

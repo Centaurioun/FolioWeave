@@ -28,6 +28,7 @@ test('new source writes reject forged native proof status before publishing byte
       /native|proof|verification|validation/i,
     );
     assert.deepEqual(await readdir(join(root, 'objects', 'source')), []);
+    assert.deepEqual(await readdir(join(root, 'objects', 'sha256')), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -52,7 +53,8 @@ test('new derivative writes reject forged native proof status before publishing 
     );
     assert.deepEqual(await readdir(join(root, 'objects', 'derivative')), []);
     assert.equal((await store.list()).some((item) => item.validationStatus === 'native-app-verified'), false);
-    assert.deepEqual(await readdir(join(root, 'objects', 'source')), [`${source.artifactId}.blob`]);
+    assert.deepEqual(await readdir(join(root, 'objects', 'sha256')), [source.sha256.slice(0, 2)]);
+    assert.deepEqual(await readdir(join(root, 'objects', 'sha256', source.sha256.slice(0, 2))), [`${source.sha256}.blob`]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

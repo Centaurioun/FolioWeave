@@ -1292,6 +1292,9 @@ export const NativeArtifactMetadataSchema = z.object({
   // remain valid and are treated as active by the artifact store.
   cleanupState: z.enum(['active', 'pending']).optional(),
   cleanupEligible: z.boolean().default(false),
+  // Optional storage layout marker. Older manifests without this field remain valid
+  // and resolve to legacy `objects/<kind>/<artifactId>.blob` paths.
+  storageLayout: z.enum(['legacy-uuid', 'content-addressed-sha256']).optional(),
   materializations: z.array(z.object({
     materializationId: z.string().regex(/^mat_[a-f0-9-]{36}$/),
     projectId: z.string().min(1).max(128),
