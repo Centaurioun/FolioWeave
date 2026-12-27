@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
@@ -85,6 +86,59 @@ const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
 const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single entry
 const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
+
+const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ValidatedArchiveSession>>();
+
+function buildArchiveSessionCacheKey(sha256: string, limits: ZipSecurityLimits): string {
+  return [
+    sha256,
+    limits.archiveLabel,
+    limits.maxCompressedBytes,
+    limits.maxUncompressedBytes,
+    limits.maxSingleEntryUncompressedBytes,
+    limits.maxEntries,
+    limits.maxCompressionRatio,
+  ].join('|');
+}
+
+function projectCachedSessionForOptions(
+  cached: ValidatedArchiveSession,
+  options: IdmlParseOptions
+): ValidatedArchiveSession {
+  const isSampleData = Boolean(options.isSampleData);
+  if (
+    cached.report.fileId === options.fileId &&
+    cached.report.fileName === options.fileName &&
+    cached.report.isSampleData === isSampleData
+  ) {
+    return cached;
+  }
+  return Object.freeze({
+    ...cached,
+    report: {
+      ...cached.report,
+      fileId: options.fileId,
+      fileName: options.fileName,
+      isSampleData,
+    },
+  });
+}
+
+/**
+ * Runs an async operation inside an isolated, request-scoped IDML archive session cache.
+ * Validated sessions are keyed by exact buffer SHA-256 and normalized ZipSecurityLimits,
+ * and are discarded automatically when the scope settles (resolve or reject).
+ */
+export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Promise<T> {
+  const scopeCache = new Map<string, ValidatedArchiveSession>();
+  return idmlArchiveSessionScopeStorage.run(scopeCache, async () => {
+    try {
+      return await fn();
+    } finally {
+      scopeCache.clear();
+    }
+  });
+}
 
 function toArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
@@ -651,6 +705,14 @@ export async function inspectIdmlArchiveSession(
   };
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const scopeCache = idmlArchiveSessionScopeStorage.getStore();
+  const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
+  if (scopeCache && cacheKey) {
+    const cached = scopeCache.get(cacheKey);
+    if (cached) {
+      return projectCachedSessionForOptions(cached, options);
+    }
+  }
   const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
 
   const zipManifest: ZipManifestEntry[] = [];
@@ -1586,7 +1648,7 @@ export async function inspectIdmlArchiveSession(
     textFramesById.set(frame.frameId, frame);
   }
 
-  return Object.freeze({
+  const session: ValidatedArchiveSession = Object.freeze({
     sha256,
     totalUncompressedBytes,
     entries,
@@ -1603,6 +1665,12 @@ export async function inspectIdmlArchiveSession(
     spreadPageTransforms,
     duplicateSpreadPageIds,
   });
+
+  if (scopeCache && cacheKey) {
+    scopeCache.set(cacheKey, session);
+  }
+
+  return session;
 }
 
 export async function inspectIdmlBuffer(
