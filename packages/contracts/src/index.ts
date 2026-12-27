@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { createAIArticleProposalSchema } from './ai-proposals.ts';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export { AIArticleProposalSourceSchema, type AIArticleProposalSource, AIArticleProposalMatchStatusSchema, type AIArticleProposalMatchStatus } from './ai-proposals.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -2050,40 +2052,10 @@ export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 // 8. AI PROPOSAL CONTRACTS (Section 6.6 & 16)
 // ---------------------------------------------------------------------------
 
-export const AIArticleProposalSourceSchema = z.enum(['gemini', 'deterministic-offline']);
-export type AIArticleProposalSource = z.infer<typeof AIArticleProposalSourceSchema>;
-
-export const AIArticleProposalMatchStatusSchema = z.enum(['matched', 'no-match']);
-export type AIArticleProposalMatchStatus = z.infer<typeof AIArticleProposalMatchStatusSchema>;
-
-export const AIArticleProposalSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  articleId: z.string().min(1),
-  suggestedEditorialType: EditorialContentRoleSchema,
-  recommendedArchetypeIds: z.array(z.string().min(1)),
-  rationale: z.string().min(1),
-  confidence: z.number().min(0).max(1),
-  unknowns: z.array(z.string()),
-  reviewRequired: z.literal(true),
-  source: AIArticleProposalSourceSchema,
-  matchStatus: AIArticleProposalMatchStatusSchema,
-  fallbackReason: z.string().min(1).optional(),
-}).superRefine((proposal, ctx) => {
-  if (proposal.matchStatus === 'matched' && proposal.recommendedArchetypeIds.length === 0) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['recommendedArchetypeIds'],
-      message: 'Matched AI proposals must include at least one recommended archetype ID.',
-    });
-  }
-  if (proposal.matchStatus === 'no-match' && proposal.recommendedArchetypeIds.length > 0) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['recommendedArchetypeIds'],
-      message: 'No-match AI proposals must not include recommended archetype IDs.',
-    });
-  }
-});
+export const AIArticleProposalSchema = createAIArticleProposalSchema(
+  SCHEMA_VERSION,
+  EditorialContentRoleSchema,
+);
 
 export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;
 

@@ -10,7 +10,6 @@ import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import {
-  AIArticleProposalSchema,
   CompositionProfileRefSchema,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
@@ -42,7 +41,6 @@ import {
 } from './packages/contracts/src/index.ts';
 import {
   applyIssuePlanUpdate,
-  recommendArchetypes,
   validateIssuePlanProposal,
 } from './packages/issue-planner/src/index.ts';
 import {
@@ -51,8 +49,9 @@ import {
 } from './packages/renderer-contracts/src/index.ts';
 import {
   getAIProviderStatus,
-  suggestArticleArchetypeWithGemini,
+  type suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
+import { registerAiSuggestionRoutes } from './src/server/ai-suggestion-routes.ts';
 import {
   signNativePublishingApproval,
   verifyNativePublishingApprovalWithKey,
@@ -3062,108 +3061,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   }));
 
   // 16. Explicit, short-lived consent and single-use Gemini request, plus local consent-free offline fallback.
-  const isAIProviderAvailable = () =>
-    Boolean(options.aiSuggestionProvider) || getAIProviderStatus().available;
-
-  app.post('/api/ai/consent', (req, res) => {
-    if (!isAIProviderAvailable()) return res.status(503).json({ error: 'AI_PROVIDER_UNAVAILABLE' });
-    const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
-    if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const normalizedProjectId = String(projectId || '');
-    const project = repository.getProject(normalizedProjectId);
-    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
-    return res.status(201).json({ grant, expiresInMs: 120000 });
-  });
-  app.post('/api/ai/consent/revoke', (req, res) => {
-    const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
-    return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
-  });
-  app.post('/api/ai/suggest-article', async (req, res) => {
-    if (!isAIProviderAvailable()) return res.status(503).json({ error: 'AI_PROVIDER_UNAVAILABLE' });
-    const { projectId, articleId, grant } = req.body ?? {};
-    const normalizedProjectId = String(projectId || '');
-    const project = repository.getProject(normalizedProjectId);
-    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    if (typeof grant !== 'string' || !aiConsentGrants.consume(grant, project.projectId, article.articleId, article.sourceSha256)) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
-    const controller = new AbortController();
-    const handleClientClose = () => {
-      if (!res.writableEnded) controller.abort();
-    };
-    res.on('close', handleClientClose);
-    try {
-      const archetypes = repository.getProjectArchetypes(project.projectId);
-      const proposal = options.aiSuggestionProvider
-        ? await options.aiSuggestionProvider(article, archetypes)
-        : await suggestArticleArchetypeWithGemini(article, archetypes, { signal: controller.signal });
-      return res.json({ proposal });
-    } catch {
-      // Provider exceptions can contain request payloads, account identifiers, or credentials.
-      return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
-    } finally {
-      res.off('close', handleClientClose);
-    }
-  });
-  app.post('/api/ai/suggest-article-offline', (req, res) => {
-    const { projectId, articleId, fallbackReason } = req.body ?? {};
-    const normalizedProjectId = String(projectId || '');
-    const project = repository.getProject(normalizedProjectId);
-    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-
-    const normalizedFallbackReason =
-      typeof fallbackReason === 'string' && fallbackReason.trim().length > 0
-        ? fallbackReason.trim().slice(0, 160)
-        : undefined;
-
-    const archetypes = repository.getProjectArchetypes(project.projectId);
-    const recommendations = recommendArchetypes(article, archetypes, 3);
-
-    if (recommendations.length === 0) {
-      const noMatchProposal = AIArticleProposalSchema.parse({
-        schemaVersion: SCHEMA_VERSION,
-        articleId: article.articleId,
-        suggestedEditorialType: article.editorialType,
-        recommendedArchetypeIds: [],
-        rationale:
-          'Projede reddedilmemiş kayıtlı mizanpaj arketipi bulunamadı. Tasarımcı incelemesi gerekir.',
-        confidence: 0,
-        unknowns: [
-          'Reddedilmemiş arketip adayı bulunamadı; IDML arşivi veya Tasarım DNA\'sı incelemesi gerekir.',
-        ],
-        reviewRequired: true,
-        source: 'deterministic-offline',
-        matchStatus: 'no-match',
-        ...(normalizedFallbackReason ? { fallbackReason: normalizedFallbackReason } : {}),
-      });
-      return res.json({ proposal: noMatchProposal });
-    }
-
-    const top = recommendations[0]!;
-    const proposal = AIArticleProposalSchema.parse({
-      schemaVersion: SCHEMA_VERSION,
-      articleId: article.articleId,
-      suggestedEditorialType: article.editorialType,
-      recommendedArchetypeIds: recommendations.map((item) => item.archetypeId),
-      rationale: `Yerel deterministik yapısal sıralama (en yüksek puan ${top.score}; Gemini değildir). ${top.evidence.slice(0, 2).join(' · ')}. Tasarımcı doğrulaması gerekir.`,
-      confidence: Math.max(0, Math.min(1, top.score)),
-      unknowns: [
-        'Yerel deterministik sıralama yalnızca yapısal rol ve yuva eşleşmesine dayanır; yerel dizgi/uyum ölçümü değildir.',
-      ],
-      reviewRequired: true,
-      source: 'deterministic-offline',
-      matchStatus: 'matched',
-      ...(normalizedFallbackReason ? { fallbackReason: normalizedFallbackReason } : {}),
-    });
-    return res.json({ proposal });
+  registerAiSuggestionRoutes(app, {
+    repository,
+    aiConsentGrants,
+    aiSuggestionProvider: options.aiSuggestionProvider,
   });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
