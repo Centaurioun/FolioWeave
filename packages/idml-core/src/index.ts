@@ -233,17 +233,19 @@ function parseBoundsAttribute(rawBounds: unknown): {
 }
 
 type XmlNode = Record<string, unknown>;
-
 function isXmlNode(value: unknown): value is XmlNode {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
 function asXmlNode(value: unknown): XmlNode | undefined {
   return isXmlNode(value) ? value : undefined;
 }
-
 function toXmlNodeArray(value: unknown): XmlNode[] {
   return toArray(value as unknown | unknown[] | undefined).filter(isXmlNode);
+}
+function readXmlTextProp(value: unknown, allowNumber = false): string | null {
+  if (typeof value === 'string' || (allowNumber && typeof value === 'number')) return String(value);
+  const text = asXmlNode(value)?.['#text'];
+  return text ? String(text) : null;
 }
 
 function extractBoundsFromGeometry(node: XmlNode): {
@@ -1147,31 +1149,10 @@ export async function inspectIdmlArchiveSession(
           const styleId = String(s['@_Self'] || '');
           if (!styleId) continue;
           const props = asXmlNode(s.Properties);
-          const fontProp = props?.AppliedFont;
-          const fontPropNode = asXmlNode(fontProp);
-          const fontFamily =
-            typeof fontProp === 'string'
-              ? fontProp
-              : fontPropNode?.['#text']
-              ? String(fontPropNode['#text'])
-              : null;
+          const fontFamily = readXmlTextProp(props?.AppliedFont);
           const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
-          const leadingProp = props?.Leading;
-          const leadingPropNode = asXmlNode(leadingProp);
-          const leading =
-            typeof leadingProp === 'string' || typeof leadingProp === 'number'
-              ? String(leadingProp)
-              : leadingPropNode?.['#text']
-              ? String(leadingPropNode['#text'])
-              : null;
-          const basedOnProp = props?.BasedOn;
-          const basedOnPropNode = asXmlNode(basedOnProp);
-          const basedOn =
-            typeof basedOnProp === 'string'
-              ? basedOnProp
-              : basedOnPropNode?.['#text']
-              ? String(basedOnPropNode['#text'])
-              : null;
+          const leading = readXmlTextProp(props?.Leading, true);
+          const basedOn = readXmlTextProp(props?.BasedOn);
 
           styles.push({
             styleId,
