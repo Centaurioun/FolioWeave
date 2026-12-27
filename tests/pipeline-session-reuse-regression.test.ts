@@ -22,9 +22,16 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+import {
+  composeOverflowSafeV1,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+} from '../src/server/overflow-composition-profile.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import {
+  digestIssueCompositionProposal,
   SCHEMA_VERSION,
+  type IssueCompositionRequest,
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
@@ -165,6 +172,156 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
     assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${loadAsyncCalls}`);
     assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
     assert.deepEqual(composed.orderedFrameIds, [existingFrame.frameId, 'tf_cont_2']);
+  } finally {
+    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+  }
+});
+
+test('composeOverflowSafeV1 reuses source/output archive sessions and triggers at most 4 IDML JSZip.loadAsync calls', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const docxZip = new JSZip();
+  docxZip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  docxZip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  docxZip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">İstanbul ve Iğdır Arasında Tipografi Oturumu</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">Türkçe karakterler ŞĞÜÖÇİ şğüöçı ile oturum yeniden kullanım doğrulaması.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">İkinci gövde paragrafı deterministik paket çıktısını ve değişmeyen giriş sayısını doğrular.</w:t></w:r></w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`
+  );
+  const sourceDocxBytes = await docxZip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(sourceDocxBytes, {
+    articleId: 'art-overflow-session-reuse',
+    sourceFileId: 'file-docx-overflow-session-reuse',
+    fileName: 'overflow-session-reuse.docx',
+  });
+  const compiled = await compileDocxFidelity(sourceDocxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'proj-overflow-session-reuse',
+    idmlSourceFileId: 'file-idml-overflow-session-reuse',
+    idmlSourceSha256: sha256(sourceIdmlBytes),
+    planId: 'plan-overflow-session-reuse',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [
+      {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId: 'u201',
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+        roleStyleMappings: roles.map((role) => ({
+          role,
+          paragraphStyleId:
+            role === 'headline' || role === 'heading'
+              ? 'ParagraphStyle/Baslik_Ana'
+              : role === 'subtitle' || role === 'byline' || role === 'lead' || role === 'pullQuote'
+                ? 'ParagraphStyle/Spot_Giris'
+                : 'ParagraphStyle/Govde_Metin',
+        })),
+        blocks: article.segments.map((segment, orderIndex) => ({
+          sourceBlockId: segment.sourceBlockId,
+          orderIndex,
+          role: segment.role,
+          preservationStatus: segment.preservationStatus,
+        })),
+      },
+    ],
+    idempotencyKey: 'overflow-session-reuse-1',
+  };
+  const request: IssueCompositionRequest = {
+    ...unsigned,
+    proposalDigest: await digestIssueCompositionProposal(unsigned),
+  };
+
+  const originalLoadAsync = JSZip.loadAsync;
+  let idmlLoadAsyncCalls = 0;
+  let docxLoadAsyncCalls = 0;
+  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+    const payload = args[0];
+    if (Buffer.isBuffer(payload) && payload.equals(sourceDocxBytes)) {
+      docxLoadAsyncCalls++;
+    } else {
+      idmlLoadAsyncCalls++;
+    }
+    return originalLoadAsync.apply(JSZip, args);
+  }) as typeof JSZip.loadAsync;
+
+  try {
+    const result = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+
+    assert.equal(
+      idmlLoadAsyncCalls,
+      4,
+      `Expected 4 IDML ZIP decompressions (2 in overflow-composition-profile.ts + 2 in multi-frame.ts), got ${idmlLoadAsyncCalls}`
+    );
+    assert.ok(docxLoadAsyncCalls >= 1, 'Expected DOCX ledger/compiler loads to be counted separately');
+    assert.equal(result.structuralValidationReport.status, 'passed');
+    assert.equal(result.structuralValidationReport.nativeLayoutVerified, false);
+    assert.equal(result.outputSha256, sha256(result.buffer));
+
+    // Verify unchangedEntryCount matches an independent full archive byte diff
+    const [srcZip, outZip] = await Promise.all([
+      originalLoadAsync.call(JSZip, sourceIdmlBytes),
+      originalLoadAsync.call(JSZip, result.buffer),
+    ]);
+    let expectedUnchanged = 0;
+    for (const [entryPath, srcFile] of Object.entries(srcZip.files)) {
+      if (srcFile.dir) continue;
+      const outFile = outZip.file(entryPath);
+      assert.ok(outFile, `Expected source entry ${entryPath} in composed output`);
+      const [srcBytes, outBytes] = await Promise.all([srcFile.async('nodebuffer'), outFile.async('nodebuffer')]);
+      if (srcBytes.equals(outBytes)) expectedUnchanged++;
+    }
+    assert.equal(result.structuralValidationReport.unchangedEntryCount, expectedUnchanged);
+
+    // Determinism: a second run produces byte-identical output and identical unchangedEntryCount
+    idmlLoadAsyncCalls = 0;
+    const second = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+    assert.equal(idmlLoadAsyncCalls, 4);
+    assert.equal(second.buffer.equals(result.buffer), true);
+    assert.equal(second.outputSha256, result.outputSha256);
+    assert.equal(
+      second.structuralValidationReport.unchangedEntryCount,
+      result.structuralValidationReport.unchangedEntryCount
+    );
   } finally {
     (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
   }
