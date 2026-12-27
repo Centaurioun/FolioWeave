@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { createAppServer } from '../server.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const SECRET = 'stage-zero-discovery-local-pairing-secret-123456';
 const tokensByOrigin = new Map<string, string>();
@@ -28,7 +29,9 @@ async function request(url: string, method: string, headers: Record<string,strin
 }
 async function fixture(t: import('node:test').TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-http-')); t.after(() => rm(dir, { recursive: true, force: true }));
-  const app = await createAppServer({ dataRoot: path.join(dir, 'data'), pairingSecret: SECRET, nativeDiscoveryEnabled: true });
+  const dataRoot = path.join(dir, 'data');
+  const projectRepository = await createLeasedTestProjectRepository(dataRoot);
+  const app = await createAppServer({ dataRoot, projectRepository, pairingSecret: SECRET, nativeDiscoveryEnabled: true });
   const f = await listen(app); t.after(() => { tokensByOrigin.delete(f.base); return new Promise<void>((resolve) => f.server.close(() => resolve())); }); return f;
 }
 async function ownerCookie(f: Awaited<ReturnType<typeof fixture>>) {
