@@ -319,10 +319,15 @@ test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) 
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
   expect(legacy).toBeTruthy();
-  await page.route(`**/api/projects/${legacy!.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${legacy!.projectId}/idml-reports*`, async (route) => {
     const response = await route.fetch();
-    const snapshot = await response.json();
-    for (const report of Object.values(snapshot.idmlReports) as Array<Record<string, any>>) {
+    const payload = await response.json();
+    const reports = Array.isArray(payload.items)
+      ? (payload.items as Array<Record<string, any>>)
+      : payload.idmlReport
+      ? [payload.idmlReport as Record<string, any>]
+      : [];
+    for (const report of reports) {
       for (const frame of report.textFrames ?? []) {
         delete frame.rawBounds;
         delete frame.worldBounds;
@@ -335,7 +340,11 @@ test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) 
         }
       }
     }
-    await route.fulfill({ response, json: snapshot });
+    await route.fulfill({
+      status: response.status(),
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(payload),
+    });
   });
   await page.getByLabel(projectSelect).selectOption({ label: '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry' });
   await openSection(page, /Mizanpaj Çalışma Alanı/);
@@ -1058,7 +1067,7 @@ test('hides the previous project snapshot while the newly selected project is lo
 
   const captured = createDeferred<void>();
   const release = createDeferred<void>();
-  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectB!.projectId}/overview`, async (route) => {
     captured.resolve();
     await release.promise;
     await route.continue();
@@ -1075,14 +1084,14 @@ test('hides the previous project snapshot while the newly selected project is lo
   await openSection(page, /Kontrol Merkezi/);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
   await expect(oldStory).toHaveCount(0);
-  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+  await page.unroute(`**/api/projects/${projectB!.projectId}/overview`);
 
   await page.getByLabel(projectSelect).selectOption({ label: syntheticProject });
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   await expect(oldStory).toBeVisible();
   const failedLoadCaptured = createDeferred<void>();
   const releaseFailedLoad = createDeferred<void>();
-  await page.route(`**/api/projects/${projectB!.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectB!.projectId}/overview`, async (route) => {
     failedLoadCaptured.resolve();
     await releaseFailedLoad.promise;
     await route.fulfill({
@@ -1100,7 +1109,7 @@ test('hides the previous project snapshot while the newly selected project is lo
   releaseFailedLoad.resolve();
   await expect(page.getByRole('alert')).toContainText('Synthetic initial project load failure');
   await expect(oldStory).toHaveCount(0);
-  await page.unroute(`**/api/projects/${projectB!.projectId}`);
+  await page.unroute(`**/api/projects/${projectB!.projectId}/overview`);
 });
 
 test('isolates delayed upload and fixture continuations across A -> B and A -> B -> A while preserving original-project persistence', async ({ page }) => {
@@ -1136,7 +1145,7 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
   let unexpectedProjectARefreshes = 0;
   let watchUnexpectedProjectARefreshes = false;
 
-  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectA.projectId}/overview`, async (route) => {
     if (watchUnexpectedProjectARefreshes && route.request().method() === 'GET') {
       unexpectedProjectARefreshes += 1;
     }
@@ -1339,7 +1348,7 @@ test('isolates delayed upload and fixture continuations across A -> B and A -> B
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
 
-  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.unroute(`**/api/projects/${projectA.projectId}/overview`);
 });
 
 test('isolates delayed snapshot success and failure races across A -> B and A -> B -> A', async ({ page }) => {
@@ -1368,7 +1377,7 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   const snapSuccessCaptured = createDeferred<void>();
   const releaseSnapSuccess = createDeferred<void>();
   const snapSuccessHandlerFinished = createDeferred<void>();
-  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectA.projectId}/overview`, async (route) => {
     try {
       const response = await route.fetch();
       snapSuccessCaptured.resolve();
@@ -1387,14 +1396,14 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   // Switch back to B while A's snapshot is still held
   const snapSuccessAborted = page.waitForEvent(
     'requestfailed',
-    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}/overview`)
   );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
   await snapSuccessAborted;
   releaseSnapSuccess.resolve();
   await snapSuccessHandlerFinished.promise;
-  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.unroute(`**/api/projects/${projectA.projectId}/overview`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
@@ -1403,7 +1412,7 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   const snapFailCaptured = createDeferred<void>();
   const releaseSnapFail = createDeferred<void>();
   const snapFailHandlerFinished = createDeferred<void>();
-  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectA.projectId}/overview`, async (route) => {
     try {
       snapFailCaptured.resolve();
       await releaseSnapFail.promise;
@@ -1424,14 +1433,14 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
 
   const snapFailAborted = page.waitForEvent(
     'requestfailed',
-    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}/overview`)
   );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
   await snapFailAborted;
   releaseSnapFail.resolve();
   await snapFailHandlerFinished.promise;
-  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.unroute(`**/api/projects/${projectA.projectId}/overview`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByLabel(projectSelect)).toHaveValue(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
@@ -1442,7 +1451,7 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
   const releaseFirstSnap = createDeferred<void>();
   const firstSnapHandlerFinished = createDeferred<void>();
   let snapCalls = 0;
-  await page.route(`**/api/projects/${projectA.projectId}`, async (route) => {
+  await page.route(`**/api/projects/${projectA.projectId}/overview`, async (route) => {
     snapCalls += 1;
     if (snapCalls === 1) {
       try {
@@ -1467,7 +1476,7 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
 
   const firstSnapAborted = page.waitForEvent(
     'requestfailed',
-    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}`)
+    (request) => request.url().endsWith(`/api/projects/${projectA.projectId}/overview`)
   );
   await page.getByLabel(projectSelect).selectOption(projectB.projectId);
   await expect(page.getByRole('heading', { name: projectBName })).toBeVisible();
@@ -1478,7 +1487,7 @@ test('isolates delayed snapshot success and failure races across A -> B and A ->
 
   releaseFirstSnap.resolve();
   await firstSnapHandlerFinished.promise;
-  await page.unroute(`**/api/projects/${projectA.projectId}`);
+  await page.unroute(`**/api/projects/${projectA.projectId}/overview`);
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
   await expect(page.getByRole('heading', { name: projectAName, exact: true })).toBeVisible();
 });

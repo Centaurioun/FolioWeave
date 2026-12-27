@@ -101,6 +101,45 @@ export interface WorkspaceSnapshot {
   designDna?: ProjectDesignDnaSummaryDto;
 }
 
+export interface ProjectOverviewCountsDto {
+  files: number;
+  idmlFiles: number;
+  docxFiles: number;
+  pdfFiles: number;
+  idmlReports: number;
+  articles: number;
+  issuePlans: number;
+  issueCompositions: number;
+}
+
+export interface ProjectOverviewDto {
+  project: ProjectRecord;
+  projectRevision: number;
+  counts: ProjectOverviewCountsDto;
+  designProfile: DesignProfile;
+  designDna?: ProjectDesignDnaSummaryDto;
+}
+
+export type StructuredArticleSummaryDto = Omit<StructuredArticle, 'segments'> & {
+  segmentCount: number;
+};
+
+export type IdmlInspectionReportSummaryDto = Omit<
+  IdmlInspectionReport,
+  'spreads' | 'textFrames' | 'imageFrames' | 'stories' | 'styles' | 'zipManifest' | 'findings'
+> & {
+  findingsCount: number;
+};
+
+export interface PaginatedResponseDto<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+  projectRevision: number;
+}
+
 export interface GeneratedArtifactRecord {
   kind: string;
   fileId: string;
@@ -236,12 +275,42 @@ export interface IssuePlanOptimizePreviewResponse {
   candidatePlans: AlternativeIssuePlanProposal[];
 }
 
+export class ApiHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
+    const rawError = typeof data.error === 'string' ? data.error : undefined;
+    throw new ApiHttpError(
+      rawError || `İstek başarısız oldu (HTTP ${res.status})`,
+      res.status,
+      rawError
+    );
   }
   return data as T;
+}
+
+function buildPaginationQuery(options?: {
+  limit?: number;
+  cursor?: string | null;
+  fields?: 'summary' | 'full';
+}): string {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set('limit', String(options.limit));
+  if (options?.cursor) params.set('cursor', options.cursor);
+  if (options?.fields) params.set('fields', options.fields);
+  const encoded = params.toString();
+  return encoded ? `?${encoded}` : '';
 }
 
 export const api = {
@@ -269,6 +338,88 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getProjectOverview(projectId: string, signal?: AbortSignal): Promise<ProjectOverviewDto> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/overview`, { signal }).then((r) =>
+      handleJson<ProjectOverviewDto>(r)
+    );
+  },
+
+  listProjectFiles(
+    projectId: string,
+    options?: { limit?: number; cursor?: string | null; signal?: AbortSignal }
+  ): Promise<PaginatedResponseDto<UploadedFileRecord>> {
+    const query = buildPaginationQuery(options);
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/files${query}`, {
+      signal: options?.signal,
+    }).then((r) => handleJson<PaginatedResponseDto<UploadedFileRecord>>(r));
+  },
+
+  listProjectArticles(
+    projectId: string,
+    options?: { limit?: number; cursor?: string | null; fields?: 'summary' | 'full'; signal?: AbortSignal }
+  ): Promise<PaginatedResponseDto<StructuredArticle | StructuredArticleSummaryDto>> {
+    const query = buildPaginationQuery(options);
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/articles${query}`, {
+      signal: options?.signal,
+    }).then((r) =>
+      handleJson<PaginatedResponseDto<StructuredArticle | StructuredArticleSummaryDto>>(r)
+    );
+  },
+
+  getProjectArticle(
+    projectId: string,
+    articleId: string,
+    signal?: AbortSignal
+  ): Promise<{ article: StructuredArticle; projectRevision: number }> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}`,
+      { signal }
+    ).then((r) => handleJson<{ article: StructuredArticle; projectRevision: number }>(r));
+  },
+
+  listProjectIdmlReports(
+    projectId: string,
+    options?: { limit?: number; cursor?: string | null; fields?: 'summary' | 'full'; signal?: AbortSignal }
+  ): Promise<PaginatedResponseDto<IdmlInspectionReport | IdmlInspectionReportSummaryDto>> {
+    const query = buildPaginationQuery(options);
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/idml-reports${query}`, {
+      signal: options?.signal,
+    }).then((r) =>
+      handleJson<PaginatedResponseDto<IdmlInspectionReport | IdmlInspectionReportSummaryDto>>(r)
+    );
+  },
+
+  getProjectIdmlReport(
+    projectId: string,
+    fileId: string,
+    signal?: AbortSignal
+  ): Promise<{ idmlReport: IdmlInspectionReport; projectRevision: number }> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/idml-reports/${encodeURIComponent(fileId)}`,
+      { signal }
+    ).then((r) => handleJson<{ idmlReport: IdmlInspectionReport; projectRevision: number }>(r));
+  },
+
+  listProjectIssuePlans(
+    projectId: string,
+    options?: { limit?: number; cursor?: string | null; signal?: AbortSignal }
+  ): Promise<PaginatedResponseDto<VersionedIssuePlan>> {
+    const query = buildPaginationQuery(options);
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans${query}`, {
+      signal: options?.signal,
+    }).then((r) => handleJson<PaginatedResponseDto<VersionedIssuePlan>>(r));
+  },
+
+  listProjectCompositions(
+    projectId: string,
+    options?: { limit?: number; cursor?: string | null; signal?: AbortSignal }
+  ): Promise<PaginatedResponseDto<IssueCompositionRecord>> {
+    const query = buildPaginationQuery(options);
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/compositions${query}`, {
+      signal: options?.signal,
+    }).then((r) => handleJson<PaginatedResponseDto<IssueCompositionRecord>>(r));
   },
 
   getCompiledManuscript(
@@ -316,6 +467,7 @@ export const api = {
       | { status: 'completed'; stateVersion: number }
       | { status: 'failed'; retryable: boolean; error: string }
       | { status: 'skipped' };
+    projectRevision?: number;
   }> {
     const form = new FormData();
     form.append('file', file);
@@ -335,6 +487,7 @@ export const api = {
           | { status: 'completed'; stateVersion: number }
           | { status: 'failed'; retryable: boolean; error: string }
           | { status: 'skipped' };
+        projectRevision?: number;
       }>(r)
     );
   },
@@ -370,6 +523,7 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    projectRevision?: number;
   }> {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
       method: 'POST',
@@ -380,6 +534,7 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        projectRevision?: number;
       }>(r)
     );
   },
@@ -408,13 +563,23 @@ export const api = {
       sectionConstraints?: IssueSectionConstraint[];
       reviewedTransition?: ReviewedSectionTransition;
     }
-  ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {
+  ): Promise<{
+    plan: VersionedIssuePlan;
+    warnings: string[];
+    transitionRecord?: IssuePlanTransitionAuditRecord;
+    projectRevision?: number;
+  }> {
     return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) =>
-      handleJson<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }>(r)
+      handleJson<{
+        plan: VersionedIssuePlan;
+        warnings: string[];
+        transitionRecord?: IssuePlanTransitionAuditRecord;
+        projectRevision?: number;
+      }>(r)
     );
   },
 
@@ -470,6 +635,7 @@ export const api = {
     idmlDownloadUrl: string;
     qcDownloadUrl: string;
     nativeLayoutVerified: false;
+    projectRevision?: number;
   }> {
     return apiFetch(`/api/issue-plans/${encodeURIComponent(payload.planId)}/compose-idml`, {
       method: 'POST',
@@ -525,14 +691,14 @@ export const api = {
   extractDesignDna(
     projectId: string,
     payload: { eraId?: string; eraLabel?: string } = {}
-  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
+  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto; projectRevision?: number }> {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       cache: 'no-store',
     }).then((r) =>
-      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>(r)
+      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto; projectRevision?: number }>(r)
     );
   },
 
@@ -550,6 +716,7 @@ export const api = {
     rule: SynthesizedDesignRule;
     designProfile: DesignProfile;
     designDna: ProjectDesignDnaSummaryDto;
+    projectRevision?: number;
   }> {
     return apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
@@ -564,6 +731,7 @@ export const api = {
         rule: SynthesizedDesignRule;
         designProfile: DesignProfile;
         designDna: ProjectDesignDnaSummaryDto;
+        projectRevision?: number;
       }>(r)
     );
   },
@@ -582,6 +750,7 @@ export const api = {
     archetype: ProvenanceRichLayoutArchetype;
     designProfile: DesignProfile;
     designDna: ProjectDesignDnaSummaryDto;
+    projectRevision?: number;
   }> {
     return apiFetch(
       `/api/projects/${encodeURIComponent(projectId)}/design-dna/archetypes/${encodeURIComponent(archetypeId)}/review`,
@@ -596,6 +765,7 @@ export const api = {
         archetype: ProvenanceRichLayoutArchetype;
         designProfile: DesignProfile;
         designDna: ProjectDesignDnaSummaryDto;
+        projectRevision?: number;
       }>(r)
     );
   },
@@ -616,6 +786,7 @@ export const api = {
     trace: EditorialOverrideTraceDto;
     chainVerification: { valid: true; count: number } | { valid: false; error: string };
     designDna: ProjectDesignDnaSummaryDto;
+    projectRevision?: number;
   }> {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/overrides`, {
       method: 'POST',
@@ -627,6 +798,7 @@ export const api = {
         trace: EditorialOverrideTraceDto;
         chainVerification: { valid: true; count: number } | { valid: false; error: string };
         designDna: ProjectDesignDnaSummaryDto;
+        projectRevision?: number;
       }>(r)
     );
   },

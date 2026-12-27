@@ -2,7 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { gzipSync } from 'node:zlib';
+import { Readable } from 'node:stream';
+import { createGzip } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
@@ -66,7 +67,7 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
-import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
+import { PaginationValidationError, ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
@@ -207,6 +208,94 @@ function acceptsGzip(acceptEncoding: string | undefined): boolean {
     return true;
   }
   return false;
+}
+
+function normalizeEtagToken(token: string): string {
+  const trimmed = token.trim();
+  return trimmed.startsWith('W/') || trimmed.startsWith('w/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function etagMatchesIfNoneMatch(ifNoneMatch: string | undefined, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const target = normalizeEtagToken(etag);
+  for (const rawCandidate of ifNoneMatch.split(',')) {
+    const candidate = rawCandidate.trim();
+    if (candidate === '*') return true;
+    if (normalizeEtagToken(candidate) === target) return true;
+  }
+  return false;
+}
+
+function sendJsonWithEtagAndGzip(
+  req: express.Request,
+  res: express.Response,
+  payload: unknown,
+  etagPrefix: string,
+): void {
+  const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+  const contentHash = crypto.createHash('sha256').update(jsonBuffer).digest('hex').slice(0, 16);
+  const etag = `"${etagPrefix}-${contentHash}"`;
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'private, no-cache');
+
+  if (etagMatchesIfNoneMatch(req.header('if-none-match'), etag)) {
+    res.status(304).end();
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (acceptsGzip(req.header('accept-encoding'))) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.status(200);
+    const gzip = createGzip();
+    const source = Readable.from([jsonBuffer]);
+    const handleStreamError = () => {
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    };
+    source.on('error', handleStreamError);
+    gzip.on('error', handleStreamError);
+    source.pipe(gzip).pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Length', String(jsonBuffer.byteLength));
+  res.status(200).end(jsonBuffer);
+}
+
+function parsePaginationQuery(
+  query: express.Request['query'],
+  options: { allowFields?: boolean } = {},
+): { limit?: number; cursor?: string; fields?: 'summary' | 'full' } {
+  let limit: number | undefined;
+  if (query.limit !== undefined && query.limit !== '') {
+    if (typeof query.limit !== 'string' || !/^\d+$/.test(query.limit.trim())) {
+      throw new PaginationValidationError('INVALID_PAGE_LIMIT', 'limit parametresi pozitif bir tam sayı olmalıdır.');
+    }
+    limit = Number.parseInt(query.limit.trim(), 10);
+  }
+
+  let cursor: string | undefined;
+  if (query.cursor !== undefined && query.cursor !== '') {
+    if (typeof query.cursor !== 'string') {
+      throw new PaginationValidationError('INVALID_CURSOR', 'Geçersiz sayfalama imleci (cursor).');
+    }
+    cursor = query.cursor;
+  }
+
+  let fields: 'summary' | 'full' | undefined;
+  if (options.allowFields && query.fields !== undefined && query.fields !== '') {
+    if (query.fields !== 'summary' && query.fields !== 'full') {
+      throw new PaginationValidationError('INVALID_FIELDS', 'fields parametresi "summary" veya "full" olmalıdır.');
+    }
+    fields = query.fields;
+  }
+
+  return { limit, cursor, fields };
 }
 
 export interface AppServerOptions {
@@ -613,6 +702,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (readOnly) {
     const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
       ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+      ['GET', /^\/api\/projects\/[^/]+\/overview$/],
+      ['GET', /^\/api\/projects\/[^/]+\/files$/],
+      ['GET', /^\/api\/projects\/[^/]+\/articles$/],
+      ['GET', /^\/api\/projects\/[^/]+\/articles\/[^/]+$/],
+      ['GET', /^\/api\/projects\/[^/]+\/idml-reports$/],
+      ['GET', /^\/api\/projects\/[^/]+\/idml-reports\/[^/]+$/],
+      ['GET', /^\/api\/projects\/[^/]+\/issue-plans$/],
+      ['GET', /^\/api\/projects\/[^/]+\/compositions$/],
       ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
       ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
       ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
@@ -1004,21 +1101,138 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  // 4. GET /api/projects/:projectId
+  // 4. GET /api/projects/:projectId (Legacy full snapshot — backward compatible with streaming async gzip + ETag)
   app.get('/api/projects/:projectId', (req, res) => {
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    res.setHeader('Vary', 'Accept-Encoding');
-    if (acceptsGzip(req.header('accept-encoding'))) {
-      const compressed = gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Length', String(compressed.byteLength));
-      return res.status(200).end(compressed);
+    const rev = repository.getProjectRevision(req.params.projectId);
+    return sendJsonWithEtagAndGzip(req, res, snap, `snap-r${rev}`);
+  });
+
+  // 4a. GET /api/projects/:projectId/overview
+  app.get('/api/projects/:projectId/overview', (req, res) => {
+    const overview = repository.getProjectOverviewV2(req.params.projectId);
+    if (!overview) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    return res.json(snap);
+    return sendJsonWithEtagAndGzip(req, res, overview, `overview-r${overview.projectRevision}`);
+  });
+
+  // 4b. GET /api/projects/:projectId/files?limit=&cursor=
+  app.get('/api/projects/:projectId/files', (req, res) => {
+    try {
+      const { limit, cursor } = parsePaginationQuery(req.query);
+      const page = repository.listProjectFilesPage(req.params.projectId, { limit, cursor });
+      if (!page) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return sendJsonWithEtagAndGzip(req, res, page, `files-r${page.projectRevision}`);
+    } catch (err) {
+      if (err instanceof PaginationValidationError) {
+        return res.status(400).json({ error: err.code, message: err.message });
+      }
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4c. GET /api/projects/:projectId/articles?limit=&cursor=&fields=summary|full
+  app.get('/api/projects/:projectId/articles', (req, res) => {
+    try {
+      const { limit, cursor, fields } = parsePaginationQuery(req.query, { allowFields: true });
+      const page = repository.listProjectArticlesPage(req.params.projectId, { limit, cursor, fields });
+      if (!page) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return sendJsonWithEtagAndGzip(req, res, page, `articles-${fields ?? 'summary'}-r${page.projectRevision}`);
+    } catch (err) {
+      if (err instanceof PaginationValidationError) {
+        return res.status(400).json({ error: err.code, message: err.message });
+      }
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4d. GET /api/projects/:projectId/articles/:articleId (lazy full detail hydration)
+  app.get('/api/projects/:projectId/articles/:articleId', (req, res) => {
+    const { projectId, articleId } = req.params;
+    if (!repository.hasProject(projectId)) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const article = repository.getArticle(articleId);
+    const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
+    if (!article || !sourceFile || sourceFile.projectId !== projectId) {
+      return res.status(404).json({ error: 'Bu projede istenen makale bulunamadı.' });
+    }
+    const rev = repository.getProjectRevision(projectId);
+    return sendJsonWithEtagAndGzip(req, res, { article, projectRevision: rev }, `article-${articleId}-r${rev}`);
+  });
+
+  // 4e. GET /api/projects/:projectId/idml-reports?limit=&cursor=&fields=summary|full
+  app.get('/api/projects/:projectId/idml-reports', (req, res) => {
+    try {
+      const { limit, cursor, fields } = parsePaginationQuery(req.query, { allowFields: true });
+      const page = repository.listProjectIdmlReportsPage(req.params.projectId, { limit, cursor, fields });
+      if (!page) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return sendJsonWithEtagAndGzip(req, res, page, `idml-${fields ?? 'summary'}-r${page.projectRevision}`);
+    } catch (err) {
+      if (err instanceof PaginationValidationError) {
+        return res.status(400).json({ error: err.code, message: err.message });
+      }
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4f. GET /api/projects/:projectId/idml-reports/:fileId (lazy full detail hydration)
+  app.get('/api/projects/:projectId/idml-reports/:fileId', (req, res) => {
+    const { projectId, fileId } = req.params;
+    if (!repository.hasProject(projectId)) {
+      return res.status(404).json({ error: 'Proje bulunamadı.' });
+    }
+    const file = repository.getFile(fileId);
+    const report = file && file.projectId === projectId ? repository.getIdmlReport(fileId) : undefined;
+    if (!report) {
+      return res.status(404).json({ error: 'Bu projede istenen IDML yapısal denetim raporu bulunamadı.' });
+    }
+    const rev = repository.getProjectRevision(projectId);
+    return sendJsonWithEtagAndGzip(req, res, { idmlReport: report, projectRevision: rev }, `idml-${fileId}-r${rev}`);
+  });
+
+  // 4g. GET /api/projects/:projectId/issue-plans?limit=&cursor=
+  app.get('/api/projects/:projectId/issue-plans', (req, res) => {
+    try {
+      const { limit, cursor } = parsePaginationQuery(req.query);
+      const page = repository.listProjectIssuePlansPage(req.params.projectId, { limit, cursor });
+      if (!page) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return sendJsonWithEtagAndGzip(req, res, page, `plans-r${page.projectRevision}`);
+    } catch (err) {
+      if (err instanceof PaginationValidationError) {
+        return res.status(400).json({ error: err.code, message: err.message });
+      }
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4h. GET /api/projects/:projectId/compositions?limit=&cursor=
+  app.get('/api/projects/:projectId/compositions', (req, res) => {
+    try {
+      const { limit, cursor } = parsePaginationQuery(req.query);
+      const page = repository.listProjectCompositionsPage(req.params.projectId, { limit, cursor });
+      if (!page) {
+        return res.status(404).json({ error: 'Proje bulunamadı.' });
+      }
+      return sendJsonWithEtagAndGzip(req, res, page, `compositions-r${page.projectRevision}`);
+    } catch (err) {
+      if (err instanceof PaginationValidationError) {
+        return res.status(400).json({ error: err.code, message: err.message });
+      }
+      return res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
@@ -1056,8 +1270,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const designProfile = repository.getProjectDesignProfile(req.params.projectId);
+    if (!designProfile) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
     const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
@@ -1065,8 +1279,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       : undefined;
     const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
+      designProfile,
       designDna,
+      projectRevision: repository.getProjectRevision(req.params.projectId),
     });
   });
 
@@ -1102,7 +1317,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
     try {
       const result = repository.extractDesignDna(req.params.projectId, parsed.data);
-      return res.json(result);
+      return res.json({
+        ...result,
+        projectRevision: repository.getProjectRevision(req.params.projectId),
+      });
     } catch (err) {
       const message = (err as Error).message;
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
@@ -1123,7 +1341,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
     try {
       const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
-      return res.json(result);
+      return res.json({
+        ...result,
+        projectRevision: repository.getProjectRevision(req.params.projectId),
+      });
     } catch (err) {
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
@@ -1157,7 +1378,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         req.params.archetypeId,
         parsed.data
       );
-      return res.json(result);
+      return res.json({
+        ...result,
+        projectRevision: repository.getProjectRevision(req.params.projectId),
+      });
     } catch (err) {
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
@@ -1187,7 +1411,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
     try {
       const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
-      return res.status(201).json(result);
+      return res.status(201).json({
+        ...result,
+        projectRevision: repository.getProjectRevision(req.params.projectId),
+      });
     } catch (err) {
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
@@ -1278,7 +1505,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         result.file,
         req.file.buffer
       );
-      return res.status(201).json({ ...result, artifact, artifactStorage });
+      return res.status(201).json({
+        ...result,
+        artifact,
+        artifactStorage,
+        projectRevision: repository.getProjectRevision(projectId),
+      });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1398,7 +1630,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         result.file,
         buffer
       );
-      return res.status(201).json({ ...result, artifact, artifactStorage });
+      return res.status(201).json({
+        ...result,
+        artifact,
+        artifactStorage,
+        projectRevision: repository.getProjectRevision(projectId),
+      });
     } catch (err) {
       return res.status(422).json({
         error: (err as Error).message,
@@ -1502,13 +1739,17 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
     try {
-      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
-      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
-      const article = repository.getArticle(req.params.articleId);
+      const { projectId, articleId } = req.params;
+      if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(articleId);
       if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
-      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
-      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
-      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const sourceFile = repository.getFile(article.sourceFileId);
+      const validSourceFile =
+        sourceFile && sourceFile.projectId === projectId && sourceFile.kind === 'docx'
+          ? sourceFile
+          : undefined;
+      const sourceDocxBytes = validSourceFile ? repository.getFileBuffer(validSourceFile.fileId) : undefined;
+      if (!validSourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
       const compiled = await compileArticleForComposition({
         article,
         sourceDocxBytes: Buffer.from(sourceDocxBytes),
@@ -1538,6 +1779,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         idmlDownloadUrl: `/api/artifacts/${encodeURIComponent(record.derivativeArtifactId)}/download`,
         qcDownloadUrl: `/api/artifacts/${encodeURIComponent(record.qcArtifactId)}/download`,
         nativeLayoutVerified: false,
+        projectRevision: repository.getProjectRevision(record.projectId),
       });
     } catch (err) {
       if (err instanceof CompositionRefusalError) {
@@ -1718,6 +1960,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         plan,
         warnings,
         ...(transitionRecord ? { transitionRecord } : {}),
+        projectRevision: repository.getProjectRevision(plan.projectId),
       });
     } catch (err) {
       const msg = (err as Error).message;
@@ -2171,7 +2414,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           const assertFresh = createExecutionDispatchFence(() => {
             const composition = repository.getIssueComposition(descriptor.compositionId);
             const complete = isIssueCompositionRecordComplete(composition) ? composition : undefined;
-            const workspace = composition && repository.getWorkspaceSnapshot(composition.projectId);
+            const project = composition ? (repository.getProject(composition.projectId) ?? null) : null;
+            const designProfile = composition ? (repository.getProjectDesignProfile(composition.projectId) ?? null) : null;
             const fileIds = [...new Set([
               descriptor.fileId,
               ...(complete ? [complete.idmlSourceFileId, ...complete.articles.map(a => a.docxFileId)] : []),
@@ -2190,8 +2434,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
               files: fileIds.map(id => ({ id, record: repository.getFile(id) ?? null,
                 bytesSha256: hashBytes(repository.getFileBuffer(id)) })),
               articles: articleIds.map(id => ({ id, record: repository.getArticle(id) ?? null })),
-              project: workspace?.project ?? null,
-              designProfile: workspace?.designProfile ?? null,
+              project,
+              designProfile,
             };
           });
           const resolved = await resolveExecutionDescriptor(descriptor);

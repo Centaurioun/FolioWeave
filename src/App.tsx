@@ -52,6 +52,15 @@ export default function App() {
     projects,
     selectedProjectId,
     snapshot,
+    overviewCounts,
+    filesPagination,
+    articlesPagination,
+    isLoadingMoreFiles,
+    isLoadingMoreArticles,
+    hydratingArticleId,
+    hydratingIdmlFileId,
+    loadMoreFiles,
+    loadMoreArticles,
     selectedFileId,
     selectArchiveFile,
     selectedIdmlFileId,
@@ -378,7 +387,7 @@ export default function App() {
 
               {/* Connected production path: each step opens the existing working section. */}
               <section aria-label="Sayı üretim akışı" className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-                {buildProductionSteps(snapshot, activeIssuePlan).map((step) => (
+                {buildProductionSteps(snapshot, activeIssuePlan, overviewCounts).map((step) => (
                   <button
                     key={step.label}
                     type="button"
@@ -398,7 +407,7 @@ export default function App() {
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
                   <span className="text-xs text-[#625C56] block">İçe Aktarılan IDML Paketleri</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    {Object.keys(snapshot.idmlReports).length}
+                    {overviewCounts?.idmlReports ?? Object.keys(snapshot.idmlReports).length}
                   </span>
                   <button
                     type="button"
@@ -412,7 +421,7 @@ export default function App() {
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
                   <span className="text-xs text-[#625C56] block">Ayrıştırılan DOCX Yazmaları</span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    {snapshot.articles.length}
+                    {overviewCounts?.articles ?? snapshot.articles.length}
                   </span>
                   <button
                     type="button"
@@ -495,7 +504,11 @@ export default function App() {
               <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md overflow-hidden">
                 <div className="px-4 py-3 bg-[#F3EFE6] border-b border-[#E7E2D8] flex items-center justify-between">
                   <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
-                    Projedeki Kaynak Dosyalar ve SHA-256 Kayıtları ({snapshot.files.length})
+                    Projedeki Kaynak Dosyalar ve SHA-256 Kayıtları (
+                    {overviewCounts && overviewCounts.files > snapshot.files.length
+                      ? `${snapshot.files.length} / ${overviewCounts.files}`
+                      : (overviewCounts?.files ?? snapshot.files.length)}
+                    )
                   </span>
                   <span className="text-xs font-mono text-[#625C56]">Değiştirilemez Özgün Kopyalar</span>
                 </div>
@@ -535,6 +548,22 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
+
+                {filesPagination?.hasMore && (
+                  <div className="px-4 py-3 bg-[#FBF9F5] border-t border-[#E7E2D8] flex items-center justify-between gap-3">
+                    <span className="text-xs text-[#57534E] font-mono tabular-nums">
+                      Gösterilen: {snapshot.files.length} / {overviewCounts?.files ?? filesPagination.total}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isLoadingMoreFiles}
+                      onClick={() => void loadMoreFiles()}
+                      className="px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors disabled:opacity-60"
+                    >
+                      {isLoadingMoreFiles ? 'Dosyalar yükleniyor…' : 'Daha Fazla Dosya Yükle'}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -549,6 +578,11 @@ export default function App() {
               onUploadFile={handleUploadFile}
               onLoadFixture={handleLoadFixture}
               isBusy={isBusy}
+              totalFilesCount={overviewCounts?.files}
+              hasMoreFiles={Boolean(filesPagination?.hasMore)}
+              isLoadingMoreFiles={isLoadingMoreFiles}
+              onLoadMoreFiles={loadMoreFiles}
+              hydratingFileId={hydratingIdmlFileId}
             /></Suspense>
           )}
 
@@ -558,7 +592,7 @@ export default function App() {
               designProfile={snapshot.designProfile}
               designDna={snapshot.designDna}
               articles={snapshot.articles}
-              idmlCount={Object.keys(snapshot.idmlReports).length}
+              idmlCount={overviewCounts?.idmlReports ?? Object.keys(snapshot.idmlReports).length}
               isBusy={isBusy}
               onExtractDesignDna={handleExtractDesignDna}
               onReviewRule={handleReviewDesignDnaRule}
@@ -580,6 +614,11 @@ export default function App() {
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
+              totalArticlesCount={overviewCounts?.articles}
+              hasMoreArticles={Boolean(articlesPagination?.hasMore)}
+              isLoadingMoreArticles={isLoadingMoreArticles}
+              onLoadMoreArticles={loadMoreArticles}
+              hydratingArticleId={hydratingArticleId}
             /></Suspense>
           )}
 

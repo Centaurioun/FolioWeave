@@ -23,6 +23,11 @@ interface ManuscriptLibraryViewProps {
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
+  totalArticlesCount?: number;
+  hasMoreArticles?: boolean;
+  isLoadingMoreArticles?: boolean;
+  onLoadMoreArticles?: () => Promise<void>;
+  hydratingArticleId?: string | null;
 }
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
@@ -36,6 +41,11 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   aiAvailable,
   aiNotice,
   isBusy,
+  totalArticlesCount,
+  hasMoreArticles = false,
+  isLoadingMoreArticles = false,
+  onLoadMoreArticles,
+  hydratingArticleId = null,
 }) => {
   const [blockSearch, setBlockSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
@@ -104,7 +114,11 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
         <div className="lg:col-span-4 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md divide-y divide-[#E7E2D8]">
           <div className="px-4 py-3 flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
-              İçe Aktarılan Yazmalar ({articles.length})
+              İçe Aktarılan Yazmalar (
+              {totalArticlesCount && totalArticlesCount > articles.length
+                ? `${articles.length} / ${totalArticlesCount}`
+                : articles.length}
+              )
             </span>
             <span className="text-xs font-mono tabular-nums text-[#625C56]">Birebir Metin</span>
           </div>
@@ -145,6 +159,19 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </button>
               );
             })
+          )}
+
+          {hasMoreArticles && onLoadMoreArticles && (
+            <div className="p-3 bg-[#FBF9F5]">
+              <button
+                type="button"
+                disabled={isLoadingMoreArticles}
+                onClick={() => void onLoadMoreArticles()}
+                className="w-full px-3 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors disabled:opacity-60"
+              >
+                {isLoadingMoreArticles ? 'Daha fazla yazma yükleniyor…' : 'Daha Fazla Yazma Yükle'}
+              </button>
+            </div>
           )}
         </div>
 
@@ -301,8 +328,17 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
               </div>
 
               {/* Ordered Segments List */}
-              <div className="divide-y divide-[#E7E2D8] border border-[#E7E2D8] bg-white rounded-md">
-                {filteredSegments.map((seg) => (
+              {hydratingArticleId === currentArticle.articleId &&
+              currentArticle.segments.length === 0 ? (
+                <div
+                  role="status"
+                  className="p-6 text-center text-sm text-[#57534E] border border-[#E7E2D8] bg-white rounded-md"
+                >
+                  Makale blokları yükleniyor…
+                </div>
+              ) : (
+                <div className="divide-y divide-[#E7E2D8] border border-[#E7E2D8] bg-white rounded-md">
+                  {filteredSegments.map((seg) => (
                   <div key={seg.sourceBlockId} className="p-4 space-y-1.5 hover:bg-[#FBF9F5]">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums text-[#57534E]">
                       <div className="flex items-center gap-2">
@@ -395,7 +431,8 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                     )}
                   </div>
                 ))}
-              </div>
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -1,20 +1,43 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type {
   AIArticleProposal,
   EditOperation,
+  IdmlInspectionReport,
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
   ReviewedSectionTransition,
+  StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
   api,
+  ApiHttpError,
   type HealthResponse,
   type IssuePlanOptimizePreviewPayload,
+  type ProjectOverviewCountsDto,
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
+import {
+  DEFAULT_CLIENT_PAGE_LIMIT,
+  applyOverviewToProjectStore,
+  createNormalizedProjectStoreFromOverview,
+  hasRevisionGap,
+  hydrateArticleDetail,
+  hydrateIdmlReportDetail,
+  mergeArticlesPage,
+  mergeCompositionsPage,
+  mergeFilesPage,
+  mergeIdmlReportsPage,
+  mergeIssuePlansPage,
+  patchStoreWithComposition,
+  patchStoreWithDesignDna,
+  patchStoreWithIngestedFile,
+  patchStoreWithIssuePlan,
+  projectStoreToWorkspaceSnapshot,
+  type NormalizedProjectStore,
+} from '../lib/workspace-store.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 
 export type NavSectionId =
@@ -305,20 +328,28 @@ export function resolveSafeDesignerSelection(
 
 export function buildProductionSteps(
   snapshot: WorkspaceSnapshot,
-  activeIssuePlan: VersionedIssuePlan | null
+  activeIssuePlan: VersionedIssuePlan | null,
+  overviewCounts?: ProjectOverviewCountsDto | null
 ): ProductionStepItem[] {
+  const idmlFileCount =
+    overviewCounts?.idmlFiles ?? snapshot.files.filter((file) => file.kind === 'idml').length;
+  const fileCount = overviewCounts?.files ?? snapshot.files.length;
+  const articleCount = overviewCounts?.articles ?? snapshot.articles.length;
+  const idmlReportCount =
+    overviewCounts?.idmlReports ?? Object.keys(snapshot.idmlReports).length;
+
   return [
     {
       label: '1 · Kaynakları içe aktar',
-      detail: `${snapshot.files.filter((file) => file.kind === 'idml').length} IDML · ${snapshot.articles.length} DOCX`,
+      detail: `${idmlFileCount} IDML · ${articleCount} DOCX`,
       section: 'dergi-arsivi',
-      ready: snapshot.files.length > 0,
+      ready: fileCount > 0,
     },
     {
       label: '2 · Yapıyı ve içeriği incele',
-      detail: `${Object.keys(snapshot.idmlReports).length} mizanpaj raporu · ${snapshot.articles.length} yazma`,
+      detail: `${idmlReportCount} mizanpaj raporu · ${articleCount} yazma`,
       section: 'tasarim-dnasi',
-      ready: Object.keys(snapshot.idmlReports).length > 0 && snapshot.articles.length > 0,
+      ready: idmlReportCount > 0 && articleCount > 0,
     },
     {
       label: '3 · Sayıyı planla ve bağla',
@@ -501,20 +532,34 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const activeSnapshot = workspaceSnapshotForProject(snapshot, selectedProjectId);
+  const [projectStore, setProjectStore] = useState<NormalizedProjectStore | null>(null);
+  const activeProjectStore =
+    projectStore?.projectId === selectedProjectId ? projectStore : null;
+  const activeSnapshot = useMemo(
+    () => projectStoreToWorkspaceSnapshot(activeProjectStore),
+    [activeProjectStore]
+  );
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [isLoadingMoreFiles, setIsLoadingMoreFiles] = useState(false);
+  const [isLoadingMoreArticles, setIsLoadingMoreArticles] = useState(false);
+  const [isLoadingMoreIdmlReports, setIsLoadingMoreIdmlReports] = useState(false);
+  const [hydratingArticleId, setHydratingArticleId] = useState<string | null>(null);
+  const [hydratingIdmlFileId, setHydratingIdmlFileId] = useState<string | null>(null);
 
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
   const snapshotRequestRef = useRef<AbortController | null>(null);
+  const projectStoreRef = useRef<NormalizedProjectStore | null>(null);
+  const activeNavRef = useRef<NavSectionId>(activeNav);
+  projectStoreRef.current = activeProjectStore;
+  activeNavRef.current = activeNav;
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
@@ -586,8 +631,10 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       snapshotRequestRef.current?.abort();
       snapshotRequestRef.current = null;
       sessionController.activateProject(nextProjectId);
-      setSnapshot(null);
+      setProjectStore(null);
       setAiProposals({});
+      setHydratingArticleId(null);
+      setHydratingIdmlFileId(null);
       resetProjectSelectionState();
       setSelectedProjectId(nextProjectId);
     },
@@ -637,6 +684,223 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     [activeNav, hasUnsavedIssuePlanChanges, requestNavigation]
   );
 
+  const reconcileSelectionsFromFiles = useCallback((files: readonly UploadedFileRecord[]) => {
+    setSelectedFileId((current) =>
+      reconcileWorkspaceFileSelection(files, {
+        selectedFileId: current,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: '',
+      }).selectedFileId
+    );
+    setSelectedIdmlFileId((current) =>
+      reconcileWorkspaceFileSelection(files, {
+        selectedFileId: null,
+        selectedIdmlFileId: current,
+        selectedPdfFileId: '',
+      }).selectedIdmlFileId
+    );
+    setSelectedPdfFileId((current) =>
+      reconcileWorkspaceFileSelection(files, {
+        selectedFileId: null,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: current,
+      }).selectedPdfFileId
+    );
+  }, []);
+
+  const loadSectionSlices = useCallback(
+    async (
+      projectId: string,
+      section: NavSectionId,
+      storeSnapshot: NormalizedProjectStore,
+      isCurrent: () => boolean,
+      signal?: AbortSignal,
+      forceReload?: {
+        files?: boolean;
+        articles?: boolean;
+        idmlReports?: boolean;
+        issuePlans?: boolean;
+        compositions?: boolean;
+      },
+      options?: { deferCommit?: boolean }
+    ): Promise<NormalizedProjectStore> => {
+      const needFiles =
+        Boolean(forceReload?.files) ||
+        (!storeSnapshot.filesPage.loaded &&
+          (section === 'kontrol-merkezi' ||
+            section === 'dergi-arsivi' ||
+            section === 'mizanpaj-calisma-alani' ||
+            section === 'disa-aktarim'));
+      const needIssuePlans =
+        Boolean(forceReload?.issuePlans) ||
+        (!storeSnapshot.issuePlansPage.loaded &&
+          (section === 'kontrol-merkezi' ||
+            section === 'sayi-planlayici' ||
+            section === 'mizanpaj-calisma-alani' ||
+            section === 'kalite-kontrol' ||
+            section === 'disa-aktarim'));
+      const needCompositions =
+        Boolean(forceReload?.compositions) ||
+        (!storeSnapshot.issueCompositionsPage.loaded && section === 'mizanpaj-calisma-alani');
+      const needFullArticles =
+        section === 'kalite-kontrol' || section === 'mizanpaj-calisma-alani';
+      const needArticles =
+        Boolean(forceReload?.articles) ||
+        (needFullArticles
+          ? !storeSnapshot.articlesFullLoaded
+          : !storeSnapshot.articlesPage.loaded &&
+            (section === 'tasarim-dnasi' ||
+              section === 'icerik-kutuphanesi' ||
+              section === 'sayi-planlayici'));
+      const needFullIdmlReports =
+        section === 'sayi-planlayici' ||
+        section === 'kalite-kontrol' ||
+        section === 'mizanpaj-calisma-alani';
+      const needIdmlReports =
+        Boolean(forceReload?.idmlReports) ||
+        (needFullIdmlReports
+          ? !storeSnapshot.idmlReportsFullLoaded
+          : !storeSnapshot.idmlReportsPage.loaded &&
+            (section === 'dergi-arsivi' || section === 'disa-aktarim'));
+
+      const reducers: Array<(s: NormalizedProjectStore) => NormalizedProjectStore> = [];
+      let loadedFiles: UploadedFileRecord[] | undefined;
+      let loadedArticleIds: string[] | undefined;
+      const tasks: Array<Promise<void>> = [];
+
+      if (needFiles) {
+        tasks.push(
+          apiClient
+            .listProjectFiles(projectId, { limit: DEFAULT_CLIENT_PAGE_LIMIT, signal })
+            .then((page) => {
+              if (!isCurrent()) return;
+              loadedFiles = page.items;
+              reducers.push((prev) => mergeFilesPage(prev, page, 'replace'));
+            })
+        );
+      }
+
+      if (needIssuePlans) {
+        tasks.push(
+          apiClient
+            .listProjectIssuePlans(projectId, { limit: DEFAULT_CLIENT_PAGE_LIMIT, signal })
+            .then((page) => {
+              if (!isCurrent()) return;
+              reducers.push((prev) => mergeIssuePlansPage(prev, page, 'replace'));
+            })
+        );
+      }
+
+      if (needCompositions) {
+        tasks.push(
+          apiClient
+            .listProjectCompositions(projectId, { limit: DEFAULT_CLIENT_PAGE_LIMIT, signal })
+            .then((page) => {
+              if (!isCurrent()) return;
+              reducers.push((prev) => mergeCompositionsPage(prev, page, 'replace'));
+            })
+        );
+      }
+
+      if (needArticles) {
+        const fields: 'summary' | 'full' = needFullArticles ? 'full' : 'summary';
+        tasks.push(
+          apiClient
+            .listProjectArticles(projectId, { limit: DEFAULT_CLIENT_PAGE_LIMIT, fields, signal })
+            .then((page) => {
+              if (!isCurrent()) return;
+              loadedArticleIds = page.items.map((article) => article.articleId);
+              reducers.push((prev) => mergeArticlesPage(prev, page, 'replace', fields));
+            })
+        );
+      }
+
+      if (needIdmlReports) {
+        const fields: 'summary' | 'full' = needFullIdmlReports ? 'full' : 'summary';
+        tasks.push(
+          apiClient
+            .listProjectIdmlReports(projectId, { limit: DEFAULT_CLIENT_PAGE_LIMIT, fields, signal })
+            .then((page) => {
+              if (!isCurrent()) return;
+              reducers.push((prev) => mergeIdmlReportsPage(prev, page, 'replace', fields));
+            })
+        );
+      }
+
+      if (tasks.length === 0) {
+        return storeSnapshot;
+      }
+
+      await Promise.all(tasks);
+      if (!isCurrent()) {
+        return storeSnapshot;
+      }
+
+      const applyAll = (base: NormalizedProjectStore): NormalizedProjectStore =>
+        reducers.reduce((acc, reducer) => reducer(acc), base);
+
+      const nextStore = applyAll(storeSnapshot);
+      if (!options?.deferCommit) {
+        setProjectStore((prev) =>
+          prev && prev.projectId === projectId ? applyAll(prev) : prev
+        );
+      }
+      if (loadedFiles) {
+        reconcileSelectionsFromFiles(loadedFiles);
+      }
+      if (loadedArticleIds) {
+        const ids = loadedArticleIds;
+        setSelectedArticleId((current) =>
+          current && ids.includes(current) ? current : (ids[0] ?? null)
+        );
+      }
+      return nextStore;
+    },
+    [apiClient, reconcileSelectionsFromFiles]
+  );
+
+  const refreshOverview = useCallback(
+    async (
+      projectId: string,
+      boundSession?: WorkspaceSessionToken,
+      reloadSlices?: {
+        files?: boolean;
+        articles?: boolean;
+        idmlReports?: boolean;
+        issuePlans?: boolean;
+        compositions?: boolean;
+      }
+    ): Promise<boolean> => {
+      if (!projectId) return false;
+      const session = boundSession ?? sessionController.getCurrentSession();
+      if (!sessionController.isSessionCurrent(session) || session.projectId !== projectId) {
+        return false;
+      }
+      try {
+        const overview = await apiClient.getProjectOverview(projectId);
+        if (!sessionController.isSessionCurrent(session)) return false;
+        let nextStore = applyOverviewToProjectStore(projectStoreRef.current, overview);
+        setProjectStore(nextStore);
+        if (reloadSlices) {
+          await loadSectionSlices(
+            projectId,
+            activeNavRef.current,
+            nextStore,
+            () => sessionController.isSessionCurrent(session),
+            undefined,
+            reloadSlices
+          );
+        }
+        return true;
+      } catch (err) {
+        if (!sessionController.isSessionCurrent(session)) return false;
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+        return false;
+      }
+    },
+    [apiClient, loadSectionSlices, sessionController]
+  );
+
   const refreshWorkspace = useCallback(
     async (projectId: string, boundSession?: WorkspaceSessionToken): Promise<boolean> => {
       const refresh = sessionController.beginSnapshotRefresh(projectId, {
@@ -658,7 +922,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           if (!refresh.isCurrent()) return false;
           setHealth(healthData);
           setProjects(projList.projects);
-          setSnapshot(null);
+          setProjectStore(null);
           resetProjectSelectionState();
           let preferred: string | null = null;
           try {
@@ -694,42 +958,29 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setHealth(healthData);
         setProjects(projList.projects);
         if (!projList.projects.some((project) => project.projectId === projectId)) {
-          setSnapshot(null);
+          setProjectStore(null);
           resetProjectSelectionState();
           activateProjectSession(projList.projects[0]?.projectId ?? '');
           return false;
         }
-        const snap = await apiClient.getProjectSnapshot(projectId, requestController.signal);
+        const overview = await apiClient.getProjectOverview(projectId, requestController.signal);
         if (!refresh.isCurrent()) return false;
-        setSnapshot(snap);
-        setSelectedFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: current,
-            selectedIdmlFileId: '',
-            selectedPdfFileId: '',
-          }).selectedFileId
+        const freshStore = createNormalizedProjectStoreFromOverview(overview);
+        const hydratedStore = await loadSectionSlices(
+          projectId,
+          activeNavRef.current,
+          freshStore,
+          () => refresh.isCurrent(),
+          requestController.signal,
+          undefined,
+          { deferCommit: true }
         );
-        setSelectedIdmlFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: null,
-            selectedIdmlFileId: current,
-            selectedPdfFileId: '',
-          }).selectedIdmlFileId
-        );
-        setSelectedPdfFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: null,
-            selectedIdmlFileId: '',
-            selectedPdfFileId: current,
-          }).selectedPdfFileId
-        );
-        setSelectedArticleId((current) =>
-          current && snap.articles.some((article) => article.articleId === current)
-            ? current
-            : (snap.articles[0]?.articleId ?? null)
-        );
+        if (!refresh.isCurrent()) return false;
+        setProjectStore(hydratedStore);
         setDesignerSelection((current) =>
-          current ? resolveSafeDesignerSelection(snap, current) : null
+          current
+            ? resolveSafeDesignerSelection(projectStoreToWorkspaceSnapshot(hydratedStore), current)
+            : null
         );
         return true;
       } catch (err) {
@@ -744,12 +995,224 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         refresh.finish();
       }
     },
-    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController]
+    [activateProjectSession, apiClient, loadSectionSlices, resetProjectSelectionState, sessionController]
   );
 
   useEffect(() => {
     void refreshWorkspace(selectedProjectId);
   }, [refreshWorkspace, selectedProjectId]);
+
+  useEffect(() => {
+    if (!activeProjectStore || !selectedProjectId) return;
+    const session = sessionController.getCurrentSession();
+    const controller = new AbortController();
+    void loadSectionSlices(
+      selectedProjectId,
+      activeNav,
+      activeProjectStore,
+      () => sessionController.isSessionCurrent(session),
+      controller.signal
+    ).catch((err) => {
+      if (controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+      setStatusBanner({ type: 'error', text: (err as Error).message });
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [activeNav, activeProjectStore?.projectId, loadSectionSlices, selectedProjectId, sessionController]);
+
+  // Lazy article detail hydration when viewing a selected article
+  useEffect(() => {
+    if (!activeProjectStore || !selectedArticleId) return;
+    if (
+      activeNav !== 'icerik-kutuphanesi' &&
+      activeNav !== 'mizanpaj-calisma-alani' &&
+      activeNav !== 'sayi-planlayici'
+    ) {
+      return;
+    }
+    if (activeProjectStore.articlesById[selectedArticleId]) return;
+    const projectId = activeProjectStore.projectId;
+    const session = sessionController.getCurrentSession();
+    const controller = new AbortController();
+    setHydratingArticleId(selectedArticleId);
+    void apiClient
+      .getProjectArticle(projectId, selectedArticleId, controller.signal)
+      .then((res) => {
+        if (!sessionController.isSessionCurrent(session)) return;
+        setProjectStore((prev) =>
+          prev && prev.projectId === projectId
+            ? hydrateArticleDetail(prev, res.article, res.projectRevision)
+            : prev
+        );
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      })
+      .finally(() => {
+        if (sessionController.isSessionCurrent(session)) {
+          setHydratingArticleId((current) => (current === selectedArticleId ? null : current));
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeNav,
+    activeProjectStore?.projectId,
+    activeProjectStore?.articlesById,
+    apiClient,
+    selectedArticleId,
+    sessionController,
+  ]);
+
+  // Lazy IDML report detail hydration when inspecting an IDML file
+  useEffect(() => {
+    if (!activeProjectStore) return;
+    if (activeNav !== 'dergi-arsivi' && activeNav !== 'mizanpaj-calisma-alani') return;
+    const candidateFileId =
+      activeNav === 'mizanpaj-calisma-alani' ? selectedIdmlFileId : selectedFileId;
+    if (!candidateFileId) return;
+    const fileRecord = activeProjectStore.filesById[candidateFileId];
+    if (!fileRecord || fileRecord.kind !== 'idml' || fileRecord.status === 'rejected') return;
+    if (activeProjectStore.idmlReportsById[candidateFileId]) return;
+
+    const projectId = activeProjectStore.projectId;
+    const session = sessionController.getCurrentSession();
+    const controller = new AbortController();
+    setHydratingIdmlFileId(candidateFileId);
+    void apiClient
+      .getProjectIdmlReport(projectId, candidateFileId, controller.signal)
+      .then((res) => {
+        if (!sessionController.isSessionCurrent(session)) return;
+        setProjectStore((prev) =>
+          prev && prev.projectId === projectId
+            ? hydrateIdmlReportDetail(prev, res.idmlReport, res.projectRevision)
+            : prev
+        );
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      })
+      .finally(() => {
+        if (sessionController.isSessionCurrent(session)) {
+          setHydratingIdmlFileId((current) => (current === candidateFileId ? null : current));
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeNav,
+    activeProjectStore?.projectId,
+    activeProjectStore?.filesById,
+    activeProjectStore?.idmlReportsById,
+    apiClient,
+    selectedFileId,
+    selectedIdmlFileId,
+    sessionController,
+  ]);
+
+  const loadMoreFiles = useCallback(async () => {
+    const store = projectStoreRef.current;
+    if (!store || !store.filesPage.hasMore || !store.filesPage.nextCursor || isLoadingMoreFiles) {
+      return;
+    }
+    const session = sessionController.getCurrentSession();
+    setIsLoadingMoreFiles(true);
+    try {
+      const page = await apiClient.listProjectFiles(store.projectId, {
+        limit: DEFAULT_CLIENT_PAGE_LIMIT,
+        cursor: store.filesPage.nextCursor,
+      });
+      if (!sessionController.isSessionCurrent(session)) return;
+      setProjectStore((prev) =>
+        prev && prev.projectId === store.projectId ? mergeFilesPage(prev, page, 'append') : prev
+      );
+    } catch (err) {
+      if (sessionController.isSessionCurrent(session)) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+    } finally {
+      if (sessionController.isSessionCurrent(session)) {
+        setIsLoadingMoreFiles(false);
+      }
+    }
+  }, [apiClient, isLoadingMoreFiles, sessionController]);
+
+  const loadMoreArticles = useCallback(async () => {
+    const store = projectStoreRef.current;
+    if (
+      !store ||
+      !store.articlesPage.hasMore ||
+      !store.articlesPage.nextCursor ||
+      isLoadingMoreArticles
+    ) {
+      return;
+    }
+    const session = sessionController.getCurrentSession();
+    setIsLoadingMoreArticles(true);
+    try {
+      const fields = store.articlesFullLoaded ? 'full' : 'summary';
+      const page = await apiClient.listProjectArticles(store.projectId, {
+        limit: DEFAULT_CLIENT_PAGE_LIMIT,
+        cursor: store.articlesPage.nextCursor,
+        fields,
+      });
+      if (!sessionController.isSessionCurrent(session)) return;
+      setProjectStore((prev) =>
+        prev && prev.projectId === store.projectId
+          ? mergeArticlesPage(prev, page, 'append', fields)
+          : prev
+      );
+    } catch (err) {
+      if (sessionController.isSessionCurrent(session)) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+    } finally {
+      if (sessionController.isSessionCurrent(session)) {
+        setIsLoadingMoreArticles(false);
+      }
+    }
+  }, [apiClient, isLoadingMoreArticles, sessionController]);
+
+  const loadMoreIdmlReports = useCallback(async () => {
+    const store = projectStoreRef.current;
+    if (
+      !store ||
+      !store.idmlReportsPage.hasMore ||
+      !store.idmlReportsPage.nextCursor ||
+      isLoadingMoreIdmlReports
+    ) {
+      return;
+    }
+    const session = sessionController.getCurrentSession();
+    setIsLoadingMoreIdmlReports(true);
+    try {
+      const fields = store.idmlReportsFullLoaded ? 'full' : 'summary';
+      const page = await apiClient.listProjectIdmlReports(store.projectId, {
+        limit: DEFAULT_CLIENT_PAGE_LIMIT,
+        cursor: store.idmlReportsPage.nextCursor,
+        fields,
+      });
+      if (!sessionController.isSessionCurrent(session)) return;
+      setProjectStore((prev) =>
+        prev && prev.projectId === store.projectId
+          ? mergeIdmlReportsPage(prev, page, 'append', fields)
+          : prev
+      );
+    } catch (err) {
+      if (sessionController.isSessionCurrent(session)) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+    } finally {
+      if (sessionController.isSessionCurrent(session)) {
+        setIsLoadingMoreIdmlReports(false);
+      }
+    }
+  }, [apiClient, isLoadingMoreIdmlReports, sessionController]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -763,12 +1226,25 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const applyIngestedFileResult = useCallback(
     async (
       op: WorkspaceOperationHandle,
-      res: { file: UploadedFileRecord; article?: { articleId: string } },
+      res: {
+        file: UploadedFileRecord;
+        idmlReport?: IdmlInspectionReport;
+        article?: StructuredArticle;
+        designDnaExtraction?:
+          | { status: 'completed'; stateVersion: number }
+          | { status: 'failed'; retryable: boolean; error: string }
+          | { status: 'skipped' };
+        projectRevision?: number;
+      },
       banner: StatusBannerState
     ) => {
       if (!op.isCurrent()) return;
-      const refreshed = await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent() || !refreshed) return;
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
+      setProjectStore((prev) =>
+        prev && prev.projectId === op.session.projectId
+          ? patchStoreWithIngestedFile(prev, res)
+          : prev
+      );
       setSelectedFileId(res.file.fileId);
       if (res.file.kind === 'idml') {
         setSelectedIdmlFileId(res.file.fileId);
@@ -779,21 +1255,30 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setSelectedArticleId(res.article.articleId);
       }
       setStatusBanner(banner);
+
+      const expectedRevisionStep = res.designDnaExtraction?.status === 'completed' ? 2 : 1;
+      if (
+        res.designDnaExtraction?.status === 'completed' ||
+        res.file.kind === 'idml' ||
+        hasRevisionGap(previousRevision, res.projectRevision, expectedRevisionStep)
+      ) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
     },
-    [refreshWorkspace]
+    [refreshOverview]
   );
 
   const handleIngestedFileFailure = useCallback(
     async (op: WorkspaceOperationHandle, errorText: string) => {
       if (!op.isCurrent()) return;
-      await refreshWorkspace(op.session.projectId, op.session);
+      await refreshOverview(op.session.projectId, op.session, { files: true });
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'error',
         text: errorText,
       });
     },
-    [refreshWorkspace]
+    [refreshOverview]
   );
 
   const handleUploadFile = async (file: File) => {
@@ -886,12 +1371,29 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   ) => {
     const op = sessionController.beginOperation({ trackBusy: false });
     try {
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
       const res = await apiClient.updateIssuePlan(planId, payload);
       if (op.isCurrent()) {
         setStatusBanner(null);
-        await refreshWorkspace(op.session.projectId, op.session);
+        setProjectStore((prev) =>
+          prev && prev.projectId === op.session.projectId
+            ? patchStoreWithIssuePlan(prev, res.plan, res.projectRevision)
+            : prev
+        );
+        if (hasRevisionGap(previousRevision, res.projectRevision)) {
+          await refreshOverview(op.session.projectId, op.session);
+        }
       }
       return { warnings: res.warnings, plan: res.plan, transitionRecord: res.transitionRecord };
+    } catch (err) {
+      if (
+        op.isCurrent() &&
+        ((err instanceof ApiHttpError && err.status === 409) ||
+          (err instanceof Error && err.message.includes('SURUM_CAKISMASI')))
+      ) {
+        await refreshOverview(op.session.projectId, op.session, { issuePlans: true });
+      }
+      throw err;
     } finally {
       op.finish();
     }
@@ -937,11 +1439,24 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
         }
       }
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
       const result = await apiClient.composeIdml(input);
       if (op.isCurrent()) {
-        await refreshWorkspace(targetProjectId, op.session);
+        setProjectStore((prev) =>
+          prev && prev.projectId === targetProjectId
+            ? patchStoreWithComposition(prev, result.composition, result.projectRevision)
+            : prev
+        );
+        if (hasRevisionGap(previousRevision, result.projectRevision)) {
+          await refreshOverview(targetProjectId, op.session);
+        }
       }
       return result;
+    } catch (err) {
+      if (op.isCurrent() && err instanceof ApiHttpError && err.status === 409) {
+        await refreshOverview(op.session.projectId, op.session, { compositions: true });
+      }
+      throw err;
     } finally {
       op.finish();
     }
@@ -1042,9 +1557,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     try {
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
       const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
       if (!op.isCurrent()) return;
-      await refreshWorkspace(op.session.projectId, op.session);
+      setProjectStore((prev) =>
+        prev && prev.projectId === op.session.projectId
+          ? patchStoreWithDesignDna(prev, res)
+          : prev
+      );
+      if (hasRevisionGap(previousRevision, res.projectRevision)) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'success',
@@ -1052,6 +1575,9 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
     } catch (err) {
       if (!op.isCurrent()) return;
+      if (err instanceof ApiHttpError && err.status === 409) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       setStatusBanner({
         type: 'error',
         text: (err as Error).message,
@@ -1075,9 +1601,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     try {
-      await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
+      const res = await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
       if (!op.isCurrent()) return;
-      await refreshWorkspace(op.session.projectId, op.session);
+      setProjectStore((prev) =>
+        prev && prev.projectId === op.session.projectId
+          ? patchStoreWithDesignDna(prev, res)
+          : prev
+      );
+      if (hasRevisionGap(previousRevision, res.projectRevision)) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'success',
@@ -1088,6 +1622,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
     } catch (err) {
       if (!op.isCurrent()) return;
+      if (
+        (err instanceof ApiHttpError && err.status === 409) ||
+        (err instanceof Error && err.message.includes('DESIGN_DNA_VERSION_CONFLICT'))
+      ) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       setStatusBanner({
         type: 'error',
         text: (err as Error).message,
@@ -1111,9 +1651,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     try {
-      await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
+      const res = await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
       if (!op.isCurrent()) return;
-      await refreshWorkspace(op.session.projectId, op.session);
+      setProjectStore((prev) =>
+        prev && prev.projectId === op.session.projectId
+          ? patchStoreWithDesignDna(prev, res)
+          : prev
+      );
+      if (hasRevisionGap(previousRevision, res.projectRevision)) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'success',
@@ -1124,6 +1672,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
     } catch (err) {
       if (!op.isCurrent()) return;
+      if (
+        (err instanceof ApiHttpError && err.status === 409) ||
+        (err instanceof Error && err.message.includes('DESIGN_DNA_VERSION_CONFLICT'))
+      ) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       setStatusBanner({
         type: 'error',
         text: (err as Error).message,
@@ -1147,9 +1701,20 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
     try {
+      const previousRevision = projectStoreRef.current?.projectRevision ?? 0;
       const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
       if (!op.isCurrent()) return res;
-      await refreshWorkspace(op.session.projectId, op.session);
+      setProjectStore((prev) =>
+        prev && prev.projectId === op.session.projectId
+          ? patchStoreWithDesignDna(prev, {
+              designDna: res.designDna,
+              projectRevision: res.projectRevision,
+            })
+          : prev
+      );
+      if (hasRevisionGap(previousRevision, res.projectRevision)) {
+        await refreshOverview(op.session.projectId, op.session);
+      }
       if (!op.isCurrent()) return res;
       setStatusBanner({
         type: 'success',
@@ -1158,6 +1723,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       return res;
     } catch (err) {
       if (op.isCurrent()) {
+        if (
+          (err instanceof ApiHttpError && err.status === 409) ||
+          (err instanceof Error && err.message.includes('DESIGN_DNA_VERSION_CONFLICT'))
+        ) {
+          await refreshOverview(op.session.projectId, op.session);
+        }
         setStatusBanner({
           type: 'error',
           text: (err as Error).message,
@@ -1177,6 +1748,19 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     projects,
     selectedProjectId,
     snapshot: activeSnapshot,
+    overviewCounts: activeProjectStore?.counts ?? null,
+    projectRevision: activeProjectStore?.projectRevision ?? 0,
+    filesPagination: activeProjectStore?.filesPage ?? null,
+    articlesPagination: activeProjectStore?.articlesPage ?? null,
+    idmlReportsPagination: activeProjectStore?.idmlReportsPage ?? null,
+    isLoadingMoreFiles,
+    isLoadingMoreArticles,
+    isLoadingMoreIdmlReports,
+    hydratingArticleId,
+    hydratingIdmlFileId,
+    loadMoreFiles,
+    loadMoreArticles,
+    loadMoreIdmlReports,
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,

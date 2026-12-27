@@ -23,6 +23,11 @@ interface IdmlInspectorViewProps {
   onUploadFile: (file: File) => Promise<void>;
   onLoadFixture: (fixtureKey: string) => Promise<void>;
   isBusy: boolean;
+  totalFilesCount?: number;
+  hasMoreFiles?: boolean;
+  isLoadingMoreFiles?: boolean;
+  onLoadMoreFiles?: () => Promise<void>;
+  hydratingFileId?: string | null;
 }
 
 export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
@@ -33,6 +38,11 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
   onUploadFile,
   onLoadFixture,
   isBusy,
+  totalFilesCount,
+  hasMoreFiles = false,
+  isLoadingMoreFiles = false,
+  onLoadMoreFiles,
+  hydratingFileId = null,
 }) => {
   const [activeTab, setActiveTab] = useState<'preview' | 'stories' | 'frames' | 'styles' | 'manifest' | 'findings'>('preview');
   const [searchQuery, setSearchQuery] = useState('');
@@ -134,7 +144,11 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
         <div className="lg:col-span-4 border border-[#E7E2D8] bg-[#FBF9F5] rounded-md divide-y divide-[#E7E2D8]">
           <div className="px-4 py-3 flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
-              Arşiv Dosyaları ({archiveFiles.length})
+              Arşiv Dosyaları (
+              {totalFilesCount && totalFilesCount > files.length
+                ? `${archiveFiles.length} / ${totalFilesCount}`
+                : archiveFiles.length}
+              )
             </span>
             <span className="text-xs text-[#625C56] font-mono tabular-nums">SHA-256 Korumalı</span>
           </div>
@@ -198,6 +212,19 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               );
             })
           )}
+
+          {hasMoreFiles && onLoadMoreFiles && (
+            <div className="p-3 bg-[#FBF9F5]">
+              <button
+                type="button"
+                disabled={isLoadingMoreFiles}
+                onClick={() => void onLoadMoreFiles()}
+                className="w-full px-3 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors disabled:opacity-60"
+              >
+                {isLoadingMoreFiles ? 'Daha fazla dosya yükleniyor…' : 'Daha Fazla Dosya Yükle'}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Right Column: Detailed Structural Inspector */}
@@ -231,6 +258,14 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               <p className="text-sm text-[#44403C]">
                 Bu dosya kullanıcı/arşiv tarafından sağlanan görsel referans provasıdır (Source Proof). Düzenlenebilir yapısal kaynak olarak kullanılmaz; <strong>Mizanpaj Çalışma Alanı</strong> sekmesinde yan yana görsel referans olarak incelenebilir.
               </p>
+            </div>
+          ) : hydratingFileId === currentFile.fileId &&
+            (!currentReport ||
+              (currentReport.spreads.length === 0 &&
+                currentReport.stories.length === 0 &&
+                (currentReport.counts.spreads > 0 || currentReport.counts.storiesTotal > 0))) ? (
+            <div role="status" className="py-12 text-center text-sm text-[#57534E]">
+              Yapısal IDML raporu detayları yükleniyor…
             </div>
           ) : !currentReport ? (
             <div className="space-y-3">
