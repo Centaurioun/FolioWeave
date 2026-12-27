@@ -49,6 +49,88 @@ test('verified recovery synchronizes the real lifecycle job and repeated synchro
   assert.equal((await reopened.get(f.job.jobId))?.state, 'succeeded');
 });
 
+test('recovery cannot report synchronization before a concurrent job append completes', async (t) => {
+  let announceWrite!: () => void;
+  let releaseWrite!: () => void;
+  const writeStarted = new Promise<void>((resolve) => { announceWrite = resolve; });
+  const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+  let pauseWrite = false;
+  const f = await setup(t, async (point) => {
+    if (pauseWrite && point === 'journal-write') {
+      announceWrite();
+      await writeGate;
+    }
+  });
+  const unrelated = await f.store.create({
+    projectId: 'project-1', idempotencyKey: 'request-2', requestDigest: digest('d'), mode: 'inspect',
+    documentId: 'document-2', sourceArtifactId: 'artifact-2', sourceSha256: digest('e'),
+    issuePlanId: 'plan-2', issuePlanVersion: 1,
+  });
+  const recoveryStore = new NativeJobStore(f.root);
+  await recoveryStore.load();
+
+  pauseWrite = true;
+  const activeAppend = f.store.transition(unrelated.jobId, 'running');
+  await writeStarted;
+  await assert.rejects(
+    synchronizeVerifiedNativeJob(recoveryStore, binding(f.job.jobId), 'project-1', 'succeeded'),
+    /JOB_SYNC_FAILED/,
+  );
+  assert.equal((await recoveryStore.get(f.job.jobId))?.state, 'reconciliation-required');
+  assert.equal((await recoveryStore.get(unrelated.jobId))?.state, 'queued');
+
+  releaseWrite();
+  await activeAppend;
+  const synchronized = await synchronizeVerifiedNativeJob(recoveryStore, binding(f.job.jobId), 'project-1', 'succeeded');
+  assert.equal(synchronized.state, 'succeeded');
+  assert.equal((await recoveryStore.get(unrelated.jobId))?.state, 'running');
+  const reopened = new NativeJobStore(f.root);
+  await reopened.load();
+  assert.equal((await reopened.get(f.job.jobId))?.state, 'succeeded');
+  assert.equal((await reopened.get(unrelated.jobId))?.state, 'running');
+});
+
+test('recovery re-syncs an exact journal after the original writer sync fails before accepting its terminal record', async (t) => {
+  let failOriginalSync = false;
+  let failRecoverySync = false;
+  let recoveryDirectorySyncAttempts = 0;
+  const f = await setup(t, async (point) => {
+    if (failOriginalSync && point === 'journal-write') throw new Error('synthetic original journal sync failure');
+  });
+  const recoveryStore = new NativeJobStore(f.root, { fault: async (point) => {
+    if (point === 'recovery-journal-sync' && failRecoverySync) throw new Error('synthetic recovery journal sync failure');
+    if (point === 'recovery-journal-directory-sync') recoveryDirectorySyncAttempts += 1;
+  } });
+  await recoveryStore.load();
+
+  failOriginalSync = true;
+  await assert.rejects(f.store.transition(f.job.jobId, 'succeeded'), /synthetic original journal sync failure/);
+  assert.equal((await f.store.get(f.job.jobId))?.state, 'reconciliation-required');
+
+  failRecoverySync = true;
+  await assert.rejects(
+    synchronizeVerifiedNativeJob(recoveryStore, binding(f.job.jobId), 'project-1', 'succeeded'),
+    /JOB_SYNC_FAILED/,
+  );
+  assert.equal((await recoveryStore.get(f.job.jobId))?.state, 'reconciliation-required');
+
+  failRecoverySync = false;
+  const synchronized = await synchronizeVerifiedNativeJob(recoveryStore, binding(f.job.jobId), 'project-1', 'succeeded');
+  assert.equal(synchronized.state, 'succeeded');
+  assert.equal(synchronized.jobVersion, 5);
+  assert.ok(recoveryDirectorySyncAttempts > 0, 'successful recovery sync also syncs the journal directory');
+
+  const failedStartup = new NativeJobStore(f.root, { fault: (point) => {
+    if (point === 'recovery-journal-sync') throw new Error('synthetic startup journal sync failure');
+  } });
+  await assert.rejects(failedStartup.load(), /synthetic startup journal sync failure/);
+  await assert.rejects(failedStartup.get(f.job.jobId), /Native job store must be loaded/);
+
+  const reopened = new NativeJobStore(f.root);
+  await reopened.load();
+  assert.equal((await reopened.get(f.job.jobId))?.state, 'succeeded');
+});
+
 test('job-store failure leaves a restart-repairable projection without any native dispatch', async (t) => {
   let failBeforeAppend = true;
   const f = await setup(t, (point) => {
