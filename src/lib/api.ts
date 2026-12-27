@@ -244,6 +244,32 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+interface CachedProjectSnapshotEntry {
+  etag: string;
+  snapshot: WorkspaceSnapshot;
+}
+
+const MAX_CLIENT_SNAPSHOT_CACHE_ENTRIES = 16;
+const projectSnapshotCache = new Map<string, CachedProjectSnapshotEntry>();
+
+function setCachedProjectSnapshot(projectId: string, entry: CachedProjectSnapshotEntry): void {
+  projectSnapshotCache.delete(projectId);
+  projectSnapshotCache.set(projectId, entry);
+  while (projectSnapshotCache.size > MAX_CLIENT_SNAPSHOT_CACHE_ENTRIES) {
+    const oldestKey = projectSnapshotCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    projectSnapshotCache.delete(oldestKey);
+  }
+}
+
+export function clearProjectSnapshotCache(projectId?: string): void {
+  if (projectId === undefined) {
+    projectSnapshotCache.clear();
+    return;
+  }
+  projectSnapshotCache.delete(projectId);
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
@@ -265,10 +291,35 @@ export const api = {
     }).then((r) => handleJson<{ project: ProjectRecord }>(r));
   },
 
-  getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
-    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
-      handleJson<WorkspaceSnapshot>(r)
-    );
+  async getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
+    const cached = projectSnapshotCache.get(projectId);
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+      signal,
+      headers: cached ? { 'If-None-Match': cached.etag } : undefined,
+      cache: 'no-cache',
+    });
+    if (res.status === 304) {
+      if (cached) {
+        const refreshedEtag = res.headers.get('etag')?.trim();
+        setCachedProjectSnapshot(projectId, {
+          etag: refreshedEtag || cached.etag,
+          snapshot: cached.snapshot,
+        });
+        return cached.snapshot;
+      }
+      throw new Error('İstek başarısız oldu (HTTP 304)');
+    }
+    if (res.status === 404) {
+      projectSnapshotCache.delete(projectId);
+    }
+    const snapshot = await handleJson<WorkspaceSnapshot>(res);
+    const etag = res.headers.get('etag')?.trim();
+    if (etag) {
+      setCachedProjectSnapshot(projectId, { etag, snapshot });
+    } else {
+      projectSnapshotCache.delete(projectId);
+    }
+    return snapshot;
   },
 
   getCompiledManuscript(

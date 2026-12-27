@@ -21,6 +21,9 @@ import {
 import { createAppServer } from '../server.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { api, clearProjectSnapshotCache, type WorkspaceSnapshot } from '../src/lib/api.ts';
+import { buildSampleSourceProofPdfBuffer } from '../packages/fixtures/src/index.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
@@ -476,7 +479,24 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     });
     assert.equal(prodRes.status, 201);
 
-    // 6. MCP get_project_overview
+    // 6. GET /api/projects/:projectId/design-dna
+    const dnaRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna`, {
+      headers: authHeaders,
+    });
+    assert.equal(dnaRes.status, 200);
+    const dnaBody = await dnaRes.json();
+    assert.equal(dnaBody.designProfile.profileId, `profile-${project.projectId}`);
+
+    // 7. GET /api/projects/:projectId/articles/:articleId/compiled-manuscript
+    const manuscriptRes = await fetch(
+      `${baseUrl}/api/projects/${project.projectId}/articles/${docxIngest.article!.articleId}/compiled-manuscript`,
+      { headers: authHeaders },
+    );
+    assert.equal(manuscriptRes.status, 200);
+    const manuscriptBody = await manuscriptRes.json();
+    assert.equal(manuscriptBody.contract.articleId, docxIngest.article!.articleId);
+
+    // 8. MCP get_project_overview
     const mcpServer = createFolioWeaveMcpServer(repository);
     const mcpClient = new Client({ name: 'narrow-test-client', version: '1.0.0' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -493,5 +513,350 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('ProjectRepository maintains per-project secondary indexes and monotonic revisions across writes, reload, and rollback', async () => {
+  const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-index-parity-'));
+  let injectFault = false;
+  try {
+    const repo = await createLeasedTestProjectRepository(dataRoot, {
+      fault: (stage) => {
+        if (injectFault && stage === 'manifest-write') {
+          throw new Error('SIMULATED_INDEX_ROLLBACK_FAULT');
+        }
+      },
+    });
+    await repo.ensureInitialized();
+
+    assert.equal(repo.getProjectRevision('missing-project'), undefined);
+
+    const projA = repo.createProject({ name: 'Project A', publicationTitle: 'Pub A' });
+    const projB = repo.createProject({ name: 'Project B', publicationTitle: 'Pub B' });
+
+    const revA1 = repo.getProjectRevision(projA.projectId)!;
+    const revB1 = repo.getProjectRevision(projB.projectId)!;
+    assert.ok(revA1 >= 1);
+    assert.ok(revB1 >= 1);
+
+    const idmlA = await repo.ingestBuffer(
+      projA.projectId,
+      'issue-a.idml',
+      await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+      false,
+    );
+    const docxA = await repo.ingestBuffer(
+      projA.projectId,
+      'article-a.docx',
+      await buildSyntheticDocxBuffer('simple-article'),
+      false,
+    );
+    await repo.ingestBuffer(projB.projectId, 'proof-b.pdf', buildSampleSourceProofPdfBuffer(), false);
+
+    const revA2 = repo.getProjectRevision(projA.projectId)!;
+    const revB2 = repo.getProjectRevision(projB.projectId)!;
+    assert.ok(revA2 > revA1);
+    assert.ok(revB2 > revB1);
+
+    // Save issue plan v2 on Project A
+    const planA1 = repo.getProjectOverview(projA.projectId)!.issuePlans[0]!;
+    const planA2 = {
+      ...planA1,
+      version: planA1.version + 1,
+      articles: [
+        {
+          articleId: docxA.article!.articleId,
+          position: 1,
+          sectionLabel: 'Dosya',
+          archetypeCandidates: [repo.getProjectArchetypes(projA.projectId)[0]!.archetypeId],
+          estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const, rationale: 'test' },
+          targetIssueFileId: idmlA.file.fileId,
+          targetStoryId: 'u320',
+          bindingStatus: 'inferred' as const,
+          locked: false,
+          reviewRequired: true,
+        },
+      ],
+    };
+    repo.saveIssuePlan(planA2);
+    const revA3 = repo.getProjectRevision(projA.projectId)!;
+    assert.ok(revA3 > revA2);
+
+    // Save composition on Project A
+    const compRecord = {
+      schemaVersion: SCHEMA_VERSION,
+      compositionId: 'comp-index-1',
+      jobId: 'job-index-1',
+      projectId: projA.projectId,
+      planId: planA2.planId,
+      planVersion: planA2.version,
+      idmlSourceFileId: idmlA.file.fileId,
+      idmlSourceSha256: idmlA.file.sha256,
+      articles: [
+        {
+          articleId: docxA.article!.articleId,
+          docxFileId: docxA.file.fileId,
+          docxSha256: docxA.file.sha256,
+          targetStoryId: 'u320',
+          blocks: [],
+        },
+      ],
+      requestDigest: 'a'.repeat(64),
+      lifecycleStatus: 'queued' as const,
+      warnings: [],
+      overset: 'not-measured' as const,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      nativeLayoutVerified: false as const,
+    };
+    repo.saveIssueComposition(compRecord);
+    const revA4 = repo.getProjectRevision(projA.projectId)!;
+    assert.ok(revA4 > revA3);
+
+    // Verify per-project isolation via snapshot, overview, and listIssueCompositions
+    const snapA = repo.getWorkspaceSnapshot(projA.projectId)!;
+    const snapB = repo.getWorkspaceSnapshot(projB.projectId)!;
+    assert.equal(snapA.files.length, 2);
+    assert.equal(snapA.articles.length, 1);
+    assert.equal(snapA.issuePlans.length, 1);
+    assert.equal(snapA.issuePlans[0]!.version, 2);
+    assert.equal(snapA.issueCompositions.length, 1);
+    assert.equal(snapA.issueCompositions[0]!.compositionId, 'comp-index-1');
+    assert.equal(repo.listIssueCompositions(projA.projectId).length, 1);
+    assert.equal(repo.findCompositionByRequestDigest(projA.projectId, 'a'.repeat(64))?.compositionId, 'comp-index-1');
+
+    assert.equal(snapB.files.length, 1);
+    assert.equal(snapB.articles.length, 0);
+    assert.equal(snapB.issuePlans.length, 1);
+    assert.equal(snapB.issueCompositions.length, 0);
+    assert.equal(repo.listIssueCompositions(projB.projectId).length, 0);
+
+    const overviewA = repo.getProjectOverview(projA.projectId)!;
+    assert.equal(overviewA.files.length, 2);
+    assert.deepEqual(overviewA.counts, { idmlReports: 1, articles: 1, compositions: 1 });
+
+    // Trigger rollback faults across file upload, issue plan save, and project creation
+    injectFault = true;
+    const extraDocx = await buildSyntheticDocxBuffer('simple-article');
+    await assert.rejects(
+      () => repo.ingestBuffer(projA.projectId, 'will-rollback.docx', extraDocx, false),
+      /SIMULATED_INDEX_ROLLBACK_FAULT/,
+    );
+    assert.throws(
+      () => repo.saveIssuePlan({ ...planA2, version: planA2.version + 1 }),
+      /SIMULATED_INDEX_ROLLBACK_FAULT/,
+    );
+    assert.throws(
+      () => repo.createProject({ name: 'Rolled Back', publicationTitle: 'Rolled Back Pub' }),
+      /SIMULATED_INDEX_ROLLBACK_FAULT/,
+    );
+    injectFault = false;
+
+    // Verify secondary indexes and projectRevision rolled back cleanly
+    assert.equal(repo.getProjectRevision(projA.projectId), revA4);
+    const snapAAfterRollback = repo.getWorkspaceSnapshot(projA.projectId)!;
+    assert.equal(snapAAfterRollback.files.length, 2);
+    assert.equal(snapAAfterRollback.articles.length, 1);
+    assert.equal(snapAAfterRollback.issuePlans[0]!.version, 2);
+    assert.equal(snapAAfterRollback.issueCompositions.length, 1);
+
+    // Reload from disk in a fresh read-only repository and verify secondary index parity
+    const reloaded = new ProjectRepository(repo.writerAuthorityDataRoot(), undefined, { accessMode: 'read-only' });
+    await reloaded.ensureInitialized();
+    assert.equal(reloaded.getProjectRevision(projA.projectId), 1);
+    const reloadedSnapA = reloaded.getWorkspaceSnapshot(projA.projectId)!;
+    assert.equal(reloadedSnapA.files.length, 2);
+    assert.equal(reloadedSnapA.articles.length, 1);
+    assert.equal(reloadedSnapA.issuePlans[0]!.version, 2);
+    assert.equal(reloadedSnapA.issueCompositions.length, 1);
+    assert.deepEqual(reloaded.getProjectOverview(projA.projectId)!.counts, {
+      idmlReports: 1,
+      articles: 1,
+      compositions: 1,
+    });
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, updates ETag on mutation, and caches async gzip per revision', async () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-etag-cache-'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'ETag Test', publicationTitle: 'ETag Pub' });
+  await repository.ingestBuffer(
+    project.projectId,
+    'issue.idml',
+    await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+    false,
+  );
+
+  let snapshotCalls = 0;
+  const originalGetSnapshot = repository.getWorkspaceSnapshot.bind(repository);
+  repository.getWorkspaceSnapshot = (projectId: string) => {
+    snapshotCalls += 1;
+    return originalGetSnapshot(projectId);
+  };
+
+  const app = await createAppServer({ dataRoot: tempRoot, projectRepository: repository });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = String(app.locals.localApiToken);
+
+  try {
+    // 1. First request builds snapshot once and returns ETag + async gzip
+    const res1 = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'gzip', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(res1.statusCode, 200);
+    assert.equal(res1.headers['content-encoding'], 'gzip');
+    assert.equal(res1.headers['vary'], 'Accept-Encoding');
+    const etag1 = String(res1.headers['etag'] ?? '');
+    assert.ok(etag1.startsWith('"') && etag1.endsWith('"'));
+    assert.equal(snapshotCalls, 1);
+
+    // 2. Second request for same revision (plain JSON) hits LRU cache without re-running getWorkspaceSnapshot
+    const res2 = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'identity', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(res2.statusCode, 200);
+    assert.equal(res2.headers['etag'], etag1);
+    assert.equal(snapshotCalls, 1);
+    assert.deepEqual(
+      JSON.parse(gunzipSync(res1.body).toString('utf8')),
+      JSON.parse(res2.body.toString('utf8')),
+    );
+
+    // 3. Matching If-None-Match returns 304 Not Modified with empty body and zero snapshot calls
+    const res304 = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: {
+        'Accept-Encoding': 'gzip',
+        'If-None-Match': etag1,
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(res304.statusCode, 304);
+    assert.equal(res304.headers['etag'], etag1);
+    assert.equal(res304.headers['vary'], 'Accept-Encoding');
+    assert.equal(res304.body.byteLength, 0);
+    assert.equal(snapshotCalls, 1);
+
+    // Weak ETag and comma-separated If-None-Match also match
+    const res304Weak = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: {
+        'If-None-Match': `"other-etag", W/${etag1}`,
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(res304Weak.statusCode, 304);
+
+    // 4. Non-existent project returns 404 even with If-None-Match: *
+    const res404 = await rawHttpRequest(baseUrl, '/api/projects/no-such-project', {
+      headers: {
+        'If-None-Match': '*',
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(res404.statusCode, 404);
+
+    // 5. Mutating the project bumps revision and changes ETag; stale If-None-Match receives 200
+    await repository.ingestBuffer(
+      project.projectId,
+      'new-article.docx',
+      await buildSyntheticDocxBuffer('simple-article'),
+      false,
+    );
+    const resAfterMutation = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: {
+        'Accept-Encoding': 'gzip',
+        'If-None-Match': etag1,
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(resAfterMutation.statusCode, 200);
+    const etag2 = String(resAfterMutation.headers['etag'] ?? '');
+    assert.notEqual(etag2, etag1);
+    assert.equal(snapshotCalls, 2);
+    const updatedSnap = JSON.parse(gunzipSync(resAfterMutation.body).toString('utf8'));
+    assert.equal(updatedSnap.articles.length, 1);
+
+    // 6. New ETag now returns 304
+    const res304Updated = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: {
+        'If-None-Match': etag2,
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(res304Updated.statusCode, 304);
+    assert.equal(res304Updated.headers['etag'], etag2);
+    assert.equal(snapshotCalls, 2);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('api.getProjectSnapshot sends If-None-Match, reuses cached snapshot on 304, and replaces on 200', async () => {
+  const originalFetch = globalThis.fetch;
+  clearProjectSnapshotCache();
+
+  const snapshotV1 = { project: { projectId: 'proj-client-etag', name: 'V1' } } as unknown as WorkspaceSnapshot;
+  const snapshotV2 = { project: { projectId: 'proj-client-etag', name: 'V2' } } as unknown as WorkspaceSnapshot;
+  const observedIfNoneMatch: Array<string | null> = [];
+  let callIndex = 0;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    observedIfNoneMatch.push(headers.get('if-none-match'));
+    callIndex += 1;
+    if (callIndex === 1) {
+      return new Response(JSON.stringify(snapshotV1), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: '"snapshot-proj-client-etag-r1"' },
+      });
+    }
+    if (callIndex === 2) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: '"snapshot-proj-client-etag-r1"' },
+      });
+    }
+    if (callIndex === 3) {
+      return new Response(JSON.stringify(snapshotV2), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ETag: '"snapshot-proj-client-etag-r2"' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'Proje bulunamadı.' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const first = await api.getProjectSnapshot('proj-client-etag');
+    assert.equal(first.project.name, 'V1');
+
+    const second = await api.getProjectSnapshot('proj-client-etag');
+    assert.strictEqual(second, first);
+
+    const third = await api.getProjectSnapshot('proj-client-etag');
+    assert.equal(third.project.name, 'V2');
+    assert.notStrictEqual(third, first);
+
+    await assert.rejects(() => api.getProjectSnapshot('proj-client-etag'), /Proje bulunamadı/);
+
+    assert.deepEqual(observedIfNoneMatch, [
+      null,
+      '"snapshot-proj-client-etag-r1"',
+      '"snapshot-proj-client-etag-r1"',
+      '"snapshot-proj-client-etag-r2"',
+    ]);
+  } finally {
+    clearProjectSnapshotCache();
+    globalThis.fetch = originalFetch;
   }
 });
