@@ -53,6 +53,18 @@ export interface ProjectWriterLease {
 }
 
 let nextLeaseEpoch = 0;
+
+export const PROJECT_WRITER_AUTHORITY_ERROR_CODES = new Set<string>([
+  'PROJECT_WRITER_AUTHORITY_RELEASED',
+  'PROJECT_WRITER_AUTHORITY_INVALIDATED',
+  'PROJECT_WRITER_OPERATION_ENDED',
+  'PROJECT_WRITER_AUTHORITY_REQUIRED',
+  'PROJECT_WRITER_OPERATION_REPOSITORY_MISMATCH',
+]);
+
+export function isProjectWriterAuthorityError(error: unknown): error is Error {
+  return error instanceof Error && PROJECT_WRITER_AUTHORITY_ERROR_CODES.has(error.message);
+}
 const leases = new WeakMap<ProjectWriterLease, LeaseRecord>();
 const repositories = new WeakMap<WriterBoundRepository, LeaseRecord>();
 const fenceTokens = new WeakMap<WriterFenceToken, FenceTokenBinding>();
