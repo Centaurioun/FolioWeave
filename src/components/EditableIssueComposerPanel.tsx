@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,19 +14,30 @@ import {
 } from 'lucide-react';
 import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
-  ContentSegment,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IssueCompositionRequest,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
+  type CompiledManuscriptCompositionContract,
+  type ContentSegment,
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IssueCompositionRequest,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
+  ComposerEffectiveEmphasisSummary,
+  ComposerEmphasisPaletteSection,
+} from './ComposerEmphasisControls.tsx';
+import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
+import {
+  type BlockDirectEmphasisKey,
   blockIsBlocked,
+  buildProposalInputsKey,
+  clearArticleCharacterStyleOverride,
+  clearArticleDirectEmphasisOverride,
   COMPOSER_BLOCKS_PER_PAGE,
-  ComposerArticleMappings,
+  type ComposerArticleMappings,
   computeOtherArticleStoryIds,
+  createEmptyIssueEmphasisPalette,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
   filterArticleBlocks,
@@ -34,10 +45,15 @@ import {
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
+  type IssueEmphasisPaletteState,
+  isStyleGroupEmphasisResolvedByPalette,
   resolveBlockStyleMapping,
   seedArticleMappings,
+  setArticleCharacterStyleOverride,
+  setArticleDirectEmphasisOverride,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
+  summarizeIssueEmphasisRequirements,
 } from './composerModel.ts';
 
 export interface EditableIssueComposerPanelProps {
@@ -149,6 +165,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       activeEditableStoryIds,
     })
   );
+  const [issueEmphasisPalette, setIssueEmphasisPalette] = useState<IssueEmphasisPaletteState>(() =>
+    createEmptyIssueEmphasisPalette()
+  );
 
   // Column 1 block inspection filters & pagination
   const [blockSearch, setBlockSearch] = useState('');
@@ -178,32 +197,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
-  const previousContextKeyRef = useRef(`${projectId}::${sourceIdmlFileId}`);
+  const mountedRef = useRef(true);
 
-  // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
-  useEffect(() => {
-    const nextContextKey = `${projectId}::${sourceIdmlFileId}`;
-    if (previousContextKeyRef.current === nextContextKey) return;
-    previousContextKeyRef.current = nextContextKey;
-
-    const nextSelected = getInitialSelectedArticleIds(articles, plan);
-    setSelectedArticleIds(nextSelected);
-    setViewArticleId(nextSelected[0] ?? '');
-    setArticleMappings(
-      seedArticleMappings({
-        selectedArticleIds: nextSelected,
-        plan,
-        sourceIdmlFileId,
-        activeEditableStoryIds,
-      })
-    );
-    setBlockSearch('');
-    setRoleFilter('all');
-    setBlockedOnly(false);
-    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
-    setExpandedArticleBlocks({});
-  }, [projectId, sourceIdmlFileId, articles, plan, activeEditableStoryIds]);
-
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // Keep selectedArticleIds constrained to non-sample planned articles when plan or articles update.
   useEffect(() => {
     const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
@@ -432,6 +433,26 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     [activeEditableStories, otherArticleStoryIds]
   );
 
+  const compiledContractsByArticleId = useMemo(() => {
+    const map = new Map<string, CompiledManuscriptCompositionContract | null>();
+    for (const article of selectedArticles) {
+      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+      map.set(article.articleId, compiledReportsByKey[cacheKey]?.contract ?? null);
+    }
+    return map;
+  }, [selectedArticles, projectId, compiledReportsByKey]);
+
+  const issueEmphasisRequirements = useMemo(
+    () =>
+      summarizeIssueEmphasisRequirements({
+        selectedArticles,
+        sortedBlocksByArticleId,
+        styleGroupsByArticleId,
+        compiledContractsByArticleId,
+      }),
+    [selectedArticles, sortedBlocksByArticleId, styleGroupsByArticleId, compiledContractsByArticleId]
+  );
+
   const articleReadiness = useMemo(
     () =>
       evaluateArticleReadiness({
@@ -439,6 +460,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         sortedBlocksByArticleId,
         roleSummariesByArticleId,
         styleGroupsByArticleId,
+        compiledContractsByArticleId,
+        issueEmphasisPalette,
         articleMappings,
         activeEditableStoryIds,
       }).map((item) => {
@@ -459,6 +482,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       sortedBlocksByArticleId,
       roleSummariesByArticleId,
       styleGroupsByArticleId,
+      compiledContractsByArticleId,
+      issueEmphasisPalette,
       articleMappings,
       activeEditableStoryIds,
       projectId,
@@ -494,7 +519,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
   const proposalInputsKey = useMemo(
     () =>
-      JSON.stringify({
+      buildProposalInputsKey({
         mode,
         selectedArticleIds,
         sourceIdmlFileId,
@@ -502,26 +527,17 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         projectId,
         planId: plan.planId,
         planVersion: plan.version,
-        articles: articleReadiness.map(({ article, compiledEntry, blocks, styleGroups, targetStoryId }) => {
-          const articleMapping = articleMappings[article.articleId];
-          return {
-            id: article.articleId,
-            docxId: article.sourceFileId,
-            hash: article.sourceSha256,
+        articles: articleReadiness.map(
+          ({ article, compiledEntry, blocks, styleGroups, targetStoryId, resolvedEmphasis }) => ({
+            article,
             lossReportDigest: compiledEntry?.lossReportDigest ?? null,
+            blocks,
+            styleGroups,
             targetStoryId,
-            styles: styleGroups.map((styleGroup) => {
-              const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
-              return {
-                role: styleGroup.role,
-                sourceStyleName: styleGroup.hasSiblingSourceStyles ? styleGroup.sourceStyleName : null,
-                p: mapped?.paragraphStyleId ?? null,
-                c: styleGroup.needsCharacterStyle ? mapped?.characterStyleId ?? null : null,
-              };
-            }),
-            blocks: blocks.map((block) => block.sourceBlockId),
-          };
-        }),
+            resolvedEmphasis,
+          })
+        ),
+        articleMappings,
       }),
     [
       mode,
@@ -567,9 +583,80 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
           targetStoryId,
           seededFromPlan: Boolean(targetStoryId && targetStoryId === planStoryId && current?.seededFromPlan),
           roleStyles: current?.roleStyles ?? {},
+          ...(current?.emphasisOverrides ? { emphasisOverrides: current.emphasisOverrides } : {}),
+          ...(current?.emphasisStyleMappings ? { emphasisStyleMappings: current.emphasisStyleMappings } : {}),
         },
       };
     });
+  };
+
+  const updateIssueDirectEmphasis = (key: BlockDirectEmphasisKey, value: string) => {
+    setIssueEmphasisPalette((previous) => ({
+      ...previous,
+      direct: {
+        ...previous.direct,
+        [key]: value || null,
+      },
+    }));
+  };
+
+  const updateIssueCharacterStyleEmphasis = (styleName: string, value: string) => {
+    setIssueEmphasisPalette((previous) => ({
+      ...previous,
+      characterStyles: {
+        ...previous.characterStyles,
+        [styleName]: value || null,
+      },
+    }));
+  };
+
+  const toggleArticleDirectEmphasisOverride = (
+    articleId: string,
+    key: BlockDirectEmphasisKey,
+    enabled: boolean
+  ) => {
+    setArticleMappings((previous) =>
+      enabled
+        ? setArticleDirectEmphasisOverride(previous, articleId, key, issueEmphasisPalette.direct[key] ?? null)
+        : clearArticleDirectEmphasisOverride(previous, articleId, key)
+    );
+  };
+
+  const updateArticleDirectEmphasisOverride = (
+    articleId: string,
+    key: BlockDirectEmphasisKey,
+    value: string
+  ) => {
+    setArticleMappings((previous) =>
+      setArticleDirectEmphasisOverride(previous, articleId, key, value || null)
+    );
+  };
+
+  const toggleArticleCharacterStyleOverride = (
+    articleId: string,
+    styleName: string,
+    enabled: boolean
+  ) => {
+    setArticleMappings((previous) =>
+      enabled
+        ? setArticleCharacterStyleOverride(
+            previous,
+            articleId,
+            styleName,
+            issueEmphasisPalette.characterStyles[styleName] ?? null
+          )
+        : clearArticleCharacterStyleOverride(previous, articleId, styleName)
+    );
+  };
+
+  const updateArticleCharacterStyleOverride = (
+    articleId: string,
+    styleName: string,
+    value: string
+  ) => {
+    setArticleMappings((previous) =>
+      setArticleCharacterStyleOverride(previous, articleId, styleName, value || null)
+    );
   };
 
   const updateRoleStyle = (
@@ -664,19 +751,23 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         mode,
         articleReadiness,
         articleMappings,
+        issueEmphasisPalette,
+        compiledContractsByArticleId,
         lossReportDigestsByArticleId,
       });
+      if (!mountedRef.current) return;
       setConfirmedProposal(created.request);
       setConfirmedProposalInputsKey(proposalInputsKey);
       setProposalDigest(created.digest);
       onConfirmationChange(true);
     } catch {
+      if (!mountedRef.current) return;
       setProposalDigest('');
       setConfirmedProposal(null);
       setConfirmedProposalInputsKey('');
       onConfirmationChange(false);
     } finally {
-      setDigestPending(false);
+      if (mountedRef.current) setDigestPending(false);
     }
   };
 
@@ -693,6 +784,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   };
 
   const currentArticleMapping = currentArticle ? articleMappings[currentArticle.articleId] : undefined;
+  const currentArticleReadiness = useMemo(
+    () =>
+      currentArticle
+        ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
+        : undefined,
+    [articleReadiness, currentArticle]
+  );
+  const currentArticleEmphasisRequirements = currentArticle
+    ? issueEmphasisRequirements.byArticleId.get(currentArticle.articleId)
+    : undefined;
+  const hasIssueEmphasisRequirements =
+    issueEmphasisRequirements.directEmphasisKeys.length > 0 ||
+    issueEmphasisRequirements.characterStyles.length > 0;
   const currentTargetStoryId =
     currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
       ? currentArticleMapping.targetStoryId
@@ -1064,6 +1168,27 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             Her makale tek bir etkin Story&apos;ye atanır; iki makale aynı Story&apos;yi paylaşamaz. Her benzersiz editoryal rol için stili bir kez seçin.
           </p>
 
+          {hasIssueEmphasisRequirements && (
+            <ComposerEmphasisPaletteSection
+              issueEmphasisRequirements={issueEmphasisRequirements}
+              issueEmphasisPalette={issueEmphasisPalette}
+              characterStyles={characterStyles}
+              stylesById={stylesById}
+              inputClass={inputClass}
+              disabled={busy || disabled}
+              currentArticle={currentArticle}
+              currentArticleEmphasisRequirements={currentArticleEmphasisRequirements}
+              currentArticleMapping={currentArticleMapping}
+              currentArticleOverrideCount={currentArticleReadiness?.resolvedEmphasis.overrideCount ?? 0}
+              onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
+              onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
+              onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
+              onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
+              onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
+              onUpdateArticleCharacterStyleOverride={updateArticleCharacterStyleOverride}
+            />
+          )}
+
           {currentArticle && (
             <>
               <div className="space-y-2 rounded-md border border-[#E7E2D8] bg-white p-3.5">
@@ -1109,7 +1234,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                 {currentStyleGroups.map((styleGroup, groupIndex) => {
                   const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const hasBlocked = styleGroup.blockedCount > 0 || styleGroup.hasAmbiguousDirectEmphasis;
+                  const resolvedByPalette = currentArticleReadiness
+                    ? isStyleGroupEmphasisResolvedByPalette(
+                        styleGroup,
+                        currentArticleReadiness.emphasisRequirements,
+                        currentArticleReadiness.resolvedEmphasis
+                      )
+                    : false;
+                  const hasBlocked =
+                    styleGroup.blockedCount > 0 ||
+                    (styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette);
                   const controlSuffix = styleGroup.hasSiblingSourceStyles
                     ? `${styleGroup.role}-${groupIndex}`
                     : styleGroup.role;
@@ -1186,45 +1320,53 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </select>
                       </div>
 
-                      {styleGroup.needsCharacterStyle && !styleGroup.hasAmbiguousDirectEmphasis && (
-                        <div className="border-t border-[#E7E2D8]/70 pt-2">
-                          <label
-                            className="mb-1 block text-xs font-medium text-[#57534E]"
-                            htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
-                          >
-                            {styleGroup.mixedCharacterStyleBlocks
-                              ? `Mevcut karakter stili (yalnızca vurgulu ${styleGroup.characterStyleBlockCount}/${styleGroup.blockCount} blok)`
-                              : 'Mevcut karakter stili (satır içi vurgu)'}
-                          </label>
-                          <select
-                            id={`char-${currentArticle.articleId}-${controlSuffix}`}
-                            data-role={styleGroup.role}
-                            data-source-style={styleGroup.sourceStyleName ?? ''}
-                            className={inputClass}
-                            value={groupMapping?.characterStyleId ?? ''}
-                            onChange={(event) =>
-                              updateRoleStyle(
-                                currentArticle.articleId,
-                                styleGroup.groupKey,
-                                'characterStyleId',
-                                event.target.value
-                              )
-                            }
-                          >
-                            <option value="">Stil seçilmedi</option>
-                            {characterStyles.map((style) => (
-                              <option key={style.styleId} value={style.styleId}>
-                                {style.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
+                      {styleGroup.needsCharacterStyle &&
+                        !styleGroup.hasAmbiguousDirectEmphasis &&
+                        !currentArticleEmphasisRequirements?.hasPartialInlineFormatting && (
+                          <div className="border-t border-[#E7E2D8]/70 pt-2">
+                            <label
+                              className="mb-1 block text-xs font-medium text-[#57534E]"
+                              htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
+                            >
+                              {styleGroup.mixedCharacterStyleBlocks
+                                ? `Mevcut karakter stili (yalnızca vurgulu ${styleGroup.characterStyleBlockCount}/${styleGroup.blockCount} blok)`
+                                : 'Mevcut karakter stili (satır içi vurgu)'}
+                            </label>
+                            <select
+                              id={`char-${currentArticle.articleId}-${controlSuffix}`}
+                              data-role={styleGroup.role}
+                              data-source-style={styleGroup.sourceStyleName ?? ''}
+                              className={inputClass}
+                              value={groupMapping?.characterStyleId ?? ''}
+                              onChange={(event) =>
+                                updateRoleStyle(
+                                  currentArticle.articleId,
+                                  styleGroup.groupKey,
+                                  'characterStyleId',
+                                  event.target.value
+                                )
+                              }
+                            >
+                              <option value="">Stil seçilmedi</option>
+                              {characterStyles.map((style) => (
+                                <option key={style.styleId} value={style.styleId}>
+                                  {style.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
 
-                      {styleGroup.hasAmbiguousDirectEmphasis && (
+                      {styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette && (
                         <p className="text-xs font-medium text-[#9A3412]">
                           Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
-                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Oluşturma reddedilir.
+                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Yukarıdaki sayı geneli vurgu eşlemelerini tamamlayın.
+                        </p>
+                      )}
+
+                      {styleGroup.hasAmbiguousDirectEmphasis && resolvedByPalette && (
+                        <p className="text-xs font-medium text-[#15803D]">
+                          Karışık doğrudan vurgular ({styleGroup.distinctEmphasisKeys.join(', ')}) sayı geneli vurgu paleti ile eşlendi.
                         </p>
                       )}
 
@@ -1282,10 +1424,13 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                 lossReportUnsupported,
                 blocks,
                 styleGroups,
+                emphasisRequirements,
+                resolvedEmphasis,
                 targetStoryId,
                 ready,
                 blockedCount,
                 missingRolesCount,
+                missingEmphasisCount,
               }) => {
                 const story = targetStoryId ? storiesById.get(targetStoryId) : undefined;
                 const articleMapping = articleMappings[article.articleId];
@@ -1322,7 +1467,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           ? 'Kayıp raporu bekleniyor'
                           : blockedCount > 0
                           ? `${blockedCount} engelli blok`
-                          : `${missingRolesCount} eksik eşleme`}
+                          : missingRolesCount > 0 && missingEmphasisCount > 0
+                          ? `${missingRolesCount} eksik rol · ${missingEmphasisCount} eksik vurgu`
+                          : missingEmphasisCount > 0
+                          ? `${missingEmphasisCount} eksik vurgu eşlemesi`
+                          : `${missingRolesCount} eksik rol eşlemesi`}
                       </span>
                     </div>
 
@@ -1406,12 +1555,21 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           const characterStyle = mapped?.characterStyleId
                             ? stylesById.get(mapped.characterStyleId)
                             : undefined;
+                          const resolvedByPalette = isStyleGroupEmphasisResolvedByPalette(
+                            styleGroup,
+                            emphasisRequirements,
+                            resolvedEmphasis
+                          );
                           const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                            ? resolvedByPalette
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                              : `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                            : emphasisRequirements.hasPartialInlineFormatting && styleGroup.needsCharacterStyle
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti`
                             : styleGroup.mixedCharacterStyleBlocks
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')})`
                             : styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')}`
                             : paragraphStyle?.name ?? 'atanmadı';
                           const rowLabel = styleGroup.hasSiblingSourceStyles
                             ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
@@ -1425,6 +1583,13 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         })}
                       </tbody>
                     </table>
+
+                    <ComposerEffectiveEmphasisSummary
+                      articleTitle={article.title}
+                      emphasisRequirements={emphasisRequirements}
+                      resolvedEmphasis={resolvedEmphasis}
+                      stylesById={stylesById}
+                    />
 
                     <button
                       type="button"
@@ -1625,4 +1790,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 };
 
-export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelInner);
+const EditableIssueComposerPanelContext: React.FC<EditableIssueComposerPanelProps> = (props) => (
+  <EditableIssueComposerPanelInner
+    key={buildComposerMappingContextKey(props.projectId, props.plan.planId, props.sourceIdmlFileId)}
+    {...props}
+  />
+);
+
+export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelContext);
