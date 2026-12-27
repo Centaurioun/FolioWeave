@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
-import type { Express, Request, Response } from 'express';
+import type { Express, Request, RequestHandler, Response } from 'express';
 import { z } from 'zod';
 import {
   assertNoDuplicateRawJsonKeys,
@@ -9,6 +9,7 @@ import {
 } from '../../packages/contracts/src/index.js';
 import type { openExecutionAuthority } from './execution-authority-store.js';
 import { strictJsonPreflightMiddleware } from './strict-json-preflight.js';
+import { isProjectWriterAuthorityError } from './writer-authority.js';
 
 type Authority = ReturnType<typeof openExecutionAuthority>;
 
@@ -18,7 +19,12 @@ export interface ExecutionAuthorityRouteDependencies {
   openAuthority(): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
+  runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
+  wrapRoute?: (handler: RequestHandler) => RequestHandler;
+  assertWritable?: () => void;
 }
+
+const READ_ONLY_ACTIONS = new Set<keyof typeof schemas>(['status', 'recovery-binding']);
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -47,11 +53,13 @@ function sendFailure(res: Response, status: number, error: string) {
 /** Register authenticated routes. Scope resolution and execution are trusted server dependencies. */
 export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
   const base = '/api/operations/execution-authority';
+  const wrapRoute = deps.wrapRoute ?? ((handler: RequestHandler) => handler);
   app.use(base, strictJsonPreflightMiddleware);
   function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
-    app.post(`${base}/${action}`, async (req, res) => {
+    const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
+    app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      try {
+      const runHandler = async () => {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
         const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
@@ -63,15 +71,28 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
         const parsed = schemas[action].safeParse(req.body);
         if (!parsed.success) return sendFailure(res, 400, 'invalid_request');
+        if (isMutatingAction) {
+          deps.assertWritable?.();
+        }
         const authority = deps.openAuthority();
         try {
           const result = await handle(authority, actorId, parsed.data as never);
-          res.json(result);
+          if (!res.headersSent && !res.destroyed) res.json(result);
         } finally {
           authority.close();
         }
+      };
+      try {
+        if (deps.runWriterOperation) {
+          await deps.runWriterOperation(runHandler);
+        } else {
+          await runHandler();
+        }
       } catch (error) {
-        if (res.headersSent) return;
+        if (res.headersSent || res.destroyed) return;
+        if (isProjectWriterAuthorityError(error)) {
+          return sendFailure(res, 503, error.message);
+        }
         if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_NOT_INITIALIZED') {
           res.set('Cache-Control', 'no-store');
           return res.status(503).json({
@@ -88,12 +109,13 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
         return sendFailure(res, 500, 'authority_error');
       }
-    });
+    }));
   }
 
   route('create-run', async (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['create-run']>;
     const scope = await deps.resolveScope(body.scopeRequest, actorId);
+    deps.assertWritable?.();
     return authority.createRun({ actorId, scope });
   });
   route('issue-approval', (authority, actorId, raw) => {

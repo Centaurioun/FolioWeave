@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
+import { OperatorStatusAndDiagnosticsPanel } from './OperatorStatusAndDiagnosticsPanel.tsx';
 import type { NativeJobSummary, ProjectDesignDnaSummaryDto } from '../lib/api.ts';
+import { normalizeHealthDiagnostics } from '../lib/health-diagnostics.ts';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -780,6 +782,195 @@ export const DesignDnaView: React.FC<{
 // 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
 // ---------------------------------------------------------------------------
 
+export interface DocxAccountabilitySummary {
+  articleCount: number;
+  totalSourceBlocks: number;
+  preservedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  unlinkedFootnotesCount: number;
+  warningsCount: number;
+  inconsistentArticlesCount: number;
+  hasIssues: boolean;
+  status: 'empty' | 'complete' | 'review-required';
+  label: string;
+  detail: string;
+  toneClass: string;
+}
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+export function summarizeDocxAccountability(
+  articles: readonly StructuredArticle[],
+): DocxAccountabilitySummary {
+  if (articles.length === 0) {
+    return {
+      articleCount: 0,
+      totalSourceBlocks: 0,
+      preservedBlocks: 0,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      unlinkedFootnotesCount: 0,
+      warningsCount: 0,
+      inconsistentArticlesCount: 0,
+      hasIssues: false,
+      status: 'empty',
+      label: 'Henüz DOCX yazması yok',
+      detail: '',
+      toneClass: 'text-[#625C56]',
+    };
+  }
+
+  let totalSourceBlocks = 0;
+  let preservedBlocks = 0;
+  let reviewRequiredBlocks = 0;
+  let unsupportedBlocks = 0;
+  let unlinkedFootnotesCount = 0;
+  let unlinkedEndnotesCount = 0;
+  let warningsCount = 0;
+  let inconsistentArticlesCount = 0;
+
+  for (const article of articles) {
+    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
+    const hasValidTotals =
+      Boolean(la) &&
+      isNonNegativeInt(la?.totalSourceBlocks) &&
+      isNonNegativeInt(la?.preservedBlocks) &&
+      isNonNegativeInt(la?.reviewRequiredBlocks) &&
+      isNonNegativeInt(la?.unsupportedBlocks) &&
+      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
+      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
+      Array.isArray(la?.warnings);
+
+    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
+    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
+    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
+    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
+    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
+    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
+    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
+
+    if (!hasValidTotals) {
+      inconsistentArticlesCount += 1;
+      continue;
+    }
+
+    const accountedBlocks =
+      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
+    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
+      inconsistentArticlesCount += 1;
+    }
+  }
+
+  const issueParts: string[] = [];
+  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
+  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
+  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+  if (inconsistentArticlesCount > 0) {
+    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
+  }
+
+  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
+    return {
+      articleCount: articles.length,
+      totalSourceBlocks,
+      preservedBlocks,
+      reviewRequiredBlocks,
+      unsupportedBlocks,
+      unlinkedFootnotesCount,
+      warningsCount,
+      inconsistentArticlesCount,
+      hasIssues: true,
+      status: 'review-required',
+      label: 'İnceleme Gerekli',
+      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
+      toneClass: 'text-[#B45309]',
+    };
+  }
+
+  return {
+    articleCount: articles.length,
+    totalSourceBlocks,
+    preservedBlocks,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warningsCount: 0,
+    inconsistentArticlesCount: 0,
+    hasIssues: false,
+    status: 'complete',
+    label: '%100 (Sessiz silme yok)',
+    detail: '',
+    toneClass: 'text-[#137A3B]',
+  };
+}
+
+export interface RenderStatusPresentation {
+  panelState: string;
+  statusClassName: string;
+  badgeLabel: string;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
+  notice: string | null;
+}
+
+export function getRenderStatusPresentation(
+  status: string,
+  jobState?: string,
+): RenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
+      notice: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
+      statusClassName: 'text-[#B45309] font-semibold',
+      badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      panelState: jobState ?? 'failed',
+      statusClassName: 'text-[#DC2626] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  return {
+    panelState: jobState ?? status,
+    statusClassName: 'text-[#B45309] font-semibold',
+    badgeLabel: status,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
+    notice: null,
+  };
+}
+
 export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -791,10 +982,8 @@ export const QualityControlView: React.FC<{
     r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
-  const totalDocxWarnings = articles.reduce(
-    (s, a) => s + a.lossAccounting.warnings.length,
-    0
-  );
+  const docxAccountability = summarizeDocxAccountability(articles);
+  const totalDocxWarnings = docxAccountability.warningsCount;
 
   return (
     <div className="space-y-8">
@@ -817,13 +1006,12 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          {articles.length === 0 ? (
-            <span className="text-base font-mono tabular-nums font-semibold text-[#625C56]">
-              Henüz DOCX yazması yok
-            </span>
-          ) : (
-            <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-              %100 (Sessiz silme yok)
+          <span className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClass}`}>
+            {docxAccountability.label}
+          </span>
+          {docxAccountability.detail && (
+            <span className="block mt-0.5 text-[11px] font-mono tabular-nums text-[#92400E]">
+              {docxAccountability.detail}
             </span>
           )}
         </div>
@@ -907,13 +1095,19 @@ export const QualityControlView: React.FC<{
                     {a.sourceSha256.slice(0, 14)}…
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
-                    {a.lossAccounting.totalSourceBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.totalSourceBlocks)
+                      ? a.lossAccounting.totalSourceBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
-                    {a.lossAccounting.preservedBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.preservedBlocks)
+                      ? a.lossAccounting.preservedBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[var(--color-warning-text)]">
-                    {a.lossAccounting.reviewRequiredBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.reviewRequiredBlocks)
+                      ? a.lossAccounting.reviewRequiredBlocks
+                      : '—'}
                   </td>
                 </tr>
               ))}
@@ -952,6 +1146,7 @@ export const ExportView: React.FC<{
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
+  health?: HealthResponse | null;
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
@@ -962,7 +1157,7 @@ export const ExportView: React.FC<{
   }>;
   onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
   isBusy: boolean;
-}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, health = null, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     projectId: string;
     result: DurableInspectionResult;
@@ -1241,6 +1436,7 @@ export const ExportView: React.FC<{
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
             </button>
+            <OperatorStatusAndDiagnosticsPanel health={health} mode="compact" />
           </div>
         </div>
 
@@ -1250,37 +1446,47 @@ export const ExportView: React.FC<{
           </p>
         )}
 
-        {visibleRenderResult && (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId} state={visibleRenderResult.job?.state ?? (visibleRenderResult.status === 'structurally-validated' || visibleRenderResult.status === 'visually-verified' ? 'succeeded' : visibleRenderResult.status)} jobVersion={visibleRenderResult.job?.jobVersion} warnings={visibleRenderResult.warnings} />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span
-                className={
-                  visibleRenderResult.status === 'structurally-validated'
-                    ? 'text-[#137A3B] font-semibold'
-                    : 'text-[var(--color-warning-text)] font-semibold'
-                }
-              >
-                {visibleRenderResult.status}
-              </span>
-            </div>
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {visibleRenderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : visibleRenderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {visibleRenderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
+        {visibleRenderResult && (() => {
+          const presentation = getRenderStatusPresentation(
+            visibleRenderResult.status,
+            visibleRenderResult.job?.state,
+          );
+          return (
+            <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+              <JobProgressPanel
+                jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId}
+                state={presentation.panelState}
+                jobVersion={visibleRenderResult.job?.jobVersion}
+                warnings={visibleRenderResult.warnings}
+              />
+              <div>
+                <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
+                <strong>Durum (RenderStatus):</strong>{' '}
+                <span className={presentation.statusClassName}>
+                  {presentation.badgeLabel}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+              {presentation.notice && (
+                <div className="text-[#92400E]">
+                  {presentation.notice}
+                </div>
+              )}
+              <div>
+                <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+                {visibleRenderResult.artifacts.length === 0
+                  ? 'Yok (Yerel InDesign bağlı değil)'
+                  : visibleRenderResult.artifacts
+                      .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+                      .join(', ')}
+              </div>
+              {visibleRenderResult.warnings.map((w, i) => (
+                <div key={i} className="text-[#92400E]">
+                  Uyarı: {w}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );
@@ -1293,6 +1499,8 @@ export const ExportView: React.FC<{
 export const SettingsView: React.FC<{
   health: HealthResponse | null;
 }> = ({ health }) => {
+  const healthVm = normalizeHealthDiagnostics(health);
+
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
@@ -1306,62 +1514,78 @@ export const SettingsView: React.FC<{
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
         {/* Server-Side AI Provider Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <Server className="w-4 h-4 text-[#9A3412]" />
+            <Server className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Sunucu Taraflı Gemini Sağlayıcısı</span>
           </div>
           <div className="font-mono tabular-nums text-[#44403C] space-y-1">
             <div>
               Durum:{' '}
-              <strong className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#B45309]'}>
-                {health?.aiProvider.available
+              <strong
+                className={
+                  healthVm.aiStatus.isNeutral
+                    ? 'text-[#625C56]'
+                    : healthVm.aiStatus.available
+                    ? 'text-[#137A3B]'
+                    : 'text-[#B45309]'
+                }
+              >
+                {healthVm.aiStatus.isNeutral
+                  ? 'Sunucu Durumu Bekleniyor'
+                  : healthVm.aiStatus.available
                   ? 'AI Hazır (Server Key Mevcut)'
                   : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
               </strong>
             </div>
-            <div>Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}</div>
-            <div>Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}</div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}
+            </div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}
+            </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             {health?.aiProvider.notice ??
               'GEMINI_API_KEY yalnızca sunucu ortamında okunur; tarayıcıya asla gönderilmez ve uygulama açılışında otomatik model çağrısı yapılmaz.'}
           </p>
         </div>
 
         {/* Ephemeral Storage Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <HardDrive className="w-4 h-4 text-[#9A3412]" />
+            <HardDrive className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Yerel Kalıcı Saklama & Dağıtım Sınırı</span>
           </div>
           <div className="font-mono text-[#44403C] space-y-1">
-            <div>
-              Depolama Modu: <strong>{health?.storageMode ?? 'yerel-kalıcı'}</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Depolama Modu: <strong>{healthVm.storageModeLabel}</strong>
             </div>
-            <div>
-              Dağıtım Kapsamı: <strong>Özel Tek Kullanıcılı Geliştirme (Kimlik Doğrulama Yok)</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Dağıtım Kapsamı: <strong>{healthVm.deploymentScopeLabel}</strong>
             </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             Projeler, özgün kaynak baytları ve üretim çıktıları bu bilgisayarda SHA-256 doğrulamasıyla kalıcı tutulur. Depolama yerel kullanıcı hesabı kapsamındadır ve şifrelenmiş değildir; uygulama yalnızca loopback üzerinde çalışır.
           </p>
         </div>
 
-        {/* MCP v2 & External Control Agents */}
+        {/* Read-Only STDIO MCP Server Card */}
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <FileCode2 className="w-4 h-4 text-[#9A3412]" />
-            <span>Harici Ajan & MCP v2 Köprüsü (Faz E)</span>
+            <span>Harici Ajan &amp; Salt Okunur STDIO MCP Sunucusu</span>
           </div>
-          <div className="font-mono text-[#B45309] font-semibold">
-            Durum: Sözleşme Hazır · Sunucu Faz E&apos;de Etkinleşecek
+          <div className="font-mono text-[#1C1917] font-semibold">
+            Durum: Salt Okunur STDIO MCP Hazır · İsteğe Bağlı Yerel Başlatma
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Codex, Claude Code ve Antigravity ajanları Faz E&apos;de <code className="font-mono">@modelcontextprotocol/server</code> (v2) üzerinden web arayüzünün kullandığı aynı servisleri (<code className="font-mono">inspectIdmlBuffer</code>, <code className="font-mono">parseDocxBuffer</code>, <code className="font-mono">validateIssuePlanProposal</code>) çağıracaktır.
+            <code className="font-mono">@modelcontextprotocol/sdk</code> tabanlı isteğe bağlı salt okunur STDIO MCP sunucusu (<code className="font-mono">bun run mcp:stdio</code> / <code className="font-mono">bun run mcp:stdio:dev</code>, <code className="font-mono">src/server/mcp/stdio.ts</code>) yerel <code className="font-mono">FOLIOWEAVE_DATA_DIR</code> ön kontrolüyle <code className="font-mono">list_projects</code> ve <code className="font-mono">get_project_overview</code> araçlarını sunar; yazma metinlerini veya ikili kaynakları dışa açmaz ve yerel belge değişikliği yapmaz.
           </p>
         </div>
       </div>
+
+      <OperatorStatusAndDiagnosticsPanel health={health} mode="full" />
     </div>
   );
 };
