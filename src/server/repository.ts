@@ -22,9 +22,7 @@ import {
 } from 'node:fs';
 import {
   DesignProfile,
-  DesignProfileSchema,
   IdmlInspectionReport,
-  IdmlInspectionReportSchema,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
@@ -37,7 +35,6 @@ import {
   ProjectRecordSchema,
   SCHEMA_VERSION,
   StructuredArticle,
-  StructuredArticleSchema,
   UploadedFileRecord,
   UploadedFileRecordSchema,
   VersionedIssuePlan,
@@ -72,6 +69,12 @@ import {
   syncDesignProfileFromLibrary,
   validatePersistedProjectDesignDnaState,
 } from './design-dna-state.ts';
+import {
+  isSourceBlobRequired,
+  parseAndValidatePersistedWorkspace,
+  projectSourceBlobFileName,
+  type PersistedWorkspace,
+} from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
@@ -89,19 +92,6 @@ export interface ProjectWorkspaceSnapshot {
 export function sanitizeFilename(rawName: string): string {
   const base = rawName.split(/[/\\]/).pop() || 'unnamed-file';
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-}
-
-interface LegacyPersistedWorkspace {
-  schemaVersion: 1;
-  projects: ProjectRecord[];
-  files: UploadedFileRecord[];
-  idmlReports: Array<[string, IdmlInspectionReport]>;
-  articles: Array<[string, StructuredArticle]>;
-  issuePlans: Array<[string, VersionedIssuePlan]>;
-  designProfiles: Array<[string, DesignProfile]>;
-  issueCompositions: Array<[string, IssueCompositionRecord]>;
-  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
-  designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
 
 export type RepositoryFaultStage =
@@ -813,13 +803,13 @@ export class ProjectRepository {
     }
 
     const planRows = this.db!.prepare('SELECT plan_id, project_id, plan_json FROM issue_plans').all() as DbRow[];
-    const planIds = new Set<string>();
+    const planProjectById = new Map<string, string>();
     for (const row of planRows) {
       const plan = VersionedIssuePlanSchema.parse(JSON.parse(String(row.plan_json)));
       if (plan.planId !== String(row.plan_id) || plan.projectId !== String(row.project_id) || !projectIds.has(plan.projectId)) {
         throw new Error('Persisted issue plan reference is invalid');
       }
-      planIds.add(plan.planId);
+      planProjectById.set(plan.planId, plan.projectId);
       for (const item of plan.articles) {
         if (articleProjectById.get(item.articleId) !== plan.projectId) {
           throw new Error('Persisted issue plan contains a foreign or missing article');
@@ -844,7 +834,7 @@ export class ProjectRepository {
           transition.planId !== String(row.plan_id) ||
           transition.projectId !== String(row.project_id) ||
           !projectIds.has(transition.projectId) ||
-          !planIds.has(transition.planId)
+          planProjectById.get(transition.planId) !== transition.projectId
         ) {
           throw new Error('Persisted issue plan transition reference is invalid');
         }
@@ -902,117 +892,12 @@ export class ProjectRepository {
     } finally {
       closeSync(manifestFd);
     }
-    const raw = JSON.parse(manifestBytes) as Partial<LegacyPersistedWorkspace>;
-    if (
-      raw.schemaVersion !== 1 ||
-      !Array.isArray(raw.projects) ||
-      !Array.isArray(raw.files) ||
-      !Array.isArray(raw.idmlReports) ||
-      !Array.isArray(raw.articles) ||
-      !Array.isArray(raw.issuePlans) ||
-      !Array.isArray(raw.designProfiles)
-    ) {
-      throw new Error('Invalid project workspace manifest');
-    }
-
-    const parsed: LegacyPersistedWorkspace = {
-      schemaVersion: 1,
-      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      ...(raw.issuePlanTransitions !== undefined
-        ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
-        : {}),
-      designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
-    };
-
-    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-    if (projectIds.size !== parsed.projects.length) {
-      throw new Error('Persisted project manifest contains duplicate project IDs');
-    }
-
-    const filesById = new Map<string, UploadedFileRecord>();
-    for (const file of parsed.files) {
-      if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-        throw new Error('Persisted source file identity or project reference is invalid');
-      }
-      filesById.set(file.fileId, file);
-    }
-
-    const articlesById = new Map<string, StructuredArticle>();
-    for (const [id, value] of parsed.idmlReports) {
-      const source = filesById.get(id);
-      if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
-        throw new Error('Persisted IDML report reference is invalid');
-      }
-    }
-    for (const [id, value] of parsed.articles) {
-      const source = filesById.get(value.sourceFileId);
-      if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) {
-        throw new Error('Persisted DOCX article reference is invalid');
-      }
-      articlesById.set(id, value);
-    }
-    for (const [id, value] of parsed.issuePlans) {
-      if (id !== value.planId || !projectIds.has(value.projectId)) {
-        throw new Error('Persisted issue plan reference is invalid');
-      }
-      for (const item of value.articles) {
-        const article = articlesById.get(item.articleId);
-        if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) {
-          throw new Error('Persisted issue plan contains a foreign or missing article');
-        }
-        if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) {
-          throw new Error('Persisted issue plan contains a foreign layout target');
-        }
-      }
-    }
-    for (const [id, value] of parsed.designProfiles) {
-      if (!projectIds.has(id) || value.profileId.length === 0) {
-        throw new Error('Persisted design profile reference is invalid');
-      }
-    }
-    for (const [id, value] of parsed.issueCompositions) {
-      if (id !== value.compositionId || !projectIds.has(value.projectId)) {
-        throw new Error('Persisted composition reference is invalid');
-      }
-    }
-    const projectsById = new Map(parsed.projects.map((project) => [project.projectId, project]));
-    const planIds = new Set(parsed.issuePlans.map(([id]) => id));
-    for (const transition of parsed.issuePlanTransitions ?? []) {
-      if (!projectIds.has(transition.projectId) || !planIds.has(transition.planId)) {
-        throw new Error('Persisted issue plan transition reference is invalid');
-      }
-    }
-    const seenDesignDnaProjectIds = new Set<string>();
-    for (const [id, value] of parsed.designDnaStates ?? []) {
-      if (seenDesignDnaProjectIds.has(id)) {
-        throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
-      }
-      const ownerProject = projectsById.get(id);
-      if (!ownerProject) {
-        throw new Error('Persisted Design DNA state project reference is invalid');
-      }
-      seenDesignDnaProjectIds.add(id);
-      const ownedIdmlReports = parsed.idmlReports
-        .map(([, report]) => report)
-        .filter((report) => filesById.get(report.fileId)?.projectId === id);
-      validatePersistedProjectDesignDnaState({
-        projectId: ownerProject.projectId,
-        publicationName: ownerProject.publicationTitle,
-        isSampleData: ownerProject.isSampleData,
-        ownedIdmlReports,
-        state: value,
-      });
-    }
+    const validated = parseAndValidatePersistedWorkspace(manifestBytes);
+    const parsed: PersistedWorkspace = validated.workspace;
 
     const blobsDir = path.join(this.dataRoot, LEGACY_SOURCES_DIR);
     const activeLegacyFiles = parsed.files.filter(
-      (file) => file.status !== 'rejected' && file.status !== 'unsupported',
+      (file) => isSourceBlobRequired(file.status),
     );
     if (activeLegacyFiles.length > 0) {
       const blobDirStat = lstatSync(blobsDir);
@@ -1024,11 +909,11 @@ export class ProjectRepository {
     const artifactStore = await this.ensureArtifactStoreLoaded();
     const artifactIdsByFileId = new Map<string, string | null>();
     for (const file of parsed.files) {
-      if (file.status === 'rejected' || file.status === 'unsupported') {
+      if (!isSourceBlobRequired(file.status)) {
         artifactIdsByFileId.set(file.fileId, null);
         continue;
       }
-      const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+      const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
       const blobStat = lstatSync(blobPath);
       if (!blobStat.isFile() || blobStat.isSymbolicLink() || blobStat.nlink !== 1 || (blobStat.mode & 0o077) !== 0) {
         throw new Error('Unsafe persisted source file');

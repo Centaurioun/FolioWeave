@@ -13,15 +13,23 @@ import {
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
+  type RepositoryDryRunResult,
   type VerifiedFileDigest,
 } from './backup-verifier.ts';
+import {
+  PROJECT_SOURCE_FILE_ID,
+  classifySourceBlobEntries,
+  parseAndValidatePersistedWorkspace,
+  projectSourceBlobFileName,
+  type ValidatedPersistedWorkspace,
+} from './project-store-contract.ts';
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';
 const WORKSPACE_DB = 'workspace-v1.sqlite';
 const SOURCES = 'source-bytes';
 const EMBEDDED_ARTIFACTS = 'artifacts-v1';
-const SOURCE_ID = /^file-[a-f0-9]{8}$/;
+const SOURCE_ID = PROJECT_SOURCE_FILE_ID;
 const HASH = /^[a-f0-9]{64}$/;
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 const DEFAULT_MAX_FILES = 20_000;
@@ -86,6 +94,10 @@ export interface LocalBackupOptions {
   maxFiles?: number;
   now?: () => Date;
   onFileHashed?: (event: { path: string; phase: 'transfer' | 'verify' | 'delta-rehash' }) => void;
+  /** Run a bounded read-only ProjectRepository load on restore (default true). */
+  dryRunRepositoryLoad?: boolean;
+  maxDryRunBlobBytes?: number;
+  onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
   /** Deterministic fault points used by focused recovery/atomicity tests. */
   fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
@@ -95,6 +107,11 @@ export interface LocalBackupResult {
   fileCount: number;
   totalBytes: number;
   manifestPath: string;
+  /** Present for restores; records source-byte verification separately from repository-load validation. */
+  projectStoreVerification?: {
+    verifiedBlobTotalBytes: number;
+    repositoryDryRun: RepositoryDryRunResult;
+  };
 }
 
 export interface LocalDataLease {
@@ -313,7 +330,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
 
   const dbPath = join(source, WORKSPACE_DB);
   const hasSqlite = await exists(dbPath);
-  let legacyFilesById: Map<string, { fileId: string; sizeBytes: number; sha256: string }> | undefined;
+  let legacyPresentBlobFiles: Array<{ fileId: string; sizeBytes: number; sha256: string }> | undefined;
   let legacySourceDir: string | undefined;
 
   if (hasSqlite) {
@@ -335,21 +352,17 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Workspace manifest is missing; refusing to create a backup from an uninitialized store');
       throw error;
     }
-    const workspace = parseWorkspace(workspaceBytes);
-    legacyFilesById = new Map<string, { fileId: string; sizeBytes: number; sha256: string }>();
-    let expectedTotalBytes = workspaceBytes.length;
-    for (const file of workspace.files) {
-      if (!SOURCE_ID.test(file.fileId) || legacyFilesById.has(file.fileId)) throw new Error('Workspace contains an invalid or duplicate source identity');
-      legacyFilesById.set(file.fileId, file);
-      expectedTotalBytes += file.sizeBytes;
-    }
+    const validatedWorkspace = parseWorkspace(workspaceBytes);
     legacySourceDir = join(source, SOURCES);
     await requirePrivateDirectory(legacySourceDir, 'source bytes directory');
     const entries = await readdir(legacySourceDir);
-    if (entries.length !== legacyFilesById.size || entries.some(name => !SOURCE_ID.test(name.slice(0, -5)) || !name.endsWith('.blob') || !legacyFilesById!.has(name.slice(0, -5)))) {
+    const { presentBlobFiles, missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(validatedWorkspace.filesById, entries);
+    if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0) {
       throw new Error('Source bytes directory is incomplete or contains untracked entries');
     }
-    const expectedFileCount = legacyFilesById.size + 1;
+    legacyPresentBlobFiles = presentBlobFiles;
+    const expectedTotalBytes = workspaceBytes.length + presentBlobFiles.reduce((sum, file) => sum + file.sizeBytes, 0);
+    const expectedFileCount = presentBlobFiles.length + 1;
     if (expectedFileCount > maxFiles || expectedTotalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
   }
 
@@ -403,6 +416,9 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
         verifiedDigests,
         maxFileBytes: maxBytes,
         onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+        dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? false,
+        maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+        onRepositoryDryRun: options.onRepositoryDryRun,
       });
 
       await syncTreeDirectories(target);
@@ -417,12 +433,13 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
       verifiedDigests.set(WORKSPACE, { sizeBytes: workspaceDigest.sizeBytes, sha256: workspaceDigest.sha256 });
       expectedIdentities.set(WORKSPACE, { dev: workspaceDigest.dev, ino: workspaceDigest.ino });
 
-      for (const id of [...legacyFilesById!.keys()].sort()) {
-        const metadata = legacyFilesById!.get(id)!;
-        const relPath = `${SOURCES}/${id}.blob`;
+      for (const metadata of legacyPresentBlobFiles!) {
+        const id = metadata.fileId;
+        const blobName = projectSourceBlobFileName(id);
+        const relPath = `${SOURCES}/${blobName}`;
         const remainingBytes = maxBytes - totalBytes;
         if (metadata.sizeBytes > remainingBytes) throw new Error('Backup exceeds configured file or byte limit');
-        const copied = await streamCopyAndHashPrivateFileWithIdentity(join(legacySourceDir!, `${id}.blob`), join(target, SOURCES, `${id}.blob`), remainingBytes, `source ${id}`);
+        const copied = await streamCopyAndHashPrivateFileWithIdentity(join(legacySourceDir!, blobName), join(target, SOURCES, blobName), remainingBytes, `source ${id}`);
         options.onFileHashed?.({ path: relPath, phase: 'transfer' });
         if (copied.sizeBytes !== metadata.sizeBytes || copied.sha256 !== metadata.sha256) throw new Error(`Source integrity check failed: ${id}`);
         totalBytes += copied.sizeBytes;
@@ -438,6 +455,9 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
         verifiedDigests,
         maxFileBytes: maxBytes,
         onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+        dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? false,
+        maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+        onRepositoryDryRun: options.onRepositoryDryRun,
       });
 
       await syncDirectory(join(target, SOURCES));
@@ -527,16 +547,19 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     if (workspaceEntry?.sizeBytes !== workspaceBytes.length || workspaceEntry.sha256 !== digest(workspaceBytes)) {
       throw new Error('Backup workspace manifest integrity check failed');
     }
-    const workspace = parseWorkspace(workspaceBytes);
-    const expectedSourcePaths = new Set(workspace.files.map(file => `${SOURCES}/${file.fileId}.blob`));
-    const manifestSourcePaths = new Set(manifest.files.filter(file => file.path.startsWith(`${SOURCES}/`)).map(file => file.path));
-    if (expectedSourcePaths.size !== manifestSourcePaths.size || [...expectedSourcePaths].some(name => !manifestSourcePaths.has(name)) || manifest.files.length !== expectedSourcePaths.size + 1) {
+    const validatedWorkspace = parseWorkspace(workspaceBytes);
+    const manifestSourceNames = manifest.files
+      .filter(file => file.path.startsWith(`${SOURCES}/`))
+      .map(file => file.path.slice(SOURCES.length + 1));
+    const { missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(validatedWorkspace.filesById, manifestSourceNames);
+    if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0 || manifest.files.length !== manifestSourceNames.length + 1) {
       throw new Error('Backup is incomplete or contains unexpected files');
     }
+    const manifestSourceNameSet = new Set(manifestSourceNames);
     const backupSourceDir = join(backup, SOURCES);
     await requirePrivateDirectory(backupSourceDir, 'backup source directory');
     const directoryEntries = await readdir(backupSourceDir);
-    if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) {
+    if (directoryEntries.length !== manifestSourceNameSet.size || directoryEntries.some(name => !manifestSourceNameSet.has(name))) {
       throw new Error('Backup source directory is incomplete or contains unexpected files');
     }
   }
@@ -560,13 +583,25 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       verifiedDigests.set(item.path, copied);
     }
     await syncTreeDirectories(staged);
-    await verifyProjectStore(staged, {
+    const projectStoreResult = await verifyProjectStore(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
     await publishStagedRestore(parent, staged, target, options);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
+    return {
+      backupId: manifest.backupId,
+      fileCount: manifest.fileCount,
+      totalBytes: manifest.totalBytes,
+      manifestPath: join(backup, BACKUP_MANIFEST),
+      projectStoreVerification: {
+        verifiedBlobTotalBytes: projectStoreResult.verifiedBlobTotalBytes,
+        repositoryDryRun: projectStoreResult.dryRun,
+      },
+    };
   } catch (error) {
     if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
@@ -638,6 +673,9 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       verifiedDigests: state.fileMap,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? false,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
     // Delta re-hash only files modified or newly created during normalization.
@@ -762,10 +800,13 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     if (streamedBytes !== totalBytes) {
       throw new Error('Application backup has inconsistent size metadata');
     }
-    await verifyAndNormalizeApplicationPayload(staged, {
+    const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
     await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
       schemaVersion: 1,
@@ -775,7 +816,13 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     })));
     await syncTreeDirectories(staged);
     await publishStagedRestore(parent, staged, target, options);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
+    return {
+      backupId: manifest.backupId,
+      fileCount: manifest.fileCount,
+      totalBytes,
+      manifestPath,
+      projectStoreVerification: payloadVerification.projectStoreVerification,
+    };
   } catch (error) {
     if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
@@ -1043,17 +1090,14 @@ function validateApplicationPath(value: string): void {
   validateApplicationFilePath(value);
 }
 
-function parseWorkspace(bytes: Buffer): { files: Array<{ fileId: string; sizeBytes: number; sha256: string }> } {
-  try {
-    const value = JSON.parse(bytes.toString('utf8')) as { schemaVersion?: unknown; files?: unknown };
-    if (value.schemaVersion !== 1 || !Array.isArray(value.files)) throw new Error();
-    const files = value.files.map((raw: any) => {
-      if (!raw || typeof raw !== 'object' || typeof raw.fileId !== 'string' || !SOURCE_ID.test(raw.fileId) ||
-          !Number.isSafeInteger(raw.sizeBytes) || raw.sizeBytes < 0 || typeof raw.sha256 !== 'string' || !HASH.test(raw.sha256)) throw new Error();
-      return { fileId: raw.fileId as string, sizeBytes: raw.sizeBytes as number, sha256: raw.sha256 as string };
-    });
-    return { files };
-  } catch { throw new Error('Workspace manifest is invalid for backup'); }
+function parseWorkspace(bytes: Buffer): ValidatedPersistedWorkspace {
+  const validated = parseAndValidatePersistedWorkspace(bytes);
+  for (const file of validated.workspace.files) {
+    if (!HASH.test(file.sha256)) {
+      throw new Error('Workspace manifest is invalid for backup');
+    }
+  }
+  return validated;
 }
 
 function validateBackupPath(value: string): void {
