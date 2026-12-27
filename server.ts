@@ -80,6 +80,7 @@ import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
 import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
+import { startHostReadIpc, type HostReadIpcHandle } from './src/server/mcp/read-ipc-host.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -236,6 +237,8 @@ export interface AppServerOptions {
   aiSuggestionProvider?: typeof suggestArticleArchetypeWithGemini;
   /** Test seam; never configured by production callers. */
   inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
+  /** Optional host hook notified when project visibility changes for read IPC sessions. */
+  onReadScopeChange?: () => void;
 }
 
 function getDefaultDataRoot(): string {
@@ -998,6 +1001,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         publicationTitle,
         issnOrCode,
       });
+      options.onReadScopeChange?.();
       return res.status(201).json({ project: created });
     } catch (err) {
       return res.status(400).json({ error: (err as Error).message });
@@ -3055,7 +3059,9 @@ async function startServer() {
   const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
+  const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   let approvalKey: string | undefined;
+  let readIpcHost: HostReadIpcHandle | undefined;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   const cleanupTokenFile = () => {
     try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
@@ -3072,11 +3078,20 @@ async function startServer() {
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,
+      jobStore,
       port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+      onReadScopeChange: () => {
+        void readIpcHost?.refresh().catch(() => {});
+      },
     });
     const localApiToken = app.locals.localApiToken as string;
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
+    readIpcHost = await startHostReadIpc({
+      dataRoot,
+      repository,
+      jobStore,
+    });
 
     let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
@@ -3096,6 +3111,7 @@ async function startServer() {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
     const cleanup = () => {
+      readIpcHost?.cleanupSync();
       cleanupTokenFile();
       lease.releaseSync();
     };
@@ -3107,10 +3123,15 @@ async function startServer() {
       shutdownKeepAlive = setInterval(() => {
         console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
       }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+      void closeServerAndDrainWriter(listener, spa, lease, {
+        beforeWriterRelease: async () => {
+          await readIpcHost?.close();
+        },
+      }).then(({ spaError, beforeReleaseError }) => {
         if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
         cleanupTokenFile();
         if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+        if (beforeReleaseError !== undefined) console.error('FolioWeave MCP read IPC shutdown reported an error before writer release.', beforeReleaseError);
         process.removeListener('SIGTERM', handleSignal);
         process.removeListener('SIGINT', handleInterrupt);
         process.kill(process.pid, signal);
@@ -3126,6 +3147,7 @@ async function startServer() {
     listener.once('close', cleanupTokenFile);
     process.once('exit', cleanup);
   } catch (error) {
+    readIpcHost?.cleanupSync();
     cleanupTokenFile();
     lease.releaseSync();
     throw error;

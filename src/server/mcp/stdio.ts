@@ -1,12 +1,22 @@
-import { accessSync, constants as fsConstants, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  type Stats,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
-import { createFolioWeaveMcpServer } from './server.ts';
+import { runReadIpcBridge } from './read-ipc-bridge.ts';
+import { ReadIpcClientConfigSchema, type ReadIpcClientConfig } from './read-ipc-contract.ts';
+import { MCP_READ_SESSION_FILENAME, READ_IPC_MAX_SOCKET_PATH_BYTES } from './read-ipc-host.ts';
+
+const MAX_SESSION_DESCRIPTOR_BYTES = 4096;
+const STATIC_INIT_FAILED_MESSAGE = 'FolioWeave MCP STDIO bridge failed to connect to the local host.';
 
 export type McpPreflightErrorCode =
   | 'DATA_DIR_MALFORMED'
@@ -16,6 +26,9 @@ export type McpPreflightErrorCode =
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
   | 'DATA_DIR_NOT_WRITABLE'
+  | 'DATA_DIR_UNSAFE_PERMISSIONS'
+  | 'HOST_UNAVAILABLE'
+  | 'SESSION_CONFIG_INVALID'
   | 'WORKSPACE_NOT_INITIALIZED';
 
 export type McpDataDirSource = 'env' | 'default';
@@ -38,12 +51,12 @@ export interface ValidatedMcpDataDir {
   source: McpDataDirSource;
   dataDir: string;
   canonicalDataDir: string;
-  projectsRoot: string;
+  sessionDescriptorPath: string;
 }
 
-export interface StartStdioMcpServerOptions extends PreflightMcpDataDirOptions {
-  transport?: Transport;
-  createTransport?: () => Transport;
+export interface StartStdioMcpBridgeOptions extends PreflightMcpDataDirOptions {
+  input?: Readable;
+  output?: Writable;
 }
 
 export class McpPreflightError extends Error {
@@ -116,79 +129,38 @@ function lstatOrThrow(targetPath: string, source: McpDataDirSource, label: strin
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
-      throw new McpPreflightError('DATA_DIR_NOT_FOUND', `${label} does not exist: ${targetPath}`, source);
+      throw new McpPreflightError('DATA_DIR_NOT_FOUND', `${label} does not exist.`, source);
     }
     if (code === 'ENOTDIR') {
-      throw new McpPreflightError('DATA_DIR_NOT_DIRECTORY', `${label} has a non-directory path component: ${targetPath}`, source);
+      throw new McpPreflightError('DATA_DIR_NOT_DIRECTORY', `${label} has a non-directory path component.`, source);
     }
     if (code === 'EACCES' || code === 'EPERM') {
-      throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} is not accessible: ${targetPath}`, source);
+      throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} is not accessible.`, source);
     }
-    throw new McpPreflightError('DATA_DIR_MALFORMED', `${label} could not be inspected: ${targetPath}`, source);
+    throw new McpPreflightError('DATA_DIR_MALFORMED', `${label} could not be inspected.`, source);
   }
 }
 
-function assertWritableOwnedDirectory(dirPath: string, stat: Stats, source: McpDataDirSource, label: string): void {
+function assertPrivateOwnedDirectory(dirPath: string, stat: Stats, source: McpDataDirSource, label: string): void {
   if (stat.isSymbolicLink()) {
-    throw new McpPreflightError('DATA_DIR_SYMLINK', `${label} must not be a symbolic link: ${dirPath}`, source);
+    throw new McpPreflightError('DATA_DIR_SYMLINK', `${label} must not be a symbolic link.`, source);
   }
   if (!stat.isDirectory()) {
-    throw new McpPreflightError('DATA_DIR_NOT_DIRECTORY', `${label} must be a directory: ${dirPath}`, source);
+    throw new McpPreflightError('DATA_DIR_NOT_DIRECTORY', `${label} must be a directory.`, source);
   }
   if (!ownedByCurrentUser(stat.uid)) {
-    throw new McpPreflightError('DATA_DIR_UNOWNED', `${label} must be owned by the current OS user: ${dirPath}`, source);
+    throw new McpPreflightError('DATA_DIR_UNOWNED', `${label} must be owned by the current OS user.`, source);
   }
   if ((stat.mode & 0o700) !== 0o700) {
-    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions: ${dirPath}`, source);
+    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions.`, source);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError('DATA_DIR_UNSAFE_PERMISSIONS', `${label} must not grant group or other permissions.`, source);
   }
   try {
     accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
   } catch {
-    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} is not readable and writable by the current OS user: ${dirPath}`, source);
-  }
-}
-
-function validateOptionalExistingChildDirectory(dirPath: string, expectedParentCanonical: string, source: McpDataDirSource, label: string): boolean {
-  let stat: Stats;
-  try {
-    stat = lstatSync(dirPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOTDIR') {
-      throw new McpPreflightError('DATA_DIR_NOT_DIRECTORY', `${label} parent is not a directory: ${dirPath}`, source);
-    }
-    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} cannot be inspected: ${dirPath}`, source);
-  }
-  assertWritableOwnedDirectory(dirPath, stat, source, label);
-  const canonical = realpathSync(dirPath);
-  if (path.dirname(canonical) !== expectedParentCanonical || path.basename(canonical) !== path.basename(dirPath)) {
-    throw new McpPreflightError('DATA_DIR_SYMLINK', `${label} resolved outside the configured data root.`, source);
-  }
-  return true;
-}
-
-function validateOptionalExistingManifest(filePath: string, source: McpDataDirSource): void {
-  let stat: Stats;
-  try {
-    stat = lstatSync(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `Workspace manifest cannot be inspected: ${filePath}`, source);
-  }
-  if (stat.isSymbolicLink()) {
-    throw new McpPreflightError('DATA_DIR_SYMLINK', `Workspace manifest must not be a symbolic link: ${filePath}`, source);
-  }
-  if (!stat.isFile() || stat.nlink !== 1) {
-    throw new McpPreflightError('DATA_DIR_MALFORMED', `Workspace manifest must be a single-link regular file: ${filePath}`, source);
-  }
-  if (!ownedByCurrentUser(stat.uid)) {
-    throw new McpPreflightError('DATA_DIR_UNOWNED', `Workspace manifest must be owned by the current OS user: ${filePath}`, source);
-  }
-  try {
-    accessSync(filePath, fsConstants.R_OK);
-  } catch {
-    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `Workspace manifest is not readable: ${filePath}`, source);
+    throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} is not readable and writable by the current OS user.`, source);
   }
 }
 
@@ -226,14 +198,14 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
       if (isLeaf || !isPermittedDarwinSystemSymlink(prefix, stat)) {
         throw new McpPreflightError(
           'DATA_DIR_SYMLINK',
-          `Symlinks are not permitted in FOLIOWEAVE_DATA_DIR path: ${prefix}`,
+          'Symlinks are not permitted in FOLIOWEAVE_DATA_DIR path.',
           source,
         );
       }
     } else if (!stat.isDirectory()) {
       throw new McpPreflightError(
         'DATA_DIR_NOT_DIRECTORY',
-        `${isLeaf ? 'FOLIOWEAVE_DATA_DIR' : 'FOLIOWEAVE_DATA_DIR parent'} is not a directory: ${prefix}`,
+        `${isLeaf ? 'FOLIOWEAVE_DATA_DIR' : 'FOLIOWEAVE_DATA_DIR parent'} is not a directory.`,
         source,
       );
     }
@@ -246,25 +218,119 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
     throw new McpPreflightError('DATA_DIR_MALFORMED', 'FOLIOWEAVE_DATA_DIR could not be resolved.', source);
   }
 
-  assertWritableOwnedDirectory(candidatePath, targetStat, source, 'FOLIOWEAVE_DATA_DIR');
+  assertPrivateOwnedDirectory(candidatePath, targetStat, source, 'FOLIOWEAVE_DATA_DIR');
 
   const canonicalDataDir = realpathSync(candidatePath);
   const canonicalStat = lstatOrThrow(canonicalDataDir, source, 'Canonical FOLIOWEAVE_DATA_DIR');
-  assertWritableOwnedDirectory(canonicalDataDir, canonicalStat, source, 'Canonical FOLIOWEAVE_DATA_DIR');
+  assertPrivateOwnedDirectory(canonicalDataDir, canonicalStat, source, 'Canonical FOLIOWEAVE_DATA_DIR');
 
-  const projectsRoot = path.join(canonicalDataDir, 'projects-v1');
-  if (validateOptionalExistingChildDirectory(projectsRoot, canonicalDataDir, source, 'projects-v1')) {
-    validateOptionalExistingChildDirectory(path.join(projectsRoot, 'source-bytes'), projectsRoot, source, 'source-bytes');
-    validateOptionalExistingManifest(path.join(projectsRoot, 'workspace-v1.json'), source);
-  }
-
+  const sessionDescriptorPath = path.join(canonicalDataDir, MCP_READ_SESSION_FILENAME);
   return {
     rawInput,
     source,
     dataDir: candidatePath,
     canonicalDataDir,
-    projectsRoot,
+    sessionDescriptorPath,
   };
+}
+
+function validatePrivateSocketDirectory(socketPath: string, source: McpDataDirSource): void {
+  if (
+    !path.isAbsolute(socketPath)
+    || path.normalize(socketPath) !== socketPath
+    || socketPath.includes('\0')
+    || Buffer.byteLength(socketPath, 'utf8') > READ_IPC_MAX_SOCKET_PATH_BYTES
+  ) {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP IPC socket path is invalid.', source);
+  }
+  const socketDir = path.dirname(socketPath);
+  let stat: Stats;
+  try {
+    stat = lstatSync(socketDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new McpPreflightError('HOST_UNAVAILABLE', 'FolioWeave local host socket directory does not exist.', source);
+    }
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP IPC socket directory cannot be inspected.', source);
+  }
+  assertPrivateOwnedDirectory(socketDir, stat, source, 'MCP IPC socket directory');
+  let canonicalDir: string;
+  try {
+    canonicalDir = realpathSync(socketDir);
+  } catch {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP IPC socket directory could not be resolved.', source);
+  }
+  if (canonicalDir !== socketDir) {
+    throw new McpPreflightError('DATA_DIR_SYMLINK', 'MCP IPC socket directory must not traverse a symbolic link.', source);
+  }
+}
+
+export function loadReadIpcClientConfig(preflight: ValidatedMcpDataDir): ReadIpcClientConfig {
+  const { sessionDescriptorPath, canonicalDataDir, source } = preflight;
+  let stat: Stats;
+  try {
+    stat = lstatSync(sessionDescriptorPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new McpPreflightError('HOST_UNAVAILABLE', 'FolioWeave local host is not running for this workspace.', source);
+    }
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor cannot be inspected.', source);
+  }
+  if (stat.isSymbolicLink()) {
+    throw new McpPreflightError('DATA_DIR_SYMLINK', 'MCP session descriptor must not be a symbolic link.', source);
+  }
+  if (!stat.isFile() || stat.nlink !== 1) {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor must be a single-link regular file.', source);
+  }
+  if (!ownedByCurrentUser(stat.uid)) {
+    throw new McpPreflightError('DATA_DIR_UNOWNED', 'MCP session descriptor must be owned by the current OS user.', source);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError('DATA_DIR_UNSAFE_PERMISSIONS', 'MCP session descriptor must not grant group or other permissions.', source);
+  }
+  if (stat.size <= 0 || stat.size > MAX_SESSION_DESCRIPTOR_BYTES) {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor size is invalid.', source);
+  }
+
+  let canonicalDescriptor: string;
+  try {
+    canonicalDescriptor = realpathSync(sessionDescriptorPath);
+  } catch {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor could not be resolved.', source);
+  }
+  if (
+    path.dirname(canonicalDescriptor) !== canonicalDataDir
+    || path.basename(canonicalDescriptor) !== MCP_READ_SESSION_FILENAME
+  ) {
+    throw new McpPreflightError('DATA_DIR_SYMLINK', 'MCP session descriptor resolved outside the configured data root.', source);
+  }
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(canonicalDescriptor, 'utf8');
+  } catch {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor could not be read.', source);
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_SESSION_DESCRIPTOR_BYTES) {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor size is invalid.', source);
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor contains invalid JSON.', source);
+  }
+
+  const parsedConfig = ReadIpcClientConfigSchema.safeParse(parsedJson);
+  if (!parsedConfig.success) {
+    throw new McpPreflightError('SESSION_CONFIG_INVALID', 'MCP session descriptor failed schema validation.', source);
+  }
+
+  validatePrivateSocketDirectory(parsedConfig.data.socketPath, source);
+  return parsedConfig.data;
 }
 
 export function formatPreflightError(error: unknown): McpStdioErrorPayload {
@@ -280,28 +346,15 @@ export function formatPreflightError(error: unknown): McpStdioErrorPayload {
   return {
     error: 'MCP_STDIO_PREFLIGHT_FAILED',
     code: 'MCP_INIT_FAILED',
-    message: error instanceof Error ? error.message : String(error),
+    message: STATIC_INIT_FAILED_MESSAGE,
     envVar: 'FOLIOWEAVE_DATA_DIR',
   };
 }
 
-export async function startStdioMcpServer(
-  options: StartStdioMcpServerOptions = {},
-): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
+export async function startStdioMcpBridge(options: StartStdioMcpBridgeOptions = {}): Promise<void> {
   const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
-  try {
-    await repository.ensureInitialized();
-  } catch (error) {
-    if (error instanceof WorkspaceNotInitializedError) {
-      throw new McpPreflightError('WORKSPACE_NOT_INITIALIZED', error.message, preflight.source);
-    }
-    throw error;
-  }
-  const server = createFolioWeaveMcpServer(repository);
-  const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
-  await server.connect(transport);
-  return { server, repository, preflight };
+  const config = loadReadIpcClientConfig(preflight);
+  await runReadIpcBridge(config, options.input, options.output);
 }
 
 function isDirectRun(): boolean {
@@ -315,7 +368,7 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun()) {
-  startStdioMcpServer().catch((error: unknown) => {
+  startStdioMcpBridge().catch((error: unknown) => {
     const payload = formatPreflightError(error);
     process.stderr.write(`${JSON.stringify(payload)}\n`);
     process.exit(1);

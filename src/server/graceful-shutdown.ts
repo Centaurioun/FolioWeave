@@ -13,7 +13,8 @@ export async function closeServerAndDrainWriter(
   listener: ShutdownListener,
   spa: { close: () => Promise<void> },
   lease: ProjectWriterLease,
-): Promise<{ spaError?: unknown }> {
+  options: { beforeWriterRelease?: () => Promise<void> } = {},
+): Promise<{ spaError?: unknown; beforeReleaseError?: unknown }> {
   await new Promise<void>((resolve, reject) => {
     listener.close((error) => {
       if (!error) return resolve();
@@ -32,6 +33,15 @@ export async function closeServerAndDrainWriter(
     spaError = error;
   }
 
+  let beforeReleaseError: unknown;
+  if (options.beforeWriterRelease) {
+    try {
+      await options.beforeWriterRelease();
+    } catch (error) {
+      beforeReleaseError = error;
+    }
+  }
+
   // No timeout here: a timeout followed by process termination would strand
   // the exclusive lock while an admitted operation still owns its finalizer.
   try {
@@ -39,7 +49,10 @@ export async function closeServerAndDrainWriter(
   } catch (error) {
     throw new ServerShutdownPhaseError('writer-drain', error);
   }
-  return spaError === undefined ? {} : { spaError };
+  return {
+    ...(spaError === undefined ? {} : { spaError }),
+    ...(beforeReleaseError === undefined ? {} : { beforeReleaseError }),
+  };
 }
 
 export class ServerShutdownPhaseError extends Error {
