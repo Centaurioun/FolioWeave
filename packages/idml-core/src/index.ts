@@ -103,21 +103,28 @@ function projectCachedSessionForOptions(
   options: IdmlParseOptions
 ): ValidatedArchiveSession {
   const isSampleData = Boolean(options.isSampleData);
-  if (
+  const report =
     cached.report.fileId === options.fileId &&
     cached.report.fileName === options.fileName &&
     cached.report.isSampleData === isSampleData
-  ) {
-    return cached;
+      ? cached.report
+      : {
+          ...cached.report,
+          fileId: options.fileId,
+          fileName: options.fileName,
+          isSampleData,
+        };
+  const entries = new Map<string, ValidatedZipEntry>();
+  for (const [entryPath, entry] of cached.entries) {
+    entries.set(entryPath, {
+      ...entry,
+      buffer: Buffer.from(entry.buffer),
+    });
   }
   return Object.freeze({
     ...cached,
-    report: {
-      ...cached.report,
-      fileId: options.fileId,
-      fileName: options.fileName,
-      isSampleData,
-    },
+    entries,
+    report,
   });
 }
 
@@ -1293,6 +1300,7 @@ export async function inspectIdmlArchiveSession(
 
   if (scopeCache && cacheKey) {
     scopeCache.set(cacheKey, session);
+    return projectCachedSessionForOptions(session, options);
   }
 
   return session;

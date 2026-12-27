@@ -626,7 +626,17 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
       const s2 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
       const r3 = await inspectIdmlBuffer(source, { fileId: 'scoped-3', fileName: 'third.idml', isSampleData: true });
       assert.equal(archiveLoadCalls, 1, 'Expected single zipArchiveReaderHooks.readZipArchive within scope for identical buffer & limits');
-      assert.equal(s1, s2, 'Exact same options should return the cached session reference');
+      assert.notEqual(s1, s2, 'Cache hits must return isolated session projections');
+      assert.notEqual(
+        s1.entries.get('designmap.xml')?.buffer,
+        s2.entries.get('designmap.xml')?.buffer,
+        'Cache hits must not share mutable ZIP entry buffers with consumers'
+      );
+      assert.equal(
+        s1.entries.get('designmap.xml')?.buffer.equals(s2.entries.get('designmap.xml')?.buffer ?? Buffer.alloc(0)),
+        true,
+        'Isolated cache projections must retain the validated ZIP entry bytes'
+      );
       assert.equal(r3.fileId, 'scoped-3');
       assert.equal(r3.fileName, 'third.idml');
       assert.equal(r3.isSampleData, true);
