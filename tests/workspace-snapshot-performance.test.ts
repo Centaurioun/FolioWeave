@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
+import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
@@ -23,6 +24,7 @@ import { createAppServer } from '../server.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { registerWorkspaceSnapshotRoute } from '../src/server/workspace-snapshot-response.ts';
 import { api, clearProjectSnapshotCache, type WorkspaceSnapshot } from '../src/lib/api.ts';
 import { buildSampleSourceProofPdfBuffer } from '../packages/fixtures/src/index.ts';
 
@@ -285,6 +287,29 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
     });
     assert.equal(refusedGzipRes.statusCode, 200);
     assert.equal(refusedGzipRes.headers['content-encoding'], undefined);
+
+    const lowerQualityGzipRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'gzip;q=0.5', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(lowerQualityGzipRes.statusCode, 200);
+    assert.equal(lowerQualityGzipRes.headers['content-encoding'], undefined);
+
+    const identityForbiddenRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'identity;q=0, gzip;q=0.5', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(identityForbiddenRes.statusCode, 200);
+    assert.equal(identityForbiddenRes.headers['content-encoding'], 'gzip');
+
+    const invalidQualityRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'gzip;q=1.1', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(invalidQualityRes.statusCode, 200);
+    assert.equal(invalidQualityRes.headers['content-encoding'], undefined);
+
+    const noAcceptableEncodingRes = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'Accept-Encoding': 'identity;q=0, gzip;q=0', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(noAcceptableEncodingRes.statusCode, 406);
 
     const gunzippedJson = JSON.parse(gunzipSync(gzipRes.body).toString('utf8'));
     const plainJson = JSON.parse(plainRes.body.toString('utf8'));
@@ -748,7 +773,7 @@ test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, upda
     // Weak ETag and comma-separated If-None-Match also match
     const res304Weak = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
       headers: {
-        'If-None-Match': `"other-etag", ${etag1}`,
+        'If-None-Match': `"other,opaque-tag", ${etag1}`,
         'X-FolioWeave-Local-Token': localApiToken,
       },
     });
@@ -813,6 +838,70 @@ test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, upda
     assert.equal(res304Updated.statusCode, 304);
     assert.equal(res304Updated.headers['etag'], etag2);
     assert.equal(snapshotCalls, 2);
+
+    const eraBefore = String(res304Updated.headers['etag']);
+    repository.extractDesignDna(project.projectId, { eraId: 'era-snapshot-scope-test', eraLabel: 'Snapshot Scope Test' });
+    const afterEraMutation = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'If-None-Match': eraBefore, 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(afterEraMutation.statusCode, 200);
+    assert.notEqual(afterEraMutation.headers['etag'], eraBefore);
+    assert.equal(JSON.parse(afterEraMutation.body.toString('utf8')).designDna.activeEraId, 'era-snapshot-scope-test');
+
+    const scopeA = repository.createProject({ name: 'ETag Scope A', publicationTitle: 'Scope A' });
+    const scopeB = repository.createProject({ name: 'ETag Scope B', publicationTitle: 'Scope B' });
+    const scopeAResponse = await rawHttpRequest(baseUrl, `/api/projects/${scopeA.projectId}`, {
+      headers: { 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    const scopeBResponse = await rawHttpRequest(baseUrl, `/api/projects/${scopeB.projectId}`, {
+      headers: { 'If-None-Match': String(scopeAResponse.headers['etag']), 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(scopeBResponse.statusCode, 200);
+    assert.equal(JSON.parse(scopeBResponse.body.toString('utf8')).project.projectId, scopeB.projectId);
+    assert.notEqual(scopeBResponse.headers['etag'], scopeAResponse.headers['etag']);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('workspace snapshot response keeps the captured body and validator coherent during async gzip mutation', async () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-etag-concurrency-'));
+  let revision = 1;
+  let version = 1;
+  let mutateAfterCapture = true;
+  const repository = {
+    getProjectRevision: () => revision,
+    getWorkspaceSnapshot: () => {
+      const capturedVersion = version;
+      if (mutateAfterCapture) {
+        mutateAfterCapture = false;
+        queueMicrotask(() => { revision = 2; version = 2; });
+      }
+      return { project: { projectId: 'concurrent-project' }, version: capturedVersion };
+    },
+  } as unknown as ProjectRepository;
+  const app = express();
+  registerWorkspaceSnapshotRoute(app, repository);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const oldResponse = await rawHttpRequest(baseUrl, '/api/projects/concurrent-project', {
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(oldResponse.statusCode, 200);
+    assert.equal(JSON.parse(gunzipSync(oldResponse.body).toString('utf8')).version, 1);
+    const oldEtag = String(oldResponse.headers['etag']);
+
+    const newResponse = await rawHttpRequest(baseUrl, '/api/projects/concurrent-project', {
+      headers: { 'Accept-Encoding': 'gzip', 'If-None-Match': oldEtag },
+    });
+    assert.equal(newResponse.statusCode, 200);
+    assert.notEqual(newResponse.headers['etag'], oldEtag);
+    assert.equal(JSON.parse(gunzipSync(newResponse.body).toString('utf8')).version, 2);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tempRoot, { recursive: true, force: true });

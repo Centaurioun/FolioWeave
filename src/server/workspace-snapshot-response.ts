@@ -78,32 +78,73 @@ function buildEtag(projectId: string, revision: number, generation: string): str
   return `W/"snapshot-${generation}-${encodeURIComponent(projectId)}-r${revision}"`;
 }
 
-function stripWeakPrefix(tag: string): string {
-  const trimmed = tag.trim();
-  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+function parseIfNoneMatch(header: string): { wildcard: boolean; tags: string[] } | null {
+  const tags: string[] = [];
+  let index = 0;
+  const skipWhitespace = () => {
+    while (header[index] === ' ' || header[index] === '\t') index += 1;
+  };
+  skipWhitespace();
+  if (header[index] === '*') {
+    index += 1;
+    skipWhitespace();
+    return index === header.length ? { wildcard: true, tags: [] } : null;
+  }
+  while (index < header.length) {
+    skipWhitespace();
+    if (header.startsWith('W/', index)) index += 2;
+    if (header[index] !== '"') return null;
+    const start = index;
+    index += 1;
+    while (index < header.length && header[index] !== '"') {
+      const code = header.charCodeAt(index);
+      if (code < 0x21 || code === 0x7f) return null;
+      index += 1;
+    }
+    if (index >= header.length) return null;
+    tags.push(header.slice(start, index + 1));
+    index += 1;
+    skipWhitespace();
+    if (index === header.length) break;
+    if (header[index] !== ',') return null;
+    index += 1;
+    skipWhitespace();
+    if (index === header.length) return null;
+  }
+  return tags.length > 0 ? { wildcard: false, tags } : null;
 }
 
 function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
   if (!header) return false;
-  const trimmed = header.trim();
-  if (trimmed === '*') return true;
-  const target = stripWeakPrefix(etag);
-  return trimmed.split(',').some((candidate) => stripWeakPrefix(candidate) === target);
+  const parsed = parseIfNoneMatch(header);
+  if (!parsed) return false;
+  return parsed.wildcard || parsed.tags.includes(etag.slice(2));
 }
 
-function acceptsGzip(header: string | undefined): boolean {
-  if (!header) return false;
-  for (const part of header.split(',')) {
-    const [encoding, ...params] = part.trim().toLowerCase().split(';');
-    if (encoding?.trim() !== 'gzip') continue;
-    const qParam = params.find((param) => param.trim().startsWith('q='));
-    if (qParam) {
-      const quality = Number.parseFloat(qParam.trim().slice(2));
-      if (Number.isNaN(quality) || quality <= 0) return false;
+function encodingQuality(value: string): number | null {
+  if (!/^q=(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/i.test(value)) return null;
+  return Number(value.slice(2));
+}
+
+function negotiateSnapshotEncoding(header: string | undefined): 'gzip' | 'identity' | 'not-acceptable' {
+  if (header === undefined || header.trim() === '') return 'identity';
+  const qualities = new Map<string, number>();
+  for (const rawPart of header.split(',')) {
+    const [rawEncoding, ...params] = rawPart.split(';');
+    const encoding = rawEncoding?.trim().toLowerCase();
+    if (!encoding || !/^(?:[!#$%&'*+.^_`|~0-9a-z-]+|\*)$/.test(encoding)) continue;
+    let quality = 1;
+    if (params.length > 0) {
+      const qParams = params.map((param) => param.trim()).filter((param) => /^q=/i.test(param));
+      quality = qParams.length === 1 ? (encodingQuality(qParams[0]!) ?? 0) : 0;
     }
-    return true;
+    qualities.set(encoding, Math.max(qualities.get(encoding) ?? 0, quality));
   }
-  return false;
+  const wildcard = qualities.get('*');
+  const gzipQuality = qualities.get('gzip') ?? wildcard ?? 0;
+  const identityQuality = qualities.get('identity') ?? (wildcard === 0 ? 0 : 1);
+  if (gzipQuality <= 0 && identityQuality <= 0) return 'not-acceptable';
+  return gzipQuality >= identityQuality ? 'gzip' : 'identity';
 }
 
 export function registerWorkspaceSnapshotRoute(app: Application, repository: ProjectRepository): void {
@@ -118,6 +159,8 @@ export function registerWorkspaceSnapshotRoute(app: Application, repository: Pro
       res.setHeader('ETag', etag);
       res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Cache-Control', 'no-cache');
+      const encoding = negotiateSnapshotEncoding(req.header('accept-encoding'));
+      if (encoding === 'not-acceptable') return res.status(406).end();
       if (matchesIfNoneMatch(req.header('if-none-match'), etag)) return res.status(304).end();
 
       const cached = cache.getOrCreate(projectId, revision, () => {
@@ -125,7 +168,7 @@ export function registerWorkspaceSnapshotRoute(app: Application, repository: Pro
         return snapshot ? Buffer.from(JSON.stringify(snapshot), 'utf8') : null;
       });
       if (!cached) return res.status(404).json({ error: 'Proje bulunamadı.' });
-      if (acceptsGzip(req.header('accept-encoding'))) {
+      if (encoding === 'gzip') {
         const compressed = await cache.getGzip(cached.key, cached.entry);
         res.setHeader('Content-Encoding', 'gzip');
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
