@@ -22,6 +22,7 @@ import {
   useFolioWeaveWorkbench,
   type NavSectionId,
 } from './hooks/useFolioWeaveWorkbench.ts';
+import type { HealthResponse } from './lib/api.ts';
 
 const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx').then((module) => ({ default: module.IdmlInspectorView })));
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
@@ -42,6 +43,69 @@ const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }
   'kalite-kontrol': ClipboardCheck,
   'disa-aktarim': Download,
   ayarlar: Settings,
+};
+
+export const SidebarHealthFooter: React.FC<{
+  health: HealthResponse | null;
+  onOpenSettings: () => void;
+}> = ({ health, onOpenSettings }) => {
+  const indesignRenderer = health?.renderers?.find((r) => r.id === 'adobe-indesign-uxp-bridge');
+  const recoveryWarningCount =
+    (health?.jobRecoveryDiagnostics?.length ?? 0) +
+    (health?.approvalClaimDiagnostics?.length ?? 0);
+
+  const indesignStatusText =
+    health === null
+      ? 'Durum bekleniyor'
+      : indesignRenderer?.connected
+        ? health.nativeMutationEnabled
+          ? 'Bağlı'
+          : 'Bağlı · Değişiklik Kapalı'
+        : health.nativeMutationEnabled
+          ? 'Bağlı Değil'
+          : 'Bağlı Değil · Değişiklik Kapalı';
+
+  return (
+    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
+      <div className="break-words [overflow-wrap:anywhere]">
+        Faz: {health?.phase ?? 'Sunucu durumu yükleniyor…'}
+      </div>
+      <div>
+        AI Durumu:{' '}
+        {health === null ? (
+          <span className="text-[#625C56]">Durum bekleniyor</span>
+        ) : (
+          <span className={health.aiProvider.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
+            {health.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
+          </span>
+        )}
+      </div>
+      <div
+        className="break-words [overflow-wrap:anywhere]"
+        title={indesignRenderer?.reason}
+      >
+        InDesign UXP: {indesignStatusText}
+      </div>
+      <div className="break-words [overflow-wrap:anywhere]">
+        Depolama: {health?.storageMode ?? 'Durum bekleniyor'}
+      </div>
+      {recoveryWarningCount > 0 && (
+        <div className="col-span-2 pt-1.5 lg:pt-2 border-t border-[#E7E2D8] space-y-1">
+          <div className="flex items-center gap-1.5 text-[#92400E] font-semibold">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Kurtarma Uyarısı: {recoveryWarningCount}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="text-left text-[11px] font-medium text-[#9A3412] underline underline-offset-2 hover:text-[#7C2D12]"
+          >
+            Ayarlar&apos;da Tanıları İncele
+          </button>
+        </div>
+      )}
+    </div>
+  );
 };
 
 export default function App() {
@@ -210,17 +274,10 @@ export default function App() {
           </div>
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
-            <div>Faz: A (IDML + DOCX + Plan)</div>
-            <div>
-              AI Durumu:{' '}
-              <span className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
-                {health?.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
-              </span>
-            </div>
-            <div>InDesign UXP: Bağlı Değil (Faz D)</div>
-            <div>Depolama: {health?.storageMode ?? 'Yerel çalışma alanı'}</div>
-          </div>
+          <SidebarHealthFooter
+            health={health}
+            onOpenSettings={() => requestNavigation('ayarlar')}
+          />
         </aside>
 
         {/* Main Content Viewport */}
