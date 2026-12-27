@@ -682,6 +682,9 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
     for (const storeRoot of APP_STORE_ROOTS) await mkdir(join(staged, storeRoot), { mode: 0o700 });
+    // A restored projects store includes its source-byte directory even when its
+    // workspace has no required or retained source blobs. Keep this mutation in
+    // the authorized restore staging path, not in the read-only verifier.
     await mkdir(join(staged, 'projects-v1', SOURCES), { mode: 0o700 });
     const verifiedDigests = new Map<string, VerifiedFileDigest>();
     let streamedBytes = 0;

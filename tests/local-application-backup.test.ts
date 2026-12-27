@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload } from '../src/server/backup-verifier.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -1455,9 +1455,27 @@ test('application restore succeeds when all workspace files are blobless unsuppo
   ws.designDnaStates = [];
   await writeFile(wsPath, JSON.stringify(ws), { mode: 0o600 });
   const sourceDir = path.join(dataRoot, 'projects-v1', 'source-bytes');
-  for (const name of await readdir(sourceDir)) {
-    await rm(path.join(sourceDir, name));
-  }
+  await rm(sourceDir, { recursive: true });
+
+  const readOnlyVerification = await verifyProjectStore(path.join(dataRoot, 'projects-v1'), { dryRunRepositoryLoad: true });
+  assert.equal(readOnlyVerification.verifiedBlobTotalBytes, 0);
+  assert.deepEqual(readOnlyVerification.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(sourceDir), { code: 'ENOENT' });
+  await assert.rejects(
+    verifyProjectStore(path.join(dataRoot, 'projects-v1'), {
+      verifiedDigests: new Map([[`source-bytes/${unsupported.file.fileId}.blob`, {
+        sizeBytes: 9,
+        sha256: 'a'.repeat(64),
+      }]]),
+      dryRunRepositoryLoad: true,
+    }),
+    /Persisted source integrity check failed/i,
+  );
 
   await createApplicationBackup(dataRoot, bundle);
   const restoreResult = await restoreApplicationBackup(bundle, restored);
