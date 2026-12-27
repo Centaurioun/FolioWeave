@@ -7,6 +7,7 @@ import {
 } from '../xml-security-gate.ts';
 import {
   inspectIdmlArchiveSession,
+  verifyAndProjectArchiveSession,
   type ValidatedArchiveSession,
 } from '../index.ts';
 import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
@@ -854,20 +855,12 @@ export async function composeMultiFrameIdmlPackageWithSessions(
     seenFrameIds.add(frame.frameId);
   }
 
-  let sourceSession: ValidatedArchiveSession;
-  if (request.sourceSession) {
-    if (request.sourceSession.sha256 !== sha256(request.source)) {
-      throw new Error(
-        'ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.'
-      );
-    }
-    sourceSession = request.sourceSession;
-  } else {
-    sourceSession = await inspectIdmlArchiveSession(request.source, {
-      fileId: 'multiframe-source',
-      fileName: 'source.idml',
-    });
-  }
+  const sourceSession: ValidatedArchiveSession = request.sourceSession
+    ? verifyAndProjectArchiveSession(request.source, request.sourceSession)
+    : await inspectIdmlArchiveSession(request.source, {
+        fileId: 'multiframe-source',
+        fileName: 'source.idml',
+      });
   const sourceEntries = sourceSession.entries;
 
   const storyMatches = sourceSession.storiesById.get(request.storyId) ?? [];
@@ -1585,11 +1578,9 @@ export async function composeMultiFrameIdmlFromOverflowLayoutWithSessions(
   // R11-01: Always hash the actual sourceIdmlBuffer bytes before any XML/ZIP mutation.
   // Never trust caller-supplied expectedSourceDocumentSha256 as proof of buffer identity.
   const actualSourceSha256 = sha256(sourceIdmlBuffer);
-  if (options.sourceSession && options.sourceSession.sha256 !== actualSourceSha256) {
-    throw new Error(
-      'ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.'
-    );
-  }
+  const verifiedSourceSession = options.sourceSession
+    ? verifyAndProjectArchiveSession(sourceIdmlBuffer, options.sourceSession)
+    : undefined;
   if (
     options.expectedSourceDocumentSha256 !== undefined &&
     options.expectedSourceDocumentSha256 !== actualSourceSha256
@@ -1756,7 +1747,7 @@ export async function composeMultiFrameIdmlFromOverflowLayoutWithSessions(
     paragraphStyleId: options.paragraphStyleId,
     characterStyleId: options.characterStyleId,
     frames: frameSpecs,
-    ...(options.sourceSession ? { sourceSession: options.sourceSession } : {}),
+    ...(verifiedSourceSession ? { sourceSession: verifiedSourceSession } : {}),
   });
 
   return {

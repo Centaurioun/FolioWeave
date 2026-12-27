@@ -657,7 +657,8 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
       1,
       `Expected 1 ZIP decompression (output only) when sourceSession is supplied, got ${archiveLoadCalls}`
     );
-    assert.equal(withSessions.sourceSession, sourceSession);
+    assert.notEqual(withSessions.sourceSession, sourceSession, 'Must return an isolated verified projection of sourceSession');
+    assert.equal(withSessions.sourceSession.sha256, sourceSession.sha256);
     assert.equal(withSessions.outputSession.sha256, withSessions.result.outputSha256);
 
     // 3. Overflow layout helper: mismatched sourceSession fails closed, valid sourceSession reuses session
@@ -742,7 +743,8 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
       1,
       `Expected 1 ZIP decompression (output only) in composeMultiFrameIdmlFromOverflowLayoutWithSessions, got ${archiveLoadCalls}`
     );
-    assert.equal(fromLayoutWithSessions.sourceSession, sourceSession);
+    assert.notEqual(fromLayoutWithSessions.sourceSession, sourceSession, 'Must return an isolated verified projection of sourceSession');
+    assert.equal(fromLayoutWithSessions.sourceSession.sha256, sourceSession.sha256);
     assert.equal(
       fromLayoutWithSessions.outputSession.sha256,
       fromLayoutWithSessions.result.outputSha256
@@ -759,6 +761,230 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
   } finally {
     zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
+});
+
+test('FW-STITCH-R92: supplied sourceSession mutations, forged objects, and looser security limits fail closed in multi-frame composition', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const baselineSession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-src',
+    fileName: 'two-stories-with-orphan.idml',
+  });
+
+  const targetStory = baselineSession.report.stories.find(
+    (s) => s.storyId === 'u320' && s.isActive && s.editSafety === 'safe-editable'
+  )!;
+  assert.ok(targetStory, 'Expected active editable story u320 in two-stories-with-orphan fixture');
+  const existingFrame = baselineSession.report.textFrames.find(
+    (f) => f.frameId === targetStory.referencedByFrameIds[0]
+  )!;
+  const spread = baselineSession.report.spreads.find((s) => s.spreadId === existingFrame.spreadId)!;
+  const page = spread.pages.find((p) => p.pageId === existingFrame.pageId)!;
+
+  const frames = [
+    {
+      frameId: existingFrame.frameId,
+      spreadId: existingFrame.spreadId,
+      pageId: existingFrame.pageId!,
+      geometricBounds: [48, 36, 760, 553] as const,
+    },
+    {
+      frameId: 'tf_r92_cont_2',
+      spreadId: 'u_sp_r92_extra_1',
+      pageId: 'u_pg_r92_extra_1',
+      pageName: 'E1',
+      pageBounds: [0, 0, 841.89, 595.28] as const,
+      geometricBounds: [48, 36, 760, 553] as const,
+    },
+  ];
+  const paragraphs = [
+    { text: 'Bütünlük testi başlık: ŞĞÜÖÇİ', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+    { text: 'Yetim öykü baytları asla değiştirilmemelidir.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+  ];
+
+  const frameWidthPt = Number((existingFrame.bounds!.right - existingFrame.bounds!.left).toFixed(4));
+  const frameHeightPt = Number((existingFrame.bounds!.bottom - existingFrame.bounds!.top).toFixed(4));
+  const pageWidthPt = Number((page.rawBounds!.right - page.rawBounds!.left).toFixed(4));
+  const pageHeightPt = Number((page.rawBounds!.bottom - page.rawBounds!.top).toFixed(4));
+  const layout = solveOverflowLayout({
+    storyId: targetStory.storyId,
+    blocks: [
+      { sourceBlockId: 'r92-b1', orderIndex: 0, role: 'headline', text: paragraphs[0]!.text, styleName: null, headingLevel: null },
+      { sourceBlockId: 'r92-b2', orderIndex: 1, role: 'body', text: paragraphs[1]!.text, styleName: null, headingLevel: null },
+    ],
+    initialFrames: [
+      {
+        frameId: existingFrame.frameId,
+        pageIndex: 0,
+        pageId: existingFrame.pageId!,
+        spreadId: existingFrame.spreadId,
+        widthPt: frameWidthPt,
+        heightPt: frameHeightPt,
+        columnCount: existingFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+        topPt: existingFrame.bounds!.top,
+        leftPt: existingFrame.bounds!.left,
+        pageBoundsPt: page.rawBounds!,
+      },
+    ],
+    typography: {
+      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      fontSizePt: 10,
+      leadingPt: 14,
+      marginsPt: { top: 56, right: 56, bottom: 56, left: 56 },
+      paragraphSpaceAfterPt: 6,
+      avgCharWidthRatio: 0.56,
+    },
+    existingTotalPageCount: baselineSession.report.counts.pages,
+    pageBoundsPt: page.rawBounds!,
+    planRevision: 1,
+    sourceDocumentSha256: baselineSession.sha256,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt,
+        pageHeightPt,
+        frameWidthPt,
+        frameHeightPt,
+        columnCount: existingFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+  assert.equal(layout.status, 'fit');
+
+  // 1. Exact FW-STITCH-R92 repro: replacing orphan Stories/Story_uc29.xml ('UYARI:' -> 'MUTATED:') in sourceSession.entries
+  const mutatedEntrySession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-mut-entry',
+    fileName: 'two-stories-with-orphan.idml',
+  });
+  const orphanEntry = mutatedEntrySession.entries.get('Stories/Story_uc29.xml');
+  assert.ok(orphanEntry, 'Expected orphan Stories/Story_uc29.xml entry');
+  const orphanXml = orphanEntry.buffer.toString('utf8');
+  assert.ok(orphanXml.includes('UYARI:'), 'Expected orphan story fixture to contain UYARI:');
+  const mutatedXml = orphanXml.replace('UYARI:', 'MUTATED:');
+  (mutatedEntrySession.entries as Map<string, typeof orphanEntry>).set('Stories/Story_uc29.xml', {
+    ...orphanEntry,
+    buffer: Buffer.from(mutatedXml, 'utf8'),
+  });
+  assert.equal(mutatedEntrySession.sha256, sha256(source));
+
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: mutatedEntrySession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+  await assert.rejects(
+    composeMultiFrameIdmlFromOverflowLayoutWithSessions(source, layout, {
+      expectedStoryId: targetStory.storyId,
+      expectedSourceDocumentSha256: baselineSession.sha256,
+      paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      sourceSession: mutatedEntrySession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+
+  // 2. In-place Buffer byte mutation on an untouched entry
+  const inPlaceMutatedSession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-inplace',
+    fileName: 'two-stories-with-orphan.idml',
+  });
+  const inPlaceOrphan = inPlaceMutatedSession.entries.get('Stories/Story_uc29.xml')!;
+  inPlaceOrphan.buffer[0] = inPlaceOrphan.buffer[0]! ^ 0xff;
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: inPlaceMutatedSession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+
+  // 3. Entry deletion from sourceSession.entries
+  const deletedEntrySession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-delete',
+    fileName: 'two-stories-with-orphan.idml',
+  });
+  (deletedEntrySession.entries as Map<string, unknown>).delete('Stories/Story_uc29.xml');
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: deletedEntrySession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+
+  // 4. Structural index mutation (e.g., injecting a fake paragraph style ID)
+  const mutatedIndexSession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-index',
+    fileName: 'two-stories-with-orphan.idml',
+  });
+  (mutatedIndexSession.paragraphStyleIds as Set<string>).add('ParagraphStyle/Forged_Style');
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: mutatedIndexSession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+
+  // 5. Forged plain-object session carrying matching sha256 (not produced by inspectIdmlArchiveSession)
+  const forgedSession = {
+    ...baselineSession,
+    entries: new Map(baselineSession.entries),
+  };
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: forgedSession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+  await assert.rejects(
+    composeMultiFrameIdmlFromOverflowLayoutWithSessions(source, layout, {
+      expectedStoryId: targetStory.storyId,
+      expectedSourceDocumentSha256: baselineSession.sha256,
+      paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      sourceSession: forgedSession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
+
+  // 6. Session validated under looser ZipSecurityLimits than default composer limits
+  const looseLimitSession = await inspectIdmlArchiveSession(source, {
+    fileId: 'r92-loose',
+    fileName: 'two-stories-with-orphan.idml',
+    maxEntries: 5000,
+  });
+  await assert.rejects(
+    composeMultiFrameIdmlPackageWithSessions({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs,
+      frames,
+      sourceSession: looseLimitSession,
+    }),
+    /ARCHIVE_SESSION_INTEGRITY_MISMATCH/
+  );
 });
 
 test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls via withIdmlArchiveSessionScope and preserves output SHA-256 and unchangedEntryCount', async () => {

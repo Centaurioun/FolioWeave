@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   assertXmlSafeNoEntities,
   assertXmlTraversalDepth,
@@ -123,7 +124,23 @@ const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
 const MAX_SCOPED_ARCHIVE_SESSIONS = 2;
 
-const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ValidatedArchiveSession>>();
+interface OwnedArchiveSessionRecord {
+  readonly canonical: ValidatedArchiveSession;
+  readonly limits: ZipSecurityLimits;
+  readonly options: {
+    readonly fileId: string;
+    readonly fileName: string;
+    readonly isSampleData: boolean;
+  };
+}
+
+interface ScopedArchiveSessionCacheEntry {
+  readonly canonical: ValidatedArchiveSession;
+  readonly limits: ZipSecurityLimits;
+}
+
+const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ScopedArchiveSessionCacheEntry>>();
+const verifiedArchiveSessionRecords = new WeakMap<ValidatedArchiveSession, OwnedArchiveSessionRecord>();
 
 function buildArchiveSessionCacheKey(sha256: string, limits: ZipSecurityLimits): string {
   return [
@@ -139,7 +156,8 @@ function buildArchiveSessionCacheKey(sha256: string, limits: ZipSecurityLimits):
 
 function projectCachedSessionForOptions(
   cached: ValidatedArchiveSession,
-  options: IdmlParseOptions
+  options: Pick<IdmlParseOptions, 'fileId' | 'fileName' | 'isSampleData'>,
+  limits: ZipSecurityLimits
 ): ValidatedArchiveSession {
   const isSampleData = Boolean(options.isSampleData);
   const report = structuredClone({
@@ -155,7 +173,7 @@ function projectCachedSessionForOptions(
       buffer: Buffer.from(entry.buffer),
     });
   }
-  return Object.freeze({
+  const projected: ValidatedArchiveSession = Object.freeze({
     ...cached,
     entries,
     report,
@@ -179,6 +197,110 @@ function projectCachedSessionForOptions(
     spreadPageTransforms: new Map(cached.spreadPageTransforms),
     duplicateSpreadPageIds: new Set(cached.duplicateSpreadPageIds),
   });
+  verifiedArchiveSessionRecords.set(projected, {
+    canonical: cached,
+    limits,
+    options: {
+      fileId: options.fileId,
+      fileName: options.fileName,
+      isSampleData,
+    },
+  });
+  return projected;
+}
+
+/**
+ * Verifies that a caller-supplied `ValidatedArchiveSession` was produced by
+ * `inspectIdmlArchiveSession` for the exact `sourceBuffer` bytes under security
+ * limits no looser than the default IDML limits, and that none of its mutable
+ * entries, buffers, indexes, or report fields have been altered since inspection.
+ * Returns a fresh isolated projection backed by the private canonical snapshot.
+ */
+export function verifyAndProjectArchiveSession(
+  sourceBuffer: Buffer,
+  suppliedSession: ValidatedArchiveSession
+): ValidatedArchiveSession {
+  const actualSha256 = crypto.createHash('sha256').update(sourceBuffer).digest('hex');
+  if (!suppliedSession || typeof suppliedSession !== 'object' || suppliedSession.sha256 !== actualSha256) {
+    throw new Error(
+      'ARCHIVE_SESSION_SHA256_MISMATCH: Provided sourceSession does not match source buffer.'
+    );
+  }
+
+  const record = verifiedArchiveSessionRecords.get(suppliedSession);
+  if (!record || record.canonical.sha256 !== actualSha256) {
+    throw new Error(
+      'ARCHIVE_SESSION_INTEGRITY_MISMATCH: Provided sourceSession is not a verified session bound to the source buffer.'
+    );
+  }
+
+  if (
+    record.limits.archiveLabel !== 'IDML' ||
+    record.limits.maxCompressedBytes > DEFAULT_MAX_COMPRESSED_BYTES ||
+    record.limits.maxUncompressedBytes > DEFAULT_MAX_UNCOMPRESSED_BYTES ||
+    record.limits.maxSingleEntryUncompressedBytes > DEFAULT_MAX_SINGLE_ENTRY_BYTES ||
+    record.limits.maxEntries > DEFAULT_MAX_ENTRIES ||
+    record.limits.maxCompressionRatio > DEFAULT_MAX_COMPRESSION_RATIO
+  ) {
+    throw new Error(
+      'ARCHIVE_SESSION_INTEGRITY_MISMATCH: Provided sourceSession was validated under looser ZIP security limits than required.'
+    );
+  }
+
+  const { canonical, options } = record;
+  if (
+    suppliedSession.totalUncompressedBytes !== canonical.totalUncompressedBytes ||
+    !(suppliedSession.entries instanceof Map) ||
+    suppliedSession.entries.size !== canonical.entries.size
+  ) {
+    throw new Error(
+      'ARCHIVE_SESSION_INTEGRITY_MISMATCH: Provided sourceSession contents were modified and no longer match the validated source archive.'
+    );
+  }
+
+  for (const [entryPath, canonicalEntry] of canonical.entries) {
+    const suppliedEntry = suppliedSession.entries.get(entryPath);
+    if (
+      !suppliedEntry ||
+      suppliedEntry.path !== canonicalEntry.path ||
+      suppliedEntry.compressedBytes !== canonicalEntry.compressedBytes ||
+      suppliedEntry.uncompressedBytes !== canonicalEntry.uncompressedBytes ||
+      suppliedEntry.compressionRatio !== canonicalEntry.compressionRatio ||
+      !Buffer.isBuffer(suppliedEntry.buffer) ||
+      !suppliedEntry.buffer.equals(canonicalEntry.buffer)
+    ) {
+      throw new Error(
+        `ARCHIVE_SESSION_INTEGRITY_MISMATCH: Provided sourceSession entry "${entryPath}" was modified and no longer matches the validated source archive.`
+      );
+    }
+  }
+
+  const expectedReport = {
+    ...canonical.report,
+    fileId: options.fileId,
+    fileName: options.fileName,
+    isSampleData: options.isSampleData,
+  };
+  if (
+    !isDeepStrictEqual(suppliedSession.storiesById, canonical.storiesById) ||
+    !isDeepStrictEqual(suppliedSession.storyIdByPath, canonical.storyIdByPath) ||
+    !isDeepStrictEqual(suppliedSession.paragraphStyleIds, canonical.paragraphStyleIds) ||
+    !isDeepStrictEqual(suppliedSession.characterStyleIds, canonical.characterStyleIds) ||
+    !isDeepStrictEqual(suppliedSession.objectStyleIds, canonical.objectStyleIds) ||
+    !isDeepStrictEqual(suppliedSession.tableStyleIds, canonical.tableStyleIds) ||
+    !isDeepStrictEqual(suppliedSession.spreadsById, canonical.spreadsById) ||
+    !isDeepStrictEqual(suppliedSession.textFramesById, canonical.textFramesById) ||
+    !isDeepStrictEqual(suppliedSession.pagesById, canonical.pagesById) ||
+    !isDeepStrictEqual(suppliedSession.spreadPageTransforms, canonical.spreadPageTransforms) ||
+    !isDeepStrictEqual(suppliedSession.duplicateSpreadPageIds, canonical.duplicateSpreadPageIds) ||
+    !isDeepStrictEqual(suppliedSession.report, expectedReport)
+  ) {
+    throw new Error(
+      'ARCHIVE_SESSION_INTEGRITY_MISMATCH: Provided sourceSession metadata was modified and no longer matches the validated source archive.'
+    );
+  }
+
+  return projectCachedSessionForOptions(canonical, options, record.limits);
 }
 
 /**
@@ -187,7 +309,7 @@ function projectCachedSessionForOptions(
  * capped at two distinct archives, and discarded when the scope settles (resolve or reject).
  */
 export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Promise<T> {
-  const scopeCache = new Map<string, ValidatedArchiveSession>();
+  const scopeCache = new Map<string, ScopedArchiveSessionCacheEntry>();
   return idmlArchiveSessionScopeStorage.run(scopeCache, async () => {
     try {
       return await fn();
@@ -387,7 +509,7 @@ export async function inspectIdmlArchiveSession(
   if (scopeCache && cacheKey) {
     const cached = scopeCache.get(cacheKey);
     if (cached) {
-      return projectCachedSessionForOptions(cached, options);
+      return projectCachedSessionForOptions(cached.canonical, options, cached.limits);
     }
   }
   const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
@@ -1341,12 +1463,11 @@ export async function inspectIdmlArchiveSession(
 
   if (scopeCache && cacheKey) {
     if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
-      scopeCache.set(cacheKey, session);
-      return projectCachedSessionForOptions(session, options);
+      scopeCache.set(cacheKey, { canonical: session, limits });
     }
   }
 
-  return session;
+  return projectCachedSessionForOptions(session, options, limits);
 }
 
 export async function inspectIdmlBuffer(
