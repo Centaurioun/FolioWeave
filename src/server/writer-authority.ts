@@ -1,0 +1,251 @@
+import { lstatSync, realpathSync } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import path from 'node:path';
+import { acquireLocalDataLease, type LocalDataLease } from './local-backup.ts';
+
+type LeaseState = 'active' | 'draining' | 'released' | 'invalidated';
+
+interface OperationContext {
+  readonly record: LeaseRecord;
+  active: boolean;
+}
+
+interface LeaseRecord {
+  readonly appDataRoot: string;
+  readonly storeRoot: string;
+  readonly lockPath: string;
+  readonly lockDev: number;
+  readonly lockIno: number;
+  readonly lease: LocalDataLease;
+  state: LeaseState;
+  repository: WriterBoundRepository | null;
+  activeOperations: number;
+  releaseWaiters: Array<() => void>;
+}
+
+/** Internal repository surface. This type and registry stay inside src/server. */
+export interface WriterBoundRepository {
+  readonly isInitialized: boolean;
+  readonly isReadOnly: boolean;
+  writerAuthorityDataRoot(): string;
+}
+
+/** Opaque, non-serializable handle returned only by the project-server lease path. */
+export interface ProjectWriterLease {
+  release(options?: { timeoutMs?: number }): Promise<void>;
+  releaseSync(): void;
+}
+
+export const PROJECT_WRITER_AUTHORITY_ERROR_CODES = new Set<string>([
+  'PROJECT_WRITER_AUTHORITY_RELEASED',
+  'PROJECT_WRITER_AUTHORITY_INVALIDATED',
+  'PROJECT_WRITER_OPERATION_ENDED',
+  'PROJECT_WRITER_AUTHORITY_REQUIRED',
+  'PROJECT_WRITER_OPERATION_REPOSITORY_MISMATCH',
+]);
+
+export function isProjectWriterAuthorityError(error: unknown): error is Error {
+  return error instanceof Error && PROJECT_WRITER_AUTHORITY_ERROR_CODES.has(error.message);
+}
+
+const leases = new WeakMap<ProjectWriterLease, LeaseRecord>();
+const repositories = new WeakMap<WriterBoundRepository, LeaseRecord>();
+const operationContext = new AsyncLocalStorage<OperationContext>();
+
+export async function acquireProjectWriterLease(
+  appDataRoot: string,
+  options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {},
+): Promise<ProjectWriterLease> {
+  if (!path.isAbsolute(appDataRoot)) throw new Error('PROJECT_WRITER_DATA_ROOT_MUST_BE_ABSOLUTE');
+  const lease = await acquireLocalDataLease(appDataRoot, options);
+  try {
+    const canonicalRoot = realpathSync(path.resolve(appDataRoot));
+    const lock = lstatSync(lease.lockPath);
+    if (!lock.isFile() || lock.isSymbolicLink()) throw new Error('PROJECT_WRITER_LOCK_IDENTITY_INVALID');
+
+    const record: LeaseRecord = {
+      appDataRoot: canonicalRoot,
+      storeRoot: path.resolve(canonicalRoot, 'projects-v1'),
+      lockPath: lease.lockPath,
+      lockDev: Number(lock.dev),
+      lockIno: Number(lock.ino),
+      lease,
+      state: 'active',
+      repository: null,
+      activeOperations: 0,
+      releaseWaiters: [],
+    };
+    const handle: ProjectWriterLease = {
+      release: async (options = {}) => {
+        if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1)) {
+          throw new Error('PROJECT_WRITER_RELEASE_TIMEOUT_INVALID');
+        }
+        if (operationContext.getStore()?.record === record) {
+          throw new Error('PROJECT_WRITER_RELEASE_FROM_ACTIVE_OPERATION');
+        }
+        requestDrain(record);
+        if (record.state === 'released' || (record.state === 'invalidated' && record.activeOperations === 0)) return;
+        await new Promise<void>((resolve, reject) => {
+          let timer: NodeJS.Timeout | undefined;
+          const done = () => {
+            if (timer) clearTimeout(timer);
+            resolve();
+          };
+          record.releaseWaiters.push(done);
+          if (options.timeoutMs !== undefined) {
+            timer = setTimeout(() => {
+              const index = record.releaseWaiters.indexOf(done);
+              if (index >= 0) record.releaseWaiters.splice(index, 1);
+              reject(new Error('PROJECT_WRITER_RELEASE_DRAIN_TIMEOUT'));
+            }, options.timeoutMs);
+          }
+        });
+      },
+      releaseSync: () => {
+        requestDrain(record);
+      },
+    };
+    leases.set(handle, record);
+    return handle;
+  } catch (error) {
+    lease.releaseSync();
+    throw error;
+  }
+}
+
+/** Bind one exact repository instance to the project store covered by this lease. */
+export function bindProjectRepository(lease: ProjectWriterLease, repository: WriterBoundRepository): void {
+  const record = leases.get(lease);
+  if (!record) throw new Error('PROJECT_WRITER_LEASE_REQUIRED');
+  assertLeaseActive(record);
+  if (record.repository) throw new Error('PROJECT_WRITER_LEASE_ALREADY_BOUND');
+  if (repository.isReadOnly) throw new Error('PROJECT_WRITER_READ_ONLY_REPOSITORY_CANNOT_BIND');
+  if (repository.isInitialized) throw new Error('PROJECT_WRITER_REPOSITORY_ALREADY_INITIALIZED');
+
+  const expectedStoreRoot = path.resolve(record.appDataRoot, 'projects-v1');
+  const configuredStoreRoot = path.resolve(repository.writerAuthorityDataRoot());
+  const actualStoreRoot = path.join(realpathSync(path.dirname(configuredStoreRoot)), path.basename(configuredStoreRoot));
+  if (actualStoreRoot !== expectedStoreRoot) throw new Error('PROJECT_WRITER_STORE_ROOT_MISMATCH');
+
+  record.repository = repository;
+  repositories.set(repository, record);
+}
+
+export function isProjectRepositoryBound(repository: WriterBoundRepository): boolean {
+  const record = repositories.get(repository);
+  return record?.repository === repository && record.state === 'active' && leaseIdentityMatches(record);
+}
+
+/** A bound repository cannot be redirected to a store outside its lease root. */
+export function assertProjectRepositoryStoreRoot(repository: WriterBoundRepository, candidateRoot: string): void {
+  const record = repositories.get(repository);
+  if (record?.repository === repository && path.resolve(candidateRoot) !== record.storeRoot) {
+    throw new Error('PROJECT_WRITER_STORE_ROOT_MISMATCH');
+  }
+}
+
+/** Run one admitted async operation through its final awaited side effect. Nested
+ * calls for the same repository receive their own counted reservation so an
+ * outer request scope may end without releasing active nested work. */
+export async function withProjectWriterOperation<T>(
+  repository: WriterBoundRepository,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const record = repositories.get(repository);
+  if (!record || record.repository !== repository) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  const current = operationContext.getStore();
+  if (current) {
+    if (current.record !== record) throw new Error('PROJECT_WRITER_OPERATION_REPOSITORY_MISMATCH');
+    assertOperationWritable(current);
+    record.activeOperations += 1;
+    const nested: OperationContext = { record, active: true };
+    try {
+      return await operationContext.run(nested, operation);
+    } finally {
+      nested.active = false;
+      record.activeOperations -= 1;
+      finishDrainIfIdle(record);
+    }
+  }
+  assertLeaseActive(record);
+  record.activeOperations += 1;
+  const context: OperationContext = { record, active: true };
+  try {
+    return await operationContext.run(context, operation);
+  } finally {
+    context.active = false;
+    record.activeOperations -= 1;
+    finishDrainIfIdle(record);
+  }
+}
+
+/** Called by ProjectRepository at every write and persistent-side-effect boundary. */
+export function assertProjectRepositoryWritable(repository: WriterBoundRepository): void {
+  const record = repositories.get(repository);
+  if (!record || record.repository !== repository) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  const current = operationContext.getStore();
+  if (current) {
+    if (current.record !== record) throw new Error('PROJECT_WRITER_OPERATION_REPOSITORY_MISMATCH');
+    assertOperationWritable(current);
+    return;
+  }
+  if (record.state === 'draining' || record.state === 'released') throw new Error('PROJECT_WRITER_AUTHORITY_RELEASED');
+  if (record.state === 'invalidated') throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  if (!leaseIdentityMatches(record)) {
+    record.state = 'invalidated';
+    throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  }
+}
+
+function assertLeaseActive(record: LeaseRecord): void {
+  if (record.state === 'draining') throw new Error('PROJECT_WRITER_AUTHORITY_RELEASED');
+  if (record.state === 'released') throw new Error('PROJECT_WRITER_AUTHORITY_RELEASED');
+  if (record.state === 'invalidated') throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  if (!leaseIdentityMatches(record)) {
+    record.state = 'invalidated';
+    throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  }
+}
+
+function assertOperationWritable(context: OperationContext): void {
+  if (!context.active) throw new Error('PROJECT_WRITER_OPERATION_ENDED');
+  const { record } = context;
+  if (record.state === 'invalidated' || !leaseIdentityMatches(record)) {
+    record.state = 'invalidated';
+    finishDrainIfIdle(record);
+    throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  }
+  if (record.state === 'released') throw new Error('PROJECT_WRITER_AUTHORITY_RELEASED');
+  // Draining admits no new contexts, but already-admitted work may finish.
+}
+
+function requestDrain(record: LeaseRecord): void {
+  if (record.state === 'active') record.state = 'draining';
+  if (record.state === 'draining' && !leaseIdentityMatches(record)) record.state = 'invalidated';
+  finishDrainIfIdle(record);
+}
+
+function finishDrainIfIdle(record: LeaseRecord): void {
+  if (record.activeOperations !== 0 || (record.state !== 'draining' && record.state !== 'invalidated')) return;
+  if (record.state === 'draining' && leaseIdentityMatches(record)) {
+    record.lease.releaseSync();
+    record.state = 'released';
+  } else {
+    // The primitive closes its descriptor but only unlinks the exact inode it
+    // originally acquired, so this is safe after identity loss as well.
+    record.lease.releaseSync();
+    record.state = 'invalidated';
+  }
+  const waiters = record.releaseWaiters.splice(0);
+  for (const resolve of waiters) resolve();
+}
+
+function leaseIdentityMatches(record: LeaseRecord): boolean {
+  try {
+    const current = lstatSync(record.lockPath);
+    return current.isFile() && !current.isSymbolicLink() &&
+      Number(current.dev) === record.lockDev && Number(current.ino) === record.lockIno;
+  } catch {
+    return false;
+  }
+}

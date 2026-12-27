@@ -4,7 +4,12 @@ import type { StructuredArticle } from '../packages/contracts/src/index.ts';
 import { buildDocxFidelityLedger } from '../packages/docx-core/src/fidelity.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { decodeXmlEntities, parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import { prepareDocxTablePlacement } from '../packages/docx-core/src/table-preparation.ts';
+import { compileDocxFidelity } from '../packages/docx-core/src/compiler/docx-fidelity-compiler.ts';
+import { inspectTrackedChangesAndConflicts } from '../packages/docx-core/src/revision-policy.ts';
+import { buildAcademicRichObjectInventory } from '../packages/docx-core/src/rich-objects.ts';
+import { XMLValidator } from 'fast-xml-parser';
 import JSZip from 'jszip';
 import crypto from 'node:crypto';
 
@@ -178,6 +183,288 @@ test('repeated parsing is deterministic and formatting-only changes keep source-
   assert.match(changedDeletion.blocks[8].text, /başka silinmiş üstbilgi/);
   assert.equal(changedDeletion.fingerprints.sourceTextSha256, first.fingerprints.sourceTextSha256);
   assert.notEqual(changedDeletion.fingerprints.representationSha256, first.fingerprints.representationSha256);
+});
+
+test('gated fast-xml-parser decodes XML entities and numeric references across all docx-core parsers without enabling HTML entities', async () => {
+  // 1. Synthetic complex-article fixture with Linotype &amp; Tipo and InDesign &amp; Ofset
+  const complexBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const article = await parseDocxBuffer(complexBuffer, {
+    articleId: 'article-complex-entity-test',
+    sourceFileId: 'complex-entity-test',
+    fileName: 'complex.docx',
+  });
+  const tableSegment = article.segments.find((segment) => segment.role === 'table');
+  assert.ok(tableSegment, 'expected table segment in complex-article fixture');
+  assert.match(tableSegment.text, /Linotype & Tipo/);
+  assert.match(tableSegment.text, /InDesign & Ofset/);
+  assert.ok(!tableSegment.text.includes('&amp;'), 'parseDocxBuffer must not leave raw &amp; in extracted prose');
+
+  const complexLedger = await buildDocxContentLedger(complexBuffer);
+  const tableBlock = complexLedger.blocks.find((block) => block.kind === 'table');
+  assert.ok(tableBlock?.table, 'expected table block in content ledger');
+  assert.equal(tableBlock.table.rows[1].cells[1].text, 'Linotype & Tipo');
+  assert.equal(tableBlock.table.rows[2].cells[1].text, 'InDesign & Ofset');
+
+  // Verify compileDocxFidelity keeps <w:tbl> XML well-formed and prepareDocxTablePlacement decodes consistently
+  const compiled = await compileDocxFidelity(complexBuffer);
+  const compiledTableBlock = compiled.ir.blocks.find((block) => block.kind === 'table');
+  assert.ok(compiledTableBlock && compiledTableBlock.kind === 'table', 'expected compiled table block in IR');
+  assert.equal(compiledTableBlock.table.rows[1].cells[1].text, 'Linotype & Tipo');
+  assert.equal(compiledTableBlock.table.rows[2].cells[1].text, 'InDesign & Ofset');
+  assert.ok(
+    !compiledTableBlock.table.unsupportedConstructs.some((c) => c.startsWith('table-cell-paragraph-text-mismatch')),
+    'table preparation must match decoded ledger text',
+  );
+
+  // Direct prepareDocxTablePlacement check with XML entities and numeric character references
+  const rawTableXml = `<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+    <w:tr>
+      <w:tc><w:p><w:r><w:t>Dönem</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>Ana Dizgi Tekniği</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>Gövde Puntosu</w:t></w:r></w:p></w:tc>
+    </w:tr>
+    <w:tr>
+      <w:tc><w:p><w:r><w:t>1975–1992</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>Linotype &amp; Tipo</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>10 pt / 12 pt</w:t></w:r></w:p></w:tc>
+    </w:tr>
+    <w:tr>
+      <w:tc><w:p><w:r><w:t>1993–2026</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>InDesign &amp; Ofset</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>9.5 pt / 13.5 pt</w:t></w:r></w:p></w:tc>
+    </w:tr>
+  </w:tbl>`;
+  const directPrepared = prepareDocxTablePlacement(rawTableXml, tableBlock.table);
+  assert.equal(directPrepared.rows[1].cells[1].text, 'Linotype & Tipo');
+  assert.equal(directPrepared.rows[2].cells[1].text, 'InDesign & Ofset');
+  assert.equal(directPrepared.unsupportedConstructs.length, 0);
+
+  // 2. Comprehensive entity decoding check: predefined XML entities, decimal/hex numeric refs,
+  //    single-pass non-double-decoding, HTML named entities untouched, attributes, comments, equations, and compiler <w:tbl>
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>',
+  );
+  zip.file(
+    '_rels/.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+  );
+  zip.file(
+    'word/_rels/document.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdLink1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.test/search?a=1&amp;b=2" TargetMode="External"/></Relationships>',
+  );
+  zip.file(
+    'word/comments.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="1" w:author="Editör &amp; Redaktör" w:date="2026-01-01T00:00:00Z">
+    <w:p><w:r><w:t>Not: &lt;kontrol&gt; &quot;A &amp; B&quot; &#8212; &#x2014;</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>`,
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:r><w:t>A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos; &#8212; &#x2014; &amp;#8212; &nbsp;</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:hyperlink r:id="rIdLink1"><w:r><w:t>Sorgu &amp; Link</w:t></w:r></w:hyperlink>
+    </w:p>
+    <w:p>
+      <w:fldSimple w:instr=" REF &quot;Fig &amp; 1&quot; \\h "><w:r><w:t>Fig &amp; 1</w:t></w:r></w:fldSimple>
+    </w:p>
+    <w:p>
+      <m:oMath><m:r><m:t>x &lt; y &amp; z &gt; 0</m:t></m:r></m:oMath>
+    </w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Sol &amp; Sağ &lt;1&gt;</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`,
+  );
+  const customBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const customArticle = await parseDocxBuffer(customBuffer, {
+    articleId: 'article-custom-ent',
+    sourceFileId: 'custom-ent',
+    fileName: 'custom.docx',
+  });
+  assert.equal(customArticle.segments[0].text, 'A & B <C> "D" \'E\' — — &#8212; &nbsp;');
+  assert.equal(customArticle.segments[1].text, 'Sorgu & Link');
+
+  const customLedger = await buildDocxContentLedger(customBuffer);
+  assert.equal(customLedger.blocks[0].text, 'A & B <C> "D" \'E\' — — &#8212; &nbsp;');
+  assert.equal(customLedger.blocks[1].hyperlinks[0].target, 'https://example.test/search?a=1&b=2');
+  assert.equal(customLedger.blocks[2].fieldReferences?.[0]?.instruction, ' REF "Fig & 1" \\h ');
+  assert.equal(customLedger.blocks[2].fieldReferences?.[0]?.cachedResult, 'Fig & 1');
+
+  const revisionReport = await inspectTrackedChangesAndConflicts({
+    ledger: customLedger,
+    sourceDocxBytes: customBuffer,
+  });
+  assert.equal(revisionReport.comments.length, 1);
+  assert.equal(revisionReport.comments[0].author, 'Editör & Redaktör');
+  assert.equal(revisionReport.comments[0].text, 'Not: <kontrol> "A & B" — —');
+
+  const richInventory = await buildAcademicRichObjectInventory({
+    ledger: customLedger,
+    sourceDocxBytes: customBuffer,
+  });
+  const equation = richInventory.entries.find((entry) => entry.kind === 'equation');
+  assert.ok(equation, 'expected equation entry in rich inventory');
+  assert.equal(equation.metadata.textPreview, 'x < y & z > 0');
+
+  // Verify compiler <w:tbl> XML snippet stays well-formed when cells contain &, <, >
+  const customCompiled = await compileDocxFidelity(customBuffer);
+  const customCompiledTable = customCompiled.ir.blocks.find((block) => block.kind === 'table');
+  assert.ok(customCompiledTable && customCompiledTable.kind === 'table', 'expected compiled table block');
+  assert.equal(customCompiledTable.table.rows[0].cells[0].text, 'Sol & Sağ <1>');
+  assert.equal(customCompiledTable.table.unsupportedConstructs.length, 0);
+  assert.equal(
+    XMLValidator.validate('<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Sol &amp; Sağ &lt;1&gt;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'),
+    true,
+  );
+});
+
+test('decodeXmlEntities decodes XML 1.0 entities and numeric references in a single pass without throwing on invalid code points', () => {
+  assert.equal(
+    decodeXmlEntities('A &amp; B &lt; C &gt; D &quot;E&quot; &apos;F&apos;'),
+    'A & B < C > D "E" \'F\'',
+  );
+  assert.equal(decodeXmlEntities('&#38; &#x26; &#x1F4D6; &#9;&#xA;&#13;'), '& & 📖 \t\n\r');
+  assert.equal(decodeXmlEntities('&amp;lt;'), '&lt;');
+  assert.equal(decodeXmlEntities('&amp;#38; &amp;amp;'), '&#38; &amp;');
+  // Out-of-range, surrogate, disallowed XML 1.0 control chars, overflow, and HTML-only named entities stay unchanged
+  assert.equal(decodeXmlEntities('&#x110000;'), '&#x110000;');
+  assert.equal(decodeXmlEntities('&#xD800; &#xDFFF;'), '&#xD800; &#xDFFF;');
+  assert.equal(decodeXmlEntities('&#0; &#x0B; &#xFFFE; &#99999999;'), '&#0; &#x0B; &#xFFFE; &#99999999;');
+  assert.equal(decodeXmlEntities('&#99999999999999999999999;'), '&#99999999999999999999999;');
+  assert.equal(decodeXmlEntities('&nbsp; &mdash;'), '&nbsp; &mdash;');
+});
+
+test('parseDocxBuffer, buildDocxContentLedger, revision-policy, and rich-objects decode XML entities across prose, attributes, comments, and equations', async () => {
+  const complexBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const parsed = await parseDocxBuffer(complexBuffer, {
+    articleId: 'article-complex',
+    sourceFileId: 'docx-complex',
+    fileName: 'complex.docx',
+  });
+  const tableSeg = parsed.segments.find((segment) => segment.role === 'table')!;
+  assert.ok(tableSeg.text.includes('Linotype & Tipo'));
+  assert.ok(tableSeg.text.includes('InDesign & Ofset'));
+  assert.ok(!tableSeg.text.includes('&amp;'));
+
+  const complexLedger = await buildDocxContentLedger(complexBuffer);
+  const tableBlock = complexLedger.blocks.find((block) => block.kind === 'table')!;
+  assert.equal(tableBlock.table?.rows[1].cells[1].text, 'Linotype & Tipo');
+  assert.equal(tableBlock.table?.rows[2].cells[1].text, 'InDesign & Ofset');
+
+  // Construct synthetic DOCX with entities across <w:t>, <w:delText>, w:instr, Target, w:author, comments, and OMML equations
+  const zip = new JSZip();
+  zip.file(
+    'word/_rels/document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.test/search?a=1&amp;b=2" TargetMode="External"/>
+</Relationships>`,
+  );
+  zip.file(
+    'word/comments.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="1" w:author="Editör &amp; Redaktör" w:date="2026-01-01T00:00:00Z">
+    <w:p><w:r><w:t>Kontrol: &quot;A &amp; B&quot; &lt; &#x1F4D6; &amp;lt;</w:t></w:r></w:p>
+  </w:comment>
+</w:comments>`,
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Metin: &amp; &lt; &gt; &quot; &apos; &#38; &#x26; &#000000065; &#x00000041; &#x1F4D6; &amp;lt; &amp;#000000065;</w:t></w:r>
+      <w:del w:id="1" w:author="Ali &amp; Veli" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Eski &amp; silinen</w:delText></w:r></w:del>
+      <w:hyperlink r:id="rIdLink1"><w:r><w:t>Kaynak &amp; Bağ</w:t></w:r></w:hyperlink>
+      <w:fldSimple w:instr="REF &quot;A &amp; B&quot; &#x26;"><w:r><w:t>Alan &amp; 1</w:t></w:r></w:fldSimple>
+    </w:p>
+    <w:p>
+      <m:oMath><m:r><m:t>x &lt; y &amp; z &gt; 0</m:t></m:r></m:oMath>
+    </w:p>
+  </w:body>
+</w:document>`,
+  );
+  const entityDocx = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const entityArticle = await parseDocxBuffer(entityDocx, {
+    articleId: 'article-entities',
+    sourceFileId: 'docx-entities',
+    fileName: 'entities.docx',
+  });
+  assert.equal(
+    entityArticle.segments[0].text,
+    'Metin: & < > " \' & & A A 📖 &lt; &#000000065;Kaynak & BağAlan & 1',
+  );
+  assert.equal(entityArticle.segments[0].revisions[0].author, 'Ali & Veli');
+  assert.equal(entityArticle.segments[0].revisions[0].text, 'Eski & silinen');
+
+  const entityLedger = await buildDocxContentLedger(entityDocx);
+  assert.equal(
+    entityLedger.blocks[0].text,
+    'Metin: & < > " \' & & A A 📖 &lt; &#000000065;Kaynak & BağAlan & 1',
+  );
+  assert.equal(entityLedger.blocks[0].revisions[0].author, 'Ali & Veli');
+  assert.equal(entityLedger.blocks[0].revisions[0].text, 'Eski & silinen');
+  assert.equal(entityLedger.blocks[0].hyperlinks[0].target, 'https://example.test/search?a=1&b=2');
+  assert.equal(entityLedger.blocks[0].fieldReferences?.[0].instruction, 'REF "A & B" &');
+
+  const revisionReport = await inspectTrackedChangesAndConflicts({
+    ledger: entityLedger,
+    sourceDocxBytes: entityDocx,
+  });
+  assert.equal(revisionReport.comments.length, 1);
+  assert.equal(revisionReport.comments[0].author, 'Editör & Redaktör');
+  assert.equal(revisionReport.comments[0].text, 'Kontrol: "A & B" < 📖 &lt;');
+
+  const richInventory = await buildAcademicRichObjectInventory({
+    ledger: entityLedger,
+    sourceDocxBytes: entityDocx,
+  });
+  const equationEntry = richInventory.entries.find((entry) => entry.kind === 'equation');
+  assert.ok(equationEntry);
+  assert.equal(equationEntry.metadata.textPreview, 'x < y & z > 0');
+
+  // Invalid, surrogate, malformed, and oversized numeric references fail closed in DOCX parsing
+  for (const invalidRef of ['&#x110000;', '&#xD800;', '&#0;', '&#xZZ;', '&#99999999999999999999999;']) {
+    const badZip = new JSZip();
+    badZip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Metin ${invalidRef}</w:t></w:r></w:p></w:body>
+</w:document>`,
+    );
+    const badDocx = await badZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      () =>
+        parseDocxBuffer(badDocx, {
+          articleId: 'article-bad-numeric',
+          sourceFileId: 'docx-bad-numeric',
+          fileName: 'bad-numeric.docx',
+        }),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+    );
+    await assert.rejects(
+      () => buildDocxContentLedger(badDocx),
+      /GUVENLIK_IHLALI_XML_NUMERIC_ENTITY/,
+    );
+  }
 });
 
 test('parseDocxBuffer infers roles accurately for accented Turkish styles and uppercase English styles', async () => {
