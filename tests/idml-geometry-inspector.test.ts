@@ -110,3 +110,58 @@ test('IDML inspection leaves overflowing transformed geometry ambiguous instead 
   assert.equal(frame?.bounds, null);
   assert.equal(frame?.resolutionConfidence, 'ambiguous');
 });
+
+test('IDML inspection extracts finite Page MarginPreference attributes into marginsPt and omits when absent or invalid', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const zip = await JSZip.loadAsync(source);
+  const spreadFile = zip.file('Spreads/Spread_u300.xml');
+  assert.ok(spreadFile);
+  const original = await spreadFile.async('string');
+
+  // Inject valid MarginPreference on p24, invalid/non-finite MarginPreference on p25
+  const withMargins = original
+    .replace(
+      '<Page Self="p24" Name="24" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>',
+      '<Page Self="p24" Name="24" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"><MarginPreference Top="42" Bottom="54" Left="36" Right="48" ColumnCount="3" ColumnGutter="12"/></Page>'
+    )
+    .replace(
+      '<Page Self="p25" Name="25" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"/>',
+      '<Page Self="p25" Name="25" AppliedMaster="u_master_A" GeometricBounds="0 595.28 841.89 1190.55" ItemTransform="1 0 0 1 0 0"><MarginPreference Top="NaN" Bottom="54" Left="36" Right="48"/></Page>'
+    );
+  assert.notEqual(withMargins, original);
+  zip.file('Spreads/Spread_u300.xml', withMargins);
+
+  const report = await inspectIdmlBuffer(await zip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'margin-pref-test',
+    fileName: 'margins.idml',
+  });
+  const spread = report.spreads.find((s) => s.spreadId === 'u300');
+  assert.ok(spread);
+
+  const p24 = spread.pages.find((p) => p.pageId === 'p24');
+  assert.deepEqual(p24?.marginsPt, {
+    top: 42,
+    bottom: 54,
+    left: 36,
+    right: 48,
+    columnCount: 3,
+    columnGutter: 12,
+  });
+
+  const p25 = spread.pages.find((p) => p.pageId === 'p25');
+  assert.equal(p25?.marginsPt, undefined, 'invalid non-finite MarginPreference should omit marginsPt');
+
+  // Verify default synthetic archive without MarginPreference omits marginsPt cleanly
+  const baseline = await inspectIdmlBuffer(source, { fileId: 'no-margin-pref', fileName: 'baseline.idml' });
+  const baselineSpread = baseline.spreads.find((s) => s.spreadId === 'u300');
+  assert.ok(baselineSpread);
+  for (const page of baselineSpread.pages) {
+    assert.equal(page.marginsPt, undefined);
+  }
+
+  // Contract schema rejects negative or non-finite marginsPt while keeping optional field backward-compatible
+  const { IdmlPageMarginsPtSchema } = await import('../packages/contracts/src/index.ts');
+  assert.equal(IdmlPageMarginsPtSchema.safeParse({ top: 36, bottom: 36, left: 36, right: 36 }).success, true);
+  assert.equal(IdmlPageMarginsPtSchema.safeParse({ top: -5, bottom: 36, left: 36, right: 36 }).success, false);
+  assert.equal(IdmlPageMarginsPtSchema.safeParse({ top: 36, bottom: 36, left: 36, right: 36, columnCount: 0 }).success, false);
+});

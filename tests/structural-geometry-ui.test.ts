@@ -73,3 +73,133 @@ test('legacy geometry reports explain unavailable positioning and preserve IDs a
   assert.match(inspector, /\[5,6,70,80\]/);
   assert.match(inspector, /safe-editable/);
 });
+
+test('StructuralSpreadCanvas computes dynamic negative-X viewBox, renders real margins only when measured, and moves legends to HTML footer', () => {
+  const facingSpread = {
+    spreadId: 'spread-facing-verso',
+    filePath: 'Spreads/Spread_facing.xml',
+    spreadType: 'document-spread' as const,
+    pageCount: 2,
+    pages: [
+      {
+        pageId: 'page-verso',
+        name: '2',
+        appliedMaster: null,
+        geometricBounds: { top: 0, left: 0, bottom: 920, right: 612 },
+        rawBounds: { top: 0, left: 0, bottom: 920, right: 612 },
+        worldBounds: { top: 0, left: -612, bottom: 920, right: 0 },
+        marginsPt: { top: 36, bottom: 54, left: 40, right: 30, columnCount: 2, columnGutter: 12 },
+      },
+      {
+        pageId: 'page-recto',
+        name: '3',
+        appliedMaster: null,
+        geometricBounds: { top: 0, left: 0, bottom: 920, right: 612 },
+        rawBounds: { top: 0, left: 0, bottom: 920, right: 612 },
+        worldBounds: { top: 0, left: 0, bottom: 920, right: 612 },
+      },
+    ],
+    textFrameIds: ['tf-verso'],
+    imageFrameIds: [],
+  };
+
+  const versoFrame = {
+    ...report.textFrames[0]!,
+    frameId: 'tf-verso',
+    spreadId: 'spread-facing-verso',
+    pageId: 'page-verso',
+    worldBounds: { top: 40, left: -572, bottom: 260, right: -30 },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(StructuralSpreadCanvas, {
+      activeSpread: facingSpread,
+      spreadImages: [],
+      spreadFrames: [versoFrame],
+      selectedFrameId: 'tf-verso',
+      onSelectFrame: () => {},
+      layers: DEFAULT_GEOMETRY_LAYERS,
+      findings: [
+        {
+          findingId: 'f-verso',
+          severity: 'warning',
+          code: 'AMBIGUOUS_RESOLUTION',
+          message: 'Test finding',
+          targetId: 'tf-verso',
+          filePath: 'Spreads/Spread_facing.xml',
+        },
+      ],
+    })
+  );
+
+  // Dynamic viewBox covers negative X verso coordinates and tall 920pt page without hardcoded A4 bounds
+  const viewBoxMatch = html.match(/id="structural-spread-canvas"[^>]*viewBox="([^"]+)"/);
+  assert.ok(viewBoxMatch, 'SVG should have a viewBox attribute');
+  const [vx, vy, vw, vh] = viewBoxMatch[1]!.split(' ').map(Number);
+  assert.ok(vx < -612, `viewBox x (${vx}) must include negative verso left (-612) plus padding`);
+  assert.ok(vy < 0, `viewBox y (${vy}) must include top padding`);
+  assert.ok(vw > 1224, `viewBox width (${vw}) must span full 1224pt facing spread plus padding`);
+  assert.ok(vh > 920, `viewBox height (${vh}) must span tall 920pt spread plus padding`);
+  assert.notEqual(viewBoxMatch[1], '-20 -20 1240 940');
+
+  // Margin guide rendered ONLY for page-verso (measured marginsPt), NOT for page-recto (no marginsPt)
+  assert.match(html, /data-margin-guide="page-verso"/);
+  assert.match(html, /data-margin-guide="page-verso"[^>]*x="-572"[^>]*y="36"[^>]*width="542"[^>]*height="830"/);
+  assert.doesNotMatch(html, /data-margin-guide="page-recto"/);
+  // Zero fabricated 48pt / 60pt margin guides on page-recto (x="48" y="60")
+  assert.doesNotMatch(html, /<rect[^>]*x="48"[^>]*y="60"/);
+
+  // Zoom controls toolbar is rendered above #structural-spread-canvas
+  assert.match(html, /role="toolbar"/);
+  assert.match(html, /aria-label="Formayı uzaklaştır"/);
+  assert.match(html, /aria-label="Formaya sığdır"/);
+  assert.match(html, /aria-label="Formayı yakınlaştır"/);
+  assert.match(html, /Yakınlaştırma: 100%/);
+  assert.ok(html.indexOf('role="toolbar"') < html.indexOf('id="structural-spread-canvas"'));
+
+  // Legends and findings are rendered in the HTML footer outside </svg>, not at fixed y="828..890" inside SVG
+  const svgEndIndex = html.indexOf('</svg>');
+  const footerIndex = html.indexOf('data-testid="structural-spread-footer"');
+  assert.ok(svgEndIndex > 0 && footerIndex > svgEndIndex, 'footer must appear after </svg>');
+  const svgMarkup = html.slice(0, svgEndIndex);
+  const footerMarkup = html.slice(footerIndex);
+  assert.doesNotMatch(svgMarkup, /Coordinate evidence legend/);
+  assert.doesNotMatch(svgMarkup, /Ambiguous geometry notice/);
+  assert.match(footerMarkup, /Raw object coordinates are listed in inspector/);
+  assert.match(footerMarkup, /Ambiguous raw-object bounds remain in inspector/);
+  assert.match(footerMarkup, /Finding warning: AMBIGUOUS_RESOLUTION/);
+
+  // Interactive TextFrame <g> exposes keyboard accessibility attributes and focus styling
+  assert.match(html, /<g[^>]*tabindex="0"[^>]*role="button"[^>]*aria-pressed="true"[^>]*aria-label="TextFrame: tf-verso/);
+  assert.match(html, /focus-visible:outline-2/);
+});
+
+test('StructuralSpreadCanvas TextFrame keyboard handler activates on Enter and Space and ignores other keys', async () => {
+  const { handleStructuralFrameKeyDown } = await import('../src/components/LayoutWorkspaceView.tsx');
+  let selectedCount = 0;
+  let preventedCount = 0;
+
+  assert.equal(
+    handleStructuralFrameKeyDown(
+      { key: 'Enter', preventDefault: () => { preventedCount += 1; } },
+      () => { selectedCount += 1; }
+    ),
+    true
+  );
+  assert.equal(
+    handleStructuralFrameKeyDown(
+      { key: ' ', preventDefault: () => { preventedCount += 1; } },
+      () => { selectedCount += 1; }
+    ),
+    true
+  );
+  assert.equal(
+    handleStructuralFrameKeyDown(
+      { key: 'Escape', preventDefault: () => { preventedCount += 1; } },
+      () => { selectedCount += 1; }
+    ),
+    false
+  );
+  assert.equal(selectedCount, 2);
+  assert.equal(preventedCount, 2);
+});

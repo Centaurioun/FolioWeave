@@ -230,6 +230,17 @@ export const IdmlImageFrameRecordSchema = z.object({
 
 export type IdmlImageFrameRecord = z.infer<typeof IdmlImageFrameRecordSchema>;
 
+export const IdmlPageMarginsPtSchema = z.object({
+  top: z.number().finite().nonnegative(),
+  bottom: z.number().finite().nonnegative(),
+  left: z.number().finite().nonnegative(),
+  right: z.number().finite().nonnegative(),
+  columnCount: z.number().int().positive().optional(),
+  columnGutter: z.number().finite().nonnegative().optional(),
+});
+
+export type IdmlPageMarginsPt = z.infer<typeof IdmlPageMarginsPtSchema>;
+
 export const IdmlSpreadRecordSchema = z.object({
   spreadId: z.string().min(1),
   filePath: z.string().min(1),
@@ -252,6 +263,7 @@ export const IdmlSpreadRecordSchema = z.object({
       worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
       coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
       polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
+      marginsPt: IdmlPageMarginsPtSchema.optional(),
     })
   ),
   textFrameIds: z.array(z.string()),

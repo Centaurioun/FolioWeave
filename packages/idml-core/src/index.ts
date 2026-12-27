@@ -23,6 +23,7 @@ import {
   IdmlImageFrameRecord,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
+  IdmlPageMarginsPt,
   IdmlSpreadRecord,
   IdmlStoryRecord,
   IdmlStyleRecord,
@@ -112,8 +113,22 @@ export interface ValidatedArchiveSession {
   readonly duplicateSpreadPageIds: ReadonlySet<string>;
 }
 
-export { buildIdmlSpreadPreview } from './structural-preview.ts';
-export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export {
+  buildIdmlSpreadPreview,
+  computeSpreadWorldEnvelope,
+  computeZoomedViewBox,
+  formatSvgViewBox,
+  SPREAD_CANVAS_MAX_ZOOM,
+  SPREAD_CANVAS_MIN_ZOOM,
+  SPREAD_CANVAS_ZOOM_STEP,
+} from './structural-preview.ts';
+export type {
+  IdmlStructuralPreviewItem,
+  IdmlStructuralSpreadPreview,
+  SpreadBoundsBox,
+  SpreadWorldEnvelope,
+  SvgViewBoxRect,
+} from './structural-preview.ts';
 export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -565,19 +580,52 @@ export async function inspectIdmlArchiveSession(
         return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
-    const pages = pageNodes.map((p: any, idx: number) => ({
-      pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
-      name: String(p['@_Name'] || `${idx + 1}`),
-      appliedMaster:
-        p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      // Preserve the established raw IDML attribute semantics. World coordinates
-      // are exposed separately for the structural preview and geometry consumers.
-      geometricBounds: pageGeometries[idx]!.rawBounds,
-      rawBounds: pageGeometries[idx]!.rawBounds,
-      worldBounds: pageGeometries[idx]!.worldBounds,
-      coordinateFrame: 'raw-object' as const,
-      polygon: pageGeometries[idx]!.polygon,
-    }));
+    const parseFiniteNonNegativeAttr = (raw: unknown): number | undefined => {
+      if (raw === undefined || raw === null || typeof raw === 'boolean') return undefined;
+      if (typeof raw === 'string' && raw.trim() === '') return undefined;
+      const num = Number(raw);
+      return Number.isFinite(num) && num >= 0 ? num : undefined;
+    };
+    const parsePageMarginPreference = (pageNode: any): IdmlPageMarginsPt | undefined => {
+      const mp = Array.isArray(pageNode?.MarginPreference)
+        ? pageNode.MarginPreference[0]
+        : pageNode?.MarginPreference;
+      if (!mp || typeof mp !== 'object') return undefined;
+      const top = parseFiniteNonNegativeAttr(mp['@_Top']);
+      const bottom = parseFiniteNonNegativeAttr(mp['@_Bottom']);
+      const left = parseFiniteNonNegativeAttr(mp['@_Left']);
+      const right = parseFiniteNonNegativeAttr(mp['@_Right']);
+      if (top === undefined || bottom === undefined || left === undefined || right === undefined) {
+        return undefined;
+      }
+      const margins: IdmlPageMarginsPt = { top, bottom, left, right };
+      const columnCountRaw = parseFiniteNonNegativeAttr(mp['@_ColumnCount']);
+      if (columnCountRaw !== undefined && Number.isInteger(columnCountRaw) && columnCountRaw > 0) {
+        margins.columnCount = columnCountRaw;
+      }
+      const columnGutter = parseFiniteNonNegativeAttr(mp['@_ColumnGutter']);
+      if (columnGutter !== undefined) {
+        margins.columnGutter = columnGutter;
+      }
+      return margins;
+    };
+    const pages = pageNodes.map((p: any, idx: number) => {
+      const marginsPt = parsePageMarginPreference(p);
+      return {
+        pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
+        name: String(p['@_Name'] || `${idx + 1}`),
+        appliedMaster:
+          p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
+        // Preserve the established raw IDML attribute semantics. World coordinates
+        // are exposed separately for the structural preview and geometry consumers.
+        geometricBounds: pageGeometries[idx]!.rawBounds,
+        rawBounds: pageGeometries[idx]!.rawBounds,
+        worldBounds: pageGeometries[idx]!.worldBounds,
+        coordinateFrame: 'raw-object' as const,
+        polygon: pageGeometries[idx]!.polygon,
+        ...(marginsPt ? { marginsPt } : {}),
+      };
+    });
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
     const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
