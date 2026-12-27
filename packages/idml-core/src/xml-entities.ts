@@ -49,3 +49,14 @@ export function decodeXmlEntities(value: string): string {
     return match;
   });
 }
+
+export function decodeXmlPropertyText(prop: unknown, allowNumber = false): string | null {
+  const raw =
+    typeof prop === 'string' || (allowNumber && typeof prop === 'number')
+      ? String(prop)
+      : prop && typeof prop === 'object' && '#text' in prop && (prop as Record<string, unknown>)['#text']
+      ? String((prop as Record<string, unknown>)['#text'])
+      : null;
+  return raw !== null ? decodeXmlEntities(raw) : null;
+}
+

@@ -42,7 +42,7 @@ import {
   type TransformResolution,
 } from './geometry.ts';
 import { analyzeStoryXml } from './composer/index.ts';
-import { decodeXmlEntities } from './xml-entities.ts';
+import { decodeXmlEntities, decodeXmlPropertyText } from './xml-entities.ts';
 import {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
@@ -464,18 +464,11 @@ export async function inspectIdmlArchiveSession(
 
   const idmlVersion = typeof docNode['@_DOMVersion'] === 'string' ? docNode['@_DOMVersion'] : null;
 
-  const declaredStoryRefs = toArray(docNode['idPkg:Story'])
-    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
-    .filter(Boolean);
-  const declaredSpreadRefs = toArray(docNode['idPkg:Spread'])
-    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
-    .filter(Boolean);
-  const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread'])
-    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
-    .filter(Boolean);
-  const declaredLayerRefs = toArray(docNode['idPkg:Layer'])
-    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
-    .filter(Boolean);
+  const decodeSrc = (n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : '');
+  const declaredStoryRefs = toArray(docNode['idPkg:Story']).map(decodeSrc).filter(Boolean);
+  const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map(decodeSrc).filter(Boolean);
+  const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map(decodeSrc).filter(Boolean);
+  const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map(decodeSrc).filter(Boolean);
   const layerVisibility = new Map<string, boolean>();
   for (const layer of toArray(docNode.Layer)) {
     const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
@@ -1145,31 +1138,10 @@ export async function inspectIdmlArchiveSession(
         for (const s of direct) {
           const styleId = decodeXmlEntities(String(s['@_Self'] || ''));
           if (!styleId) continue;
-          const fontProp = s.Properties?.AppliedFont;
-          const rawFontFamily =
-            typeof fontProp === 'string'
-              ? fontProp
-              : fontProp?.['#text']
-              ? String(fontProp['#text'])
-              : null;
-          const fontFamily = rawFontFamily !== null ? decodeXmlEntities(rawFontFamily) : null;
+          const fontFamily = decodeXmlPropertyText(s.Properties?.AppliedFont);
           const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
-          const leadingProp = s.Properties?.Leading;
-          const rawLeading =
-            typeof leadingProp === 'string' || typeof leadingProp === 'number'
-              ? String(leadingProp)
-              : leadingProp?.['#text']
-              ? String(leadingProp['#text'])
-              : null;
-          const leading = rawLeading !== null ? decodeXmlEntities(rawLeading) : null;
-          const basedOnProp = s.Properties?.BasedOn;
-          const rawBasedOn =
-            typeof basedOnProp === 'string'
-              ? basedOnProp
-              : basedOnProp?.['#text']
-              ? String(basedOnProp['#text'])
-              : null;
-          const basedOn = rawBasedOn !== null ? decodeXmlEntities(rawBasedOn) : null;
+          const leading = decodeXmlPropertyText(s.Properties?.Leading, true);
+          const basedOn = decodeXmlPropertyText(s.Properties?.BasedOn);
 
           styles.push({
             styleId,
