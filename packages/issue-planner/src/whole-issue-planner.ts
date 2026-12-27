@@ -22,6 +22,7 @@ import type { DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 import { classifyArticleStructure } from './article-classification.ts';
 import {
   computePlacementSchedule,
+  type ExistingArticleBinding,
   validateAndOptimizeIssueBudget,
 } from './budget-optimizer.ts';
 import {
@@ -92,6 +93,7 @@ export interface WholeIssuePlanningInput {
   /** Explicit persisted membership. When present, every input article must map to one exact section ID. */
   sectionIdByArticleId?: ReadonlyMap<string, string>;
   lockedArticles?: readonly LockedArticleConstraint[];
+  existingBindingsByArticleId?: ReadonlyMap<string, ExistingArticleBinding>;
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
   knownArchetypeIds?: ReadonlySet<string>;
@@ -541,18 +543,40 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
 
   const planItems: IssuePlanArticleItem[] = primarySchedule.scheduledPlacements.map((p) => {
     const lock = lockedArticleById.get(p.articleId);
+    const existing = input.existingBindingsByArticleId?.get(p.articleId);
+    const targetIssueFileId =
+      lock?.targetIssueFileId !== undefined
+        ? lock.targetIssueFileId
+        : existing?.targetIssueFileId;
+    const targetStoryId =
+      lock?.targetStoryId !== undefined
+        ? lock.targetStoryId
+        : existing?.targetStoryId;
+    const bindingStatus =
+      existing?.targetStoryId && existing.bindingStatus && existing.bindingStatus !== 'unassigned'
+        ? existing.bindingStatus
+        : existing?.bindingStatus === 'confirmed'
+        ? 'confirmed'
+        : p.bindingStatus !== 'unassigned'
+        ? p.bindingStatus
+        : (existing?.bindingStatus ?? p.bindingStatus);
+    const notes =
+      existing?.notes !== undefined && existing.notes.trim().length > 0
+        ? existing.notes
+        : p.notes;
+
     return {
       articleId: p.articleId,
       position: p.position,
       sectionLabel: p.sectionLabel,
       archetypeCandidates: p.archetypeCandidates,
       estimatedPages: p.estimatedPages,
-      ...(lock?.targetIssueFileId !== undefined ? { targetIssueFileId: lock.targetIssueFileId } : {}),
-      ...(lock?.targetStoryId !== undefined ? { targetStoryId: lock.targetStoryId } : {}),
-      bindingStatus: p.bindingStatus,
+      ...(targetIssueFileId !== undefined ? { targetIssueFileId } : {}),
+      ...(targetStoryId !== undefined ? { targetStoryId } : {}),
+      bindingStatus,
       locked: p.locked,
       reviewRequired: p.reviewRequired,
-      notes: p.notes,
+      notes,
       ...(input.sectionIdByArticleId?.has(p.articleId) ? { sectionId: p.sectionId } : {}),
     };
   });
@@ -582,6 +606,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     sectionConstraints,
     sectionConstraintsUseStableIds: Boolean(input.sectionIdByArticleId),
     lockedArticles,
+    existingBindingsByArticleId: input.existingBindingsByArticleId,
     knownArticleIds: input.knownArticleIds,
     requireAllKnownArticles: input.requireAllKnownArticles,
     knownArchetypeIds: input.knownArchetypeIds,

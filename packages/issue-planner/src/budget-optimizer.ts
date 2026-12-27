@@ -19,12 +19,20 @@ import type { DesignDnaProvider } from './design-dna-adapter.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { assertOfflinePageFitHonesty } from './page-fit.ts';
 
+export interface ExistingArticleBinding {
+  targetIssueFileId?: string | null;
+  targetStoryId?: string | null;
+  bindingStatus?: IssuePlanArticleItem['bindingStatus'];
+  notes?: string;
+}
+
 export interface BudgetOptimizationInput {
   plan: VersionedIssuePlan;
   placements: readonly PlannedArticlePlacement[];
   sectionConstraints?: readonly IssueSectionConstraint[];
   sectionConstraintsUseStableIds?: boolean;
   lockedArticles?: readonly LockedArticleConstraint[];
+  existingBindingsByArticleId?: ReadonlyMap<string, ExistingArticleBinding>;
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
   knownArchetypeIds?: ReadonlySet<string>;
@@ -682,23 +690,64 @@ export function validateAndOptimizeIssueBudget(
   const persistedSectionIds = new Map(input.plan.articles
     .filter((item) => item.sectionId !== undefined)
     .map((item) => [item.articleId, item.sectionId!] as const));
-  const compactPlan: VersionedIssuePlan = {
-    ...input.plan,
-    planId: `${input.plan.planId}-alt-compact`,
-    status: 'proposed',
-    nativeLayoutVerified: false,
-    articles: compactSchedule.scheduledPlacements.map((p) => ({
+  const existingPlanArticleById = new Map(
+    input.plan.articles.map((item) => [item.articleId, item] as const)
+  );
+  const lockedArticleById = new Map(
+    lockedArticles.map((lock) => [lock.articleId, lock] as const)
+  );
+
+  const buildCandidateArticleItem = (
+    p: PlannedArticlePlacement,
+    reviewRequiredOverride?: boolean
+  ): IssuePlanArticleItem => {
+    const sourceItem = existingPlanArticleById.get(p.articleId);
+    const existingBinding = input.existingBindingsByArticleId?.get(p.articleId);
+    const lock = lockedArticleById.get(p.articleId);
+
+    const targetIssueFileId =
+      lock?.targetIssueFileId !== undefined
+        ? lock.targetIssueFileId
+        : sourceItem?.targetIssueFileId !== undefined
+        ? sourceItem.targetIssueFileId
+        : existingBinding?.targetIssueFileId;
+    const targetStoryId =
+      lock?.targetStoryId !== undefined
+        ? lock.targetStoryId
+        : sourceItem?.targetStoryId !== undefined
+        ? sourceItem.targetStoryId
+        : existingBinding?.targetStoryId;
+    const bindingStatus =
+      sourceItem?.bindingStatus ?? existingBinding?.bindingStatus ?? p.bindingStatus;
+    const notes =
+      existingBinding?.notes !== undefined && existingBinding.notes.trim().length > 0
+        ? existingBinding.notes
+        : sourceItem?.notes !== undefined && sourceItem.notes.trim().length > 0
+        ? sourceItem.notes
+        : p.notes;
+
+    return {
       articleId: p.articleId,
       position: p.position,
       sectionLabel: p.sectionLabel,
       ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
       archetypeCandidates: p.archetypeCandidates,
       estimatedPages: p.estimatedPages,
-      bindingStatus: p.bindingStatus,
+      ...(targetIssueFileId !== undefined ? { targetIssueFileId } : {}),
+      ...(targetStoryId !== undefined ? { targetStoryId } : {}),
+      bindingStatus,
       locked: p.locked,
-      reviewRequired: p.reviewRequired,
-      notes: p.notes,
-    })),
+      reviewRequired: reviewRequiredOverride ?? p.reviewRequired,
+      notes,
+    };
+  };
+
+  const compactPlan: VersionedIssuePlan = {
+    ...input.plan,
+    planId: `${input.plan.planId}-alt-compact`,
+    status: 'proposed',
+    nativeLayoutVerified: false,
+    articles: compactSchedule.scheduledPlacements.map((p) => buildCandidateArticleItem(p)),
   };
   const compactResolved: ConstraintViolationCode[] = [];
   if (
@@ -777,18 +826,7 @@ export function validateAndOptimizeIssueBudget(
         planId: `${input.plan.planId}-alt-defer-overflow`,
         status: 'proposed',
         nativeLayoutVerified: false,
-        articles: deferSchedule.scheduledPlacements.map((p) => ({
-          articleId: p.articleId,
-          position: p.position,
-          sectionLabel: p.sectionLabel,
-          ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
-          archetypeCandidates: p.archetypeCandidates,
-          estimatedPages: p.estimatedPages,
-          bindingStatus: p.bindingStatus,
-          locked: p.locked,
-          reviewRequired: true,
-          notes: p.notes,
-        })),
+        articles: deferSchedule.scheduledPlacements.map((p) => buildCandidateArticleItem(p, true)),
       };
       const resolvedByDefer: ConstraintViolationCode[] = [];
       if (deferSchedule.totalMinPages <= input.plan.targetPageBudget) {

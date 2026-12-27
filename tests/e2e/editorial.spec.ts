@@ -1799,3 +1799,130 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('OptimizationPreviewPanel compares candidates side by side, preserves unlocked IDML bindings on stage, supports single-step undo, and persists via explicit versioned save', async ({ page }) => {
+  const projectName = `[Planner Candidate Diff E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+
+  // Upload an IDML file with an active story and a second DOCX article
+  await openSection(page, /Kontrol Merkezi/);
+  const idmlChooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const idmlChooser = await idmlChooserPromise;
+  await idmlChooser.setFiles({
+    name: 'candidate-diff-layout.idml',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticIdmlBuffer('threaded-story'),
+  });
+  await expect(page.getByRole('status')).toContainText('candidate-diff-layout.idml');
+
+  const docxChooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const docxChooser = await docxChooserPromise;
+  await docxChooser.setFiles({
+    name: 'candidate-diff-second.docx',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticDocxBuffer('simple-article'),
+  });
+  await expect(page.getByRole('status')).toContainText('candidate-diff-second.docx');
+
+  await openSection(page, /Sayı Planlayıcı/);
+
+  // Add both articles to the draft plan
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+
+  // Bind unlocked article 1 to an active IDML story and make an unsaved manual draft edit (issue title)
+  const storySelect1 = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
+  const activeOptionValue = await storySelect1
+    .locator('option')
+    .evaluateAll((opts) => {
+      const match = opts.find((opt) => (opt.textContent ?? '').includes('Aktif · Güvenli'));
+      return match ? (match as HTMLOptionElement).value : '';
+    });
+  expect(activeOptionValue).toBeTruthy();
+  await storySelect1.selectOption(activeOptionValue);
+  await expect(storySelect1).toHaveValue(activeOptionValue);
+
+  const issueTitleInput = page.locator('input[type="text"]').first();
+  await issueTitleInput.fill('Özel Editör Taslağı');
+
+  // Track PATCH calls to assert staging never auto-saves
+  let patchCalls = 0;
+  page.on('request', (req) => {
+    if (req.url().includes('/api/issue-plans/') && req.method() === 'PATCH') {
+      patchCalls += 1;
+    }
+  });
+
+  // Trigger dry-run preview
+  const previewResponse = page.waitForResponse(
+    (res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewResponse).status()).toBe(200);
+
+  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('readOnlyPreview: true');
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+  await expect(previewRegion).toContainText('humanApprovalRequired: true');
+
+  // Verify candidate cards, section summary table, and side-by-side diff table
+  await expect(previewRegion.getByTestId('candidate-card-primary-balanced')).toBeVisible();
+  const compactCard = previewRegion.getByTestId('candidate-card-compact-minimum-pages');
+  await expect(compactCard).toBeVisible();
+  await compactCard.click();
+  await expect(compactCard).toHaveAttribute('aria-pressed', 'true');
+
+  const sectionSummaryTable = previewRegion.getByRole('table', { name: 'Seçili aday bölüm özeti' });
+  await expect(sectionSummaryTable).toBeVisible();
+  const diffTable = previewRegion.getByRole('table', { name: 'Taslak ve aday karşılaştırma tablosu' });
+  await expect(diffTable).toBeVisible();
+  await expect(diffTable).toContainText('IDML bağ korundu');
+
+  // Stage compact-minimum-pages into local draft (must NOT call PATCH)
+  await previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' }).click();
+  expect(patchCalls).toBe(0);
+
+  // Verify staged banner disclosures and unlocked IDML story binding preservation
+  await expect(page.getByRole('status').filter({ hasText: 'Aday plan taslağa aktarıldı (henüz kaydedilmedi)' })).toBeVisible();
+  await expect(page.getByLabel('Hedef IDML öykü bağlantısı sıra 1')).toHaveValue(activeOptionValue);
+
+  // Undo only the staging step and verify prior unsaved edits (title + story binding) remain intact
+  await page.getByRole('button', { name: 'Önizleme Aktarımını Geri Al' }).first().click();
+  await expect(page.getByRole('status').filter({ hasText: 'Aday plan taslağa aktarıldı (henüz kaydedilmedi)' })).toHaveCount(0);
+  await expect(issueTitleInput).toHaveValue('Özel Editör Taslağı');
+  await expect(page.getByLabel('Hedef IDML öykü bağlantısı sıra 1')).toHaveValue(activeOptionValue);
+
+  // Verify draft divergence blocks staging until preview is re-run
+  const budgetInput = page.locator('input[type="number"]').first();
+  await budgetInput.fill('32');
+  await expect(previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' })).toBeDisabled();
+  await expect(previewRegion).toContainText('Taslak önizleme alındıktan sonra değişti');
+
+  // Re-run preview, re-stage compact-minimum-pages, and explicitly save with optimistic version check
+  const previewAgain = page.waitForResponse(
+    (res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewAgain).status()).toBe(200);
+  await previewRegion.getByTestId('candidate-card-compact-minimum-pages').click();
+  await previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' }).click();
+  expect(patchCalls).toBe(0);
+
+  const saveResponse = page.waitForResponse(
+    (res) => res.url().includes('/api/issue-plans/') && res.request().method() === 'PATCH'
+  );
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  const savedRes = await saveResponse;
+  expect(savedRes.status()).toBe(200);
+  const savedBody = await savedRes.json();
+  expect(savedBody.plan.version).toBe(2);
+  expect(savedBody.plan.issueTitle).toBe('Özel Editör Taslağı');
+  expect(savedBody.plan.articles[0].targetIssueFileId).toBe(activeOptionValue.split('::')[0]);
+  expect(savedBody.plan.articles[0].targetStoryId).toBe(activeOptionValue.split('::')[1]);
+  await expect(page.getByRole('status').filter({ hasText: 'v2 olarak kaydedildi' })).toBeVisible();
+});
+
+
