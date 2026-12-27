@@ -8,6 +8,9 @@ import {
   OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT,
   HumanEditorialReviewRecordSchema,
   verifyHumanEditorialReviewRecord,
+  PrintVisualPreflightReportSchema,
+  OfflineProofBundleSchema,
+  computeCanonicalJsonSha256,
 } from '../packages/renderer-contracts/src/index.ts';
 import {
   buildStructuralQcLintSummary,
@@ -392,4 +395,436 @@ test('buildProductionOfflineProofBundle wraps IssueProductionOutput into a verif
   assert.equal(verification.proofKind, 'approximate-structural-idml');
   assert.equal(verification.nativeLayoutVerified, false);
   assert.equal(verification.preflightStatus, 'NOT_TESTED');
+});
+
+// ---------------------------------------------------------------------------
+// Hardening tests: preflight gating, schema invariants, review binding, trust
+// ---------------------------------------------------------------------------
+
+function buildPassingPreflight() {
+  return evaluatePrintVisualPreflight({
+    assertedPrintReady: true,
+    nativePdfBinaryAvailable: true,
+    nativeFontBinariesAvailable: true,
+    bleedMm: { top: 3, right: 3, bottom: 3, left: 3 },
+    requiredBleedMm: 3,
+    colorSpace: 'CMYK',
+    iccProfileVerified: true,
+    outputIntentProfile: 'FOGRA39',
+    pdfUaTagged: true,
+    altTextComplete: true,
+    missingAltTextCount: 0,
+    fonts: [
+      { fontName: 'OpenEditorial', embedded: true, subset: true, fsType: 0x0008, eulaVerified: true },
+    ],
+    effectiveImageDpiMin: 300,
+    requiredImageDpiMin: 300,
+  });
+}
+
+function buildValidNativeBundleFixture() {
+  const { source, derivative, report } = sampleArtifacts();
+  const preflight = buildPassingPreflight();
+  const humanReview = HumanEditorialReviewRecordSchema.parse({
+    schemaVersion: '1.0.0',
+    reviewId: 'rev-native-1',
+    projectId: 'proj-native',
+    artifactId: 'native-pdf',
+    artifactSha256: sha(derivative),
+    proofKind: 'native-app-verified',
+    decision: 'approved',
+    reviewerId: 'editor-native',
+    reviewedAt: NOW_ISO,
+  });
+
+  const bundle = buildOfflineProofBundle({
+    bundleId: 'bundle-native-001',
+    createdAt: NOW_ISO,
+    projectId: 'proj-native',
+    proofKind: 'native-app-verified',
+    rendererId: 'adobe-indesign-uxp-bridge',
+    rendererKind: 'native-indesign',
+    nativeLayoutVerified: true,
+    artifacts: [
+      { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+      { role: 'derivative', path: 'derivatives/press.pdf', mediaType: 'application/pdf', bytes: derivative },
+      { role: 'report', path: 'reports/preflight.json', mediaType: 'application/json', bytes: report },
+    ],
+    preflight,
+    humanReview,
+  });
+
+  const actualMap = new Map<string, Buffer>([
+    ['sources/layout.idml', source],
+    ['derivatives/press.pdf', derivative],
+    ['reports/preflight.json', report],
+  ]);
+
+  return { bundle, actualMap, source, derivative, report, preflight, humanReview };
+}
+
+test('evaluatePrintVisualPreflight never emits PASS for bleed or effective-image-resolution when nativePdfBinaryAvailable is false', () => {
+  const unasserted = evaluatePrintVisualPreflight({
+    assertedPrintReady: false,
+    nativePdfBinaryAvailable: false,
+    nativeFontBinariesAvailable: false,
+    bleedMm: { top: 5, right: 5, bottom: 5, left: 5 },
+    requiredBleedMm: 3,
+    effectiveImageDpiMin: 600,
+    requiredImageDpiMin: 300,
+  });
+  const unassertedById = new Map(unasserted.checks.map((c) => [c.checkId, c]));
+  assert.equal(unassertedById.get('bleed')?.status, 'NOT_TESTED');
+  assert.equal(unassertedById.get('bleed')?.blocking, false);
+  assert.equal(unassertedById.get('effective-image-resolution')?.status, 'NOT_TESTED');
+  assert.equal(unassertedById.get('effective-image-resolution')?.blocking, false);
+  assert.equal(unasserted.overallStatus, 'NOT_TESTED');
+  assert.equal(unasserted.printReady, false);
+
+  const asserted = evaluatePrintVisualPreflight({
+    assertedPrintReady: true,
+    nativePdfBinaryAvailable: false,
+    nativeFontBinariesAvailable: false,
+    bleedMm: { top: 5, right: 5, bottom: 5, left: 5 },
+    requiredBleedMm: 3,
+    effectiveImageDpiMin: 600,
+    requiredImageDpiMin: 300,
+  });
+  const assertedById = new Map(asserted.checks.map((c) => [c.checkId, c]));
+  assert.equal(assertedById.get('bleed')?.status, 'FAIL');
+  assert.equal(assertedById.get('bleed')?.blocking, true);
+  assert.equal(assertedById.get('effective-image-resolution')?.status, 'FAIL');
+  assert.equal(assertedById.get('effective-image-resolution')?.blocking, true);
+  assert.equal(asserted.overallStatus, 'FAIL');
+  assert.equal(asserted.printReady, false);
+});
+
+test('PrintVisualPreflightReportSchema rejects contradictory PASS/printReady reports and mismatched check summaries', () => {
+  const validPass = buildPassingPreflight();
+
+  // 1. nativePdfBinaryAvailable=false with overallStatus PASS / printReady true
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      nativePdfBinaryAvailable: false,
+    }).success,
+    false,
+  );
+
+  // 2. nativeFontBinariesAvailable=false with overallStatus PASS / printReady true
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      nativeFontBinariesAvailable: false,
+    }).success,
+    false,
+  );
+
+  // 3. overallStatus PASS with non-empty blockingFailures
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      blockingFailures: ['bleed'],
+    }).success,
+    false,
+  );
+
+  // 4. overallStatus PASS with non-empty notTestedChecks
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      notTestedChecks: ['bleed'],
+    }).success,
+    false,
+  );
+
+  // 5. overallStatus PASS when a check is FAIL or NOT_TESTED or blocking=true
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: validPass.checks.map((c) =>
+        c.checkId === 'bleed' ? { ...c, status: 'FAIL' as const, blocking: true } : c,
+      ),
+    }).success,
+    false,
+  );
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: validPass.checks.map((c) =>
+        c.checkId === 'bleed' ? { ...c, status: 'NOT_TESTED' as const, blocking: false } : c,
+      ),
+    }).success,
+    false,
+  );
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: validPass.checks.map((c) =>
+        c.checkId === 'bleed' ? { ...c, blocking: true } : c,
+      ),
+    }).success,
+    false,
+  );
+
+  // 6. printReady=true while overallStatus=NOT_TESTED
+  const honestNotTested = evaluatePrintVisualPreflight({ assertedPrintReady: false });
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...honestNotTested,
+      printReady: true,
+    }).success,
+    false,
+  );
+
+  // 7. overallStatus PASS missing one of the 6 canonical check IDs
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: validPass.checks.filter((c) => c.checkId !== 'bleed'),
+    }).success,
+    false,
+  );
+
+  // 8. Duplicate check IDs
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: [...validPass.checks, validPass.checks[0]],
+    }).success,
+    false,
+  );
+
+  // 9. Mismatched notTestedChecks vs checks
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...honestNotTested,
+      notTestedChecks: ['bleed'],
+    }).success,
+    false,
+  );
+});
+
+test('verifyHumanEditorialReviewRecord rejects mismatched proofKind expectation', () => {
+  const artifactSha = sha('reviewed-artifact');
+  const record = HumanEditorialReviewRecordSchema.parse({
+    schemaVersion: '1.0.0',
+    reviewId: 'rev-pk',
+    projectId: 'proj-1',
+    artifactId: 'art-1',
+    artifactSha256: artifactSha,
+    proofKind: 'approximate-structural-idml',
+    decision: 'approved',
+    reviewerId: 'editor-1',
+    reviewedAt: NOW_ISO,
+  });
+
+  const mismatch = verifyHumanEditorialReviewRecord(record, {
+    projectId: 'proj-1',
+    artifactId: 'art-1',
+    artifactSha256: artifactSha,
+    proofKind: 'native-app-verified',
+  });
+  assert.equal(mismatch.valid, false);
+  assert.equal(mismatch.approved, false);
+  assert.match(mismatch.blockers.join(' '), /proofKind/);
+
+  const match = verifyHumanEditorialReviewRecord(record, {
+    projectId: 'proj-1',
+    artifactId: 'art-1',
+    artifactSha256: artifactSha,
+    proofKind: 'approximate-structural-idml',
+  });
+  assert.equal(match.valid, true);
+  assert.equal(match.approved, true);
+});
+
+test('OfflineProofBundleSchema rejects mismatched humanReview.proofKind and non-derivative review bindings', () => {
+  const { bundle, source, report } = buildValidNativeBundleFixture();
+
+  // Mismatched humanReview.proofKind on native-app-verified bundle
+  const mismatchedProofKind = {
+    ...bundle,
+    humanReview: {
+      ...bundle.humanReview!,
+      proofKind: 'approximate-structural-idml' as const,
+    },
+  };
+  assert.equal(OfflineProofBundleSchema.safeParse(mismatchedProofKind).success, false);
+
+  // Review bound to source artifact on native-app-verified bundle
+  const boundToSource = {
+    ...bundle,
+    humanReview: {
+      ...bundle.humanReview!,
+      artifactSha256: sha(source),
+    },
+  };
+  assert.equal(OfflineProofBundleSchema.safeParse(boundToSource).success, false);
+
+  // Review bound to report artifact on native-app-verified bundle
+  const boundToReport = {
+    ...bundle,
+    humanReview: {
+      ...bundle.humanReview!,
+      artifactSha256: sha(report),
+    },
+  };
+  assert.equal(OfflineProofBundleSchema.safeParse(boundToReport).success, false);
+
+  // Review bound to source artifact on approximate-structural-idml bundle
+  const structuralPreflight = evaluatePrintVisualPreflight({ assertedPrintReady: false });
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'structural-bad-review',
+        createdAt: NOW_ISO,
+        projectId: 'proj-1',
+        proofKind: 'approximate-structural-idml',
+        rendererId: 'dry-run-structural-validator',
+        rendererKind: 'structural',
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+          { role: 'report', path: 'reports/qc.json', mediaType: 'application/json', bytes: report },
+        ],
+        preflight: structuralPreflight,
+        humanReview: HumanEditorialReviewRecordSchema.parse({
+          schemaVersion: '1.0.0',
+          reviewId: 'rev-src',
+          projectId: 'proj-1',
+          artifactId: 'source-idml',
+          artifactSha256: sha(source),
+          proofKind: 'approximate-structural-idml',
+          decision: 'approved',
+          reviewerId: 'editor-1',
+          reviewedAt: NOW_ISO,
+        }),
+      }),
+    /declared \\?"derivative\\?" artifact/,
+  );
+
+  // source-proof-pdf requires role='source' for humanReview
+  const sourcePdfBytes = Buffer.from('%PDF-1.7 source proof');
+  const sourceProofBundle = buildOfflineProofBundle({
+    bundleId: 'source-pdf-ok',
+    createdAt: NOW_ISO,
+    projectId: 'proj-src-pdf',
+    proofKind: 'source-proof-pdf',
+    rendererId: 'user-source-pdf',
+    rendererKind: 'source-pdf',
+    artifacts: [
+      { role: 'source', path: 'sources/proof.pdf', mediaType: 'application/pdf', bytes: sourcePdfBytes },
+      { role: 'report', path: 'reports/qc.json', mediaType: 'application/json', bytes: report },
+    ],
+    preflight: structuralPreflight,
+    humanReview: HumanEditorialReviewRecordSchema.parse({
+      schemaVersion: '1.0.0',
+      reviewId: 'rev-src-pdf',
+      projectId: 'proj-src-pdf',
+      artifactId: 'src-pdf',
+      artifactSha256: sha(sourcePdfBytes),
+      proofKind: 'source-proof-pdf',
+      decision: 'approved',
+      reviewerId: 'editor-1',
+      reviewedAt: NOW_ISO,
+    }),
+  });
+  const sourceProofVerification = verifyOfflineProofBundle(sourceProofBundle, {
+    'sources/proof.pdf': sourcePdfBytes,
+    'reports/qc.json': report,
+  });
+  assert.equal(sourceProofVerification.valid, true);
+  assert.equal(sourceProofVerification.nativeLayoutVerified, false);
+  assert.equal(sourceProofVerification.humanReviewApproved, true);
+});
+
+test('verifyOfflineProofBundle fails closed on forged native-app-verified bundles without external trust callback and succeeds only when trust passes', () => {
+  const { bundle, actualMap, source, report } = buildValidNativeBundleFixture();
+
+  // Recompute digest explicitly as a forging caller would
+  const { bundleDigestSha256: _origDigest, ...core } = bundle;
+  const forgedWithValidDigest = {
+    ...core,
+    bundleDigestSha256: computeCanonicalJsonSha256(core),
+  };
+
+  // 1. Missing trust callback -> fail-closed
+  const noCallback = verifyOfflineProofBundle(forgedWithValidDigest, actualMap);
+  assert.equal(noCallback.valid, false);
+  assert.equal(noCallback.nativeLayoutVerified, false);
+  assert.ok(noCallback.blockers.length > 0);
+  assert.match(noCallback.blockers.join(' '), /external trust verifier/i);
+
+  // 2. Trust callback returns false -> fail-closed
+  const rejected = verifyOfflineProofBundle(forgedWithValidDigest, actualMap, {
+    verifyNativeBundleTrust: () => false,
+  });
+  assert.equal(rejected.valid, false);
+  assert.equal(rejected.nativeLayoutVerified, false);
+  assert.match(rejected.blockers.join(' '), /rejected/i);
+
+  // 3. Trust callback throws -> fail-closed
+  const threw = verifyOfflineProofBundle(forgedWithValidDigest, actualMap, {
+    verifyNativeBundleTrust: () => {
+      throw new Error('HSM unavailable');
+    },
+  });
+  assert.equal(threw.valid, false);
+  assert.equal(threw.nativeLayoutVerified, false);
+  assert.match(threw.blockers.join(' '), /threw an exception/i);
+
+  // 4. Trust callback returns true -> verified
+  let receivedBundleId = '';
+  let receivedArtifactCount = 0;
+  const verified = verifyOfflineProofBundle(forgedWithValidDigest, actualMap, {
+    verifyNativeBundleTrust: (b, artifacts) => {
+      receivedBundleId = b.bundleId;
+      receivedArtifactCount = artifacts.size;
+      return true;
+    },
+  });
+  assert.equal(verified.valid, true);
+  assert.equal(verified.nativeLayoutVerified, true);
+  assert.equal(verified.humanReviewApproved, true);
+  assert.equal(verified.preflightStatus, 'PASS');
+  assert.equal(verified.blockers.length, 0);
+  assert.equal(receivedBundleId, bundle.bundleId);
+  assert.equal(receivedArtifactCount, 3);
+
+  // 5. Even with passing trust callback, tampered derivative bytes invalidate both bundle and review
+  const tamperedDerivative = verifyOfflineProofBundle(
+    forgedWithValidDigest,
+    {
+      'sources/layout.idml': source,
+      'derivatives/press.pdf': Buffer.from('TAMPERED-NATIVE-PDF'),
+      'reports/preflight.json': report,
+    },
+    { verifyNativeBundleTrust: () => true },
+  );
+  assert.equal(tamperedDerivative.valid, false);
+  assert.equal(tamperedDerivative.nativeLayoutVerified, false);
+  assert.equal(tamperedDerivative.humanReviewApproved, false);
+
+  // 6. proofKind='native-app-verified' with nativeLayoutVerified=false still requires trust callback
+  const unverifiedNativeFlagBundle = buildOfflineProofBundle({
+    bundleId: 'bundle-native-unverified-flag',
+    createdAt: NOW_ISO,
+    projectId: 'proj-native',
+    proofKind: 'native-app-verified',
+    rendererId: 'adobe-indesign-uxp-bridge',
+    rendererKind: 'native-indesign',
+    nativeLayoutVerified: false,
+    artifacts: [
+      { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+      { role: 'report', path: 'reports/preflight.json', mediaType: 'application/json', bytes: report },
+    ],
+    preflight: evaluatePrintVisualPreflight({ assertedPrintReady: false }),
+  });
+  const unverifiedNativeCheck = verifyOfflineProofBundle(unverifiedNativeFlagBundle, {
+    'sources/layout.idml': source,
+    'reports/preflight.json': report,
+  });
+  assert.equal(unverifiedNativeCheck.valid, false);
+  assert.equal(unverifiedNativeCheck.nativeLayoutVerified, false);
+  assert.ok(unverifiedNativeCheck.blockers.length > 0);
 });

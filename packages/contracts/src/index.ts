@@ -2076,6 +2076,20 @@ export const IssueCompositionRoleStyleMappingSchema = z.object({
 }).refine((mapping) => mapping.paragraphStyleId !== undefined || mapping.characterStyleId !== undefined,
   'A role mapping must name at least one target style.');
 
+const NonBlankStyleIdSchema = z.string().min(1).refine(
+  (value) => value.trim().length > 0,
+  'Character style ID must not be blank.',
+);
+
+export const IssueCompositionEmphasisStyleMappingsSchema = z.object({
+  bold: NonBlankStyleIdSchema.optional(),
+  italic: NonBlankStyleIdSchema.optional(),
+  underline: NonBlankStyleIdSchema.optional(),
+  boldItalic: NonBlankStyleIdSchema.optional(),
+}).strict();
+
+export type IssueCompositionEmphasisStyleMappings = z.infer<typeof IssueCompositionEmphasisStyleMappingsSchema>;
+
 /**
  * Resolves the target style mapping for a source segment while keeping semantic
  * role separate from source style identity (`styleName`).
@@ -2139,14 +2153,14 @@ export const DEFAULT_COMPOSITION_CAPABILITY_FLAGS: Readonly<CompositionCapabilit
 });
 
 export const CompositionEmphasisStyleMappingsSchema = z.object({
-  bold: z.string().min(1).optional(),
-  italic: z.string().min(1).optional(),
-  underline: z.string().min(1).optional(),
-  boldItalic: z.string().min(1).optional(),
-  boldUnderline: z.string().min(1).optional(),
-  italicUnderline: z.string().min(1).optional(),
-  boldItalicUnderline: z.string().min(1).optional(),
-  characterStyles: z.record(z.string().min(1), z.string().min(1)).optional(),
+  bold: NonBlankStyleIdSchema.optional(),
+  italic: NonBlankStyleIdSchema.optional(),
+  underline: NonBlankStyleIdSchema.optional(),
+  boldItalic: NonBlankStyleIdSchema.optional(),
+  boldUnderline: NonBlankStyleIdSchema.optional(),
+  italicUnderline: NonBlankStyleIdSchema.optional(),
+  boldItalicUnderline: NonBlankStyleIdSchema.optional(),
+  characterStyles: z.record(NonBlankStyleIdSchema, NonBlankStyleIdSchema).optional(),
 }).strict();
 export type CompositionEmphasisStyleMappings = z.infer<typeof CompositionEmphasisStyleMappingsSchema>;
 

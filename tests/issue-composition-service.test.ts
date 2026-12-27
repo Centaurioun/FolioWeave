@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import JSZip from 'jszip';
 import {
   SCHEMA_VERSION,
   digestIssueCompositionProposal,
@@ -19,7 +20,6 @@ import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository }
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { compileDocxFidelity, parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
-import JSZip from 'jszip';
 
 const hash = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 
@@ -64,12 +64,15 @@ const qcReport = (request: IssueCompositionRequest, source: Buffer, output: Buff
   verifiedStories: request.articles.map((article) => article.targetStoryId), unchangedEntryCount: 1, nativeLayoutVerified: false as const,
 });
 
+const SYNTHETIC_IDML_BUFFER = await buildSyntheticIdmlBuffer('three-active-stories');
+
 async function proposal(idempotencyKey = 'compose-key-0001', options: { emphasized?: boolean } = {}): Promise<IssueCompositionRequest> {
+  const idmlBytes = SYNTHETIC_IDML_BUFFER;
   const proposal = {
     schemaVersion: SCHEMA_VERSION,
     projectId: 'project-live',
     idmlSourceFileId: 'idml-1',
-    idmlSourceSha256: hash(Buffer.from('source idml')),
+    idmlSourceSha256: hash(idmlBytes),
     planId: 'plan-1',
     planVersion: 2,
     mode: 'issue' as const,
@@ -92,7 +95,7 @@ async function proposal(idempotencyKey = 'compose-key-0001', options: { emphasiz
 }
 
 function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
-  const idmlBytes = Buffer.from('source idml');
+  const idmlBytes = Buffer.from(SYNTHETIC_IDML_BUFFER);
   const articleContexts = [0, 1].map((index) => {
     const docxBytes = index === 0 && options.emphasized ? BOLD_DOCX_BUFFER : PLAIN_DOCX_BUFFERS[index]!;
     const sha256 = hash(docxBytes);
@@ -210,7 +213,7 @@ function fixture(options: { failAt?: string; emphasized?: boolean } = {}) {
 
 test('stores pending record before job success, then returns only a verified completed record', async () => {
   const proposalRequest = await proposal();
-  const f = fixture();
+  const f = await fixture();
   const result = await new IssueCompositionService(f.deps).compose(proposalRequest);
   assert.equal(result.lifecycleStatus, 'completed');
   assert.equal(result.articles.length, 2);
@@ -230,7 +233,7 @@ test('server refuses emphasized source content without an explicit character sty
 });
 
 test('server rejects missing or mismatched proposal digests and stale plan versions before publication', async () => {
-  const f = fixture();
+  const f = await fixture();
   const valid = await proposal('digest-preflight-0001');
   const { proposalDigest: _digest, ...unsigned } = valid;
   await assert.rejects(new IssueCompositionService(f.deps).compose(unsigned as IssueCompositionRequest), /COMPOSITION_PROPOSAL_DIGEST_MISMATCH/);
@@ -246,7 +249,7 @@ test('server rejects missing or mismatched proposal digests and stale plan versi
 
 test('same key and same digest reopen completed record without composing or publishing twice', async () => {
   const req = await proposal();
-  const f = fixture();
+  const f = await fixture();
   const first = await new IssueCompositionService(f.deps).compose(req);
   const reopenedService = new IssueCompositionService(f.deps);
   const second = await reopenedService.compose(req);
@@ -261,7 +264,7 @@ test('same key with changed proposal digest is rejected by the job journal', asy
   changed.articles[0]!.targetStoryId = 'story-changed';
   const { proposalDigest: _old, ...withoutDigest } = changed;
   changed.proposalDigest = await digestIssueCompositionProposal(withoutDigest);
-  const f = fixture();
+  const f = await fixture();
   await new IssueCompositionService(f.deps).compose(first);
   await assert.rejects(new IssueCompositionService(f.deps).compose(changed), IdempotencyConflictError);
 });
@@ -273,7 +276,7 @@ for (const faultAt of [
 ]) {
   test(`recovers idempotently after injected ${faultAt} failure`, async () => {
     const req = await proposal();
-    const f = fixture({ failAt: faultAt });
+    const f = await fixture({ failAt: faultAt });
     const service = new IssueCompositionService(f.deps);
     await assert.rejects(service.compose(req), new RegExp(`FAULT:${faultAt}`));
     const result = await new IssueCompositionService(f.deps).compose(req);
@@ -511,7 +514,7 @@ test('IssueCompositionService validates and composes two same-role source styles
         role: 'body',
         sourceStyleName: 'BodyIntro',
         paragraphStyleId: 'ParagraphStyle/BodyIntro',
-        characterStyleId: 'CharacterStyle/Italic',
+        characterStyleId: 'CharacterStyle/Vurgu_Italik',
       },
       {
         role: 'body',
@@ -544,7 +547,7 @@ test('IssueCompositionService validates and composes two same-role source styles
         role: 'body',
         sourceStyleName: 'BodyIntro',
         paragraphStyleId: 'ParagraphStyle/BodyIntro',
-        characterStyleId: 'CharacterStyle/Italic',
+        characterStyleId: 'CharacterStyle/Vurgu_Italik',
       },
       { role: 'body', paragraphStyleId: 'ParagraphStyle/Body' },
     ],
