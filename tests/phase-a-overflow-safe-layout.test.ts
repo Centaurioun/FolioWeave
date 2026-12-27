@@ -2376,3 +2376,27 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
     );
   }
 });
+
+test('ZIP hardening: overflow-composition-profile avoids direct JSZip.loadAsync and reuses inspectIdmlArchiveSession', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const path = await import('node:path');
+  const profileSource = await readFile(
+    path.resolve(process.cwd(), 'src/server/overflow-composition-profile.ts'),
+    'utf8'
+  );
+  assert.equal(
+    profileSource.includes('JSZip.loadAsync'),
+    false,
+    'src/server/overflow-composition-profile.ts must not call JSZip.loadAsync directly'
+  );
+  assert.equal(
+    /from\s+['"]jszip['"]/.test(profileSource),
+    false,
+    'src/server/overflow-composition-profile.ts must not import jszip directly'
+  );
+  assert.equal(
+    profileSource.includes('inspectIdmlArchiveSession'),
+    true,
+    'src/server/overflow-composition-profile.ts must use inspectIdmlArchiveSession'
+  );
+});

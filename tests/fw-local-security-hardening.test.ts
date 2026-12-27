@@ -9,6 +9,7 @@ import JSZip from 'jszip';
 import {
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
+  isUnsafeArchivePath,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
@@ -861,6 +862,230 @@ test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-va
       /GUVENLIK_IHLALI_XXE/,
     );
   }
+});
+
+test('ZIP loader rejects decoy EOCD comments, trailing bytes, and Central Directory ranges overlapping or passing eocdOffset', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const { eocdOffset, cdOffset, cdSize } = locateZipEocd(validIdml);
+
+  // 1. Trailing bytes appended after EOCD without matching commentLen
+  const trailingBytes = Buffer.concat([validIdml, Buffer.from('trailing')]);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingBytes, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(trailingBytes, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 2. Decoy EOCD signature embedded inside a ZIP archive comment (unaligned decoy)
+  const unalignedDecoyComment = Buffer.concat([
+    Buffer.from('comment-prefix-'),
+    Buffer.from([0x50, 0x4b, 0x05, 0x06]),
+    Buffer.alloc(24, 0),
+  ]);
+  const withUnalignedDecoy = Buffer.concat([validIdml, unalignedDecoyComment]);
+  withUnalignedDecoy.writeUInt16LE(unalignedDecoyComment.byteLength, eocdOffset + 20);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(withUnalignedDecoy, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(withUnalignedDecoy, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. Aligned forged EOCD record appended inside a ZIP archive comment (commentLen=0 on forged EOCD)
+  const forgedEocd = Buffer.alloc(22, 0);
+  forgedEocd.writeUInt32LE(0x06054b50, 0);
+  forgedEocd.writeUInt16LE(1, 8);
+  forgedEocd.writeUInt16LE(1, 10);
+  forgedEocd.writeUInt32LE(cdSize, 12);
+  forgedEocd.writeUInt32LE(cdOffset, 16);
+  forgedEocd.writeUInt16LE(0, 20);
+  const withAlignedDecoy = Buffer.concat([validIdml, forgedEocd]);
+  withAlignedDecoy.writeUInt16LE(forgedEocd.byteLength, eocdOffset + 20);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(withAlignedDecoy, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(withAlignedDecoy, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. Central Directory extending past eocdOffset (cdOffset + cdSize > eocdOffset, still <= buffer.byteLength)
+  const normalComment = Buffer.from('benign-archive-comment-padding-1234', 'utf8');
+  const withComment = Buffer.concat([validIdml, normalComment]);
+  withComment.writeUInt16LE(normalComment.byteLength, eocdOffset + 20);
+  // Sanity: a benign comment without decoy EOCD bytes is accepted
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(withComment, TEST_IDML_ZIP_LIMITS));
+  // Now expand cdSize so cdOffset + cdSize overlaps into EOCD/comment while remaining <= buffer.byteLength
+  const overlappingCd = Buffer.from(withComment);
+  overlappingCd.writeUInt32LE(cdSize + 4, eocdOffset + 12);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(overlappingCd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(overlappingCd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+});
+
+test('ZIP loader validates Local File Header parity and streaming CRC-32 for IDML and DOCX archives', async () => {
+  const zip = new JSZip();
+  zip.file('designmap.xml', '<Document DOMVersion="19.0" Self="d"/>', { compression: 'STORE' });
+  zip.file('Stories/Story_1.xml', '<Story Self="s1">Merhaba FolioWeave Tipografi</Story>', {
+    compression: 'DEFLATE',
+  });
+  const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const manifest = inspectRawZipCentralDirectory(baseBuffer, TEST_IDML_ZIP_LIMITS);
+
+  // Verify typed Central Directory manifest fields
+  const storedEntry = manifest.find((entry) => entry.path === 'designmap.xml');
+  const deflatedEntry = manifest.find((entry) => entry.path === 'Stories/Story_1.xml');
+  const dirEntry = manifest.find((entry) => entry.path === 'Stories/');
+  assert.ok(storedEntry && deflatedEntry && dirEntry);
+  assert.equal(storedEntry.isDirectory, false);
+  assert.equal(storedEntry.compressionMethod, 0);
+  assert.equal(deflatedEntry.isDirectory, false);
+  assert.equal(deflatedEntry.compressionMethod, 8);
+  assert.equal(dirEntry.isDirectory, true);
+  assert.equal(dirEntry.uncompressedSize, 0);
+
+  // 1. Corrupt stored entry payload bytes -> streaming CRC-32 mismatch inside loadAndValidateZipArchive
+  const lfhNameLen = baseBuffer.readUInt16LE(storedEntry.localHeaderOffset + 26);
+  const lfhExtraLen = baseBuffer.readUInt16LE(storedEntry.localHeaderOffset + 28);
+  const storedDataOffset = storedEntry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+  const badCrcStored = Buffer.from(baseBuffer);
+  badCrcStored[storedDataOffset] = badCrcStored[storedDataOffset]! ^ 0x01;
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badCrcStored, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI.*CRC-32/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badCrcStored, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI.*CRC-32/,
+  );
+
+  // 2. Corrupt LFH signature
+  const badLfhSig = Buffer.from(baseBuffer);
+  badLfhSig.writeUInt32LE(0xdeadbeef, storedEntry.localHeaderOffset);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badLfhSig, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. LFH filename divergence (same length, different UTF-8 name)
+  const badLfhName = Buffer.from(baseBuffer);
+  badLfhName.write('designmaX.xml', storedEntry.localHeaderOffset + 30, 'utf8');
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badLfhName, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badLfhName, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 4. LFH compression method divergence
+  const badLfhMethod = Buffer.from(baseBuffer);
+  badLfhMethod.writeUInt16LE(8, storedEntry.localHeaderOffset + 8);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badLfhMethod, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 5. LFH CRC-32 divergence when data-descriptor bit 3 is unset
+  const badLfhCrc = Buffer.from(baseBuffer);
+  badLfhCrc.writeUInt32LE((storedEntry.crc32 ^ 0xffffffff) >>> 0, storedEntry.localHeaderOffset + 14);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badLfhCrc, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 6. LFH data-descriptor bit 3 mismatch against CD
+  const badLfhBit3 = Buffer.from(baseBuffer);
+  badLfhBit3.writeUInt16LE(storedEntry.generalPurposeBitFlag | 0x0008, storedEntry.localHeaderOffset + 6);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(badLfhBit3, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+});
+
+test('ZIP loader rejects empty path segments, file entries ending with /, and case-colliding duplicates while allowing valid zero-byte directory entries', async () => {
+  // Direct unit checks on isUnsafeArchivePath
+  assert.equal(isUnsafeArchivePath('Stories//Story_1.xml'), true);
+  assert.equal(isUnsafeArchivePath('Stories/Story_1.xml/'), true);
+  assert.equal(isUnsafeArchivePath('Stories/'), true);
+  assert.equal(isUnsafeArchivePath('Stories/', { allowDirectoryTrailingSlash: true }), false);
+  assert.equal(isUnsafeArchivePath('Stories//', { allowDirectoryTrailingSlash: true }), true);
+  assert.equal(isUnsafeArchivePath('/', { allowDirectoryTrailingSlash: true }), true);
+  assert.equal(isUnsafeArchivePath('Stories/Story_1.xml'), false);
+
+  // 1. Archive containing empty segment Stories//Story_1.xml
+  const emptySegZip = new JSZip();
+  emptySegZip.file('Stories/X/Story_1.xml', '<Story Self="s1"/>', { createFolders: false });
+  const emptySegBuf = Buffer.from(await emptySegZip.generateAsync({ type: 'nodebuffer' }));
+  // Replace "Stories/X/Story_1.xml" -> "Stories///Story_1.xml" (same byte length 21) in both LFH and CD
+  let idx = emptySegBuf.indexOf('Stories/X/Story_1.xml');
+  while (idx !== -1) {
+    emptySegBuf.write('Stories///Story_1.xml', idx, 'utf8');
+    idx = emptySegBuf.indexOf('Stories/X/Story_1.xml', idx + 1);
+  }
+  assert.throws(
+    () => inspectRawZipCentralDirectory(emptySegBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(emptySegBuf, TEST_DOCX_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+
+  // 2. Archive containing a non-directory file entry ending with '/'
+  const trailingSlashZip = new JSZip();
+  trailingSlashZip.file('Stories/Story_1.xmlx', '<Story Self="s1">payload</Story>', {
+    createFolders: false,
+  });
+  const trailingSlashBuf = Buffer.from(await trailingSlashZip.generateAsync({ type: 'nodebuffer' }));
+  let tIdx = trailingSlashBuf.indexOf('Stories/Story_1.xmlx');
+  while (tIdx !== -1) {
+    trailingSlashBuf.write('Stories/Story_1.xml/', tIdx, 'utf8');
+    tIdx = trailingSlashBuf.indexOf('Stories/Story_1.xmlx', tIdx + 1);
+  }
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingSlashBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(trailingSlashBuf, TEST_DOCX_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+
+  // 3. Archive containing case-colliding entries (Stories/Story_1.xml and stories/story_1.xml)
+  const caseZip = new JSZip();
+  caseZip.file('Stories/Story_1.xml', '<Story Self="s1">first</Story>', { createFolders: false });
+  caseZip.file('stories/story_1.xml', '<Story Self="s1">second</Story>', { createFolders: false });
+  const caseBuf = await caseZip.generateAsync({ type: 'nodebuffer' });
+  assert.throws(
+    () => inspectRawZipCentralDirectory(caseBuf, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(caseBuf, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 4. Positive: archive with valid zero-byte directory entry passes
+  const dirZip = new JSZip();
+  dirZip.folder('Stories');
+  dirZip.file('Stories/Story_1.xml', '<Story Self="s1">ok</Story>');
+  const dirBuf = await dirZip.generateAsync({ type: 'nodebuffer' });
+  const loaded = await loadAndValidateZipArchive(dirBuf, TEST_IDML_ZIP_LIMITS);
+  assert.equal(loaded.entries.size, 1);
+  assert.equal(loaded.entries.get('Stories/Story_1.xml')?.buffer.toString('utf8'), '<Story Self="s1">ok</Story>');
 });
 
 // ---------------------------------------------------------------------------

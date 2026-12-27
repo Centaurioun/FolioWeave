@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import {
@@ -55,6 +56,17 @@ export interface ValidatedZipEntry {
   buffer: Buffer;
 }
 
+export interface RawZipCentralDirectoryEntry {
+  path: string;
+  crc32: number;
+  compressionMethod: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+  generalPurposeBitFlag: number;
+  isDirectory: boolean;
+}
+
 export interface ValidatedArchiveSession {
   readonly sha256: string;
   readonly totalUncompressedBytes: number;
@@ -91,14 +103,25 @@ function toArray<T>(val: T | T[] | undefined | null): T[] {
   return Array.isArray(val) ? val : [val];
 }
 
-export function isUnsafeArchivePath(entryPath: string): boolean {
+export function isUnsafeArchivePath(
+  entryPath: string,
+  options?: { allowDirectoryTrailingSlash?: boolean }
+): boolean {
   if (!entryPath || entryPath.includes('\0')) return true;
   if (entryPath.startsWith('/') || entryPath.startsWith('\\')) return true;
   if (entryPath.includes('\\')) return true;
   if (/^[a-zA-Z]:/.test(entryPath)) return true;
-  const segments = entryPath.split('/');
+
+  let normalized = entryPath;
+  if (normalized.endsWith('/')) {
+    if (!options?.allowDirectoryTrailingSlash) return true;
+    normalized = normalized.slice(0, -1);
+    if (!normalized) return true;
+  }
+
+  const segments = normalized.split('/');
   for (const seg of segments) {
-    if (seg === '..' || seg === '.') return true;
+    if (seg === '' || seg === '..' || seg === '.') return true;
   }
   return false;
 }
@@ -114,33 +137,60 @@ export function assertXmlSafeNoEntities(xmlText: string, entryPath: string): voi
   }
 }
 
+const EOCD_SIGNATURE_BYTES = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+
 /**
- * Inspects the raw ZIP Central Directory headers BEFORE JSZip decompresses or normalizes anything.
- * This catches Zip-Slip paths (that JSZip might normalize) and declared oversize entries/ratios pre-allocation.
+ * Inspects the raw ZIP Central Directory and Local File Headers BEFORE JSZip decompresses or normalizes anything.
+ * This catches Zip-Slip paths (that JSZip might normalize), decoy EOCD comments, LFH mismatches,
+ * case-colliding duplicates, and declared oversize entries/ratios pre-allocation.
  */
 export function inspectRawZipCentralDirectory(
   buffer: Buffer,
   limits: ZipSecurityLimits
-): void {
+): RawZipCentralDirectoryEntry[] {
   if (buffer.byteLength < 22) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: Dosya geçerli bir ZIP başlığı taşımıyor (çok kısa).`
     );
   }
 
-  // Locate End of Central Directory (EOCD) signature 0x06054b50 scanning backwards from end
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 with exact comment-length alignment
   const minEocdOffset = Math.max(0, buffer.byteLength - 65557);
-  let eocdOffset = -1;
+  const alignedEocdOffsets: number[] = [];
   for (let i = buffer.byteLength - 22; i >= minEocdOffset; i--) {
     if (buffer.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      const commentLen = buffer.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === buffer.byteLength) {
+        alignedEocdOffsets.push(i);
+      }
     }
   }
 
-  if (eocdOffset === -1) {
+  if (alignedEocdOffsets.length === 0) {
     throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin Sonu (EOCD) imzası bulunamadı.`
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin Sonu (EOCD) imzası bulunamadı veya yorum uzunluğu dosya sonuyla hizalı değil.`
+    );
+  }
+
+  if (alignedEocdOffsets.length > 1) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP arşivinde birden fazla hizalı EOCD imzası tespit edildi.`
+    );
+  }
+
+  const eocdOffset = alignedEocdOffsets[0]!;
+  const eocdCommentLen = buffer.readUInt16LE(eocdOffset + 20);
+  if (eocdOffset + 22 + eocdCommentLen !== buffer.byteLength) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD yorum uzunluğu dosya sonuyla hizalı değil.`
+    );
+  }
+  if (
+    eocdCommentLen > 0 &&
+    buffer.subarray(eocdOffset + 22).includes(EOCD_SIGNATURE_BYTES)
+  ) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP arşiv yorumu içinde sahte EOCD imzası tespit edildi.`
     );
   }
 
@@ -187,9 +237,9 @@ export function inspectRawZipCentralDirectory(
   }
 
   const cdEnd = cdOffset + cdSize;
-  if (cdEnd > buffer.byteLength) {
+  if (cdOffset > eocdOffset || cdEnd > eocdOffset) {
     throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları EOCD konumunu aşıyor veya çakışıyor.`
     );
   }
 
@@ -197,6 +247,7 @@ export function inspectRawZipCentralDirectory(
   let declaredTotalUncompressed = 0;
   let entriesInspected = 0;
   const seenEntryNames = new Set<string>();
+  const manifest: RawZipCentralDirectoryEntry[] = [];
 
   while (offset + 46 <= cdEnd && entriesInspected < totalEntriesDeclared) {
     const sig = buffer.readUInt32LE(offset);
@@ -206,11 +257,15 @@ export function inspectRawZipCentralDirectory(
       );
     }
 
+    const generalPurposeBitFlag = buffer.readUInt16LE(offset + 8);
+    const compressionMethod = buffer.readUInt16LE(offset + 10);
+    const crc32 = buffer.readUInt32LE(offset + 16);
     const compressedSize = buffer.readUInt32LE(offset + 20);
     const uncompressedSize = buffer.readUInt32LE(offset + 24);
     const fileNameLen = buffer.readUInt16LE(offset + 28);
     const extraLen = buffer.readUInt16LE(offset + 30);
     const commentLen = buffer.readUInt16LE(offset + 32);
+    const localHeaderOffset = buffer.readUInt32LE(offset + 42);
 
     const nextOffset = offset + 46 + fileNameLen + extraLen + commentLen;
     if (offset + 46 + fileNameLen > cdEnd || nextOffset > cdEnd) {
@@ -218,17 +273,82 @@ export function inspectRawZipCentralDirectory(
     }
 
     const rawEntryName = buffer.toString('utf8', offset + 46, offset + 46 + fileNameLen);
-    if (isUnsafeArchivePath(rawEntryName)) {
+    const isDirectory =
+      rawEntryName.endsWith('/') &&
+      uncompressedSize === 0 &&
+      crc32 === 0 &&
+      (compressionMethod === 0 ? compressedSize === 0 : compressedSize <= 2);
+
+    if (isUnsafeArchivePath(rawEntryName, { allowDirectoryTrailingSlash: isDirectory })) {
       throw new Error(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
       );
     }
-    if (seenEntryNames.has(rawEntryName)) {
+
+    const canonicalEntryKey = (isDirectory ? rawEntryName.slice(0, -1) : rawEntryName).toLowerCase();
+    if (seenEntryNames.has(canonicalEntryKey)) {
       throw new Error(
-        `BOZUK_${limits.archiveLabel}_ARSIVI: Arşiv içinde yinelenen girdi yolu tespit edildi: "${rawEntryName}".`
+        `BOZUK_${limits.archiveLabel}_ARSIVI: Arşiv içinde yinelenen veya büyük/küçük harf çakışmalı girdi yolu tespit edildi: "${rawEntryName}".`
       );
     }
-    seenEntryNames.add(rawEntryName);
+    seenEntryNames.add(canonicalEntryKey);
+
+    // Validate Local File Header (LFH) parity against Central Directory metadata
+    if (localHeaderOffset + 30 > cdOffset) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) konumu Merkezi Dizin sınırlarını aşıyor.`
+      );
+    }
+    const lfhSig = buffer.readUInt32LE(localHeaderOffset);
+    if (lfhSig !== 0x04034b50) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) imzası geçersiz (0x${lfhSig.toString(16)}).`
+      );
+    }
+    const lfhFlags = buffer.readUInt16LE(localHeaderOffset + 6);
+    const lfhCompressionMethod = buffer.readUInt16LE(localHeaderOffset + 8);
+    const lfhCrc32 = buffer.readUInt32LE(localHeaderOffset + 14);
+    const lfhCompressedSize = buffer.readUInt32LE(localHeaderOffset + 18);
+    const lfhUncompressedSize = buffer.readUInt32LE(localHeaderOffset + 22);
+    const lfhFileNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+    const lfhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+    const lfhNameEnd = localHeaderOffset + 30 + lfhFileNameLen;
+    const lfhDataOffset = lfhNameEnd + lfhExtraLen;
+
+    if (lfhNameEnd > cdOffset || lfhDataOffset > cdOffset || lfhDataOffset + compressedSize > cdOffset) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) veri sınırları geçersiz.`
+      );
+    }
+    const lfhFileName = buffer.toString('utf8', localHeaderOffset + 30, lfhNameEnd);
+    if (lfhFileName !== rawEntryName) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) dosya adı Merkezi Dizin ile uyuşmuyor ("${lfhFileName}").`
+      );
+    }
+    if (lfhCompressionMethod !== compressionMethod) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) sıkıştırma yöntemi Merkezi Dizin ile uyuşmuyor.`
+      );
+    }
+    const cdHasDataDescriptor = (generalPurposeBitFlag & 0x0008) !== 0;
+    const lfhHasDataDescriptor = (lfhFlags & 0x0008) !== 0;
+    if (cdHasDataDescriptor !== lfhHasDataDescriptor) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin veri tanımlayıcı (bit 3) bayrağı LFH ve Merkezi Dizin arasında uyuşmuyor.`
+      );
+    }
+    if (!cdHasDataDescriptor) {
+      if (
+        lfhCrc32 !== crc32 ||
+        lfhCompressedSize !== compressedSize ||
+        lfhUncompressedSize !== uncompressedSize
+      ) {
+        throw new Error(
+          `BOZUK_${limits.archiveLabel}_ARSIVI: "${rawEntryName}" girdisinin Yerel Dosya Başlığı (LFH) CRC-32 veya boyut bilgisi Merkezi Dizin ile uyuşmuyor.`
+        );
+      }
+    }
 
     if (uncompressedSize > limits.maxSingleEntryUncompressedBytes) {
       throw new Error(
@@ -250,6 +370,17 @@ export function inspectRawZipCentralDirectory(
       );
     }
 
+    manifest.push({
+      path: rawEntryName,
+      crc32,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+      generalPurposeBitFlag,
+      isDirectory,
+    });
+
     offset = nextOffset;
     entriesInspected++;
   }
@@ -259,22 +390,28 @@ export function inspectRawZipCentralDirectory(
       `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin bütünlüğü bozuk (incelenen girdi: ${entriesInspected}/${totalEntriesDeclared}).`
     );
   }
+
+  return manifest;
 }
 
 /**
- * Streams a single JSZip entry with strict per-chunk byte and compression-ratio bounds
- * so a spoofed header / zip-bomb cannot allocate unbounded memory.
+ * Streams a single JSZip entry with strict per-chunk byte, compression-ratio,
+ * and incremental CRC-32 checks so a spoofed header / zip-bomb cannot allocate unbounded memory
+ * and corrupted payload bytes fail closed.
  */
 async function readZipEntryBounded(
   zipObj: JSZip.JSZipObject,
   entryName: string,
   compressedBytes: number,
+  expectedUncompressedSize: number,
+  expectedCrc32: number,
   limits: ZipSecurityLimits,
   currentTotalUncompressed: number
 ): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let entryUncompressed = 0;
+    let runningCrc32 = 0;
     let settled = false;
 
     const stream = (zipObj as unknown as {
@@ -325,6 +462,7 @@ async function readZipEntryBounded(
         return;
       }
 
+      runningCrc32 = zlib.crc32(chunk, runningCrc32);
       chunks.push(chunk);
     });
 
@@ -341,6 +479,22 @@ async function readZipEntryBounded(
     stream.on('end', () => {
       if (settled) return;
       settled = true;
+      if (entryUncompressed !== expectedUncompressedSize) {
+        reject(
+          new Error(
+            `BOZUK_${limits.archiveLabel}_ARSIVI: "${entryName}" girdisinin açılmış boyutu (${entryUncompressed} bayt) Merkezi Dizin bildirimiyle (${expectedUncompressedSize} bayt) uyuşmuyor.`
+          )
+        );
+        return;
+      }
+      if ((runningCrc32 >>> 0) !== (expectedCrc32 >>> 0)) {
+        reject(
+          new Error(
+            `BOZUK_${limits.archiveLabel}_ARSIVI: "${entryName}" girdisinin CRC-32 sağlama toplamı uyuşmuyor (beklenen: 0x${(expectedCrc32 >>> 0).toString(16)}, hesaplanan: 0x${(runningCrc32 >>> 0).toString(16)}).`
+          )
+        );
+        return;
+      }
       resolve(Buffer.concat(chunks, entryUncompressed));
     });
 
@@ -352,6 +506,7 @@ async function readZipEntryBounded(
  * Shared hardened ZIP loader used by both IDML and DOCX parsers.
  * Note: checkCRC32 is explicitly set to FALSE during loadAsync because JSZip's checkCRC32:true
  * eagerly decompresses all entries before returning from loadAsync!
+ * Streaming CRC-32 verification is performed incrementally in readZipEntryBounded instead.
  */
 export async function loadAndValidateZipArchive(
   buffer: Buffer,
@@ -366,13 +521,17 @@ export async function loadAndValidateZipArchive(
     );
   }
 
-  // Step 1: Pre-decompression raw Central Directory inspection
-  inspectRawZipCentralDirectory(buffer, limits);
+  // Step 1: Pre-decompression raw Central Directory & Local File Header inspection
+  const cdManifest = inspectRawZipCentralDirectory(buffer, limits);
+  const cdByPath = new Map<string, RawZipCentralDirectoryEntry>();
+  for (const entry of cdManifest) {
+    cdByPath.set(entry.path, entry);
+  }
 
   // Step 2: Load directory metadata with checkCRC32: false so JSZip does not decompress upfront
   let zip: JSZip;
   try {
-    zip = await JSZip.loadAsync(buffer, { checkCRC32: false });
+    zip = await JSZip.loadAsync(buffer, { checkCRC32: false, createFolders: false });
   } catch (err) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: Dosya geçerli bir ZIP/${limits.archiveLabel} paketi olarak açılamadı (${(err as Error).message}).`
@@ -389,13 +548,31 @@ export async function loadAndValidateZipArchive(
     );
   }
 
-  // Step 3: Validate normalized and original entry names
+  // Step 3: Cross-check JSZip entry set against Central Directory manifest and validate paths
+  if (entryNames.length !== cdByPath.size) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: JSZip girdi sayısı (${entryNames.length}) Merkezi Dizin manifestosuyla (${cdByPath.size}) uyuşmuyor.`
+    );
+  }
+
   for (const name of entryNames) {
     const zipObj = zip.files[name];
+    const cdEntry = cdByPath.get(name);
+    if (!cdEntry) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: JSZip içinde Merkezi Dizinde bulunmayan beklenmeyen girdi tespit edildi: "${name}".`
+      );
+    }
+    if (zipObj.dir !== cdEntry.isDirectory) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${name}" girdisinin dizin/dosya türü Merkezi Dizin ile uyuşmuyor.`
+      );
+    }
     const unsafeOrig = (zipObj as any)?.unsafeOriginalName;
     if (
-      isUnsafeArchivePath(name) ||
-      (typeof unsafeOrig === 'string' && isUnsafeArchivePath(unsafeOrig))
+      isUnsafeArchivePath(name, { allowDirectoryTrailingSlash: cdEntry.isDirectory }) ||
+      (typeof unsafeOrig === 'string' &&
+        isUnsafeArchivePath(unsafeOrig, { allowDirectoryTrailingSlash: cdEntry.isDirectory }))
     ) {
       throw new Error(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${unsafeOrig || name}".`
@@ -403,7 +580,15 @@ export async function loadAndValidateZipArchive(
     }
   }
 
-  // Step 4: Bounded streaming decompression per file entry
+  for (const cdPath of cdByPath.keys()) {
+    if (!Object.prototype.hasOwnProperty.call(zip.files, cdPath)) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: Merkezi Dizindeki "${cdPath}" girdisi JSZip tarafından eksik yüklendi.`
+      );
+    }
+  }
+
+  // Step 4: Bounded streaming decompression with incremental CRC-32 per file entry
   const entries = new Map<string, ValidatedZipEntry>();
   let totalUncompressedBytes = 0;
 
@@ -411,15 +596,9 @@ export async function loadAndValidateZipArchive(
     const zipObj = zip.files[name];
     if (zipObj.dir) continue;
 
-    const internalData = (zipObj as any)._data;
-    const declaredCompressed =
-      typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
-        ? internalData.compressedSize
-        : 1;
-    const declaredUncompressed =
-      typeof internalData?.uncompressedSize === 'number' && internalData.uncompressedSize >= 0
-        ? internalData.uncompressedSize
-        : 0;
+    const cdEntry = cdByPath.get(name)!;
+    const declaredCompressed = cdEntry.compressedSize > 0 ? cdEntry.compressedSize : 1;
+    const declaredUncompressed = cdEntry.uncompressedSize;
 
     if (declaredUncompressed > limits.maxSingleEntryUncompressedBytes) {
       throw new Error(
@@ -438,14 +617,16 @@ export async function loadAndValidateZipArchive(
       zipObj,
       name,
       declaredCompressed,
+      declaredUncompressed,
+      cdEntry.crc32,
       limits,
       totalUncompressedBytes
     );
 
     const uncompressedBytes = rawEntryBuffer.byteLength;
     const compressedBytes =
-      typeof internalData?.compressedSize === 'number' && internalData.compressedSize > 0
-        ? internalData.compressedSize
+      cdEntry.compressedSize > 0
+        ? cdEntry.compressedSize
         : Math.max(1, Math.min(uncompressedBytes, buffer.byteLength));
     const ratio = uncompressedBytes / Math.max(1, compressedBytes);
 
