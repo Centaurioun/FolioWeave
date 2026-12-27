@@ -6,6 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 import {
   inspectIdmlArchiveSession,
   inspectIdmlBuffer,
+  zipArchiveReaderHooks,
 } from '../packages/idml-core/src/index.ts';
 import {
   composeIdmlStories,
@@ -102,12 +103,12 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     },
   ];
 
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({
@@ -119,16 +120,16 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
       outputSession,
     });
 
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions (1 source + 1 output), got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions (1 source + 1 output), got ${archiveLoadCalls}`);
     assert.equal(qc.status, 'passed');
     assert.equal(qc.sourceSha256, sha256(source));
     assert.equal(qc.outputSha256, sha256(result.buffer));
     assert.deepEqual(qc.verifiedStories, ['u320']);
 
     // Standalone 3-arg validateIssueCompositionOutput should perform at most 2 decompressions (1 source + 1 output)
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     const standaloneQc = await validateIssueCompositionOutput(source, result.buffer, replacements);
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions in standalone QC, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in standalone QC, got ${archiveLoadCalls}`);
     assert.deepEqual(standaloneQc, qc);
 
     // Determinism: calling composeIdmlStories again produces byte-identical IDML buffer
@@ -136,7 +137,7 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     assert.equal(second.buffer.equals(result.buffer), true);
     assert.equal(second.outputSha256, result.outputSha256);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -146,12 +147,12 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
   const targetStory = sourceReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
   const existingFrameId = targetStory.referencedByFrameIds[0]!;
   const existingFrame = sourceReport.textFrames.find((f) => f.frameId === existingFrameId)!;
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const composed = await composeMultiFrameIdmlPackage({
@@ -179,11 +180,11 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
       ],
     });
 
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${archiveLoadCalls}`);
     assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
     assert.deepEqual(composed.orderedFrameIds, [existingFrame.frameId, 'tf_cont_2']);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -195,15 +196,15 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
     fileName: 'complex.docx',
   });
 
-  const originalLoadAsync = JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
   const originalParse = XMLParser.prototype.parse;
-  let loadAsyncCalls = 0;
+  let archiveLoadCalls = 0;
   let documentXmlParseCalls = 0;
 
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
     const text = typeof xmlData === 'string' ? xmlData : xmlData.toString('utf8');
@@ -220,7 +221,7 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
       fileName: 'complex.docx',
     });
 
-    assert.equal(loadAsyncCalls, 1, `Expected 1 DOCX ZIP unpack, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 1, `Expected 1 DOCX ZIP unpack, got ${archiveLoadCalls}`);
     assert.equal(documentXmlParseCalls, 1, `Expected 1 word/document.xml parse, got ${documentXmlParseCalls}`);
     assert.equal(compiled.ir.source.sha256, standaloneLedger.fingerprints.sourceBytesSha256);
     assert.equal(compiled.ir.fingerprints.sourceBytesSha256, standaloneLedger.fingerprints.sourceBytesSha256);
@@ -237,7 +238,7 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
       assert.ok(tbl.table.rows.length > 0, 'Expected parsed table rows');
     }
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
     XMLParser.prototype.parse = originalParse;
   }
 });
@@ -450,7 +451,7 @@ test('security invariants: .rels XXE, orphan story uc29, and mismatched Validate
   );
 });
 
-test('composeOverflowSafeV1 performs exactly 2 IDML JSZip.loadAsync calls (1 source + 1 output) with identical QC and deterministic bytes', async () => {
+test('composeOverflowSafeV1 performs exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls (1 source + 1 output) with identical QC and deterministic bytes', async () => {
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
   const sourceDocxBytes = await buildSyntheticDocxBuffer('simple-article');
   const article = await parseDocxBuffer(sourceDocxBytes, {
@@ -509,17 +510,17 @@ test('composeOverflowSafeV1 performs exactly 2 IDML JSZip.loadAsync calls (1 sou
     proposalDigest: await digestIssueCompositionProposal(unsigned),
   };
 
-  const originalLoadAsync = JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
   const idmlLoadBuffers: Buffer[] = [];
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
-    ...args: Parameters<typeof JSZip.loadAsync>
+  zipArchiveReaderHooks.readZipArchive = ((
+    ...args: Parameters<typeof originalReadZipArchive>
   ) => {
     const firstArg = args[0];
     if (Buffer.isBuffer(firstArg) && !firstArg.equals(sourceDocxBytes)) {
       idmlLoadBuffers.push(firstArg);
     }
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const first = await composeOverflowSafeV1({
@@ -532,7 +533,7 @@ test('composeOverflowSafeV1 performs exactly 2 IDML JSZip.loadAsync calls (1 sou
     assert.equal(
       idmlLoadBuffers.length,
       2,
-      `Expected exactly 2 IDML JSZip.loadAsync calls (1 source + 1 output), got ${idmlLoadBuffers.length}`
+      `Expected exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls (1 source + 1 output), got ${idmlLoadBuffers.length}`
     );
     assert.equal(idmlLoadBuffers[0]!.equals(sourceIdmlBytes), true, 'First IDML load must be source archive');
     assert.equal(idmlLoadBuffers[1]!.equals(first.buffer), true, 'Second IDML load must be composed output archive');
@@ -574,7 +575,7 @@ test('composeOverflowSafeV1 performs exactly 2 IDML JSZip.loadAsync calls (1 sou
     assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
     assert.equal(first.structuralValidationReport.outputSha256, standaloneQc.outputSha256);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -633,14 +634,14 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
   );
 
   // 2. Valid sourceSession avoids source decompression (1 output decompression only)
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((
-    ...args: Parameters<typeof JSZip.loadAsync>
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((
+    ...args: Parameters<typeof originalReadZipArchive>
   ) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const withSessions = await composeMultiFrameIdmlPackageWithSessions({
@@ -651,9 +652,9 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
       sourceSession,
     });
     assert.equal(
-      loadAsyncCalls,
+      archiveLoadCalls,
       1,
-      `Expected 1 ZIP decompression (output only) when sourceSession is supplied, got ${loadAsyncCalls}`
+      `Expected 1 ZIP decompression (output only) when sourceSession is supplied, got ${archiveLoadCalls}`
     );
     assert.equal(withSessions.sourceSession, sourceSession);
     assert.equal(withSessions.outputSession.sha256, withSessions.result.outputSha256);
@@ -724,7 +725,7 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
       /ARCHIVE_SESSION_SHA256_MISMATCH/
     );
 
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     const fromLayoutWithSessions = await composeMultiFrameIdmlFromOverflowLayoutWithSessions(
       source,
       layout,
@@ -736,9 +737,9 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
       }
     );
     assert.equal(
-      loadAsyncCalls,
+      archiveLoadCalls,
       1,
-      `Expected 1 ZIP decompression (output only) in composeMultiFrameIdmlFromOverflowLayoutWithSessions, got ${loadAsyncCalls}`
+      `Expected 1 ZIP decompression (output only) in composeMultiFrameIdmlFromOverflowLayoutWithSessions, got ${archiveLoadCalls}`
     );
     assert.equal(fromLayoutWithSessions.sourceSession, sourceSession);
     assert.equal(
@@ -755,6 +756,6 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
     assert.equal(fromLayoutPlain.buffer.equals(fromLayoutWithSessions.result.buffer), true);
     assert.equal(fromLayoutPlain.outputSha256, fromLayoutWithSessions.result.outputSha256);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
