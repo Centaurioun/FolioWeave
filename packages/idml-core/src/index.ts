@@ -86,19 +86,38 @@ const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single ent
 const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
 
+export const DEFAULT_IDML_ZIP_LIMITS: Readonly<ZipSecurityLimits> = Object.freeze({
+  archiveLabel: 'IDML',
+  maxCompressedBytes: DEFAULT_MAX_COMPRESSED_BYTES,
+  maxUncompressedBytes: DEFAULT_MAX_UNCOMPRESSED_BYTES,
+  maxSingleEntryUncompressedBytes: DEFAULT_MAX_SINGLE_ENTRY_BYTES,
+  maxEntries: DEFAULT_MAX_ENTRIES,
+  maxCompressionRatio: DEFAULT_MAX_COMPRESSION_RATIO,
+});
+
 function toArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
 }
 
-export function isUnsafeArchivePath(entryPath: string): boolean {
+export function isUnsafeArchivePath(
+  entryPath: string,
+  options?: { isDirectory?: boolean }
+): boolean {
   if (!entryPath || entryPath.includes('\0')) return true;
   if (entryPath.startsWith('/') || entryPath.startsWith('\\')) return true;
   if (entryPath.includes('\\')) return true;
   if (/^[a-zA-Z]:/.test(entryPath)) return true;
-  const segments = entryPath.split('/');
+
+  const isDirectory = options?.isDirectory === true;
+  if (!isDirectory && entryPath.endsWith('/')) return true;
+
+  const pathToCheck = isDirectory && entryPath.endsWith('/') ? entryPath.slice(0, -1) : entryPath;
+  if (!pathToCheck) return true;
+
+  const segments = pathToCheck.split('/');
   for (const seg of segments) {
-    if (seg === '..' || seg === '.') return true;
+    if (seg === '' || seg === '..' || seg === '.') return true;
   }
   return false;
 }
@@ -141,6 +160,13 @@ export function inspectRawZipCentralDirectory(
   if (eocdOffset === -1) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin Sonu (EOCD) imzası bulunamadı.`
+    );
+  }
+
+  const eocdCommentLen = buffer.readUInt16LE(eocdOffset + 20);
+  if (eocdOffset + 22 + eocdCommentLen !== buffer.byteLength) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD yorum uzunluğu dosya sonuyla hizalı değil.`
     );
   }
 
@@ -187,9 +213,9 @@ export function inspectRawZipCentralDirectory(
   }
 
   const cdEnd = cdOffset + cdSize;
-  if (cdEnd > buffer.byteLength) {
+  if (cdEnd > eocdOffset) {
     throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları dosya boyutunu aşıyor.`
+      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP Merkezi Dizin sınırları EOCD konumunu aşıyor.`
     );
   }
 
@@ -211,6 +237,7 @@ export function inspectRawZipCentralDirectory(
     const fileNameLen = buffer.readUInt16LE(offset + 28);
     const extraLen = buffer.readUInt16LE(offset + 30);
     const commentLen = buffer.readUInt16LE(offset + 32);
+    const externalFileAttributes = buffer.readUInt32LE(offset + 38);
 
     const nextOffset = offset + 46 + fileNameLen + extraLen + commentLen;
     if (offset + 46 + fileNameLen > cdEnd || nextOffset > cdEnd) {
@@ -218,17 +245,26 @@ export function inspectRawZipCentralDirectory(
     }
 
     const rawEntryName = buffer.toString('utf8', offset + 46, offset + 46 + fileNameLen);
-    if (isUnsafeArchivePath(rawEntryName)) {
+    const hasDirectoryAttribute =
+      (externalFileAttributes & 0x10) !== 0 ||
+      ((externalFileAttributes >>> 16) & 0o170000) === 0o040000;
+    const isDirectoryEntry =
+      rawEntryName.endsWith('/') &&
+      uncompressedSize === 0 &&
+      compressedSize === 0 &&
+      hasDirectoryAttribute;
+    if (isUnsafeArchivePath(rawEntryName, { isDirectory: isDirectoryEntry })) {
       throw new Error(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${rawEntryName}".`
       );
     }
-    if (seenEntryNames.has(rawEntryName)) {
+    const foldedEntryName = rawEntryName.toLowerCase();
+    if (seenEntryNames.has(foldedEntryName)) {
       throw new Error(
         `BOZUK_${limits.archiveLabel}_ARSIVI: Arşiv içinde yinelenen girdi yolu tespit edildi: "${rawEntryName}".`
       );
     }
-    seenEntryNames.add(rawEntryName);
+    seenEntryNames.add(foldedEntryName);
 
     if (uncompressedSize > limits.maxSingleEntryUncompressedBytes) {
       throw new Error(
@@ -350,8 +386,10 @@ async function readZipEntryBounded(
 
 /**
  * Shared hardened ZIP loader used by both IDML and DOCX parsers.
- * Note: checkCRC32 is explicitly set to FALSE during loadAsync because JSZip's checkCRC32:true
- * eagerly decompresses all entries before returning from loadAsync!
+ * Note: checkCRC32 is enabled on JSZip.loadAsync so every entry's CRC-32 checksum is verified.
+ * Known tradeoff: enabling checkCRC32: true causes JSZip.loadAsync to decompress entries eagerly
+ * before readZipEntryBounded executes, so pre-decompression protection against spoofed Central
+ * Directory sizes relies on inspectRawZipCentralDirectory and limits.maxCompressedBytes.
  */
 export async function loadAndValidateZipArchive(
   buffer: Buffer,
@@ -369,10 +407,10 @@ export async function loadAndValidateZipArchive(
   // Step 1: Pre-decompression raw Central Directory inspection
   inspectRawZipCentralDirectory(buffer, limits);
 
-  // Step 2: Load directory metadata with checkCRC32: false so JSZip does not decompress upfront
+  // Step 2: Load archive and verify entry CRC-32 checksums (eager decompression tradeoff noted above)
   let zip: JSZip;
   try {
-    zip = await JSZip.loadAsync(buffer, { checkCRC32: false });
+    zip = await JSZip.loadAsync(buffer, { checkCRC32: true });
   } catch (err) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: Dosya geçerli bir ZIP/${limits.archiveLabel} paketi olarak açılamadı (${(err as Error).message}).`
@@ -393,9 +431,10 @@ export async function loadAndValidateZipArchive(
   for (const name of entryNames) {
     const zipObj = zip.files[name];
     const unsafeOrig = (zipObj as any)?.unsafeOriginalName;
+    const isDirectory = Boolean(zipObj.dir);
     if (
-      isUnsafeArchivePath(name) ||
-      (typeof unsafeOrig === 'string' && isUnsafeArchivePath(unsafeOrig))
+      isUnsafeArchivePath(name, { isDirectory }) ||
+      (typeof unsafeOrig === 'string' && isUnsafeArchivePath(unsafeOrig, { isDirectory }))
     ) {
       throw new Error(
         `GUVENSIZ_ARSIV_YOLU: Arşiv içinde geçersiz veya dizin aşımı (Zip-Slip) içeren yol tespit edildi: "${unsafeOrig || name}".`

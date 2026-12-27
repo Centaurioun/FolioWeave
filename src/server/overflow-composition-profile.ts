@@ -8,7 +8,11 @@ import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+import {
+  DEFAULT_IDML_ZIP_LIMITS,
+  inspectIdmlBuffer,
+  loadAndValidateZipArchive,
+} from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
@@ -28,7 +32,6 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
-import JSZip from 'jszip';
 
 export { CompositionRefusalError };
 
@@ -317,9 +320,13 @@ export async function composeOverflowSafeV1(input: {
       outputFlow.orderedFrameIds.length !== layout.totalFramesUsed || outputFlow.pageIds.length !== layout.totalPagesUsed) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
-  const [sourceZip, outputZip] = await Promise.all([JSZip.loadAsync(sourceIdmlBytes), JSZip.loadAsync(composed.buffer)]);
-  const outputStoryXml = await outputZip.file(outStory[0]!.filePath)?.async('string');
-  if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
+  const [sourceArchive, outputArchive] = await Promise.all([
+    loadAndValidateZipArchive(sourceIdmlBytes, DEFAULT_IDML_ZIP_LIMITS),
+    loadAndValidateZipArchive(composed.buffer, DEFAULT_IDML_ZIP_LIMITS),
+  ]);
+  const outputStoryEntry = outputArchive.entries.get(outStory[0]!.filePath);
+  if (!outputStoryEntry) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
+  const outputStoryXml = outputStoryEntry.buffer.toString('utf8');
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
   const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
@@ -355,12 +362,10 @@ export async function composeOverflowSafeV1(input: {
     { allowLayoutSpreadChanges: true },
   );
   let unchangedEntryCount = 0;
-  for (const [entryPath, sourceFile] of Object.entries(sourceZip.files)) {
-    if (sourceFile.dir) continue;
-    const outputFile = outputZip.file(entryPath);
-    if (!outputFile) throw new CompositionRefusalError(`OVERFLOW_OUTPUT_SOURCE_ENTRY_MISSING:${entryPath}`);
-    const [sourceBytes, outputBytes] = await Promise.all([sourceFile.async('nodebuffer'), outputFile.async('nodebuffer')]);
-    if (sourceBytes.equals(outputBytes)) unchangedEntryCount += 1;
+  for (const [entryPath, sourceEntry] of sourceArchive.entries.entries()) {
+    const outputEntry = outputArchive.entries.get(entryPath);
+    if (!outputEntry) throw new CompositionRefusalError(`OVERFLOW_OUTPUT_SOURCE_ENTRY_MISSING:${entryPath}`);
+    if (sourceEntry.buffer.equals(outputEntry.buffer)) unchangedEntryCount += 1;
   }
   const overflowLayoutSha256 = sha256(JSON.stringify(layout));
   const paragraphCount = paragraphs.length;

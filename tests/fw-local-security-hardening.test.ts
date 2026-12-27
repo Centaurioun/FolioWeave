@@ -9,6 +9,7 @@ import JSZip from 'jszip';
 import {
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
+  isUnsafeArchivePath,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
@@ -861,6 +862,184 @@ test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-va
       /GUVENLIK_IHLALI_XXE/,
     );
   }
+});
+
+test('ZIP loader rejects decoy EOCD comments, misaligned comment length, and cdEnd > eocdOffset while accepting valid commented archives', async () => {
+  const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const validDocx = await buildSyntheticDocxBuffer('simple-article');
+
+  // 1. Positive: valid archive with a benign non-decoy ZIP comment (aligned with EOF) is accepted
+  const commentBytes = Buffer.from('FolioWeave editorial archive comment', 'utf8');
+  const validCommentedIdml = Buffer.concat([validIdml, commentBytes]);
+  const { eocdOffset: baseIdmlEocdOffset } = locateZipEocd(validIdml);
+  validCommentedIdml.writeUInt16LE(commentBytes.byteLength, baseIdmlEocdOffset + 20);
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(validCommentedIdml, TEST_IDML_ZIP_LIMITS));
+  const loadedCommented = await loadAndValidateZipArchive(validCommentedIdml, TEST_IDML_ZIP_LIMITS);
+  assert.ok(loadedCommented.entries.has('designmap.xml'));
+
+  // 2. Negative: trailing bytes after EOCD (eocdOffset + 22 + commentLen !== buffer.byteLength)
+  const trailingAfterEocd = Buffer.concat([validIdml, Buffer.from('trailing-garbage', 'utf8')]);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingAfterEocd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(trailingAfterEocd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  // 3. Negative: decoy EOCD signature embedded inside ZIP comment with misaligned commentLen
+  const decoyEocd = Buffer.alloc(22, 0);
+  decoyEocd.writeUInt32LE(0x06054b50, 0);
+  decoyEocd.writeUInt16LE(99, 20); // misaligned commentLen
+  const decoyComment = Buffer.concat([Buffer.from('prefix-'), decoyEocd, Buffer.from('-suffix')]);
+  const decoyCommentIdml = Buffer.concat([validIdml, decoyComment]);
+  decoyCommentIdml.writeUInt16LE(decoyComment.byteLength, baseIdmlEocdOffset + 20);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(decoyCommentIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(decoyCommentIdml, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+
+  const { eocdOffset: baseDocxEocdOffset } = locateZipEocd(validDocx);
+  const decoyCommentDocx = Buffer.concat([validDocx, decoyComment]);
+  decoyCommentDocx.writeUInt16LE(decoyComment.byteLength, baseDocxEocdOffset + 20);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(decoyCommentDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(decoyCommentDocx, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+
+  // 4. Negative: cdEnd > eocdOffset (even when cdEnd <= buffer.byteLength)
+  const cdOverlapsEocd = Buffer.from(validCommentedIdml);
+  const { eocdOffset: commentedEocdOffset, cdSize: commentedCdSize } = locateZipEocd(cdOverlapsEocd);
+  cdOverlapsEocd.writeUInt32LE(commentedCdSize + 10, commentedEocdOffset + 12);
+  assert.throws(
+    () => inspectRawZipCentralDirectory(cdOverlapsEocd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(cdOverlapsEocd, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+});
+
+test('ZIP loader rejects empty path segments, trailing-slash file entries, and case-colliding duplicates while allowing legitimate directories', async () => {
+  // Direct isUnsafeArchivePath checks
+  assert.equal(isUnsafeArchivePath('Stories//Story_u1.xml'), true);
+  assert.equal(isUnsafeArchivePath('Stories/Story_u1.xml/'), true);
+  assert.equal(isUnsafeArchivePath('Stories//', { isDirectory: true }), true);
+  assert.equal(isUnsafeArchivePath('Stories/', { isDirectory: true }), false);
+  assert.equal(isUnsafeArchivePath('Stories/Story_u1.xml'), false);
+
+  // Positive: legitimate ZIP directory entry (Stories/) alongside file entry is accepted
+  const dirZip = new JSZip();
+  dirZip.folder('Stories');
+  dirZip.file('Stories/Story_u1.xml', '<Story Self="u1"/>');
+  const dirZipBuf = await dirZip.generateAsync({ type: 'nodebuffer' });
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(dirZipBuf, TEST_IDML_ZIP_LIMITS));
+  const loadedDirZip = await loadAndValidateZipArchive(dirZipBuf, TEST_IDML_ZIP_LIMITS);
+  assert.ok(loadedDirZip.entries.has('Stories/Story_u1.xml'));
+
+  // 1. Negative: empty path segment ("Stories//Story_1a.xml") in Central Directory
+  const segZip = new JSZip();
+  segZip.file('Stories/x/Story_1.xml', '<Story Self="u1"/>');
+  const segBase = await segZip.generateAsync({ type: 'nodebuffer' });
+  // Mutate "Stories/x/Story_1.xml" (21 bytes) -> "Stories//Story_1a.xml" (21 bytes) in both LFH and CD
+  const emptySegBuf = Buffer.from(segBase);
+  const origSegName = 'Stories/x/Story_1.xml';
+  const badSegName = 'Stories//Story_1a.xml';
+  assert.equal(origSegName.length, badSegName.length);
+  let pos = emptySegBuf.indexOf(origSegName);
+  while (pos !== -1) {
+    emptySegBuf.write(badSegName, pos, 'utf8');
+    pos = emptySegBuf.indexOf(origSegName, pos + badSegName.length);
+  }
+  assert.throws(
+    () => inspectRawZipCentralDirectory(emptySegBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(emptySegBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+
+  // 2. Negative: trailing-slash file entry (regular file with payload ending in '/')
+  const trailingFileZip = new JSZip();
+  trailingFileZip.file('Stories/Story_u1.xml/', '<Story Self="u1"/>');
+  const trailingFileBuf = await trailingFileZip.generateAsync({ type: 'nodebuffer' });
+  assert.throws(
+    () => inspectRawZipCentralDirectory(trailingFileBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(trailingFileBuf, TEST_IDML_ZIP_LIMITS),
+    /GUVENSIZ_ARSIV_YOLU/,
+  );
+
+  // 3. Negative: case-colliding duplicate entry names ("Stories/Story_1.xml" vs "stories/story_1.xml")
+  const caseZip = new JSZip();
+  caseZip.file('Stories/Story_1.xml', '<Story Self="s1">benign</Story>');
+  caseZip.file('Stories/Story_2.xml', '<Story Self="s1">tampered</Story>');
+  const caseBase = await caseZip.generateAsync({ type: 'nodebuffer' });
+  const caseCollisionBuf = Buffer.from(caseBase);
+  const { cdOffset, cdSize } = locateZipEocd(caseCollisionBuf);
+  const cdSlice = caseCollisionBuf.subarray(cdOffset, cdOffset + cdSize);
+  const secondIdx = cdSlice.indexOf('Stories/Story_2.xml');
+  assert.ok(secondIdx >= 0);
+  caseCollisionBuf.write('stories/story_1.xml', cdOffset + secondIdx, 'utf8');
+
+  assert.throws(
+    () => inspectRawZipCentralDirectory(caseCollisionBuf, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(caseCollisionBuf, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+});
+
+test('ZIP loader verifies CRC-32 checksums and rejects bit-flipped entry payloads for IDML and DOCX', async () => {
+  // Build a STORED entry ZIP so flipping a payload byte preserves valid framing while breaking CRC-32
+  const zip = new JSZip();
+  const payload = '<Story Self="u1">FolioWeave CRC32 integrity check payload</Story>';
+  zip.file('Stories/Story_u1.xml', payload, { compression: 'STORE' });
+  const validBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+
+  // Positive: uncorrupted archive passes
+  const loadedValid = await loadAndValidateZipArchive(validBuf, TEST_IDML_ZIP_LIMITS);
+  assert.equal(loadedValid.entries.get('Stories/Story_u1.xml')?.buffer.toString('utf8'), payload);
+
+  // Negative: flip a single bit inside the stored payload
+  const corruptedBuf = Buffer.from(validBuf);
+  const payloadOffset = corruptedBuf.indexOf('FolioWeave CRC32');
+  assert.ok(payloadOffset >= 0, 'payload must be present in stored archive');
+  corruptedBuf[payloadOffset] ^= 0x01;
+
+  await assert.rejects(
+    () => loadAndValidateZipArchive(corruptedBuf, TEST_IDML_ZIP_LIMITS),
+    /BOZUK_IDML_ARSIVI/,
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(corruptedBuf, TEST_DOCX_ZIP_LIMITS),
+    /BOZUK_DOCX_ARSIVI/,
+  );
+});
+
+test('overflow-composition-profile routes archive loading through loadAndValidateZipArchive with no direct JSZip.loadAsync calls', async () => {
+  const sourceText = await readFile(
+    path.resolve(process.cwd(), 'src/server/overflow-composition-profile.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(sourceText, /JSZip\.loadAsync/);
+  assert.doesNotMatch(sourceText, /from\s+['"]jszip['"]/);
+  assert.match(sourceText, /loadAndValidateZipArchive/);
 });
 
 // ---------------------------------------------------------------------------
