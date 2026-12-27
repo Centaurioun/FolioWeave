@@ -68,19 +68,21 @@ import {
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import { LocalApprovalStore, ApprovalScope, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,
   ApprovalClaimJournal,
+  bindApprovalClaimJournalWriterFence,
+  assertApprovalClaimJournalWriterFenceBinding,
   computeTargetSafetyFacts,
   sha256Utf8NfcJson,
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
-import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
-import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
+import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
@@ -391,25 +393,42 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
+    now: options.now,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+    approvalStorePath: approvalStore.getStoragePath(),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  // Validate every injected persistence dependency before mutating any instance's
+  // binding. A late mismatch must not strand earlier stores on a partial setup.
+  if (writerFenceToken) {
+    assertNativeJobStoreWriterFenceBinding(jobStore, writerFenceToken);
+    assertArtifactStoreWriterFenceBinding(artifactStore, writerFenceToken);
+    assertApprovalStoreWriterFenceBinding(approvalStore, writerFenceToken);
+    assertApprovalClaimJournalWriterFenceBinding(claimJournal, writerFenceToken);
+    bindNativeJobStoreWriterFence(jobStore, writerFenceToken);
+    bindArtifactStoreWriterFence(artifactStore, writerFenceToken);
+    bindApprovalStoreWriterFence(approvalStore, writerFenceToken);
+    bindApprovalClaimJournalWriterFence(claimJournal, writerFenceToken);
+  }
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
     assertProjectRepositoryWritable(repository);
     await jobStore.recover();
     assertProjectRepositoryWritable(repository);
   }
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
-    now: options.now,
-  });
-  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
-    ...(options.now ? { now: options.now } : {}),
-    approvalStorePath: approvalStore.getStoragePath(),
-  });
   if (!readOnly) {
     await approvalStore.load();
     assertProjectRepositoryWritable(repository);
@@ -1120,17 +1139,21 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
+    const parsedEraId = hasEraId
+      ? z.string().trim().min(1).max(80).safeParse(req.query.eraId)
+      : null;
+    if (parsedEraId && !parsedEraId.success) {
+      return res.status(422).json({ error: 'Dönem kimliği geçersiz.' });
+    }
+    const eraId = parsedEraId?.success ? parsedEraId.data : undefined;
+    const projection = repository.getDesignDnaProjection(req.params.projectId, eraId);
+    if (!projection || (eraId && !projection.eraFound)) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
-      ? req.query.eraId.trim()
-      : undefined;
-    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
-      designDna,
+      designProfile: projection.designProfile,
+      designDna: projection.designDna,
     });
   });
 
@@ -2218,6 +2241,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
+        ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
     execute: async (authority, input) => {
