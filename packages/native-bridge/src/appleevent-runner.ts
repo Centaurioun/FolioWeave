@@ -423,6 +423,8 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
       }
 
       let dispatched = false;
+      let unknownOutcomeEmitted = false;
+
       try {
         const appName = assertSafeIdentifierString(rawAppName, 'appName', 128);
         if (!Number.isSafeInteger(maxStdoutBytes) || maxStdoutBytes < 1024 || maxStdoutBytes > 4 * 1024 * 1024) {
@@ -674,25 +676,42 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
           await chmod(resultPath, 0o600).catch(() => undefined);
           await chmod(heartbeatPath, 0o600).catch(() => undefined);
           let resultStat: FileDigestAndStat;
-          let resultJson: string;
-          let parsedResult: Record<string, any>;
           try {
             resultStat = await verifyAndHashRegularFile(resultPath);
-            if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
-              throw new RunnerSandboxError(
-                'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-                `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
-              );
-            }
-            resultJson = await readFile(resultPath, 'utf8');
-            parsedResult = JSON.parse(resultJson) as Record<string, any>;
-          } catch (resultError) {
-            if (resultError instanceof RunnerSandboxError) {
-              throw resultError;
-            }
+          } catch (error) {
             throw new RunnerSandboxError(
               'RUNNER_PROCESS_FAILED',
-              `Failed to verify, read, or parse IPC result file (${resultPath}): ${resultError instanceof Error ? resultError.message : String(resultError)}`,
+              `Failed to verify IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              {
+                resultPath,
+                ...(error instanceof RunnerSandboxError ? { causeCode: error.code } : {}),
+              },
+            );
+          }
+          if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
+            throw new RunnerSandboxError(
+              'RUNNER_OUTPUT_LIMIT_EXCEEDED',
+              `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
+            );
+          }
+          let resultJson: string;
+          try {
+            resultJson = await readFile(resultPath, 'utf8');
+          } catch (error) {
+            throw new RunnerSandboxError(
+              'RUNNER_PROCESS_FAILED',
+              `Failed to read IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              { resultPath },
+            );
+          }
+          let parsedResult: Record<string, any>;
+          try {
+            parsedResult = JSON.parse(resultJson) as Record<string, any>;
+          } catch (error) {
+            throw new RunnerSandboxError(
+              'RUNNER_PROCESS_FAILED',
+              `Malformed JSON in IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              { resultPath },
             );
           }
           if (!parsedResult || typeof parsedResult !== 'object' || Array.isArray(parsedResult)) {
@@ -763,6 +782,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
                 terminationAcknowledged: observedExit !== undefined,
               }).catch(() => undefined);
             }
+            unknownOutcomeEmitted = true;
             try {
               await emit('unknown-outcome', {
                 pid: child?.pid,
@@ -779,6 +799,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
       } catch (outerError) {
         if (
           !dispatched &&
+          !unknownOutcomeEmitted &&
           (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
             outerError.code === 'RUNNER_INVALID_PATH' || outerError.code === 'RUNNER_INVALID_BINARY' ||
             outerError.code === 'RUNNER_INVALID_TIMEOUT')
