@@ -761,6 +761,33 @@ test('T4 & T5: HTTP profile discovery, Design DNA resolution, and multi-article 
     });
     assert.equal(lockedComposeRes.status, 422);
     assert.match(await lockedComposeRes.text(), /OVERFLOW_PROFILE_LOCKED_ARTICLE_UNSUPPORTED/);
+
+    const sharedTargetPlanUpdateRes = await fetch(`${baseUrl}/api/issue-plans/${plan.planId}`, {
+      method: 'PATCH',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedVersion: lockedPlan.version,
+        articles: plan.articles.map((article, index) => index === 1 ? { ...article, targetStoryId: 'u100' } : article),
+      }),
+    });
+    assert.equal(sharedTargetPlanUpdateRes.status, 200, await sharedTargetPlanUpdateRes.clone().text());
+    const { plan: sharedTargetPlan } = (await sharedTargetPlanUpdateRes.json()) as { plan: { planId: string; version: number } };
+    const competingProposal = {
+      ...proposal,
+      planVersion: sharedTargetPlan.version,
+      articles: proposal.articles.map((article, index) => index === 1 ? { ...article, targetStoryId: 'u100' } : article),
+      idempotencyKey: 'multi-article-dna-v3-shared-target-refusal',
+    };
+    const competingDigest = await digestIssueCompositionProposal(competingProposal);
+    const competingComposeRes = await fetch(`${baseUrl}/api/issue-plans/${sharedTargetPlan.planId}/compose-idml`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...competingProposal, proposalDigest: competingDigest }),
+    });
+    assert.equal(competingComposeRes.status, 400);
+    const competingBody = (await competingComposeRes.json()) as { error: string; details: Array<{ message: string }> };
+    assert.equal(competingBody.error, 'INVALID_COMPOSITION_REQUEST');
+    assert.ok(competingBody.details.some((detail) => detail.message === 'Target story identifiers must be unique.'));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await releaseLeasedTestProjectRepository(repository);
