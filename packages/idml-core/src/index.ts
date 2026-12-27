@@ -624,6 +624,8 @@ export async function inspectIdmlArchiveSession(
 
         const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
         const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
+        const colGutterRaw = tf.TextFramePreference?.['@_TextColumnGutter'];
+        const columnGutterPt = colGutterRaw !== undefined && colGutterRaw !== '' ? Number(colGutterRaw) : undefined;
         const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
         const bounds = resolvedGeometry?.rawBounds ?? null;
         const worldBounds = resolvedGeometry?.worldBounds ?? null;
@@ -709,6 +711,9 @@ export async function inspectIdmlArchiveSession(
           },
           columnCount:
             Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
+          ...(Number.isFinite(columnGutterPt) && (columnGutterPt as number) >= 0
+            ? { columnGutterPt }
+            : {}),
           layerId,
         });
       } else {

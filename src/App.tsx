@@ -82,6 +82,7 @@ export default function App() {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handleBindPlanCompositionProfile,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
@@ -616,6 +617,7 @@ export default function App() {
               plan={activeIssuePlan ?? undefined}
               issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
+              onBindPlanCompositionProfile={handleBindPlanCompositionProfile}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
             /></Suspense>

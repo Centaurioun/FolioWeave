@@ -26,7 +26,7 @@ import {
   validateAndResolveCompiledArticle,
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
-import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
+import { isMultiArticleOverflowProfile, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
 
@@ -401,14 +401,18 @@ export class IssueCompositionService {
       throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
     }
     if (request.producer === 'overflow-safe-v1') {
-      if (request.mode !== 'single' || request.articles.length !== 1 || !request.profileRef ||
+      if (!request.profileRef ||
           JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
         throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
       }
+      let resolvedProfile;
       try {
-        resolveOverflowSafeProfile(request.profileRef);
+        resolvedProfile = resolveOverflowSafeProfile(request.profileRef);
       } catch (error) {
         throw new Error(`COMPOSITION_PROFILE_PREFLIGHT_INVALID:${(error as CompositionRefusalError).refusalCode ?? 'UNKNOWN'}`);
+      }
+      if (!isMultiArticleOverflowProfile(resolvedProfile) && (request.mode !== 'single' || request.articles.length !== 1)) {
+        throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
       }
     }
     const byId = new Map(articles.map((item) => [item.article.articleId, item]));

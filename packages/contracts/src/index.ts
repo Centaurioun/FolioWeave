@@ -196,6 +196,7 @@ export const IdmlTextFrameRecordSchema = z.object({
   worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
   geometry: IdmlGeometryEvidenceSchema.optional(),
   columnCount: z.number().int().positive().optional(),
+  columnGutterPt: z.number().nonnegative().optional(),
   layerId: z.string().optional(),
 });
 
@@ -612,6 +613,18 @@ export const CompositionProfileRefSchema = z.object({
   profileContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
 export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
+
+export const CompositionProfileCatalogItemSchema = z.object({
+  profileRef: CompositionProfileRefSchema,
+  producer: z.literal('overflow-safe-v1'),
+  labelTr: z.string().min(1),
+  descriptionTr: z.string().min(1),
+  typographySource: z.enum(['fixed-v1', 'idml-derived']),
+  supportsMultiFrameSource: z.boolean(),
+  supportsMultiArticleIssue: z.boolean(),
+  supportedDocxPolicy: z.literal('paragraphs-only-no-tables-or-endnotes'),
+}).strict();
+export type CompositionProfileCatalogItem = z.infer<typeof CompositionProfileCatalogItemSchema>;
 
 export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');

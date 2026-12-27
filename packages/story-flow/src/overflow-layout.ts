@@ -297,6 +297,8 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
+  /** Optional prefix for generated continuation spread/page/frame IDs (defaults to 'cont'). */
+  readonly generatedIdPrefix?: string;
 }
 
 export const DEFAULT_TURKISH_TYPOGRAPHY_LOCK: TypographyLockSpec = Object.freeze({
@@ -1685,8 +1687,12 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       return { expanded: false, exhaustedOnPage: true };
     }
 
+    const idPrefix =
+      input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix)
+        ? input.generatedIdPrefix
+        : 'cont';
     generatedFrameCounter += 1;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
     const newGeom: LayoutFrameGeometry = {
       frameId,
       pageIndex,
@@ -1771,9 +1777,13 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     generatedFrameCounter += 1;
     const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
-    const pageId = `cont-page-${generatedPageCounter}`;
-    const spreadId = `cont-spread-${generatedPageCounter}`;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const idPrefix =
+      input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix)
+        ? input.generatedIdPrefix
+        : 'cont';
+    const pageId = `${idPrefix}-page-${generatedPageCounter}`;
+    const spreadId = `${idPrefix}-spread-${generatedPageCounter}`;
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
 
     const newGeom: LayoutFrameGeometry = {
       frameId,

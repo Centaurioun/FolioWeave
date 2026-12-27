@@ -14,9 +14,12 @@ import {
 } from 'lucide-react';
 import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
+  CompositionProfileCatalogItem,
+  CompositionProfileRef,
   ContentSegment,
   IdmlStoryRecord,
   IdmlStyleRecord,
+  IdmlTextFrameRecord,
   IssueCompositionRequest,
   StructuredArticle,
   UploadedFileRecord,
@@ -29,6 +32,7 @@ import {
   computeOtherArticleStoryIds,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
+  evaluateOverflowPreflight,
   filterArticleBlocks,
   formatEditorialRoleLabel,
   getActiveEditableStories,
@@ -40,6 +44,14 @@ import {
   summarizeArticleStyleGroups,
 } from './composerModel.ts';
 
+export interface ComposerOverflowHandoff {
+  requestId: number;
+  articleId: string;
+  storyId: string;
+  sourceIdmlFileId: string;
+  preferredProfileId?: string;
+}
+
 export interface EditableIssueComposerPanelProps {
   projectId: string;
   plan: VersionedIssuePlan;
@@ -49,6 +61,9 @@ export interface EditableIssueComposerPanelProps {
   articles: StructuredArticle[];
   activeStories: IdmlStoryRecord[];
   styles: IdmlStyleRecord[];
+  textFrames?: IdmlTextFrameRecord[];
+  onBindCompositionProfile?: (profileRef: CompositionProfileRef | null) => Promise<void> | void;
+  overflowHandoff?: ComposerOverflowHandoff | null;
   confirmed: boolean;
   onConfirmationChange: (confirmed: boolean) => void;
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
@@ -86,6 +101,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     articles,
     activeStories,
     styles,
+    textFrames = [],
+    onBindCompositionProfile,
+    overflowHandoff = null,
     confirmed,
     onConfirmationChange,
     onCompose,
@@ -137,6 +155,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const [mode, setMode] = useState<'single' | 'issue'>('issue');
+  const [availableProfiles, setAvailableProfiles] = useState<CompositionProfileCatalogItem[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(false);
+  const [profilesError, setProfilesError] = useState<string | null>(null);
+  const [selectedProducerOption, setSelectedProducerOption] = useState<string>(
+    () => plan.compositionProfileRef?.profileId ?? 'existing-story-v1'
+  );
+  const [bindingProfilePending, setBindingProfilePending] = useState(false);
+  const [bindingProfileError, setBindingProfileError] = useState<string | null>(null);
+  const panelSectionRef = useRef<HTMLElement | null>(null);
+  const lastHandledHandoffIdRef = useRef<number>(0);
   const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
     getInitialSelectedArticleIds(articles, plan)
   );
@@ -179,6 +207,55 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
   const previousContextKeyRef = useRef(`${projectId}::${sourceIdmlFileId}`);
+
+  // Fetch server-owned composition profile catalog (read-only).
+  useEffect(() => {
+    const controller = new AbortController();
+    setProfilesLoading(true);
+    setProfilesError(null);
+    void api
+      .getCompositionProfiles(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setAvailableProfiles(res.profiles);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setProfilesError(err instanceof Error ? err.message : 'Oluşturma profilleri sunucudan alınamadı.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setProfilesLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  // Apply Story Flow -> overflow composer handoff when requested.
+  useEffect(() => {
+    if (!overflowHandoff || overflowHandoff.requestId === lastHandledHandoffIdRef.current) return;
+    lastHandledHandoffIdRef.current = overflowHandoff.requestId;
+    setMode('single');
+    setSelectedArticleIds([overflowHandoff.articleId]);
+    setViewArticleId(overflowHandoff.articleId);
+    setArticleMappings((previous) => {
+      const current = previous[overflowHandoff.articleId];
+      return {
+        ...previous,
+        [overflowHandoff.articleId]: {
+          targetStoryId: overflowHandoff.storyId,
+          seededFromPlan: true,
+          roleStyles: current?.roleStyles ?? {},
+        },
+      };
+    });
+    const preferred =
+      overflowHandoff.preferredProfileId ??
+      availableProfiles.find((p) => p.profileRef.profileId === 'overflow-safe-idml-derived-v2')?.profileRef.profileId ??
+      availableProfiles[0]?.profileRef.profileId ??
+      'overflow-safe-idml-derived-v2';
+    setSelectedProducerOption(preferred);
+    setBindingProfileError(null);
+    panelSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }, [overflowHandoff, availableProfiles]);
 
   // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
   useEffect(() => {
@@ -482,6 +559,37 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     [articleReadiness]
   );
 
+  const selectedProfile = useMemo(
+    () =>
+      selectedProducerOption === 'existing-story-v1'
+        ? null
+        : availableProfiles.find((item) => item.profileRef.profileId === selectedProducerOption) ?? null,
+    [selectedProducerOption, availableProfiles]
+  );
+  const selectedProducer: 'existing-story-v1' | 'overflow-safe-v1' =
+    selectedProducerOption === 'existing-story-v1' ? 'existing-story-v1' : 'overflow-safe-v1';
+
+  const overflowPreflight = useMemo(
+    () =>
+      evaluateOverflowPreflight({
+        producer: selectedProducer,
+        selectedProfile,
+        plan,
+        mode,
+        articleReadiness: articleReadiness.map((item) => ({
+          ...item,
+          lossReportSummary: item.compiledEntry?.lossReport.summary ?? null,
+        })),
+        articleMappings,
+        styles,
+        textFrames,
+      }),
+    [selectedProducer, selectedProfile, plan, mode, articleReadiness, articleMappings, styles, textFrames]
+  );
+
+  const overflowProfileReady =
+    selectedProducer === 'existing-story-v1' || Boolean(selectedProfile && overflowPreflight.eligible);
+
   const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
   const allLossReportsLoaded =
     articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
@@ -489,13 +597,17 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     articleReadiness.length > 0 &&
     readyArticleCount === articleReadiness.length &&
     allTargetsDistinct &&
-    allLossReportsLoaded;
+    allLossReportsLoaded &&
+    overflowProfileReady;
   const busy = status === 'loading';
 
   const proposalInputsKey = useMemo(
     () =>
       JSON.stringify({
         mode,
+        producer: selectedProducer,
+        profileRef: selectedProfile?.profileRef ?? null,
+        planProfileRef: plan.compositionProfileRef ?? null,
         selectedArticleIds,
         sourceIdmlFileId,
         sourceHash: sourceIdml?.sha256,
@@ -525,6 +637,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       }),
     [
       mode,
+      selectedProducer,
+      selectedProfile,
+      plan.compositionProfileRef,
       selectedArticleIds,
       sourceIdmlFileId,
       sourceIdml?.sha256,
@@ -637,6 +752,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     }));
   };
 
+  const handleBindSelectedProfile = async () => {
+    if (!onBindCompositionProfile || !selectedProfile) return;
+    setBindingProfilePending(true);
+    setBindingProfileError(null);
+    try {
+      await onBindCompositionProfile(selectedProfile.profileRef);
+    } catch (err) {
+      setBindingProfileError(err instanceof Error ? err.message : 'Profil sayı planına bağlanamadı.');
+    } finally {
+      setBindingProfilePending(false);
+    }
+  };
+
   const handleConfirm = async (checked: boolean) => {
     if (!checked) {
       setProposalDigest('');
@@ -662,6 +790,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         sourceIdml,
         plan,
         mode,
+        ...(selectedProducer === 'overflow-safe-v1' && selectedProfile
+          ? { producer: 'overflow-safe-v1' as const, profileRef: selectedProfile.profileRef }
+          : {}),
         articleReadiness,
         articleMappings,
         lossReportDigestsByArticleId,
@@ -700,7 +831,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const statusIsSuccess = status === 'success';
 
   return (
-    <section className="space-y-4" aria-labelledby="editable-composer-title">
+    <section ref={panelSectionRef} className="space-y-4" aria-labelledby="editable-composer-title">
       <header className="flex flex-col gap-2 border-b border-[#E7E2D8] pb-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="mb-1 text-xs uppercase tracking-widest text-[#625C56]">Düzenlenebilir sayı oluşturucu</p>
@@ -792,6 +923,126 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               </label>
             </div>
           </fieldset>
+
+          <div className="space-y-2 rounded border border-[#E7E2D8] bg-white p-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-producer-profile">
+                Üretici ve taşma profili
+              </label>
+              {profilesLoading && (
+                <span className="text-[11px] text-[#625C56]">Profiller yükleniyor…</span>
+              )}
+            </div>
+            <select
+              id="composer-producer-profile"
+              className={inputClass}
+              value={selectedProducerOption}
+              onChange={(event) => {
+                setSelectedProducerOption(event.target.value);
+                setBindingProfileError(null);
+              }}
+              disabled={busy || disabled || bindingProfilePending}
+            >
+              <option value="existing-story-v1">
+                existing-story-v1 · Mevcut Story (yerinde güncelleme)
+              </option>
+              {availableProfiles.map((profile) => (
+                <option key={profile.profileRef.profileId} value={profile.profileRef.profileId}>
+                  {profile.labelTr}
+                </option>
+              ))}
+            </select>
+            {profilesError && (
+              <p role="alert" className="text-xs text-[#9A3412]">
+                Sunucu profil kataloğu alınamadı: {profilesError}
+              </p>
+            )}
+            {selectedProducer === 'overflow-safe-v1' && selectedProfile && (
+              <div className="space-y-2 border-t border-[#E7E2D8] pt-2 text-xs">
+                <p className="text-[#57534E]">{selectedProfile.descriptionTr}</p>
+                <p className="break-all font-mono-tabular text-[11px] text-[#625C56]">
+                  Profil: <strong>{selectedProfile.profileRef.profileId}</strong> v
+                  {selectedProfile.profileRef.profileVersion} · SHA-256{' '}
+                  <code>{selectedProfile.profileRef.profileContentSha256.slice(0, 12)}…</code>
+                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className={`rounded px-2 py-0.5 font-semibold ${
+                      overflowPreflight.planProfileMatches
+                        ? 'bg-[#DCFCE7] text-[#15803D]'
+                        : 'bg-[#FEF3C7] text-[#92400E]'
+                    }`}
+                  >
+                    {overflowPreflight.planProfileMatches
+                      ? `Plan v${plan.version} profili bağlı`
+                      : `Plan v${plan.version} bağlantısı gerekli`}
+                  </span>
+                  {!overflowPreflight.planProfileMatches && onBindCompositionProfile && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBindSelectedProfile()}
+                      disabled={bindingProfilePending || busy || disabled}
+                      className="rounded bg-[#9A3412] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#7C2D12] disabled:opacity-50"
+                    >
+                      {bindingProfilePending ? 'Bağlanıyor…' : 'Profili sayı planına bağla'}
+                    </button>
+                  )}
+                </div>
+                {bindingProfileError && (
+                  <p role="alert" className="text-xs font-medium text-[#991B1B]">
+                    {bindingProfileError}
+                  </p>
+                )}
+
+                {overflowPreflight.typographyPreviews.length > 0 && (
+                  <div className="space-y-1.5 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2">
+                    <p className="font-semibold text-[#1C1917]">
+                      Çözümlenen tipografi ve çerçeve özeti (
+                      {selectedProfile.typographySource === 'idml-derived'
+                        ? 'IDML kaynaklı'
+                        : 'sabit v1'}
+                      )
+                    </p>
+                    <ul className="space-y-1 text-[11px] text-[#57534E]">
+                      {overflowPreflight.typographyPreviews.map((preview) => (
+                        <li key={preview.articleId} className="space-y-0.5">
+                          <div>
+                            <strong className="text-[#1C1917]">{preview.articleTitle}</strong>:{' '}
+                            <span className="font-mono-tabular">
+                              {preview.fontSizePt}pt / {preview.leadingPt}pt
+                            </span>
+                            {preview.bodyStyleName ? ` (${preview.bodyStyleName})` : ''} ·{' '}
+                            {preview.frameCount > 0 ? `${preview.frameCount} kaynak çerçeve` : 'çerçeve bekleniyor'} ·{' '}
+                            {preview.columnCount} sütun · {preview.columnGutterPt}pt oluk
+                          </div>
+                          {preview.fallbackWarnings.map((warning, wIdx) => (
+                            <p key={wIdx} className="text-[#92400E]">
+                              Uyarı: {warning}
+                            </p>
+                          ))}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {overflowPreflight.issues.length > 0 && (
+                  <div
+                    role="alert"
+                    aria-label="Taşma profili ön kontrol uyarıları"
+                    className="space-y-1 rounded border border-[#F59E0B] bg-[#FFFBEB] p-2 text-[#92400E]"
+                  >
+                    <p className="font-semibold">Ön kontrol engelleri</p>
+                    <ul className="list-disc space-y-1 pl-4">
+                      {overflowPreflight.issues.map((issue, idx) => (
+                        <li key={`${issue.code}-${issue.articleId ?? idx}`}>{issue.messageTr}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           <fieldset
             className="space-y-1.5 rounded border border-[#E7E2D8] bg-white p-3"

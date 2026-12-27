@@ -67,7 +67,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
-import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import { CompositionRefusalError, composeOverflowSafe, listCompositionProfiles, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -469,9 +469,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     jobs: jobStore,
     compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
-        if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-        const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
-          article: articles[0]!.article, sourceDocxBytes: articles[0]!.sourceDocxBytes });
+        const result = await composeOverflowSafe({ request, sourceIdmlBytes, articles });
         return {
           bytes: result.buffer, warnings: result.warnings, overset: 'not-measured',
           nativeLayoutVerified: false, classification: 'structurally-composed',
@@ -1005,6 +1003,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 1. GET /api/health
+  app.get('/api/composition-profiles', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({ profiles: listCompositionProfiles() });
+  });
+
   app.get('/api/health', async (_req, res) => {
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();

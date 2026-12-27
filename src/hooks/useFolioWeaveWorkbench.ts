@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   AIArticleProposal,
+  CompositionProfileRef,
   EditOperation,
   IssueCompositionRequest,
   IssuePlanArticleItem,
@@ -900,6 +901,27 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
     apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
 
+  const handleBindPlanCompositionProfile = async (
+    planId: string,
+    expectedVersion: number,
+    compositionProfileRef: CompositionProfileRef | null
+  ) => {
+    const op = sessionController.beginOperation({ trackBusy: false });
+    try {
+      const res = await apiClient.updateIssuePlan(planId, {
+        expectedVersion,
+        compositionProfileRef,
+      });
+      if (op.isCurrent()) {
+        setStatusBanner(null);
+        await refreshWorkspace(op.session.projectId, op.session);
+      }
+      return res;
+    } finally {
+      op.finish();
+    }
+  };
+
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     const op = sessionController.beginOperation({ trackBusy: false });
     try {
@@ -1208,6 +1230,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handleBindPlanCompositionProfile,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
