@@ -10,6 +10,7 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  classifyEditorialSlotRole,
   collapseStyleName,
 } from '../../contracts/src/index.ts';
 
@@ -67,13 +68,8 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         if (!stories) continue;
         for (const story of stories) {
           for (const styleName of story.appliedParagraphStyles) {
-            const normalized = normalizeSlot(styleName);
-            if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) expectedSlots.add('caption');
-            else if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) expectedSlots.add('subtitle');
-            else if (/heading|arabaslik/.test(normalized)) expectedSlots.add('heading');
-            else if (/headline|title|baslik/.test(normalized)) expectedSlots.add('headline');
-            else if (/byline|author|yazar|imza/.test(normalized)) expectedSlots.add('byline');
-            else if (/quote|alinti/.test(normalized)) expectedSlots.add('pullQuote');
+            const role = classifyEditorialSlotRole(styleName, { includeBody: false });
+            if (role) expectedSlots.add(role);
           }
         }
       }

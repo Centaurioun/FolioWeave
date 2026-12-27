@@ -1,6 +1,12 @@
 import { z } from 'zod';
 
-export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export {
+  normalizeStyleName,
+  collapseStyleName,
+  classifyEditorialSlotRole,
+  type EditorialSlotRole,
+  type ClassifyEditorialSlotRoleOptions,
+} from './style-normalization.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
