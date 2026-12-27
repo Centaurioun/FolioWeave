@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
+  decodeAndValidateXmlBuffer,
   inspectIdmlArchiveSession,
   type ValidatedArchiveSession,
 } from '../index.ts';
@@ -602,7 +603,10 @@ export async function composeIdmlStoriesWithSessions(
     const entry = sourceEntries.get(target.filePath);
     if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
     if (targetXml.has(target.filePath)) throw new Error(`Multiple target identities resolve to one Story entry: ${target.filePath}`);
-    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entry.buffer.toString('utf8'), paragraphs), 'utf8'));
+    targetXml.set(
+      target.filePath,
+      Buffer.from(rewriteStoryXml(decodeAndValidateXmlBuffer(entry.buffer, target.filePath), paragraphs), 'utf8')
+    );
   }
 
   const zip = new JSZip();

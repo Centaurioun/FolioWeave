@@ -495,6 +495,7 @@ export const DocxFidelityCompilerOptionsSchema = z.object({
   maxSingleEntryUncompressedBytes: z.number().optional(),
   maxEntries: z.number().optional(),
   maxCompressionRatio: z.number().optional(),
+  maxXmlDepth: z.number().optional(),
 });
 
 export type DocxFidelityCompilerOptions = z.infer<typeof DocxFidelityCompilerOptionsSchema>;

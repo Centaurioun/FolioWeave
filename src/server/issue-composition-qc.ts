@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { XMLParser } from 'fast-xml-parser';
 import {
+  decodeAndValidateXmlBuffer,
   inspectIdmlArchiveSession,
   STORY_METADATA_LOCAL_TAGS,
   type ValidatedArchiveSession,
@@ -36,7 +37,15 @@ export interface ValidateIssueCompositionOptions {
   allowLayoutSpreadChanges?: boolean;
 }
 
-const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  textNodeName: '#text',
+  processEntities: false,
+  parseTagValue: false,
+  trimValues: false,
+});
+export const issueCompositionQcParser = parser;
 const orderedParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -52,7 +61,37 @@ type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> 
 const PARAGRAPH_BLOCK_SENTINEL = Symbol('PARAGRAPH_BLOCK');
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
-const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+function unescapePredefinedXmlEntities(value: string): string {
+  if (!value.includes('&')) return value;
+  return value.replace(
+    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
+    (match, entity: string) => {
+      if (entity === 'lt') return '<';
+      if (entity === 'gt') return '>';
+      if (entity === 'quot') return '"';
+      if (entity === 'apos') return "'";
+      if (entity === 'amp') return '&';
+      const isHex = entity.startsWith('#x');
+      const cp = Number.parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+      if (
+        Number.isInteger(cp) &&
+        (cp === 0x9 ||
+          cp === 0xa ||
+          cp === 0xd ||
+          (cp >= 0x20 && cp <= 0xd7ff) ||
+          (cp >= 0xe000 && cp <= 0xfffd) ||
+          (cp >= 0x10000 && cp <= 0x10ffff))
+      ) {
+        return String.fromCodePoint(cp);
+      }
+      return match;
+    }
+  );
+}
+const attr = (node: any, name: string) => {
+  const raw = node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
+  return typeof raw === 'string' ? unescapePredefinedXmlEntities(raw) : raw;
+};
 const getLocalName = (tagName: string): string => {
   const colonIdx = tagName.indexOf(':');
   return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
@@ -139,7 +178,8 @@ function assertSupportedChildren(
 }
 const decodeContents = (value: unknown): string => {
   if (value === undefined || value === null) return '';
-  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'string') return unescapePredefinedXmlEntities(value);
+  if (typeof value === 'number') return String(value);
   if (Array.isArray(value)) return value.map(decodeContents).join('');
   if (typeof value === 'object') return decodeContents((value as any)['#text']);
   return '';
@@ -213,8 +253,8 @@ export async function validateIssueCompositionOutput(
   for (const [path, expected] of mapTargets) {
     const entry = outputSession.entries.get(path);
     if (!entry) throw new Error(`QC_OUTPUT_STORY_MISSING:${expected.storyId}`);
-    const sourceXml = sourceSession.entries.get(path)!.buffer.toString('utf8');
-    const outputXml = entry.buffer.toString('utf8');
+    const sourceXml = decodeAndValidateXmlBuffer(sourceSession.entries.get(path)!.buffer, path);
+    const outputXml = decodeAndValidateXmlBuffer(entry.buffer, path);
     const root = parser.parse(outputXml);
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);

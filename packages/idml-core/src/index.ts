@@ -114,6 +114,164 @@ export function assertXmlSafeNoEntities(xmlText: string, entryPath: string): voi
   }
 }
 
+const SUPPORTED_XML_ENCODINGS = new Set([
+  'utf-8',
+  'utf8',
+  'utf-16',
+  'utf-16le',
+  'utf-16be',
+  'us-ascii',
+  'ascii',
+]);
+
+function isAsciiXmlWhitespaceByte(byte: number): boolean {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
+}
+
+function detectXmlBufferEncoding(
+  buffer: Buffer,
+  entryPath: string
+): 'utf-8' | 'utf-16le' | 'utf-16be' {
+  const len = buffer.byteLength;
+  if (len === 0) return 'utf-8';
+
+  // Reject UTF-32 BOMs and BOM-less UTF-32 XML headers before 2-byte UTF-16 BOM checks
+  if (len >= 4) {
+    const b0 = buffer[0]!;
+    const b1 = buffer[1]!;
+    const b2 = buffer[2]!;
+    const b3 = buffer[3]!;
+    if (
+      (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00) ||
+      (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff) ||
+      (b0 === 0x00 && b1 === 0x00 && b2 === 0x00 && b3 === 0x3c) ||
+      (b0 === 0x3c && b1 === 0x00 && b2 === 0x00 && b3 === 0x00)
+    ) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`
+      );
+    }
+    if (b0 === 0x4c && b1 === 0x6f && b2 === 0xa7 && b3 === 0x94) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen EBCDIC XML kodlaması içeriyor.`
+      );
+    }
+  }
+
+  // UTF-8 BOM
+  if (len >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return 'utf-8';
+  }
+
+  // UTF-16LE BOM
+  if (len >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    if (len % 2 !== 0) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16LE XML verisi içeriyor.`
+      );
+    }
+    return 'utf-16le';
+  }
+
+  // UTF-16BE BOM
+  if (len >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    if (len % 2 !== 0) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16BE XML verisi içeriyor.`
+      );
+    }
+    return 'utf-16be';
+  }
+
+  // BOM-less UTF-16BE and UTF-16LE XML header detection (skipping leading UTF-16 ASCII whitespace)
+  if (len >= 4) {
+    let offset = 0;
+    while (offset + 1 < len && buffer[offset] === 0x00 && isAsciiXmlWhitespaceByte(buffer[offset + 1]!)) {
+      offset += 2;
+    }
+    if (
+      offset + 3 < len &&
+      buffer[offset] === 0x00 &&
+      buffer[offset + 1] === 0x3c &&
+      buffer[offset + 2] === 0x00 &&
+      buffer[offset + 3] !== 0x00
+    ) {
+      if (len % 2 !== 0) {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16BE XML verisi içeriyor.`
+        );
+      }
+      return 'utf-16be';
+    }
+
+    offset = 0;
+    while (offset + 1 < len && isAsciiXmlWhitespaceByte(buffer[offset]!) && buffer[offset + 1] === 0x00) {
+      offset += 2;
+    }
+    if (
+      offset + 3 < len &&
+      buffer[offset] === 0x3c &&
+      buffer[offset + 1] === 0x00 &&
+      buffer[offset + 2] !== 0x00 &&
+      buffer[offset + 3] === 0x00
+    ) {
+      if (len % 2 !== 0) {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16LE XML verisi içeriyor.`
+        );
+      }
+      return 'utf-16le';
+    }
+  }
+
+  return 'utf-8';
+}
+
+/**
+ * Decodes an XML buffer synchronously using Node's built-in TextDecoder (UTF-8, UTF-16LE, UTF-16BE).
+ * Rejects unsupported encodings, invalid byte sequences, and illegal XML 1.0 NUL bytes.
+ */
+export function decodeXmlBuffer(buffer: Buffer, entryPath: string): string {
+  const encoding = detectXmlBufferEncoding(buffer, entryPath);
+  let text: string;
+  try {
+    const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: false });
+    text = decoder.decode(buffer);
+  } catch (err) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz ${encoding.toUpperCase()} bayt dizisi içeriyor (${(err as Error).message}).`
+    );
+  }
+
+  if (text.includes('\0')) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" yasaklanmış NUL (0x00) baytı içeriyor.`
+    );
+  }
+
+  const xmlDeclMatch = /^\s*<\?xml\b[^>]*\bencoding\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(text);
+  if (xmlDeclMatch) {
+    const declared = (xmlDeclMatch[1] ?? xmlDeclMatch[2] ?? '').trim().toLowerCase();
+    if (declared && !SUPPORTED_XML_ENCODINGS.has(declared)) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlama bildirimi içeriyor (${declared}).`
+      );
+    }
+  }
+
+  return text;
+}
+
+/**
+ * Decodes an XML/RELS buffer (UTF-8, UTF-16LE, UTF-16BE) and enforces `assertXmlSafeNoEntities`
+ * on the decoded text so UTF-16 or obfuscated DOCTYPE/ENTITY/ELEMENT/ATTLIST payloads fail closed.
+ */
+export function decodeAndValidateXmlBuffer(buffer: Buffer, entryPath: string): string {
+  const xmlText = decodeXmlBuffer(buffer, entryPath);
+  assertXmlSafeNoEntities(xmlText, entryPath);
+  return xmlText;
+}
+
 /**
  * Inspects the raw ZIP Central Directory headers BEFORE JSZip decompresses or normalizes anything.
  * This catches Zip-Slip paths (that JSZip might normalize) and declared oversize entries/ratios pre-allocation.
@@ -667,14 +825,13 @@ export async function inspectIdmlArchiveSession(
 
     const lowerName = name.toLowerCase();
     const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
-    if (isXmlOrRels || name === 'mimetype') {
-      const text = entry.buffer.toString('utf8');
-      if (isXmlOrRels) {
-        assertXmlSafeNoEntities(text, name);
-      }
-      if (name.endsWith('.xml') || name === 'mimetype') {
+    if (isXmlOrRels) {
+      const text = decodeAndValidateXmlBuffer(entry.buffer, name);
+      if (name.endsWith('.xml')) {
         rawFiles.set(name, text);
       }
+    } else if (name === 'mimetype') {
+      rawFiles.set(name, entry.buffer.toString('utf8'));
     }
   }
 

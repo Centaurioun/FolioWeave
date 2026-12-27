@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import {
-  assertXmlSafeNoEntities,
+  decodeAndValidateXmlBuffer,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
@@ -39,6 +39,7 @@ export interface ContentLedgerOptions {
   maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
+  maxXmlDepth?: number;
 }
 
 type InlineStyle = { bold: boolean; italic: boolean; underline: boolean; characterStyle: string | null };
@@ -431,9 +432,13 @@ export function buildDocxContentLedgerFromEntries(
   const entries = archive.entries as ArchiveEntries;
   const partPath = 'word/document.xml';
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  const rels = parseRelationships(entries, partPath);
+  const rels = parseRelationships(entries, partPath, options.maxXmlDepth);
   const document = (archive.parsedDocumentXml ??
-    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer.toString('utf8'), partPath)) as XmlNode[];
+    parseSafeDocxXml<XmlNode[]>(
+      decodeAndValidateXmlBuffer(entries.get(partPath)!.buffer, partPath),
+      partPath,
+      options.maxXmlDepth !== undefined ? { maxNestingDepth: options.maxXmlDepth } : undefined
+    )) as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -558,7 +563,12 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits);
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+  for (const [name, entry] of entries) {
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
+      decodeAndValidateXmlBuffer(entry.buffer, name);
+    }
+  }
   return buildDocxContentLedgerFromEntries(
     {
       entries,

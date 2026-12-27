@@ -9,11 +9,15 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
-  assertXmlSafeNoEntities,
+  decodeAndValidateXmlBuffer,
   loadAndValidateZipArchive,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import {
+  assertXmlNestingDepth,
+  DEFAULT_MAX_XML_NESTING_DEPTH,
+  parseSafeDocxXml,
+} from './safe-xml-parser.ts';
 import {
   formatDocxSourceBlockId,
   hasParagraphContent,
@@ -26,9 +30,11 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  IMAGE_RELATIONSHIP_TYPE,
   isUnsupportedConstructFlag,
   matchesTag,
   parseRelationships,
+  resolvePartTarget,
   selectAlternateContentBranch,
   traverseTableNode,
   type OrderedXmlNode,
@@ -37,6 +43,8 @@ import {
 } from './ooxml-traversal.ts';
 
 export {
+  assertXmlNestingDepth,
+  DEFAULT_MAX_XML_NESTING_DEPTH,
   parseSafeDocxXml,
   createBoundedXmlEntityDecoder,
   SAFE_DOCX_XML_ENTITY_LIMITS,
@@ -156,9 +164,10 @@ export interface DocxParseOptions {
   maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
+  maxXmlDepth?: number;
 }
 
-interface ParagraphExtraction {
+export interface ParagraphExtraction {
   text: string;
   styleVal: string | null;
   alignment: string | null;
@@ -183,7 +192,7 @@ interface ParagraphExtraction {
   unsupportedFlags: Set<string>;
 }
 
-function createEmptyParagraphExtraction(): ParagraphExtraction {
+export function createEmptyParagraphExtraction(): ParagraphExtraction {
   return {
     text: '',
     styleVal: null,
@@ -251,7 +260,18 @@ interface WalkContext {
   revisionBuffer: { text: string } | null;
 }
 
-function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ctx: WalkContext): void {
+function walkRunNode(
+  runChildren: OrderedXmlNode[],
+  acc: ParagraphExtraction,
+  ctx: WalkContext,
+  depth = 0,
+  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+): void {
+  if (depth > maxDepth) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH: OOXML paragraf yürütücü derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
+    );
+  }
   let runBold = false;
   let runItalic = false;
   let runUnderline = false;
@@ -328,7 +348,7 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
       acc.unsupportedFlags.add('commentReference');
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict') || matchesTag(tag, 'object')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(grandChildren, acc, ctx);
+      walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara')) {
       acc.hasMath = true;
       acc.hasUnsupportedConstruct = true;
@@ -337,10 +357,10 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(grandChildren);
       if (selected.children.length > 0) {
-        walkRunNode(selected.children, acc, ctx);
+        walkRunNode(selected.children, acc, ctx, depth + 1, maxDepth);
       }
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(grandChildren, acc, ctx);
+      walkRunNode(grandChildren, acc, ctx, depth + 1, maxDepth);
     } else {
       const specialToken = extractSpecialInlineToken(child);
       if (specialToken) {
@@ -360,7 +380,7 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
           acc.hasUnsupportedConstruct = true;
         }
       } else if (grandChildren.length > 0) {
-        walkParagraphChildren(grandChildren, acc, ctx);
+        walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
       }
     }
   }
@@ -376,11 +396,18 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
   }
 }
 
-function walkParagraphChildren(
+export function walkParagraphChildren(
   nodes: OrderedXmlNode[],
   acc: ParagraphExtraction,
-  ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null }
+  ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null },
+  depth = 0,
+  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
 ): void {
+  if (depth > maxDepth) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH: OOXML paragraf yürütücü derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
+    );
+  }
   for (const node of nodes) {
     if ('#text' in node) {
       continue;
@@ -391,17 +418,23 @@ function walkParagraphChildren(
     if (matchesTag(tag, 'pPr')) {
       inspectParagraphProperties(children, acc);
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(children, acc, ctx);
+      walkRunNode(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'ins')) {
       acc.hasTrackedChanges = true;
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: false,
-        inInsertion: true,
-        revisionBuffer: revBuf,
-      });
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: false,
+          inInsertion: true,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -413,11 +446,17 @@ function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: true,
-        inInsertion: false,
-        revisionBuffer: revBuf,
-      });
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: true,
+          inInsertion: false,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -430,11 +469,17 @@ function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: true,
-        inInsertion: false,
-        revisionBuffer: revBuf,
-      });
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: true,
+          inInsertion: false,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -447,11 +492,17 @@ function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: false,
-        inInsertion: true,
-        revisionBuffer: revBuf,
-      });
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: false,
+          inInsertion: true,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -460,19 +511,19 @@ function walkParagraphChildren(
       });
     } else if (matchesTag(tag, 'hyperlink')) {
       acc.hasLinks = true;
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'fldSimple')) {
       acc.unsupportedFlags.add('fldSimple');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'sdt')) {
       acc.unsupportedFlags.add('structuredDocumentTag(w:sdt)');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'smartTag')) {
       acc.unsupportedFlags.add('smartTag');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'blip')) {
       const embed = getAttr(node, 'embed');
       if (embed) acc.embedRelIds.push(embed);
@@ -484,10 +535,10 @@ function walkParagraphChildren(
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(children);
       if (selected.children.length > 0) {
-        walkParagraphChildren(selected.children, acc, ctx);
+        walkParagraphChildren(selected.children, acc, ctx, depth + 1, maxDepth);
       }
     } else if (children.length > 0) {
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     }
   }
 }
@@ -548,23 +599,36 @@ function collectTraversedTableParagraphs(
 
 function extractTableSummary(
   tblNode: OrderedXmlNode,
-  prefix: string
+  prefix: string,
+  maxXmlDepth = DEFAULT_MAX_XML_NESTING_DEPTH
 ): TableExtractionSummary {
-  const traversed = traverseTableNode<ParagraphExtraction>(tblNode, prefix, {
-    parseParagraph: (pNode) => {
-      const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(pNode), acc);
-      const flags = Array.from(acc.unsupportedFlags);
-      return {
-        paragraph: acc,
-        unsupportedFlags: flags,
-        hasUnsupportedConstruct:
-          acc.hasMath ||
-          acc.hasUnsupportedConstruct ||
-          flags.some(isUnsupportedConstructFlag),
-      };
+  const traversed = traverseTableNode<ParagraphExtraction>(
+    tblNode,
+    prefix,
+    {
+      parseParagraph: (pNode) => {
+        const acc = createEmptyParagraphExtraction();
+        walkParagraphChildren(
+          getChildren(pNode),
+          acc,
+          { inDeletion: false, inInsertion: false, revisionBuffer: null },
+          0,
+          maxXmlDepth
+        );
+        const flags = Array.from(acc.unsupportedFlags);
+        return {
+          paragraph: acc,
+          unsupportedFlags: flags,
+          hasUnsupportedConstruct:
+            acc.hasMath ||
+            acc.hasUnsupportedConstruct ||
+            flags.some(isUnsupportedConstructFlag),
+        };
+      },
     },
-  });
+    0,
+    maxXmlDepth
+  );
 
   const allParagraphs = collectTraversedTableParagraphs(traversed);
   const revisions: DocxTrackedRevision[] = [];
@@ -672,25 +736,28 @@ export async function parseDocxBuffer(
     );
   }
 
+  const maxXmlDepth = options.maxXmlDepth ?? DEFAULT_MAX_XML_NESTING_DEPTH;
+
   let embeddedMediaCount = 0;
+  let docXmlText: string | undefined;
   for (const [name, entry] of entries.entries()) {
     if (name.startsWith('word/media/')) {
       embeddedMediaCount++;
     }
-    if (name.endsWith('.xml') || name.endsWith('.rels')) {
-      const xmlStr = entry.buffer.toString('utf8');
-      assertXmlSafeNoEntities(xmlStr, name);
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
+      const xmlStr = decodeAndValidateXmlBuffer(entry.buffer, name);
+      if (name === 'word/document.xml') {
+        docXmlText = xmlStr;
+      }
     }
   }
 
-  const docXmlText = entries.get('word/document.xml')!.buffer.toString('utf8');
+  const resolvedDocXmlText =
+    docXmlText ?? decodeAndValidateXmlBuffer(entries.get('word/document.xml')!.buffer, 'word/document.xml');
 
-  // Parse relationship map if present using shared OOXML relationship parser
-  const relEntries = parseRelationships(entries, 'word/document.xml');
-  const relMap = new Map<string, string>();
-  for (const [id, rel] of relEntries.entries()) {
-    relMap.set(id, rel.target);
-  }
+  // Retain full RelationshipEntry metadata (`external`, `type`, `ambiguous`) for safe image resolution
+  const relEntries = parseRelationships(entries, 'word/document.xml', maxXmlDepth);
 
   interface ExtractedNoteData {
     text: string;
@@ -706,7 +773,7 @@ export async function parseDocxBuffer(
     kind: 'footnote' | 'endnote'
   ): Map<string, ExtractedNoteData> => {
     const map = new Map<string, ExtractedNoteData>();
-    for (const rawNote of extractRawNotes(entries, partPath, kind)) {
+    for (const rawNote of extractRawNotes(entries, partPath, kind, maxXmlDepth)) {
       const paraTexts: string[] = [];
       const noteRevisions: DocxTrackedRevision[] = [];
       const noteUnsupported = new Set<string>();
@@ -714,7 +781,13 @@ export async function parseDocxBuffer(
       let noteHasUnsupported = false;
       for (const pNode of rawNote.paragraphs) {
         const acc = createEmptyParagraphExtraction();
-        walkParagraphChildren(getChildren(pNode), acc);
+        walkParagraphChildren(
+          getChildren(pNode),
+          acc,
+          { inDeletion: false, inInsertion: false, revisionBuffer: null },
+          0,
+          maxXmlDepth
+        );
         if (acc.text.length > 0) {
           paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
         }
@@ -749,7 +822,9 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap('word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap('word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(resolvedDocXmlText, 'word/document.xml', {
+    maxNestingDepth: maxXmlDepth,
+  });
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
     if (matchesTag(getTagName(rootNode), 'document')) {
@@ -776,6 +851,36 @@ export async function parseDocxBuffer(
   const consumedEndnoteIds = new Set<string>();
   const pendingEndnoteRefs: Array<{ parentBlockId: string; endnoteId: string }> = [];
   const recordedImageTargets = new Set<string>();
+
+  const resolveSafeEmbeddedImageTarget = (
+    rId: string,
+    sourcePart: string,
+    primaryRels: RelationshipMap,
+    fallbackRels?: RelationshipMap
+  ): string | null => {
+    const rel = primaryRels.get(rId) ?? fallbackRels?.get(rId);
+    if (!rel) {
+      return `word/media/${rId}`;
+    }
+    if (rel.external || rel.ambiguous) {
+      warnings.push(
+        `Güvenlik/bütünlük nedeniyle "${rId}" görsel ilişkisi (${rel.external ? 'harici hedef' : 'çakışan/belirsiz ilişki'}) gömülü görsel olarak yoksayıldı.`
+      );
+      return null;
+    }
+    if (!resolvePartTarget(sourcePart, rel.target)) {
+      warnings.push(
+        `Güvenlik/bütünlük nedeniyle "${rId}" görsel hedefi ("${rel.target}") geçersiz paket yolu olduğundan yoksayıldı.`
+      );
+      return null;
+    }
+    if (rel.type && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
+      warnings.push(
+        `"${rId}" ilişkisi görsel türünde olmadığı için (${rel.type}) inceleme gerektiriyor.`
+      );
+    }
+    return rel.target;
+  };
 
   const recordEmbeddedImage = (
     targetPath: string,
@@ -811,8 +916,10 @@ export async function parseDocxBuffer(
         trackedInsertionsCount += fnData.revisions.filter((r) => r.type === 'insertion').length;
         trackedDeletionsCount += fnData.revisions.filter((r) => r.type === 'deletion').length;
         for (const rId of fnData.embedRelIds) {
-          const targetPath = fnData.rels.get(rId)?.target ?? relMap.get(rId) ?? `word/media/${rId}`;
-          recordEmbeddedImage(targetPath, fnData.text.trim() || null);
+          const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/footnotes.xml', fnData.rels, relEntries);
+          if (targetPath) {
+            recordEmbeddedImage(targetPath, fnData.text.trim() || null);
+          }
         }
 
         segments.push({
@@ -869,7 +976,13 @@ export async function parseDocxBuffer(
 
     if (matchesTag(tag, 'p')) {
       const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(blockNode), acc);
+      walkParagraphChildren(
+        getChildren(blockNode),
+        acc,
+        { inDeletion: false, inInsertion: false, revisionBuffer: null },
+        0,
+        maxXmlDepth
+      );
 
       // Preserve exact source text without trimming leading/trailing spaces!
       const rawText = acc.text.replace(/\r\n/g, '\n');
@@ -913,8 +1026,10 @@ export async function parseDocxBuffer(
         const msg = `${sourceBlockId}: Paragraf içi gömülü görsel/çizim referansı tespit edildi.`;
         notes.push(msg);
         for (const rId of acc.embedRelIds) {
-          const targetPath = relMap.get(rId) ?? `word/media/${rId}`;
-          recordEmbeddedImage(targetPath, rawText.trim() || null);
+          const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/document.xml', relEntries);
+          if (targetPath) {
+            recordEmbeddedImage(targetPath, rawText.trim() || null);
+          }
         }
       }
       if (acc.hasFootnoteRefs) {
@@ -1002,7 +1117,11 @@ export async function parseDocxBuffer(
       tablesDetected++;
       blockCounter++;
       const sourceBlockId = `block-${blockCounter}`;
-      const tblSummary = extractTableSummary(blockNode, `word/document.xml/body/tbl[${tablesDetected - 1}]`);
+      const tblSummary = extractTableSummary(
+        blockNode,
+        `word/document.xml/body/tbl[${tablesDetected - 1}]`,
+        maxXmlDepth
+      );
       trackedInsertionsCount += tblSummary.revisions.filter((r) => r.type === 'insertion').length;
       trackedDeletionsCount += tblSummary.revisions.filter((r) => r.type === 'deletion').length;
       const words = tblSummary.text.trim()
@@ -1014,8 +1133,10 @@ export async function parseDocxBuffer(
       tableNotes.push(warnMsg);
 
       for (const rId of tblSummary.embedRelIds) {
-        const targetPath = relMap.get(rId) ?? `word/media/${rId}`;
-        recordEmbeddedImage(targetPath, tblSummary.text.trim() || null, true);
+        const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/document.xml', relEntries);
+        if (targetPath) {
+          recordEmbeddedImage(targetPath, tblSummary.text.trim() || null, true);
+        }
       }
       if (tblSummary.hasMath) {
         const mathMsg = `${sourceBlockId}: Tablo hücresinde Word matematiksel denklem (oMath) öğesi tespit edildi; manuel kontrol gerekir.`;
@@ -1179,8 +1300,10 @@ export async function parseDocxBuffer(
       trackedInsertionsCount += enData.revisions.filter((r) => r.type === 'insertion').length;
       trackedDeletionsCount += enData.revisions.filter((r) => r.type === 'deletion').length;
       for (const rId of enData.embedRelIds) {
-        const targetPath = enData.rels.get(rId)?.target ?? relMap.get(rId) ?? `word/media/${rId}`;
-        recordEmbeddedImage(targetPath, enData.text.trim() || null);
+        const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/endnotes.xml', enData.rels, relEntries);
+        if (targetPath) {
+          recordEmbeddedImage(targetPath, enData.text.trim() || null);
+        }
       }
 
       segments.push({
