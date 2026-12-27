@@ -8,7 +8,7 @@ import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
-const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
+export const LocalArtifactManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
 type ValidationStatus = 'unverified' | 'structural';
@@ -327,7 +327,7 @@ export class LocalArtifactStore {
     try {
       const opened = await file.stat();
       if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
-      const value = ManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
+      const value = LocalArtifactManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
       const map = new Map<string, NativeArtifactMetadata>();
       for (const raw of value.artifacts) {
         const entry = NativeArtifactMetadataSchema.parse(raw);
