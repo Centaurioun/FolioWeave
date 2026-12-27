@@ -17,7 +17,10 @@ import {
   createApplicationBackup,
 } from '../src/server/local-backup.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 
 const execFileAsync = promisify(execFile);
 const PAIRING_SECRET = 'locally-configured-pairing-secret-0123456789abcdef';
@@ -38,12 +41,15 @@ async function stopServer(server: Server) {
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
 }
 
-async function setupDataRoot(root: string) {
+async function setupDataRoot(root: string, options: { keepWriterLease?: boolean } = {}) {
   const dataRoot = path.join(root, 'data');
   await mkdir(dataRoot, { mode: 0o700 });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Audit Synthetic', publicationTitle: 'Audit Journal' });
+  if (!options.keepWriterLease) {
+    await releaseLeasedTestProjectRepository(repository);
+  }
   const artifactRoot = path.join(dataRoot, 'artifacts-v1');
   const artifacts = new LocalArtifactStore(artifactRoot);
   await artifacts.load();
@@ -69,7 +75,9 @@ async function runBackupCli(args: string[]) {
 test('GET /api/artifacts/audit requires local pairing when enabled and returns sorted read-only findings without leaking paths', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'folioweave-http-audit-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { dataRoot, artifactRoot, repository, project, artifacts, jobStore } = await setupDataRoot(root);
+  const { dataRoot, artifactRoot, repository, project, artifacts, jobStore } = await setupDataRoot(root, {
+    keepWriterLease: true,
+  });
 
   const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('immutable source bytes') });
   const corruptSource = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('corruptible source') });
