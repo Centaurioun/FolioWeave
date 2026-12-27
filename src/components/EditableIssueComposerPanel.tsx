@@ -12,27 +12,35 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
-  ContentSegment,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IssueCompositionRequest,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
+  type CompiledManuscriptCompositionContract,
+  type ContentSegment,
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IssueCompositionRequest,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
+  type BlockDirectEmphasisKey,
   blockIsBlocked,
+  buildProposalInputsKey,
   COMPOSER_BLOCKS_PER_PAGE,
-  ComposerArticleMappings,
+  type ComposerArticleMappings,
   computeOtherArticleStoryIds,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
   filterArticleBlocks,
+  formatDirectEmphasisLabel,
   formatEditorialRoleLabel,
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
+  isStyleGroupAmbiguityCoveredByEmphasisMappings,
+  resolveBlockStyleMapping,
+  sanitizeEmphasisStyleMappings,
   seedArticleMappings,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
@@ -153,6 +161,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [blockedOnly, setBlockedOnly] = useState(false);
   const [visibleBlockCount, setVisibleBlockCount] = useState(COMPOSER_BLOCKS_PER_PAGE);
+  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<{
+    projectId: string;
+    sourceIdmlFileId: string;
+    articleId: string;
+    sourceBlockId: string;
+    blockSearch: string;
+    roleFilter: string;
+    blockedOnly: boolean;
+  } | null>(null);
 
   // Column 3 collapsible per-article block inspector pagination
   const [expandedArticleBlocks, setExpandedArticleBlocks] = useState<Record<string, number>>({});
@@ -162,6 +179,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
   const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
   const [digestPending, setDigestPending] = useState(false);
+  const [compiledReportsByKey, setCompiledReportsByKey] = useState<Record<string, CompiledManuscriptResponse>>({});
+  const [compiledErrorsByKey, setCompiledErrorsByKey] = useState<Record<string, string>>({});
 
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
@@ -239,6 +258,64 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     [selectedArticleIds, articlesById]
   );
 
+  const selectedArticleKeys = useMemo(
+    () =>
+      selectedArticles
+        .map((article) => `${projectId}:${article.articleId}:${article.sourceSha256}`)
+        .join('|'),
+    [projectId, selectedArticles]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const missing = selectedArticles.filter(
+      (article) => !compiledReportsByKey[`${projectId}:${article.articleId}:${article.sourceSha256}`]
+    );
+    if (missing.length === 0) return;
+    void Promise.all(
+      missing.map(async (article) => {
+        const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+        try {
+          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
+          return { cacheKey, compiled, error: null as string | null };
+        } catch (err) {
+          return {
+            cacheKey,
+            compiled: null as CompiledManuscriptResponse | null,
+            error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
+          };
+        }
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setCompiledReportsByKey((previous) => {
+        let changed = false;
+        const next = { ...previous };
+        for (const item of results) {
+          if (item.compiled) {
+            next[item.cacheKey] = item.compiled;
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
+      setCompiledErrorsByKey((previous) => {
+        const next = { ...previous };
+        for (const item of results) {
+          if (item.compiled) {
+            delete next[item.cacheKey];
+          } else if (item.error) {
+            next[item.cacheKey] = item.error;
+          }
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, selectedArticleKeys]);
+
   const currentArticle = useMemo(
     () => selectedArticles.find((article) => article.articleId === viewArticleId) ?? selectedArticles[0],
     [selectedArticles, viewArticleId]
@@ -303,6 +380,42 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     [filteredCurrentBlocks, visibleBlockCount]
   );
 
+  const inspectedBlock =
+    inspectedSourceBlock?.projectId === projectId &&
+    inspectedSourceBlock.sourceIdmlFileId === sourceIdmlFileId &&
+    inspectedSourceBlock.articleId === currentArticle?.articleId &&
+    inspectedSourceBlock.blockSearch === blockSearch &&
+    inspectedSourceBlock.roleFilter === roleFilter &&
+    inspectedSourceBlock.blockedOnly === blockedOnly
+      ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
+      : null;
+
+  const openBlockForInspection = (sourceBlockId: string) => {
+    setInspectedSourceBlock({
+      projectId,
+      sourceIdmlFileId,
+      articleId: currentArticle!.articleId,
+      sourceBlockId,
+      blockSearch,
+      roleFilter,
+      blockedOnly,
+    });
+  };
+
+  const handleDetailScrollKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const pageStep = Math.max(1, element.clientHeight - 32);
+    if (event.key === 'PageDown' || event.key === 'PageUp' || event.key === 'Home' || event.key === 'End' || event.key === ' ') {
+      event.preventDefault();
+      if (event.key === 'Home') element.scrollTop = 0;
+      else if (event.key === 'End') element.scrollTop = element.scrollHeight;
+      else {
+        const direction = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) ? -1 : 1;
+        element.scrollTop += direction * pageStep;
+      }
+    }
+  };
+
   // Reset pagination when switching active article or changing Column 1 filters.
   useEffect(() => {
     setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
@@ -325,6 +438,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     [activeEditableStories, otherArticleStoryIds]
   );
 
+  const compiledContractsByArticleId = useMemo(() => {
+    const map = new Map<string, CompiledManuscriptCompositionContract | null>();
+    for (const article of selectedArticles) {
+      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+      map.set(article.articleId, compiledReportsByKey[cacheKey]?.contract ?? null);
+    }
+    return map;
+  }, [selectedArticles, projectId, compiledReportsByKey]);
+
   const articleReadiness = useMemo(
     () =>
       evaluateArticleReadiness({
@@ -332,16 +454,33 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         sortedBlocksByArticleId,
         roleSummariesByArticleId,
         styleGroupsByArticleId,
+        compiledContractsByArticleId,
         articleMappings,
         activeEditableStoryIds,
+      }).map((item) => {
+        const cacheKey = `${projectId}:${item.article.articleId}:${item.article.sourceSha256}`;
+        const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
+        const compiledError = compiledErrorsByKey[cacheKey] ?? null;
+        const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
+        return {
+          ...item,
+          compiledEntry,
+          compiledError,
+          lossReportUnsupported,
+          ready: item.ready && !lossReportUnsupported && Boolean(compiledEntry),
+        };
       }),
     [
       selectedArticles,
       sortedBlocksByArticleId,
       roleSummariesByArticleId,
       styleGroupsByArticleId,
+      compiledContractsByArticleId,
       articleMappings,
       activeEditableStoryIds,
+      projectId,
+      compiledReportsByKey,
+      compiledErrorsByKey,
     ]
   );
 
@@ -361,12 +500,18 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
-  const allReady = articleReadiness.length > 0 && readyArticleCount === articleReadiness.length && allTargetsDistinct;
+  const allLossReportsLoaded =
+    articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
+  const allReady =
+    articleReadiness.length > 0 &&
+    readyArticleCount === articleReadiness.length &&
+    allTargetsDistinct &&
+    allLossReportsLoaded;
   const busy = status === 'loading';
 
   const proposalInputsKey = useMemo(
     () =>
-      JSON.stringify({
+      buildProposalInputsKey({
         mode,
         selectedArticleIds,
         sourceIdmlFileId,
@@ -374,25 +519,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         projectId,
         planId: plan.planId,
         planVersion: plan.version,
-        articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
-          const articleMapping = articleMappings[article.articleId];
-          return {
-            id: article.articleId,
-            docxId: article.sourceFileId,
-            hash: article.sourceSha256,
-            targetStoryId,
-            styles: styleGroups.map((styleGroup) => {
-              const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
-              return {
-                role: styleGroup.role,
-                sourceStyleName: styleGroup.hasSiblingSourceStyles ? styleGroup.sourceStyleName : null,
-                p: mapped?.paragraphStyleId ?? null,
-                c: styleGroup.needsCharacterStyle ? mapped?.characterStyleId ?? null : null,
-              };
-            }),
-            blocks: blocks.map((block) => block.sourceBlockId),
-          };
-        }),
+        articles: articleReadiness.map(({ article, compiledEntry, blocks, styleGroups, targetStoryId }) => ({
+          article,
+          lossReportDigest: compiledEntry?.lossReportDigest ?? null,
+          blocks,
+          styleGroups,
+          targetStoryId,
+        })),
+        articleMappings,
       }),
     [
       mode,
@@ -438,6 +572,58 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
           targetStoryId,
           seededFromPlan: Boolean(targetStoryId && targetStoryId === planStoryId && current?.seededFromPlan),
           roleStyles: current?.roleStyles ?? {},
+          ...(current?.emphasisStyleMappings ? { emphasisStyleMappings: current.emphasisStyleMappings } : {}),
+        },
+      };
+    });
+  };
+
+  const updateEmphasisDirectStyle = (
+    articleId: string,
+    emphasisKey: BlockDirectEmphasisKey,
+    value: string
+  ) => {
+    setArticleMappings((previous) => {
+      const current = previous[articleId] ?? {
+        targetStoryId: '',
+        seededFromPlan: false,
+        roleStyles: {},
+      };
+      return {
+        ...previous,
+        [articleId]: {
+          ...current,
+          emphasisStyleMappings: {
+            ...current.emphasisStyleMappings,
+            [emphasisKey]: value || null,
+          },
+        },
+      };
+    });
+  };
+
+  const updateEmphasisNamedCharacterStyle = (
+    articleId: string,
+    styleName: string,
+    value: string
+  ) => {
+    setArticleMappings((previous) => {
+      const current = previous[articleId] ?? {
+        targetStoryId: '',
+        seededFromPlan: false,
+        roleStyles: {},
+      };
+      return {
+        ...previous,
+        [articleId]: {
+          ...current,
+          emphasisStyleMappings: {
+            ...current.emphasisStyleMappings,
+            characterStyles: {
+              ...(current.emphasisStyleMappings?.characterStyles ?? {}),
+              [styleName]: value || null,
+            },
+          },
         },
       };
     });
@@ -519,6 +705,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     if (!sourceIdml || !modeCountValid || !allReady) return;
     setDigestPending(true);
     try {
+      // Bind strictly to the exact lossReportDigest already displayed for user review;
+      // never silently fetch an unseen digest during confirmation.
+      const lossReportDigestsByArticleId = new Map<string, string>();
+      for (const { article, compiledEntry } of articleReadiness) {
+        if (!compiledEntry?.lossReportDigest) {
+          throw new Error('Kayıp muhasebesi raporu görüntülenmeden onaylanamaz.');
+        }
+        lossReportDigestsByArticleId.set(article.articleId, compiledEntry.lossReportDigest);
+      }
       const created = await createSignedIssueCompositionRequest({
         projectId,
         sourceIdml,
@@ -526,6 +721,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         mode,
         articleReadiness,
         articleMappings,
+        lossReportDigestsByArticleId,
       });
       setConfirmedProposal(created.request);
       setConfirmedProposalInputsKey(proposalInputsKey);
@@ -554,6 +750,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   };
 
   const currentArticleMapping = currentArticle ? articleMappings[currentArticle.articleId] : undefined;
+  const currentArticleReadiness = currentArticle
+    ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
+    : undefined;
+  const currentEmphasisRequirements = currentArticleReadiness?.emphasisRequirements;
+  const currentSanitizedEmphasis = sanitizeEmphasisStyleMappings(currentArticleMapping?.emphasisStyleMappings);
   const currentTargetStoryId =
     currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
       ? currentArticleMapping.targetStoryId
@@ -822,6 +1023,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
                             {block.role}
                           </span>
+                          {(block.text.length > 280 || block.text.includes('\n')) && (
+                            <button
+                              type="button"
+                              onClick={() => openBlockForInspection(block.sourceBlockId)}
+                              aria-label={`Tam metni incele — ${block.sourceBlockId}`}
+                              className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                            >
+                              Tam metni incele
+                            </button>
+                          )}
                         </div>
                       </div>
                       <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-[#1C1917]">
@@ -846,6 +1057,38 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                   </p>
                 )}
               </div>
+
+              {inspectedBlock && currentArticle && (
+                <section className="border-t border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label="Seçili kaynak bloğu">
+                  <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-semibold text-[#1C1917]">
+                        Tam kaynak bloğu · <code className="font-mono-tabular">{inspectedBlock.sourceBlockId}</code>
+                      </h4>
+                      <p className="mt-1 text-[11px] text-[#625C56]">
+                        {inspectedBlock.role}{inspectedBlock.styleName ? ` · ${inspectedBlock.styleName}` : ''} · {inspectedBlock.text.length} karakter
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInspectedSourceBlock(null)}
+                      className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#57534E] hover:bg-[#F3EFE6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                    >
+                      Kapat
+                    </button>
+                  </div>
+                  <div
+                    data-testid="selected-block-detail-scroll"
+                    role="region"
+                    aria-label={`${currentArticle.title} · ${inspectedBlock.sourceBlockId} tam blok metni`}
+                    tabIndex={0}
+                    onKeyDown={handleDetailScrollKeys}
+                    className="max-h-60 overflow-y-auto rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                  >
+                    <p className="whitespace-pre-wrap break-words">{inspectedBlock.text || '(Boş kaynak bloğu)'}</p>
+                  </div>
+                </section>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E2D8] bg-[#F7F4EE] px-3 py-2 text-xs">
                 <span className="font-mono-tabular text-[#57534E]">
@@ -928,7 +1171,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                 {currentStyleGroups.map((styleGroup, groupIndex) => {
                   const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const hasBlocked = styleGroup.blockedCount > 0;
+                  const ambiguityCovered = currentEmphasisRequirements
+                    ? isStyleGroupAmbiguityCoveredByEmphasisMappings(
+                        styleGroup,
+                        currentEmphasisRequirements,
+                        currentSanitizedEmphasis
+                      )
+                    : !styleGroup.hasAmbiguousDirectEmphasis;
+                  const hasBlocked =
+                    styleGroup.blockedCount > 0 || (styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered);
                   const controlSuffix = styleGroup.hasSiblingSourceStyles
                     ? `${styleGroup.role}-${groupIndex}`
                     : styleGroup.role;
@@ -1005,40 +1256,57 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </select>
                       </div>
 
-                      {styleGroup.needsCharacterStyle && (
-                        <div className="border-t border-[#E7E2D8]/70 pt-2">
-                          <label
-                            className="mb-1 block text-xs font-medium text-[#57534E]"
-                            htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
-                          >
-                            Mevcut karakter stili (satır içi vurgu)
-                          </label>
-                          <select
-                            id={`char-${currentArticle.articleId}-${controlSuffix}`}
-                            data-role={styleGroup.role}
-                            data-source-style={styleGroup.sourceStyleName ?? ''}
-                            className={inputClass}
-                            value={groupMapping?.characterStyleId ?? ''}
-                            onChange={(event) =>
-                              updateRoleStyle(
-                                currentArticle.articleId,
-                                styleGroup.groupKey,
-                                'characterStyleId',
-                                event.target.value
-                              )
-                            }
-                          >
-                            <option value="">Stil seçilmedi</option>
-                            {characterStyles.map((style) => (
-                              <option key={style.styleId} value={style.styleId}>
-                                {style.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                      {styleGroup.needsCharacterStyle &&
+                        !styleGroup.hasAmbiguousDirectEmphasis &&
+                        !currentEmphasisRequirements?.hasPartialInlineFormatting && (
+                          <div className="border-t border-[#E7E2D8]/70 pt-2">
+                            <label
+                              className="mb-1 block text-xs font-medium text-[#57534E]"
+                              htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
+                            >
+                              {styleGroup.mixedCharacterStyleBlocks
+                                ? `Mevcut karakter stili (yalnızca vurgulu ${styleGroup.characterStyleBlockCount}/${styleGroup.blockCount} blok)`
+                                : 'Mevcut karakter stili (satır içi vurgu)'}
+                            </label>
+                            <select
+                              id={`char-${currentArticle.articleId}-${controlSuffix}`}
+                              data-role={styleGroup.role}
+                              data-source-style={styleGroup.sourceStyleName ?? ''}
+                              className={inputClass}
+                              value={groupMapping?.characterStyleId ?? ''}
+                              onChange={(event) =>
+                                updateRoleStyle(
+                                  currentArticle.articleId,
+                                  styleGroup.groupKey,
+                                  'characterStyleId',
+                                  event.target.value
+                                )
+                              }
+                            >
+                              <option value="">Stil seçilmedi</option>
+                              {characterStyles.map((style) => (
+                                <option key={style.styleId} value={style.styleId}>
+                                  {style.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                      {styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered && (
+                        <p className="text-xs font-medium text-[#9A3412]">
+                          Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
+                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Aşağıdaki makale düzeyi vurgu eşlemesi kartından her vurguyu eşleyin.
+                        </p>
                       )}
 
-                      {hasBlocked && (
+                      {styleGroup.hasAmbiguousDirectEmphasis && ambiguityCovered && (
+                        <p className="text-xs font-medium text-[#15803D]">
+                          Karışık doğrudan vurgular ({styleGroup.distinctEmphasisKeys.join(', ')}) makale düzeyi vurgu eşlemesiyle karşılandı.
+                        </p>
+                      )}
+
+                      {styleGroup.blockedCount > 0 && (
                         <p className="text-xs font-medium text-[#9A3412]">
                           Bu rolde {styleGroup.blockedCount} desteklenmeyen veya inceleme bekleyen blok var. Oluşturma reddedilir.
                         </p>
@@ -1046,6 +1314,118 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                     </fieldset>
                   );
                 })}
+
+                {currentEmphasisRequirements &&
+                  (currentEmphasisRequirements.directEmphasis.length > 0 ||
+                    currentEmphasisRequirements.namedCharacterStyles.length > 0) && (
+                    <fieldset
+                      data-testid="article-emphasis-mapping-card"
+                      className={`space-y-3 rounded-md border bg-white p-3.5 ${
+                        (currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
+                          ? 'border-[#9A3412]/70'
+                          : 'border-[#E7E2D8]'
+                      }`}
+                      disabled={busy || disabled}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <legend className="text-sm font-semibold text-[#1C1917]">
+                          Makale düzeyi satır içi vurgu ve karakter stilleri
+                        </legend>
+                        <span
+                          className={`rounded px-2 py-0.5 font-mono-tabular text-xs font-semibold ${
+                            (currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
+                              ? 'bg-[#FFEDD5] text-[#9A3412]'
+                              : 'bg-[#DCFCE7] text-[#15803D]'
+                          }`}
+                        >
+                          {(currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
+                            ? `${currentArticleReadiness?.missingEmphasisCount} eksik vurgu eşlemesi`
+                            : 'Vurgu eşlemeleri hazır'}
+                        </span>
+                      </div>
+                      <p className="text-xs leading-5 text-[#57534E]">
+                        Derlenmiş DOCX koşularında gözlenen doğrudan vurgular ve adlandırılmış DOCX karakter stilleri her koşuya ayrı IDML karakter stili olarak uygulanır.
+                      </p>
+
+                      {currentEmphasisRequirements.directEmphasis.map((item) => {
+                        const selectId = `emphasis-${currentArticle.articleId}-${item.key}`;
+                        const selectedValue = currentArticleMapping?.emphasisStyleMappings?.[item.key] ?? '';
+                        return (
+                          <div key={item.key} className="space-y-1 border-t border-[#E7E2D8]/70 pt-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-medium text-[#1C1917]" htmlFor={selectId}>
+                                {formatDirectEmphasisLabel(item.key)}
+                              </label>
+                              <div className="flex items-center gap-1.5">
+                                {item.hasPartialInlineBlocks && (
+                                  <span className="rounded bg-[#FFEDD5] px-1.5 py-0.5 text-[11px] font-medium text-[#9A3412]">
+                                    satır içi
+                                  </span>
+                                )}
+                                <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
+                                  {item.blockCount} blok
+                                </span>
+                              </div>
+                            </div>
+                            <select
+                              id={selectId}
+                              data-emphasis-key={item.key}
+                              className={inputClass}
+                              value={selectedValue}
+                              onChange={(event) =>
+                                updateEmphasisDirectStyle(currentArticle.articleId, item.key, event.target.value)
+                              }
+                            >
+                              <option value="">Karakter stili seçilmedi</option>
+                              {characterStyles.map((style) => (
+                                <option key={style.styleId} value={style.styleId}>
+                                  {style.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+
+                      {currentEmphasisRequirements.namedCharacterStyles.map((item, styleIndex) => {
+                        const selectId = `named-char-style-${currentArticle.articleId}-${styleIndex}`;
+                        const selectedValue =
+                          currentArticleMapping?.emphasisStyleMappings?.characterStyles?.[item.styleName] ?? '';
+                        return (
+                          <div key={item.styleName} className="space-y-1 border-t border-[#E7E2D8]/70 pt-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-medium text-[#1C1917]" htmlFor={selectId}>
+                                DOCX karakter stili: <code className="font-mono-tabular">{item.styleName}</code>
+                              </label>
+                              <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
+                                {item.blockCount} blok
+                              </span>
+                            </div>
+                            <select
+                              id={selectId}
+                              data-docx-character-style={item.styleName}
+                              className={inputClass}
+                              value={selectedValue}
+                              onChange={(event) =>
+                                updateEmphasisNamedCharacterStyle(
+                                  currentArticle.articleId,
+                                  item.styleName,
+                                  event.target.value
+                                )
+                              }
+                            >
+                              <option value="">Karakter stili seçilmedi</option>
+                              {characterStyles.map((style) => (
+                                <option key={style.styleId} value={style.styleId}>
+                                  {style.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </fieldset>
+                  )}
               </div>
             </>
           )}
@@ -1085,13 +1465,33 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             tabIndex={0}
           >
             {articleReadiness.map(
-              ({ article, blocks, styleGroups, targetStoryId, ready, blockedCount, missingRolesCount }) => {
+              ({
+                article,
+                compiledEntry,
+                compiledError,
+                lossReportUnsupported,
+                blocks,
+                styleGroups,
+                emphasisRequirements,
+                targetStoryId,
+                ready,
+                blockedCount,
+                missingRolesCount,
+                missingEmphasisCount,
+              }) => {
                 const story = targetStoryId ? storiesById.get(targetStoryId) : undefined;
                 const articleMapping = articleMappings[article.articleId];
+                const sanitizedEmphasis = sanitizeEmphasisStyleMappings(articleMapping?.emphasisStyleMappings);
                 const styleGroupByKey = new Map(styleGroups.map((group) => [group.groupKey, group]));
                 const expandedLimit = expandedArticleBlocks[article.articleId] ?? 0;
                 const isExpanded = expandedLimit > 0;
                 const expandedBlocks = isExpanded ? blocks.slice(0, expandedLimit) : [];
+                const lossReport = compiledEntry?.lossReport;
+                const lossDigest = compiledEntry?.lossReportDigest;
+                const hasEmphasisSummary =
+                  emphasisRequirements.directEmphasis.length > 0 ||
+                  emphasisRequirements.namedCharacterStyles.length > 0 ||
+                  Boolean(sanitizedEmphasis);
 
                 return (
                   <article
@@ -1113,10 +1513,82 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         {ready && <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
                         {ready
                           ? 'Eşleme hazır'
+                          : lossReportUnsupported
+                          ? 'Desteklenmeyen DOCX yapısı'
+                          : !compiledEntry
+                          ? 'Kayıp raporu bekleniyor'
                           : blockedCount > 0
                           ? `${blockedCount} engelli blok`
+                          : missingRolesCount > 0 && missingEmphasisCount > 0
+                          ? `${missingRolesCount} eksik rol · ${missingEmphasisCount} eksik vurgu`
+                          : missingEmphasisCount > 0
+                          ? `${missingEmphasisCount} eksik vurgu eşlemesi`
                           : `${missingRolesCount} eksik eşleme`}
                       </span>
+                    </div>
+
+                    <div
+                      className={`rounded border p-2.5 text-xs ${
+                        lossReportUnsupported || compiledError
+                          ? 'border-[#F59E0B] bg-[#FFFBEB]'
+                          : 'border-[#E7E2D8] bg-[#FBF9F5]'
+                      }`}
+                      aria-label={`${article.title} kayıp muhasebesi raporu`}
+                    >
+                      <p className="font-semibold text-[#1C1917]">Kayıp muhasebesi raporu</p>
+                      {compiledError ? (
+                        <p className="mt-1 text-[#9A3412]">Kayıp raporu yüklenemedi: {compiledError}</p>
+                      ) : !lossReport || !lossDigest ? (
+                        <p className="mt-1 text-[#57534E]">Derlenmiş kayıp muhasebesi raporu yükleniyor…</p>
+                      ) : (
+                        <>
+                          <p className="mt-1 text-[#57534E]">
+                            Genel durum:{' '}
+                            <strong className="font-mono-tabular text-[#1C1917]">
+                              {lossReport.overallDisposition}
+                            </strong>
+                            {' · '}Bloklar: {lossReport.summary.supportedBlocks}/
+                            {lossReport.summary.totalSourceBlocks} desteklenen
+                            {lossReport.summary.reviewRequiredBlocks > 0
+                              ? `, ${lossReport.summary.reviewRequiredBlocks} inceleme gerekli`
+                              : ''}
+                            {lossReport.summary.unsupportedBlocks > 0
+                              ? `, ${lossReport.summary.unsupportedBlocks} desteklenmeyen`
+                              : ''}
+                            {' · '}Karakterler: {lossReport.summary.preservedCharacters}/
+                            {lossReport.summary.totalCharacters} korunan
+                          </p>
+                          <p className="mt-1 text-[#57534E]">
+                            Yapılar: tablo {lossReport.summary.tableCount} · dipnot{' '}
+                            {lossReport.summary.footnoteCount} · sonnot {lossReport.summary.endnoteCount} ·
+                            medya {lossReport.summary.mediaAssetCount} · alan{' '}
+                            {lossReport.summary.fieldReferenceCount}
+                          </p>
+                          <p className="mt-1 break-all text-[#57534E]">
+                            Kayıp raporu SHA-256:{' '}
+                            <code className="font-mono-tabular text-[#1C1917]">{lossDigest}</code>
+                          </p>
+                          {lossReport.findings.length === 0 ? (
+                            <p className="mt-1 text-[#15803D]">Kayıp veya inceleme bulgusu yok (0 bulgu).</p>
+                          ) : (
+                            <ul className="mt-1.5 space-y-1 border-t border-[#E7E2D8] pt-1.5">
+                              {lossReport.findings.map((finding, findingIndex) => (
+                                <li
+                                  key={`${finding.sourcePath}:${finding.blockId ?? 'doc'}:${finding.construct}:${findingIndex}`}
+                                  className="text-[#57534E]"
+                                >
+                                  <span className="font-mono-tabular font-semibold text-[#9A3412]">
+                                    [{finding.disposition}]
+                                  </span>{' '}
+                                  <code className="font-mono-tabular text-[#1C1917]">{finding.construct}</code>
+                                  {finding.blockId ? ` (${finding.blockId})` : ''}: {finding.reason}
+                                  {finding.evidenceText ? ` — "${finding.evidenceText}"` : ''}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </>
+                      )}
                     </div>
 
                     <table className="w-full border-collapse text-left text-xs">
@@ -1135,7 +1607,20 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           const characterStyle = mapped?.characterStyleId
                             ? stylesById.get(mapped.characterStyleId)
                             : undefined;
-                          const styleSummary = styleGroup.needsCharacterStyle
+                          const ambiguityCovered = isStyleGroupAmbiguityCoveredByEmphasisMappings(
+                            styleGroup,
+                            emphasisRequirements,
+                            sanitizedEmphasis
+                          );
+                          const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
+                            ? ambiguityCovered
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} · makale vurgu eşlemesi (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                              : `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                            : emphasisRequirements.hasPartialInlineFormatting && styleGroup.needsCharacterStyle
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} · makale vurgu eşlemesi`
+                            : styleGroup.mixedCharacterStyleBlocks
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+                            : styleGroup.needsCharacterStyle
                             ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                             : paragraphStyle?.name ?? 'atanmadı';
                           const rowLabel = styleGroup.hasSiblingSourceStyles
@@ -1150,6 +1635,52 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         })}
                       </tbody>
                     </table>
+
+                    {hasEmphasisSummary && (
+                      <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5">
+                        <p className="mb-1.5 text-xs font-semibold text-[#1C1917]">
+                          Makale vurgu ve karakter stili eşlemeleri
+                        </p>
+                        <table className="w-full border-collapse text-left text-xs">
+                          <thead>
+                            <tr className="border-b border-[#E7E2D8] text-[#625C56]">
+                              <th className="py-1 font-medium">Vurgu / DOCX karakter stili</th>
+                              <th className="py-1 font-medium">IDML karakter stili</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
+                            {emphasisRequirements.directEmphasis.map((item) => {
+                              const mappedId = sanitizedEmphasis?.[item.key];
+                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+                              return (
+                                <tr key={`review-direct-${item.key}`}>
+                                  <td className="py-1 pr-2 text-[#57534E]">
+                                    {formatDirectEmphasisLabel(item.key)} ({item.blockCount} blok)
+                                  </td>
+                                  <td className="py-1 break-words">
+                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                            {emphasisRequirements.namedCharacterStyles.map((item) => {
+                              const mappedId = sanitizedEmphasis?.characterStyles?.[item.styleName];
+                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+                              return (
+                                <tr key={`review-named-${item.styleName}`}>
+                                  <td className="py-1 pr-2 text-[#57534E]">
+                                    DOCX: {item.styleName} ({item.blockCount} blok)
+                                  </td>
+                                  <td className="py-1 break-words">
+                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
 
                     <button
                       type="button"
@@ -1185,13 +1716,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             const mapped = blockGroup
                               ? getMappingForStyleGroup(articleMapping, blockGroup)
                               : undefined;
-                            const paragraphStyle = mapped?.paragraphStyleId
-                              ? stylesById.get(mapped.paragraphStyleId)
+                            const blockStyle = resolveBlockStyleMapping(block, mapped);
+                            const paragraphStyle = blockStyle.paragraphStyleId
+                              ? stylesById.get(blockStyle.paragraphStyleId)
                               : undefined;
-                            const characterStyle = mapped?.characterStyleId
-                              ? stylesById.get(mapped.characterStyleId)
+                            const characterStyle = blockStyle.characterStyleId
+                              ? stylesById.get(blockStyle.characterStyleId)
                               : undefined;
-                            const styleText = blockGroup?.needsCharacterStyle
+                            const styleText = blockStyle.characterStyleId
                               ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                               : paragraphStyle?.name ?? 'atanmadı';
                             const blocked = blockIsBlocked(block);
@@ -1255,7 +1787,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             <span>
               {digestPending
                 ? 'Teklif özeti hazırlanıyor…'
-                : 'Yukarıdaki tüm kaynakları, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}
+                : 'Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını ve SHA-256 özetlerini, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}
             </span>
           </label>
 
