@@ -14,7 +14,10 @@ import {
 } from '../packages/contracts/src/index.ts';
 import { suggestArticleArchetypeWithGemini } from '../packages/ai-provider/src/index.ts';
 import { buildSyntheticDocxBuffer, getSampleArchetypes } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 import { api } from '../src/lib/api.ts';
 import { ManuscriptLibraryView } from '../src/components/ManuscriptLibraryView.tsx';
@@ -39,8 +42,11 @@ function withoutGeminiKey(t: test.TestContext): void {
 
 async function createSampleArticle(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-resilience-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'runtime'));
+  t.after(async () => {
+    await releaseLeasedTestProjectRepository(repository);
+    await rm(root, { recursive: true, force: true });
+  });
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Resilience Test', publicationTitle: 'Synthetic' });
   const ingested = await repository.ingestBuffer(

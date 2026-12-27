@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { JobProgressPanel } from './JobProgressPanel.tsx';
+import { OperatorStatusAndDiagnosticsPanel } from './OperatorStatusAndDiagnosticsPanel.tsx';
 import type { NativeJobSummary, ProjectDesignDnaSummaryDto } from '../lib/api.ts';
+import { normalizeHealthDiagnostics } from '../lib/health-diagnostics.ts';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +11,8 @@ import {
   HardDrive,
   Info,
   Play,
+  Plus,
+  RefreshCw,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -24,6 +28,7 @@ import {
 import { HealthResponse } from '../lib/api.ts';
 import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { validateNewDesignEraInput } from '../hooks/useFolioWeaveWorkbench.ts';
 
 export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {
   if (!targetId) return null;
@@ -90,7 +95,15 @@ export const DesignDnaView: React.FC<{
   articles?: StructuredArticle[];
   idmlCount?: number;
   isBusy?: boolean;
-  onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<void> | void;
+  selectedEraId?: string;
+  isLoadingEra?: boolean;
+  isEraSynced?: boolean;
+  eraError?: string | null;
+  actionError?: string | null;
+  onSelectEra?: (eraId: string) => void;
+  onRetryEraLoad?: () => void;
+  onDismissActionError?: () => void;
+  onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<boolean | void> | void;
   onReviewRule?: (
     ruleId: string,
     payload: {
@@ -127,13 +140,26 @@ export const DesignDnaView: React.FC<{
   articles = [],
   idmlCount = 0,
   isBusy = false,
+  selectedEraId: controlledSelectedEraId,
+  isLoadingEra = false,
+  isEraSynced = true,
+  eraError = null,
+  actionError = null,
+  onSelectEra,
+  onRetryEraLoad,
+  onDismissActionError,
   onExtractDesignDna,
   onReviewRule,
   onReviewArchetype,
   onRecordOverride,
 }) => {
   const activeEraId = designDna?.activeEraId ?? 'era-2026-default';
-  const [selectedEraId, setSelectedEraId] = useState<string>(activeEraId);
+  const [uncontrolledSelectedEraId, setUncontrolledSelectedEraId] = useState<string>(activeEraId);
+  const selectedEraId = controlledSelectedEraId?.trim() || uncontrolledSelectedEraId;
+  const [showNewEraForm, setShowNewEraForm] = useState<boolean>(false);
+  const [newEraId, setNewEraId] = useState<string>('');
+  const [newEraLabel, setNewEraLabel] = useState<string>('');
+  const [newEraValidationError, setNewEraValidationError] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string>(articles[0]?.articleId ?? '');
   const [selectedOverrideArchetypeId, setSelectedOverrideArchetypeId] = useState<string>('');
   const [overrideReason, setOverrideReason] = useState<string>('');
@@ -141,8 +167,10 @@ export const DesignDnaView: React.FC<{
   const [overrideError, setOverrideError] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedEraId(activeEraId);
-  }, [activeEraId]);
+    if (!controlledSelectedEraId) {
+      setUncontrolledSelectedEraId(activeEraId);
+    }
+  }, [activeEraId, controlledSelectedEraId]);
 
   useEffect(() => {
     if (articles.length > 0 && !articles.some((a) => a.articleId === selectedArticleId)) {
@@ -159,6 +187,9 @@ export const DesignDnaView: React.FC<{
       arch.status === 'approved' &&
       arch.provenance.reviewLifecycleStatus === 'approved'
   );
+  const approvedSameEraArchetypeIds = new Set(
+    approvedSameEraArchetypes.map((arch) => arch.archetypeId)
+  );
 
   useEffect(() => {
     if (
@@ -171,23 +202,76 @@ export const DesignDnaView: React.FC<{
     }
   }, [approvedSameEraArchetypes, selectedOverrideArchetypeId]);
 
+  const recommendationCandidateArchetypes = designProfile.isSampleData
+    ? designProfile.archetypes
+    : designProfile.archetypes.filter((arch) => approvedSameEraArchetypeIds.has(arch.archetypeId));
+
   const recommendations = articles.map((article) => ({
     article,
-    options: recommendArchetypes(article, designProfile.archetypes),
+    options: designProfile.isSampleData
+      ? recommendArchetypes(article, recommendationCandidateArchetypes)
+      : recommendArchetypes(article, recommendationCandidateArchetypes, 3, { approvedOnly: true }),
   }));
 
-  const eraOptions =
-    designDna && designDna.eras.length > 0
-      ? designDna.eras.map((era) => ({ id: era.eraId, label: era.label }))
-      : [{ id: activeEraId, label: activeEraId }];
+  const eraLabelById = new Map((designDna?.eras ?? []).map((era) => [era.eraId, era.label]));
+  const combinedEraIds = Array.from(
+    new Set([
+      ...(designDna?.eras.map((era) => era.eraId) ?? []),
+      ...(designDna?.availableEraIds ?? []),
+      activeEraId,
+      selectedEraId,
+    ].filter(Boolean))
+  );
+  const selectableEraOptions = combinedEraIds.map((id) => ({
+    id,
+    label: eraLabelById.get(id) ?? id,
+  }));
 
-  const canMutateProject = !designProfile.isSampleData && !isBusy;
+  const canMutateProject = !designProfile.isSampleData && !isBusy && !isLoadingEra;
+  const canMutateSelectedEra = canMutateProject && isEraSynced && !eraError;
+
+  const handleEraChange = (nextEraId: string) => {
+    setOverrideFeedback(null);
+    setOverrideError(null);
+    if (onSelectEra) {
+      onSelectEra(nextEraId);
+    } else {
+      setUncontrolledSelectedEraId(nextEraId);
+    }
+  };
+
+  const handleCreateEraSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setNewEraValidationError(null);
+    if (!onExtractDesignDna) return;
+    const validation = validateNewDesignEraInput({
+      eraId: newEraId,
+      eraLabel: newEraLabel,
+    });
+    if (!validation.valid) {
+      setNewEraValidationError(validation.error);
+      return;
+    }
+    const result = await onExtractDesignDna({
+      eraId: validation.eraId,
+      eraLabel: validation.eraLabel,
+    });
+    if (result !== false) {
+      setNewEraId('');
+      setNewEraLabel('');
+      setShowNewEraForm(false);
+    }
+  };
 
   const handleOverrideSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setOverrideFeedback(null);
     setOverrideError(null);
     if (!onRecordOverride || !designDna) return;
+    if (!canMutateSelectedEra) {
+      setOverrideError('Seçili dönem verileri yüklenmeden editoryal değişiklik kaydedilemez.');
+      return;
+    }
     if (!selectedOverrideArchetypeId) {
       setOverrideError('Değişiklik kaydı için aynı dönemden onaylı bir arketip seçilmelidir.');
       return;
@@ -236,19 +320,36 @@ export const DesignDnaView: React.FC<{
             id="design-dna-era-select"
             aria-label="Dönem Seçimi"
             value={selectedEraId}
-            onChange={(e) => setSelectedEraId(e.target.value)}
-            className="bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-medium text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+            disabled={isBusy}
+            onChange={(e) => handleEraChange(e.target.value)}
+            className="bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-medium text-[#1C1917] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
           >
-            {eraOptions.map((era) => (
+            {selectableEraOptions.map((era) => (
               <option key={era.id} value={era.id}>
                 Dönem: {era.label}
               </option>
             ))}
           </select>
+          {!designProfile.isSampleData && (
+            <button
+              type="button"
+              aria-expanded={showNewEraForm}
+              aria-controls="design-dna-new-era-form"
+              disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
+              onClick={() => {
+                setNewEraValidationError(null);
+                setShowNewEraForm((open) => !open);
+              }}
+              className="inline-flex items-center gap-1.5 border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 disabled:cursor-not-allowed text-[#1C1917] text-xs font-medium px-3 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Yeni Dönem Oluştur</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
-            onClick={() => onExtractDesignDna?.({ eraId: selectedEraId })}
+            onClick={() => void onExtractDesignDna?.({ eraId: selectedEraId })}
             className="inline-flex items-center gap-2 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412] focus:ring-offset-1"
           >
             <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
@@ -256,6 +357,162 @@ export const DesignDnaView: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Inline Collapsible New Era Form */}
+      {showNewEraForm && !designProfile.isSampleData && (
+        <form
+          id="design-dna-new-era-form"
+          onSubmit={(e) => void handleCreateEraSubmit(e)}
+          className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#1C1917]">Yeni Tasarım Dönemi Oluştur</h2>
+              <p className="text-xs text-[#57534E]">
+                Mevcut IDML kaynaklarını yeni bir dönem kimliğiyle çıkararak dönemler arası stil kaymasını izleyin.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewEraValidationError(null);
+                setShowNewEraForm(false);
+              }}
+              className="text-xs text-[#57534E] hover:text-[#1C1917]"
+            >
+              İptal
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-4">
+              <label
+                htmlFor="design-dna-new-era-id"
+                className="block text-xs font-medium text-[#1C1917] mb-1"
+              >
+                Dönem Kimliği (eraId) *
+              </label>
+              <input
+                id="design-dna-new-era-id"
+                type="text"
+                value={newEraId}
+                onChange={(e) => {
+                  setNewEraId(e.target.value);
+                  if (newEraValidationError) setNewEraValidationError(null);
+                }}
+                placeholder="Örn: era-2026-sonbahar"
+                className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-mono text-[#1C1917] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+              />
+            </div>
+            <div className="md:col-span-5">
+              <label
+                htmlFor="design-dna-new-era-label"
+                className="block text-xs font-medium text-[#1C1917] mb-1"
+              >
+                Dönem Etiketi *
+              </label>
+              <input
+                id="design-dna-new-era-label"
+                type="text"
+                value={newEraLabel}
+                onChange={(e) => {
+                  setNewEraLabel(e.target.value);
+                  if (newEraValidationError) setNewEraValidationError(null);
+                }}
+                placeholder="Örn: 2026 Sonbahar Yeniden Tasarım"
+                className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
+                className="w-full inline-flex items-center justify-center gap-1.5 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Yeni Dönemi Çıkar</span>
+              </button>
+            </div>
+          </div>
+          {newEraValidationError && (
+            <p role="alert" className="text-xs text-[#991B1B] font-medium">
+              {newEraValidationError}
+            </p>
+          )}
+        </form>
+      )}
+
+      {/* Era Loading & Error Feedback */}
+      {isLoadingEra && (
+        <div
+          role="status"
+          className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg text-xs text-[#57534E] flex items-center gap-2"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#9A3412]" aria-hidden="true" />
+          <span>
+            <strong className="font-semibold text-[#1C1917]">{selectedEraId}</strong> dönemi verileri
+            yükleniyor; bu sırada inceleme işlemleri geçici olarak devre dışıdır…
+          </span>
+        </div>
+      )}
+
+      {eraError && (
+        <div
+          role="alert"
+          className="p-3.5 bg-[#FEF2F2] border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Dönem verisi yüklenemedi:</strong> {eraError}
+            </span>
+          </div>
+          {onRetryEraLoad && (
+            <button
+              type="button"
+              onClick={onRetryEraLoad}
+              className="inline-flex items-center gap-1.5 bg-white border border-[#FCA5A5] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-medium px-3 py-1 rounded-md transition-colors"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              <span>Tekrar Dene</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 bg-[#FEF2F2] border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Tasarım DNA işlem hatası:</strong> {actionError}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onRetryEraLoad && (
+              <button
+                type="button"
+                onClick={onRetryEraLoad}
+                className="inline-flex items-center gap-1 bg-white border border-[#FCA5A5] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-medium px-2.5 py-1 rounded-md transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                <span>Yenile</span>
+              </button>
+            )}
+            {onDismissActionError && (
+              <button
+                type="button"
+                onClick={onDismissActionError}
+                className="text-xs underline text-[#991B1B]"
+              >
+                Kapat
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Evidence Boundary Banner */}
       <div className="p-4 bg-[#FFF7ED] border border-[#FDBA74] rounded-lg text-xs text-[#7C2D12] flex items-start gap-3">
@@ -392,7 +649,12 @@ export const DesignDnaView: React.FC<{
             {designProfile.rules.map((rule) => {
               const richRule = richRulesById.get(rule.ruleId);
               const badge = formatReviewBadge(richRule?.provenance.reviewLifecycleStatus ?? rule.status);
-              const canReviewThisRule = canMutateProject && Boolean(onReviewRule) && Boolean(richRule) && Boolean(designDna);
+              const canReviewThisRule =
+                canMutateSelectedEra &&
+                Boolean(onReviewRule) &&
+                Boolean(richRule) &&
+                Boolean(designDna) &&
+                richRule?.designEraId === selectedEraId;
               return (
                 <div
                   key={rule.ruleId}
@@ -425,11 +687,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisRule}
                           onClick={() =>
                             designDna &&
+                            richRule &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
-                              expectedEraId: selectedEraId,
+                              expectedEraId: richRule.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -442,11 +705,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisRule}
                           onClick={() =>
                             designDna &&
+                            richRule &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
-                              expectedEraId: selectedEraId,
+                              expectedEraId: richRule.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -491,7 +755,11 @@ export const DesignDnaView: React.FC<{
               const badge = formatReviewBadge(lifecycle);
               const isApproved = lifecycle === 'approved';
               const canReviewThisArch =
-                canMutateProject && Boolean(onReviewArchetype) && Boolean(richArch) && Boolean(designDna);
+                canMutateSelectedEra &&
+                Boolean(onReviewArchetype) &&
+                Boolean(richArch) &&
+                Boolean(designDna) &&
+                richArch?.designEraId === selectedEraId;
               const primaryEv = arch.sourceEvidence[0];
               return (
                 <div
@@ -540,11 +808,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisArch}
                           onClick={() =>
                             designDna &&
+                            richArch &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
-                              expectedEraId: selectedEraId,
+                              expectedEraId: richArch.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -557,11 +826,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisArch}
                           onClick={() =>
                             designDna &&
+                            richArch &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
-                              expectedEraId: selectedEraId,
+                              expectedEraId: richArch.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -643,7 +913,7 @@ export const DesignDnaView: React.FC<{
                   id="replacement-archetype"
                   value={selectedOverrideArchetypeId}
                   onChange={(e) => setSelectedOverrideArchetypeId(e.target.value)}
-                  disabled={approvedSameEraArchetypes.length === 0 || !canMutateProject}
+                  disabled={approvedSameEraArchetypes.length === 0 || !canMutateSelectedEra}
                   className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
                 >
                   {approvedSameEraArchetypes.length === 0 ? (
@@ -676,7 +946,7 @@ export const DesignDnaView: React.FC<{
               <div className="lg:col-span-2">
                 <button
                   type="submit"
-                  disabled={!canMutateProject || approvedSameEraArchetypes.length === 0}
+                  disabled={!canMutateSelectedEra || approvedSameEraArchetypes.length === 0}
                   className="w-full bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
                 >
                   Değişikliği Kaydet
@@ -734,6 +1004,12 @@ export const DesignDnaView: React.FC<{
             <p className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
               Öneri oluşturmak için bu projede ayrıştırılmış DOCX makalesi gerekir.
             </p>
+          ) : !designProfile.isSampleData && approvedSameEraArchetypes.length === 0 ? (
+            <p className="p-3 bg-[#FFF7ED] border border-[#FDBA74] rounded-md text-xs text-[#7C2D12]">
+              Seçili dönem (<code className="font-mono">{selectedEraId}</code>) için henüz onaylanmış arketip
+              bulunmuyor. Makale önerilerinin sıralanabilmesi için yukarıdaki listeden bu döneme ait en az bir
+              arketipi onaylayın.
+            </p>
           ) : (
             recommendations.map(({ article, options }) => (
               <article
@@ -780,6 +1056,195 @@ export const DesignDnaView: React.FC<{
 // 07. KALİTE KONTROL (PREFLIGHT & CONSISTENCY) VIEW
 // ---------------------------------------------------------------------------
 
+export interface DocxAccountabilitySummary {
+  articleCount: number;
+  totalSourceBlocks: number;
+  preservedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  unlinkedFootnotesCount: number;
+  warningsCount: number;
+  inconsistentArticlesCount: number;
+  hasIssues: boolean;
+  status: 'empty' | 'complete' | 'review-required';
+  label: string;
+  detail: string;
+  toneClass: string;
+}
+
+const isNonNegativeInt = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+export function summarizeDocxAccountability(
+  articles: readonly StructuredArticle[],
+): DocxAccountabilitySummary {
+  if (articles.length === 0) {
+    return {
+      articleCount: 0,
+      totalSourceBlocks: 0,
+      preservedBlocks: 0,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      unlinkedFootnotesCount: 0,
+      warningsCount: 0,
+      inconsistentArticlesCount: 0,
+      hasIssues: false,
+      status: 'empty',
+      label: 'Henüz DOCX yazması yok',
+      detail: '',
+      toneClass: 'text-[#625C56]',
+    };
+  }
+
+  let totalSourceBlocks = 0;
+  let preservedBlocks = 0;
+  let reviewRequiredBlocks = 0;
+  let unsupportedBlocks = 0;
+  let unlinkedFootnotesCount = 0;
+  let unlinkedEndnotesCount = 0;
+  let warningsCount = 0;
+  let inconsistentArticlesCount = 0;
+
+  for (const article of articles) {
+    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
+    const hasValidTotals =
+      Boolean(la) &&
+      isNonNegativeInt(la?.totalSourceBlocks) &&
+      isNonNegativeInt(la?.preservedBlocks) &&
+      isNonNegativeInt(la?.reviewRequiredBlocks) &&
+      isNonNegativeInt(la?.unsupportedBlocks) &&
+      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
+      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
+      Array.isArray(la?.warnings);
+
+    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
+    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
+    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
+    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
+    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
+    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
+    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
+
+    if (!hasValidTotals) {
+      inconsistentArticlesCount += 1;
+      continue;
+    }
+
+    const accountedBlocks =
+      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
+    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
+      inconsistentArticlesCount += 1;
+    }
+  }
+
+  const issueParts: string[] = [];
+  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
+  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
+  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
+  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
+  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
+  if (inconsistentArticlesCount > 0) {
+    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
+  }
+
+  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
+    return {
+      articleCount: articles.length,
+      totalSourceBlocks,
+      preservedBlocks,
+      reviewRequiredBlocks,
+      unsupportedBlocks,
+      unlinkedFootnotesCount,
+      warningsCount,
+      inconsistentArticlesCount,
+      hasIssues: true,
+      status: 'review-required',
+      label: 'İnceleme Gerekli',
+      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
+      toneClass: 'text-[#B45309]',
+    };
+  }
+
+  return {
+    articleCount: articles.length,
+    totalSourceBlocks,
+    preservedBlocks,
+    reviewRequiredBlocks: 0,
+    unsupportedBlocks: 0,
+    unlinkedFootnotesCount: 0,
+    warningsCount: 0,
+    inconsistentArticlesCount: 0,
+    hasIssues: false,
+    status: 'complete',
+    label: '%100 (Sessiz silme yok)',
+    detail: '',
+    toneClass: 'text-[#137A3B]',
+  };
+}
+
+export interface RenderStatusPresentation {
+  panelState: string;
+  statusClassName: string;
+  badgeLabel: string;
+  isVisuallyVerified: boolean;
+  isNativeAppVerified: boolean;
+  notice: string | null;
+}
+
+export function getRenderStatusPresentation(
+  status: string,
+  jobState?: string,
+): RenderStatusPresentation {
+  if (status === 'visually-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: true,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  if (status === 'native-app-verified') {
+    return {
+      panelState: jobState ?? 'succeeded',
+      statusClassName: 'text-[#137A3B] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: true,
+      notice: null,
+    };
+  }
+  if (status === 'structurally-validated') {
+    return {
+      panelState: jobState && jobState !== 'succeeded' ? jobState : 'structurally-validated',
+      statusClassName: 'text-[#B45309] font-semibold',
+      badgeLabel: `${status} (Yerel InDesign doğrulaması yapılmadı)`,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: 'Yapısal ön doğrulama tamamlandı; yerel Adobe InDesign doğrulaması henüz yapılmadı.',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      panelState: jobState ?? 'failed',
+      statusClassName: 'text-[#DC2626] font-semibold',
+      badgeLabel: status,
+      isVisuallyVerified: false,
+      isNativeAppVerified: false,
+      notice: null,
+    };
+  }
+  return {
+    panelState: jobState ?? status,
+    statusClassName: 'text-[#B45309] font-semibold',
+    badgeLabel: status,
+    isVisuallyVerified: false,
+    isNativeAppVerified: false,
+    notice: null,
+  };
+}
+
 export const QualityControlView: React.FC<{
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
@@ -791,10 +1256,8 @@ export const QualityControlView: React.FC<{
     r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
-  const totalDocxWarnings = articles.reduce(
-    (s, a) => s + a.lossAccounting.warnings.length,
-    0
-  );
+  const docxAccountability = summarizeDocxAccountability(articles);
+  const totalDocxWarnings = docxAccountability.warningsCount;
 
   return (
     <div className="space-y-8">
@@ -817,13 +1280,18 @@ export const QualityControlView: React.FC<{
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX Metin Hesap Verebilirliği</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#137A3B]">
-            %100 (Sessiz silme yok)
+          <span className={`text-base font-mono tabular-nums font-semibold ${docxAccountability.toneClass}`}>
+            {docxAccountability.label}
           </span>
+          {docxAccountability.detail && (
+            <span className="block mt-0.5 text-[11px] font-mono tabular-nums text-[#92400E]">
+              {docxAccountability.detail}
+            </span>
+          )}
         </div>
         <div>
           <span className="text-[#625C56] block">DOCX İnceleme Uyarıları</span>
-          <span className="text-base font-mono tabular-nums font-semibold text-[#D97706]">
+          <span className="text-base font-mono tabular-nums font-semibold text-[var(--color-warning-text)]">
             {totalDocxWarnings} uyarı
           </span>
         </div>
@@ -840,7 +1308,12 @@ export const QualityControlView: React.FC<{
         <h2 className="text-base font-semibold text-[#1C1917]">
           1. IDML Yapısal ve Referans Bulguları ({allFindings.length})
         </h2>
-        {allFindings.length === 0 ? (
+        {reportList.length === 0 ? (
+          <p className="text-xs text-[#57534E] flex items-center gap-1.5">
+            <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+            Henüz gerçek IDML sayısı içe aktarılmadı (No real IDML issue imported).
+          </p>
+        ) : allFindings.length === 0 ? (
           <p className="text-xs text-[#137A3B] flex items-center gap-1.5">
             <CheckCircle2 className="w-4 h-4" />
             Tüm IDML paketleri hatasız doğrulandı.
@@ -896,13 +1369,19 @@ export const QualityControlView: React.FC<{
                     {a.sourceSha256.slice(0, 14)}…
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right">
-                    {a.lossAccounting.totalSourceBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.totalSourceBlocks)
+                      ? a.lossAccounting.totalSourceBlocks
+                      : '—'}
                   </td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#137A3B]">
-                    {a.lossAccounting.preservedBlocks}
+                    {isNonNegativeInt(a.lossAccounting?.preservedBlocks)
+                      ? a.lossAccounting.preservedBlocks
+                      : '—'}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
-                    {a.lossAccounting.reviewRequiredBlocks}
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[var(--color-warning-text)]">
+                    {isNonNegativeInt(a.lossAccounting?.reviewRequiredBlocks)
+                      ? a.lossAccounting.reviewRequiredBlocks
+                      : '—'}
                   </td>
                 </tr>
               ))}
@@ -941,6 +1420,7 @@ export const ExportView: React.FC<{
   plan: VersionedIssuePlan | null;
   idmlReports: Record<string, IdmlInspectionReport>;
   files: UploadedFileRecord[];
+  health?: HealthResponse | null;
   onRunRenderJob: (adapterId: string, sourceFileId: string, idempotencyKey: string) => Promise<DurableInspectionResult>;
   onGenerateProductionOutput: (sourceFileId: string, idempotencyKey: string) => Promise<{
     jobId: string;
@@ -951,7 +1431,7 @@ export const ExportView: React.FC<{
   }>;
   onLoadJobHistory: (projectId: string) => Promise<NativeJobSummary[]>;
   isBusy: boolean;
-}> = ({ projectId, plan, idmlReports, files, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
+}> = ({ projectId, plan, idmlReports, files, health = null, onRunRenderJob, onGenerateProductionOutput, onLoadJobHistory, isBusy }) => {
   const [renderResult, setRenderResult] = useState<{
     projectId: string;
     result: DurableInspectionResult;
@@ -1230,6 +1710,7 @@ export const ExportView: React.FC<{
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>InDesign Adaptör Durumunu Sorgula</span>
             </button>
+            <OperatorStatusAndDiagnosticsPanel health={health} mode="compact" />
           </div>
         </div>
 
@@ -1239,37 +1720,47 @@ export const ExportView: React.FC<{
           </p>
         )}
 
-        {visibleRenderResult && (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId} state={visibleRenderResult.job?.state ?? (visibleRenderResult.status === 'structurally-validated' || visibleRenderResult.status === 'visually-verified' ? 'succeeded' : visibleRenderResult.status)} jobVersion={visibleRenderResult.job?.jobVersion} warnings={visibleRenderResult.warnings} />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span
-                className={
-                  visibleRenderResult.status === 'structurally-validated'
-                    ? 'text-[#137A3B] font-semibold'
-                    : 'text-[#B45309] font-semibold'
-                }
-              >
-                {visibleRenderResult.status}
-              </span>
-            </div>
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {visibleRenderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : visibleRenderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {visibleRenderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
+        {visibleRenderResult && (() => {
+          const presentation = getRenderStatusPresentation(
+            visibleRenderResult.status,
+            visibleRenderResult.job?.state,
+          );
+          return (
+            <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+              <JobProgressPanel
+                jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId}
+                state={presentation.panelState}
+                jobVersion={visibleRenderResult.job?.jobVersion}
+                warnings={visibleRenderResult.warnings}
+              />
+              <div>
+                <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
+                <strong>Durum (RenderStatus):</strong>{' '}
+                <span className={presentation.statusClassName}>
+                  {presentation.badgeLabel}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+              {presentation.notice && (
+                <div className="text-[#92400E]">
+                  {presentation.notice}
+                </div>
+              )}
+              <div>
+                <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+                {visibleRenderResult.artifacts.length === 0
+                  ? 'Yok (Yerel InDesign bağlı değil)'
+                  : visibleRenderResult.artifacts
+                      .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+                      .join(', ')}
+              </div>
+              {visibleRenderResult.warnings.map((w, i) => (
+                <div key={i} className="text-[#92400E]">
+                  Uyarı: {w}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );
@@ -1282,6 +1773,8 @@ export const ExportView: React.FC<{
 export const SettingsView: React.FC<{
   health: HealthResponse | null;
 }> = ({ health }) => {
+  const healthVm = normalizeHealthDiagnostics(health);
+
   return (
     <div className="space-y-8">
       <div className="pb-6 border-b border-[#E7E2D8]">
@@ -1295,62 +1788,78 @@ export const SettingsView: React.FC<{
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-xs">
         {/* Server-Side AI Provider Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <Server className="w-4 h-4 text-[#9A3412]" />
+            <Server className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Sunucu Taraflı Gemini Sağlayıcısı</span>
           </div>
           <div className="font-mono tabular-nums text-[#44403C] space-y-1">
             <div>
               Durum:{' '}
-              <strong className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#B45309]'}>
-                {health?.aiProvider.available
+              <strong
+                className={
+                  healthVm.aiStatus.isNeutral
+                    ? 'text-[#625C56]'
+                    : healthVm.aiStatus.available
+                    ? 'text-[#137A3B]'
+                    : 'text-[#B45309]'
+                }
+              >
+                {healthVm.aiStatus.isNeutral
+                  ? 'Sunucu Durumu Bekleniyor'
+                  : healthVm.aiStatus.available
                   ? 'AI Hazır (Server Key Mevcut)'
                   : 'AI Devre Dışı (Anahtar Tanımlı Değil)'}
               </strong>
             </div>
-            <div>Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}</div>
-            <div>Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}</div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Model: {health?.aiProvider.configuredModel ?? 'gemini-4-argon'}
+            </div>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Çalışma Modu: {health?.aiProvider.mode ?? 'server-side-opt-in'}
+            </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             {health?.aiProvider.notice ??
               'GEMINI_API_KEY yalnızca sunucu ortamında okunur; tarayıcıya asla gönderilmez ve uygulama açılışında otomatik model çağrısı yapılmaz.'}
           </p>
         </div>
 
         {/* Ephemeral Storage Card */}
-        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
+        <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3 min-w-0">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
-            <HardDrive className="w-4 h-4 text-[#9A3412]" />
+            <HardDrive className="w-4 h-4 text-[#9A3412] shrink-0" />
             <span>Yerel Kalıcı Saklama & Dağıtım Sınırı</span>
           </div>
           <div className="font-mono text-[#44403C] space-y-1">
-            <div>
-              Depolama Modu: <strong>{health?.storageMode ?? 'yerel-kalıcı'}</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Depolama Modu: <strong>{healthVm.storageModeLabel}</strong>
             </div>
-            <div>
-              Dağıtım Kapsamı: <strong>Özel Tek Kullanıcılı Geliştirme (Kimlik Doğrulama Yok)</strong>
+            <div className="break-words [overflow-wrap:anywhere]">
+              Dağıtım Kapsamı: <strong>{healthVm.deploymentScopeLabel}</strong>
             </div>
           </div>
-          <p className="text-[#57534E] leading-relaxed">
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
             Projeler, özgün kaynak baytları ve üretim çıktıları bu bilgisayarda SHA-256 doğrulamasıyla kalıcı tutulur. Depolama yerel kullanıcı hesabı kapsamındadır ve şifrelenmiş değildir; uygulama yalnızca loopback üzerinde çalışır.
           </p>
         </div>
 
-        {/* MCP v2 & External Control Agents */}
+        {/* Read-Only STDIO MCP Server Card */}
         <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-3">
           <div className="flex items-center gap-2 font-semibold text-sm text-[#1C1917]">
             <FileCode2 className="w-4 h-4 text-[#9A3412]" />
-            <span>Harici Ajan & MCP v2 Köprüsü (Faz E)</span>
+            <span>Harici Ajan &amp; Salt Okunur STDIO MCP Sunucusu</span>
           </div>
-          <div className="font-mono text-[#B45309] font-semibold">
-            Durum: Sözleşme Hazır · Sunucu Faz E&apos;de Etkinleşecek
+          <div className="font-mono text-[#1C1917] font-semibold">
+            Durum: Salt Okunur STDIO MCP Hazır · İsteğe Bağlı Yerel Başlatma
           </div>
           <p className="text-[#57534E] leading-relaxed">
-            Codex, Claude Code ve Antigravity ajanları Faz E&apos;de <code className="font-mono">@modelcontextprotocol/server</code> (v2) üzerinden web arayüzünün kullandığı aynı servisleri (<code className="font-mono">inspectIdmlBuffer</code>, <code className="font-mono">parseDocxBuffer</code>, <code className="font-mono">validateIssuePlanProposal</code>) çağıracaktır.
+            <code className="font-mono">@modelcontextprotocol/sdk</code> tabanlı isteğe bağlı salt okunur STDIO MCP sunucusu (<code className="font-mono">bun run mcp:stdio</code> / <code className="font-mono">bun run mcp:stdio:dev</code>, <code className="font-mono">src/server/mcp/stdio.ts</code>) yerel <code className="font-mono">FOLIOWEAVE_DATA_DIR</code> ön kontrolüyle <code className="font-mono">list_projects</code> ve <code className="font-mono">get_project_overview</code> araçlarını sunar; yazma metinlerini veya ikili kaynakları dışa açmaz ve yerel belge değişikliği yapmaz.
           </p>
         </div>
       </div>
+
+      <OperatorStatusAndDiagnosticsPanel health={health} mode="full" />
     </div>
   );
 };
