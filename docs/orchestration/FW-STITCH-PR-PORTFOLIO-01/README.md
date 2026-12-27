@@ -305,3 +305,33 @@ R74 restores the effective integration authority recorded in R32/R38 and the ear
 ## FW-STITCH-R76 rolling checkpoint — 2026-12-27T00:31Z
 
 The live all-state inventory and the disposition of the current #254 successor are recorded in the dated [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md). #165 is closed with a forward correction recording its later merge-only head. #178 and #253 are `INTEGRATED_VERIFIED`; exact post-merge evidence is recorded. #228 acquired a newer head after R76; its successful CI does not replace exact contribution review. #254 is a draft direct successor; exact-head CI passed, with controller review pending. The historical product-delivery controller remains suspended; this checkpoint does not change that authority boundary.
+
+## Current checkpoint amendment — FW-STITCH-R97 (2026-12-27T10:08Z)
+
+Live `main` remains `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`. Complete `gh pr list --state all --limit 500` returned 335 PRs: 155 open (30 drafts), 156 merged, and 24 closed-unmerged; 119 open heads start with `stitch/`, and 36 other open PRs. These are observation-time counts and must be refreshed.
+
+#280's instance-bound authority architecture passed exact-main local qualification and independent final review. Signed successor draft #335 is `17426a1be950ff588beb9d86409253b7d2aef983`, tree `a8abdaac5d0e440552ca49e37f26b2fdab24e441`; exact-head hosted CI `52091738336` passed. Final integration acceptance remains pending only the artifact residual disposition and the next controller ruling. The residual's supported-path assessment found no read/adopt/overwrite path and no supported cleanup; unbounded accumulation already existed on main, though writer-authority loss adds another cause. See R97 in the portfolio and qualification ledgers.
+
+#297 is `INTEGRATED_VERIFIED` after its finite retrospective synthetic qualification; governance finding 011 is resolved by retrospective qualification while the premature integration sequence remains in the record. #332's bounded correction is an independently reviewed signed successor draft #336 at `6f9adee143c237351c307f410ac25df5ca24b5be`; its exact-head hosted run `52092339442` is in progress at this observation. #315's unique long-text wrapping behavior is included. No integration is claimed yet.
+
+#333 remains `NOT_ACCEPTED — VERSIONED_SCHEMA_COMPATIBILITY_HOLD`. The aggregate content-role change is separable but no requirement for aggregate-over-1500 classification was demonstrated; preserve the previous per-thread predicate. Retain the nullable-margin v1 compatibility finding. No geometry migration is authorized.
+
+#281/#282/#283/#298 remain integrated and verified; native InDesign and production recovery boundaries remain unqualified. Campaign remains active; no completion or Enter authorization is asserted.
+
+## FW-STITCH-R98 rolling checkpoint — 2026-12-27
+
+Live main is `ca474b748df3cacef42bf436f6f297cf4a46675f`. The complete all-state inventory observed after #337 opened is 336 PRs: 154 open (30 drafts), 157 merged, 25 closed-unmerged; 118 open `stitch/` heads and 36 other open PRs. Counts are time-bound.
+
+#280 was requalified on current main. Signed #335 head `4ae08d47d7d0db44eaa623c75686c398aa21f251` has parents `[17426a1be950ff588beb9d86409253b7d2aef983, ca474b748df3cacef42bf436f6f297cf4a46675f]` and tree `29ef77877015c00c4724e431ee38069a144bf75f`. The current-target overlay passed 1630/1630 tests, lint, build and diff check; independent static review found no #336 interaction. Exact-head CI `52094083347` passed. The orphan residual is accepted as a bounded existing limitation: repeated post-publication failures can accumulate inaccessible blobs, but no materially worsened exhaustion path was demonstrated. Final controller integration authorization remains pending; #335 is draft and unmerged.
+
+#336 is integrated at `ca474b7`; post-merge main CI `52092930105` passed. #332's current head had an empty diff and CI `52093143390` passed; #332 is closed as superseded. #315 remains open at head `1850cd412111dcd951597474abc8ff6dee466d71`, with CI `52093710929` passed. Independent review rejected wholesale reuse because its sidebar recovery alert duplicates #336 and its settings security notice repeats the existing panel. A selective Settings text-wrapping successor is draft #337 at signed head `f4fd2bcbd8edd3917cc4d0bdb7b9a90f6c8a1931`, tree `883e9cc9dda2318e3bf6ab0c1c4de97e8124a6e4`; local 1619/1619 tests, 8/8 focused tests, lint/build and 34/34 E2E passed. Independent review found no blocker; exact-head CI `52094981966` was in progress at this checkpoint. #315 stays open until the selected contribution's integration and reconciliation gates complete.
+
+New open backup/artifact candidates #132/#147 and #124/#139 are under read-only family review. No restore was run against user data. See the dated R98 entries in the portfolio ledger and qualification register.
+
+R98 read-only review is complete: #147 has a schema-v1 compatibility blocker; #132 can leave a published restore target after post-publish authority rebinding failure; #124 is the strongest narrow CLI successor basis but is 96 commits behind and needs current-target qualification; #139 overlaps #336 and has weaker source-identity checking before orphan unlink. No backup candidate is integration-ready. #337 exact-head CI remains in progress at run `52094981966`.
+
+### R98 follow-up — #337 integration and final backup disposition (2026-12-27T10:34Z)
+
+Main advanced to `d9f52cc382454f60f508c3de7d2cb39af0116aeb` through #337. The complete inventory is 336 PRs: 152 open (29 drafts), 158 merged, 26 closed-unmerged, 117 open `stitch/` and 35 other open. #337 exact-head CI passed and it was merged after expected-tree checks and independent review; post-merge main CI `52095511328` remains in progress, so post-merge verification is pending. #315 is closed as superseded after selecting its non-duplicative Settings wrapping contribution. #335 remains draft and unmerged pending final controller integration acceptance.
+
+The backup family screen is complete. #147 has a v1 manifest compatibility blocker; #132 can report restore failure after destination publication if authority rebinding fails; #124 is the strongest narrow successor basis after current-target requalification; #139 overlaps #336 and lacks a pre-unlink source identity recheck. No backup candidate is integration-ready and no restore or cleanup ran against user data.

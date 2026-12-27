@@ -785,3 +785,84 @@ Candidate head `201ada4d40504921944caa889af2ed329fb74c30` has successful CI `520
 
 - #178 merge `cb9b9224a97a5407bcd1fc644858665cb8359e18`; expected tree `1ee8a776d17e58ad8f16ef19a580e628fc8e77cc`; post-merge run `52026781547` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
 - #253 merge/current main `7e5190008acaefb29a4b3620403b7aabf29c6023`; parents `[cb9b9224a97a5407bcd1fc644858665cb8359e18, 9096a7dff45810bc6d131f52ecccfefe2581b3ae]`; tree `e9f957fbb7837033ca5e9812deccb2b93181770c`; post-merge run `52027938056` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
+
+## FW-STITCH-R97 qualification amendments — 2026-12-27T10:08Z
+
+### #280 — FW-WRITER-SERVER-INJECTION-BOUNDARY-CORRECTION-01
+
+- **Target and immutable candidate:** exact main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`; PR #335 head `17426a1be950ff588beb9d86409253b7d2aef983`; tree `a8abdaac5d0e440552ca49e37f26b2fdab24e441`; full diff SHA-256 `e83c303dc591996b1dec524533cc3ef2b2394a573ef02782dabd51ccda48fd80`. Signed commit verified at `SHA256:krasL3b0r/WLfZR85fBc7b8d3yMEs9qScDYfS5wN0+A`.
+- **Local evidence:** full suite 1623/1623; lint and production build passed. Independent exact-preview final review: no blocking code issue; reviewer did not run tests.
+- **Hosted evidence:** exact-head workflow run `52091738336` succeeded on candidate `17426a1be950ff588beb9d86409253b7d2aef983`.
+- **Residual assessment:** `FW-WRITER-RESIDUAL-ARTIFACT-001`. Orphan cannot be retrieved via manifest-backed store/API; download returns 404; audit only identifies it. New retry uses fresh random ID and no-replace publication. Repeated post-publication failures can accumulate unbounded physical blobs; no quota or supported cleanup/adoption is present. Baseline main already had post-publication unmanifested-object retention/audit, so no material new exhaustion path is demonstrated. Incidence/capacity unmeasured. No cleanup under invalid authority.
+- **Disposition:** `ARCHITECTURE_ACCEPTED — TECHNICAL_QUALIFICATION_COMPLETE — FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING`. Do not merge before an explicit final ruling.
+
+### #297 — retrospective qualification closeout
+
+R97 accepts the paired synthetic 2,400-, 8,000-, and duplicate-heavy 4,000-paragraph measurements; ranges, identical output counts, independent semantic review, exact candidate CI `52083345649`, and exact post-merge main CI `52084655703` are recorded in the portfolio ledger. `INTEGRATED_VERIFIED`. Close finding 011 as `RESOLVED_BY_RETROSPECTIVE_QUALIFICATION — HISTORICAL_SEQUENCE_DEVIATION_PRESERVED`; close observation 012. Limits remain synthetic matcher-only evidence, no production peak-memory guarantee, no PDF/InDesign qualification, and no all-workload equivalence claim from output counts alone.
+
+### #332/#315 — current-main diagnostic successor
+
+- **Identity:** PR #336 head `6f9adee143c237351c307f410ac25df5ca24b5be`, tree `fcab6c2f83fc004db08bcc6d7dd880ef18bb84da`, parent/base main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`. Signed commit verified at the configured fingerprint.
+- **Scope:** unknown null/missing/blank health and storage labels; preserve confirmed server values; do not call unknown modes local. Preserve #315 long-text wrapping and 110-character no-space regression.
+- **Local evidence:** focused 7/7; full 1618/1618; lint/build passed. Independent final review found no blocking correctness or contract regression.
+- **Hosted:** run `52092339442` was in progress at 10:08Z. R97 permits routine integration after exact-head CI and target revalidation. No merge is claimed by this checkpoint.
+- **Residual limits:** source and automated checks do not establish rendered responsive wrapping or actual screen-reader usability. #315 stays open until integrated successor contribution reconciliation.
+
+### #333 — schema and classification
+
+- **Identity:** exact candidate `91b7dc176428f7defeeee745d5f2b8ed5b442f8b`, based on main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`; candidate tree/merge preview and four boundary assertions are recorded in Exchange 0177.
+- **Semantic result:** aggregate spread capacity matches declared spread-level behavior; 1,500 threshold is not empirically calibrated. Independent screen found the aggregate dossier predicate separable but no demonstrated requirement for it; preserve per-thread threshold absent such a requirement.
+- **Compatibility finding:** `FW-GEOMETRY-FINDING-SCHEMA-002 — UNVERSIONED_NULLABLE_BASELINE_MARGIN_EXPANSION`. Schema remains version 1.0.0 while `baselineGeometry.defaultMarginsMm` now permits `null`; older strict readers may reject this representation. Preserve v1 completeness; no migration or fabricated defaults.
+- **Disposition:** `NOT_ACCEPTED — VERSIONED_SCHEMA_COMPATIBILITY_HOLD`; separately qualify any evidenced contribution that can preserve the v1 contract. Whole-PR disposition remains open pending reconciliation of its other claimed changes.
+
+#### #280 cumulative six-cycle refinement record
+
+1. **Reject proxy-only fencing.** Independent review showed a caller retaining the raw injected store reference could bypass a proxy wrapper. Move enforcement onto the actual mutable store instance.
+2. **Exercise all applicable stores.** Expand beyond the first NativeJobStore alias case to four injected store types and confirm each uses the same instance-binding boundary.
+3. **Qualify lease identity and stale references.** Add/retain same-active-lease compatibility, foreign-active-token rejection, lease invalidation/replacement rejection, raw-reference denial after release, and standalone native construction checks.
+4. **Address failed construction.** Split non-mutating token preflight from binding; prove a later mismatch leaves earlier stores unbound and allows a later valid alternative authority to bind safely. Keep store roots empty before auxiliary initialization.
+5. **Reconcile persistence families and artifact boundary.** Confirm the fifth ExecutionAuthorityStore family is fenced at route-supplied token and SQLite transaction boundaries rather than injected. Preserve old manifest and auditable orphan after post-publication authority loss; assess supported retrieval, retry identity, accumulation, and baseline behavior.
+6. **Requalify exact current main.** Apply the cumulative delta to main `6c1f56a...`, run the exact full suite/lint/build, receive an independent exact-preview review, publish a signed immutable commit, then verify exact-head hosted CI. This cycle records technical qualification; final controller integration acceptance remains a separate gate.
+
+## FW-STITCH-R98 qualification amendments — 2026-12-27T10:28Z
+
+### #280 — exact-current-target requalification and residual closeout
+
+- **Target/candidate:** main `ca474b748df3cacef42bf436f6f297cf4a46675f`; signed PR #335 head `4ae08d47d7d0db44eaa623c75686c398aa21f251`; parents `[17426a1be950ff588beb9d86409253b7d2aef983, ca474b748df3cacef42bf436f6f297cf4a46675f]`; tree `29ef77877015c00c4724e431ee38069a144bf75f`.
+- **Scope/target check:** clean merge-tree and worktree merge; writer delta remains 12 files. #336's UI/health changes do not alter artifact-store or artifact API paths. Expected tree exactly matches the tested overlay.
+- **Local:** `TMPDIR=/private/tmp npm test` — 1630/1630 PASS; `npm run lint` PASS; `npm run build` PASS; `git diff --check` PASS.
+- **Independent:** R98 static final review found no #336 interaction or new blocker. Reviewer did not rerun tests or perform native/production operations.
+- **Hosted:** exact-head CI `52094083347` SUCCESS on `4ae08d47...`.
+- **Residual:** inaccessible, audit-detectable orphan may accumulate on repeated post-publication/pre-manifest failures. Retry cannot adopt/overwrite; no supported cleanup or quota. Same underlying orphan retention existed on the prior main. No material worsening demonstrated; real incidence/capacity unmeasured.
+- **Disposition:** `TECHNICALLY_QUALIFIED — FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING`. No merge authorization or merge is claimed.
+
+### #332/#315 diagnostic contribution reconciliation
+
+- #336 head `6f9adee143c237351c307f410ac25df5ca24b5be` merged as main `ca474b748df3cacef42bf436f6f297cf4a46675f`; post-merge CI `52092930105` SUCCESS.
+- #332 current head `071fa193716e4e2e82c6390ab3edc219cd2b155c` had zero changed files against current base and CI `52093143390` SUCCESS; closed as superseded by #336.
+- #315 current head `1850cd412111dcd951597474abc8ff6dee466d71`, current base `ca474b7`, CI `52093710929` SUCCESS. Independent review identified duplicate sidebar warning/CTA and duplicate security notice; the no-space fixture already existed at the PR base. Do not merge wholesale.
+- Selective successor #337 head `f4fd2bcbd8edd3917cc4d0bdb7b9a90f6c8a1931`, parent `ca474b7`, tree `883e9cc9dda2318e3bf6ab0c1c4de97e8124a6e4`. Limited to Settings card wrapping/flex containment and focused markup coverage for model/mode/provider notice/storage/deployment values of 100/120 characters.
+- Local: focused UI 8/8; full suite 1619/1619; lint/build PASS; E2E 34/34; diff check PASS. Independent static source review: no blocker. Rendered wrap geometry and screen-reader behavior unverified. Hosted exact-head CI `52094981966` was in progress at observation. #315 remains open until integration and final contribution reconciliation.
+
+### Portfolio observation and pending reviews
+
+Complete all-state inventory after #337 creation: 336 total PRs, 154 open, 157 merged, 25 closed-unmerged, 30 open drafts, 118 open `stitch/` heads and 36 other open. Independent read-only review pending for current #132/#147 and #124/#139 backup/artifact families. No user-data restore, native InDesign, or production operation was performed.
+
+### R98 backup/artifact family screen — independent read-only review
+
+Current main is `ca474b748df3cacef42bf436f6f297cf4a46675f`. No candidate from the four reviewed PRs is integration-ready.
+
+- **#132** `d6828683d6a5d432218a9af12513a5eb56d94f18`: compare base `f110da671574afebe95f0eea980e269b33e69f40`; ahead 6/behind 20. High-risk authority and restore-boundary changes. Defect: target publication precedes restored-authority rebinding; later failure leaves a published target while reporting restore failure. Requires bounded design correction and current-target qualification.
+- **#147** `24314e536b48008e7078f8a6f7034a9dd1fd9f9c`: same base; ahead 6/behind 20. Defect: v1 manifest schema is unchanged while exact expanded store/root requirements reject historical v1 backup shapes. Requires explicit versioning/migration or compatible diagnostic path before acceptance.
+- **#124** `a1a67d3045f1155eaa2a61b99d413a0fcba164fb`: base `ad5edc885264dfded062243a2e244f452a82e898`; ahead 6/behind 96. Best narrow successor basis: offline CLI audit/dry-run and identity-checked quarantine. Its delete path checks captured device/inode before unlink; still requires exact current target and synthetic adversarial qualification. No user data was touched.
+- **#139** `cef5fcbb84db9e29d058127d55d50fcdeea5343e`: base `f110da671574afebe95f0eea980e269b33e69f40`; ahead 10/behind 20. Overlaps #336 UI; weaker quarantine unlinks without rechecking captured source identity, and default quarantine may remain under data root. Defer as-is; consider read-only UI only after preserving #336 behavior.
+
+Evidence type: independent static source review; no tests, restore, cleanup, native or production execution. This screen does not claim backup/restore qualification. Prior integrated #281/#282/#283/#298/#310/#294/#275 receipts remain distinct; no historical full-suite rerun was performed.
+
+### R98 post-merge qualification and governance state — 2026-12-27T10:39Z
+
+- **#337:** candidate `f4fd2bcbd8edd3917cc4d0bdb7b9a90f6c8a1931` was integrated at main `d9f52cc382454f60f508c3de7d2cb39af0116aeb`; expected tree `883e9cc9dda2318e3bf6ab0c1c4de97e8124a6e4` matches. Candidate CI `52094981966` and post-merge main CI `52095511328` both succeeded. The latter completed typecheck, deterministic unit/security/contract tests, production build and editorial browser regression. Mark this bounded Settings wrapping contribution `INTEGRATED_VERIFIED`; viewport geometry and screen-reader behavior remain unqualified.
+- **#315:** closed after #337 integration and contribution reconciliation. Duplicate alert/security-notice changes were not carried forward. Existing base fixture is not credited as a new #315 contribution.
+- **#335 / #280:** exact candidate `4ae08d47d7d0db44eaa623c75686c398aa21f251` remains technically qualified against current main `ca474b748df3cacef42bf436f6f297cf4a46675f`, with target tree `29ef77877015c00c4724e431ee38069a144bf75f`, local suite 1630/1630, lint/build/diff checks passing, independent final review without blocker and hosted CI `52094083347` successful. Main then advanced by #337 to `d9f52cc382454f60f508c3de7d2cb39af0116aeb`; perform impact-based target revalidation before integration. Keep `FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING` until an explicit ruling.
+- **Portfolio:** latest complete all-state query: 336 total, 152 open, 158 merged, 26 closed-unmerged, 29 open drafts, 117 open `stitch/` and 35 other open.
+- **Backup/artifact:** no integration acceptance. #124 is a candidate basis only; exact current-target work and independent adversarial qualification remain prerequisites. #132 restore publication ordering and #147 v1 schema compatibility are blockers. #139 is deferred as-is. No real user data was restored, quarantined or deleted.
