@@ -2,6 +2,7 @@ import {
   AIArticleProposal,
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
+  CompiledManuscriptCompositionContract,
   DesignEra,
   DesignProfile,
   EditOperation,
@@ -56,6 +57,7 @@ export interface EditorialOverrideTraceDto {
 export interface ProjectDesignDnaSummaryDto {
   stateVersion: number;
   activeEraId: string;
+  availableEraIds?: string[];
   eras: DesignEra[];
   driftReports: StyleDriftReport[];
   archetypes: ProvenanceRichLayoutArchetype[];
@@ -73,6 +75,12 @@ export interface HealthResponse {
   phase: string;
   /** Describes project and artifact storage reported by the local server. */
   storageMode: string;
+  deploymentScope?: string;
+  localPairingEnabled?: boolean;
+  nativeMutationEnabled?: boolean;
+  jobRecoveryDiagnostics?: readonly string[];
+  approvalClaimDiagnostics?: readonly string[];
+  securityNotice?: string;
   aiProvider: {
     available: boolean;
     configuredModel: string;
@@ -98,6 +106,11 @@ export interface WorkspaceSnapshot {
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
   designDna?: ProjectDesignDnaSummaryDto;
+}
+
+export interface ProjectDesignDnaResponse {
+  designProfile: DesignProfile;
+  designDna: ProjectDesignDnaSummaryDto | null;
 }
 
 export interface GeneratedArtifactRecord {
@@ -162,6 +175,47 @@ export interface StoryFlowContinuationResponse {
   sourceIdmlSha256: string;
   targetStoryId: string;
   result: StoryContinuationPlanningResult;
+}
+
+export interface CompiledManuscriptLossFinding {
+  sourcePath: string;
+  blockId: string | null;
+  construct: string;
+  disposition: 'supported' | 'review-required' | 'unsupported';
+  reason: string;
+  evidenceText: string | null;
+}
+
+export interface CompiledManuscriptLossSummary {
+  totalSourceBlocks: number;
+  supportedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  totalCharacters: number;
+  preservedCharacters: number;
+  reviewRequiredCharacters: number;
+  unsupportedCharacters: number;
+  totalCodePoints: number;
+  tableCount: number;
+  footnoteCount: number;
+  endnoteCount: number;
+  mediaAssetCount: number;
+  fieldReferenceCount: number;
+}
+
+export interface CompiledManuscriptLossReport {
+  format: 'folioweave-docx-loss-accounting-report';
+  version: 1;
+  sourceSha256: string;
+  overallDisposition: 'supported' | 'review-required' | 'unsupported';
+  summary: CompiledManuscriptLossSummary;
+  findings: CompiledManuscriptLossFinding[];
+}
+
+export interface CompiledManuscriptResponse {
+  contract: CompiledManuscriptCompositionContract;
+  lossReport: CompiledManuscriptLossReport;
+  lossReportDigest: string;
 }
 
 export interface StoryFlowRequestIdentity {
@@ -260,6 +314,16 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getCompiledManuscript(
+    projectId: string,
+    articleId: string
+  ): Promise<CompiledManuscriptResponse> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}/compiled-manuscript`,
+      { cache: 'no-store' }
+    ).then((r) => handleJson<CompiledManuscriptResponse>(r));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
@@ -531,6 +595,19 @@ export const api = {
         disclosureVersion: payload.disclosureVersion,
       }),
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+  },
+
+  getDesignDna(
+    projectId: string,
+    eraId?: string,
+    signal?: AbortSignal
+  ): Promise<ProjectDesignDnaResponse> {
+    const trimmedEraId = eraId?.trim();
+    const query = trimmedEraId ? `?${new URLSearchParams({ eraId: trimmedEraId }).toString()}` : '';
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna${query}`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<ProjectDesignDnaResponse>(r));
   },
 
   getDesignDnaBundle(

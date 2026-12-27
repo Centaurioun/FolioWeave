@@ -1,14 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Eye,
-  FileArchive,
-  FileText,
-  Layers,
-  ShieldCheck,
-  Sparkles,
-} from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Eye, FileArchive, FileText, Layers, ShieldCheck } from 'lucide-react';
 import {
   AIArticleProposal,
   EditOperation,
@@ -27,12 +18,8 @@ import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
-import {
-  AISuggestionPanel,
-  type AIConsentDraftState,
-  type AIErrorState,
-  type AINoMatchState,
-} from './AISuggestionPanel.tsx';
+import type { AIConsentDraftState, AIErrorState, AINoMatchState } from './AISuggestionPanel.tsx';
+import { LayoutWorkspaceAISuggestionSection } from './LayoutWorkspaceAISuggestionSection.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
@@ -410,9 +397,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     setSelectedSpreadIndex(0);
     setSelectedFrameId(null);
     setSelectedStoryId(null);
-    if (previous.projectId !== projectId) {
-      setLocalAiArticleId('');
-    }
     setValidationResult(null);
     setComposerConfirmed(false);
     setComposerStatus('idle');
@@ -471,11 +455,6 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     ? activeReport?.stories.find((story) => story.storyId === selectedStoryId)
     : contextFrame?.parentStoryId ? activeReport?.stories.find((story) => story.storyId === contextFrame.parentStoryId) : undefined;
   const supportedArticleId = resolveSupportedWorkspaceArticleId(workspaceSelection?.articleId, activeReport?.fileId ?? '', contextStory?.storyId, plan, activeReport);
-  const [localAiArticleId, setLocalAiArticleId] = useState<string>('');
-  const activeAiArticle = useMemo(() => {
-    const preferredId = localAiArticleId || supportedArticleId || selectedArticleId || '';
-    return articles.find((candidate) => candidate.articleId === preferredId) ?? articles[0] ?? null;
-  }, [articles, localAiArticleId, selectedArticleId, supportedArticleId]);
   const currentStorySafe = currentStory?.isActive === true && currentStory.storyContext === 'document-active' && currentStory.editSafety === 'safe-editable';
 
   const handleSelectFrame = (frameId: string, storyId?: string | null) => {
@@ -957,68 +936,26 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
               </div>
 
               {/* Opt-in AI Assistant Notice */}
-              <div className="p-3.5 bg-white border border-[#E7E2D8] rounded-md space-y-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#1C1917] flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
-                    <span>Yapay Zekâ Mizanpaj Eşleştirme</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-[#625C56]">
-                    {aiAvailable ? 'AI Hazır' : 'Anahtar Yok'}
-                  </span>
-                </div>
-                <p className="text-[#57534E]">
-                  Yapay zekâ kaynak metni asla yeniden yazmaz; yalnızca yapısal özet üzerinden kayıtlı arketip adaylarını sıralar.
-                </p>
-                {articles.length > 1 && activeAiArticle && (
-                  <label className="block space-y-1 text-[11px] text-[#57534E]">
-                    <span>Hedef Makale</span>
-                    <select
-                      aria-label="Yapay zekâ önerisi için hedef makale"
-                      value={activeAiArticle.articleId}
-                      onChange={(event) => {
-                        const nextId = event.target.value;
-                        setLocalAiArticleId(nextId);
-                        onSelectArticle?.(nextId);
-                      }}
-                      className="w-full min-w-0 rounded border border-[#D6CEBE] bg-[#FBF9F5] px-2 py-1.5 text-xs text-[#1C1917]"
-                    >
-                      {articles.map((art) => (
-                        <option key={art.articleId} value={art.articleId}>
-                          {art.title}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                {activeAiArticle && (
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onRequestAISuggestion(activeAiArticle.articleId)}
-                    className="min-w-0 w-full px-3 py-1.5 text-left text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-normal break-words"
-                  >
-                    &quot;{activeAiArticle.title.slice(0, 48)}{activeAiArticle.title.length > 48 ? '...' : ''}&quot; İçin AI Önerisi İste
-                  </button>
-                )}
-                {activeAiArticle && (
-                  <AISuggestionPanel
-                    article={activeAiArticle}
-                    archetypes={archetypes}
-                    consentDraft={aiConsentDraft}
-                    proposal={aiProposalsByArticleId[activeAiArticle.articleId]}
-                    noMatch={aiNoMatchByArticleId[activeAiArticle.articleId]}
-                    errorState={aiErrorByArticleId[activeAiArticle.articleId]}
-                    isBusy={isBusy}
-                    onCancelConsent={onCancelAIConsent}
-                    onConfirmConsent={onConfirmAIConsent}
-                    onAcceptProposal={onAcceptAIProposal}
-                    onDismissProposal={onDismissAIProposal}
-                    onOpenManualReview={onOpenManualReview}
-                    compact
-                  />
-                )}
-              </div>
+              <LayoutWorkspaceAISuggestionSection
+                projectId={projectId}
+                articles={articles}
+                archetypes={archetypes}
+                supportedArticleId={supportedArticleId}
+                selectedArticleId={selectedArticleId}
+                onSelectArticle={onSelectArticle}
+                onRequestAISuggestion={onRequestAISuggestion}
+                aiProposalsByArticleId={aiProposalsByArticleId}
+                aiNoMatchByArticleId={aiNoMatchByArticleId}
+                aiErrorByArticleId={aiErrorByArticleId}
+                aiConsentDraft={aiConsentDraft}
+                onCancelAIConsent={onCancelAIConsent}
+                onConfirmAIConsent={onConfirmAIConsent}
+                onAcceptAIProposal={onAcceptAIProposal}
+                onDismissAIProposal={onDismissAIProposal}
+                onOpenManualReview={onOpenManualReview}
+                aiAvailable={aiAvailable}
+                isBusy={isBusy}
+              />
             </div>
           )}
         </div>

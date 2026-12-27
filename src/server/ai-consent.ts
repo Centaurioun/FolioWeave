@@ -105,3 +105,65 @@ export class AIConsentGrants {
     }
   }
 }
+
+export interface MappedAISuggestionErrorResponse {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Maps known AI provider error codes to safe typed HTTP responses without echoing
+ * raw upstream exception strings, request payloads, account identifiers, or credentials.
+ */
+export function mapAISuggestionProviderError(
+  error: unknown,
+  articleId: string,
+): MappedAISuggestionErrorResponse {
+  const rawMessage = error instanceof Error ? error.message : '';
+  if (rawMessage === 'AI_NO_MATCH' || rawMessage.startsWith('AI_NO_MATCH:')) {
+    return {
+      status: 200,
+      body: {
+        outcome: 'no-match',
+        code: 'AI_NO_MATCH',
+        articleId,
+        message: 'Mevcut arketip kataloğunda bu makale için güvenilir bir eşleşme bulunamadı. Otomatik varsayılan arketip seçilmedi; lütfen Sayı Planlayıcıda manuel inceleme yapın.',
+        reviewRequired: true,
+      },
+    };
+  }
+  if (rawMessage === 'ARKETIP_LISTESI_BOS' || rawMessage.startsWith('ARKETIP_LISTESI_BOS:')) {
+    return {
+      status: 409,
+      body: {
+        error: 'AI_ARCHETYPE_CATALOG_EMPTY',
+        code: 'ARKETIP_LISTESI_BOS',
+        message: 'Öneri üretilebilmesi için projede kayıtlı en az bir mizanpaj arketipi bulunmalıdır. Önce bir IDML dosyası içe aktarın.',
+      },
+    };
+  }
+  if (rawMessage === 'YAPAY_ZEKA_ANAHTARI_YOK' || rawMessage.startsWith('YAPAY_ZEKA_ANAHTARI_YOK:')) {
+    return {
+      status: 409,
+      body: {
+        error: 'AI_PROVIDER_NOT_CONFIGURED',
+        code: 'YAPAY_ZEKA_ANAHTARI_YOK',
+        message: 'Sunucu ortamında GEMINI_API_KEY yapılandırılmamış. Deterministik analiz ve manuel arketip seçimi kullanılabilir.',
+      },
+    };
+  }
+  if (rawMessage === 'YAPAY_ZEKA_BOS_YANIT' || rawMessage.startsWith('YAPAY_ZEKA_BOS_YANIT:')) {
+    return {
+      status: 422,
+      body: {
+        error: 'AI_PROVIDER_EMPTY_RESPONSE',
+        code: 'YAPAY_ZEKA_BOS_YANIT',
+        message: 'Gemini modeli geçerli bir yapısal öneri yanıtı döndürmedi. Lütfen isteği yineleyin veya manuel inceleme yapın.',
+      },
+    };
+  }
+  return {
+    status: 502,
+    body: { error: 'AI_PROVIDER_REQUEST_FAILED' },
+  };
+}
