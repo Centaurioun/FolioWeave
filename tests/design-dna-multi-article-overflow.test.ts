@@ -37,6 +37,8 @@ import {
 import {
   blockIsBlocked,
   createSignedIssueCompositionRequest,
+  extractArticleEmphasisRequirements,
+  resolveArticleEmphasisState,
   summarizeArticleStyleGroups,
 } from '../src/components/composerModel.ts';
 
@@ -775,6 +777,9 @@ test('T6: composerModel allows table/endnote blocks only when allowStructuredTab
     roleStyles[g.groupKey] = { paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterStyleId: null };
   }
 
+  const emphasisRequirements = extractArticleEmphasisRequirements(article.segments, null, groupsV3);
+  const resolvedEmphasis = resolveArticleEmphasisState({ requirements: emphasisRequirements });
+
   const signed = await createSignedIssueCompositionRequest({
     projectId: 'proj-1',
     sourceIdml: { fileId: 'idml-1', sha256: sha256('idml') },
@@ -789,12 +794,8 @@ test('T6: composerModel allows table/endnote blocks only when allowStructuredTab
         blocks: article.segments,
         roleSummaries: [],
         styleGroups: groupsV3,
-        emphasisRequirements: {
-          directEmphasis: [],
-          namedCharacterStyles: [],
-          hasPartialInlineFormatting: false,
-          requiresEmphasisMappings: false,
-        },
+        emphasisRequirements,
+        resolvedEmphasis,
         targetStoryId: 'u100',
         seededFromPlan: true,
         ready: true,

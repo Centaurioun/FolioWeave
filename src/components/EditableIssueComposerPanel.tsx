@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,9 +15,11 @@ import {
 import {
   api,
   type CompiledManuscriptResponse,
-  type CompositionProfileCatalogEntryDto,
-  type ResolvedPublicationCompositionProfileDto,
 } from '../lib/api.ts';
+import {
+  ComposerProfileSelectorCard,
+  useComposerProfileState,
+} from './ComposerProfileSelectorCard.tsx';
 import {
   type CompiledManuscriptCompositionContract,
   type ContentSegment,
@@ -29,26 +31,36 @@ import {
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
+  ComposerEffectiveEmphasisSummary,
+  ComposerEmphasisPaletteSection,
+} from './ComposerEmphasisControls.tsx';
+import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
+import {
   type BlockDirectEmphasisKey,
   blockIsBlocked,
   buildProposalInputsKey,
+  clearArticleCharacterStyleOverride,
+  clearArticleDirectEmphasisOverride,
   COMPOSER_BLOCKS_PER_PAGE,
   type ComposerArticleMappings,
   computeOtherArticleStoryIds,
+  createEmptyIssueEmphasisPalette,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
   filterArticleBlocks,
-  formatDirectEmphasisLabel,
   formatEditorialRoleLabel,
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
-  isStyleGroupAmbiguityCoveredByEmphasisMappings,
+  type IssueEmphasisPaletteState,
+  isStyleGroupEmphasisResolvedByPalette,
   resolveBlockStyleMapping,
-  sanitizeEmphasisStyleMappings,
   seedArticleMappings,
+  setArticleCharacterStyleOverride,
+  setArticleDirectEmphasisOverride,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
+  summarizeIssueEmphasisRequirements,
 } from './composerModel.ts';
 
 export interface EditableIssueComposerPanelProps {
@@ -156,14 +168,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const [mode, setMode] = useState<'single' | 'issue'>('issue');
-  const [selectedProfileId, setSelectedProfileId] = useState<string>(
-    () => plan.compositionProfileRef?.profileId ?? 'existing-story-v1'
-  );
-  const [profileCatalog, setProfileCatalog] = useState<CompositionProfileCatalogEntryDto[]>([]);
-  const [resolvedDnaProfile, setResolvedDnaProfile] = useState<ResolvedPublicationCompositionProfileDto | null>(null);
-  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
-  const [profileBindingPending, setProfileBindingPending] = useState(false);
-  const [profileBindingError, setProfileBindingError] = useState<string | null>(null);
+  const profileState = useComposerProfileState({ projectId, plan, sourceIdmlFileId, onPlanUpdated });
+  const { selectedProfileId, setSelectedProfileId, isOverflowDnaV3, isOverflowV1, activeProfileRef } = profileState;
   const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
     getInitialSelectedArticleIds(articles, plan)
   );
@@ -175,6 +181,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       sourceIdmlFileId,
       activeEditableStoryIds,
     })
+  );
+  const [issueEmphasisPalette, setIssueEmphasisPalette] = useState<IssueEmphasisPaletteState>(() =>
+    createEmptyIssueEmphasisPalette()
   );
 
   // Column 1 block inspection filters & pagination
@@ -205,32 +214,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
-  const previousContextKeyRef = useRef(`${projectId}::${sourceIdmlFileId}`);
+  const mountedRef = useRef(true);
 
-  // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
-  useEffect(() => {
-    const nextContextKey = `${projectId}::${sourceIdmlFileId}`;
-    if (previousContextKeyRef.current === nextContextKey) return;
-    previousContextKeyRef.current = nextContextKey;
-
-    const nextSelected = getInitialSelectedArticleIds(articles, plan);
-    setSelectedArticleIds(nextSelected);
-    setViewArticleId(nextSelected[0] ?? '');
-    setArticleMappings(
-      seedArticleMappings({
-        selectedArticleIds: nextSelected,
-        plan,
-        sourceIdmlFileId,
-        activeEditableStoryIds,
-      })
-    );
-    setBlockSearch('');
-    setRoleFilter('all');
-    setBlockedOnly(false);
-    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
-    setExpandedArticleBlocks({});
-  }, [projectId, sourceIdmlFileId, articles, plan, activeEditableStoryIds]);
-
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // Keep selectedArticleIds constrained to non-sample planned articles when plan or articles update.
   useEffect(() => {
     const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
@@ -353,36 +344,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     return map;
   }, [selectedArticles]);
 
-  // Fetch server-owned composition profiles and project-resolved Design DNA profile.
-  useEffect(() => {
-    let cancelled = false;
-    setProfileLoadError(null);
-    void api
-      .getResolvedCompositionProfile(projectId, {
-        planId: plan.planId,
-        sourceIdmlFileId: sourceIdmlFileId || undefined,
-        targetPageBudget: plan.targetPageBudget,
-      })
-      .then((res) => {
-        if (cancelled) return;
-        setProfileCatalog(res.profiles);
-        setResolvedDnaProfile(res.resolved);
-      })
-      .catch(async () => {
-        try {
-          const fallback = await api.listCompositionProfiles();
-          if (cancelled) return;
-          setProfileCatalog(fallback.profiles);
-        } catch (error) {
-          if (cancelled) return;
-          setProfileLoadError(error instanceof Error ? error.message : 'Kompozisyon profilleri yüklenemedi.');
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId, plan.planId, plan.targetPageBudget, sourceIdmlFileId]);
-
   // Apply StoryFlowReviewPanel handoff when triggered by editor.
   useEffect(() => {
     if (!handoffNonce) return;
@@ -395,30 +356,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       );
       setViewArticleId(handoffArticleId);
     }
-  }, [handoffNonce, preferredProfileId, handoffArticleId, plannedNonSampleArticles]);
-
-  const isOverflowDnaV3 = selectedProfileId === 'overflow-safe-dna-v3';
-  const isOverflowV1 = selectedProfileId === 'overflow-safe-v1';
-  const isOverflowProfile = isOverflowDnaV3 || isOverflowV1;
-  const activeCatalogEntry = useMemo(
-    () => profileCatalog.find((entry) => entry.profileId === selectedProfileId) ?? null,
-    [profileCatalog, selectedProfileId]
-  );
-  const activeProfileRef = useMemo(() => {
-    if (isOverflowDnaV3) return resolvedDnaProfile?.profileRef ?? null;
-    if (isOverflowV1) return activeCatalogEntry?.profileRef ?? null;
-    return null;
-  }, [isOverflowDnaV3, isOverflowV1, resolvedDnaProfile, activeCatalogEntry]);
-
-  const isPlanBoundToActiveProfile = useMemo(() => {
-    if (!isOverflowProfile) return true;
-    if (!activeProfileRef || !plan.compositionProfileRef) return false;
-    return (
-      plan.compositionProfileRef.profileId === activeProfileRef.profileId &&
-      plan.compositionProfileRef.profileVersion === activeProfileRef.profileVersion &&
-      plan.compositionProfileRef.profileContentSha256 === activeProfileRef.profileContentSha256
-    );
-  }, [isOverflowProfile, activeProfileRef, plan.compositionProfileRef]);
+  }, [handoffNonce, preferredProfileId, handoffArticleId, plannedNonSampleArticles, setSelectedProfileId]);
 
   useEffect(() => {
     if (isOverflowV1 && mode !== 'single') {
@@ -426,25 +364,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       setSelectedArticleIds((ids) => ids.slice(0, 1));
     }
   }, [isOverflowV1, mode]);
-
-  const bindActiveProfileToPlan = async (): Promise<VersionedIssuePlan | null> => {
-    if (!activeProfileRef) return null;
-    setProfileBindingPending(true);
-    setProfileBindingError(null);
-    try {
-      const updated = await api.updateIssuePlan(plan.planId, {
-        expectedVersion: plan.version,
-        compositionProfileRef: activeProfileRef,
-      });
-      onPlanUpdated?.(updated.plan);
-      return updated.plan;
-    } catch (error) {
-      setProfileBindingError(error instanceof Error ? error.message : 'Profil plana bağlanamadı.');
-      return null;
-    } finally {
-      setProfileBindingPending(false);
-    }
-  };
 
   const roleSummariesByArticleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeArticleRoles>>();
@@ -567,6 +486,17 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     return map;
   }, [selectedArticles, projectId, compiledReportsByKey]);
 
+  const issueEmphasisRequirements = useMemo(
+    () =>
+      summarizeIssueEmphasisRequirements({
+        selectedArticles,
+        sortedBlocksByArticleId,
+        styleGroupsByArticleId,
+        compiledContractsByArticleId,
+      }),
+    [selectedArticles, sortedBlocksByArticleId, styleGroupsByArticleId, compiledContractsByArticleId]
+  );
+
   const articleReadiness = useMemo(
     () =>
       evaluateArticleReadiness({
@@ -575,6 +505,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         roleSummariesByArticleId,
         styleGroupsByArticleId,
         compiledContractsByArticleId,
+        issueEmphasisPalette,
         articleMappings,
         activeEditableStoryIds,
         allowStructuredTablesAndEndnotes: isOverflowDnaV3,
@@ -597,6 +528,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       roleSummariesByArticleId,
       styleGroupsByArticleId,
       compiledContractsByArticleId,
+      issueEmphasisPalette,
       articleMappings,
       activeEditableStoryIds,
       projectId,
@@ -642,13 +574,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         projectId,
         planId: plan.planId,
         planVersion: plan.version,
-        articles: articleReadiness.map(({ article, compiledEntry, blocks, styleGroups, targetStoryId }) => ({
-          article,
-          lossReportDigest: compiledEntry?.lossReportDigest ?? null,
-          blocks,
-          styleGroups,
-          targetStoryId,
-        })),
+        articles: articleReadiness.map(
+          ({ article, compiledEntry, blocks, styleGroups, targetStoryId, resolvedEmphasis }) => ({
+            article,
+            lossReportDigest: compiledEntry?.lossReportDigest ?? null,
+            blocks,
+            styleGroups,
+            targetStoryId,
+            resolvedEmphasis,
+          })
+        ),
         articleMappings,
       }),
     [
@@ -697,61 +632,80 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
           targetStoryId,
           seededFromPlan: Boolean(targetStoryId && targetStoryId === planStoryId && current?.seededFromPlan),
           roleStyles: current?.roleStyles ?? {},
+          ...(current?.emphasisOverrides ? { emphasisOverrides: current.emphasisOverrides } : {}),
           ...(current?.emphasisStyleMappings ? { emphasisStyleMappings: current.emphasisStyleMappings } : {}),
         },
       };
     });
   };
 
-  const updateEmphasisDirectStyle = (
-    articleId: string,
-    emphasisKey: BlockDirectEmphasisKey,
-    value: string
-  ) => {
-    setArticleMappings((previous) => {
-      const current = previous[articleId] ?? {
-        targetStoryId: '',
-        seededFromPlan: false,
-        roleStyles: {},
-      };
-      return {
-        ...previous,
-        [articleId]: {
-          ...current,
-          emphasisStyleMappings: {
-            ...current.emphasisStyleMappings,
-            [emphasisKey]: value || null,
-          },
-        },
-      };
-    });
+  const updateIssueDirectEmphasis = (key: BlockDirectEmphasisKey, value: string) => {
+    setIssueEmphasisPalette((previous) => ({
+      ...previous,
+      direct: {
+        ...previous.direct,
+        [key]: value || null,
+      },
+    }));
   };
 
-  const updateEmphasisNamedCharacterStyle = (
+  const updateIssueCharacterStyleEmphasis = (styleName: string, value: string) => {
+    setIssueEmphasisPalette((previous) => ({
+      ...previous,
+      characterStyles: {
+        ...previous.characterStyles,
+        [styleName]: value || null,
+      },
+    }));
+  };
+
+  const toggleArticleDirectEmphasisOverride = (
+    articleId: string,
+    key: BlockDirectEmphasisKey,
+    enabled: boolean
+  ) => {
+    setArticleMappings((previous) =>
+      enabled
+        ? setArticleDirectEmphasisOverride(previous, articleId, key, issueEmphasisPalette.direct[key] ?? null)
+        : clearArticleDirectEmphasisOverride(previous, articleId, key)
+    );
+  };
+
+  const updateArticleDirectEmphasisOverride = (
+    articleId: string,
+    key: BlockDirectEmphasisKey,
+    value: string
+  ) => {
+    setArticleMappings((previous) =>
+      setArticleDirectEmphasisOverride(previous, articleId, key, value || null)
+    );
+  };
+
+  const toggleArticleCharacterStyleOverride = (
+    articleId: string,
+    styleName: string,
+    enabled: boolean
+  ) => {
+    setArticleMappings((previous) =>
+      enabled
+        ? setArticleCharacterStyleOverride(
+            previous,
+            articleId,
+            styleName,
+            issueEmphasisPalette.characterStyles[styleName] ?? null
+          )
+        : clearArticleCharacterStyleOverride(previous, articleId, styleName)
+    );
+  };
+
+  const updateArticleCharacterStyleOverride = (
     articleId: string,
     styleName: string,
     value: string
   ) => {
-    setArticleMappings((previous) => {
-      const current = previous[articleId] ?? {
-        targetStoryId: '',
-        seededFromPlan: false,
-        roleStyles: {},
-      };
-      return {
-        ...previous,
-        [articleId]: {
-          ...current,
-          emphasisStyleMappings: {
-            ...current.emphasisStyleMappings,
-            characterStyles: {
-              ...(current.emphasisStyleMappings?.characterStyles ?? {}),
-              [styleName]: value || null,
-            },
-          },
-        },
-      };
-    });
+    setArticleMappings((previous) =>
+      setArticleCharacterStyleOverride(previous, articleId, styleName, value || null)
+    );
   };
 
   const updateRoleStyle = (
@@ -839,19 +793,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         }
         lossReportDigestsByArticleId.set(article.articleId, compiledEntry.lossReportDigest);
       }
-      let signingPlan = plan;
-      if (isOverflowProfile) {
-        if (!activeProfileRef) {
-          throw new Error('Seçili taşma korumalı profil sunucudan çözümlenemedi.');
-        }
-        if (!isPlanBoundToActiveProfile) {
-          const updatedPlan = await bindActiveProfileToPlan();
-          if (!updatedPlan) {
-            throw new Error('Profil sayı planına bağlanamadı.');
-          }
-          signingPlan = updatedPlan;
-        }
-      }
+      const signingPlan = await profileState.ensurePlanBoundForSigning();
       const created = await createSignedIssueCompositionRequest({
         projectId,
         sourceIdml,
@@ -859,32 +801,24 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         mode,
         articleReadiness,
         articleMappings,
+        issueEmphasisPalette,
+        compiledContractsByArticleId,
         lossReportDigestsByArticleId,
-        producer: isOverflowProfile ? 'overflow-safe-v1' : 'existing-story-v1',
-        ...(isOverflowProfile && activeProfileRef ? { profileRef: activeProfileRef } : {}),
-        ...(isOverflowDnaV3
-          ? {
-              capabilities: {
-                inlineRuns: true,
-                tables: true,
-                notes: true,
-                media: false,
-                hyperlinks: false,
-              },
-            }
-          : {}),
+        ...profileState.requestProfileOptions,
       });
+      if (!mountedRef.current) return;
       setConfirmedProposal(created.request);
       setConfirmedProposalInputsKey(proposalInputsKey);
       setProposalDigest(created.digest);
       onConfirmationChange(true);
     } catch {
+      if (!mountedRef.current) return;
       setProposalDigest('');
       setConfirmedProposal(null);
       setConfirmedProposalInputsKey('');
       onConfirmationChange(false);
     } finally {
-      setDigestPending(false);
+      if (mountedRef.current) setDigestPending(false);
     }
   };
 
@@ -901,11 +835,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   };
 
   const currentArticleMapping = currentArticle ? articleMappings[currentArticle.articleId] : undefined;
-  const currentArticleReadiness = currentArticle
-    ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
+  const currentArticleReadiness = useMemo(
+    () =>
+      currentArticle
+        ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
+        : undefined,
+    [articleReadiness, currentArticle]
+  );
+  const currentArticleEmphasisRequirements = currentArticle
+    ? issueEmphasisRequirements.byArticleId.get(currentArticle.articleId)
     : undefined;
-  const currentEmphasisRequirements = currentArticleReadiness?.emphasisRequirements;
-  const currentSanitizedEmphasis = sanitizeEmphasisStyleMappings(currentArticleMapping?.emphasisStyleMappings);
+  const hasIssueEmphasisRequirements =
+    issueEmphasisRequirements.directEmphasisKeys.length > 0 ||
+    issueEmphasisRequirements.characterStyles.length > 0;
   const currentTargetStoryId =
     currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
       ? currentArticleMapping.targetStoryId
@@ -969,120 +911,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             </p>
           </div>
 
-          <div className="space-y-2 rounded border border-[#E7E2D8] bg-white p-3" data-testid="composition-profile-card">
-            <div className="flex items-center justify-between gap-2">
-              <label className="block text-xs font-semibold text-[#1C1917]" htmlFor="composer-profile">
-                Kompozisyon profili ve Tasarım DNA
-              </label>
-              {isOverflowDnaV3 && resolvedDnaProfile && (
-                <span
-                  data-testid="dna-provenance-badge"
-                  className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                    resolvedDnaProfile.provenanceSource === 'design-dna-verified'
-                      ? 'border border-[#16A34A] bg-[#F0FDF4] text-[#166534]'
-                      : resolvedDnaProfile.provenanceSource === 'idml-style-fallback'
-                        ? 'border border-[#D97706] bg-[#FFFBEB] text-[#92400E]'
-                        : 'border border-[#D6CEBE] bg-[#F7F4EE] text-[#57534E]'
-                  }`}
-                >
-                  {resolvedDnaProfile.provenanceBadge}
-                </span>
-              )}
-            </div>
-            <select
-              id="composer-profile"
-              className={inputClass}
-              value={selectedProfileId}
-              onChange={(event) => setSelectedProfileId(event.target.value)}
-              disabled={busy || disabled}
-            >
-              {(profileCatalog.length > 0
-                ? profileCatalog
-                : [
-                    {
-                      profileId: 'existing-story-v1',
-                      label: 'Mevcut Story Yazımı (v1)',
-                    },
-                    {
-                      profileId: 'overflow-safe-v1',
-                      label: 'Taşma Korumalı Tek Makale (v1)',
-                    },
-                    {
-                      profileId: 'overflow-safe-dna-v3',
-                      label: 'Tasarım DNA Çoklu Makale Taşma Korumalı (v3)',
-                    },
-                  ]
-              ).map((entry) => (
-                <option key={entry.profileId} value={entry.profileId}>
-                  {entry.label}
-                </option>
-              ))}
-            </select>
-            {profileLoadError && (
-              <p className="text-xs text-[#991B1B]" role="alert">
-                {profileLoadError}
-              </p>
-            )}
-            {isOverflowDnaV3 && resolvedDnaProfile && (
-              <div className="space-y-2 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5 text-xs">
-                <p className="text-[#57534E]">{resolvedDnaProfile.provenanceDetail}</p>
-                <div className="grid grid-cols-2 gap-1.5 font-mono-tabular text-[11px] text-[#1C1917]" data-testid="resolved-typography-tokens">
-                  <div>
-                    Gövde punto: <strong>{resolvedDnaProfile.profileContent.typography.fontSizePt} pt</strong>
-                  </div>
-                  <div>
-                    Satır aralığı: <strong>{resolvedDnaProfile.profileContent.typography.leadingPt} pt</strong>
-                  </div>
-                  <div>
-                    Sütun oluk: <strong>{resolvedDnaProfile.profileContent.geometry.columnGutterPt} pt</strong>
-                  </div>
-                  <div>
-                    Sayfa bütçesi: <strong>{resolvedDnaProfile.profileContent.geometry.targetPageBudget}</strong>
-                  </div>
-                  <div className="col-span-2">
-                    Kenar boşlukları (Ü/Sa/A/So):{' '}
-                    <strong>
-                      {resolvedDnaProfile.profileContent.typography.marginsPt.top}/
-                      {resolvedDnaProfile.profileContent.typography.marginsPt.right}/
-                      {resolvedDnaProfile.profileContent.typography.marginsPt.bottom}/
-                      {resolvedDnaProfile.profileContent.typography.marginsPt.left} pt
-                    </strong>
-                  </div>
-                  <div className="col-span-2 break-all text-[10px] text-[#625C56]">
-                    Profil SHA-256: <code>{resolvedDnaProfile.profileRef.profileContentSha256.slice(0, 16)}…</code>
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-[#625C56]">
-                    {isPlanBoundToActiveProfile
-                      ? 'Profil güncel sayı planına bağlı.'
-                      : 'Onay sırasında veya aşağıdaki düğmeyle profil plana bağlanır.'}
-                  </span>
-                  {!isPlanBoundToActiveProfile && (
-                    <button
-                      type="button"
-                      data-testid="bind-profile-to-plan-btn"
-                      onClick={() => void bindActiveProfileToPlan()}
-                      disabled={profileBindingPending || busy || disabled}
-                      className="rounded border border-[#9A3412] bg-white px-2.5 py-1 text-[11px] font-medium text-[#9A3412] hover:bg-[#FFEDD5] disabled:opacity-50"
-                    >
-                      {profileBindingPending ? 'Bağlanıyor…' : 'Profili plana bağla'}
-                    </button>
-                  )}
-                </div>
-                {profileBindingError && (
-                  <p className="text-[11px] text-[#991B1B]" role="alert">
-                    {profileBindingError}
-                  </p>
-                )}
-              </div>
-            )}
-            {isOverflowV1 && (
-              <p className="text-[11px] text-[#57534E]">
-                Tek makale taşma profili: sabit Türkçe tipografi kilidi (10 pt / 14 pt) kullanılır.
-              </p>
-            )}
-          </div>
+          <ComposerProfileSelectorCard
+            inputClass={inputClass}
+            profileState={profileState}
+            disabled={busy || disabled}
+          />
 
           <fieldset className="space-y-2" disabled={busy || disabled}>
             <legend className="mb-1.5 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
@@ -1392,6 +1225,27 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             Her makale tek bir etkin Story&apos;ye atanır; iki makale aynı Story&apos;yi paylaşamaz. Her benzersiz editoryal rol için stili bir kez seçin.
           </p>
 
+          {hasIssueEmphasisRequirements && (
+            <ComposerEmphasisPaletteSection
+              issueEmphasisRequirements={issueEmphasisRequirements}
+              issueEmphasisPalette={issueEmphasisPalette}
+              characterStyles={characterStyles}
+              stylesById={stylesById}
+              inputClass={inputClass}
+              disabled={busy || disabled}
+              currentArticle={currentArticle}
+              currentArticleEmphasisRequirements={currentArticleEmphasisRequirements}
+              currentArticleMapping={currentArticleMapping}
+              currentArticleOverrideCount={currentArticleReadiness?.resolvedEmphasis.overrideCount ?? 0}
+              onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
+              onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
+              onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
+              onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
+              onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
+              onUpdateArticleCharacterStyleOverride={updateArticleCharacterStyleOverride}
+            />
+          )}
+
           {currentArticle && (
             <>
               <div className="space-y-2 rounded-md border border-[#E7E2D8] bg-white p-3.5">
@@ -1437,15 +1291,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                 {currentStyleGroups.map((styleGroup, groupIndex) => {
                   const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const ambiguityCovered = currentEmphasisRequirements
-                    ? isStyleGroupAmbiguityCoveredByEmphasisMappings(
+                  const resolvedByPalette = currentArticleReadiness
+                    ? isStyleGroupEmphasisResolvedByPalette(
                         styleGroup,
-                        currentEmphasisRequirements,
-                        currentSanitizedEmphasis
+                        currentArticleReadiness.emphasisRequirements,
+                        currentArticleReadiness.resolvedEmphasis
                       )
-                    : !styleGroup.hasAmbiguousDirectEmphasis;
+                    : false;
                   const hasBlocked =
-                    styleGroup.blockedCount > 0 || (styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered);
+                    styleGroup.blockedCount > 0 ||
+                    (styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette);
                   const controlSuffix = styleGroup.hasSiblingSourceStyles
                     ? `${styleGroup.role}-${groupIndex}`
                     : styleGroup.role;
@@ -1524,7 +1379,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
                       {styleGroup.needsCharacterStyle &&
                         !styleGroup.hasAmbiguousDirectEmphasis &&
-                        !currentEmphasisRequirements?.hasPartialInlineFormatting && (
+                        !currentArticleEmphasisRequirements?.hasPartialInlineFormatting && (
                           <div className="border-t border-[#E7E2D8]/70 pt-2">
                             <label
                               className="mb-1 block text-xs font-medium text-[#57534E]"
@@ -1559,16 +1414,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           </div>
                         )}
 
-                      {styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered && (
+                      {styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette && (
                         <p className="text-xs font-medium text-[#9A3412]">
                           Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
-                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Aşağıdaki makale düzeyi vurgu eşlemesi kartından her vurguyu eşleyin.
+                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Yukarıdaki sayı geneli vurgu eşlemelerini tamamlayın.
                         </p>
                       )}
 
-                      {styleGroup.hasAmbiguousDirectEmphasis && ambiguityCovered && (
+                      {styleGroup.hasAmbiguousDirectEmphasis && resolvedByPalette && (
                         <p className="text-xs font-medium text-[#15803D]">
-                          Karışık doğrudan vurgular ({styleGroup.distinctEmphasisKeys.join(', ')}) makale düzeyi vurgu eşlemesiyle karşılandı.
+                          Karışık doğrudan vurgular ({styleGroup.distinctEmphasisKeys.join(', ')}) sayı geneli vurgu paleti ile eşlendi.
                         </p>
                       )}
 
@@ -1580,118 +1435,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                     </fieldset>
                   );
                 })}
-
-                {currentEmphasisRequirements &&
-                  (currentEmphasisRequirements.directEmphasis.length > 0 ||
-                    currentEmphasisRequirements.namedCharacterStyles.length > 0) && (
-                    <fieldset
-                      data-testid="article-emphasis-mapping-card"
-                      className={`space-y-3 rounded-md border bg-white p-3.5 ${
-                        (currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
-                          ? 'border-[#9A3412]/70'
-                          : 'border-[#E7E2D8]'
-                      }`}
-                      disabled={busy || disabled}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <legend className="text-sm font-semibold text-[#1C1917]">
-                          Makale düzeyi satır içi vurgu ve karakter stilleri
-                        </legend>
-                        <span
-                          className={`rounded px-2 py-0.5 font-mono-tabular text-xs font-semibold ${
-                            (currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
-                              ? 'bg-[#FFEDD5] text-[#9A3412]'
-                              : 'bg-[#DCFCE7] text-[#15803D]'
-                          }`}
-                        >
-                          {(currentArticleReadiness?.missingEmphasisCount ?? 0) > 0
-                            ? `${currentArticleReadiness?.missingEmphasisCount} eksik vurgu eşlemesi`
-                            : 'Vurgu eşlemeleri hazır'}
-                        </span>
-                      </div>
-                      <p className="text-xs leading-5 text-[#57534E]">
-                        Derlenmiş DOCX koşularında gözlenen doğrudan vurgular ve adlandırılmış DOCX karakter stilleri her koşuya ayrı IDML karakter stili olarak uygulanır.
-                      </p>
-
-                      {currentEmphasisRequirements.directEmphasis.map((item) => {
-                        const selectId = `emphasis-${currentArticle.articleId}-${item.key}`;
-                        const selectedValue = currentArticleMapping?.emphasisStyleMappings?.[item.key] ?? '';
-                        return (
-                          <div key={item.key} className="space-y-1 border-t border-[#E7E2D8]/70 pt-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label className="text-xs font-medium text-[#1C1917]" htmlFor={selectId}>
-                                {formatDirectEmphasisLabel(item.key)}
-                              </label>
-                              <div className="flex items-center gap-1.5">
-                                {item.hasPartialInlineBlocks && (
-                                  <span className="rounded bg-[#FFEDD5] px-1.5 py-0.5 text-[11px] font-medium text-[#9A3412]">
-                                    satır içi
-                                  </span>
-                                )}
-                                <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
-                                  {item.blockCount} blok
-                                </span>
-                              </div>
-                            </div>
-                            <select
-                              id={selectId}
-                              data-emphasis-key={item.key}
-                              className={inputClass}
-                              value={selectedValue}
-                              onChange={(event) =>
-                                updateEmphasisDirectStyle(currentArticle.articleId, item.key, event.target.value)
-                              }
-                            >
-                              <option value="">Karakter stili seçilmedi</option>
-                              {characterStyles.map((style) => (
-                                <option key={style.styleId} value={style.styleId}>
-                                  {style.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        );
-                      })}
-
-                      {currentEmphasisRequirements.namedCharacterStyles.map((item, styleIndex) => {
-                        const selectId = `named-char-style-${currentArticle.articleId}-${styleIndex}`;
-                        const selectedValue =
-                          currentArticleMapping?.emphasisStyleMappings?.characterStyles?.[item.styleName] ?? '';
-                        return (
-                          <div key={item.styleName} className="space-y-1 border-t border-[#E7E2D8]/70 pt-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label className="text-xs font-medium text-[#1C1917]" htmlFor={selectId}>
-                                DOCX karakter stili: <code className="font-mono-tabular">{item.styleName}</code>
-                              </label>
-                              <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
-                                {item.blockCount} blok
-                              </span>
-                            </div>
-                            <select
-                              id={selectId}
-                              data-docx-character-style={item.styleName}
-                              className={inputClass}
-                              value={selectedValue}
-                              onChange={(event) =>
-                                updateEmphasisNamedCharacterStyle(
-                                  currentArticle.articleId,
-                                  item.styleName,
-                                  event.target.value
-                                )
-                              }
-                            >
-                              <option value="">Karakter stili seçilmedi</option>
-                              {characterStyles.map((style) => (
-                                <option key={style.styleId} value={style.styleId}>
-                                  {style.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        );
-                      })}
-                    </fieldset>
-                  )}
               </div>
             </>
           )}
@@ -1739,6 +1482,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                 blocks,
                 styleGroups,
                 emphasisRequirements,
+                resolvedEmphasis,
                 targetStoryId,
                 ready,
                 blockedCount,
@@ -1747,17 +1491,12 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               }) => {
                 const story = targetStoryId ? storiesById.get(targetStoryId) : undefined;
                 const articleMapping = articleMappings[article.articleId];
-                const sanitizedEmphasis = sanitizeEmphasisStyleMappings(articleMapping?.emphasisStyleMappings);
                 const styleGroupByKey = new Map(styleGroups.map((group) => [group.groupKey, group]));
                 const expandedLimit = expandedArticleBlocks[article.articleId] ?? 0;
                 const isExpanded = expandedLimit > 0;
                 const expandedBlocks = isExpanded ? blocks.slice(0, expandedLimit) : [];
                 const lossReport = compiledEntry?.lossReport;
                 const lossDigest = compiledEntry?.lossReportDigest;
-                const hasEmphasisSummary =
-                  emphasisRequirements.directEmphasis.length > 0 ||
-                  emphasisRequirements.namedCharacterStyles.length > 0 ||
-                  Boolean(sanitizedEmphasis);
 
                 return (
                   <article
@@ -1789,7 +1528,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           ? `${missingRolesCount} eksik rol · ${missingEmphasisCount} eksik vurgu`
                           : missingEmphasisCount > 0
                           ? `${missingEmphasisCount} eksik vurgu eşlemesi`
-                          : `${missingRolesCount} eksik eşleme`}
+                          : `${missingRolesCount} eksik rol eşlemesi`}
                       </span>
                     </div>
 
@@ -1873,21 +1612,21 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           const characterStyle = mapped?.characterStyleId
                             ? stylesById.get(mapped.characterStyleId)
                             : undefined;
-                          const ambiguityCovered = isStyleGroupAmbiguityCoveredByEmphasisMappings(
+                          const resolvedByPalette = isStyleGroupEmphasisResolvedByPalette(
                             styleGroup,
                             emphasisRequirements,
-                            sanitizedEmphasis
+                            resolvedEmphasis
                           );
                           const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
-                            ? ambiguityCovered
-                              ? `${paragraphStyle?.name ?? 'atanmadı'} · makale vurgu eşlemesi (${styleGroup.distinctEmphasisKeys.join(', ')})`
+                            ? resolvedByPalette
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti (${styleGroup.distinctEmphasisKeys.join(', ')})`
                               : `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
                             : emphasisRequirements.hasPartialInlineFormatting && styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} · makale vurgu eşlemesi`
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti`
                             : styleGroup.mixedCharacterStyleBlocks
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')})`
                             : styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
+                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')}`
                             : paragraphStyle?.name ?? 'atanmadı';
                           const rowLabel = styleGroup.hasSiblingSourceStyles
                             ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
@@ -1902,51 +1641,12 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                       </tbody>
                     </table>
 
-                    {hasEmphasisSummary && (
-                      <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5">
-                        <p className="mb-1.5 text-xs font-semibold text-[#1C1917]">
-                          Makale vurgu ve karakter stili eşlemeleri
-                        </p>
-                        <table className="w-full border-collapse text-left text-xs">
-                          <thead>
-                            <tr className="border-b border-[#E7E2D8] text-[#625C56]">
-                              <th className="py-1 font-medium">Vurgu / DOCX karakter stili</th>
-                              <th className="py-1 font-medium">IDML karakter stili</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
-                            {emphasisRequirements.directEmphasis.map((item) => {
-                              const mappedId = sanitizedEmphasis?.[item.key];
-                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
-                              return (
-                                <tr key={`review-direct-${item.key}`}>
-                                  <td className="py-1 pr-2 text-[#57534E]">
-                                    {formatDirectEmphasisLabel(item.key)} ({item.blockCount} blok)
-                                  </td>
-                                  <td className="py-1 break-words">
-                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                            {emphasisRequirements.namedCharacterStyles.map((item) => {
-                              const mappedId = sanitizedEmphasis?.characterStyles?.[item.styleName];
-                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
-                              return (
-                                <tr key={`review-named-${item.styleName}`}>
-                                  <td className="py-1 pr-2 text-[#57534E]">
-                                    DOCX: {item.styleName} ({item.blockCount} blok)
-                                  </td>
-                                  <td className="py-1 break-words">
-                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                    <ComposerEffectiveEmphasisSummary
+                      articleTitle={article.title}
+                      emphasisRequirements={emphasisRequirements}
+                      resolvedEmphasis={resolvedEmphasis}
+                      stylesById={stylesById}
+                    />
 
                     <button
                       type="button"
@@ -2147,4 +1847,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 };
 
-export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelInner);
+const EditableIssueComposerPanelContext: React.FC<EditableIssueComposerPanelProps> = (props) => (
+  <EditableIssueComposerPanelInner
+    key={buildComposerMappingContextKey(props.projectId, props.plan.planId, props.sourceIdmlFileId)}
+    {...props}
+  />
+);
+
+export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelContext);

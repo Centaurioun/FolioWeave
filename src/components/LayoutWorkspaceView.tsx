@@ -329,21 +329,19 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     record: IssueCompositionRecord;
   } | null>(null);
   const [selectedCompositionId, setSelectedCompositionId] = useState('');
-  const [composerHandoff, setComposerHandoff] = useState<{
-    profileId: string;
-    articleId?: string;
-    nonce: number;
-  } | null>(null);
+  const [composerHandoff, setComposerHandoff] = useState<{ profileId: string; articleId?: string; nonce: number } | null>(null);
   const [localPlanOverride, setLocalPlanOverride] = useState<VersionedIssuePlan | null>(null);
   const composerSectionRef = useRef<HTMLElement | null>(null);
 
-  const effectivePlan = useMemo(() => {
-    if (!plan) return undefined;
-    if (localPlanOverride && localPlanOverride.planId === plan.planId && localPlanOverride.version >= plan.version) {
-      return localPlanOverride;
-    }
-    return plan;
-  }, [plan, localPlanOverride]);
+  const effectivePlan = useMemo(
+    () =>
+      !plan
+        ? undefined
+        : localPlanOverride && localPlanOverride.planId === plan.planId && localPlanOverride.version >= plan.version
+          ? localPlanOverride
+          : plan,
+    [plan, localPlanOverride]
+  );
 
   // Semantic EditOperation tester state
   const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
@@ -871,11 +869,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   report={activeReport}
                   storyId={contextStory.storyId}
                   onHandoffToOverflowComposer={(handoff) => {
-                    setComposerHandoff((previous) => ({
-                      profileId: handoff.profileId,
-                      articleId: handoff.articleId,
-                      nonce: (previous?.nonce ?? 0) + 1,
-                    }));
+                    setComposerHandoff((previous) => ({ profileId: handoff.profileId, articleId: handoff.articleId, nonce: (previous?.nonce ?? 0) + 1 }));
                     composerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                   }}
                 />
