@@ -19,6 +19,7 @@ export interface ExecutionAuthorityRouteDependencies {
   openAuthority(): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
+  runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
   wrapRoute?: (handler: RequestHandler) => RequestHandler;
   assertWritable?: () => void;
 }
@@ -58,7 +59,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
     app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      try {
+      const runHandler = async () => {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
         const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
@@ -76,12 +77,19 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         const authority = deps.openAuthority();
         try {
           const result = await handle(authority, actorId, parsed.data as never);
-          res.json(result);
+          if (!res.headersSent && !res.destroyed) res.json(result);
         } finally {
           authority.close();
         }
+      };
+      try {
+        if (deps.runWriterOperation) {
+          await deps.runWriterOperation(runHandler);
+        } else {
+          await runHandler();
+        }
       } catch (error) {
-        if (res.headersSent) return;
+        if (res.headersSent || res.destroyed) return;
         if (isProjectWriterAuthorityError(error)) {
           return sendFailure(res, 503, error.message);
         }

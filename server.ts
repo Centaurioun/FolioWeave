@@ -12,20 +12,37 @@ import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/index.t
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { composeOverflowSafeV1 } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore } from './src/server/approval-store.ts';
-import { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
+import {
+  LocalApprovalStore,
+  assertApprovalStoreWriterFenceBinding,
+  bindApprovalStoreWriterFence,
+} from './src/server/approval-store.ts';
+import {
+  ApprovalClaimJournal,
+  assertApprovalClaimJournalWriterFenceBinding,
+  bindApprovalClaimJournalWriterFence,
+} from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
-import { LocalArtifactStore } from './src/server/artifact-store.ts';
+import {
+  LocalArtifactStore,
+  assertArtifactStoreWriterFenceBinding,
+  bindArtifactStoreWriterFence,
+} from './src/server/artifact-store.ts';
 import {
   acquireProjectWriterLease,
   assertProjectRepositoryWritable,
   bindProjectRepository,
+  getProjectWriterFenceToken,
   isProjectRepositoryBound,
   isProjectWriterAuthorityError,
   withProjectWriterOperation,
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
-import { NativeJobStore } from './src/server/native-job-store.ts';
+import {
+  NativeJobStore,
+  assertNativeJobStoreWriterFenceBinding,
+  bindNativeJobStoreWriterFence,
+} from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
@@ -102,25 +119,42 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
+    now: options.now,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+    approvalStorePath: approvalStore.getStoragePath(),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  // Validate every injected persistence dependency before mutating any instance's
+  // binding. A late mismatch must not strand earlier stores on a partial setup.
+  if (writerFenceToken) {
+    assertNativeJobStoreWriterFenceBinding(jobStore, writerFenceToken);
+    assertArtifactStoreWriterFenceBinding(artifactStore, writerFenceToken);
+    assertApprovalStoreWriterFenceBinding(approvalStore, writerFenceToken);
+    assertApprovalClaimJournalWriterFenceBinding(claimJournal, writerFenceToken);
+    bindNativeJobStoreWriterFence(jobStore, writerFenceToken);
+    bindArtifactStoreWriterFence(artifactStore, writerFenceToken);
+    bindApprovalStoreWriterFence(approvalStore, writerFenceToken);
+    bindApprovalClaimJournalWriterFence(claimJournal, writerFenceToken);
+  }
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
     assertProjectRepositoryWritable(repository);
     await jobStore.recover();
     assertProjectRepositoryWritable(repository);
   }
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
-    now: options.now,
-  });
-  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
-    ...(options.now ? { now: options.now } : {}),
-    approvalStorePath: approvalStore.getStoragePath(),
-  });
   if (!readOnly) {
     await approvalStore.load();
     assertProjectRepositoryWritable(repository);
@@ -259,6 +293,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     assertWritable,
     wrapWriterRoute,
     repository,
+    writerFenceToken,
     storyFlowReviewService,
     aiConsentGrants,
     dataRoot,

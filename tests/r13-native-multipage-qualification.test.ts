@@ -2826,3 +2826,155 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
     (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
   );
 });
+
+test('R14-05: verifyOrderedPdfTextCoverage linear-scan scale and semantic equivalence (96-page Turkish document, cross-page continuations, empty paragraphs, ambiguity, uncovered duplicates, exact error messages)', () => {
+  // 1. Large Turkish document scale test: 2,400 paragraphs across 96 pages with both
+  //    consecutive same-page paragraphs and cross-page continuations.
+  const pageCount = 96;
+  const paragraphsPerPage = 25;
+  const totalParagraphs = pageCount * paragraphsPerPage; // 2,400
+  const expectedLarge: string[] = [];
+  const pageChunks: string[][] = Array.from({ length: pageCount }, () => []);
+
+  for (let p = 0; p < pageCount; p += 1) {
+    for (let j = 0; j < paragraphsPerPage; j += 1) {
+      const idx = p * paragraphsPerPage + j;
+      if (j === paragraphsPerPage - 1 && p < pageCount - 1) {
+        const firstHalf = `Bölüm ${p + 1} Paragraf ${idx + 1}: İstanbul kıyılarından başlayan geçiş cümlesi`;
+        const secondHalf = `sonraki sayfa ${p + 2} başlangıcında devam eder (İıŞşĞğÜüÖöÇç).`;
+        expectedLarge.push(`${firstHalf} ${secondHalf}`);
+        pageChunks[p]!.push(firstHalf);
+        pageChunks[p + 1]!.push(secondHalf);
+      } else {
+        const para = `Bölüm ${p + 1} Paragraf ${idx + 1}: Çağdaş yayıncılık ve Türkçe tipografi doğrulama kaydı (${p + 1}-${j + 1}).`;
+        expectedLarge.push(para);
+        pageChunks[p]!.push(para);
+      }
+    }
+  }
+
+  const largePagesText = pageChunks.map((lines) => lines.join('\n'));
+  const largeResult = verifyOrderedPdfTextCoverage({
+    pagesText: largePagesText,
+    expectedTextParagraphs: expectedLarge,
+  });
+
+  assert.equal(largeResult.normalizationContract, PDF_EXTRACTION_NORMALIZATION_CONTRACT);
+  assert.equal(largeResult.matchedParagraphCount, totalParagraphs);
+  assert.deepEqual(largeResult.missingParagraphIndices, []);
+  assert.deepEqual(largeResult.reorderedParagraphIndices, []);
+  assert.deepEqual(largeResult.duplicatedParagraphIndices, []);
+  assert.deepEqual(largeResult.unexpectedTextSegments, []);
+  assert.deepEqual(largeResult.ambiguousMatches, []);
+  // Verify same-page consecutive paragraphs stay on their page and cross-page continuations span [p, p+1]
+  assert.deepEqual(largeResult.perBlockPageIndices[0], [0]);
+  assert.deepEqual(largeResult.perBlockPageIndices[1], [0]);
+  assert.deepEqual(largeResult.perBlockPageIndices[paragraphsPerPage - 1], [0, 1]);
+  assert.deepEqual(largeResult.perBlockPageIndices[totalParagraphs - 1], [pageCount - 1]);
+  assert.equal(largeResult.perPageBlockIndices[0]!.length, paragraphsPerPage);
+  assert.equal(largeResult.perPageBlockIndices[1]![0], paragraphsPerPage - 1);
+  assert.equal(largeResult.perPageBlockIndices[pageCount - 1]!.at(-1), totalParagraphs - 1);
+
+  // 2. Multi-page continuation spanning 3 pages with an empty page interspersed
+  const multiSpan = verifyOrderedPdfTextCoverage({
+    pagesText: [
+      'Giriş başlığı.\nÜç sayfaya yayılan',
+      'uzun Türkçe paragrafın orta bölümü',
+      '',
+      've son sayfada tamamlanan kapanış kısmı.\nSonuç paragrafı.',
+    ],
+    expectedTextParagraphs: [
+      'Giriş başlığı.',
+      'Üç sayfaya yayılan uzun Türkçe paragrafın orta bölümü ve son sayfada tamamlanan kapanış kısmı.',
+      'Sonuç paragrafı.',
+    ],
+  });
+  assert.equal(multiSpan.matchedParagraphCount, 3);
+  assert.deepEqual(multiSpan.perBlockPageIndices, [[0], [0, 1, 3], [3]]);
+  assert.deepEqual(multiSpan.perPageBlockIndices, [[0, 1], [1], [], [1, 2]]);
+
+  // 3. Empty / whitespace-only expected paragraph produces exact error message
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['Birinci paragraf.\nİkinci paragraf.'],
+        expectedTextParagraphs: ['Birinci paragraf.', ' \t\n ', 'İkinci paragraf.'],
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[1], reordered=[], duplicated=[], unexpectedCount=0, ambiguousCount=1.',
+  );
+
+  // 4. Interior-gap ambiguity with later candidate vs non-ambiguous interior gap without later candidate
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['İlk blok. Beklenmeyen ara metin. Tekrar blok. Tekrar blok.'],
+        expectedTextParagraphs: ['İlk blok.', 'Tekrar blok.'],
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[1], unexpectedCount=0, ambiguousCount=1.',
+  );
+
+  // When rejectUnexpectedText=false and there is an interior gap with NO later candidate and NO duplicate, it passes
+  const nonAmbiguousGap = verifyOrderedPdfTextCoverage({
+    pagesText: ['İlk blok. Beklenmeyen ara metin. Benzersiz son blok.'],
+    expectedTextParagraphs: ['İlk blok.', 'Benzersiz son blok.'],
+    rejectUnexpectedText: false,
+  });
+  assert.equal(nonAmbiguousGap.matchedParagraphCount, 2);
+  assert.deepEqual(nonAmbiguousGap.ambiguousMatches, []);
+  assert.deepEqual(nonAmbiguousGap.duplicatedParagraphIndices, []);
+
+  // 5. Duplicate substring in an uncovered trailing gap fails closed with exact indices and error message
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['Başlık\nAna metin içinde Başlık geçer.\nEkstra kuyruk: Başlık'],
+        expectedTextParagraphs: ['Başlık', 'Ana metin içinde Başlık geçer.'],
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[0], unexpectedCount=0, ambiguousCount=0.',
+  );
+
+  // 6. Missing vs reordered separation with cursor-first indexOf and exact error message
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['Üçüncü blok.\nBirinci blok.'],
+        expectedTextParagraphs: ['Birinci blok.', 'Eksik blok.', 'Üçüncü blok.'],
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[1], reordered=[2], duplicated=[2], unexpectedCount=0, ambiguousCount=0.',
+  );
+
+  // 7. Leading, interior, and trailing unexpected text segments are all counted accurately
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['Ön ek. Birinci blok. Ara ek. İkinci blok. Son ek.'],
+        expectedTextParagraphs: ['Birinci blok.', 'İkinci blok.'],
+        rejectUnexpectedText: true,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[], unexpectedCount=3, ambiguousCount=0.',
+  );
+});
+

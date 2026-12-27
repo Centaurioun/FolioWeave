@@ -175,7 +175,7 @@ export class ExecutionAuthorityFacade {
   }
 
   openAuthority() {
-    const { approvalHmacKey, options } = this.ctx;
+    const { approvalHmacKey, options, writerFenceToken } = this.ctx;
     const receipts = approvalHmacKey ? createCoordinatedRecoveryReceipts({
       directory: path.join(this.executionAuthorityRoot, 'recovery-receipts'),
       key: Buffer.from(approvalHmacKey, 'utf8'),
@@ -185,6 +185,7 @@ export class ExecutionAuthorityFacade {
       dataRoot: this.executionAuthorityRoot,
       ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
       ...(options.now ? { now: options.now } : {}),
+      ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
     });
   }
 

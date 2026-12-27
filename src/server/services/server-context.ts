@@ -23,6 +23,7 @@ import type { IssueCompositionService } from '../issue-composition-service.ts';
 import type { StoryFlowReviewService } from '../story-flow-service.ts';
 import type { AIConsentGrants } from '../ai-consent.ts';
 import type { PreviewIssuePlanOptimizationOptions } from '../issue-plan-optimizer-preview.ts';
+import type { WriterFenceToken } from '../writer-authority.ts';
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
@@ -59,6 +60,7 @@ export interface ServerRuntimeContext {
   assertWritable: () => void;
   wrapWriterRoute: (handler: express.RequestHandler) => express.RequestHandler;
   repository: ProjectRepository;
+  writerFenceToken: WriterFenceToken | undefined;
   storyFlowReviewService: StoryFlowReviewService;
   aiConsentGrants: AIConsentGrants;
   dataRoot: string;
