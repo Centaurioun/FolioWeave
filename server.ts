@@ -33,7 +33,6 @@ import {
   type IssueCompositionRecordV2,
   isIssueCompositionRecordComplete,
   ReviewedSectionTransitionSchema,
-  resolveIssueCompositionStyleMapping,
   SAFE_ISSUE_PLAN_ID_PATTERN,
   SafeIssuePlanIdSchema,
   SCHEMA_VERSION,
@@ -82,7 +81,7 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
@@ -107,11 +106,14 @@ import {
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import {
+  compileArticleForComposition,
+  validateAndResolveCompiledArticle,
+} from './src/server/compiled-manuscript-composition.ts';
+import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
   type PreviewIssuePlanOptimizationOptions,
 } from './src/server/issue-plan-optimizer-preview.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
@@ -468,7 +470,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     },
     artifacts: artifactStore,
     jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles }) => {
+    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
         if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
         const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
@@ -480,25 +482,20 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           producerBinding: result.producerBinding,
         };
       }
-      const replacements = articles.map(({ article }, index) => {
-        const requested = request.articles[index];
-        const ledger = buildDocxFidelityLedger(article);
-        if (ledger.entries.length !== requested.blocks.length || ledger.entries.some((entry, entryIndex) =>
-          entry.classification !== 'preserved-text' || entry.sourceBlockId !== requested.blocks[entryIndex]?.sourceBlockId ||
-          entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
-          throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-        }
-        const paragraphs = ledger.entries.map((entry, entryIndex) => {
-          const segment = article.segments[entryIndex];
-          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
-            role: entry.role,
-            styleName: segment?.styleName ?? null,
-          });
-          if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
-          return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
-        });
-        return { storyId: requested.targetStoryId, paragraphs };
-      });
+      const resolvedCompiled = compiledArticles ?? await Promise.all(
+        articles.map(({ article, sourceDocxBytes }, index) =>
+          validateAndResolveCompiledArticle({
+            article,
+            sourceDocxBytes,
+            requested: request.articles[index]!,
+            capabilities: request.capabilities,
+          }),
+        ),
+      );
+      const replacements = resolvedCompiled.map((item) => ({
+        storyId: item.targetStoryId,
+        paragraphs: item.paragraphs,
+      }));
       const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
       const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
@@ -583,17 +580,47 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
-  if (!readOnly) {
-    app.use((req, res, next) => {
-      void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
-        res.once('finish', resolve);
-        res.once('close', resolve);
-        next();
-      })).catch((error: unknown) => {
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+  const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
+  const wrapWriterRoute = (handler: express.RequestHandler): express.RequestHandler => {
+    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
+    const wrapped: express.RequestHandler = (req, res, next) => {
+      void withProjectWriterOperation(repository, async () => {
+        await handler(req, res, next);
+      }).catch((error: unknown) => {
         if (res.headersSent || res.destroyed) return;
-        res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
+        if (isProjectWriterAuthorityError(error)) {
+          res.status(503).json({ error: error.message });
+          return;
+        }
+        next(error);
       });
-    });
+    };
+    wrappedWriterHandlers.add(wrapped);
+    return wrapped;
+  };
+  if (!readOnly) {
+    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
+    for (const method of routeMethods) {
+      const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
+      (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+        if (method === 'get' && args.length === 1) {
+          return original(...args);
+        }
+        if (args.length >= 2) {
+          const lastIndex = args.length - 1;
+          const last = args[lastIndex];
+          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
+            const wrappedArgs = [...args];
+            wrappedArgs[lastIndex] = wrapWriterRoute(last as express.RequestHandler);
+            return original(...wrappedArgs);
+          }
+        }
+        return original(...args);
+      };
+    }
   }
   app.use((req, res, next) => {
     const normalizedPath = req.path.toLowerCase();
@@ -633,7 +660,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
     });
   }
-  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
+  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
@@ -642,13 +669,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const bearer = authorization && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
     const rawBody = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
     try {
+      assertWritable();
       const result = await nativeChannel.accept(bearer, rawBody);
       if (result.status === 'accepted-untrusted') return res.status(200).json({ ...result, ...disabled });
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: result.reason, ...disabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: 'channel-session-unavailable', ...disabled });
     }
-  });
+  }));
   const operatorCapabilities = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
   app.get('/api/native-discovery/operator-status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -690,28 +719,44 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
       const code = typeof error === 'object' && error !== null ? (error as { type?: unknown }).type : undefined;
       const uncertain = code === 'request.aborted' || code === 'request.size.invalid';
-      void nativeDiscovery.rejectInput(bearer, uncertain, req.ip || 'loopback')
-        .finally(() => res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled }));
+      const handleReject = async () => {
+        assertWritable();
+        await nativeDiscovery.rejectInput(bearer, uncertain, req.ip || 'loopback');
+        if (!res.headersSent && !res.destroyed) {
+          res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled });
+        }
+      };
+      const operation = readOnly ? handleReject() : withProjectWriterOperation(repository, handleReject);
+      void operation.catch((rejectError: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        if (isProjectWriterAuthorityError(rejectError)) {
+          res.status(503).json({ error: rejectError.message });
+          return;
+        }
+        res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled });
+      });
     });
-  }, async (req, res) => {
+  }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_HOST_ORIGIN_REQUIRED', ...discoveryDisabled });
     const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
     if (!req.is('application/json')) {
+      assertWritable();
       await nativeDiscovery.rejectInput(bearer, false, req.ip || 'loopback');
       return res.status(415).json({ error: 'NATIVE_DISCOVERY_JSON_REQUIRED', ...discoveryDisabled });
     }
     const raw = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
+    assertWritable();
     const result = await nativeDiscovery.accept(bearer, raw, req.ip || 'loopback');
     return result.status === 'accepted-untrusted' ? res.status(200).json({ ...result, transportObserved: true, hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE' })
       : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
-  });
+  }));
   app.use(express.json({
     limit: '5mb',
     verify: captureRawBodyText,
   }));
   app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
-  app.post('/api/native-discovery/activation', async (req, res) => {
+  app.post('/api/native-discovery/activation', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY !== '1' && options.nativeDiscoveryEnabled !== true) return res.status(403).json({ error: 'NATIVE_DISCOVERY_DISABLED', ...discoveryDisabled });
@@ -730,26 +775,30 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(400).json({ error: 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID', ...discoveryDisabled });
     }
     try {
+      assertWritable();
       const ticket = await nativeDiscovery.activate(req.body.expectedHostVersion, req.body.expectedUxpVersion);
       return res.status(201).json({ ticket, classification: 'uxp-transport-discovery-untrusted-v1', transportStatus: 'not-observed',
         hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       const safeReasons = new Set(['discovery-disabled-or-journal-unavailable', 'discovery-activation-rate-limited', 'discovery-journal-write-failed', 'discovery-capacity-reached', 'discovery-session-unresolved', 'discovery-journal-unavailable', 'discovery-activation-lock-unavailable']);
       const reason = error instanceof Error && safeReasons.has(error.message) ? error.message : 'discovery-activation-failed';
       return res.status(409).json({ error: 'NATIVE_DISCOVERY_ACTIVATION_REFUSED', reason, ...discoveryDisabled });
     }
-  });
-  app.post('/api/native-discovery/sessions/:sessionId/revoke', async (req, res) => {
+  }));
+  app.post('/api/native-discovery/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
     try {
+      assertWritable();
       const revoked = await nativeDiscovery.revoke(req.params.sessionId);
       return revoked ? res.json({ revoked: true, ...discoveryDisabled }) : res.status(409).json({ error: 'NATIVE_DISCOVERY_SESSION_NOT_REVOCABLE', ...discoveryDisabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(503).json({ error: 'NATIVE_DISCOVERY_REVOCATION_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...discoveryDisabled });
     }
-  });
+  }));
   app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
@@ -764,7 +813,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
-  app.post('/api/native-channel/pilot-activation', (req, res) => {
+  app.post('/api/native-channel/pilot-activation', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -781,18 +830,25 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (!attempt || now - attempt.startedAt >= 60_000) channelIssueAttempts.set(identity.actorId, { startedAt: now, count: 1 });
     else if (attempt.count >= 5) return res.status(429).json({ error: 'CHANNEL_PAIRING_RATE_LIMITED', ...disabled });
     else attempt.count += 1;
-    void nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion).then((ticket) => res.status(201).json({
-      ticket,
-      classification: 'owner-issued-one-read-only-pilot-activation',
-      identityClaim: 'configured-local-secret-possession-only',
-      activationScopeDigest: ticket.activationScopeDigest,
-      nativeInspectionAvailable: false,
-      nativeMutationEnabled: false,
-      nativeProofAllowed: false,
-    })).catch(() => res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled }));
-  });
+    try {
+      assertWritable();
+      const ticket = await nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion);
+      return res.status(201).json({
+        ticket,
+        classification: 'owner-issued-one-read-only-pilot-activation',
+        identityClaim: 'configured-local-secret-possession-only',
+        activationScopeDigest: ticket.activationScopeDigest,
+        nativeInspectionAvailable: false,
+        nativeMutationEnabled: false,
+        nativeProofAllowed: false,
+      });
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
+      return res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled });
+    }
+  }));
 
-  app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
+  app.post('/api/native-channel/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -800,12 +856,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
     try {
+      assertWritable();
       const revoked = await nativeChannel.revoke(jobId, req.params.sessionId);
       return revoked ? res.json({ revoked: true, ...disabled }) : res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
     }
-  });
+  }));
 
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -938,11 +996,13 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       },
     });
     try {
+      assertWritable();
       const result = await catalog.dispatch(req.body);
       return res.status(result.status === 'existing-job' ? 200 : 201).json({ ...result,
         ...(readinessJobResult ? { job: readinessJobResult } : {}), ...(syntheticPilotEvidence ? { syntheticPilotEvidence } : {}),
         nativeInspectionAvailable: false, nativeMutationEnabled: false });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     }
   });
@@ -1006,6 +1066,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       });
       return res.status(201).json({ project: created });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(400).json({ error: (err as Error).message });
     }
   });
@@ -1110,6 +1171,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const result = repository.extractDesignDna(req.params.projectId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
       return res.status(status).json({ error: message });
@@ -1131,6 +1193,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -1165,6 +1228,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       );
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -1195,6 +1259,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
       return res.status(201).json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -1240,6 +1305,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           },
         };
       }
+      assertWritable();
       const artifact = await artifactStore.putSource({ projectId, bytes });
       if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
@@ -1253,6 +1319,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         },
       };
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       return {
         artifact: null,
@@ -1286,6 +1353,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });
@@ -1293,7 +1361,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
-  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', wrapWriterRoute(async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1316,6 +1384,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
       return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
     }
+    assertWritable();
     const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
     if (artifactStorage.status === 'failed' || !artifact) {
       return res.status(503).json({
@@ -1326,7 +1395,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       });
     }
     return res.status(200).json({ file, artifact, artifactStorage });
-  });
+  }));
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
   app.post('/api/projects/:projectId/fixtures', async (req, res) => {
@@ -1406,6 +1475,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });
@@ -1506,11 +1576,35 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
+      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(req.params.articleId);
+      if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
+      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const compiled = await compileArticleForComposition({
+        article,
+        sourceDocxBytes: Buffer.from(sourceDocxBytes),
+      });
+      return res.json({
+        contract: compiled.contract,
+        lossReport: compiled.lossReport,
+        lossReportDigest: compiled.lossReportDigest,
+      });
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/issue-plans/:id/compose-idml', wrapWriterRoute(async (req, res) => {
     try {
       const parsed = IssueCompositionRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
       if (parsed.data.planId !== req.params.id) return res.status(409).json({ error: 'COMPOSITION_PLAN_ROUTE_MISMATCH' });
+      assertWritable();
       const record = await issueCompositionService.compose(parsed.data);
       if (!isIssueCompositionRecordComplete(record) || !record.derivativeArtifactId || !record.qcArtifactId) return res.status(409).json({ error: 'COMPOSITION_NOT_DURABLY_COMPLETE' });
       const job = await jobStore.get(record.jobId);
@@ -1523,6 +1617,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         nativeLayoutVerified: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof CompositionRefusalError) {
         return res.status(422).json({ error: 'COMPOSITION_REFUSED', refusalCode: err.refusalCode, nativeLayoutVerified: false });
       }
@@ -1530,7 +1625,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
       return res.status(status).json({ error: message, nativeLayoutVerified: false });
     }
-  });
+  }));
 
   app.get('/api/compositions/:id', async (req, res) => {
     const record = repository.getIssueComposition(req.params.id);
@@ -1600,6 +1695,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       repository.saveIssuePlan(newPlan);
       return res.status(201).json({ plan: newPlan, warnings });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({ error: (err as Error).message });
     }
   });
@@ -1703,6 +1799,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         ...(transitionRecord ? { transitionRecord } : {}),
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
       return res.status(status).json({ error: msg });
@@ -1737,7 +1834,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.send(jsonBytes);
   });
 
-  app.post('/api/issue-plans/:id/production-output', async (req, res) => {
+  app.post('/api/issue-plans/:id/production-output', wrapWriterRoute(async (req, res) => {
     try {
       const plan = repository.getIssuePlan(req.params.id);
       if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
@@ -1773,7 +1870,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       }
       const sourceArtifacts = await artifactStore.list();
       let sourceArtifact = sourceArtifacts.find((item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === layoutFile.sha256);
-      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: layoutBytes });
+      if (!sourceArtifact) {
+        assertWritable();
+        sourceArtifact = await artifactStore.putSource({ projectId, bytes: layoutBytes });
+      }
       if (sourceArtifact.sha256 !== layoutFile.sha256) return res.status(409).json({ error: 'LAYOUT_SOURCE_ARTIFACT_IDENTITY_MISMATCH' });
 
       const requestIdentity = { projectId, planId: plan.planId, planVersion: plan.version, layoutFileId, layoutSha256: layoutFile.sha256, mode: 'issue-production-package' };
@@ -1793,6 +1893,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       }
 
       const generated = await buildIssueProductionOutput({ projectId, plan, layoutFile, layoutBytes, layoutReport, articles, sourceDocxBytesByFileId });
+      assertWritable();
       let job = await jobStore.create({ projectId, idempotencyKey, requestDigest, mode: 'inspect', documentId: layoutFileId, sourceArtifactId: sourceArtifact.artifactId, sourceSha256: sourceArtifact.sha256, issuePlanId: plan.planId, issuePlanVersion: plan.version });
       job = await jobStore.transition(job.jobId, 'running');
       const outputArtifact = await artifactStore.putDerivative({ projectId, sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: generated.bytes, validationStatus: generated.validationStatus });
@@ -1807,10 +1908,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         nativeMutationEnabled: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT' });
       return res.status(422).json({ error: (err as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
   app.get('/api/local-identity/status', (req, res) => {
@@ -1863,6 +1965,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (existing) return existing;
     const bytes = repository.getFileBuffer(file.fileId);
     if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
+    assertWritable();
     const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
     if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
     return created;
@@ -2107,6 +2210,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   registerExecutionAuthorityRoutes(app, {
     authenticate: (req) => isSameOriginLoopbackBrowserRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
+    wrapRoute: wrapWriterRoute,
+    assertWritable,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {
       const receipts = approvalHmacKey ? createCoordinatedRecoveryReceipts({
@@ -2281,7 +2386,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
@@ -2355,6 +2460,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
       }
       canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
+      assertWritable();
       const approval = await approvalStore.create(
         scope,
         identity.actorId,
@@ -2370,14 +2476,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         nativeMutationEnabled: false,
       });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       if (error instanceof CanonicalizationError) {
         return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled: false });
       }
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
-  app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
+  app.post('/api/operations/approvals/:approvalId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
@@ -2385,12 +2492,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
     try {
+      assertWritable();
       const revoked = await approvalStore.revoke(req.params.approvalId, identity.actorId);
       return res.json({ approval: revoked, nativeMutationEnabled: false });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
   app.post('/api/operations/validate', async (req, res) => {
@@ -2476,7 +2585,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // Atomic single-use approval consumption + durable queued job admission (Option B).
   // Preserves nativeMutationEnabled: false and never dispatches to live InDesign.
-  app.post('/api/operations/admit', async (req, res) => {
+  app.post('/api/operations/admit', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
     if (!isSameOriginLoopbackBrowserRequest(req)) {
@@ -2553,6 +2662,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         }
       }
 
+      assertWritable();
       const result = await admitApprovedNativeOperation({
         claimJournal,
         approvalStore,
@@ -2733,6 +2843,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         ...disabled,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({
           error: 'ERR_IDEMPOTENCY_CONFLICT',
@@ -2756,7 +2867,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         ...disabled,
       });
     }
-  });
+  }));
 
   // Read-only, project-scoped projection for durable job history. Keep host/worker
   // lifecycle material private to the local job journal.
@@ -2783,7 +2894,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 15. POST /api/render-jobs
-  app.post('/api/render-jobs', async (req, res) => {
+  app.post('/api/render-jobs', wrapWriterRoute(async (req, res) => {
     try {
       const { adapterId, projectId, issuePlanId, sourceFileId, idempotencyKey } = req.body ?? {};
       const adapter =
@@ -2817,7 +2928,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       let sourceArtifact = (await artifactStore.list()).find((item) =>
         item.kind === 'source' && item.projectId === projectId && item.sha256 === sourceFile.sha256
       );
-      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      if (!sourceArtifact) {
+        assertWritable();
+        sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      }
       if (sourceArtifact.sha256 !== sourceFile.sha256 || sourceArtifact.sizeBytes !== sourceFile.sizeBytes) {
         return res.status(409).json({ error: 'SOURCE_ARTIFACT_IDENTITY_MISMATCH', nativeMutationEnabled: false });
       }
@@ -2858,6 +2972,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         });
       }
 
+      assertWritable();
       let job = await jobStore.create({
         projectId,
         idempotencyKey,
@@ -2915,12 +3030,13 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         nativeMutationEnabled: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT', nativeMutationEnabled: false });
       }
       return res.status(400).json({ error: (err as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
   // 16. Explicit, short-lived consent, minimized payload preview, and persisted single-use Gemini request.
   app.get('/api/ai/payload-preview', (req, res) => {
@@ -2964,7 +3080,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
     return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
   });
-  app.post('/api/ai/suggest-article', async (req, res) => {
+  app.post('/api/ai/suggest-article', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const { projectId, articleId, grant } = req.body ?? {};
     const normalizedProjectId = String(projectId || '');
@@ -2997,6 +3113,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       }
       return res.json({ proposal });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       const message = error instanceof Error ? error.message : '';
       if (message.startsWith('YAPAY_ZEKA_ANAHTARI_YOK')) {
         return res.status(503).json({
@@ -3030,7 +3147,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       // Provider exceptions can contain request payloads, account identifiers, or credentials.
       return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
     }
-  });
+  }));
   app.post('/api/ai/proposals/:proposalId/decision', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const parsed = AIProposalDecisionRequestSchema.safeParse(req.body);
@@ -3049,6 +3166,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         aiProposalAuditLog: repository.listAIProposals(parsed.data.projectId),
       });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       const code = error instanceof Error ? error.message : 'AI_PROPOSAL_DECISION_FAILED';
       if (code === 'AI_PROPOSAL_NOT_FOUND') return res.status(404).json({ error: code });
       if (code === 'AI_PROPOSAL_STALE') {
@@ -3064,7 +3182,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (res.headersSent) return;
     res.setHeader('Cache-Control', 'no-store');
+    if (isProjectWriterAuthorityError(error)) {
+      return res.status(503).json({ error: error.message });
+    }
     const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
     return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
   });
