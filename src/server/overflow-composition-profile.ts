@@ -10,7 +10,6 @@ import {
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import {
   inspectIdmlArchiveSession,
-  inspectIdmlBuffer,
   withIdmlArchiveSessionScope,
 } from '../../packages/idml-core/src/index.ts';
 import {
@@ -242,7 +241,8 @@ export async function composeOverflowSafeV1(input: {
   assertCompiledBlocksMatchProjection(compiled, projection);
   const blocks = projection.flowBlocks;
 
-  const report = await inspectIdmlBuffer(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
+  const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
+  const report = sourceSession.report;
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
   const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
@@ -356,7 +356,7 @@ export async function composeOverflowSafeV1(input: {
     sourceIdmlBytes,
     composed.buffer,
     [{ storyId: item.targetStoryId, paragraphs: compiled.paragraphs }],
-    { allowLayoutSpreadChanges: true },
+    { allowLayoutSpreadChanges: true, sourceSession, outputSession },
   );
   const unchangedEntryCount = qcReport.unchangedEntryCount;
   const overflowLayoutSha256 = sha256(JSON.stringify(layout));

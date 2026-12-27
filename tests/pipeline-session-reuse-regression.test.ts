@@ -7,6 +7,7 @@ import {
   inspectIdmlArchiveSession,
   inspectIdmlBuffer,
   withIdmlArchiveSessionScope,
+  zipArchiveReaderHooks,
 } from '../packages/idml-core/src/index.ts';
 import {
   composeIdmlStories,
@@ -93,12 +94,12 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     },
   ];
 
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({
@@ -110,16 +111,16 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
       outputSession,
     });
 
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions (1 source + 1 output), got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions (1 source + 1 output), got ${archiveLoadCalls}`);
     assert.equal(qc.status, 'passed');
     assert.equal(qc.sourceSha256, sha256(source));
     assert.equal(qc.outputSha256, sha256(result.buffer));
     assert.deepEqual(qc.verifiedStories, ['u320']);
 
     // Standalone 3-arg validateIssueCompositionOutput should perform at most 2 decompressions (1 source + 1 output)
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     const standaloneQc = await validateIssueCompositionOutput(source, result.buffer, replacements);
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions in standalone QC, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in standalone QC, got ${archiveLoadCalls}`);
     assert.deepEqual(standaloneQc, qc);
 
     // Determinism: calling composeIdmlStories again produces byte-identical IDML buffer
@@ -127,7 +128,7 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     assert.equal(second.buffer.equals(result.buffer), true);
     assert.equal(second.outputSha256, result.outputSha256);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -137,12 +138,12 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
   const targetStory = sourceReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
   const existingFrameId = targetStory.referencedByFrameIds[0]!;
   const existingFrame = sourceReport.textFrames.find((f) => f.frameId === existingFrameId)!;
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const composed = await composeMultiFrameIdmlPackage({
@@ -170,11 +171,11 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
       ],
     });
 
-    assert.equal(loadAsyncCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${archiveLoadCalls}`);
     assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
     assert.deepEqual(composed.orderedFrameIds, [existingFrame.frameId, 'tf_cont_2']);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -186,15 +187,15 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
     fileName: 'complex.docx',
   });
 
-  const originalLoadAsync = JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
   const originalParse = XMLParser.prototype.parse;
-  let loadAsyncCalls = 0;
+  let archiveLoadCalls = 0;
   let documentXmlParseCalls = 0;
 
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
     const text = typeof xmlData === 'string' ? xmlData : xmlData.toString('utf8');
@@ -211,7 +212,7 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
       fileName: 'complex.docx',
     });
 
-    assert.equal(loadAsyncCalls, 1, `Expected 1 DOCX ZIP unpack, got ${loadAsyncCalls}`);
+    assert.equal(archiveLoadCalls, 1, `Expected 1 DOCX ZIP unpack, got ${archiveLoadCalls}`);
     assert.equal(documentXmlParseCalls, 1, `Expected 1 word/document.xml parse, got ${documentXmlParseCalls}`);
     assert.equal(compiled.ir.source.sha256, standaloneLedger.fingerprints.sourceBytesSha256);
     assert.equal(compiled.ir.fingerprints.sourceBytesSha256, standaloneLedger.fingerprints.sourceBytesSha256);
@@ -228,7 +229,7 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
       assert.ok(tbl.table.rows.length > 0, 'Expected parsed table rows');
     }
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
     XMLParser.prototype.parse = originalParse;
   }
 });
@@ -441,7 +442,7 @@ test('security invariants: .rels XXE, orphan story uc29, and mismatched Validate
   );
 });
 
-test('composeOverflowSafeV1 executes exactly 2 IDML JSZip.loadAsync calls via withIdmlArchiveSessionScope and preserves output SHA-256 and unchangedEntryCount', async () => {
+test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls via withIdmlArchiveSessionScope and preserves output SHA-256 and unchangedEntryCount', async () => {
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
   const docxZip = new JSZip();
   docxZip.file(
@@ -528,21 +529,17 @@ test('composeOverflowSafeV1 executes exactly 2 IDML JSZip.loadAsync calls via wi
     proposalDigest: await digestIssueCompositionProposal(unsignedRequest),
   };
 
-  const sourceDocxSha256 = sha256(sourceDocxBytes);
   const sourceIdmlSha256 = sha256(sourceIdmlBytes);
-  const originalLoadAsync = JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
   const loadedIdmlHashes: string[] = [];
 
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    const firstArg = args[0];
-    if (Buffer.isBuffer(firstArg)) {
-      const digest = sha256(firstArg);
-      if (digest !== sourceDocxSha256) {
-        loadedIdmlHashes.push(digest);
-      }
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    const [buffer, limits] = args;
+    if (limits.archiveLabel === 'IDML') {
+      loadedIdmlHashes.push(sha256(buffer));
     }
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     const first = await composeOverflowSafeV1({
@@ -555,7 +552,7 @@ test('composeOverflowSafeV1 executes exactly 2 IDML JSZip.loadAsync calls via wi
     assert.equal(
       loadedIdmlHashes.length,
       2,
-      `Expected exactly 2 IDML JSZip.loadAsync calls (1 source + 1 output), got ${loadedIdmlHashes.length}`
+      `Expected exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls (1 source + 1 output), got ${loadedIdmlHashes.length}`
     );
     assert.deepEqual(loadedIdmlHashes, [sourceIdmlSha256, first.outputSha256]);
     assert.equal(first.structuralValidationReport.status, 'passed');
@@ -594,7 +591,7 @@ test('composeOverflowSafeV1 executes exactly 2 IDML JSZip.loadAsync calls via wi
     );
     assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
 
@@ -608,27 +605,27 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
   const mutatedSource = await mutatedZip.generateAsync({ type: 'nodebuffer' });
   assert.notEqual(sha256(source), sha256(mutatedSource));
 
-  const originalLoadAsync = JSZip.loadAsync;
-  let loadAsyncCalls = 0;
-  (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
-    loadAsyncCalls++;
-    return originalLoadAsync.apply(JSZip, args);
-  }) as typeof JSZip.loadAsync;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
 
   try {
     // 1. Outside any scope, there is zero global caching
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await inspectIdmlArchiveSession(source, { fileId: 'unscoped-1', fileName: 'a.idml' });
     await inspectIdmlArchiveSession(source, { fileId: 'unscoped-2', fileName: 'b.idml' });
-    assert.equal(loadAsyncCalls, 2, 'Outside withIdmlArchiveSessionScope, each call must decompress independently');
+    assert.equal(archiveLoadCalls, 2, 'Outside withIdmlArchiveSessionScope, each call must decompress independently');
 
     // 2. Inside a scope, repeated calls with matching SHA-256 & limits hit cache while preserving report metadata
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await withIdmlArchiveSessionScope(async () => {
       const s1 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
       const s2 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
       const r3 = await inspectIdmlBuffer(source, { fileId: 'scoped-3', fileName: 'third.idml', isSampleData: true });
-      assert.equal(loadAsyncCalls, 1, 'Expected single JSZip.loadAsync within scope for identical buffer & limits');
+      assert.equal(archiveLoadCalls, 1, 'Expected single zipArchiveReaderHooks.readZipArchive within scope for identical buffer & limits');
       assert.equal(s1, s2, 'Exact same options should return the cached session reference');
       assert.equal(r3.fileId, 'scoped-3');
       assert.equal(r3.fileName, 'third.idml');
@@ -637,16 +634,16 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
     });
 
     // 3. After scope resolves, cached sessions are discarded
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await inspectIdmlArchiveSession(source, { fileId: 'post-resolve', fileName: 'post.idml' });
-    assert.equal(loadAsyncCalls, 1, 'Session must be discarded once withIdmlArchiveSessionScope resolves');
+    assert.equal(archiveLoadCalls, 1, 'Session must be discarded once withIdmlArchiveSessionScope resolves');
 
     // 4. After scope rejects, cached sessions are discarded
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await assert.rejects(
       withIdmlArchiveSessionScope(async () => {
         await inspectIdmlArchiveSession(source, { fileId: 'reject-1', fileName: 'reject.idml' });
-        assert.equal(loadAsyncCalls, 1);
+        assert.equal(archiveLoadCalls, 1);
         throw new Error('SIMULATED_SCOPE_FAILURE');
       }),
       /SIMULATED_SCOPE_FAILURE/
@@ -654,10 +651,10 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
     await withIdmlArchiveSessionScope(async () => {
       await inspectIdmlArchiveSession(source, { fileId: 'after-reject', fileName: 'after-reject.idml' });
     });
-    assert.equal(loadAsyncCalls, 2, 'Session must be discarded when withIdmlArchiveSessionScope rejects');
+    assert.equal(archiveLoadCalls, 2, 'Session must be discarded when withIdmlArchiveSessionScope rejects');
 
     // 5. Concurrent async scopes remain strictly isolated
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await Promise.all([
       withIdmlArchiveSessionScope(async () => {
         await inspectIdmlArchiveSession(source, { fileId: 'conc-a-1', fileName: 'a.idml' });
@@ -670,22 +667,22 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
         await inspectIdmlArchiveSession(source, { fileId: 'conc-b-2', fileName: 'b.idml' });
       }),
     ]);
-    assert.equal(loadAsyncCalls, 2, 'Two concurrent scopes must each perform 1 isolated loadAsync (2 total)');
+    assert.equal(archiveLoadCalls, 2, 'Two concurrent scopes must each perform 1 isolated archive read (2 total)');
 
     // 6. Distinct buffer bytes force fresh validation within the same scope
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await withIdmlArchiveSessionScope(async () => {
       const s1 = await inspectIdmlArchiveSession(source, { fileId: 'orig', fileName: 'orig.idml' });
       const s2 = await inspectIdmlArchiveSession(mutatedSource, { fileId: 'mut', fileName: 'mut.idml' });
-      assert.equal(loadAsyncCalls, 2, 'Any byte change must produce a new SHA-256 cache key');
+      assert.equal(archiveLoadCalls, 2, 'Any byte change must produce a new SHA-256 cache key');
       assert.notEqual(s1.sha256, s2.sha256);
     });
 
     // 7. Stricter ZipSecurityLimits never reuse a session validated under looser limits
-    loadAsyncCalls = 0;
+    archiveLoadCalls = 0;
     await withIdmlArchiveSessionScope(async () => {
       await inspectIdmlArchiveSession(source, { fileId: 'loose', fileName: 'loose.idml' });
-      assert.equal(loadAsyncCalls, 1);
+      assert.equal(archiveLoadCalls, 1);
 
       // Different valid limits must miss cache and re-validate
       await inspectIdmlArchiveSession(source, {
@@ -693,7 +690,7 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
         fileName: 'different.idml',
         maxEntries: 500,
       });
-      assert.equal(loadAsyncCalls, 2, 'Different ZipSecurityLimits must not reuse a cached session');
+      assert.equal(archiveLoadCalls, 2, 'Different ZipSecurityLimits must not reuse a cached session');
 
       // Stricter limit that violates archive size/entry count must fail closed (never reuse looser cached session)
       await assert.rejects(
@@ -714,6 +711,6 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
       );
     });
   } finally {
-    (JSZip as unknown as { loadAsync: typeof JSZip.loadAsync }).loadAsync = originalLoadAsync;
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
 });
