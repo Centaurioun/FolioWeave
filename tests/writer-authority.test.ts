@@ -837,3 +837,296 @@ test('mixed-case /API/* requests sanitize JSON errors, exclude SPA HTML/cookies,
   assert.equal(roRes.headers.get('set-cookie'), null);
   assert.deepEqual(await roRes.json(), { error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
 });
+
+test('disconnecting a client during an async route handler keeps .folioweave-active.lock until the handler promise resolves', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-async-disconnect-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const { access } = await import('node:fs/promises');
+  let handlerEntered!: () => void;
+  let finishHandler!: () => void;
+  let responseClosed!: () => void;
+  const entered = new Promise<void>((resolve) => { handlerEntered = resolve; });
+  const handlerGate = new Promise<void>((resolve) => { finishHandler = resolve; });
+  const closed = new Promise<void>((resolve) => { responseClosed = resolve; });
+
+  const app = await createAppServer({ dataRoot: root, projectRepository: repository });
+  // Route with no nested repository.ingestBuffer() scope: drain must rely solely on handler promise settlement.
+  app.post('/__writer-async-disconnect', async (_req, res) => {
+    res.once('close', responseClosed);
+    handlerEntered();
+    await handlerGate;
+    if (!res.destroyed) res.status(204).end();
+  });
+
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const controller = new AbortController();
+  const request = fetch(`http://127.0.0.1:${address.port}/__writer-async-disconnect`, {
+    method: 'POST',
+    signal: controller.signal,
+  }).catch(() => undefined);
+  await entered;
+  controller.abort();
+  await closed;
+
+  let releaseSettled = false;
+  const releasePromise = lease.release().then(() => { releaseSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(releaseSettled, false, 'lease.release() must wait for the disconnected async handler promise to settle');
+  await access(lockPath);
+  await assert.rejects(acquireProjectWriterLease(root, { adjustRootPermissions: false }));
+
+  finishHandler();
+  await request;
+  await releasePromise;
+  assert.equal(releaseSettled, true);
+  await assert.rejects(access(lockPath), { code: 'ENOENT' });
+
+  const nextLease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  nextLease.releaseSync();
+});
+
+test('invalidating the lock file causes auxiliary-store mutation routes to return HTTP 503 without writing to disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-http-fence-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const { buildSyntheticIdmlBuffer } = await import('../packages/fixtures/src/index.ts');
+  const { openExecutionAuthority } = await import('../src/server/execution-authority-store.ts');
+  const { readdir, unlink } = await import('node:fs/promises');
+  const { chmodSync } = await import('node:fs');
+
+  const execAuthorityRoot = path.join(root, 'execution-authority-v1');
+  await mkdir(execAuthorityRoot, { recursive: true, mode: 0o700 });
+  chmodSync(execAuthorityRoot, 0o700);
+  const provisioned = openExecutionAuthority({ dataRoot: execAuthorityRoot, initialize: true });
+  provisioned.close();
+
+  const project = repository.listProjects()[0]!;
+  const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const ingested = await repository.ingestBuffer(project.projectId, 'fence-test.idml', idmlBytes, false);
+  const pairingSecret = 'test-local-pairing-secret-0123456789abcdef';
+
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const probeAddress = probe.address();
+  assert.ok(probeAddress && typeof probeAddress !== 'string');
+  const testPort = probeAddress.port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    pairingSecret,
+    nativeDiscoveryEnabled: true,
+    executionAuthorityRoot: execAuthorityRoot,
+    port: testPort,
+  });
+  const listener = app.listen(testPort, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const baseHeaders = {
+    'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  // Pair local session before invalidating the lock so authenticated routes reach the write boundary.
+  const pairRes = await fetch(`${origin}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: baseHeaders,
+    body: JSON.stringify({ pairingSecret }),
+  });
+  assert.equal(pairRes.status, 200);
+  const sessionCookie = pairRes.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(sessionCookie);
+  const authedHeaders = { ...baseHeaders, Cookie: sessionCookie };
+
+  // Snapshot on-disk files across all auxiliary stores before invalidating the lock.
+  const snapshotTree = async () => {
+    const entries = (await readdir(root, { recursive: true })).sort();
+    const files: Record<string, string> = {};
+    for (const entry of entries) {
+      const fullPath = path.join(root, entry);
+      try {
+        files[entry] = (await readFile(fullPath)).toString('base64');
+      } catch {
+        // directory
+      }
+    }
+    return files;
+  };
+  const beforeDisk = await snapshotTree();
+
+  // Invalidate the writer lock by replacing its inode.
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  await unlink(lockPath);
+  await writeFile(lockPath, 'replacement-lock-inode');
+
+  const mutationRequests: Array<{ name: string; path: string; body: unknown }> = [
+    {
+      name: 'compose-idml',
+      path: '/api/issue-plans/plan-fence/compose-idml',
+      body: { planId: 'plan-fence' },
+    },
+    {
+      name: 'approvals-create',
+      path: '/api/operations/approvals',
+      body: { fileId: ingested.file.fileId, planId: 'plan-fence', expectedVersion: 1, operation: {} },
+    },
+    {
+      name: 'approvals-revoke',
+      path: '/api/operations/approvals/approval-missing/revoke',
+      body: {},
+    },
+    {
+      name: 'operations-admit',
+      path: '/api/operations/admit',
+      body: { projectId: project.projectId, fileId: ingested.file.fileId },
+    },
+    {
+      name: 'render-jobs',
+      path: '/api/render-jobs',
+      body: {
+        projectId: project.projectId,
+        issuePlanId: 'plan-fence',
+        sourceFileId: ingested.file.fileId,
+        idempotencyKey: 'fence-render-1',
+      },
+    },
+    {
+      name: 'artifact-sync',
+      path: `/api/projects/${project.projectId}/files/${ingested.file.fileId}/artifact-sync`,
+      body: {},
+    },
+    {
+      name: 'native-discovery-activation',
+      path: '/api/native-discovery/activation',
+      body: {
+        expectedHostVersion: '21.6.0',
+        expectedUxpVersion: 'uxp-9.3.0-local',
+        confirmZeroDocumentDiscovery: true,
+      },
+    },
+    {
+      name: 'execution-authority-create-run',
+      path: '/api/operations/execution-authority/create-run',
+      body: { scopeRequest: {} },
+    },
+  ];
+
+  for (const req of mutationRequests) {
+    const res = await fetch(`${origin}${req.path}`, {
+      method: 'POST',
+      headers: authedHeaders,
+      body: JSON.stringify(req.body),
+    });
+    assert.equal(res.status, 503, `${req.name} (${req.path}) must fail closed with HTTP 503 after lock invalidation`);
+    const payload = await res.json() as { error: string };
+    assert.equal(payload.error, 'PROJECT_WRITER_AUTHORITY_INVALIDATED', `${req.name} must report PROJECT_WRITER_AUTHORITY_INVALIDATED`);
+  }
+
+  assert.deepEqual(await snapshotTree(), beforeDisk, 'invalidated lock must block every auxiliary store write to disk');
+});
+
+test('mid-request lock invalidation before auxiliary store write returns HTTP 503 without persisting to disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-midreq-fence-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const { buildSyntheticIdmlBuffer } = await import('../packages/fixtures/src/index.ts');
+  const { unlink } = await import('node:fs/promises');
+
+  const project = repository.listProjects()[0]!;
+  const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const ingested = await repository.ingestBuffer(project.projectId, 'midreq-fence.idml', idmlBytes, false);
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'));
+  const originalList = artifactStore.list.bind(artifactStore);
+  let putSourceCalls = 0;
+  const originalPutSource = artifactStore.putSource.bind(artifactStore);
+  artifactStore.putSource = async (input) => {
+    putSourceCalls += 1;
+    return originalPutSource(input);
+  };
+  let invalidateOnNextList = false;
+  artifactStore.list = async () => {
+    const items = await originalList();
+    if (invalidateOnNextList) {
+      invalidateOnNextList = false;
+      await unlink(lockPath);
+      await writeFile(lockPath, 'mid-request-replacement');
+    }
+    return items;
+  };
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    artifactStore,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  // Lock is valid when the request enters the route, then invalidated before artifactStore.putSource().
+  invalidateOnNextList = true;
+  const res = await fetch(`${origin}/api/projects/${project.projectId}/files/${ingested.file.fileId}/artifact-sync`, {
+    method: 'POST',
+    headers: {
+      'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+      Origin: origin,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.equal(res.status, 503);
+  assert.equal(((await res.json()) as { error: string }).error, 'PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  assert.equal(putSourceCalls, 0, 'artifactStore.putSource must not be invoked after mid-request lock invalidation');
+});
+
+test('PROJECT_WRITER_OPERATION_ENDED maps to HTTP 503 when headers have not been sent', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-ended-503-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const app = await createAppServer({ dataRoot: root, projectRepository: repository });
+  app.post('/__writer-ended-503', async () => {
+    throw new Error('PROJECT_WRITER_OPERATION_ENDED');
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const res = await fetch(`http://127.0.0.1:${address.port}/__writer-ended-503`, { method: 'POST' });
+  assert.equal(res.status, 503);
+  assert.equal(((await res.json()) as { error: string }).error, 'PROJECT_WRITER_OPERATION_ENDED');
+});
