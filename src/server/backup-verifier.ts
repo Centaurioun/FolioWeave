@@ -2,69 +2,26 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { z } from 'zod';
 import {
-  DesignProfileSchema,
-  IdmlInspectionReportSchema,
-  IssueCompositionRecordSchema,
-  IssuePlanTransitionAuditRecordSchema,
   NativeArtifactMetadataSchema,
-  ProjectRecordSchema,
-  StructuredArticleSchema,
-  UploadedFileRecordSchema,
-  VersionedIssuePlanSchema,
   type NativeArtifactMetadata,
   type NativeJobRecord,
-  type ProjectRecord,
-  type StructuredArticle,
   type UploadedFileRecord,
-  type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import {
-  PersistedProjectDesignDnaStateSchema,
-  validatePersistedProjectDesignDnaState,
-} from './design-dna-state.ts';
 import { NativeJobStore } from './native-job-store.ts';
+import {
+  classifySourceBlobEntries,
+  parseAndValidatePersistedWorkspace,
+  projectSourceBlobFileName,
+} from './project-store-contract.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_DRY_RUN_MAX_BLOB_BYTES = 64 * 1024 * 1024;
 
-export const BLOB_REQUIRED_FILE_STATUSES: ReadonlySet<UploadedFileRecord['status']> = new Set([
-  'importing',
-  'parsed',
-  'partially-parsed',
-]);
-
-export const OPTIONAL_LEGACY_BLOB_FILE_STATUSES: ReadonlySet<UploadedFileRecord['status']> = new Set([
-  'rejected',
-  'unsupported',
-]);
-
-export function fileStatusRequiresSourceBlob(status: UploadedFileRecord['status']): boolean {
-  return BLOB_REQUIRED_FILE_STATUSES.has(status);
-}
-
-export const PersistedWorkspaceManifestSchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    projects: z.array(ProjectRecordSchema),
-    files: z.array(UploadedFileRecordSchema),
-    idmlReports: z.array(z.tuple([z.string(), IdmlInspectionReportSchema])),
-    articles: z.array(z.tuple([z.string(), StructuredArticleSchema])),
-    issuePlans: z.array(z.tuple([z.string(), VersionedIssuePlanSchema])),
-    designProfiles: z.array(z.tuple([z.string(), DesignProfileSchema])),
-    issueCompositions: z.array(z.tuple([z.string(), IssueCompositionRecordSchema])).optional(),
-    issuePlanTransitions: z.array(IssuePlanTransitionAuditRecordSchema).optional(),
-    designDnaStates: z.array(z.tuple([z.string(), PersistedProjectDesignDnaStateSchema])).optional(),
-  })
-  .strict();
-
-export type PersistedWorkspaceManifest = z.infer<typeof PersistedWorkspaceManifestSchema>;
-
 export interface RepositoryDryRunResult {
   executed: boolean;
-  skippedReason?: 'disabled' | 'blob-bytes-exceed-threshold';
+  skippedReason?: 'disabled' | 'blob-bytes-exceed-threshold' | 'source-bytes-directory-missing';
   totalBlobBytes: number;
   maxBlobBytes: number;
 }
@@ -72,7 +29,6 @@ export interface RepositoryDryRunResult {
 const WORKSPACE = 'workspace-v1.json';
 const SOURCES = 'source-bytes';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
-const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
 function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
@@ -113,18 +69,10 @@ export interface VerifyProjectStoreOptions {
   maxFileBytes?: number;
   /** Optional observer invoked whenever a file is hashed from disk during verification. */
   onFileHashed?: (relativePath: string) => void;
-  /**
-   * When true, runs a bounded read-only `ProjectRepository` dry-run load check after
-   * streaming verification passes, provided total source blob bytes do not exceed
-   * `maxDryRunBlobBytes`.
-   */
+  /** Run a bounded, read-only ProjectRepository load after streaming checks pass. */
   dryRunRepositoryLoad?: boolean;
-  /**
-   * Maximum total source blob bytes permitted before skipping the in-memory read-only
-   * `ProjectRepository` dry-run load check (defaults to `DEFAULT_DRY_RUN_MAX_BLOB_BYTES`).
-   */
+  /** Maximum total source bytes eligible for the in-memory dry-run load. */
   maxDryRunBlobBytes?: number;
-  /** Optional observer invoked after the read-only dry-run load check completes or is skipped. */
   onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
 }
 
@@ -132,7 +80,7 @@ export interface VerifyProjectStoreResult {
   projectIds: Set<string>;
   filesById: Map<string, UploadedFileRecord>;
   verifiedBlobTotalBytes: number;
-  dryRun?: RepositoryDryRunResult;
+  dryRun: RepositoryDryRunResult;
 }
 
 export interface VerifyApplicationPayloadOptions {
@@ -147,14 +95,9 @@ export interface VerifyApplicationPayloadOptions {
   maxFileBytes?: number;
   /** Optional observer invoked whenever a file is hashed from disk during verification. */
   onFileHashed?: (relativePath: string) => void;
-  /**
-   * When true, runs a bounded read-only `ProjectRepository` dry-run load check on `projects-v1`
-   * after streaming verification passes.
-   */
+  /** Run a bounded, read-only ProjectRepository load after streaming checks pass. */
   dryRunRepositoryLoad?: boolean;
-  /** Maximum total source blob bytes permitted for the read-only dry-run load check. */
   maxDryRunBlobBytes?: number;
-  /** Optional observer invoked after the read-only dry-run load check completes or is skipped. */
   onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
 }
 
@@ -163,6 +106,11 @@ export interface ApplicationPayloadNormalizationResult {
   modifiedPaths: string[];
   /** Relative paths under the payload root that were newly created during normalization. */
   addedPaths: string[];
+  /** Separates streamed source-blob verification from the optional repository load check. */
+  projectStoreVerification?: {
+    verifiedBlobTotalBytes: number;
+    repositoryDryRun: RepositoryDryRunResult;
+  };
 }
 
 function ownedByCurrentUser(uid: number): boolean {
@@ -487,6 +435,7 @@ async function runReadOnlyRepositoryDryRun(
   totalBlobBytes: number,
   options: {
     enabled: boolean;
+    sourceBytesDirectoryAvailable: boolean;
     maxDryRunBlobBytes?: number;
     onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
   },
@@ -495,20 +444,20 @@ async function runReadOnlyRepositoryDryRun(
   if (!Number.isSafeInteger(maxBlobBytes) || maxBlobBytes < 0) {
     throw new Error('Invalid maxDryRunBlobBytes limit');
   }
-  if (!options.enabled) {
+  if (!options.enabled || totalBlobBytes > maxBlobBytes) {
     const result: RepositoryDryRunResult = {
       executed: false,
-      skippedReason: 'disabled',
+      skippedReason: options.enabled ? 'blob-bytes-exceed-threshold' : 'disabled',
       totalBlobBytes,
       maxBlobBytes,
     };
     options.onRepositoryDryRun?.(result);
     return result;
   }
-  if (totalBlobBytes > maxBlobBytes) {
+  if (!options.sourceBytesDirectoryAvailable) {
     const result: RepositoryDryRunResult = {
       executed: false,
-      skippedReason: 'blob-bytes-exceed-threshold',
+      skippedReason: 'source-bytes-directory-missing',
       totalBlobBytes,
       maxBlobBytes,
     };
@@ -518,21 +467,16 @@ async function runReadOnlyRepositoryDryRun(
   const { ProjectRepository } = await import('./repository.ts');
   const dryRunRepository = new ProjectRepository(projectRoot, undefined, { accessMode: 'read-only' });
   await dryRunRepository.ensureInitialized();
-  const result: RepositoryDryRunResult = {
-    executed: true,
-    totalBlobBytes,
-    maxBlobBytes,
-  };
+  const result: RepositoryDryRunResult = { executed: true, totalBlobBytes, maxBlobBytes };
   options.onRepositoryDryRun?.(result);
   return result;
 }
 
 /**
  * Standalone streaming verifier for a `projects-v1` store.
- * Enforces strict Zod manifest schema, blob-status allowlist, lineage, Design DNA,
- * issue-plan transition, orphan, and SHA-256 parity with `ProjectRepository.initializeWorkspace`
- * in O(1) memory, and optionally runs a bounded read-only `ProjectRepository` dry-run load check
- * after streaming verification passes.
+ * Enforces strict schema, lineage, orphan, and SHA-256 parity with
+ * `ProjectRepository.initializeWorkspace` without buffering source blobs in RAM.
+ * An optional bounded dry-run performs a second read-only repository load.
  */
 export async function verifyProjectStore(
   projectRoot: string,
@@ -554,85 +498,48 @@ export async function verifyProjectStore(
     }
   }
 
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(manifestBytes.toString('utf8')) as unknown;
-  } catch {
-    throw new Error('Invalid project workspace manifest');
-  }
-
-  const parsedResult = PersistedWorkspaceManifestSchema.safeParse(parsedJson);
-  if (!parsedResult.success) {
-    throw new Error('Invalid project workspace manifest', { cause: parsedResult.error });
-  }
-  const parsed = parsedResult.data;
-
-  const projects = parsed.projects;
-  const files = parsed.files;
-  const idmlReports = parsed.idmlReports;
-  const articles = parsed.articles;
-  const issuePlans = parsed.issuePlans;
-  const designProfiles = parsed.designProfiles;
-  const issueCompositions = parsed.issueCompositions ?? [];
-  const issuePlanTransitions = parsed.issuePlanTransitions ?? [];
-  const designDnaStates = parsed.designDnaStates ?? [];
-
-  const projectsById = new Map<string, ProjectRecord>();
-  const projectIds = new Set<string>();
-  for (const project of projects) {
-    if (projectIds.has(project.projectId)) {
-      throw new Error('Persisted project manifest contains duplicate project IDs');
-    }
-    projectIds.add(project.projectId);
-    projectsById.set(project.projectId, project);
-  }
-
-  const filesById = new Map<string, UploadedFileRecord>();
-  const requiredBlobNames = new Set<string>();
-  const optionalLegacyBlobNames = new Set<string>();
-  for (const file of files) {
-    if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-      throw new Error('Persisted source file identity or project reference is invalid');
-    }
-    filesById.set(file.fileId, file);
-    if (fileStatusRequiresSourceBlob(file.status)) {
-      requiredBlobNames.add(`${file.fileId}.blob`);
-    } else if (OPTIONAL_LEGACY_BLOB_FILE_STATUSES.has(file.status)) {
-      optionalLegacyBlobNames.add(`${file.fileId}.blob`);
-    } else {
-      throw new Error('Persisted source file status is unsupported');
-    }
-  }
+  const { workspace, projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
   const blobsDir = join(root, SOURCES);
-  if (files.length === 0) {
-    await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
+  let sourceBytesDirectoryAvailable = true;
+  if (workspace.files.length === 0) {
+    if (options.dryRunRepositoryLoad) {
+      try {
+        await requirePrivateDirectory(blobsDir, 'project source bytes directory');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        sourceBytesDirectoryAvailable = false;
+      }
+    } else {
+      await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
+    }
   } else {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
   }
 
-  const projectBlobs = await readdir(blobsDir);
-  const presentBlobs = new Set(projectBlobs);
-  if (projectBlobs.some((name) => !requiredBlobNames.has(name) && !optionalLegacyBlobNames.has(name))) {
+  const projectBlobs = sourceBytesDirectoryAvailable ? await readdir(blobsDir) : [];
+  const { presentBlobFiles, missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(filesById, projectBlobs);
+  if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0) {
     throw new Error('Project backup is incomplete or contains untracked source bytes');
   }
-  for (const requiredBlob of requiredBlobNames) {
-    if (!presentBlobs.has(requiredBlob)) {
-      throw new Error('Project backup is incomplete or contains untracked source bytes');
+
+  const presentFileIds = new Set(presentBlobFiles.map((file) => file.fileId));
+  if (options.verifiedDigests !== undefined) {
+    for (const file of filesById.values()) {
+      if (!presentFileIds.has(file.fileId)) {
+        const digestKey = `${digestPrefix}${SOURCES}/${projectSourceBlobFileName(file.fileId)}`;
+        if (options.verifiedDigests.has(digestKey)) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+      }
     }
   }
 
   let verifiedBlobTotalBytes = 0;
-  for (const file of files) {
-    const blobName = `${file.fileId}.blob`;
-    const digestKey = `${digestPrefix}${SOURCES}/${blobName}`;
-    if (!presentBlobs.has(blobName)) {
-      if (options.verifiedDigests?.has(digestKey)) {
-        throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-      }
-      continue;
-    }
+  for (const file of presentBlobFiles) {
+    const blobName = projectSourceBlobFileName(file.fileId);
     const blobPath = join(blobsDir, blobName);
+    const digestKey = `${digestPrefix}${SOURCES}/${blobName}`;
     let valid: boolean;
     try {
       valid = await verifyPrivateBlobDigest(blobPath, file.sizeBytes, file.sha256, digestKey, {
@@ -650,90 +557,13 @@ export async function verifyProjectStore(
     verifiedBlobTotalBytes += file.sizeBytes;
   }
 
-  for (const [id, value] of idmlReports) {
-    const source = filesById.get(id);
-    if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
-      throw new Error('Persisted IDML report reference is invalid');
-    }
-  }
-
-  const articlesById = new Map<string, StructuredArticle>();
-  for (const [id, value] of articles) {
-    const source = filesById.get(value.sourceFileId);
-    if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) {
-      throw new Error('Persisted DOCX article reference is invalid');
-    }
-    articlesById.set(id, value);
-  }
-
-  const issuePlansById = new Map<string, VersionedIssuePlan>();
-  for (const [id, value] of issuePlans) {
-    if (id !== value.planId || !projectIds.has(value.projectId)) {
-      throw new Error('Persisted issue plan reference is invalid');
-    }
-    for (const item of value.articles) {
-      const article = articlesById.get(item.articleId);
-      if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) {
-        throw new Error('Persisted issue plan contains a foreign or missing article');
-      }
-      if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) {
-        throw new Error('Persisted issue plan contains a foreign layout target');
-      }
-    }
-    issuePlansById.set(id, value);
-  }
-
-  for (const [id, value] of designProfiles) {
-    if (!projectIds.has(id) || value.profileId.length === 0) {
-      throw new Error('Persisted design profile reference is invalid');
-    }
-  }
-
-  for (const [id, value] of issueCompositions) {
-    if (id !== value.compositionId || !projectIds.has(value.projectId)) {
-      throw new Error('Persisted composition reference is invalid');
-    }
-  }
-
-  for (const transition of issuePlanTransitions) {
-    const ownerPlan = issuePlansById.get(transition.planId);
-    if (!projectIds.has(transition.projectId) || !ownerPlan || ownerPlan.projectId !== transition.projectId) {
-      throw new Error('Persisted issue plan transition reference is invalid');
-    }
-  }
-
-  const seenDesignDnaProjectIds = new Set<string>();
-  for (const [id, value] of designDnaStates) {
-    if (seenDesignDnaProjectIds.has(id)) {
-      throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
-    }
-    const ownerProject = projectsById.get(id);
-    if (!ownerProject) {
-      throw new Error('Persisted Design DNA state project reference is invalid');
-    }
-    seenDesignDnaProjectIds.add(id);
-    const ownedIdmlReports = idmlReports
-      .map(([, report]) => report)
-      .filter((report) => filesById.get(report.fileId)?.projectId === id);
-    validatePersistedProjectDesignDnaState({
-      projectId: ownerProject.projectId,
-      publicationName: ownerProject.publicationTitle,
-      isSampleData: ownerProject.isSampleData,
-      ownedIdmlReports,
-      state: value,
-    });
-  }
-
-  let dryRun: RepositoryDryRunResult | undefined;
-  if (options.dryRunRepositoryLoad !== undefined || options.onRepositoryDryRun !== undefined) {
-    dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
-      enabled: options.dryRunRepositoryLoad === true,
-      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
-      onRepositoryDryRun: options.onRepositoryDryRun,
-    });
-  }
-
-  return { projectIds, filesById, verifiedBlobTotalBytes, ...(dryRun ? { dryRun } : {}) };
+  const dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
+    enabled: options.dryRunRepositoryLoad ?? false,
+    sourceBytesDirectoryAvailable,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
+  });
+  return { projectIds, filesById, verifiedBlobTotalBytes, dryRun };
 }
 
 /**
@@ -755,9 +585,9 @@ export async function verifyAndNormalizeApplicationPayload(
   const modifiedPaths: string[] = [];
   const addedPaths: string[] = [];
 
-  // 1. Verify projects-v1 with streaming verification (and optional bounded read-only dry-run).
+  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
   const projectRoot = join(payload, 'projects-v1');
-  const { projectIds } = await verifyProjectStore(projectRoot, {
+  const projectStoreResult = await verifyProjectStore(projectRoot, {
     verifiedDigests: options.verifiedDigests,
     digestKeyPrefix: 'projects-v1/',
     maxFileBytes,
@@ -766,6 +596,7 @@ export async function verifyAndNormalizeApplicationPayload(
     maxDryRunBlobBytes: options.maxDryRunBlobBytes,
     onRepositoryDryRun: options.onRepositoryDryRun,
   });
+  const { projectIds } = projectStoreResult;
 
   // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
   const artifactRoot = join(payload, 'artifacts-v1');
@@ -941,5 +772,13 @@ export async function verifyAndNormalizeApplicationPayload(
   return {
     modifiedPaths: modifiedPaths.sort(),
     addedPaths: addedPaths.sort(),
+    ...(options.dryRunRepositoryLoad !== undefined
+      ? {
+          projectStoreVerification: {
+            verifiedBlobTotalBytes: projectStoreResult.verifiedBlobTotalBytes,
+            repositoryDryRun: projectStoreResult.dryRun,
+          },
+        }
+      : {}),
   };
 }
