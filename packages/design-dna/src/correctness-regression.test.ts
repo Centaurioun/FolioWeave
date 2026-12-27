@@ -9,14 +9,100 @@ import { extractTitlePlacementZones } from './extractor/zones.ts';
 import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
 import { toOfflinePlanningArchetype } from './planning-compat.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
+import { calculateStyleDrift } from './eras/drift.ts';
+import { evaluateDriftSensitivity } from './calibration/drift-sensitivity.ts';
 import type { ExtractedPublicationFeatures } from './extractor/types.ts';
-import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
+import { DesignEraSchema, LayoutProvenanceSchema, type DesignEra } from '../../contracts/src/index.ts';
 
 const baseSpread = {
   spreadId: 'spread-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread' as const,
   pageCount: 1, pages: [{ pageId: 'page-1', name: 'unnumbered', appliedMaster: null, geometricBounds: null }],
   textFrameIds: [], imageFrameIds: [],
 };
+
+test('style drift keeps unknown margins distinct from unchanged and changed geometry', () => {
+  const era = (eraId: string, defaultMarginsMm: DesignEra['baselineGeometry']['defaultMarginsMm']): DesignEra =>
+    DesignEraSchema.parse({
+      schemaVersion: '1.0.0',
+      eraId,
+      publicationName: 'Synthetic geometry comparison',
+      label: eraId,
+      startIssueNumber: eraId === 'era-a' ? 1 : 2,
+      endIssueNumber: null,
+      issueCount: 1,
+      contributingIssueHashes: [eraId === 'era-a' ? 'a'.repeat(64) : 'b'.repeat(64)],
+      baselineGeometry: { trimWidthMm: 210, trimHeightMm: 297, defaultColumns: 2, defaultMarginsMm },
+      baselineTypography: {
+        primaryBodyFontFamily: 'Serif',
+        primaryBodySizePt: 10,
+        primaryLeadingPt: 14,
+        primaryHeadlineFontFamily: 'Sans',
+      },
+      archetypeIds: [],
+      status: 'active-current',
+    });
+
+  const knownMargins = { top: 20, bottom: 20, inside: 20, outside: 20 };
+  const same = calculateStyleDrift(era('era-a', knownMargins), era('era-b', { ...knownMargins }));
+  assert.equal(same.geometricShift.marginsChanged, false);
+  assert.equal(same.classification, 'identical');
+  assert.deepEqual(same.warnings, []);
+
+  const withinExistingTolerance = calculateStyleDrift(
+    era('era-a', knownMargins),
+    era('era-b', { ...knownMargins, outside: 22 }),
+  );
+  assert.equal(withinExistingTolerance.geometricShift.marginsChanged, false);
+
+  const changed = calculateStyleDrift(
+    era('era-a', knownMargins),
+    era('era-b', { ...knownMargins, outside: 25 }),
+  );
+  assert.equal(changed.geometricShift.marginsChanged, true);
+  assert.notEqual(changed.classification, 'identical');
+  assert.equal(evaluateDriftSensitivity(changed).band, 'watch');
+
+  for (const [leftMargins, rightMargins] of [
+    [knownMargins, null],
+    [null, knownMargins],
+    [null, null],
+  ] as const) {
+    const indeterminate = calculateStyleDrift(era('era-a', leftMargins), era('era-b', rightMargins));
+    assert.equal(indeterminate.geometricShift.marginsChanged, null);
+    assert.notEqual(indeterminate.classification, 'identical');
+    assert.ok(indeterminate.warnings.some((warning) => warning.includes('Kenar boşluğu değişimi doğrulanamadı')));
+    const sensitivity = evaluateDriftSensitivity(indeterminate);
+    assert.equal(sensitivity.band, 'watch');
+    assert.equal(sensitivity.requiresEditorialReview, true);
+    assert.ok(sensitivity.triggeredRules.includes('soft_trigger:margins_unknown'));
+  }
+
+  const extractedWithoutMargins: ExtractedPublicationFeatures = {
+    issueId: 'issue-unknown-margins',
+    fileName: 'unknown-margins.idml',
+    sha256: 'c'.repeat(64),
+    documentFingerprint: 'fp-unknown-margins',
+    spreads: [],
+    aggregateBaselineGeometry: {
+      trimWidthMm: 210,
+      trimHeightMm: 297,
+      defaultColumns: 2,
+      defaultMarginsMm: null,
+    },
+    aggregateBaselineTypography: {
+      primaryBodyFontFamily: 'Serif',
+      primaryBodySizePt: 10,
+      primaryLeadingPt: 14,
+      primaryHeadlineFontFamily: 'Sans',
+    },
+  };
+  const [derivedEra] = partitionDesignEras(
+    [extractedWithoutMargins],
+    'Synthetic geometry comparison',
+    { 'issue-unknown-margins': 1 },
+  );
+  assert.equal(derivedEra?.baselineGeometry.defaultMarginsMm, null);
+});
 
 test('unknown page bounds stay unknown instead of becoming A4', () => {
   const [page] = extractPageGeometries(baseSpread as never, [], []);

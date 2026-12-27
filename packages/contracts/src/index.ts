@@ -2392,7 +2392,7 @@ export const DesignEraSchema = z.object({
       bottom: z.number().nonnegative(),
       inside: z.number().nonnegative(),
       outside: z.number().nonnegative(),
-    }),
+    }).nullable(),
   }),
   baselineTypography: z.object({
     primaryBodyFontFamily: z.string().min(1),
@@ -2424,7 +2424,7 @@ export const StyleDriftReportSchema = z.object({
     pageSizeChanged: z.boolean(),
     widthDeltaMm: z.number(),
     heightDeltaMm: z.number(),
-    marginsChanged: z.boolean(),
+    marginsChanged: z.boolean().nullable(),
   }),
   gridShift: z.object({
     columnCountChanged: z.boolean(),

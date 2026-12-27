@@ -177,6 +177,10 @@ export function evaluateDriftSensitivity(
       if (band === 'stable') band = 'watch';
       triggeredRules.push('soft_trigger:margins_changed');
     }
+    if (thresholds.watchOnMarginsChange && driftReport.geometricShift.marginsChanged === null) {
+      if (band === 'stable') band = 'watch';
+      triggeredRules.push('soft_trigger:margins_unknown');
+    }
   }
 
   if (triggeredRules.length === 0) {
