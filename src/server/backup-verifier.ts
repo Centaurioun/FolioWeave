@@ -499,29 +499,33 @@ export async function verifyProjectStore(
     }
   }
 
-  const { workspace, projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
+  const { projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
   const blobsDir = join(root, SOURCES);
   let sourceBytesDirectoryAvailable = true;
-  if (workspace.files.length === 0) {
-    if (options.dryRunRepositoryLoad) {
-      try {
-        await requirePrivateDirectory(blobsDir, 'project source bytes directory');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        sourceBytesDirectoryAvailable = false;
-      }
-    } else {
-      await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
-    }
-  } else {
+  try {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    sourceBytesDirectoryAvailable = false;
   }
 
   const projectBlobs = sourceBytesDirectoryAvailable ? await readdir(blobsDir) : [];
   const { presentBlobFiles, missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(filesById, projectBlobs);
   if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0) {
     throw new Error('Project backup is incomplete or contains untracked source bytes');
+  }
+
+  const presentFileIds = new Set(presentBlobFiles.map((file) => file.fileId));
+  if (options.verifiedDigests !== undefined) {
+    for (const file of filesById.values()) {
+      if (!presentFileIds.has(file.fileId)) {
+        const digestKey = `${digestPrefix}${SOURCES}/${projectSourceBlobFileName(file.fileId)}`;
+        if (options.verifiedDigests.has(digestKey)) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+      }
+    }
   }
 
   let verifiedBlobTotalBytes = 0;
@@ -545,6 +549,7 @@ export async function verifyProjectStore(
     }
     verifiedBlobTotalBytes += file.sizeBytes;
   }
+
   const dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
     enabled: options.dryRunRepositoryLoad ?? false,
     sourceBytesDirectoryAvailable,

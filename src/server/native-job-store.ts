@@ -74,6 +74,7 @@ export class NativeJobStore {
   private diagnostics: string[] = [];
   private sequence = 0;
   private lastDigest = ZERO_DIGEST;
+  private replayedJournal: { dev: number; ino: number; sha256: string } | null | undefined;
   private loaded = false;
   private poisoned = false;
   private writeQueue: Promise<unknown> = Promise.resolve();
@@ -89,17 +90,47 @@ export class NativeJobStore {
   getLedger(): UnifiedSqliteLedger | undefined { return this.ledger; }
 
   async load(): Promise<void> {
-    if (this.loaded) return;
     if (this.ledger) {
-      if (this.ledger.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      if (this.loaded) return;
+      if (this.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
       this.loaded = true;
       return;
     }
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const rootStat = await lstat(this.root);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
-      throw new Error('Native job store root must be a private, non-symlink directory');
+    const work = async () => {
+      if (this.loaded) return;
+      await this.ensurePrivateRoot();
+      const lockPath = path.join(this.root, 'jobs.writer-lock');
+      const lock = await acquireWriterLock(lockPath);
+      try {
+        await lock.writeFile(`${process.pid}\n`);
+        await lock.sync();
+        const staging = new NativeJobStore(this.root, this.options);
+        try {
+          await staging.loadUnlocked();
+          await staging.syncReplayedJournal();
+          this.replaceProjection(staging);
+        } catch (error) {
+          this.diagnostics = [...staging.diagnostics];
+          throw error;
+        }
+      } finally {
+        await lock.close();
+        await rm(lockPath, { force: true });
+      }
+    };
+    const result = this.writeQueue.then(work);
+    this.writeQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async loadUnlocked(): Promise<void> {
+    if (this.loaded) return;
+    if (this.ledger) {
+      if (this.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      this.loaded = true;
+      return;
     }
+    await this.ensurePrivateRoot();
     const snapshotPath = path.join(this.root, 'jobs.snapshot');
     let checkpoint: Snapshot | undefined;
     try {
@@ -113,10 +144,16 @@ export class NativeJobStore {
 
     const journalPath = path.join(this.root, 'jobs.journal');
     let bytes: Buffer;
-    try { bytes = await readPrivateFile(journalPath); }
+    let journalIdentity: { dev: number; ino: number } | undefined;
+    try {
+      const journal = await readPrivateFileWithIdentity(journalPath);
+      bytes = journal.bytes;
+      journalIdentity = { dev: journal.dev, ino: journal.ino };
+    }
     catch (error) {
       if (isMissing(error)) {
         if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
+        this.replayedJournal = null;
         this.loaded = true;
         return;
       }
@@ -157,6 +194,11 @@ export class NativeJobStore {
       }
     }
     if (checkpoint && !checkpointMatched) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
+    if (!journalIdentity) throw new Error('Native job journal identity was not captured during replay');
+    this.replayedJournal = {
+      ...journalIdentity,
+      sha256: createHash('sha256').update(completeBytes).digest('hex'),
+    };
     this.loaded = true;
   }
 
@@ -396,6 +438,14 @@ export class NativeJobStore {
 
   getRoot(): string { return this.root; }
 
+  private async ensurePrivateRoot(): Promise<void> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const rootStat = await lstat(this.root);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+      throw new Error('Native job store root must be a private, non-symlink directory');
+    }
+  }
+
   async reload(): Promise<void> {
     if (this.ledger) {
       if (this.isPoisoned()) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
@@ -404,22 +454,74 @@ export class NativeJobStore {
     }
     const work = async () => {
       if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
-      const staging = new NativeJobStore(this.root, this.options);
-      await staging.load();
-      // Swap projection synchronously after disk replay completes so concurrent
-      // readers never observe an unloaded or partially cleared store.
-      this.jobs.clear();
-      for (const [jobId, job] of staging.jobs) this.jobs.set(jobId, job);
-      this.idempotency.clear();
-      for (const [key, jobId] of staging.idempotency) this.idempotency.set(key, jobId);
-      this.diagnostics = [...staging.diagnostics];
-      this.sequence = staging.sequence;
-      this.lastDigest = staging.lastDigest;
-      this.loaded = true;
+      const lockPath = path.join(this.root, 'jobs.writer-lock');
+      const lock = await acquireWriterLock(lockPath);
+      try {
+        // Readers use the same cross-process lock as append so they cannot replay
+        // a complete journal line before its writer has synced it.
+        await lock.writeFile(`${process.pid}\n`);
+        await lock.sync();
+        const staging = new NativeJobStore(this.root, this.options);
+        await staging.loadUnlocked();
+        await staging.syncReplayedJournal();
+        this.replaceProjection(staging);
+      } finally {
+        await lock.close();
+        await rm(lockPath, { force: true });
+      }
     };
     const result = this.writeQueue.then(work);
     this.writeQueue = result.catch(() => undefined);
     return result;
+  }
+
+  private replaceProjection(staging: NativeJobStore): void {
+    // Swap only after replay and synchronization complete so readers never see
+    // an unloaded or partially replaced projection.
+    this.jobs.clear();
+    for (const [jobId, job] of staging.jobs) this.jobs.set(jobId, job);
+    this.idempotency.clear();
+    for (const [key, jobId] of staging.idempotency) this.idempotency.set(key, jobId);
+    this.diagnostics = [...staging.diagnostics];
+    this.sequence = staging.sequence;
+    this.lastDigest = staging.lastDigest;
+    this.replayedJournal = staging.replayedJournal;
+    this.loaded = true;
+  }
+
+  private async syncReplayedJournal(): Promise<void> {
+    const replayed = this.replayedJournal;
+    if (replayed === undefined) throw new Error('Native job store must be loaded before recovery synchronization');
+    if (replayed === null) return;
+
+    const journalPath = path.join(this.root, 'jobs.journal');
+    const handle = await open(journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
+          opened.dev !== replayed.dev || opened.ino !== replayed.ino) {
+        throw new Error('Native job journal identity changed after replay');
+      }
+      const bytes = await handle.readFile();
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      if (sha256 !== replayed.sha256) throw new Error('Native job journal content changed after replay');
+
+      // A complete record may be visible after its writer's sync failed. Recovery
+      // can establish durability later, but only for the exact validated journal
+      // held stable under the existing writer lock.
+      await this.options.fault?.('recovery-journal-sync');
+      await handle.sync();
+      await this.options.fault?.('recovery-journal-directory-sync');
+      await this.syncRootDirectory();
+
+      const after = await lstatOptional(journalPath);
+      if (!after || !after.isFile() || after.isSymbolicLink() || after.nlink !== 1 ||
+          after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size) {
+        throw new Error('Native job journal changed during recovery synchronization');
+      }
+    } finally {
+      await handle.close();
+    }
   }
 
   private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
@@ -612,6 +714,13 @@ async function lstatOptional(filePath: string) {
   catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
 async function readPrivateFile(filePath: string): Promise<Buffer> {
+  return (await readPrivateFileWithIdentity(filePath)).bytes;
+}
+async function readPrivateFileWithIdentity(filePath: string): Promise<{
+  bytes: Buffer;
+  dev: number;
+  ino: number;
+}> {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
     throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
@@ -622,7 +731,7 @@ async function readPrivateFile(filePath: string): Promise<Buffer> {
     if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || before.dev !== after.dev || before.ino !== after.ino) {
       throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
     }
-    return await handle.readFile();
+    return { bytes: await handle.readFile(), dev: after.dev, ino: after.ino };
   } finally { await handle.close(); }
 }
 function immutableIdentity(job: NativeJobRecord): string {
