@@ -2827,3 +2827,202 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
     (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
   );
 });
+
+// =============================================================================
+// UTF-16 Prefix-Anchor Coverage Matcher Unit & Adversarial Tests
+// =============================================================================
+
+test('PDF text coverage: clean 96-page Turkish proof (2,400 paragraphs with diacritics & cross-page continuations)', async () => {
+  const { verifyOrderedPdfTextCoverage: directVerify } = await import(
+    '../packages/native-bridge/src/pdf-text-coverage.ts'
+  );
+  assert.equal(directVerify, verifyOrderedPdfTextCoverage);
+
+  const pageCount = 96;
+  const paragraphsPerPage = 25;
+  const expectedTextParagraphs: string[] = [];
+  const pagesText: string[] = [];
+
+  for (let p = 0; p < pageCount; p += 1) {
+    const pageLines: string[] = [];
+    for (let k = 0; k < paragraphsPerPage; k += 1) {
+      const idx = p * paragraphsPerPage + k;
+      const para =
+        `Bölüm ${idx + 1}: İstanbul, İzmir, Ağrı ve Çanakkale kıyılarında ğüşiöçİĞÜŞÖÇ ` +
+        `harfleriyle dizilen I/İ/ı/i tipografi paragrafı (#${idx}).`;
+      expectedTextParagraphs.push(para);
+      pageLines.push(para);
+    }
+    pagesText.push(pageLines.join('\n'));
+  }
+
+  // Split the last paragraph of page 47 across page 47 and page 48 to verify cross-page continuation at scale
+  const splitIdx = 47 * paragraphsPerPage + (paragraphsPerPage - 1);
+  const splitPara = expectedTextParagraphs[splitIdx]!;
+  const splitAt = splitPara.indexOf('harfleriyle');
+  const page47Parts = pagesText[47]!.split('\n');
+  page47Parts[page47Parts.length - 1] = splitPara.slice(0, splitAt).trimEnd();
+  pagesText[47] = page47Parts.join('\n');
+  pagesText[48] = `${splitPara.slice(splitAt)}\n${pagesText[48]}`;
+
+  const result = verifyOrderedPdfTextCoverage({
+    pagesText,
+    expectedTextParagraphs,
+  });
+
+  assert.equal(result.normalizationContract, PDF_EXTRACTION_NORMALIZATION_CONTRACT);
+  assert.equal(result.matchedParagraphCount, pageCount * paragraphsPerPage);
+  assert.equal(result.perBlockPageIndices.length, pageCount * paragraphsPerPage);
+  assert.equal(result.perPageBlockIndices.length, pageCount);
+  assert.deepEqual(result.perBlockPageIndices[0], [0]);
+  assert.deepEqual(result.perBlockPageIndices[splitIdx], [47, 48]);
+  assert.deepEqual(result.perBlockPageIndices[pageCount * paragraphsPerPage - 1], [95]);
+  assert.deepEqual(result.missingParagraphIndices, []);
+  assert.deepEqual(result.reorderedParagraphIndices, []);
+  assert.deepEqual(result.duplicatedParagraphIndices, []);
+  assert.deepEqual(result.unexpectedTextSegments, []);
+  assert.deepEqual(result.ambiguousMatches, []);
+});
+
+test('PDF text coverage: adversarial failure paths (hundreds of missing/reordered paragraphs, large uncovered gaps, exact error messages)', () => {
+  // 1. Hundreds of missing paragraphs + large uncovered gaps sharing common 4-char prefix ("Bölü")
+  const totalParagraphs = 600;
+  const expectedMissingCase: string[] = [];
+  const presentPages: string[] = [];
+  const expectedMissingIndices: number[] = [];
+
+  for (let i = 0; i < totalParagraphs; i += 1) {
+    const para = `Bölüm ${i}: Türkçe dizgi denetimi için benzersiz paragraf içeriği #${i}.`;
+    expectedMissingCase.push(para);
+    if (i % 2 === 0) {
+      presentPages.push(`${para}\nBEKLENMEYEN EK METİN BLOĞU ${i} BURADA BULUNUYOR.`);
+    } else {
+      expectedMissingIndices.push(i);
+    }
+  }
+
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: presentPages,
+        expectedTextParagraphs: expectedMissingCase,
+      }),
+    (err: unknown) => {
+      if (!(err instanceof PdfProofExportError)) return false;
+      assert.equal(err.code, 'PDF_TEXT_COVERAGE_FAILED');
+      assert.equal(
+        err.message,
+        `PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[${expectedMissingIndices.join(', ')}], reordered=[], duplicated=[], unexpectedCount=300, ambiguousCount=0.`,
+      );
+      return true;
+    },
+  );
+
+  // 2. Hundreds of reordered paragraphs (reversed second half)
+  const expectedReorderedCase: string[] = [];
+  for (let i = 0; i < 400; i += 1) {
+    expectedReorderedCase.push(`Bölüm ${i}: Sıralama testi için benzersiz İstanbul paragrafı #${i}.`);
+  }
+  const reorderedPdfText = [...expectedReorderedCase].reverse().join('\n');
+  const expectedReorderedIndices: number[] = [];
+  for (let i = 1; i < 400; i += 1) {
+    expectedReorderedIndices.push(i);
+  }
+
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: [reorderedPdfText],
+        expectedTextParagraphs: expectedReorderedCase,
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) => {
+      if (!(err instanceof PdfProofExportError)) return false;
+      assert.equal(err.code, 'PDF_TEXT_COVERAGE_FAILED');
+      assert.equal(
+        err.message,
+        `PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[${expectedReorderedIndices.join(', ')}], duplicated=[${expectedReorderedIndices.join(', ')}], unexpectedCount=0, ambiguousCount=0.`,
+      );
+      return true;
+    },
+  );
+});
+
+test('PDF text coverage: short 1-to-3 char headings, Turkish I/İ/ı/i sensitivity, fused-word substrings, and prefix collisions', () => {
+  // 1. Short 1-to-3 char headings (below K=4 prefix length) with Turkish I/İ/ı/i and legitimate later substrings
+  const shortHeadingsExpected = [
+    'I',
+    'İ',
+    'Ek',
+    'Not',
+    'Bu bölümde Ek ve Not ile İ harfi ve I rakamı geçer.',
+  ];
+  const shortPass = verifyOrderedPdfTextCoverage({
+    pagesText: [
+      'I\nİ\nEk',
+      'Not\nBu bölümde Ek ve Not ile İ harfi ve I rakamı geçer.',
+    ],
+    expectedTextParagraphs: shortHeadingsExpected,
+  });
+  assert.equal(shortPass.matchedParagraphCount, 5);
+  assert.deepEqual(shortPass.perBlockPageIndices, [[0], [0], [0], [1], [1]]);
+  assert.deepEqual(shortPass.duplicatedParagraphIndices, []);
+
+  // 2. Short heading duplicated in an uncovered gap must fail closed even when rejectUnexpectedText=false
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['I\nİ\nEk\nEk\nNot\nBu bölümde Ek ve Not ile İ harfi ve I rakamı geçer.'],
+        expectedTextParagraphs: shortHeadingsExpected,
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[2], unexpectedCount=0, ambiguousCount=1.',
+  );
+
+  // 3. Turkish I vs İ case/code-unit distinction (no locale-insensitive folding)
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['I\nI\nEk\nNot\nBu bölümde Ek ve Not ile I harfi ve I rakamı geçer.'],
+        expectedTextParagraphs: shortHeadingsExpected,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message.includes('missing=[1, 4]'),
+  );
+
+  // 4. Fused-word substrings (no whitespace boundaries between adjacent extracted tokens)
+  const fusedExpected = ['ÖnsözBaşlık', 'İstanbulKıyıları', 'SonuçBölümü'];
+  const fusedResult = verifyOrderedPdfTextCoverage({
+    pagesText: ['ÖnsözBaşlıkİstanbulKıyılarıSonuçBölümü'],
+    expectedTextParagraphs: fusedExpected,
+  });
+  assert.equal(fusedResult.matchedParagraphCount, 3);
+  assert.deepEqual(fusedResult.perBlockPageIndices, [[0], [0], [0]]);
+  assert.deepEqual(fusedResult.unexpectedTextSegments, []);
+
+  // 5. Shared 4-char UTF-16 prefix collisions verify full startsWith equality
+  const prefixCollisionExpected = [
+    'Bölüm 1: İlk paragraf',
+    'Bölüm 2: İkinci paragraf',
+    'Bölüm 3: Üçüncü paragraf',
+  ];
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: ['Bölüm 1: İlk paragraf\nBölüm 2: FARKLI METİN\nBölüm 3: Üçüncü paragraf'],
+        expectedTextParagraphs: prefixCollisionExpected,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message ===
+        'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[1], reordered=[], duplicated=[], unexpectedCount=1, ambiguousCount=0.',
+  );
+});
+
