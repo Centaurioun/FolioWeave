@@ -38,7 +38,6 @@ export interface ParsedZipDirectory {
 }
 
 const EOCD_SIGNATURE = 0x06054b50;
-const EOCD_SIGNATURE_BYTES = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
 const CENTRAL_DIRECTORY_SIGNATURE = 0x02014b50;
 const LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 
@@ -126,13 +125,6 @@ function locateStrictEocdOffset(buffer: Buffer, limits: ZipSecurityLimits): numb
   }
 
   const eocdOffset = alignedOffsets[0]!;
-  const commentSlice = buffer.subarray(eocdOffset + 22);
-  if (commentSlice.byteLength >= 4 && commentSlice.indexOf(EOCD_SIGNATURE_BYTES) !== -1) {
-    throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD yorum alanında sahte EOCD imzası tespit edildi.`
-    );
-  }
-
   return eocdOffset;
 }
 

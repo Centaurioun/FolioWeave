@@ -258,7 +258,7 @@ test('strict ZIP reader accepts valid unsigned data descriptors', async () => {
   assert.equal(loaded.entries.get('Stories/Story_unsigned.xml')?.buffer.toString('utf8'), payload.toString('utf8'));
 });
 
-test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocdOffset', async () => {
+test('strict ZIP reader distinguishes aligned EOCD candidates from comment signatures and rejects cdOffset + cdSize > eocdOffset', async () => {
   // 1. Trailing bytes after EOCD (eocdOffset + 22 + commentLen !== buffer.byteLength)
   const trailingArchive = buildRawZip(
     [{ name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 }],
@@ -278,7 +278,7 @@ test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocd
   assert.throws(() => inspectRawZipCentralDirectory(decoyAlignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
   await assert.rejects(() => loadAndValidateZipArchive(decoyAlignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
 
-  // 3. Unaligned fake EOCD signature inside the real EOCD comment
+  // 3. An unaligned EOCD signature is ordinary comment data, not another EOCD candidate.
   const decoyUnalignedComment = Buffer.concat([
     Buffer.from('prefix-', 'utf8'),
     Buffer.from([0x50, 0x4b, 0x05, 0x06]),
@@ -288,7 +288,8 @@ test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocd
     [{ name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 }],
     { eocdComment: decoyUnalignedComment }
   );
-  assert.throws(() => inspectRawZipCentralDirectory(decoyUnalignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(decoyUnalignedArchive, IDML_LIMITS));
+  await assert.doesNotReject(() => loadAndValidateZipArchive(decoyUnalignedArchive, IDML_LIMITS));
 
   // 4. cdOffset + cdSize > eocdOffset (overlapping Central Directory and EOCD)
   const baseArchive = buildRawZip([
