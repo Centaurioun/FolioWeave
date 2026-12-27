@@ -1,11 +1,13 @@
 import {
   auditApplicationArtifacts,
   cleanupApplicationArtifacts,
+  type ArtifactCleanupOptions,
+} from '../src/server/local-artifact-remediation.ts';
+import {
   createApplicationBackup,
   createLocalBackup,
   restoreApplicationBackup,
   restoreLocalBackup,
-  type ArtifactCleanupOptions,
 } from '../src/server/local-backup.ts';
 
 const USAGE =

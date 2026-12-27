@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  LocalDataLeaseConflictError,
-  acquireLocalDataLease,
   auditApplicationArtifacts,
   cleanupApplicationArtifacts,
+} from '../src/server/local-artifact-remediation.ts';
+import {
+  LocalDataLeaseConflictError,
+  acquireLocalDataLease,
   createApplicationBackup,
   restoreApplicationBackup,
 } from '../src/server/local-backup.ts';
