@@ -9,6 +9,7 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
+  assertXmlTraversalDepth,
   DEFAULT_MAX_XML_DEPTH,
   loadAndValidateZipArchive,
   scanArchiveXmlEntries,
@@ -261,11 +262,7 @@ function walkRunNode(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML run geçişi maksimum derinlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML run traversal');
   let runBold = false;
   let runItalic = false;
   let runUnderline = false;
@@ -397,11 +394,7 @@ export function walkParagraphChildren(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML paragraf geçişi maksimum derinlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML paragraph traversal');
   for (const node of nodes) {
     if ('#text' in node) {
       continue;

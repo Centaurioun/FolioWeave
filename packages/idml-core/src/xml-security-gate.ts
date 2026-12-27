@@ -4,6 +4,7 @@ import { XMLParser, type EntityDecoderOptions, type X2jOptions } from 'fast-xml-
  * Shared maximum XML element nesting depth and recursive OOXML AST walker depth.
  */
 export const DEFAULT_MAX_XML_DEPTH = 128;
+export const MAX_SUPPORTED_XML_DEPTH = 512;
 
 export type SupportedXmlEncoding = 'utf-8' | 'utf-16le' | 'utf-16be';
 
@@ -14,6 +15,28 @@ export interface DecodedXmlBuffer {
 
 export interface XmlSecurityValidationOptions {
   maxDepth?: number;
+}
+
+export function resolveXmlDepthLimit(maxDepth: unknown, entryPath: string): number {
+  const resolved = maxDepth === undefined ? DEFAULT_MAX_XML_DEPTH : maxDepth;
+  if (!Number.isSafeInteger(resolved) || (resolved as number) < 1 || (resolved as number) > MAX_SUPPORTED_XML_DEPTH) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG: "${entryPath}" maxDepth 1 ile ${MAX_SUPPORTED_XML_DEPTH} arasında güvenli bir tam sayı olmalıdır.`,
+    );
+  }
+  return resolved as number;
+}
+
+export function assertXmlTraversalDepth(depth: unknown, maxDepth: unknown, entryPath: string): void {
+  const limit = resolveXmlDepthLimit(maxDepth, entryPath);
+  if (!Number.isSafeInteger(depth) || (depth as number) < 0) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG: "${entryPath}" traversal depth non-negative safe integer olmalıdır.`,
+    );
+  }
+  if ((depth as number) > limit) {
+    throw new Error(`GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" traversal depth ${depth} exceeds ${limit}.`);
+  }
 }
 
 export interface SafeXmlEntityDecodingConfig {
@@ -56,8 +79,6 @@ const ALLOWED_UTF8_DECLARED_ENCODINGS = new Set([
   'utf8',
   'us-ascii',
   'ascii',
-  'iso-8859-1',
-  'latin1',
 ]);
 
 const ALLOWED_UTF16_DECLARED_ENCODINGS = new Set([
@@ -126,22 +147,43 @@ function validateDeclaredXmlEncoding(
   text: string,
   detectedEncoding: SupportedXmlEncoding,
   entryPath: string,
+  hasBom: boolean,
 ): void {
   const match = XML_PROLOG_ENCODING_RE.exec(text);
   if (!match) return;
   const declared = match[1]!.trim().toLowerCase();
   if (detectedEncoding === 'utf-8') {
-    if (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared)) {
+    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
+    if (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) || (asciiDeclaration && /[^\x00-\x7f]/.test(text))) {
       throw new Error(
         `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${match[1]}").`,
       );
     }
     return;
   }
-  if (!ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) {
+  const genericUtf16 = declared === 'utf-16' || declared === 'utf16';
+  const matchingEndian = detectedEncoding === 'utf-16le'
+    ? declared === 'utf-16le' || declared === 'utf16le'
+    : declared === 'utf-16be' || declared === 'utf16be';
+  if (!ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared) || (genericUtf16 && !hasBom) || (!genericUtf16 && !matchingEndian)) {
     throw new Error(
       `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-16 XML kodlaması bildiriyor ("${match[1]}").`,
     );
+  }
+}
+
+function validateXml10Characters(text: string, entryPath: string): void {
+  for (const character of text) {
+    const codePoint = character.codePointAt(0)!;
+    const allowed = codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d ||
+      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
+      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
+      (codePoint >= 0x10000 && codePoint <= 0x10ffff);
+    if (!allowed) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${codePoint.toString(16).toUpperCase()}).`,
+      );
+    }
   }
 }
 
@@ -198,9 +240,11 @@ export function detectAndDecodeXmlBuffer(
 
   let encoding: SupportedXmlEncoding = 'utf-8';
   let text: string;
+  let hasBom = false;
 
   // 2. Check UTF-8, UTF-16BE, and UTF-16LE BOMs
   if (len >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    hasBom = true;
     encoding = 'utf-8';
     try {
       text = utf8FatalDecoder.decode(buf.subarray(3));
@@ -210,9 +254,11 @@ export function detectAndDecodeXmlBuffer(
       );
     }
   } else if (len >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    hasBom = true;
     encoding = 'utf-16be';
     text = decodeUtf16BeBytes(buf.subarray(2), entryPath);
   } else if (len >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    hasBom = true;
     encoding = 'utf-16le';
     text = decodeUtf16LeBytes(buf.subarray(2), entryPath);
   } else if (
@@ -250,7 +296,9 @@ export function detectAndDecodeXmlBuffer(
     );
   }
 
-  validateDeclaredXmlEncoding(text, encoding, entryPath);
+  validateXml10Characters(text, entryPath);
+
+  validateDeclaredXmlEncoding(text, encoding, entryPath, hasBom);
 
   return { text, encoding };
 }
@@ -274,13 +322,15 @@ export function validateXmlSecurity(
       `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
     );
   }
+  validateXml10Characters(xmlText, entryPath);
 
   const prologMatch = XML_PROLOG_ENCODING_RE.exec(xmlText);
   if (prologMatch) {
     const declared = prologMatch[1]!.trim().toLowerCase();
+    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
     if (
-      !ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) &&
-      !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)
+      (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) && !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) ||
+      (asciiDeclaration && /[^\x00-\x7f]/.test(xmlText))
     ) {
       throw new Error(
         `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${prologMatch[1]}").`,
@@ -288,7 +338,7 @@ export function validateXmlSecurity(
     }
   }
 
-  const maxDepth = Math.max(1, options.maxDepth ?? DEFAULT_MAX_XML_DEPTH);
+  const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
   const len = xmlText.length;
   let depth = 0;
   let i = 0;
@@ -473,7 +523,7 @@ export function scanArchiveXmlEntries(
  * are enforced consistently.
  */
 export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlParser {
-  const defaultMaxDepth = config.maxDepth ?? DEFAULT_MAX_XML_DEPTH;
+  const defaultMaxDepth = Object.prototype.hasOwnProperty.call(config, 'maxDepth') ? config.maxDepth : undefined;
   const entityDecoding = config.entityDecoding ?? false;
 
   const parserOptions: X2jOptions = {
@@ -509,7 +559,10 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
       entryPath: string,
       overrides?: XmlSecurityValidationOptions,
     ): T {
-      const effectiveMaxDepth = overrides?.maxDepth ?? defaultMaxDepth;
+      const requestedMaxDepth = overrides && Object.prototype.hasOwnProperty.call(overrides, 'maxDepth')
+        ? overrides.maxDepth
+        : defaultMaxDepth;
+      const effectiveMaxDepth = resolveXmlDepthLimit(requestedMaxDepth, entryPath);
       const xmlText =
         typeof input === 'string'
           ? (validateXmlSecurity(input, entryPath, { maxDepth: effectiveMaxDepth }), input)

@@ -294,7 +294,7 @@ export async function validateIssueCompositionOutput(
   }
   const isAllowedLayoutEntry = (entryPath: string): boolean =>
     Boolean(options.allowLayoutSpreadChanges) &&
-    (entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.endsWith('.xml')));
+    (entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.toLowerCase().endsWith('.xml')));
   let unchangedEntryCount = 0;
   for (const [path, oldEntry] of sourceSession.entries) {
     const newEntry = outputSession.entries.get(path);

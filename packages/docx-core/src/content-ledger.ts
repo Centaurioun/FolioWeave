@@ -521,8 +521,8 @@ export function buildDocxContentLedgerFromEntries(
   // are not placement blocks, but any text they contain must remain explicitly visible.
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), name);
+    if (!name.startsWith('word/') || !name.toLowerCase().endsWith('.xml') || modeledParts.has(name)) continue;
+    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer, name);
     const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));

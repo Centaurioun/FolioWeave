@@ -5,9 +5,11 @@ import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import {
+  assertXmlTraversalDepth,
   assertXmlSafeNoEntities,
   createSafeXmlParser,
   DEFAULT_MAX_XML_DEPTH,
+  MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
   detectAndDecodeXmlBuffer,
   inspectIdmlArchiveSession,
@@ -111,20 +113,32 @@ test('Static guard: zero direct `new XMLParser` calls exist outside packages/idm
 });
 
 test('Unified XML security gate decodes valid UTF-8 and UTF-16LE/BE buffers and rejects unsupported encodings', () => {
-  const validXml = '<?xml version="1.0" encoding="UTF-16"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>';
+  const genericUtf16Xml = '<?xml version="1.0" encoding="UTF-16"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>';
+  const validXml = '<?xml version="1.0" encoding="UTF-8"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>';
 
-  for (const [label, buf, expectedEncoding] of [
-    ['UTF-16LE BOM', encodeUtf16Le(validXml, true), 'utf-16le'],
-    ['UTF-16LE no-BOM', encodeUtf16Le(validXml, false), 'utf-16le'],
-    ['UTF-16BE BOM', encodeUtf16Be(validXml, true), 'utf-16be'],
-    ['UTF-16BE no-BOM', encodeUtf16Be(validXml, false), 'utf-16be'],
+  for (const [label, xml, buf, expectedEncoding] of [
+    ['UTF-16LE BOM', genericUtf16Xml, encodeUtf16Le(genericUtf16Xml, true), 'utf-16le'],
+    ['UTF-16LE no-BOM', '<?xml version="1.0" encoding="UTF-16LE"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>', encodeUtf16Le('<?xml version="1.0" encoding="UTF-16LE"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>', false), 'utf-16le'],
+    ['UTF-16BE BOM', genericUtf16Xml, encodeUtf16Be(genericUtf16Xml, true), 'utf-16be'],
+    ['UTF-16BE no-BOM', '<?xml version="1.0" encoding="UTF-16BE"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>', encodeUtf16Be('<?xml version="1.0" encoding="UTF-16BE"?><root><item>Merhaba ŞĞÜÖÇİ</item></root>', false), 'utf-16be'],
   ] as const) {
     const decoded = detectAndDecodeXmlBuffer(buf, `${label}.xml`);
     assert.equal(decoded.encoding, expectedEncoding, label);
-    assert.equal(decoded.text, validXml, label);
+    assert.equal(decoded.text, xml, label);
     const parsed = parseSafeXml<{ root: { item: string } }>(buf, `${label}.xml`);
     assert.equal(parsed.root.item, 'Merhaba ŞĞÜÖÇİ', label);
   }
+
+  assert.throws(() => detectAndDecodeXmlBuffer(encodeUtf16Le(genericUtf16Xml, false), 'missing-bom-generic.xml'), /GUVENLIK_IHLALI_XML_ENCODING/);
+  assert.throws(() => detectAndDecodeXmlBuffer(encodeUtf16Le('<?xml version="1.0" encoding="UTF-16BE"?><root/>', true), 'wrong-endian.xml'), /GUVENLIK_IHLALI_XML_ENCODING/);
+  assert.throws(() => detectAndDecodeXmlBuffer(Buffer.from('<?xml version="1.0" encoding="latin1"?><root>ı</root>'), 'latin1-alias.xml'), /GUVENLIK_IHLALI_XML_ENCODING/);
+  assert.throws(() => detectAndDecodeXmlBuffer(Buffer.from('<?xml version="1.0" encoding="US-ASCII"?><root>ı</root>'), 'ascii-nonascii.xml'), /GUVENLIK_IHLALI_XML_ENCODING/);
+  const invalidSurrogate = Buffer.concat([
+    encodeUtf16Le('<?xml version="1.0" encoding="UTF-16LE"?><root>', false),
+    Buffer.from([0x00, 0xd8]),
+    encodeUtf16Le('</root>', false),
+  ]);
+  assert.throws(() => detectAndDecodeXmlBuffer(invalidSurrogate, 'unpaired-surrogate.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
 
   // Reject UTF-32BE BOM, UTF-32LE BOM, BOM-less UTF-32, EBCDIC, odd-length UTF-16, stray NUL, unsupported prolog
   assert.throws(
@@ -160,13 +174,15 @@ test('Unified XML security gate decodes valid UTF-8 and UTF-16LE/BE buffers and 
 test('UTF-16LE, UTF-16BE, and mixed-case .XML/.RELS DTD/ENTITY payloads fail closed across all IDML and DOCX entrypoints', async () => {
   const xxePayload =
     '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>';
+  const xxeLeNoBom = xxePayload.replace('encoding="UTF-16"', 'encoding="UTF-16LE"');
+  const xxeBeNoBom = xxePayload.replace('encoding="UTF-16"', 'encoding="UTF-16BE"');
   const attlistPayload = '<!ATTLIST root attr CDATA #IMPLIED><root/>';
 
   // Direct gate checks
   assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxePayload, true), 'evil.XML'), /GUVENLIK_IHLALI_XXE/);
-  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxePayload, false), 'evil.XML'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxeLeNoBom, false), 'evil.XML'), /GUVENLIK_IHLALI_XXE/);
   assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxePayload, true), 'evil.RELS'), /GUVENLIK_IHLALI_XXE/);
-  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxePayload, false), 'evil.RELS'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxeBeNoBom, false), 'evil.RELS'), /GUVENLIK_IHLALI_XXE/);
   assert.throws(() => validateXmlSecurity(attlistPayload, 'attlist.xml'), /GUVENLIK_IHLALI_XXE/);
 
   // IDML entrypoints: inspectIdmlArchiveSession & composeIdmlStories
@@ -179,7 +195,7 @@ test('UTF-16LE, UTF-16BE, and mixed-case .XML/.RELS DTD/ENTITY payloads fail clo
   const idmlPayloads: Array<[string, Buffer]> = [
     ['Stories/EVIL_UTF16LE.XML', encodeUtf16Le(xxePayload, true)],
     ['META-INF/EVIL_UTF16BE.XML', encodeUtf16Be(xxePayload, true)],
-    ['META-INF/EVIL.RELS', encodeUtf16Le(xxePayload, false)],
+    ['META-INF/EVIL.RELS', encodeUtf16Le(xxeLeNoBom, false)],
   ];
   for (const [entryPath, payload] of idmlPayloads) {
     const poisonedIdml = await cloneZipWithExtraEntry(baseIdml, entryPath, payload);
@@ -278,6 +294,28 @@ test('Streaming tag-depth pre-validation rejects deep nesting before parsing whi
   assert.throws(() => validateXmlSecurity('<root><![CDATA[unclosed', 'unclosed-cdata.xml'), /GUVENLIK_IHLALI_XML_SYNTAX/);
 });
 
+test('XML depth configuration rejects non-finite, fractional, non-positive, and over-ceiling limits', () => {
+  const xml = buildDeepXml(MAX_SUPPORTED_XML_DEPTH + 1);
+  for (const maxDepth of [Infinity, NaN, 0, -1, 1.5, MAX_SUPPORTED_XML_DEPTH + 1]) {
+    assert.throws(
+      () => validateXmlSecurity(xml, 'invalid-depth.xml', { maxDepth }),
+      /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/,
+      `maxDepth=${String(maxDepth)} must fail closed`,
+    );
+  }
+  assert.throws(
+    () => createSafeXmlParser({ maxDepth: Infinity }).parse(xml, 'invalid-default-depth.xml'),
+    /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/,
+  );
+  assert.throws(
+    () => createSafeXmlParser().parse(xml, 'invalid-override-depth.xml', { maxDepth: NaN }),
+    /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/,
+  );
+  for (const depth of [NaN, Infinity, -Infinity, -1, 1.5]) {
+    assert.throws(() => assertXmlTraversalDepth(depth, 128, 'invalid-walker-depth'), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  }
+});
+
 test('Recursive OOXML walkers (walkParagraphChildren, collectAllText, collectAcceptedText) enforce DEFAULT_MAX_XML_DEPTH', () => {
   const safeNodes = buildDeepOrderedNodes(10, 'Merhaba');
   assert.equal(collectAllText(safeNodes), 'Merhaba');
@@ -312,6 +350,12 @@ test('Recursive OOXML walkers (walkParagraphChildren, collectAllText, collectAcc
     unsupportedFlags: new Set<string>(),
   };
   assert.throws(() => walkParagraphChildren(deepNodes, acc), /GUVENLIK_IHLALI_XML_DEPTH/);
+  assert.throws(() => collectAllText([], 0, Infinity), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  assert.throws(() => collectAcceptedText([], 0, NaN), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  assert.throws(() => collectAllText([], NaN, 128), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  assert.throws(() => collectAcceptedText([], -Infinity, 128), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  assert.throws(() => walkParagraphChildren([], acc, undefined, 0, 0), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
+  assert.throws(() => walkParagraphChildren([], acc, undefined, NaN, 128), /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/);
 });
 
 test('Canonical .rels resolver handles mixed-case .RELS and UTF-16, and parseDocxBuffer preserves external, type, and ambiguous metadata', async () => {
@@ -447,4 +491,3 @@ test('validateIssueCompositionOutput decodes predefined XML entities in composed
   assert.equal(qcReport.status, 'passed');
   assert.deepEqual(qcReport.verifiedStories, ['u310']);
 });
-

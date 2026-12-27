@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_XML_DEPTH } from '../../idml-core/src/xml-security-gate.ts';
+import { assertXmlTraversalDepth, DEFAULT_MAX_XML_DEPTH } from '../../idml-core/src/xml-security-gate.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export interface OrderedXmlNode {
@@ -79,11 +79,7 @@ export function collectAllText(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML metin geçişi maksimum derinlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML text traversal');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 't') || isTag(node, 'delText')) {
@@ -108,11 +104,7 @@ export function collectAcceptedText(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML kabul edilen metin geçişi maksimum derinlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML accepted text traversal');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 'del') || isTag(node, 'moveFrom') || isTag(node, 'delText')) continue;
@@ -393,11 +385,7 @@ export function traverseTableNode<TParagraph>(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): TraversedTable<TParagraph> {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML tablo geçişi maksimum derinlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML table traversal');
   const rows: TraversedTable<TParagraph>['rows'] = [];
   const localUnsupported: string[] = [];
   let hasUnsupportedConstruct = false;
