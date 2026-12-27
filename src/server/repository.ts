@@ -3,8 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
 import {
-  AIArticleProposal,
-  AIArticleProposalSchema,
+  type AIArticleProposal,
   DesignProfile,
   IdmlInspectionReport,
   IssueCompositionRecord,
@@ -14,8 +13,7 @@ import {
   IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
-  PersistedAIProposalAuditRecord,
-  PersistedAIProposalAuditRecordSchema,
+  type PersistedAIProposalAuditRecord,
   ProjectRecord,
   SCHEMA_VERSION,
   StructuredArticle,
@@ -23,6 +21,9 @@ import {
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
+import { listProjectAIProposals, recordProjectAIProposal, recordProjectAIProposalDecision } from './ai-proposal-audit.ts';
+export type { SourceStorageAccountingSnapshot, SourceStorageAccountingUnreliableReason } from './project-store-contract.ts';
+import type { SourceStorageAccountingSnapshot, SourceStorageAccountingUnreliableReason } from './project-store-contract.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
@@ -108,51 +109,6 @@ export type ProjectRepositoryFaultStage =
   | 'manifest-rename'
   | 'manifest-directory-fsync'
   | 'blob-cleanup';
-
-export type SourceStorageAccountingUnreliableReason =
-  | 'REPOSITORY_NOT_INITIALIZED'
-  | 'PERSISTENCE_STATE_UNCERTAIN'
-  | 'SOURCE_STORAGE_DIRECTORY_UNREADABLE'
-  | 'SOURCE_STORAGE_ENTRY_STAT_FAILED'
-  | 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE'
-  | 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE'
-  | 'UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE'
-  | 'HARD_LINKED_SOURCE_BLOB_DETECTED'
-  | 'DUPLICATE_INODE_SOURCE_BLOB_DETECTED'
-  | 'INVALID_SOURCE_BLOB_SIZE_METADATA'
-  | 'ACTIVE_BLOB_METADATA_INCONSISTENCY'
-  | 'ACTIVE_BLOB_MISSING_ON_DISK'
-  | 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH'
-  | 'MANIFEST_ACTIVE_BLOB_STATE_MISMATCH'
-  | 'STORAGE_ACCOUNTING_OVERFLOW';
-
-export interface SourceStorageAccountingSnapshot {
-  /** Regular .blob bytes belonging to active, accessible manifest records in fileBuffers. */
-  activeBytes: number;
-  /** Regular .blob bytes belonging to manifest-linked rejected/unsupported legacy records. */
-  retainedLegacyBytes: number;
-  /** Regular .blob bytes not linked to any manifest record (orphans, failed cleanup, uncertain durability). */
-  unreferencedBytes: number;
-  /** Sum of all accounted physical regular .blob file lengths contributing to maxStoredBytes admission. */
-  totalAccountedBytes: number;
-  /** Logical count of active accessible stored source files (governs maxStoredFiles). */
-  activeFileCount: number;
-  /** Count of manifest-linked retained legacy .blob files on disk. */
-  retainedLegacyBlobCount: number;
-  /** Count of unreferenced or uncertain-outcome .blob files accounted on disk. */
-  unreferencedBlobCount: number;
-  maxStoredFiles: number;
-  maxStoredBytes: number;
-  reliable: boolean;
-  unreliableReason: SourceStorageAccountingUnreliableReason | null;
-  /**
-   * Supported writer concurrency model: single-process, single-ProjectRepository-instance writer
-   * ownership per projectsRoot. No cross-process writer lock is implemented or claimed; concurrent
-   * calls within the same ProjectRepository instance serialize across synchronous admission/commit
-   * critical sections and the shared initialization promise.
-   */
-  writerConcurrencyModel: 'single-process-single-repository-instance';
-}
 
 /**
  * Local durable project repository (`projects-v1`).
@@ -1120,83 +1076,16 @@ export class ProjectRepository {
     this.persist();
   }
 
-  listAIProposals(projectId: string): PersistedAIProposalAuditRecord[] {
-    return [...this.aiProposalAuditLog.values()]
-      .filter((record) => record.projectId === projectId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  private aiProposalAuditContext() {
+    return { projects: this.projects, files: this.files, articles: this.articles, aiProposalAuditLog: this.aiProposalAuditLog, assertWritable: () => this.assertWritable(), persist: () => this.persist() };
   }
-
-  getAIProposal(proposalId: string): PersistedAIProposalAuditRecord | undefined {
-    return this.aiProposalAuditLog.get(proposalId);
+  listAIProposals(projectId: string): PersistedAIProposalAuditRecord[] { return listProjectAIProposals(this.aiProposalAuditLog, projectId); }
+  getAIProposal(proposalId: string): PersistedAIProposalAuditRecord | undefined { return this.aiProposalAuditLog.get(proposalId); }
+  recordAIProposal(input: { projectId: string; articleId: string; sourceDigest: string; consentGrantId: string; proposal: AIArticleProposal }): PersistedAIProposalAuditRecord {
+    return recordProjectAIProposal(this.aiProposalAuditContext(), input);
   }
-
-  recordAIProposal(input: {
-    projectId: string;
-    articleId: string;
-    sourceDigest: string;
-    consentGrantId: string;
-    proposal: AIArticleProposal;
-  }): PersistedAIProposalAuditRecord {
-    this.assertWritable();
-    const project = this.projects.get(input.projectId);
-    const candidateArticle = this.articles.get(input.articleId);
-    const sourceFile = candidateArticle ? this.files.get(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === input.projectId ? candidateArticle : undefined;
-    if (!project || !article) throw new Error('AI_ARTICLE_NOT_FOUND');
-    const validatedProposal = AIArticleProposalSchema.parse(input.proposal);
-    const now = new Date().toISOString();
-    const record = PersistedAIProposalAuditRecordSchema.parse({
-      schemaVersion: SCHEMA_VERSION,
-      proposalId: `aiprop-${crypto.randomUUID()}`,
-      projectId: input.projectId,
-      articleId: input.articleId,
-      sourceDigest: input.sourceDigest,
-      consentGrantId: input.consentGrantId,
-      proposal: validatedProposal,
-      decisionStatus: 'pending',
-      appliedArchetypeId: null,
-      createdAt: now,
-      updatedAt: now,
-      decidedAt: null,
-    });
-    this.aiProposalAuditLog.set(record.proposalId, record);
-    this.persist();
-    return record;
-  }
-
-  recordAIProposalDecision(input: {
-    projectId: string;
-    proposalId: string;
-    decision: 'accepted' | 'dismissed';
-    appliedArchetypeId?: string;
-  }): PersistedAIProposalAuditRecord {
-    this.assertWritable();
-    const existing = this.aiProposalAuditLog.get(input.proposalId);
-    if (!existing || existing.projectId !== input.projectId) {
-      throw new Error('AI_PROPOSAL_NOT_FOUND');
-    }
-    const candidateArticle = this.articles.get(existing.articleId);
-    const sourceFile = candidateArticle ? this.files.get(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === input.projectId ? candidateArticle : undefined;
-    if (input.decision === 'accepted') {
-      if (!article || article.sourceSha256 !== existing.sourceDigest) {
-        throw new Error('AI_PROPOSAL_STALE');
-      }
-      if (!input.appliedArchetypeId || !existing.proposal.recommendedArchetypeIds.includes(input.appliedArchetypeId)) {
-        throw new Error('AI_PROPOSAL_ARCHETYPE_INVALID');
-      }
-    }
-    const now = new Date().toISOString();
-    const updated = PersistedAIProposalAuditRecordSchema.parse({
-      ...existing,
-      decisionStatus: input.decision,
-      appliedArchetypeId: input.decision === 'accepted' ? (input.appliedArchetypeId ?? null) : null,
-      updatedAt: now,
-      decidedAt: now,
-    });
-    this.aiProposalAuditLog.set(updated.proposalId, updated);
-    this.persist();
-    return updated;
+  recordAIProposalDecision(input: { projectId: string; proposalId: string; decision: 'accepted' | 'dismissed'; appliedArchetypeId?: string }): PersistedAIProposalAuditRecord {
+    return recordProjectAIProposalDecision(this.aiProposalAuditContext(), input);
   }
 
   listIssuePlanTransitions(planId: string): IssuePlanTransitionAuditRecord[] {
@@ -1248,6 +1137,51 @@ export class ProjectRepository {
     const state = this.designDnaStates.get(projectId);
     if (!state) return null;
     return buildProjectDesignDnaSummary(state, eraId);
+  }
+
+  /** Returns an era projection from one captured Design DNA state. */
+  getDesignDnaProjection(projectId: string, eraId?: string): {
+    eraFound: boolean;
+    designDna: ProjectDesignDnaSummary | null;
+    designProfile: DesignProfile | null;
+  } | null {
+    if (!this.projects.has(projectId)) return null;
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId) ?? null;
+    if (!state) {
+      return { eraFound: eraId === undefined, designDna: null, designProfile: eraId ? null : existingProfile };
+    }
+
+    const library = ArchetypeLibraryStore.fromJSON(state.library);
+    const knownEraIds = new Set([
+      state.activeEraId,
+      ...state.eras.map((era) => era.eraId),
+      ...library.getAllArchetypes().map((archetype) => archetype.designEraId),
+      ...library.getAllRules().map((rule) => rule.designEraId),
+    ]);
+    const eraFound = eraId === undefined || knownEraIds.has(eraId);
+    if (!eraFound) return { eraFound: false, designDna: null, designProfile: null };
+
+    return {
+      eraFound: true,
+      designDna: buildProjectDesignDnaSummary(state, eraId),
+      designProfile: existingProfile
+        ? syncDesignProfileFromLibrary({ existingProfile, state, eraId })
+        : null,
+    };
+  }
+
+  /** Strictly read-only: projects an era-scoped DesignProfile without mutating state.activeEraId or persisted profile. */
+  getDesignProfileForEra(projectId: string, eraId?: string): DesignProfile | null {
+    if (!this.projects.has(projectId)) return null;
+    const existingProfile = this.designProfiles.get(projectId);
+    const state = this.designDnaStates.get(projectId);
+    if (!existingProfile || !state) return null;
+    return syncDesignProfileFromLibrary({
+      existingProfile,
+      state,
+      eraId,
+    });
   }
 
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
@@ -1356,10 +1290,20 @@ export class ProjectRepository {
     this.designProfiles.set(projectId, nextProfile);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       rule: updatedRule,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 
@@ -1409,10 +1353,20 @@ export class ProjectRepository {
     this.designProfiles.set(projectId, nextProfile);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       archetype: updatedArchetype,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 

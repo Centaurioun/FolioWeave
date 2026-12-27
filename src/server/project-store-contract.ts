@@ -300,3 +300,48 @@ export function parseAndValidatePersistedWorkspace(
 ): ValidatedPersistedWorkspace {
   return validatePersistedWorkspaceManifest(parsePersistedWorkspace(input));
 }
+
+export type SourceStorageAccountingUnreliableReason =
+  | 'REPOSITORY_NOT_INITIALIZED'
+  | 'PERSISTENCE_STATE_UNCERTAIN'
+  | 'SOURCE_STORAGE_DIRECTORY_UNREADABLE'
+  | 'SOURCE_STORAGE_ENTRY_STAT_FAILED'
+  | 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE'
+  | 'UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE'
+  | 'HARD_LINKED_SOURCE_BLOB_DETECTED'
+  | 'DUPLICATE_INODE_SOURCE_BLOB_DETECTED'
+  | 'INVALID_SOURCE_BLOB_SIZE_METADATA'
+  | 'ACTIVE_BLOB_METADATA_INCONSISTENCY'
+  | 'ACTIVE_BLOB_MISSING_ON_DISK'
+  | 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH'
+  | 'MANIFEST_ACTIVE_BLOB_STATE_MISMATCH'
+  | 'STORAGE_ACCOUNTING_OVERFLOW';
+
+export interface SourceStorageAccountingSnapshot {
+  /** Regular .blob bytes belonging to active, accessible manifest records in fileBuffers. */
+  activeBytes: number;
+  /** Regular .blob bytes belonging to manifest-linked rejected/unsupported legacy records. */
+  retainedLegacyBytes: number;
+  /** Regular .blob bytes not linked to any manifest record (orphans, failed cleanup, uncertain durability). */
+  unreferencedBytes: number;
+  /** Sum of all accounted physical regular .blob file lengths contributing to maxStoredBytes admission. */
+  totalAccountedBytes: number;
+  /** Logical count of active accessible stored source files (governs maxStoredFiles). */
+  activeFileCount: number;
+  /** Count of manifest-linked retained legacy .blob files on disk. */
+  retainedLegacyBlobCount: number;
+  /** Count of unreferenced or uncertain-outcome .blob files accounted on disk. */
+  unreferencedBlobCount: number;
+  maxStoredFiles: number;
+  maxStoredBytes: number;
+  reliable: boolean;
+  unreliableReason: SourceStorageAccountingUnreliableReason | null;
+  /**
+   * Supported writer concurrency model: single-process, single-ProjectRepository-instance writer
+   * ownership per projectsRoot. No cross-process writer lock is implemented or claimed; concurrent
+   * calls within the same ProjectRepository instance serialize across synchronous admission/commit
+   * critical sections and the shared initialization promise.
+   */
+  writerConcurrencyModel: 'single-process-single-repository-instance';
+}

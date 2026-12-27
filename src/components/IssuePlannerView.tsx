@@ -32,53 +32,12 @@ import type {
   IssuePlanOptimizePreviewPayload,
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
-import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
-import type { StagedAIProposalForPlanner } from '../hooks/useFolioWeaveWorkbench.ts';
-
-type PendingReviewedTransition =
-  | {
-      kind: 'remove-section';
-      sectionId: string;
-      targetSectionId: string;
-    }
-  | {
-      kind: 'reassign-membership';
-      articleId: string;
-      targetSectionId: string;
-    };
-
-interface IssuePlannerViewProps {
-  plan: VersionedIssuePlan | null;
-  articles: StructuredArticle[];
-  archetypes: LayoutArchetype[];
-  idmlReports: Record<string, IdmlInspectionReport>;
-  aiProposalAuditLog?: PersistedAIProposalAuditRecord[];
-  stagedAIProposal?: StagedAIProposalForPlanner | null;
-  onConsumeStagedAIProposal?: () => void;
-  onSavePlan: (
-    planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: IssueSectionConstraint[];
-      reviewedTransition?: ReviewedSectionTransition;
-    }
-  ) => Promise<{
-    warnings: string[];
-    plan?: VersionedIssuePlan;
-    transitionRecord?: IssuePlanTransitionAuditRecord;
-  }>;
-  onPreviewOptimization?: (
-    payload: IssuePlanOptimizePreviewPayload
-  ) => Promise<IssuePlanOptimizePreviewResponse>;
-  onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
-  isBusy: boolean;
-  onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
-}
+import {
+  IssuePlannerAIStatusBadge,
+  useIssuePlannerAIProposalHandoff,
+  type IssuePlannerViewProps,
+  type PendingReviewedTransition,
+} from './IssuePlannerAIProposalHandoff.tsx';
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   plan,
@@ -153,62 +112,17 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     return map;
   }, [articles]);
 
-  const latestAIProposalByArticleId = useMemo(() => {
-    const map = new Map<string, PersistedAIProposalAuditRecord>();
-    for (const record of aiProposalAuditLog) {
-      if (!map.has(record.articleId)) {
-        map.set(record.articleId, record);
-      }
-    }
-    return map;
-  }, [aiProposalAuditLog]);
-
-  useEffect(() => {
-    if (!stagedAIProposal || !plan) return;
-    const art = articleById.get(stagedAIProposal.articleId);
-    const arch = archetypes.find((a) => a.archetypeId === stagedAIProposal.archetypeId);
-    setItems((prev) => {
-      const existingIndex = prev.findIndex((item) => item.articleId === stagedAIProposal.articleId);
-      if (existingIndex >= 0) {
-        const updatedEstimate = art && arch ? estimateHeuristicPageRange(art, arch) : prev[existingIndex].estimatedPages;
-        return prev.map((item, idx) =>
-          idx === existingIndex
-            ? {
-                ...item,
-                archetypeCandidates: [stagedAIProposal.archetypeId],
-                estimatedPages: updatedEstimate,
-              }
-            : item
-        );
-      }
-      if (!art) return prev;
-      const estimate = estimateHeuristicPageRange(art, arch);
-      return [
-        ...prev,
-        {
-          articleId: art.articleId,
-          position: prev.length + 1,
-          sectionLabel:
-            art.editorialType === 'interview'
-              ? 'Söyleşi'
-              : art.editorialType === 'dossier'
-              ? 'Dosya'
-              : 'Deneme & İnceleme',
-          archetypeCandidates: [stagedAIProposal.archetypeId],
-          estimatedPages: estimate,
-          targetIssueFileId: null,
-          targetStoryId: null,
-          bindingStatus: 'unassigned',
-          locked: false,
-          reviewRequired: true,
-        },
-      ];
-    });
-    setSaveMessage(
-      `Kabul edilen AI önerisi (${stagedAIProposal.archetypeId}) sayı planı taslağına aktarıldı. Kalıcı kayıt için "Sayı Planını Kaydet" düğmesine basın (expectedVersion: v${plan.version}).`
-    );
-    onConsumeStagedAIProposal?.();
-  }, [stagedAIProposal, plan, articleById, archetypes, onConsumeStagedAIProposal]);
+  const latestAIProposalByArticleId = useIssuePlannerAIProposalHandoff({
+    aiProposalAuditLog,
+    stagedAIProposal,
+    plan,
+    articleById,
+    archetypes,
+    estimateHeuristicPageRange,
+    setItems,
+    setSaveMessage,
+    onConsumeStagedAIProposal,
+  });
 
   const unscheduledArticles = useMemo(() => {
     const scheduledSet = new Set(items.map((i) => i.articleId));
@@ -1245,25 +1159,10 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                             </option>
                           ))}
                         </select>
-                        {(() => {
-                          const latestAI = latestAIProposalByArticleId.get(item.articleId);
-                          if (!latestAI) return null;
-                          const stale = Boolean(art && latestAI.sourceDigest !== art.sourceSha256);
-                          const statusLabel = stale
-                            ? 'AI Eski Sürüm'
-                            : latestAI.decisionStatus === 'accepted'
-                            ? 'AI Kabul Edildi'
-                            : latestAI.decisionStatus === 'dismissed'
-                            ? 'AI Reddedildi'
-                            : 'AI Onay Bekliyor';
-                          const targetId = latestAI.appliedArchetypeId ?? latestAI.proposal.recommendedArchetypeIds[0];
-                          return (
-                            <div className="mt-1 text-[11px] font-mono text-[#57534E]">
-                              {statusLabel} · {targetId}
-                              {stale ? ' · SHA-256 değişti' : ''}
-                            </div>
-                          );
-                        })()}
+                        <IssuePlannerAIStatusBadge
+                          record={latestAIProposalByArticleId.get(item.articleId)}
+                          article={art}
+                        />
                       </td>
 
                       {/* Optional Target IDML Story Binding */}

@@ -10,8 +10,6 @@ import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import {
-  AIArticleProposalSchema,
-  AIProposalDecisionRequestSchema,
   CompositionProfileRefSchema,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
@@ -50,10 +48,10 @@ import {
   DryRunStructuralRendererAdapter,
 } from './packages/renderer-contracts/src/index.ts';
 import {
-  buildMinimizedAIPayload,
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from './packages/ai-provider/src/index.ts';
+import { registerAIProposalRoutes } from './src/server/ai-proposal-routes.ts';
 import {
   signNativePublishingApproval,
   verifyNativePublishingApprovalWithKey,
@@ -71,19 +69,21 @@ import {
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import { LocalApprovalStore, ApprovalScope, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,
   ApprovalClaimJournal,
+  bindApprovalClaimJournalWriterFence,
+  assertApprovalClaimJournalWriterFenceBinding,
   computeTargetSafetyFacts,
   sha256Utf8NfcJson,
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
-import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
-import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
+import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
@@ -394,25 +394,42 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
+    now: options.now,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+    approvalStorePath: approvalStore.getStoragePath(),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  // Validate every injected persistence dependency before mutating any instance's
+  // binding. A late mismatch must not strand earlier stores on a partial setup.
+  if (writerFenceToken) {
+    assertNativeJobStoreWriterFenceBinding(jobStore, writerFenceToken);
+    assertArtifactStoreWriterFenceBinding(artifactStore, writerFenceToken);
+    assertApprovalStoreWriterFenceBinding(approvalStore, writerFenceToken);
+    assertApprovalClaimJournalWriterFenceBinding(claimJournal, writerFenceToken);
+    bindNativeJobStoreWriterFence(jobStore, writerFenceToken);
+    bindArtifactStoreWriterFence(artifactStore, writerFenceToken);
+    bindApprovalStoreWriterFence(approvalStore, writerFenceToken);
+    bindApprovalClaimJournalWriterFence(claimJournal, writerFenceToken);
+  }
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
     assertProjectRepositoryWritable(repository);
     await jobStore.recover();
     assertProjectRepositoryWritable(repository);
   }
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
-    now: options.now,
-  });
-  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
-    ...(options.now ? { now: options.now } : {}),
-    approvalStorePath: approvalStore.getStoragePath(),
-  });
   if (!readOnly) {
     await approvalStore.load();
     assertProjectRepositoryWritable(repository);
@@ -1123,17 +1140,21 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
+    const parsedEraId = hasEraId
+      ? z.string().trim().min(1).max(80).safeParse(req.query.eraId)
+      : null;
+    if (parsedEraId && !parsedEraId.success) {
+      return res.status(422).json({ error: 'Dönem kimliği geçersiz.' });
+    }
+    const eraId = parsedEraId?.success ? parsedEraId.data : undefined;
+    const projection = repository.getDesignDnaProjection(req.params.projectId, eraId);
+    if (!projection || (eraId && !projection.eraFound)) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
-      ? req.query.eraId.trim()
-      : undefined;
-    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
-      designDna,
+      designProfile: projection.designProfile,
+      designDna: projection.designDna,
     });
   });
 
@@ -2221,6 +2242,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
+        ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
     execute: async (authority, input) => {
@@ -3039,145 +3061,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   }));
 
   // 16. Explicit, short-lived consent, minimized payload preview, and persisted single-use Gemini request.
-  app.get('/api/ai/payload-preview', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : '';
-    const articleId = typeof req.query.articleId === 'string' ? req.query.articleId : '';
-    const project = repository.getProject(projectId);
-    const candidateArticle = articleId ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === projectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const archetypes = repository.getProjectArchetypes(project.projectId);
-    const minimizedPayload = buildMinimizedAIPayload(article, archetypes);
-    return res.json({
-      projectId: project.projectId,
-      articleId: article.articleId,
-      sourceDigest: article.sourceSha256,
-      disclosure: {
-        provider: 'Google Gemini API',
-        purpose: AI_CONSENT_PURPOSE,
-        scope: AI_CONSENT_SCOPE,
-        retention: AI_CONSENT_RETENTION,
-        disclosureVersion: 'gemini-minimized-v1',
-      },
-      minimizedPayload,
-    });
-  });
-  app.post('/api/ai/consent', (req, res) => {
-    const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
-    if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
-    const normalizedProjectId = String(projectId || '');
-    const project = repository.getProject(normalizedProjectId);
-    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
-    return res.status(201).json({ grant, expiresInMs: 120000 });
-  });
-  app.post('/api/ai/consent/revoke', (req, res) => {
-    const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
-    return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
-  });
-  app.post('/api/ai/suggest-article', wrapWriterRoute(async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const { projectId, articleId, grant } = req.body ?? {};
-    const normalizedProjectId = String(projectId || '');
-    const project = repository.getProject(normalizedProjectId);
-    const candidateArticle = typeof articleId === 'string' ? repository.getArticle(articleId) : undefined;
-    const sourceFile = candidateArticle ? repository.getFile(candidateArticle.sourceFileId) : undefined;
-    const article = candidateArticle && sourceFile?.projectId === normalizedProjectId ? candidateArticle : undefined;
-    if (!project || !article) return res.status(404).json({ error: 'AI_ARTICLE_NOT_FOUND' });
-    const consumed = typeof grant === 'string'
-      ? aiConsentGrants.consumeWithReference(grant, project.projectId, article.articleId, article.sourceSha256)
-      : { consumed: false as const };
-    if (!consumed.consumed) return res.status(403).json({ error: 'AI_CONSENT_REQUIRED_OR_EXPIRED' });
-    try {
-      const archetypes = repository.getProjectArchetypes(project.projectId);
-      const proposal = await (options.aiSuggestionProvider ?? suggestArticleArchetypeWithGemini)(article, archetypes);
-      const parsedProposal = AIArticleProposalSchema.safeParse(proposal);
-      if (parsedProposal.success) {
-        const record = repository.recordAIProposal({
-          projectId: project.projectId,
-          articleId: article.articleId,
-          sourceDigest: article.sourceSha256,
-          consentGrantId: consumed.consentGrantId,
-          proposal: parsedProposal.data,
-        });
-        return res.json({
-          proposal: parsedProposal.data,
-          record,
-          aiProposalAuditLog: repository.listAIProposals(project.projectId),
-        });
-      }
-      return res.json({ proposal });
-    } catch (error) {
-      if (isProjectWriterAuthorityError(error)) throw error;
-      const message = error instanceof Error ? error.message : '';
-      if (message.startsWith('YAPAY_ZEKA_ANAHTARI_YOK')) {
-        return res.status(503).json({
-          error: 'YAPAY_ZEKA_ANAHTARI_YOK',
-          code: 'YAPAY_ZEKA_ANAHTARI_YOK',
-          message: 'Sunucu ortamında GEMINI_API_KEY yapılandırılmamış. Deterministik analiz kullanılabilir.',
-        });
-      }
-      if (message.startsWith('ARKETIP_LISTESI_BOS')) {
-        return res.status(422).json({
-          error: 'ARKETIP_LISTESI_BOS',
-          code: 'ARKETIP_LISTESI_BOS',
-          message: 'Öneri yapılacak kayıtlı mizanpaj arketipi bulunamadı.',
-        });
-      }
-      if (message === 'AI_NO_MATCH' || message.startsWith('AI_NO_MATCH:')) {
-        return res.status(422).json({
-          error: 'AI_NO_MATCH',
-          code: 'AI_NO_MATCH',
-          outcome: 'no-match',
-          message: 'Mevcut kayıtlı arketipler arasında güvenilir bir eşleşme bulunamadı. İlk şablon otomatik seçilmedi; Sayı Planlayıcı üzerinden manuel inceleme yapın.',
-        });
-      }
-      if (message.startsWith('YAPAY_ZEKA_BOS_YANIT')) {
-        return res.status(422).json({
-          error: 'YAPAY_ZEKA_BOS_YANIT',
-          code: 'YAPAY_ZEKA_BOS_YANIT',
-          message: 'Model geçerli bir yapısal JSON yanıtı döndürmedi.',
-        });
-      }
-      // Provider exceptions can contain request payloads, account identifiers, or credentials.
-      return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
-    }
-  }));
-  app.post('/api/ai/proposals/:proposalId/decision', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const parsed = AIProposalDecisionRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: 'AI_PROPOSAL_DECISION_INVALID' });
-    }
-    try {
-      const record = repository.recordAIProposalDecision({
-        projectId: parsed.data.projectId,
-        proposalId: req.params.proposalId,
-        decision: parsed.data.decision,
-        appliedArchetypeId: parsed.data.appliedArchetypeId,
-      });
-      return res.json({
-        record,
-        aiProposalAuditLog: repository.listAIProposals(parsed.data.projectId),
-      });
-    } catch (error) {
-      if (isProjectWriterAuthorityError(error)) throw error;
-      const code = error instanceof Error ? error.message : 'AI_PROPOSAL_DECISION_FAILED';
-      if (code === 'AI_PROPOSAL_NOT_FOUND') return res.status(404).json({ error: code });
-      if (code === 'AI_PROPOSAL_STALE') {
-        return res.status(409).json({
-          error: code,
-          message: 'Makale kaynak özeti (SHA-256) değiştiği için bu öneri eski sürüm durumundadır. Yeni onay ile güncel öneri isteyin.',
-        });
-      }
-      if (code === 'AI_PROPOSAL_ARCHETYPE_INVALID') return res.status(400).json({ error: code });
-      return res.status(400).json({ error: 'AI_PROPOSAL_DECISION_FAILED' });
-    }
+  registerAIProposalRoutes(app, {
+    repository,
+    aiConsentGrants,
+    wrapWriterRoute,
+    aiSuggestionProvider: options.aiSuggestionProvider,
   });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
