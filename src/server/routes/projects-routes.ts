@@ -20,7 +20,8 @@ import type { LocalPairing } from '../local-pairing.ts';
 import type { NativeJobStore } from '../native-job-store.ts';
 import { type ProjectRepository, sanitizeFilename } from '../repository.ts';
 import { StoryFlowServiceError, type StoryFlowReviewService } from '../story-flow-service.ts';
-import { DOWNLOAD_CSP_HEADER, type LoopbackRequestGuards } from './shared.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
+import { DOWNLOAD_CSP_HEADER, type LoopbackRequestGuards, type WriterRouteControls } from './shared.ts';
 
 function expectedSourceMimeType(kind: string): string | undefined {
   switch (kind) {
@@ -55,6 +56,7 @@ export interface ProjectRouteDependencies {
   localPairing: LocalPairing;
   storyFlowReviewService: StoryFlowReviewService;
   guards: LoopbackRequestGuards;
+  writerControls: WriterRouteControls;
   dryRunAdapter: DryRunStructuralRendererAdapter;
   indesignAdapter: AdobeInDesignUxpRendererAdapter;
   upload: multer.Multer;
@@ -71,10 +73,12 @@ export function registerProjectRoutes(
     claimJournal,
     localPairing,
     storyFlowReviewService,
+    writerControls,
     dryRunAdapter,
     indesignAdapter,
     upload,
   } = deps;
+  const { assertWritable, wrapWriterRoute } = writerControls;
 
   // 1. GET /api/health
   app.get('/api/health', async (_req, res) => {
@@ -135,6 +139,7 @@ export function registerProjectRoutes(
       });
       return res.status(201).json({ project: created });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(400).json({ error: (err as Error).message });
     }
   });
@@ -216,6 +221,7 @@ export function registerProjectRoutes(
           },
         };
       }
+      assertWritable();
       const artifact = await artifactStore.putSource({ projectId, bytes });
       if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
@@ -229,6 +235,7 @@ export function registerProjectRoutes(
         },
       };
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       return {
         artifact: null,
@@ -262,6 +269,7 @@ export function registerProjectRoutes(
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });
@@ -269,7 +277,7 @@ export function registerProjectRoutes(
   });
 
   // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
-  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', wrapWriterRoute(async (req, res) => {
     if (!deps.guards.isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -292,6 +300,7 @@ export function registerProjectRoutes(
     if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
       return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
     }
+    assertWritable();
     const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
     if (artifactStorage.status === 'failed' || !artifact) {
       return res.status(503).json({
@@ -302,7 +311,7 @@ export function registerProjectRoutes(
       });
     }
     return res.status(200).json({ file, artifact, artifactStorage });
-  });
+  }));
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
   app.post('/api/projects/:projectId/fixtures', async (req, res) => {
@@ -382,6 +391,7 @@ export function registerProjectRoutes(
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });

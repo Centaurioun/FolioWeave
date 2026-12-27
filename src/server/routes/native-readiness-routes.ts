@@ -10,7 +10,8 @@ import type { NativeDerivativeMaterializer } from '../native-derivative-material
 import type { NativeJobStore } from '../native-job-store.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { TrustedNativeCatalog } from '../trusted-native-catalog.ts';
-import { canonicalJson, getCookie, type LoopbackRequestGuards } from './shared.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
+import { canonicalJson, getCookie, type LoopbackRequestGuards, type WriterRouteControls } from './shared.ts';
 
 export interface NativeReadinessRouteDependencies {
   repository: ProjectRepository;
@@ -20,6 +21,7 @@ export interface NativeReadinessRouteDependencies {
   materializer: NativeDerivativeMaterializer;
   dataRoot: string;
   guards: LoopbackRequestGuards;
+  writerControls: WriterRouteControls;
   readinessSnapshotLookup?: ProjectRepository['getWorkspaceSnapshot'];
   now?: () => number;
 }
@@ -28,7 +30,8 @@ export function registerNativeReadinessRoutes(
   app: express.Express,
   deps: NativeReadinessRouteDependencies
 ): void {
-  const { repository, artifactStore, jobStore, localPairing, materializer, dataRoot, guards } = deps;
+  const { repository, artifactStore, jobStore, localPairing, materializer, dataRoot, guards, writerControls } = deps;
+  const { assertWritable } = writerControls;
 
   // Synthetic readiness only. The route resolves IDs through current application state,
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
@@ -150,11 +153,13 @@ export function registerNativeReadinessRoutes(
       },
     });
     try {
+      assertWritable();
       const result = await catalog.dispatch(req.body);
       return res.status(result.status === 'existing-job' ? 200 : 201).json({ ...result,
         ...(readinessJobResult ? { job: readinessJobResult } : {}), ...(syntheticPilotEvidence ? { syntheticPilotEvidence } : {}),
         nativeInspectionAvailable: false, nativeMutationEnabled: false });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'NATIVE_READINESS_REFUSED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     }
   });

@@ -43,6 +43,7 @@ import {
   getOperationContext,
   mutatingOperationCapabilities,
   type LoopbackRequestGuards,
+  type WriterRouteControls,
 } from './shared.ts';
 
 export interface ExecutionAuthorityWiringDependencies {
@@ -53,14 +54,16 @@ export interface ExecutionAuthorityWiringDependencies {
   approvalHmacKey: string | undefined;
   executionAuthorityRoot: string;
   guards: LoopbackRequestGuards;
+  writerControls: WriterRouteControls;
   now?: () => number;
 }
 
 export function createScopeResolvers(deps: Pick<
   ExecutionAuthorityWiringDependencies,
-  'repository' | 'artifactStore' | 'issueCompositionService'
+  'repository' | 'artifactStore' | 'issueCompositionService' | 'writerControls'
 >) {
-  const { repository, artifactStore, issueCompositionService } = deps;
+  const { repository, artifactStore, issueCompositionService, writerControls } = deps;
+  const { assertWritable } = writerControls;
 
   const ensureSourceArtifactForFile = async (
     file: NonNullable<ReturnType<ProjectRepository['getFile']>>,
@@ -71,6 +74,7 @@ export function createScopeResolvers(deps: Pick<
     if (existing) return existing;
     const bytes = repository.getFileBuffer(file.fileId);
     if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
+    assertWritable();
     const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
     if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
     return created;
@@ -335,6 +339,8 @@ export function registerExecutionAuthorityWiring(
   registerExecutionAuthorityRoutes(app, {
     authenticate: (req) => deps.guards.isSameOriginLoopbackBrowserRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
+    wrapRoute: deps.writerControls.wrapWriterRoute,
+    assertWritable: deps.writerControls.assertWritable,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
     openAuthority: () => {
       const receipts = approvalHmacKey ? createCoordinatedRecoveryReceipts({

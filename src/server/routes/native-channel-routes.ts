@@ -6,13 +6,15 @@ import { UxpRuntimeVersionSchema } from '../../../packages/native-bridge/src/ind
 import type { LocalPairing } from '../local-pairing.ts';
 import { MAX_CHANNEL_REPORT_BYTES, type NativeHostChannelService } from '../native-channel-service.ts';
 import type { NativeDiscoverySessionStore } from '../native-discovery-session.ts';
-import { getCookie, type LoopbackRequestGuards } from './shared.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
+import { getCookie, type LoopbackRequestGuards, type WriterRouteControls } from './shared.ts';
 
 export interface NativeChannelAndDiscoveryRouteDependencies {
   nativeChannel: NativeHostChannelService;
   nativeDiscovery: NativeDiscoverySessionStore;
   localPairing: LocalPairing;
   guards: LoopbackRequestGuards;
+  writerControls: WriterRouteControls;
   nativeDiscoveryEnabled?: boolean;
   now?: () => number;
 }
@@ -27,10 +29,11 @@ export function registerNativeChannelAndDiscoveryRawRoutes(
   app: express.Express,
   deps: NativeChannelAndDiscoveryRouteDependencies
 ): void {
-  const { nativeChannel, nativeDiscovery, localPairing, guards } = deps;
+  const { nativeChannel, nativeDiscovery, localPairing, guards, writerControls } = deps;
+  const { assertWritable, wrapWriterRoute, runWriterOperation } = writerControls;
   const { discoveryEndpointOrigin, isStandardLoopbackApiRequest, isDiscoveryRequest, isDiscoveryStatusReadRequest } = guards;
 
-  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
+  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
@@ -39,13 +42,15 @@ export function registerNativeChannelAndDiscoveryRawRoutes(
     const bearer = authorization && /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
     const rawBody = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
     try {
+      assertWritable();
       const result = await nativeChannel.accept(bearer, rawBody);
       if (result.status === 'accepted-untrusted') return res.status(200).json({ ...result, ...disabled });
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: result.reason, ...disabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'NATIVE_CHANNEL_REPORT_REFUSED', reason: 'channel-session-unavailable', ...disabled });
     }
-  });
+  }));
 
   app.get('/api/native-discovery/operator-status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -90,22 +95,37 @@ export function registerNativeChannelAndDiscoveryRawRoutes(
       const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
       const code = typeof error === 'object' && error !== null ? (error as { type?: unknown }).type : undefined;
       const uncertain = code === 'request.aborted' || code === 'request.size.invalid';
-      void nativeDiscovery.rejectInput(bearer, uncertain, req.ip || 'loopback')
-        .finally(() => res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled }));
+      const handleReject = async () => {
+        assertWritable();
+        await nativeDiscovery.rejectInput(bearer, uncertain, req.ip || 'loopback');
+        if (!res.headersSent && !res.destroyed) {
+          res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled });
+        }
+      };
+      void runWriterOperation(handleReject).catch((rejectError: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        if (isProjectWriterAuthorityError(rejectError)) {
+          res.status(503).json({ error: rejectError.message });
+          return;
+        }
+        res.status(code === 'entity.too.large' ? 413 : 400).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: uncertain ? 'discovery-outcome-uncertain' : 'discovery-report-invalid', ...discoveryDisabled });
+      });
     });
-  }, async (req, res) => {
+  }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_HOST_ORIGIN_REQUIRED', ...discoveryDisabled });
     const bearer = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
     if (!req.is('application/json')) {
+      assertWritable();
       await nativeDiscovery.rejectInput(bearer, false, req.ip || 'loopback');
       return res.status(415).json({ error: 'NATIVE_DISCOVERY_JSON_REQUIRED', ...discoveryDisabled });
     }
     const raw = Buffer.isBuffer(req.body) ? req.body as Buffer : Buffer.alloc(0);
+    assertWritable();
     const result = await nativeDiscovery.accept(bearer, raw, req.ip || 'loopback');
     return result.status === 'accepted-untrusted' ? res.status(200).json({ ...result, transportObserved: true, hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE' })
       : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
-  });
+  }));
 }
 
 /**
@@ -115,10 +135,11 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   app: express.Express,
   deps: NativeChannelAndDiscoveryRouteDependencies
 ): void {
-  const { nativeChannel, nativeDiscovery, localPairing, guards } = deps;
+  const { nativeChannel, nativeDiscovery, localPairing, guards, writerControls } = deps;
+  const { assertWritable, wrapWriterRoute } = writerControls;
   const { isStandardLoopbackApiRequest, isDiscoveryRequest, isDiscoveryStatusReadRequest } = guards;
 
-  app.post('/api/native-discovery/activation', async (req, res) => {
+  app.post('/api/native-discovery/activation', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY !== '1' && deps.nativeDiscoveryEnabled !== true) return res.status(403).json({ error: 'NATIVE_DISCOVERY_DISABLED', ...discoveryDisabled });
@@ -137,27 +158,31 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
       return res.status(400).json({ error: 'NATIVE_DISCOVERY_VERSION_FORMAT_INVALID', ...discoveryDisabled });
     }
     try {
+      assertWritable();
       const ticket = await nativeDiscovery.activate(req.body.expectedHostVersion, req.body.expectedUxpVersion);
       return res.status(201).json({ ticket, classification: 'uxp-transport-discovery-untrusted-v1', transportStatus: 'not-observed',
         hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       const safeReasons = new Set(['discovery-disabled-or-journal-unavailable', 'discovery-activation-rate-limited', 'discovery-journal-write-failed', 'discovery-capacity-reached', 'discovery-session-unresolved', 'discovery-journal-unavailable', 'discovery-activation-lock-unavailable']);
       const reason = error instanceof Error && safeReasons.has(error.message) ? error.message : 'discovery-activation-failed';
       return res.status(409).json({ error: 'NATIVE_DISCOVERY_ACTIVATION_REFUSED', reason, ...discoveryDisabled });
     }
-  });
+  }));
 
-  app.post('/api/native-discovery/sessions/:sessionId/revoke', async (req, res) => {
+  app.post('/api/native-discovery/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
     try {
+      assertWritable();
       const revoked = await nativeDiscovery.revoke(req.params.sessionId);
       return revoked ? res.json({ revoked: true, ...discoveryDisabled }) : res.status(409).json({ error: 'NATIVE_DISCOVERY_SESSION_NOT_REVOCABLE', ...discoveryDisabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(503).json({ error: 'NATIVE_DISCOVERY_REVOCATION_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...discoveryDisabled });
     }
-  });
+  }));
 
   app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -174,7 +199,7 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
   });
 
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
-  app.post('/api/native-channel/pilot-activation', (req, res) => {
+  app.post('/api/native-channel/pilot-activation', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -191,18 +216,25 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
     if (!attempt || now - attempt.startedAt >= 60_000) channelIssueAttempts.set(identity.actorId, { startedAt: now, count: 1 });
     else if (attempt.count >= 5) return res.status(429).json({ error: 'CHANNEL_PAIRING_RATE_LIMITED', ...disabled });
     else attempt.count += 1;
-    void nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion).then((ticket) => res.status(201).json({
-      ticket,
-      classification: 'owner-issued-one-read-only-pilot-activation',
-      identityClaim: 'configured-local-secret-possession-only',
-      activationScopeDigest: ticket.activationScopeDigest,
-      nativeInspectionAvailable: false,
-      nativeMutationEnabled: false,
-      nativeProofAllowed: false,
-    })).catch(() => res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled }));
-  });
+    try {
+      assertWritable();
+      const ticket = await nativeChannel.issue(req.body.jobId, req.body.expectedHostVersion, req.body.expectedUxpVersion);
+      return res.status(201).json({
+        ticket,
+        classification: 'owner-issued-one-read-only-pilot-activation',
+        identityClaim: 'configured-local-secret-possession-only',
+        activationScopeDigest: ticket.activationScopeDigest,
+        nativeInspectionAvailable: false,
+        nativeMutationEnabled: false,
+        nativeProofAllowed: false,
+      });
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
+      return res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled });
+    }
+  }));
 
-  app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
+  app.post('/api/native-channel/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -210,12 +242,14 @@ export function registerNativeChannelAndDiscoveryJsonRoutes(
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...disabled });
     const jobId = req.body?.jobId;
     try {
+      assertWritable();
       const revoked = await nativeChannel.revoke(jobId, req.params.sessionId);
       return revoked ? res.json({ revoked: true, ...disabled }) : res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'CHANNEL_SESSION_NOT_REVOCABLE', ...disabled });
     }
-  });
+  }));
 
   app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');

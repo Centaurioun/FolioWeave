@@ -18,7 +18,7 @@ import { LocalApprovalStore } from './src/server/approval-store.ts';
 import { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -58,6 +58,7 @@ import {
   createLoopbackRequestGuards,
   createReadOnlyApiGuardMiddleware,
   getCookie,
+  installWriterRouteLifecycle,
   isBearerNativeCallbackRoute,
   isBrowserNavigableDownloadRoute,
 } from './src/server/routes/shared.ts';
@@ -298,18 +299,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = guards.resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
-  if (!readOnly) {
-    app.use((req, res, next) => {
-      void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
-        res.once('finish', resolve);
-        res.once('close', resolve);
-        next();
-      })).catch((error: unknown) => {
-        if (res.headersSent || res.destroyed) return;
-        res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
-      });
-    });
-  }
+  const writerControls = installWriterRouteLifecycle(app, repository, readOnly);
   app.use((req, res, next) => {
     const normalizedPath = req.path.toLowerCase();
     if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
@@ -340,6 +330,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     nativeDiscovery,
     localPairing,
     guards,
+    writerControls,
     nativeDiscoveryEnabled: options.nativeDiscoveryEnabled,
     now: options.now,
   };
@@ -358,6 +349,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     materializer,
     dataRoot,
     guards,
+    writerControls,
     readinessSnapshotLookup: options.readinessSnapshotLookup,
     now: options.now,
   });
@@ -369,6 +361,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     localPairing,
     storyFlowReviewService,
     guards,
+    writerControls,
     dryRunAdapter,
     indesignAdapter,
     upload,
@@ -382,6 +375,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     jobStore,
     issueCompositionService,
+    writerControls,
     inspectIdmlForPreview: options.inspectIdmlForPreview,
   });
   registerLocalIdentityAndAiRoutes(app, {
@@ -400,6 +394,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     approvalHmacKey,
     executionAuthorityRoot,
     guards,
+    writerControls,
     now: options.now,
   });
   registerOperationRoutes(app, {
@@ -412,19 +407,25 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     approvalHmacKey,
     resolvers,
     guards,
+    writerControls,
     now: options.now,
   });
   registerRenderJobRoutes(app, {
     repository,
     artifactStore,
     jobStore,
+    writerControls,
     dryRunAdapter,
     indesignAdapter,
   });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (res.headersSent) return;
     res.setHeader('Cache-Control', 'no-store');
+    if (isProjectWriterAuthorityError(error)) {
+      return res.status(503).json({ error: error.message });
+    }
     const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
     return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
   });

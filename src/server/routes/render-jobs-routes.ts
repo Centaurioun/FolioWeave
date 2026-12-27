@@ -7,12 +7,14 @@ import type {
 import type { LocalArtifactStore } from '../artifact-store.ts';
 import { IdempotencyConflictError, type NativeJobStore } from '../native-job-store.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { canonicalJson } from './shared.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
+import { canonicalJson, type WriterRouteControls } from './shared.ts';
 
 export interface RenderJobRouteDependencies {
   repository: ProjectRepository;
   artifactStore: LocalArtifactStore;
   jobStore: NativeJobStore;
+  writerControls: WriterRouteControls;
   dryRunAdapter: DryRunStructuralRendererAdapter;
   indesignAdapter: AdobeInDesignUxpRendererAdapter;
 }
@@ -21,7 +23,8 @@ export function registerRenderJobRoutes(
   app: express.Express,
   deps: RenderJobRouteDependencies
 ): void {
-  const { repository, artifactStore, jobStore, dryRunAdapter, indesignAdapter } = deps;
+  const { repository, artifactStore, jobStore, writerControls, dryRunAdapter, indesignAdapter } = deps;
+  const { assertWritable, wrapWriterRoute } = writerControls;
 
   // Read-only, project-scoped projection for durable job history. Keep host/worker
   // lifecycle material private to the local job journal.
@@ -48,7 +51,7 @@ export function registerRenderJobRoutes(
   });
 
   // 15. POST /api/render-jobs
-  app.post('/api/render-jobs', async (req, res) => {
+  app.post('/api/render-jobs', wrapWriterRoute(async (req, res) => {
     try {
       const { adapterId, projectId, issuePlanId, sourceFileId, idempotencyKey } = req.body ?? {};
       const adapter =
@@ -82,7 +85,10 @@ export function registerRenderJobRoutes(
       let sourceArtifact = (await artifactStore.list()).find((item) =>
         item.kind === 'source' && item.projectId === projectId && item.sha256 === sourceFile.sha256
       );
-      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      if (!sourceArtifact) {
+        assertWritable();
+        sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      }
       if (sourceArtifact.sha256 !== sourceFile.sha256 || sourceArtifact.sizeBytes !== sourceFile.sizeBytes) {
         return res.status(409).json({ error: 'SOURCE_ARTIFACT_IDENTITY_MISMATCH', nativeMutationEnabled: false });
       }
@@ -123,6 +129,7 @@ export function registerRenderJobRoutes(
         });
       }
 
+      assertWritable();
       let job = await jobStore.create({
         projectId,
         idempotencyKey,
@@ -180,10 +187,11 @@ export function registerRenderJobRoutes(
         nativeMutationEnabled: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT', nativeMutationEnabled: false });
       }
       return res.status(400).json({ error: (err as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 }

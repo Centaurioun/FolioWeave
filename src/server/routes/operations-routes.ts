@@ -30,12 +30,14 @@ import type { LocalPairing } from '../local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from '../native-job-store.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { strictJsonPreflightMiddleware } from '../strict-json-preflight.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import type { ScopeResolvers } from './execution-authority-wiring.ts';
 import {
   getCookie,
   getOperationContext,
   isMutatingOperation,
   type LoopbackRequestGuards,
+  type WriterRouteControls,
 } from './shared.ts';
 
 export interface OperationRouteDependencies {
@@ -48,6 +50,7 @@ export interface OperationRouteDependencies {
   approvalHmacKey: string | undefined;
   resolvers: ScopeResolvers;
   guards: LoopbackRequestGuards;
+  writerControls: WriterRouteControls;
   now?: () => number;
 }
 
@@ -64,10 +67,12 @@ export function registerOperationRoutes(
     localPairing,
     approvalHmacKey,
     resolvers,
+    writerControls,
   } = deps;
+  const { assertWritable, wrapWriterRoute } = writerControls;
   const { ensureSourceArtifactForFile, resolveNativePublishingScope, buildApprovalScope } = resolvers;
 
-  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
+  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
@@ -141,6 +146,7 @@ export function registerOperationRoutes(
         return res.status(400).json({ error: 'APPROVAL_TTL_OUT_OF_RANGE' });
       }
       canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
+      assertWritable();
       const approval = await approvalStore.create(
         scope,
         identity.actorId,
@@ -156,14 +162,15 @@ export function registerOperationRoutes(
         nativeMutationEnabled: false,
       });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       if (error instanceof CanonicalizationError) {
         return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled: false });
       }
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
-  app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
+  app.post('/api/operations/approvals/:approvalId/revoke', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
@@ -171,12 +178,14 @@ export function registerOperationRoutes(
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
     try {
+      assertWritable();
       const revoked = await approvalStore.revoke(req.params.approvalId, identity.actorId);
       return res.json({ approval: revoked, nativeMutationEnabled: false });
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
     }
-  });
+  }));
 
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
   app.post('/api/operations/validate', async (req, res) => {
@@ -262,7 +271,7 @@ export function registerOperationRoutes(
 
   // Atomic single-use approval consumption + durable queued job admission (Option B).
   // Preserves nativeMutationEnabled: false and never dispatches to live InDesign.
-  app.post('/api/operations/admit', async (req, res) => {
+  app.post('/api/operations/admit', wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
     if (!deps.guards.isSameOriginLoopbackBrowserRequest(req)) {
@@ -339,6 +348,7 @@ export function registerOperationRoutes(
         }
       }
 
+      assertWritable();
       const result = await admitApprovedNativeOperation({
         claimJournal,
         approvalStore,
@@ -519,6 +529,7 @@ export function registerOperationRoutes(
         ...disabled,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({
           error: 'ERR_IDEMPOTENCY_CONFLICT',
@@ -542,5 +553,5 @@ export function registerOperationRoutes(
         ...disabled,
       });
     }
-  });
+  }));
 }

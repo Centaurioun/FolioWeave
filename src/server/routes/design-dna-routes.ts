@@ -1,6 +1,7 @@
 import type express from 'express';
 import { z } from 'zod';
 import type { ProjectRepository } from '../repository.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import type { LoopbackRequestGuards } from './shared.ts';
 
 const DesignDnaExtractRequestSchema = z.object({
@@ -89,6 +90,7 @@ export function registerDesignDnaRoutes(
       const result = repository.extractDesignDna(req.params.projectId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
       return res.status(status).json({ error: message });
@@ -110,6 +112,7 @@ export function registerDesignDnaRoutes(
       const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -144,6 +147,7 @@ export function registerDesignDnaRoutes(
       );
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -174,6 +178,7 @@ export function registerDesignDnaRoutes(
       const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
       return res.status(201).json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({

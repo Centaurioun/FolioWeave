@@ -3,10 +3,73 @@ import type express from 'express';
 import type { EditOperation } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from '../request-origin.ts';
+import {
+  assertProjectRepositoryWritable,
+  isProjectWriterAuthorityError,
+  withProjectWriterOperation,
+} from '../writer-authority.ts';
 
 export const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
 
 const LOCAL_SERVER_HOST = '127.0.0.1' as const;
+
+export interface WriterRouteControls {
+  assertWritable: () => void;
+  wrapWriterRoute: (handler: express.RequestHandler) => express.RequestHandler;
+  runWriterOperation: <T>(operation: () => Promise<T>) => Promise<T>;
+}
+
+export function installWriterRouteLifecycle(
+  app: express.Express,
+  repository: ProjectRepository,
+  readOnly: boolean,
+): WriterRouteControls {
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+  const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
+  const wrapWriterRoute = (handler: express.RequestHandler): express.RequestHandler => {
+    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
+    const wrapped: express.RequestHandler = (req, res, next) => {
+      void withProjectWriterOperation(repository, async () => {
+        await handler(req, res, next);
+      }).catch((error: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        if (isProjectWriterAuthorityError(error)) {
+          res.status(503).json({ error: error.message });
+          return;
+        }
+        next(error);
+      });
+    };
+    wrappedWriterHandlers.add(wrapped);
+    return wrapped;
+  };
+  if (!readOnly) {
+    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
+    for (const method of routeMethods) {
+      const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
+      (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+        if (method === 'get' && args.length === 1) {
+          return original(...args);
+        }
+        if (args.length >= 2) {
+          const lastIndex = args.length - 1;
+          const last = args[lastIndex];
+          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
+            const wrappedArgs = [...args];
+            wrappedArgs[lastIndex] = wrapWriterRoute(last as express.RequestHandler);
+            return original(...wrappedArgs);
+          }
+        }
+        return original(...args);
+      };
+    }
+  }
+  const runWriterOperation = <T>(operation: () => Promise<T>): Promise<T> =>
+    readOnly ? operation() : withProjectWriterOperation(repository, operation);
+  return { assertWritable, wrapWriterRoute, runWriterOperation };
+}
 
 export interface LoopbackRequestGuards {
   discoveryEndpointOrigin: string;
