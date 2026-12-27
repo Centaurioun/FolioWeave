@@ -27,6 +27,7 @@ import {
   parseAffineTransform,
   translation,
 } from '../geometry.ts';
+import { buildRemappedOverflowFrameSpecs } from './overflow-id-remap.ts';
 
 /**
  * Deterministic multi-frame / multi-page IDML thread composer (Phase A, Ruling 09).
@@ -1287,25 +1288,6 @@ export interface ComposeMultiFrameFromOverflowLayoutResult extends ComposeMultiF
   remappedIds: Record<string, string>;
 }
 
-function allocateScopedRemapId(
-  originalId: string,
-  storyId: string,
-  allocated: Set<string>
-): string {
-  const baseCandidate = `${originalId}__${storyId}`;
-  if (!allocated.has(baseCandidate)) {
-    allocated.add(baseCandidate);
-    return baseCandidate;
-  }
-  let suffix = 2;
-  while (allocated.has(`${baseCandidate}__${suffix}`)) {
-    suffix += 1;
-  }
-  const candidate = `${baseCandidate}__${suffix}`;
-  allocated.add(candidate);
-  return candidate;
-}
-
 /**
  * Deterministically reconstruct ordered editorial blocks from `frameAssignments`
  * without trimming, whitespace collapsing, or Unicode NFC/NFD normalization.
@@ -1614,139 +1596,15 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
   }
 
   assertSafeId(layout.storyId, 'Story');
-
-  // Inspect existing archive IDs before building MultiFrameSlotSpec[] so colliding
-  // generated IDs can be deterministically remapped scoped to layout.storyId.
   const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBuffer, {
     fileId: 'multiframe-overflow-source',
     fileName: 'source.idml',
   });
-  const sourceReport = sourceSession.report;
-  const existingFrameIds = new Set(sourceReport.textFrames.map((f) => f.frameId));
-  const existingSpreadIds = new Set(sourceReport.spreads.map((s) => s.spreadId));
-  const existingPageIds = new Set(
-    sourceReport.spreads.flatMap((s) => s.pages.map((p) => p.pageId))
+  const { frameSpecs, remappedIds } = buildRemappedOverflowFrameSpecs(
+    sourceSession.report,
+    layout,
+    options.targetFrameSpecs
   );
-
-  const allocatedFrameIds = new Set<string>([
-    ...existingFrameIds,
-    ...layout.frameAssignments.map((a) => a.frameId),
-  ]);
-  const allocatedPageIds = new Set<string>([
-    ...existingPageIds,
-    ...layout.frameAssignments.map((a) => a.pageId),
-  ]);
-  const allocatedSpreadIds = new Set<string>([
-    ...existingSpreadIds,
-    ...layout.frameAssignments.map((a) => a.spreadId),
-  ]);
-
-  const generatedPagesById = new Map(layout.generatedPages.map((p) => [p.pageId, p]));
-  const generatedSpreadIds = new Set(layout.generatedPages.map((p) => p.spreadId));
-  const frameIdRemap = new Map<string, string>();
-  const pageIdRemap = new Map<string, string>();
-  const spreadIdRemap = new Map<string, string>();
-
-  const frameSpecs: MultiFrameSlotSpec[] = layout.frameAssignments.map((assignment, idx) => {
-    const geomBounds: GeometricBoundsTuple | undefined = assignment.boundsPt
-      ? [
-          assignment.boundsPt.top,
-          assignment.boundsPt.left,
-          assignment.boundsPt.bottom,
-          assignment.boundsPt.right,
-        ]
-      : undefined;
-
-    if (assignment.isGenerated && !geomBounds) {
-      throw new Error(
-        `OVERFLOW_BINDING_INVALID: Generated frame "${assignment.frameId}" is missing boundsPt.`
-      );
-    }
-
-    const genPage = generatedPagesById.get(assignment.pageId);
-    const pageBounds: GeometricBoundsTuple | undefined = genPage
-      ? [0, 0, genPage.heightPt, genPage.widthPt]
-      : undefined;
-
-    if (options.targetFrameSpecs !== undefined) {
-      if (options.targetFrameSpecs.length !== layout.frameAssignments.length) {
-        throw new Error(
-          `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs length (${options.targetFrameSpecs.length}) conflicts with solver frameAssignments (${layout.frameAssignments.length}).`
-        );
-      }
-      const callerSpec = options.targetFrameSpecs[idx]!;
-      if (
-        callerSpec.frameId !== assignment.frameId ||
-        callerSpec.pageId !== assignment.pageId ||
-        callerSpec.spreadId !== assignment.spreadId
-      ) {
-        throw new Error(
-          `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs[${idx}] (${callerSpec.frameId}/${callerSpec.spreadId}/${callerSpec.pageId}) conflicts with solver assignment (${assignment.frameId}/${assignment.spreadId}/${assignment.pageId}).`
-        );
-      }
-      if (geomBounds && callerSpec.geometricBounds) {
-        const same = geomBounds.every((v, i) => v === callerSpec.geometricBounds![i]);
-        if (!same) {
-          throw new Error(
-            `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs[${idx}].geometricBounds [${callerSpec.geometricBounds.join(', ')}] conflicts with solver boundsPt [${geomBounds.join(', ')}].`
-          );
-        }
-      }
-    }
-
-    // Never remap non-generated existing IDs; only remap colliding generated IDs.
-    let resolvedFrameId = assignment.frameId;
-    let resolvedPageId = assignment.pageId;
-    let resolvedSpreadId = assignment.spreadId;
-
-    if (assignment.isGenerated) {
-      if (existingFrameIds.has(assignment.frameId)) {
-        let mapped = frameIdRemap.get(assignment.frameId);
-        if (!mapped) {
-          mapped = allocateScopedRemapId(assignment.frameId, layout.storyId, allocatedFrameIds);
-          frameIdRemap.set(assignment.frameId, mapped);
-        }
-        resolvedFrameId = mapped;
-      }
-
-      if (generatedPagesById.has(assignment.pageId) && existingPageIds.has(assignment.pageId)) {
-        let mapped = pageIdRemap.get(assignment.pageId);
-        if (!mapped) {
-          mapped = allocateScopedRemapId(assignment.pageId, layout.storyId, allocatedPageIds);
-          pageIdRemap.set(assignment.pageId, mapped);
-        }
-        resolvedPageId = mapped;
-      }
-
-      if (generatedSpreadIds.has(assignment.spreadId) && existingSpreadIds.has(assignment.spreadId)) {
-        let mapped = spreadIdRemap.get(assignment.spreadId);
-        if (!mapped) {
-          mapped = allocateScopedRemapId(assignment.spreadId, layout.storyId, allocatedSpreadIds);
-          spreadIdRemap.set(assignment.spreadId, mapped);
-        }
-        resolvedSpreadId = mapped;
-      }
-    }
-
-    return {
-      frameId: resolvedFrameId,
-      spreadId: resolvedSpreadId,
-      pageId: resolvedPageId,
-      pageName: String(assignment.pageIndex + 1),
-      ...(geomBounds ? { geometricBounds: geomBounds } : {}),
-      ...(pageBounds ? { pageBounds } : {}),
-      itemTransform: '1 0 0 1 0 0',
-      columnCount: assignment.capacity.columnCount,
-      name: assignment.isGenerated ? `FW Continuation Frame ${idx + 1}` : assignment.frameId,
-    };
-  });
-
-  const remappedEntries: Array<[string, string]> = [
-    ...frameIdRemap.entries(),
-    ...pageIdRemap.entries(),
-    ...spreadIdRemap.entries(),
-  ].sort(([a], [b]) => a.localeCompare(b, 'en'));
-  const remappedIds: Record<string, string> = Object.fromEntries(remappedEntries);
 
   // Resolve exact paragraphs and verify zero text drift if caller supplied explicit paragraphs.
   let paragraphs: ComposeIdmlParagraph[];
