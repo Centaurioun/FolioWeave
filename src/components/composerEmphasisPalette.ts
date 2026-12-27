@@ -55,6 +55,18 @@ export interface IssueEmphasisPaletteState {
   characterStyles: Record<string, string | null>;
 }
 
+/**
+ * Identifies the transient Composer mapping context so palette defaults cannot
+ * leak between projects, issue plans, or source IDML files.
+ */
+export function buildComposerMappingContextKey(
+  projectId: string,
+  planId: string,
+  sourceIdmlFileId: string
+): string {
+  return JSON.stringify([projectId, planId, sourceIdmlFileId]);
+}
+
 export interface ArticleEmphasisOverrideState {
   direct: Partial<Record<BlockDirectEmphasisKey, string | null>>;
   characterStyles: Record<string, string | null>;

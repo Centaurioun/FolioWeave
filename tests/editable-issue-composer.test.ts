@@ -49,10 +49,20 @@ import {
   compileArticleForComposition,
   validateAndResolveCompiledArticle,
 } from '../src/server/compiled-manuscript-composition.ts';
+import { buildComposerMappingContextKey } from '../src/components/composerEmphasisPalette.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
 const SHA_IDML = 'c'.repeat(64);
+
+test('Composer mapping context is isolated by project, issue plan, and source IDML', () => {
+  const context = buildComposerMappingContextKey('project-a', 'plan-a', 'source-a');
+
+  assert.equal(context, buildComposerMappingContextKey('project-a', 'plan-a', 'source-a'));
+  assert.notEqual(context, buildComposerMappingContextKey('project-a', 'plan-b', 'source-a'));
+  assert.notEqual(context, buildComposerMappingContextKey('project-b', 'plan-a', 'source-a'));
+  assert.notEqual(context, buildComposerMappingContextKey('project-a', 'plan-a', 'source-b'));
+});
 
 function makeBlock(
   index: number,

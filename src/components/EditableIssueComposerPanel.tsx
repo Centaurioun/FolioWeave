@@ -27,6 +27,7 @@ import {
   ComposerEffectiveEmphasisSummary,
   ComposerEmphasisPaletteSection,
 } from './ComposerEmphasisControls.tsx';
+import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
 import {
   type BlockDirectEmphasisKey,
   blockIsBlocked,
@@ -196,11 +197,13 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
-  const previousContextKeyRef = useRef(`${projectId}::${sourceIdmlFileId}`);
+  const previousContextKeyRef = useRef(
+    buildComposerMappingContextKey(projectId, plan.planId, sourceIdmlFileId)
+  );
 
   // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
   useEffect(() => {
-    const nextContextKey = `${projectId}::${sourceIdmlFileId}`;
+    const nextContextKey = buildComposerMappingContextKey(projectId, plan.planId, sourceIdmlFileId);
     if (previousContextKeyRef.current === nextContextKey) return;
     previousContextKeyRef.current = nextContextKey;
 
