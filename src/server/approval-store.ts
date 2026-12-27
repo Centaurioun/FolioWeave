@@ -221,6 +221,7 @@ export class LocalApprovalStore {
   private readonly afterRenameHook?: AfterRenameHook;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
+  private readonly assertWritableGuard?: () => void;
 
   constructor(
     private readonly storagePath: string,
@@ -230,6 +231,7 @@ export class LocalApprovalStore {
       afterRenameHook?: AfterRenameHook;
       lockPath?: string;
       lockTimeoutMs?: number;
+      assertWritable?: () => void;
     } = {}
   ) {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
@@ -238,6 +240,7 @@ export class LocalApprovalStore {
     this.afterRenameHook = options.afterRenameHook;
     this.lockPath = options.lockPath ? path.resolve(options.lockPath) : `${this.storagePath}.writer-lock`;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
+    this.assertWritableGuard = options.assertWritable;
   }
 
   getStoragePath(): string {
@@ -269,6 +272,7 @@ export class LocalApprovalStore {
 
   async create(scopeInput: ApprovalScope, actorId: string, expiresAt: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
+      this.assertWritableGuard?.();
       return this.withWriterLock(async () => {
         const scope = validateScope(scopeInput);
         requireNonEmpty(actorId, 'actor_id');
@@ -299,6 +303,7 @@ export class LocalApprovalStore {
 
   async revoke(approvalId: string, actorId: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
+      this.assertWritableGuard?.();
       return this.withWriterLock(async () => {
         requireNonEmpty(actorId, 'actor_id');
         const record = this.findRecord(approvalId);
@@ -355,6 +360,7 @@ export class LocalApprovalStore {
 
   async consume(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
+      this.assertWritableGuard?.();
       return this.withWriterLock(async () => {
         const scope = validateScope(expectedScope);
         requireNonEmpty(actorId, 'actor_id');
@@ -485,6 +491,7 @@ export class LocalApprovalStore {
   }
 
   private async commitSnapshot(nextRecords: ApprovalRecord[]): Promise<void> {
+    this.assertWritableGuard?.();
     try {
       await this.persist(nextRecords);
       this.records = nextRecords.map(cloneRecord);
@@ -535,6 +542,7 @@ export class LocalApprovalStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
+      this.assertWritableGuard?.();
       await rename(temporaryPath, this.storagePath);
       renamed = true;
       await this.afterRenameHook?.();

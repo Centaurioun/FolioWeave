@@ -129,6 +129,7 @@ export interface ApprovalClaimJournalOptions {
   lockTimeoutMs?: number;
   approvalStorePath?: string;
   fault?: (point: string) => void | Promise<void>;
+  assertWritable?: () => void;
 }
 
 export type AdmissionFaultPoint =
@@ -294,6 +295,7 @@ export class ApprovalClaimJournal {
   private readonly lockTimeoutMs: number;
   private readonly approvalStorePath?: string;
   private readonly fault?: (point: string) => void | Promise<void>;
+  private readonly assertWritableGuard?: () => void;
   private readonly claims = new Map<string, ApprovalClaimRecord>();
   private readonly claimByIdempotency = new Map<string, string>();
   private readonly consumedApprovalToClaim = new Map<string, string>();
@@ -314,6 +316,7 @@ export class ApprovalClaimJournal {
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
     this.approvalStorePath = options.approvalStorePath ? path.resolve(options.approvalStorePath) : undefined;
     this.fault = options.fault;
+    this.assertWritableGuard = options.assertWritable;
   }
 
   getRoot(): string {
@@ -359,6 +362,7 @@ export class ApprovalClaimJournal {
     const completeBytes = bytes.subarray(0, completeLength);
     const tailBytes = bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
+      this.assertWritableGuard?.();
       this.diagnostics.push(
         'Final unterminated approval claim journal bytes were quarantined in a private recovery sidecar.',
       );
@@ -1031,6 +1035,9 @@ export class ApprovalClaimJournal {
           await params.approvalStore.consume(params.approvalId, expectedScope, params.actorId);
         } catch (error) {
           const message = error instanceof Error ? error.message : 'APPROVAL_CONSUME_FAILED';
+          if (message.startsWith('PROJECT_WRITER_AUTHORITY_') || message.startsWith('PROJECT_WRITER_OPERATION_')) {
+            throw error;
+          }
           await this.appendEventLocked({
             ...claimIdentity,
             state: 'rejected_before_consume',
@@ -1119,6 +1126,7 @@ export class ApprovalClaimJournal {
   private async appendEventLocked(
     input: Omit<ApprovalClaimEvent, 'schemaVersion' | 'sequence' | 'eventId' | 'occurredAt' | 'previousDigest' | 'digest'>,
   ): Promise<ApprovalClaimRecord> {
+    this.assertWritable();
     const sequence = this.sequence + 1;
     const base = {
       schemaVersion: 1 as const,
@@ -1447,6 +1455,7 @@ export class ApprovalClaimJournal {
         'CLAIM_JOURNAL_POISONED',
       );
     }
+    this.assertWritableGuard?.();
   }
 
   private corrupt(message: string): ApprovalAdmissionError {

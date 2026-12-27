@@ -391,11 +391,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const assertWritable = !readOnly ? () => assertProjectRepositoryWritable(repository) : undefined;
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(assertWritable ? { assertWritable } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(assertWritable ? { assertWritable } : {}),
   });
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
@@ -405,10 +408,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   }
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
+    ...(assertWritable ? { assertWritable } : {}),
   });
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
     ...(options.now ? { now: options.now } : {}),
     approvalStorePath: approvalStore.getStoragePath(),
+    ...(assertWritable ? { assertWritable } : {}),
   });
   if (!readOnly) {
     await approvalStore.load();
@@ -578,16 +583,80 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
   if (!readOnly) {
+    const WRITER_SCOPE_TRACK_KEY = Symbol('folioweaveWriterScopeTrack');
+    type WriterScopeTracker = (promise: Promise<unknown>) => void;
     app.use((req, res, next) => {
       void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
-        res.once('finish', resolve);
-        res.once('close', resolve);
+        let responseDone = false;
+        let pendingHandlers = 0;
+        let settled = false;
+        const maybeResolve = () => {
+          if (settled || !responseDone || pendingHandlers > 0) return;
+          settled = true;
+          resolve();
+        };
+        const onResponseDone = () => {
+          if (responseDone) return;
+          responseDone = true;
+          maybeResolve();
+        };
+        const trackHandler: WriterScopeTracker = (promise) => {
+          if (settled) return;
+          pendingHandlers += 1;
+          const done = () => {
+            pendingHandlers -= 1;
+            maybeResolve();
+          };
+          promise.then(done, done);
+        };
+        (res.locals as Record<symbol, unknown>)[WRITER_SCOPE_TRACK_KEY] = trackHandler;
+        res.once('finish', onResponseDone);
+        res.once('close', onResponseDone);
         next();
       })).catch((error: unknown) => {
         if (res.headersSent || res.destroyed) return;
         res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
       });
     });
+    const wrapHandler = <T>(handler: T): T => {
+      if (typeof handler !== 'function') return handler;
+      if (handler.length === 4) {
+        return (function wrappedErrorHandler(
+          err: unknown,
+          req: express.Request,
+          res: express.Response,
+          next: express.NextFunction,
+        ) {
+          const result = (handler as express.ErrorRequestHandler)(err, req, res, next) as unknown;
+          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+            const track = (res.locals as Record<symbol, unknown>)[WRITER_SCOPE_TRACK_KEY] as WriterScopeTracker | undefined;
+            track?.(Promise.resolve(result));
+          }
+          return result;
+        }) as unknown as T;
+      }
+      return (function wrappedRouteHandler(
+        req: express.Request,
+        res: express.Response,
+        next: express.NextFunction,
+      ) {
+        const result = (handler as express.RequestHandler)(req, res, next) as unknown;
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          const track = (res.locals as Record<symbol, unknown>)[WRITER_SCOPE_TRACK_KEY] as WriterScopeTracker | undefined;
+          track?.(Promise.resolve(result));
+        }
+        return result;
+      }) as unknown as T;
+    };
+    const wrapArg = (arg: unknown): unknown => (Array.isArray(arg) ? arg.map(wrapArg) : wrapHandler(arg));
+    for (const method of ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const) {
+      const original = app[method].bind(app) as (...args: unknown[]) => unknown;
+      (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (...args: unknown[]) => {
+        if (method === 'get' && args.length === 1) return original(...args);
+        const [routePath, ...handlers] = args;
+        return original(routePath, ...handlers.map(wrapArg));
+      };
+    }
   }
   app.use((req, res, next) => {
     const normalizedPath = req.path.toLowerCase();
@@ -2133,8 +2202,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
+        ...(assertWritable ? { assertWritable } : {}),
       });
     },
+    ...(!readOnly ? {
+      runWithWriterScope: <T>(operation: () => Promise<T>) => withProjectWriterOperation(repository, operation),
+    } : {}),
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.

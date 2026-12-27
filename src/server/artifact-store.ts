@@ -16,6 +16,7 @@ export interface LocalArtifactStoreOptions {
   fault?: (point: string) => void | Promise<void>;
   /** Missing, failed, or nonterminal lookups never authorize derivative deletion. */
   jobStateLookup?: (jobId: string) => Promise<NativeJobState | null>;
+  assertWritable?: () => void;
 }
 
 /**
@@ -30,6 +31,7 @@ export class LocalArtifactStore {
   private readonly now: () => number;
   private readonly fault: (point: string) => void | Promise<void>;
   private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
+  private readonly assertWritableGuard?: () => void;
   private artifacts = new Map<string, NativeArtifactMetadata>();
   private loaded = false;
   private poisoned = false;
@@ -41,6 +43,7 @@ export class LocalArtifactStore {
     this.now = options.now ?? Date.now;
     this.fault = options.fault ?? (() => undefined);
     this.jobStateLookup = options.jobStateLookup;
+    this.assertWritableGuard = options.assertWritable;
   }
 
   async load(): Promise<void> {
@@ -191,6 +194,7 @@ export class LocalArtifactStore {
           const stat = await lstat(path);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
           await this.fault('artifact-cleanup-unlink');
+          this.assertWritableGuard?.();
           await unlink(path);
           removed.push(item.artifactId);
           completed.add(item.artifactId);
@@ -236,6 +240,7 @@ export class LocalArtifactStore {
       throw error;
     }
     try {
+      this.assertWritableGuard?.();
       await link(tempPath, finalPath); // Atomic no-replace publication on the same filesystem.
       await unlink(tempPath);
       await this.syncDirectory(folder);
@@ -276,6 +281,7 @@ export class LocalArtifactStore {
   }
 
   private async persistManifest(entries: Map<string, NativeArtifactMetadata>): Promise<void> {
+    this.assertWritableGuard?.();
     const path = join(this.root, MANIFEST);
     const temp = join(this.root, `.manifest-${randomUUID()}.tmp`);
     const content = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: [...entries.values()] }));
@@ -290,6 +296,7 @@ export class LocalArtifactStore {
         await this.fault('manifest-sync');
       } finally { await file.close(); }
       await this.fault('manifest-before-rename');
+      this.assertWritableGuard?.();
       await rename(temp, path);
       renamed = true;
       await this.fault('manifest-after-rename');
@@ -364,6 +371,7 @@ export class LocalArtifactStore {
   private requireWritable(): void {
     this.requireLoaded();
     if (this.poisoned) throw new Error('Artifact store writer is poisoned after an uncertain manifest commit; restart and reconcile before writing');
+    this.assertWritableGuard?.();
   }
 
   private async serialize<T>(operation: () => Promise<T>): Promise<T> {

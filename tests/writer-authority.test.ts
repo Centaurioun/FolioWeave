@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAppServer } from '../server.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from '../src/server/graceful-shutdown.ts';
+import { LocalApprovalStore } from '../src/server/approval-store.ts';
+import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { acquireProjectWriterLease, bindProjectRepository, withProjectWriterOperation } from '../src/server/writer-authority.ts';
+import {
+  acquireProjectWriterLease,
+  assertProjectRepositoryWritable,
+  bindProjectRepository,
+  withProjectWriterOperation,
+} from '../src/server/writer-authority.ts';
 
 test('ProjectRepository refuses unleased initialization and mutation before filesystem changes', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-unleased-'));
@@ -545,4 +553,372 @@ test('read-only app rejects every mounted mutating route before persistence', as
     assert.equal(typeof (await response.json() as { error: string }).error, 'string', `${method} ${route}`);
   }
   assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('client disconnect during async approval write keeps writer lock held until handler settles', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-disconnect-approval-'));
+  await chmod(root, 0o700);
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  let persistEntered!: () => void;
+  let continuePersist!: () => void;
+  let handlerSettled!: () => void;
+  let responseClosed!: () => void;
+  const entered = new Promise<void>((resolve) => { persistEntered = resolve; });
+  const persistGate = new Promise<void>((resolve) => { continuePersist = resolve; });
+  const settled = new Promise<void>((resolve) => { handlerSettled = resolve; });
+  const closed = new Promise<void>((resolve) => { responseClosed = resolve; });
+
+  const approvalStore = new LocalApprovalStore(path.join(root, 'approval-records-v1.json'), {
+    assertWritable: () => assertProjectRepositoryWritable(repository),
+    persistenceHook: async (commitSnapshot) => {
+      persistEntered();
+      await persistGate;
+      await commitSnapshot();
+    },
+  });
+  await withProjectWriterOperation(repository, () => approvalStore.load());
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    approvalStore,
+  });
+  app.post('/__writer-disconnect-approval', async (_req, res) => {
+    res.once('close', responseClosed);
+    try {
+      await approvalStore.create(
+        {
+          projectId: 'proj-1',
+          documentId: 'doc-1',
+          sourceSha256: 'a'.repeat(64),
+          documentFingerprint: 'fp-1',
+          operationDigest: 'b'.repeat(64),
+          planId: 'plan-1',
+          planVersion: 1,
+          capabilities: ['replace-story-content'],
+        },
+        'operator-1',
+        new Date(Date.now() + 60_000).toISOString(),
+      );
+      if (!res.destroyed) res.status(201).json({ ok: true });
+    } finally {
+      handlerSettled();
+    }
+  });
+
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const controller = new AbortController();
+  const request = fetch(`http://127.0.0.1:${address.port}/__writer-disconnect-approval`, {
+    method: 'POST',
+    signal: controller.signal,
+  }).catch(() => undefined);
+
+  await entered;
+  controller.abort();
+  await closed;
+
+  let shutdownSettled = false;
+  const shutdown = closeServerAndDrainWriter(listener, { close: async () => undefined }, lease).then(() => {
+    shutdownSettled = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(shutdownSettled, false, 'shutdown must not complete while async approval handler is still unsettled');
+  await access(lockPath);
+  await assert.rejects(acquireProjectWriterLease(root, { adjustRootPermissions: false }));
+
+  continuePersist();
+  await settled;
+  await request;
+  await shutdown;
+  assert.equal(shutdownSettled, true);
+  await assert.rejects(access(lockPath));
+
+  const reloaded = new LocalApprovalStore(path.join(root, 'approval-records-v1.json'));
+  const records = await reloaded.load();
+  assert.equal(records.length, 1, 'admitted approval write completed cleanly before lock release');
+
+  const nextLease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  nextLease.releaseSync();
+});
+
+test('client disconnect during async execution-authority route keeps writer lock held until handler settles', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-disconnect-ea-'));
+  await chmod(root, 0o700);
+  const authorityRoot = path.join(root, 'execution-authority-v1');
+  await mkdir(authorityRoot, { recursive: true, mode: 0o700 });
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true }).close();
+
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const { registerExecutionAuthorityRoutes } = await import('../src/server/execution-authority-routes.ts');
+  let resolveEntered!: () => void;
+  let continueResolve!: () => void;
+  let responseClosed!: () => void;
+  const entered = new Promise<void>((resolve) => { resolveEntered = resolve; });
+  const resolveGate = new Promise<void>((resolve) => { continueResolve = resolve; });
+  const closed = new Promise<void>((resolve) => { responseClosed = resolve; });
+
+  const expressModule = await import('express');
+  const { captureRawBodyText } = await import('../src/server/strict-json-preflight.ts');
+  const eaApp = expressModule.default();
+  eaApp.use(expressModule.default.json({ verify: captureRawBodyText }));
+  eaApp.use((_req, res, next) => {
+    res.once('close', responseClosed);
+    next();
+  });
+  registerExecutionAuthorityRoutes(eaApp, {
+    authenticate: () => 'operator-1',
+    resolveScope: async () => {
+      resolveEntered();
+      await resolveGate;
+      return { productionRunId: 'prod-run-disconnect-1', kind: 'synthetic-disconnect-test' };
+    },
+    openAuthority: () => openExecutionAuthority({
+      dataRoot: authorityRoot,
+      assertWritable: () => assertProjectRepositoryWritable(repository),
+    }),
+    execute: async () => ({ ok: true }),
+    runWithWriterScope: <T>(operation: () => Promise<T>) => withProjectWriterOperation(repository, operation),
+  });
+
+  const listener = eaApp.listen(0, '127.0.0.1');
+  t.after(async () => { if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const controller = new AbortController();
+  const request = fetch(`http://127.0.0.1:${address.port}/api/operations/execution-authority/create-run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scopeRequest: { id: 'scope-1' } }),
+    signal: controller.signal,
+  }).catch(() => undefined);
+
+  await entered;
+  controller.abort();
+  await closed;
+
+  let shutdownSettled = false;
+  const shutdown = closeServerAndDrainWriter(listener, { close: async () => undefined }, lease).then(() => {
+    shutdownSettled = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(shutdownSettled, false, 'shutdown must wait for execution-authority handler promise settlement');
+  await access(lockPath);
+  await assert.rejects(acquireProjectWriterLease(root, { adjustRootPermissions: false }));
+
+  continueResolve();
+  await request;
+  await shutdown;
+  assert.equal(shutdownSettled, true);
+  await assert.rejects(access(lockPath));
+
+  const nextLease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  nextLease.releaseSync();
+});
+
+test('all five auxiliary stores fail closed after lease release or lock inode replacement without partial writes', async (t) => {
+  const sampleScope = {
+    projectId: 'proj-fence',
+    documentId: 'doc-fence',
+    sourceSha256: 'a'.repeat(64),
+    documentFingerprint: 'fp-fence',
+    operationDigest: 'b'.repeat(64),
+    planId: 'plan-fence',
+    planVersion: 1,
+    capabilities: ['replace-story-content'],
+  };
+
+  for (const mode of ['released', 'invalidated'] as const) {
+    await t.test(`mode=${mode}`, async (subtest) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), `folioweave-store-fence-${mode}-`));
+      await chmod(root, 0o700);
+      const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+      const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+      bindProjectRepository(lease, repository);
+      await repository.ensureInitialized();
+      subtest.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+      const guard = () => assertProjectRepositoryWritable(repository);
+      const expectedError = mode === 'released'
+        ? /PROJECT_WRITER_AUTHORITY_RELEASED/
+        : /PROJECT_WRITER_AUTHORITY_INVALIDATED/;
+
+      const artifactDir = path.join(root, 'artifacts-v1');
+      const jobDir = path.join(root, 'native-jobs-v1');
+      const approvalPath = path.join(root, 'approval-records-v1.json');
+      const claimDir = path.join(root, 'approval-claims-v1');
+      const eaDir = path.join(root, 'execution-authority-v1');
+      await mkdir(eaDir, { recursive: true, mode: 0o700 });
+
+      const artifactStore = new LocalArtifactStore(artifactDir, { assertWritable: guard });
+      const jobStore = new NativeJobStore(jobDir, { assertWritable: guard });
+      const approvalStore = new LocalApprovalStore(approvalPath, { assertWritable: guard });
+      const claimJournal = new ApprovalClaimJournal(claimDir, { approvalStorePath: approvalPath, assertWritable: guard });
+      const authority = openExecutionAuthority({ dataRoot: eaDir, initialize: true, assertWritable: guard });
+      subtest.after(() => authority.close());
+
+      await artifactStore.load();
+      await jobStore.load();
+      await approvalStore.load();
+      await claimJournal.load();
+
+      // Seed one valid record per store while lease is active
+      const seededSource = await artifactStore.putSource({ projectId: 'proj-fence', bytes: Buffer.from('seed-source') });
+      const seededJob = await jobStore.create({
+        projectId: 'proj-fence',
+        idempotencyKey: 'seed-job',
+        requestDigest: 'c'.repeat(64),
+        mode: 'inspect',
+        documentId: 'doc-fence',
+        sourceArtifactId: seededSource.artifactId,
+        sourceSha256: seededSource.sha256,
+        issuePlanId: 'plan-fence',
+        issuePlanVersion: 1,
+        operationDigest: 'b'.repeat(64),
+      });
+      const seededApproval = await approvalStore.create(sampleScope, 'operator-1', new Date(Date.now() + 60_000).toISOString());
+      const seededRun = authority.createRun({ actorId: 'operator-1', scope: { productionRunId: 'prod-run-seed-1', seeded: true } });
+
+      // Snapshot on-disk state before revoking/invalidating lease
+      const artifactManifestBefore = await readFile(path.join(artifactDir, 'artifact-manifest-v1.json'));
+      const sourceBlobsBefore = (await readdir(path.join(artifactDir, 'objects', 'source'))).sort();
+      const jobJournalBefore = await readFile(path.join(jobDir, 'jobs.journal'));
+      const approvalSnapshotBefore = await readFile(approvalPath);
+      const claimFilesBefore = (await readdir(claimDir)).sort();
+
+      // Trigger lease release or lock inode replacement
+      const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+      if (mode === 'released') {
+        await lease.release();
+      } else {
+        await unlink(lockPath);
+        await writeFile(lockPath, 'replacement-lock-inode');
+      }
+
+      // 1. LocalArtifactStore must reject writes without leaving blobs or manifest changes
+      await assert.rejects(
+        artifactStore.putSource({ projectId: 'proj-fence', bytes: Buffer.from('blocked-artifact') }),
+        expectedError,
+      );
+      await assert.rejects(
+        artifactStore.cleanupEligibleDerivatives(),
+        expectedError,
+      );
+      assert.deepEqual(await readFile(path.join(artifactDir, 'artifact-manifest-v1.json')), artifactManifestBefore);
+      assert.deepEqual((await readdir(path.join(artifactDir, 'objects', 'source'))).sort(), sourceBlobsBefore);
+
+      // 2. NativeJobStore must reject mutations without appending to jobs.journal
+      await assert.rejects(
+        jobStore.create({
+          projectId: 'proj-fence',
+          idempotencyKey: 'blocked-job',
+          requestDigest: 'd'.repeat(64),
+          mode: 'inspect',
+          documentId: 'doc-fence',
+          sourceArtifactId: seededSource.artifactId,
+          sourceSha256: seededSource.sha256,
+          issuePlanId: 'plan-fence',
+          issuePlanVersion: 1,
+          operationDigest: 'b'.repeat(64),
+        }),
+        expectedError,
+      );
+      await assert.rejects(jobStore.transition(seededJob.jobId, 'running'), expectedError);
+      assert.deepEqual(await readFile(path.join(jobDir, 'jobs.journal')), jobJournalBefore);
+
+      // 3. LocalApprovalStore must reject create, revoke, and consume without modifying snapshot
+      await assert.rejects(
+        approvalStore.create(sampleScope, 'operator-1', new Date(Date.now() + 60_000).toISOString()),
+        expectedError,
+      );
+      await assert.rejects(approvalStore.revoke(seededApproval.approvalId, 'operator-1'), expectedError);
+      await assert.rejects(approvalStore.consume(seededApproval.approvalId, sampleScope, 'operator-1'), expectedError);
+      assert.deepEqual(await readFile(approvalPath), approvalSnapshotBefore);
+
+      // 4. ApprovalClaimJournal must reject reconcileApprovalClaims and admission writes
+      await assert.rejects(
+        claimJournal.reconcileApprovalClaims({ approvalStore, jobStore }),
+        expectedError,
+      );
+      assert.deepEqual((await readdir(claimDir)).sort(), claimFilesBefore);
+
+      // 5. openExecutionAuthority must reject transactions and commit no SQLite rows
+      assert.throws(
+        () => authority.createRun({ actorId: 'operator-1', scope: { productionRunId: 'prod-run-blocked-1', blocked: true } }),
+        expectedError,
+      );
+      assert.throws(
+        () => authority.issueApproval({ runId: seededRun.runId, actorId: 'operator-1', expiresAt: Date.now() + 60_000 }),
+        expectedError,
+      );
+      // Verify SQLite state still has only the seeded run with no approvals
+      const reader = openExecutionAuthority({ dataRoot: eaDir });
+      try {
+        const status = reader.getRunStatus(seededRun.runId, 'operator-1');
+        assert.equal(status.state, 'created');
+        assert.equal(status.admissionId, null);
+      } finally {
+        reader.close();
+      }
+
+      if (mode === 'invalidated') {
+        await access(lockPath);
+      }
+    });
+  }
+});
+
+test('openExecutionAuthority rolls back SQLite transaction when writer authority is invalidated before COMMIT', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-ea-commit-fence-'));
+  await chmod(root, 0o700);
+  const eaDir = path.join(root, 'execution-authority-v1');
+  await mkdir(eaDir, { recursive: true, mode: 0o700 });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  let calls = 0;
+  let failOnThirdTransactionCheck = false;
+  const authority = openExecutionAuthority({
+    dataRoot: eaDir,
+    initialize: true,
+    assertWritable: () => {
+      if (!failOnThirdTransactionCheck) return;
+      calls += 1;
+      // In transaction(): call 1 = before BEGIN IMMEDIATE, call 2 = before fn(), call 3 = before COMMIT
+      if (calls === 3) throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+    },
+  });
+  t.after(() => authority.close());
+
+  const seeded = authority.createRun({ actorId: 'operator-1', scope: { productionRunId: 'prod-run-rollback-1', step: 1 } });
+  failOnThirdTransactionCheck = true;
+  assert.throws(
+    () => authority.issueApproval({ runId: seeded.runId, actorId: 'operator-1', expiresAt: Date.now() + 60_000 }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+
+  // Confirm ROLLBACK left the run in 'created' state with no approval row and DB unpoisoned
+  failOnThirdTransactionCheck = false;
+  const status = authority.getRunStatus(seeded.runId, 'operator-1');
+  assert.equal(status.state, 'created');
+  assert.equal(status.admissionId, null);
 });

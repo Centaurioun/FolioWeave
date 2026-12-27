@@ -101,15 +101,17 @@ function privateDatabase(path: string) {
   return s;
 }
 
-export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number; recoveryVerifier?: TrustedRecoveryVerifier; preIntentVerifier?: TrustedPreIntentVerifier }) {
-  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier']);
+export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number; recoveryVerifier?: TrustedRecoveryVerifier; preIntentVerifier?: TrustedPreIntentVerifier; assertWritable?: () => void }) {
+  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier', 'assertWritable']);
   if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
       resolve(options.dataRoot) !== options.dataRoot ||
       (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
-      (options.now !== undefined && typeof options.now !== 'function')) fail('INVALID_OPTIONS');
+      (options.now !== undefined && typeof options.now !== 'function') ||
+      (options.assertWritable !== undefined && typeof options.assertWritable !== 'function')) fail('INVALID_OPTIONS');
   const root = options.dataRoot;
   if (!existsSync(root)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
+    options.assertWritable?.();
     mkdirSync(root, { recursive: true, mode: 0o700 });
   }
   const rootStat = privateDirectory(root);
@@ -117,6 +119,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   let created = false;
   if (!existsSync(path)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
+    options.assertWritable?.();
     // Exclusive creation prevents a second initializer from overwriting a database.
     const fd = openSync(path, 'wx', 0o600);
     closeSync(fd);
@@ -160,10 +163,16 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
 
   function transaction<T>(fn: () => T): T {
     if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+    options.assertWritable?.();
     verifyIdentity();
     db.exec('BEGIN IMMEDIATE');
     let result: T;
-    try { verifyIdentity(); result = fn(); }
+    try {
+      options.assertWritable?.();
+      verifyIdentity();
+      result = fn();
+      options.assertWritable?.();
+    }
     catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
     try { db.exec('COMMIT'); }
     catch (e) { poisoned = true; try { db.exec('ROLLBACK'); } catch {} throw e; }

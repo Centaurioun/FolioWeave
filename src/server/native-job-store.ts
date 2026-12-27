@@ -52,6 +52,7 @@ export interface NativeJobStoreOptions {
   now?: () => number;
   snapshotEvery?: number;
   fault?: (point: string) => void | Promise<void>;
+  assertWritable?: () => void;
 }
 
 export class IdempotencyConflictError extends Error {
@@ -115,6 +116,7 @@ export class NativeJobStore {
     const completeBytes = bytes.subarray(0, completeLength);
     const tailBytes = bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
+      this.options.assertWritable?.();
       this.diagnostics.push('Final unterminated journal bytes were preserved in a private recovery sidecar; only this uncommitted suffix was removed from the active journal.');
       await this.preserveTornTail(tailBytes);
       const before = await lstat(journalPath);
@@ -339,6 +341,7 @@ export class NativeJobStore {
   }
 
   private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
+    this.assertWritable();
     const sequence = this.sequence + 1;
     const base = {
       schemaVersion: 1 as const, sequence, eventId: randomUUID(), eventType, jobId: job.jobId,
@@ -350,6 +353,7 @@ export class NativeJobStore {
     const lock = await acquireWriterLock(lockPath);
     try {
       await this.assertJournalHeadMatchesMemory();
+      this.options.assertWritable?.();
       await lock.writeFile(`${process.pid}\n`);
       await lock.sync();
       const journalPath = path.join(this.root, 'jobs.journal');
@@ -433,6 +437,7 @@ export class NativeJobStore {
   }
 
   private async writeSnapshot(): Promise<void> {
+    this.options.assertWritable?.();
     const snapshot = SnapshotSchema.parse({ schemaVersion: 1, sequence: this.sequence, lastDigest: this.lastDigest, jobs: [...this.jobs.values()] });
     const target = path.join(this.root, 'jobs.snapshot');
     const temp = path.join(this.root, `.jobs.snapshot.${randomUUID()}.tmp`);
@@ -443,6 +448,7 @@ export class NativeJobStore {
       await handle.sync();
       await this.options.fault?.('snapshot-sync');
     } finally { await handle.close(); }
+    this.options.assertWritable?.();
     await rename(temp, target);
     await this.options.fault?.('snapshot-rename');
     await this.syncRootDirectory();
@@ -508,7 +514,11 @@ export class NativeJobStore {
     return result;
   }
   private assertLoaded(): void { if (!this.loaded) throw new Error('Native job store must be loaded before use'); }
-  private assertWritable(): void { this.assertLoaded(); if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
+  private assertWritable(): void {
+    this.assertLoaded();
+    if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+    this.options.assertWritable?.();
+  }
   private corrupt(message: string): Error { this.diagnostics.push(`Journal corruption: ${message}`); return new Error(`Native job journal ${message}; writes are blocked`); }
 }
 
