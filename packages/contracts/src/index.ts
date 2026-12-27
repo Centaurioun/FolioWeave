@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+import { CompositionProfileRefSchema, type CompositionProfileRef, CompositionProfileCatalogItemSchema, type CompositionProfileCatalogItem } from './composition-profiles.ts';
+export { CompositionProfileRefSchema, type CompositionProfileRef, CompositionProfileCatalogItemSchema, type CompositionProfileCatalogItem };
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -605,26 +607,6 @@ export const IssuePlanArticleItemSchema = z.object({
 });
 
 export type IssuePlanArticleItem = z.infer<typeof IssuePlanArticleItemSchema>;
-
-/** Reference only; producer profile content is resolved from a server-owned immutable catalog. */
-export const CompositionProfileRefSchema = z.object({
-  profileId: z.string().min(1),
-  profileVersion: z.number().int().positive(),
-  profileContentSha256: z.string().regex(/^[a-f0-9]{64}$/),
-}).strict();
-export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
-
-export const CompositionProfileCatalogItemSchema = z.object({
-  profileRef: CompositionProfileRefSchema,
-  producer: z.literal('overflow-safe-v1'),
-  labelTr: z.string().min(1),
-  descriptionTr: z.string().min(1),
-  typographySource: z.enum(['fixed-v1', 'idml-derived']),
-  supportsMultiFrameSource: z.boolean(),
-  supportsMultiArticleIssue: z.boolean(),
-  supportedDocxPolicy: z.literal('paragraphs-only-no-tables-or-endnotes'),
-}).strict();
-export type CompositionProfileCatalogItem = z.infer<typeof CompositionProfileCatalogItemSchema>;
 
 export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');

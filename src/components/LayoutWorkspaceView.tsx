@@ -288,11 +288,7 @@ interface LayoutWorkspaceViewProps {
   plan?: VersionedIssuePlan;
   issueCompositions?: IssueCompositionRecord[];
   onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
-  onBindPlanCompositionProfile?: (
-    planId: string,
-    expectedVersion: number,
-    compositionProfileRef: CompositionProfileRef | null
-  ) => Promise<unknown>;
+  onBindPlanCompositionProfile?: (planId: string, expectedVersion: number, compositionProfileRef: CompositionProfileRef | null) => Promise<unknown>;
   workspaceSelection?: DesignerWorkspaceSelection | null;
   onWorkspaceSelectionChange?: (selection: DesignerWorkspaceSelection | null) => void;
 }
@@ -864,23 +860,11 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}
-                  onHandoffToOverflowComposer={
-                    onComposeIssue && plan
-                      ? ({ articleId, storyId, sourceFileId }) => {
-                          if (sourceFileId && sourceFileId !== resolvedIdmlFileId) {
-                            handleComposerSourceIdmlChange(sourceFileId);
-                          }
-                          overflowHandoffSeqRef.current += 1;
-                          setOverflowHandoff({
-                            requestId: overflowHandoffSeqRef.current,
-                            articleId,
-                            storyId,
-                            sourceIdmlFileId: sourceFileId,
-                            preferredProfileId: 'overflow-safe-idml-derived-v2',
-                          });
-                        }
-                      : undefined
-                  }
+                  onHandoffToOverflowComposer={onComposeIssue && plan ? ({ articleId, storyId, sourceFileId }) => {
+                    if (sourceFileId && sourceFileId !== resolvedIdmlFileId) handleComposerSourceIdmlChange(sourceFileId);
+                    overflowHandoffSeqRef.current += 1;
+                    setOverflowHandoff({ requestId: overflowHandoffSeqRef.current, articleId, storyId, sourceIdmlFileId: sourceFileId, preferredProfileId: 'overflow-safe-idml-derived-v2' });
+                  } : undefined}
                 />
               )}
 
@@ -989,13 +973,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           styles={activeReport.styles}
           textFrames={activeReport.textFrames}
           overflowHandoff={overflowHandoff}
-          onBindCompositionProfile={
-            onBindPlanCompositionProfile
-              ? async (profileRef) => {
-                  await onBindPlanCompositionProfile(plan.planId, plan.version, profileRef);
-                }
-              : undefined
-          }
+          onBindCompositionProfile={onBindPlanCompositionProfile ? async (profileRef) => { await onBindPlanCompositionProfile(plan.planId, plan.version, profileRef); } : undefined}
           confirmed={composerConfirmed}
           onConfirmationChange={setComposerConfirmed}
           onCompose={handleCompose}

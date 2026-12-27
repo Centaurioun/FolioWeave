@@ -1,24 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import type {
-  AIArticleProposal,
-  CompositionProfileRef,
-  DesignProfile,
-  EditOperation,
-  IssueCompositionRequest,
-  IssuePlanArticleItem,
-  ProjectRecord,
-  ReviewedSectionTransition,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
-import {
-  api,
-  type HealthResponse,
-  type IssuePlanOptimizePreviewPayload,
-  type ProjectDesignDnaSummaryDto,
-  type WorkspaceSnapshot,
-} from '../lib/api.ts';
+import type { AIArticleProposal, CompositionProfileRef, DesignProfile, EditOperation, IssueCompositionRequest, IssuePlanArticleItem, ProjectRecord, ReviewedSectionTransition, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import { api, type HealthResponse, type IssuePlanOptimizePreviewPayload, type ProjectDesignDnaSummaryDto, type WorkspaceSnapshot } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import { bindPlanCompositionProfileAction } from './workbenchCompositionActions.ts';
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -994,26 +978,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
     apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
 
-  const handleBindPlanCompositionProfile = async (
-    planId: string,
-    expectedVersion: number,
-    compositionProfileRef: CompositionProfileRef | null
-  ) => {
-    const op = sessionController.beginOperation({ trackBusy: false });
-    try {
-      const res = await apiClient.updateIssuePlan(planId, {
-        expectedVersion,
-        compositionProfileRef,
-      });
-      if (op.isCurrent()) {
-        setStatusBanner(null);
-        await refreshWorkspace(op.session.projectId, op.session);
-      }
-      return res;
-    } finally {
-      op.finish();
-    }
-  };
+  const handleBindPlanCompositionProfile = (planId: string, expectedVersion: number, compositionProfileRef: CompositionProfileRef | null) =>
+    bindPlanCompositionProfileAction({ apiClient, beginOperation: () => sessionController.beginOperation({ trackBusy: false }), clearStatusBanner: () => setStatusBanner(null), refreshWorkspace }, planId, expectedVersion, compositionProfileRef);
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     const op = sessionController.beginOperation({ trackBusy: false });

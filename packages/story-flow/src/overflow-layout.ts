@@ -297,7 +297,6 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
-  /** Optional prefix for generated continuation spread/page/frame IDs (defaults to 'cont'). */
   readonly generatedIdPrefix?: string;
 }
 
@@ -1579,6 +1578,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     recordObstacleOnPage(region.pageIndex, region.boundsPt);
   }
 
+  const idPrefix = input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix) ? input.generatedIdPrefix : 'cont';
   const getObstaclesOnPage = (pageIndex: number): readonly BoundsPt[] => {
     return obstaclesByPage.get(pageIndex) ?? [];
   };
@@ -1683,14 +1683,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
       continuationFrameGapPt
     );
 
-    if (!slot) {
-      return { expanded: false, exhaustedOnPage: true };
-    }
-
-    const idPrefix =
-      input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix)
-        ? input.generatedIdPrefix
-        : 'cont';
+    if (!slot) return { expanded: false, exhaustedOnPage: true };
     generatedFrameCounter += 1;
     const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
     const newGeom: LayoutFrameGeometry = {
@@ -1777,10 +1770,6 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     generatedFrameCounter += 1;
     const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
-    const idPrefix =
-      input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix)
-        ? input.generatedIdPrefix
-        : 'cont';
     const pageId = `${idPrefix}-page-${generatedPageCounter}`;
     const spreadId = `${idPrefix}-spread-${generatedPageCounter}`;
     const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;

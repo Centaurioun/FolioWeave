@@ -1022,11 +1022,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 1. GET /api/health
-  app.get('/api/composition-profiles', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    return res.json({ profiles: listCompositionProfiles() });
-  });
-
+  app.get('/api/composition-profiles', (_req, res) => { res.setHeader('Cache-Control', 'no-store'); return res.json({ profiles: listCompositionProfiles() }); });
   app.get('/api/health', async (_req, res) => {
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();

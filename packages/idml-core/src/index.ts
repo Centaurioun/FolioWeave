@@ -622,10 +622,9 @@ export async function inspectIdmlArchiveSession(
         const nextFrameId =
           rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
 
-        const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
-        const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
-        const colGutterRaw = tf.TextFramePreference?.['@_TextColumnGutter'];
-        const columnGutterPt = colGutterRaw !== undefined && colGutterRaw !== '' ? Number(colGutterRaw) : undefined;
+        const tfPref = tf.TextFramePreference;
+        const columnCount = tfPref?.['@_TextColumnCount'] ? Number(tfPref['@_TextColumnCount']) : undefined;
+        const columnGutterPt = tfPref?.['@_TextColumnGutter'] !== undefined && tfPref['@_TextColumnGutter'] !== '' ? Number(tfPref['@_TextColumnGutter']) : undefined;
         const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
         const bounds = resolvedGeometry?.rawBounds ?? null;
         const worldBounds = resolvedGeometry?.worldBounds ?? null;
@@ -657,14 +656,9 @@ export async function inspectIdmlArchiveSession(
 
         if (parentStoryId) {
           if (spreadType === 'document-spread') {
-            if (!docStoryToFramesMap.has(parentStoryId)) {
-              docStoryToFramesMap.set(parentStoryId, new Set());
-            }
+            if (!docStoryToFramesMap.has(parentStoryId)) docStoryToFramesMap.set(parentStoryId, new Set());
             docStoryToFramesMap.get(parentStoryId)!.add(frameId);
-
-            if (!docStoryToSpreadsMap.has(parentStoryId)) {
-              docStoryToSpreadsMap.set(parentStoryId, new Set());
-            }
+            if (!docStoryToSpreadsMap.has(parentStoryId)) docStoryToSpreadsMap.set(parentStoryId, new Set());
             docStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
             if (isVisible) {
               if (!visibleDocStoryToFramesMap.has(parentStoryId)) visibleDocStoryToFramesMap.set(parentStoryId, new Set());
@@ -709,11 +703,8 @@ export async function inspectIdmlArchiveSession(
               ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
             polygon: resolvedGeometry?.polygon ?? undefined,
           },
-          columnCount:
-            Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
-          ...(Number.isFinite(columnGutterPt) && (columnGutterPt as number) >= 0
-            ? { columnGutterPt }
-            : {}),
+          columnCount: Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
+          ...(Number.isFinite(columnGutterPt) && (columnGutterPt as number) >= 0 ? { columnGutterPt } : {}),
           layerId,
         });
       } else {
