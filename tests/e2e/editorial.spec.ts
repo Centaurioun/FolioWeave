@@ -860,13 +860,88 @@ test('recovers from draft deadlocks, previews optimization dry-run, and complete
   await page.getByLabel('Bölüm kimliği sıra 1').selectOption(sec1Id!);
   await page.getByLabel('Bölüm kimliği sıra 2').selectOption(sec2Id!);
 
-  const previewResponse = page.waitForResponse((res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST');
-  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
-  expect((await previewResponse).status()).toBe(200);
-  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
-  await expect(previewRegion).toBeVisible();
-  await expect(previewRegion).toContainText('heuristic-unmeasured');
-  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+  const storyBinding1 = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
+  const firstStoryOptionValue = await storyBinding1.locator('option').nth(1).getAttribute('value');
+  expect(firstStoryOptionValue).toBeTruthy();
+  await storyBinding1.selectOption(firstStoryOptionValue!);
+  await expect(storyBinding1).toHaveValue(firstStoryOptionValue!);
+
+  let optimizePreviewRequestCount = 0;
+  let patchPlanRequestCount = 0;
+  const onRequest = (req: { url: () => string; method: () => string }) => {
+    if (req.url().includes('/issue-plans/optimize-preview') && req.method() === 'POST') {
+      optimizePreviewRequestCount += 1;
+    }
+    if (req.url().includes('/api/issue-plans/') && req.method() === 'PATCH') {
+      patchPlanRequestCount += 1;
+    }
+  };
+  page.on('request', onRequest);
+
+  try {
+    const previewResponse = page.waitForResponse((res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+    expect((await previewResponse).status()).toBe(200);
+    const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+    await expect(previewRegion).toBeVisible();
+    await expect(previewRegion).toContainText('heuristic-unmeasured');
+    await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+    await expect(previewRegion).toContainText('humanApprovalRequired: true');
+
+    // Candidate switcher & PlannedSectionSummary table render with primary-balanced selected by default
+    const primaryCard = previewRegion.getByTestId('candidate-card-primary-balanced');
+    const compactCard = previewRegion.getByTestId('candidate-card-compact-minimum-pages');
+    await expect(primaryCard).toBeVisible();
+    await expect(compactCard).toBeVisible();
+    await expect(primaryCard).toHaveAttribute('aria-pressed', 'true');
+    await expect(compactCard).toHaveAttribute('aria-pressed', 'false');
+
+    const sectionSummary = previewRegion.getByTestId('preview-section-summary');
+    await expect(sectionSummary).toBeVisible();
+    await expect(sectionSummary).toContainText('Aday: primary-balanced');
+    await expect(sectionSummary).toContainText('Sınırsız');
+
+    // Switching candidates updates section summary and placements without issuing another network request
+    const previewCountBeforeSwitch = optimizePreviewRequestCount;
+    await compactCard.click();
+    await expect(compactCard).toHaveAttribute('aria-pressed', 'true');
+    await expect(primaryCard).toHaveAttribute('aria-pressed', 'false');
+    await expect(sectionSummary).toContainText('Aday: compact-minimum-pages');
+    expect(optimizePreviewRequestCount).toBe(previewCountBeforeSwitch);
+
+    // Editing draft after preview marks preview stale and disables staging until refreshed
+    const stageButton = previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' });
+    await expect(stageButton).toBeEnabled();
+    await page.locator('#page-budget-input').fill('60');
+    await expect(previewRegion.getByTestId('optimization-preview-stale-warning')).toBeVisible();
+    await expect(stageButton).toBeDisabled();
+
+    // Refresh preview clears stale state and re-enables staging
+    await page.locator('#page-budget-input').fill('64');
+    const refreshedPreview = page.waitForResponse((res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+    expect((await refreshedPreview).status()).toBe(200);
+    await expect(previewRegion.getByTestId('optimization-preview-stale-warning')).toHaveCount(0);
+    await expect(stageButton).toBeEnabled();
+
+    // Stage compact-minimum-pages into local draft only (zero PATCH calls, preserves unlocked IDML story binding)
+    await compactCard.click();
+    const patchCountBeforeStage = patchPlanRequestCount;
+    await stageButton.click();
+    expect(patchPlanRequestCount).toBe(patchCountBeforeStage);
+
+    const stagedBanner = page.getByTestId('staged-candidate-banner');
+    await expect(stagedBanner).toBeVisible();
+    await expect(stagedBanner).toContainText('compact-minimum-pages');
+    await expect(stagedBanner).toContainText('Doğrula ve Kaydet');
+    await expect(stagedBanner).toContainText('heuristic-unmeasured');
+    await expect(stagedBanner).toContainText('nativeLayoutVerified: false');
+    await expect(stagedBanner).toContainText('humanApprovalRequired: true');
+    await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
+    await expect(storyBinding1).toHaveValue(firstStoryOptionValue!);
+  } finally {
+    page.off('request', onRequest);
+  }
 
   // Save initial two-section plan
   const apiHeaders = await getLocalApiHeaders(page);
