@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -230,6 +232,21 @@ test('strict ZIP reader handles standard IDML/DOCX conventions: bit 3 data descr
   const docxLoaded = await loadAndValidateZipArchive(validDocx, DOCX_LIMITS);
   assert.ok(idmlLoaded.entries.has('designmap.xml'));
   assert.ok(docxLoaded.entries.has('word/document.xml'));
+
+  // Exercise the production document parser entrypoints as well as the shared archive loader.
+  const parsedIdml = await inspectIdmlBuffer(validIdml, {
+    fileId: 'strict-zip-valid-idml',
+    fileName: 'strict-zip-valid.idml',
+    isSampleData: true,
+  });
+  assert.ok(parsedIdml.sha256);
+  const parsedDocx = await parseDocxBuffer(validDocx, {
+    articleId: 'strict-zip-valid-docx',
+    sourceFileId: 'strict-zip-valid-docx-source',
+    fileName: 'strict-zip-valid.docx',
+    isSampleData: true,
+  });
+  assert.ok(parsedDocx.segments.length > 0);
 
   // Invalid UTF-8 byte sequence when bit 11 is set must be rejected
   const invalidUtf8Archive = buildRawZip([
