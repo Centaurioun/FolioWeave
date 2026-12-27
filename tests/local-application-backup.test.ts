@@ -6,14 +6,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload } from '../src/server/backup-verifier.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
@@ -1204,4 +1204,91 @@ test('createApplicationBackup and restoreApplicationBackup stream multi-chunk no
   );
   await assert.rejects(lstat(path.join(boundedBundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
   await assert.rejects(restoreApplicationBackup(boundedBundle, path.join(root, 'restore-bounded')), /manifest|incomplete|unsafe/i);
+});
+
+test('application backup and restore support blobless unsupported/rejected records, Design DNA state, issuePlanTransitions, and bounded read-only dry-run checks', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-blobless-dna-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const validIdml = await repository.ingestBuffer(project.projectId, 'issue-01.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  assert.equal(validIdml.designDnaExtraction?.status, 'completed');
+
+  const unsupportedIndd = await repository.ingestBuffer(project.projectId, 'legacy.indd', Buffer.from('synthetic-indd-bytes'), false);
+  assert.equal(unsupportedIndd.file.status, 'unsupported');
+  await assert.rejects(
+    repository.ingestBuffer(project.projectId, 'corrupt.idml', Buffer.from('not-a-zip'), false),
+  );
+  const rejectedIdml = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.originalName === 'corrupt.idml');
+  assert.ok(rejectedIdml);
+  assert.equal(rejectedIdml.status, 'rejected');
+
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan(
+    {
+      ...plan,
+      version: plan.version + 1,
+    },
+    {
+      transitionId: 'tr-app-1',
+      planId: plan.planId,
+      projectId: project.projectId,
+      priorVersion: plan.version,
+      nextVersion: plan.version + 1,
+      transitionType: 'reassign-membership',
+      affectedSectionIds: ['sec-app'],
+      reason: 'Application backup test transition',
+      recordedAt: new Date().toISOString(),
+    },
+  );
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+
+  await createApplicationBackup(dataRoot, bundle);
+
+  // Restore within threshold runs read-only ProjectRepository dry-run
+  const dryRunEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, restored, {
+    onRepositoryDryRun: (result) => dryRunEvents.push(result),
+  });
+  assert.equal(dryRunEvents.length, 1);
+  assert.equal(dryRunEvents[0]!.executed, true);
+
+  const restoredRepo = await createLeasedTestProjectRepository(restored);
+  await restoredRepo.ensureInitialized();
+  assert.equal(restoredRepo.getFile(unsupportedIndd.file.fileId)?.status, 'unsupported');
+  assert.equal(restoredRepo.getFile(rejectedIdml.fileId)?.status, 'rejected');
+  assert.equal(restoredRepo.listIssuePlanTransitions(plan.planId).length, 1);
+  assert.ok(restoredRepo.getWorkspaceSnapshot(project.projectId)?.designDna);
+  await releaseLeasedTestProjectRepository(restoredRepo);
+
+  // Restore above maxDryRunBlobBytes skips dry-run without failing
+  const skippedEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, path.join(root, 'restored-over-threshold'), {
+    maxDryRunBlobBytes: 1,
+    onRepositoryDryRun: (result) => skippedEvents.push(result),
+  });
+  assert.equal(skippedEvents.length, 1);
+  assert.equal(skippedEvents[0]!.executed, false);
+  assert.equal(skippedEvents[0]!.skippedReason, 'blob-bytes-exceed-threshold');
+
+  // Corrupt Design DNA state in application bundle must fail restore before publish
+  const corruptDnaTarget = path.join(root, 'restored-corrupt-dna');
+  const workspacePath = path.join(bundle, 'payload', 'projects-v1', 'workspace-v1.json');
+  const workspaceJson = JSON.parse(await readFile(workspacePath, 'utf8')) as {
+    designDnaStates: Array<[string, { library: { publicationName: string } }]>;
+  };
+  workspaceJson.designDnaStates[0]![1].library.publicationName = 'Mismatched Publication';
+  const mutatedWorkspaceBytes = Buffer.from(JSON.stringify(workspaceJson));
+  await writeFile(workspacePath, mutatedWorkspaceBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(bundle, 'projects-v1/workspace-v1.json', mutatedWorkspaceBytes);
+  await assert.rejects(
+    restoreApplicationBackup(bundle, corruptDnaTarget),
+    /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i,
+  );
+  await assertRestoreFailureLeavesNoResidue(root, corruptDnaTarget);
 });
