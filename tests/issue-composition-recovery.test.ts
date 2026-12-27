@@ -9,7 +9,8 @@ import { digestIssueCompositionProposal, SCHEMA_VERSION, type IssueCompositionRe
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { composeIdmlStories } from '../packages/idml-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { buildDocxFidelityLedger } from '../packages/docx-core/src/index.ts';
+import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
+import { computeDocxLossReportDigest, validateAndResolveCompiledArticle } from '../src/server/compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -99,9 +100,16 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
     })),
   };
   repository.saveIssuePlan(plan);
+  const lossDigests = await Promise.all(imported.map(async (item, index) => {
+    const compiled = await compileDocxFidelity(sourceDocxBytes[index]!, {
+      articleId: item.article!.articleId, sourceFileId: item.file.fileId, fileName: 'composition-source.docx',
+    });
+    return computeDocxLossReportDigest(compiled.lossReport);
+  }));
   const articles = imported.map((item, index) => ({
     articleId: item.article!.articleId, docxFileId: item.file.fileId, docxSha256: item.file.sha256,
     targetStoryId: stories[index]!.storyId,
+    lossReportDigest: lossDigests[index]!,
     roleStyleMappings: [...new Set(item.article!.segments.map((segment) => segment.role))].map((role) => ({ role, paragraphStyleId: styleForRole[role]! })),
     blocks: item.article!.segments.map((segment, orderIndex) => ({
       sourceBlockId: segment.sourceBlockId, orderIndex, role: segment.role, preservationStatus: segment.preservationStatus,
@@ -117,18 +125,16 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
 
   let composeCalls = 0;
   const outputHashes: string[] = [];
-  const expectedReplacements = () => imported.map((item, index) => {
+  const expectedReplacements = async () => Promise.all(imported.map(async (item, index) => {
     const requested = request.articles[index]!;
-    const ledger = buildDocxFidelityLedger(item.article!);
+    const resolved = await validateAndResolveCompiledArticle({
+      article: item.article!, sourceDocxBytes: sourceDocxBytes[index]!, requested, capabilities: request.capabilities,
+    });
     return {
       storyId: requested.targetStoryId,
-      paragraphs: ledger.entries.map((entry) => ({
-        text: entry.text,
-        paragraphStyleId: requested.roleStyleMappings.find((mapping) => mapping.role === entry.role)!.paragraphStyleId!,
-        characterStyleId: requested.roleStyleMappings.find((mapping) => mapping.role === entry.role)?.characterStyleId,
-      })),
+      paragraphs: resolved.paragraphs,
     };
-  });
+  }));
 
   const makeDependencies = async (
     activeRepository: ProjectRepository,
@@ -156,20 +162,17 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
     },
     artifacts: artifactsStore,
     jobs,
-    compose: async ({ sourceIdmlBytes, articles: resolved }) => {
+    compose: async ({ sourceIdmlBytes, articles: resolved, compiledArticles }) => {
       composeCalls++;
-      const replacements = resolved.map(({ article }, index) => {
-        const requested = request.articles[index]!;
-        const ledger = buildDocxFidelityLedger(article);
-        return {
-          storyId: requested.targetStoryId,
-          paragraphs: ledger.entries.map((entry) => ({
-            text: entry.text,
-            paragraphStyleId: requested.roleStyleMappings.find((mapping) => mapping.role === entry.role)!.paragraphStyleId!,
-            characterStyleId: requested.roleStyleMappings.find((mapping) => mapping.role === entry.role)?.characterStyleId,
-          })),
-        };
-      });
+      const compiled = compiledArticles ?? await Promise.all(resolved.map(({ article, sourceDocxBytes: docxBytes }, index) =>
+        validateAndResolveCompiledArticle({
+          article, sourceDocxBytes: docxBytes, requested: request.articles[index]!, capabilities: request.capabilities,
+        }),
+      ));
+      const replacements = compiled.map((item) => ({
+        storyId: item.targetStoryId,
+        paragraphs: item.paragraphs,
+      }));
       const composed = await composeIdmlStories({ source: sourceIdmlBytes, replacements });
       outputHashes.push(composed.outputSha256);
       const structuralValidationReport = await validateIssueCompositionOutput(sourceIdmlBytes, composed.buffer, replacements);
@@ -286,7 +289,7 @@ for (const scenario of recoveryFaultCases) test(`real composer and durable store
   assert.equal(qc.structuralValidationReport.status, 'passed');
   assert.equal(qc.structuralValidationReport.outputSha256, outputHashes[0]);
   assert.deepEqual(qc.structuralValidationReport.verifiedStories, request.articles.map((article) => article.targetStoryId));
-  assert.deepEqual(await validateIssueCompositionOutput(sourceIdml, await reopenedArtifacts.read(recovered.derivativeArtifactId!), expectedReplacements()), qc.structuralValidationReport);
+  assert.deepEqual(await validateIssueCompositionOutput(sourceIdml, await reopenedArtifacts.read(recovered.derivativeArtifactId!), await expectedReplacements()), qc.structuralValidationReport);
   await inspectIdmlBuffer(await reopenedArtifacts.read(recovered.derivativeArtifactId!), { fileId: 'recovered-derivative', fileName: 'recovered.idml' });
 
   const repeated = await reopenedService.compose(request);
