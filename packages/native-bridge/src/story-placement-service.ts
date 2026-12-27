@@ -19,6 +19,20 @@ import {
   type OverflowDiagnostic,
   type OverflowLayoutResult,
 } from '../../story-flow/src/index.ts';
+import type {
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+
+export type {
+  DirectDocxPlacementBase,
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+export {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+} from './placement-guard-builder.ts';
 
 export interface DocxPlacementBlock {
   readonly sourceOrder: number;
@@ -33,7 +47,7 @@ export interface DocxPlacementBlock {
   }>;
 }
 
-export interface NativeDocxPlacementRequest {
+export interface NativeDocxPlacementRequest extends PlacementGuardFields {
   readonly runDir: string;
   readonly docxBuffer: Buffer;
   readonly docxSha256: string;
@@ -275,64 +289,17 @@ export class DocxPlacementError extends Error {
   }
 }
 
-export async function placeDocxIntoNativeStory(
-  request: NativeDocxPlacementRequest,
-): Promise<NativeDocxPlacementReceipt> {
-  // 1. Optimistic concurrency check (expectedVersion)
-  if (request.expectedVersion !== request.currentPlanVersion) {
-    throw new DocxPlacementError(
-      'SURUM_CAKISMASI',
-      `Plan version conflict (expected: v${request.expectedVersion}, current: v${request.currentPlanVersion})`,
-    );
-  }
-
-  // 2. Story target authorization (validateStoryTarget)
-  // Determine effective operation ID: bind to caller operationId or authentic approved ID
-  const effectiveOperationId = request.operationId ?? (
-    request.semanticContext.approvedOperationIds.size === 1
-      ? Array.from(request.semanticContext.approvedOperationIds)[0]!
-      : `op-place-docx-${Date.now()}`
-  );
-
-  // Construct EditOperation for validation with authentic approval enforcement
-  const op: EditOperation = {
-    schemaVersion: SCHEMA_VERSION,
-    operationId: effectiveOperationId,
-    documentFingerprint: request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint,
-    operation: 'replace_story_content',
-    target: {
-      storyId: request.targetStoryId,
-    },
-    bindingState: 'confirmed',
-    preconditions: [],
-    preserve: [],
-    requiresApproval: true,
-  };
-
-  try {
-    validateStoryTarget(op, request.semanticContext);
-  } catch (err: unknown) {
-    const message = err instanceof Error
-      ? err.message
-      : typeof err === 'object' && err !== null && 'message' in err
-        ? String((err as { message?: unknown }).message)
-        : '';
-    if (message.includes('ONAY_GEREKLI')) {
-      throw new DocxPlacementError('ONAY_GEREKLI', message);
-    }
-    throw err;
-  }
-
-  // 3. Parse DOCX and verify Content Ledger loss-accounting
-  const structuredArticle = await parseDocxBuffer(request.docxBuffer, {
-    articleId: `art-${request.targetStoryId}`,
-    sourceFileId: `file-${request.docxSha256.slice(0, 12)}`,
-    fileName: 'article.docx',
-  });
-
-  const contentLedger: DocxContentLedger = await buildDocxContentLedger(request.docxBuffer, {
-    articleId: `art-${request.targetStoryId}`,
-    sourceFileId: `file-${request.docxSha256.slice(0, 12)}`,
+async function extractDocxPlacementBlocks(
+  docxBuffer: Buffer,
+  docxSha256: string,
+  targetStoryId: string,
+): Promise<{
+  readonly placementBlocks: readonly DocxPlacementBlock[];
+  readonly expectedCanonicalText: string;
+}> {
+  const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
+    articleId: `art-${targetStoryId}`,
+    sourceFileId: `file-${docxSha256.slice(0, 12)}`,
   });
 
   // Verify unsupported blocks: fail closed on unhandled loss
@@ -383,7 +350,124 @@ export async function placeDocxIntoNativeStory(
     );
   }
 
-  const expectedCanonicalText = expectedTextSegments.join('\r');
+  return {
+    placementBlocks,
+    expectedCanonicalText: expectedTextSegments.join('\r'),
+  };
+}
+
+/**
+ * Deterministic pre-dispatch overflow validation for direct DOCX publishing.
+ * Runs before `onBeforeDispatch` and InDesign fixture creation when
+ * `guards.overflowLayout` is supplied, failing closed with
+ * `DocxPlacementError('OVERFLOW_YERLESIM_REDDEDILDI', ...)`.
+ */
+export async function validateDirectDocxOverflowPreDispatch(input: {
+  readonly docxBuffer: Buffer;
+  readonly docxSha256: string;
+  readonly targetStoryId: string;
+  readonly guards: ExhaustivePlacementGuardFields;
+}): Promise<OverflowPlacementValidationResult | null> {
+  const { docxBuffer, docxSha256, targetStoryId, guards } = input;
+  if (guards.overflowLayout === undefined) {
+    return null;
+  }
+
+  const { placementBlocks } = await extractDocxPlacementBlocks(
+    docxBuffer,
+    docxSha256,
+    targetStoryId,
+  );
+
+  const expectedSourceTextHash = computeOverflowSourceTextHash(
+    placementBlocks.map((b) => ({
+      sourceBlockId: b.sourceBlockId,
+      orderIndex: b.sourceOrder,
+      text: b.text,
+    })),
+  );
+
+  const preflight = validateOverflowLayoutBeforePlacement(guards.overflowLayout, {
+    ...(targetStoryId !== 'auto' ? { expectedStoryId: targetStoryId } : {}),
+    expectedBlockCount: placementBlocks.length,
+    expectedSourceDocumentSha256: docxSha256,
+    expectedSourceTextHash,
+    expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.expectedVersion,
+    expectedFrameAssignmentsHash: guards.expectedOverflowFrameAssignmentsHash,
+    requireZeroOverset: true,
+  });
+
+  if (!preflight.ok) {
+    throw new DocxPlacementError(
+      'OVERFLOW_YERLESIM_REDDEDILDI',
+      `Pre-flight overflow layout validation refused placement: ${preflight.reasons.join(' | ')}`,
+    );
+  }
+
+  return preflight;
+}
+
+export async function placeDocxIntoNativeStory(
+  request: NativeDocxPlacementRequest,
+): Promise<NativeDocxPlacementReceipt> {
+  // 1. Optimistic concurrency check (expectedVersion)
+  if (request.expectedVersion !== request.currentPlanVersion) {
+    throw new DocxPlacementError(
+      'SURUM_CAKISMASI',
+      `Plan version conflict (expected: v${request.expectedVersion}, current: v${request.currentPlanVersion})`,
+    );
+  }
+
+  // 2. Story target authorization (validateStoryTarget)
+  // Determine effective operation ID: bind to caller operationId or authentic approved ID
+  const effectiveOperationId = request.operationId ?? (
+    request.semanticContext.approvedOperationIds.size === 1
+      ? Array.from(request.semanticContext.approvedOperationIds)[0]!
+      : `op-place-docx-${Date.now()}`
+  );
+
+  // Construct EditOperation for validation with authentic approval enforcement
+  const op: EditOperation = {
+    schemaVersion: SCHEMA_VERSION,
+    operationId: effectiveOperationId,
+    documentFingerprint: request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint,
+    operation: 'replace_story_content',
+    target: {
+      storyId: request.targetStoryId,
+    },
+    bindingState: 'confirmed',
+    preconditions: [],
+    preserve: [],
+    requiresApproval: true,
+  };
+
+  try {
+    validateStoryTarget(op, request.semanticContext);
+  } catch (err: unknown) {
+    const message = err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message?: unknown }).message)
+        : '';
+    if (message.includes('ONAY_GEREKLI')) {
+      throw new DocxPlacementError('ONAY_GEREKLI', message);
+    }
+    throw err;
+  }
+
+  // 3. Parse DOCX and verify Content Ledger loss-accounting
+  await parseDocxBuffer(request.docxBuffer, {
+    articleId: `art-${request.targetStoryId}`,
+    sourceFileId: `file-${request.docxSha256.slice(0, 12)}`,
+    fileName: 'article.docx',
+  });
+
+  const { placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
+    request.docxBuffer,
+    request.docxSha256,
+    request.targetStoryId,
+  );
+
   const sourceTextSha256 = createHash('sha256').update(expectedCanonicalText, 'utf8').digest('hex');
 
   // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)
