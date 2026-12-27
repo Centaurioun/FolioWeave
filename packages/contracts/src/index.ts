@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+import { createAISuggestionContracts } from './ai-suggestion-jobs.ts';
+export * from './ai-suggestion-jobs.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -2050,80 +2052,12 @@ export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 // 8. AI PROPOSAL CONTRACTS (Section 6.6 & 16)
 // ---------------------------------------------------------------------------
 
-export const AISuggestionSourceSchema = z.enum(['gemini', 'deterministic-offline']);
-export type AISuggestionSource = z.infer<typeof AISuggestionSourceSchema>;
-
-export const AISuggestionMatchStatusSchema = z.enum(['matched', 'no-match']);
-export type AISuggestionMatchStatus = z.infer<typeof AISuggestionMatchStatusSchema>;
-
-export const AISuggestionJobModeSchema = z.enum(['gemini', 'offline']);
-export type AISuggestionJobMode = z.infer<typeof AISuggestionJobModeSchema>;
-
-export const AISuggestionJobStateSchema = z.enum([
-  'queued',
-  'running',
-  'completed',
-  'completed-fallback',
-  'cancelled',
-  'failed',
-]);
-export type AISuggestionJobState = z.infer<typeof AISuggestionJobStateSchema>;
-
-export const AISuggestionFallbackReasonSchema = z.enum([
-  'offline',
-  'timeout',
-  'provider-error',
-  'cancelled',
-]);
-export type AISuggestionFallbackReason = z.infer<typeof AISuggestionFallbackReasonSchema>;
-
-export const AIArticleProposalSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  articleId: z.string().min(1),
-  suggestedEditorialType: EditorialContentRoleSchema,
-  recommendedArchetypeIds: z.array(z.string().min(1)),
-  rationale: z.string().min(1),
-  confidence: z.number().min(0).max(1),
-  unknowns: z.array(z.string()),
-  reviewRequired: z.literal(true),
-  source: AISuggestionSourceSchema.optional(),
-  matchStatus: AISuggestionMatchStatusSchema.optional(),
-}).superRefine((proposal, ctx) => {
-  if (proposal.matchStatus === 'matched' && proposal.recommendedArchetypeIds.length === 0) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['recommendedArchetypeIds'],
-      message: 'Matched AI proposals must include at least one recommended archetype ID.',
-    });
-  }
-  if (proposal.matchStatus === 'no-match' && proposal.recommendedArchetypeIds.length > 0) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['recommendedArchetypeIds'],
-      message: 'No-match AI abstentions must not include recommended archetype IDs.',
-    });
-  }
-});
-
+const { AIArticleProposalSchema, AISuggestionJobSchema } = createAISuggestionContracts(
+  SCHEMA_VERSION,
+  EditorialContentRoleSchema,
+);
+export { AIArticleProposalSchema, AISuggestionJobSchema };
 export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;
-
-export const AISuggestionJobSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  jobId: z.string().min(1),
-  projectId: z.string().min(1),
-  articleId: z.string().min(1),
-  mode: AISuggestionJobModeSchema,
-  state: AISuggestionJobStateSchema,
-  stage: z.string().min(1),
-  fallbackReason: AISuggestionFallbackReasonSchema.optional(),
-  errorCode: z.string().min(1).optional(),
-  proposal: AIArticleProposalSchema.optional(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  completedAt: z.string().optional(),
-  cancellable: z.boolean(),
-});
-
 export type AISuggestionJob = z.infer<typeof AISuggestionJobSchema>;
 
 // ---------------------------------------------------------------------------

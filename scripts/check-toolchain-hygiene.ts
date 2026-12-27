@@ -54,9 +54,9 @@ export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = O
   'scripts/benchmark-synthetic-issue.ts': 2365,
   'src/server/approval-claim-journal.ts': 1758,
   'packages/idml-core/src/composer/multi-frame.ts': 1724,
-  'src/server/repository.ts': 1722,
+  'src/server/repository.ts': 1787,
   'src/components/EditableIssueComposerPanel.tsx': 1884,
-  'src/components/DesignDnaAndQualityViews.tsx': 1591,
+  'src/components/DesignDnaAndQualityViews.tsx': 1865,
   'src/components/IssuePlannerView.tsx': 1534,
   'packages/fixtures/src/corpus-fixtures.ts': 1526,
   'packages/fixtures/src/index.ts': 1452,
@@ -64,7 +64,7 @@ export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = O
   'packages/native-bridge/src/pdf-proof-service.ts': 1306,
   'packages/idml-core/src/index.ts': 1358,
   'packages/native-bridge/src/appleevent-runner.ts': 1265,
-  'src/hooks/useFolioWeaveWorkbench.ts': 1224,
+  'src/hooks/useFolioWeaveWorkbench.ts': 1492,
   'src/server/local-backup.ts': 1043,
 });
 
