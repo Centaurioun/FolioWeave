@@ -7,6 +7,8 @@ import { CanonicalizationError, canonicalizeUtf8NfcJson } from '@folioweave/cont
 import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
   preIntentBindingDigest, type PreIntentBinding, type TrustedPreIntentVerifier,
   type DispatchHostBinding, type RecoveryBinding, type TrustedRecoveryVerifier } from './execution-authority-reconciliation.js';
+import { fencedSqliteTransaction } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 type Outcome = 'succeeded' | 'failed' | 'unknown';
 type Row = Record<string, string | number | null>;
@@ -101,15 +103,25 @@ function privateDatabase(path: string) {
   return s;
 }
 
-export function openExecutionAuthority(options: { dataRoot: string; initialize?: boolean; now?: () => number; recoveryVerifier?: TrustedRecoveryVerifier; preIntentVerifier?: TrustedPreIntentVerifier }) {
-  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier']);
+export function openExecutionAuthority(options: {
+  dataRoot: string;
+  initialize?: boolean;
+  now?: () => number;
+  recoveryVerifier?: TrustedRecoveryVerifier;
+  preIntentVerifier?: TrustedPreIntentVerifier;
+  fenceToken?: WriterFenceToken;
+  beforeCommitHook?: () => void;
+}) {
+  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier', 'fenceToken', 'beforeCommitHook']);
   if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
       resolve(options.dataRoot) !== options.dataRoot ||
       (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
-      (options.now !== undefined && typeof options.now !== 'function')) fail('INVALID_OPTIONS');
+      (options.now !== undefined && typeof options.now !== 'function') ||
+      (options.beforeCommitHook !== undefined && typeof options.beforeCommitHook !== 'function')) fail('INVALID_OPTIONS');
   const root = options.dataRoot;
   if (!existsSync(root)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
+    assertWriterFenceToken(options.fenceToken);
     mkdirSync(root, { recursive: true, mode: 0o700 });
   }
   const rootStat = privateDirectory(root);
@@ -117,6 +129,7 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   let created = false;
   if (!existsSync(path)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
+    assertWriterFenceToken(options.fenceToken);
     // Exclusive creation prevents a second initializer from overwriting a database.
     const fd = openSync(path, 'wx', 0o600);
     closeSync(fd);
@@ -142,10 +155,12 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
   try {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
     if (created) {
+      assertWriterFenceToken(options.fenceToken);
       db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
       try {
         db.exec(SCHEMA);
         run('INSERT INTO identity VALUES (1,4,?,?,?,?,?,?)', ...identity, randomUUID());
+        assertWriterFenceToken(options.fenceToken);
         db.exec('COMMIT');
       } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
     } else {
@@ -160,14 +175,14 @@ export function openExecutionAuthority(options: { dataRoot: string; initialize?:
 
   function transaction<T>(fn: () => T): T {
     if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
-    verifyIdentity();
-    db.exec('BEGIN IMMEDIATE');
-    let result: T;
-    try { verifyIdentity(); result = fn(); }
-    catch (e) { try { db.exec('ROLLBACK'); } catch { poisoned = true; } throw e; }
-    try { db.exec('COMMIT'); }
-    catch (e) { poisoned = true; try { db.exec('ROLLBACK'); } catch {} throw e; }
-    return result;
+    return fencedSqliteTransaction({
+      db,
+      fenceToken: options.fenceToken,
+      verifyIdentity,
+      onBeforeCommit: options.beforeCommitHook,
+      onPoison: () => { poisoned = true; },
+      fn,
+    });
   }
   function audit(event: string, runId: string, detail: object, at: number) {
     run('INSERT INTO audit(at,event,run_id,detail) VALUES(?,?,?,?)', at, event, runId, canonical(detail));
