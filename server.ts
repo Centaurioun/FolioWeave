@@ -1089,6 +1089,23 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
+  const resolveDesignDnaMutationErrorStatus = (
+    message: string,
+    notFoundPrefixes: readonly string[],
+  ): 404 | 422 | 503 => {
+    if (
+      message.startsWith('REPOSITORY_READ_ONLY') ||
+      message.startsWith('PROJECT_WRITER_') ||
+      message.startsWith('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED')
+    ) {
+      return 503;
+    }
+    if (notFoundPrefixes.some((prefix) => message.startsWith(prefix))) {
+      return 404;
+    }
+    return 422;
+  };
+
   app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
@@ -1105,7 +1122,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
-      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      const status = resolveDesignDnaMutationErrorStatus(message, ['PROJE_BULUNAMADI']);
       return res.status(status).json({ error: message });
     }
   });
@@ -1132,10 +1149,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
         });
       }
-      const status =
-        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_RULE_NOT_FOUND')
-          ? 404
-          : 422;
+      const status = resolveDesignDnaMutationErrorStatus(message, [
+        'PROJE_BULUNAMADI',
+        'DESIGN_DNA_RULE_NOT_FOUND',
+      ]);
       return res.status(status).json({ error: message });
     }
   });
@@ -1166,10 +1183,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
         });
       }
-      const status =
-        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
-          ? 404
-          : 422;
+      const status = resolveDesignDnaMutationErrorStatus(message, [
+        'PROJE_BULUNAMADI',
+        'DESIGN_DNA_ARCHETYPE_NOT_FOUND',
+      ]);
       return res.status(status).json({ error: message });
     }
   });
@@ -1196,12 +1213,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
         });
       }
-      const status =
-        message.startsWith('PROJE_BULUNAMADI') ||
-        message.startsWith('MAKALE_BULUNAMADI') ||
-        message.startsWith('DESIGN_DNA_ARCHETYPE_NOT_FOUND')
-          ? 404
-          : 422;
+      const status = resolveDesignDnaMutationErrorStatus(message, [
+        'PROJE_BULUNAMADI',
+        'MAKALE_BULUNAMADI',
+        'DESIGN_DNA_ARCHETYPE_NOT_FOUND',
+      ]);
       return res.status(status).json({ error: message });
     }
   });

@@ -594,6 +594,18 @@ export class ProjectRepository {
     assertProjectRepositoryWritable(this);
   }
 
+  private runWritableMutation<T>(mutate: () => T): T {
+    this.assertWritable();
+    try {
+      const result = mutate();
+      this.persist();
+      return result;
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
+  }
+
   listProjects(): ProjectRecord[] {
     return Array.from(this.projects.values());
   }
@@ -1298,14 +1310,14 @@ export class ProjectRepository {
       eraLabel: options?.eraLabel,
     });
 
-    this.designDnaStates.set(projectId, state);
-    this.designProfiles.set(projectId, designProfile);
-    this.persist();
-
-    return {
-      designProfile,
-      designDna: buildProjectDesignDnaSummary(state),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, state);
+      this.designProfiles.set(projectId, designProfile);
+      return {
+        designProfile,
+        designDna: buildProjectDesignDnaSummary(state),
+      };
+    });
   }
 
   reviewDesignDnaRule(
@@ -1350,15 +1362,15 @@ export class ProjectRepository {
       state: nextState,
     });
 
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.persist();
-
-    return {
-      rule: updatedRule,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      return {
+        rule: updatedRule,
+        designProfile: nextProfile,
+        designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      };
+    });
   }
 
   reviewDesignDnaArchetype(
@@ -1403,15 +1415,15 @@ export class ProjectRepository {
       state: nextState,
     });
 
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.persist();
-
-    return {
-      archetype: updatedArchetype,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      return {
+        archetype: updatedArchetype,
+        designProfile: nextProfile,
+        designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      };
+    });
   }
 
   recordDesignDnaOverride(
@@ -1466,18 +1478,23 @@ export class ProjectRepository {
       overrideKind: input.overrideKind,
     });
 
-    this.designDnaStates.set(projectId, nextState);
-    this.persist();
-
-    return {
-      trace,
-      chainVerification,
-      designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      return {
+        trace,
+        chainVerification,
+        designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
+      };
+    });
   }
 
   private persist(): void {
-    this.assertWritable();
+    try {
+      this.assertWritable();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
