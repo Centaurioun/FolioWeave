@@ -112,8 +112,14 @@ export interface ValidatedArchiveSession {
   readonly duplicateSpreadPageIds: ReadonlySet<string>;
 }
 
-export { buildIdmlSpreadPreview } from './structural-preview.ts';
-export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export { buildIdmlSpreadPreview, computeSpreadCoordinateEnvelope } from './structural-preview.ts';
+export type {
+  IdmlCoordinateBounds,
+  IdmlSpreadCoordinateEnvelope,
+  IdmlStructuralPreviewItem,
+  IdmlStructuralSpreadPreview,
+  SpreadCoordinateEnvelopeInput,
+} from './structural-preview.ts';
 export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB

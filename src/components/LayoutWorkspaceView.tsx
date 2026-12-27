@@ -20,6 +20,7 @@ import {
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
+import { computeSpreadCoordinateEnvelope } from '../../packages/idml-core/src/structural-preview.ts';
 import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
@@ -42,13 +43,70 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
     ...spreadImages.filter((im) => (im.spreadType !== 'master-spread' || layers.master) && (!im.worldBounds || im.geometry?.geometryResolution !== 'resolved')),
     ...spreadFrames.filter((tf) => (tf.spreadType !== 'master-spread' || layers.master) && (!tf.worldBounds || tf.geometry?.geometryResolution !== 'resolved')),
   ];
+
+  const placedImages = layers.image
+    ? spreadImages
+        .filter((im) => im.spreadType !== 'master-spread' || layers.master)
+        .map((im) => ({
+          im,
+          bounds: layers.resolved && im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null,
+        }))
+        .filter((entry): entry is { im: StructuralImage; bounds: NonNullable<StructuralImage['worldBounds']> } => Boolean(entry.bounds))
+    : [];
+
+  const placedFrames = layers.text
+    ? spreadFrames
+        .filter((tf) => tf.spreadType !== 'master-spread' || layers.master)
+        .map((tf) => {
+          const resolution = tf.geometry?.geometryResolution;
+          const bounds =
+            resolution === 'resolved' && layers.resolved
+              ? tf.worldBounds
+              : resolution === 'ambiguous' && layers.ambiguous && tf.geometry?.coordinateFrame === 'spread-world'
+              ? tf.worldBounds
+              : null;
+          return { tf, resolution, bounds };
+        })
+        .filter((entry): entry is { tf: StructuralTextFrame; resolution: typeof entry.resolution; bounds: NonNullable<StructuralTextFrame['worldBounds']> } => Boolean(entry.bounds))
+    : [];
+
+  const envelope = computeSpreadCoordinateEnvelope({
+    pages: activeSpread.pages,
+    frames: [
+      ...placedImages.map(({ im }) => im),
+      ...placedFrames.map(({ tf }) => tf),
+    ],
+  });
+
+  const visualScale = Math.max(0.45, Math.min(2.5, Math.max(envelope.width, envelope.height) / 1200));
+  const scaleMetric = (value: number) => Math.round(value * visualScale * 100) / 100;
+  const strokeBase = scaleMetric(2);
+  const strokeThin = scaleMetric(1.5);
+  const strokeSelected = scaleMetric(4);
+  const dashPattern = `${scaleMetric(5)} ${scaleMetric(5)}`;
+
+  const spreadFindings = layers.findings
+    ? findings.filter(
+        (finding) =>
+          spreadFrames.some((frame) => frame.frameId === finding.targetId) ||
+          spreadImages.some((frame) => frame.frameId === finding.targetId)
+      )
+    : [];
+
+  const hasFooterNotices =
+    layers.raw ||
+    layers.resolved ||
+    layers.ambiguous ||
+    unavailableObjects.length > 0 ||
+    spreadFindings.length > 0;
+
   return (<>
                   {/* Interactive SVG Spread Schematic */}
                   <svg
                     id="structural-spread-canvas"
-                    viewBox="-20 -20 1240 940"
+                    viewBox={envelope.viewBox}
                     className="w-full h-auto bg-[#E2DDD3] border border-[#D6CEBE] rounded"
-                    role="img"
+                    role="group"
                     aria-label={`Forma ${activeSpread.spreadId} yaklaşık yapısal IDML şeması`}
                   >
                     {/* Pages */}
@@ -59,8 +117,8 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                         bottom: 841.89,
                         right: (pIdx + 1) * 595.28,
                       };
-                      const w = Math.max(100, b.right - b.left);
-                      const h = Math.max(100, b.bottom - b.top);
+                      const w = Math.max(1, b.right - b.left);
+                      const h = Math.max(1, b.bottom - b.top);
                       return (
                         <g key={page.pageId}>
                           <rect
@@ -70,23 +128,12 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             height={h}
                             fill="#FBF9F5"
                             stroke="#A8A29E"
-                            strokeWidth={2}
-                          />
-                          {/* Margin Guide */}
-                          <rect
-                            x={b.left + 48}
-                            y={b.top + 60}
-                            width={Math.max(20, w - 96)}
-                            height={Math.max(20, h - 120)}
-                            fill="none"
-                            stroke="#E7E2D8"
-                            strokeDasharray="6 4"
-                            strokeWidth={1.5}
+                            strokeWidth={strokeBase}
                           />
                           <text
-                            x={b.left + 24}
-                            y={b.bottom - 20}
-                            fontSize="18"
+                            x={b.left + scaleMetric(24)}
+                            y={b.bottom - scaleMetric(20)}
+                            fontSize={scaleMetric(18)}
                             fontFamily="IBM Plex Mono, monospace"
                             fill="#57534E"
                           >
@@ -97,11 +144,9 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                     })}
 
                     {/* Image Frames */}
-                    {layers.image && spreadImages.filter((im) => im.spreadType !== 'master-spread' || layers.master).map((im) => {
-                      const b = layers.resolved && im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null;
-                      if (!b) return null;
-                      const w = Math.max(40, b.right - b.left);
-                      const h = Math.max(40, b.bottom - b.top);
+                    {placedImages.map(({ im, bounds: b }) => {
+                      const w = Math.max(1, b.right - b.left);
+                      const h = Math.max(1, b.bottom - b.top);
                       return (
                         <g key={im.frameId}>
                           <rect
@@ -112,7 +157,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             fill="#DBEAFE"
                             fillOpacity={0.65}
                             stroke="#1E3A8A"
-                            strokeWidth={2}
+                            strokeWidth={strokeBase}
                           />
                           <line
                             x1={b.left}
@@ -120,7 +165,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             x2={b.right}
                             y2={b.bottom}
                             stroke="#93C5FD"
-                            strokeWidth={1.5}
+                            strokeWidth={strokeThin}
                           />
                           <line
                             x1={b.right}
@@ -128,12 +173,12 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             x2={b.left}
                             y2={b.bottom}
                             stroke="#93C5FD"
-                            strokeWidth={1.5}
+                            strokeWidth={strokeThin}
                           />
                           {layers.identity && <text
-                            x={b.left + 14}
-                            y={b.top + 28}
-                            fontSize="16"
+                            x={b.left + scaleMetric(14)}
+                            y={b.top + scaleMetric(28)}
+                            fontSize={scaleMetric(16)}
                             fontFamily="IBM Plex Mono, monospace"
                             fill="#1E3A8A"
                             fontWeight="600"
@@ -141,27 +186,24 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             [Görsel Çerçevesi: {im.frameId}]
                           </text>}
                           {layers.identity && <text
-                            x={b.left + 14}
-                            y={b.top + 50}
-                            fontSize="14"
+                            x={b.left + scaleMetric(14)}
+                            y={b.top + scaleMetric(50)}
+                            fontSize={scaleMetric(14)}
                             fontFamily="IBM Plex Mono, monospace"
                             fill="#1E40AF"
                           >
                             {im.linkedResourceUri ?? 'Bağlı URI Yok'}
                           </text>}
-                          {layers.pages && <text x={b.left + 14} y={b.top + 70} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#1E3A8A">Page: {im.geometry?.pageAssignment?.candidatePageIds.join(', ') || im.pageName || 'unassigned'}</text>}
-                          {layers.findings && <text x={b.left + 14} y={b.top + 88} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#B45309">{im.geometry?.geometryResolution ?? 'unsupported'}</text>}
+                          {layers.pages && <text x={b.left + scaleMetric(14)} y={b.top + scaleMetric(70)} fontSize={scaleMetric(12)} fontFamily="IBM Plex Mono, monospace" fill="#1E3A8A">Page: {im.geometry?.pageAssignment?.candidatePageIds.join(', ') || im.pageName || 'unassigned'}</text>}
+                          {layers.findings && <text x={b.left + scaleMetric(14)} y={b.top + scaleMetric(88)} fontSize={scaleMetric(12)} fontFamily="IBM Plex Mono, monospace" fill="#B45309">{im.geometry?.geometryResolution ?? 'unsupported'}</text>}
                         </g>
                       );
                     })}
 
                     {/* TextFrames */}
-                    {layers.text && spreadFrames.filter((tf) => tf.spreadType !== 'master-spread' || layers.master).map((tf) => {
-                      const resolution = tf.geometry?.geometryResolution;
-                      const b = resolution === 'resolved' && layers.resolved ? tf.worldBounds : resolution === 'ambiguous' && layers.ambiguous && tf.geometry?.coordinateFrame === 'spread-world' ? tf.worldBounds : null;
-                      if (!b) return null;
-                      const w = Math.max(40, b.right - b.left);
-                      const h = Math.max(40, b.bottom - b.top);
+                    {placedFrames.map(({ tf, resolution, bounds: b }) => {
+                      const w = Math.max(1, b.right - b.left);
+                      const h = Math.max(1, b.bottom - b.top);
                       const isSelected = selectedFrameId === tf.frameId;
                       const strokeColor = !tf.parentStoryResolved
                         ? '#DC2626'
@@ -169,11 +211,39 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                         ? '#9A3412'
                         : '#15803D';
 
+                      const frameFindings = layers.findings
+                        ? findings.filter((finding) => finding.targetId === tf.frameId)
+                        : [];
+                      const pageText =
+                        tf.geometry?.pageAssignment?.status === 'resolved'
+                          ? `Page ${tf.pageId ?? tf.pageName ?? ''}`
+                          : `Candidates: ${tf.geometry?.pageAssignment?.candidatePageIds.join(', ') || 'none'}`;
+                      const ambiguousText = `Ambiguous: ${tf.geometry?.pageAssignment?.reason ?? 'reason unavailable'}`;
+                      const chainText = `Zincir: ${tf.previousFrameId ?? 'baş'} → ${tf.nextFrameId ?? 'son'}`;
+                      const frameLabelParts = [
+                        `TextFrame: ${tf.frameId}`,
+                        `ParentStory: "${tf.parentStoryId ?? 'n'}" ${tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}`,
+                        ...(layers.pages ? [pageText] : []),
+                        ...(layers.ambiguous && resolution === 'ambiguous' ? [ambiguousText] : []),
+                        ...frameFindings.map((finding) => `${finding.severity}: ${finding.code}`),
+                        ...(tf.previousFrameId || tf.nextFrameId ? [chainText] : []),
+                      ];
+
                       return (
                         <g
                           key={tf.frameId}
+                          tabIndex={0}
+                          role="button"
+                          aria-pressed={isSelected}
+                          aria-label={frameLabelParts.join(' ')}
                           onClick={() => onSelectFrame(tf.frameId, tf.parentStoryId)}
-                          className="cursor-pointer"
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                              event.preventDefault();
+                              onSelectFrame(tf.frameId, tf.parentStoryId);
+                            }
+                          }}
+                          className="cursor-pointer focus:outline-none focus-visible:outline-2 focus-visible:outline-[#9A3412] focus-visible:outline-offset-2"
                         >
                           <rect
                             x={b.left}
@@ -189,7 +259,7 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                             }
                             fillOpacity={0.65}
                             stroke={strokeColor}
-                            strokeWidth={isSelected ? 4 : 2}
+                            strokeWidth={isSelected ? strokeSelected : strokeBase}
                           />
                           {tf.columnCount === 2 && (
                             <line
@@ -198,54 +268,83 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                               x2={b.left + w / 2}
                               y2={b.bottom}
                               stroke={strokeColor}
-                              strokeDasharray="5 5"
-                              strokeWidth={1.5}
+                              strokeDasharray={dashPattern}
+                              strokeWidth={strokeThin}
                             />
                           )}
                           {layers.identity && <text
-                            x={b.left + 12}
-                            y={b.top + 26}
-                            fontSize="16"
+                            x={b.left + scaleMetric(12)}
+                            y={b.top + scaleMetric(26)}
+                            fontSize={scaleMetric(16)}
                             fontFamily="IBM Plex Mono, monospace"
                             fill="#1C1917"
                             fontWeight="600"
                           >
-                            TextFrame: {tf.frameId}
+                            TextFrame: {tf.frameId}{' '}
                           </text>}
                           {layers.identity && <text
-                            x={b.left + 12}
-                            y={b.top + 48}
-                            fontSize="15"
+                            x={b.left + scaleMetric(12)}
+                            y={b.top + scaleMetric(48)}
+                            fontSize={scaleMetric(15)}
                             fontFamily="IBM Plex Mono, monospace"
                             fill={!tf.parentStoryResolved ? '#DC2626' : '#15803D'}
                           >
                             ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
-                            {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}
+                            {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}{' '}
                           </text>}
-                          {layers.pages && <text x={b.left + 12} y={b.top + 88} fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#57534E">{tf.geometry?.pageAssignment?.status === 'resolved' ? `Page ${tf.pageId ?? tf.pageName ?? ''}` : `Candidates: ${tf.geometry?.pageAssignment?.candidatePageIds.join(', ') || 'none'}`}</text>}
-                          {layers.ambiguous && resolution === 'ambiguous' && <text x={b.left + 12} y={b.top + 106} fontSize="12" fill="#92400E">Ambiguous: {tf.geometry?.pageAssignment?.reason ?? 'reason unavailable'}</text>}
-                          {layers.findings && findings.filter((finding) => finding.targetId === tf.frameId).map((finding) => <text key={finding.findingId} x={b.left + 12} y={b.bottom - 8} fontSize="11" fill="#B45309">{finding.severity}: {finding.code}</text>)}
+                          {layers.pages && <text x={b.left + scaleMetric(12)} y={b.top + scaleMetric(88)} fontSize={scaleMetric(12)} fontFamily="IBM Plex Mono, monospace" fill="#57534E">{pageText}{' '}</text>}
+                          {layers.ambiguous && resolution === 'ambiguous' && <text x={b.left + scaleMetric(12)} y={b.top + scaleMetric(106)} fontSize={scaleMetric(12)} fill="#92400E">{ambiguousText}{' '}</text>}
+                          {frameFindings.map((finding) => <text key={finding.findingId} x={b.left + scaleMetric(12)} y={b.bottom - scaleMetric(8)} fontSize={scaleMetric(11)} fill="#B45309">{finding.severity}: {finding.code}{' '}</text>)}
                           {(tf.previousFrameId || tf.nextFrameId) && (
                             <text
-                              x={b.left + 12}
-                              y={b.top + 70}
-                              fontSize="13"
+                              x={b.left + scaleMetric(12)}
+                              y={b.top + scaleMetric(70)}
+                              fontSize={scaleMetric(13)}
                               fontFamily="IBM Plex Mono, monospace"
                               fill="#57534E"
                             >
-                              Zincir: {tf.previousFrameId ?? 'baş'} → {tf.nextFrameId ?? 'son'}
+                              {chainText}{' '}
                             </text>
                           )}
                         </g>
                       );
                     })}
-                    {(layers.raw || layers.resolved) && <g aria-label="Coordinate evidence legend"><text x="16" y="862" fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#44403C">{layers.raw ? 'Raw object coordinates are listed in inspector; no cross-frame transform inferred.' : ''}{layers.raw && layers.resolved ? ' · ' : ''}{layers.resolved ? 'Resolved overlays require resolved spread-world bounds.' : ''}</text></g>}
-                    {layers.ambiguous && <g aria-label="Ambiguous geometry notice"><text x="16" y="846" fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#92400E">Ambiguous raw-object bounds remain in inspector; no spread placement inferred.</text></g>}
-                    {unavailableObjects.length > 0 && <g aria-label="Unavailable geometry notice"><text x="16" y="890" fontSize="12" fontFamily="IBM Plex Mono, monospace" fill="#7C2D12">Geometri kullanılamıyor: {unavailableObjects.length} nesne forma üzerinde konumlandırılamadı; kimlik ve ham koordinatlar denetçide listelenir.</text></g>}
-                    {layers.findings && findings.filter((finding) => spreadFrames.some((frame) => frame.frameId === finding.targetId) || spreadImages.some((frame) => frame.frameId === finding.targetId)).map((finding, index) => <g key={finding.findingId} aria-label="Validation finding"><text x="16" y={828 - index * 14} fontSize="11" fontFamily="IBM Plex Mono, monospace" fill="#B45309">Finding {finding.severity}: {finding.code} · {finding.targetId ?? finding.filePath ?? ''}</text></g>)}
                   </svg>
 
-</>);
+                  {hasFooterNotices && (
+                    <footer
+                      aria-label="Yapısal şema koordinat ve bulgu özeti"
+                      className="mt-2 rounded border border-[#D6CEBE] bg-[#FBF9F5] px-3 py-2 space-y-1 text-[11px] font-mono text-[#44403C]"
+                    >
+                      {(layers.raw || layers.resolved) && (
+                        <p aria-label="Coordinate evidence legend">
+                          {layers.raw ? 'Raw object coordinates are listed in inspector; no cross-frame transform inferred.' : ''}
+                          {layers.raw && layers.resolved ? ' · ' : ''}
+                          {layers.resolved ? 'Resolved overlays require resolved spread-world bounds.' : ''}
+                        </p>
+                      )}
+                      {layers.ambiguous && (
+                        <p aria-label="Ambiguous geometry notice" className="text-[#92400E]">
+                          Ambiguous raw-object bounds remain in inspector; no spread placement inferred.
+                        </p>
+                      )}
+                      {unavailableObjects.length > 0 && (
+                        <p aria-label="Unavailable geometry notice" className="text-[#7C2D12]">
+                          Geometri kullanılamıyor: {unavailableObjects.length} nesne forma üzerinde konumlandırılamadı; kimlik ve ham koordinatlar denetçide listelenir.
+                        </p>
+                      )}
+                      {spreadFindings.length > 0 && (
+                        <ul aria-label="Validation findings" className="space-y-0.5 text-[#B45309]">
+                          {spreadFindings.map((finding) => (
+                            <li key={finding.findingId} aria-label="Validation finding">
+                              Finding {finding.severity}: {finding.code} · {finding.targetId ?? finding.filePath ?? ''}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </footer>
+                  )}
+  </>);
 }
 
 type CompletedIssueCompositionRecord = IssueCompositionRecord & {
