@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { UploadedFileProofKindSchema } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
+import { READ_MAX_BYTES } from './read-contract.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
 export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
@@ -19,6 +20,24 @@ const OverviewOutput = z.object({
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
 
+function serializeBoundedToolOutput<T>(schema: z.ZodType<T>, value: unknown) {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    return {
+      isError: true as const,
+      content: [{ type: 'text' as const, text: 'Tool response failed output validation.' }],
+    };
+  }
+  const serialized = JSON.stringify(parsed.data);
+  if (Buffer.byteLength(serialized, 'utf8') > READ_MAX_BYTES) {
+    return {
+      isError: true as const,
+      content: [{ type: 'text' as const, text: `Tool response exceeds maximum byte limit (${READ_MAX_BYTES} bytes).` }],
+    };
+  }
+  return { content: [{ type: 'text' as const, text: serialized }] };
+}
+
 /** Create a read-only MCP facade over the existing project repository. */
 export function createFolioWeaveMcpServer(repository: ProjectRepository): McpServer {
   const server = new McpServer({ name: 'folioweave-services', version: '1.0.0' });
@@ -33,7 +52,7 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId, name, publicationTitle, createdAt, isSampleData,
     }));
-    return { content: [{ type: 'text', text: JSON.stringify(ProjectListOutput.parse(projects)) }] };
+    return serializeBoundedToolOutput(ProjectListOutput, projects);
   });
 
   server.registerTool('get_project_overview', {
@@ -56,7 +75,7 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
       })),
       counts: overview.counts,
     };
-    return { content: [{ type: 'text', text: JSON.stringify(OverviewOutput.parse(result)) }] };
+    return serializeBoundedToolOutput(OverviewOutput, result);
   });
   return server;
 }

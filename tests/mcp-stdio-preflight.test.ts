@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -9,15 +9,19 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { acquireLocalDataLease, LocalDataLeaseConflictError } from '../src/server/local-backup.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import {
   formatPreflightError,
+  LEGACY_STDIO_OPT_IN_ENV_VAR,
   McpPreflightError,
   preflightMcpDataDir,
   startStdioMcpServer,
   type McpStdioErrorPayload,
 } from '../src/server/mcp/stdio.ts';
+
+const OPT_IN_ENV = { [LEGACY_STDIO_OPT_IN_ENV_VAR]: '1' } as const;
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweave-mcp-preflight-'): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -30,7 +34,7 @@ function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweav
 function runStdioSubprocess(env: Record<string, string | undefined>) {
   const childEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (key === 'FOLIOWEAVE_DATA_DIR' || key === 'NODE_TEST_CONTEXT') continue;
+    if (key === 'FOLIOWEAVE_DATA_DIR' || key === LEGACY_STDIO_OPT_IN_ENV_VAR || key === 'NODE_TEST_CONTEXT') continue;
     if (value !== undefined) childEnv[key] = value;
   }
   for (const [key, value] of Object.entries(env)) {
@@ -52,9 +56,31 @@ function parseStderrError(stderr: string): McpStdioErrorPayload {
   return JSON.parse(lines[lines.length - 1]!) as McpStdioErrorPayload;
 }
 
+test('preflightMcpDataDir fails closed when explicit legacy STDIO opt-in env var is missing or not "1"', (t) => {
+  const dataDir = makeTempDir(t);
+  const invalidValues: Array<string | undefined> = [undefined, '', '0', 'false', 'true', 'yes', ' 1 ', '2'];
+  for (const value of invalidValues) {
+    assert.throws(
+      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataDir, [LEGACY_STDIO_OPT_IN_ENV_VAR]: value } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'LEGACY_STDIO_DISABLED' && error.source === 'env',
+      `Expected LEGACY_STDIO_DISABLED for ${JSON.stringify(value)}`,
+    );
+  }
+  const subprocessResult = runStdioSubprocess({
+    HOME: dataDir,
+    FOLIOWEAVE_DATA_DIR: dataDir,
+  });
+  assert.equal(subprocessResult.status, 1);
+  assert.equal(subprocessResult.stdout, '');
+  const payload = parseStderrError(subprocessResult.stderr);
+  assert.equal(payload.error, 'MCP_STDIO_PREFLIGHT_FAILED');
+  assert.equal(payload.code, 'LEGACY_STDIO_DISABLED');
+  assert.equal(payload.envVar, LEGACY_STDIO_OPT_IN_ENV_VAR);
+});
+
 test('preflightMcpDataDir accepts a valid existing temp directory without mutating it', (t) => {
   const dataDir = makeTempDir(t);
-  const result = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataDir } });
+  const result = preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataDir } });
   assert.equal(result.source, 'env');
   assert.equal(result.dataDir, dataDir);
   assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
@@ -66,13 +92,13 @@ test('preflightMcpDataDir supports default HOME fallback when initialized and fa
   const expectedDefault = path.join(homeDir, '.local', 'share', 'folioweave');
 
   assert.throws(
-    () => preflightMcpDataDir({ env: { HOME: homeDir } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, HOME: homeDir } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND' && error.source === 'default',
   );
   assert.equal(existsSync(path.join(homeDir, '.local')), false);
 
   mkdirSync(expectedDefault, { recursive: true, mode: 0o700 });
-  const result = preflightMcpDataDir({ env: { HOME: homeDir } });
+  const result = preflightMcpDataDir({ env: { ...OPT_IN_ENV, HOME: homeDir } });
   assert.equal(result.source, 'default');
   assert.equal(result.dataDir, expectedDefault);
   assert.equal(result.projectsRoot, path.join(result.canonicalDataDir, 'projects-v1'));
@@ -96,7 +122,7 @@ test('preflightMcpDataDir rejects empty, whitespace, control-character, backslas
 
   for (const input of malformedInputs) {
     assert.throws(
-      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: input } }),
+      () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: input } }),
       (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_MALFORMED',
       `Expected DATA_DIR_MALFORMED for ${JSON.stringify(input)}`,
     );
@@ -107,7 +133,7 @@ test('preflightMcpDataDir rejects non-absolute and relative paths', () => {
   const relativeInputs = ['relative/path', './data', '../data', '.', '~', '~/folioweave'];
   for (const input of relativeInputs) {
     assert.throws(
-      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: input } }),
+      () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: input } }),
       (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_ABSOLUTE',
       `Expected DATA_DIR_NOT_ABSOLUTE for ${JSON.stringify(input)}`,
     );
@@ -121,7 +147,7 @@ test('preflightMcpDataDir rejects missing targets and non-existent parents witho
 
   for (const target of [missingTarget, missingParent]) {
     assert.throws(
-      () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: target } }),
+      () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: target } }),
       (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_FOUND',
     );
   }
@@ -135,11 +161,11 @@ test('preflightMcpDataDir rejects a regular file as data dir or parent component
   writeFileSync(filePath, 'plain-file', 'utf8');
 
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: filePath } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: filePath } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_DIRECTORY',
   );
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: path.join(filePath, 'nested') } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: path.join(filePath, 'nested') } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_DIRECTORY',
   );
 });
@@ -153,12 +179,12 @@ test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and s
   const symlinkLeaf = path.join(base, 'symlink-leaf');
   symlinkSync(outsideTarget, symlinkLeaf);
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: symlinkLeaf } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: symlinkLeaf } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
   );
 
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: path.join(symlinkLeaf, 'nested') } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: path.join(symlinkLeaf, 'nested') } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
   );
 
@@ -166,7 +192,7 @@ test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and s
   mkdirSync(dataWithSymlinkStore, { mode: 0o700 });
   symlinkSync(outsideTarget, path.join(dataWithSymlinkStore, 'projects-v1'));
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkStore } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataWithSymlinkStore } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
   );
 
@@ -176,7 +202,7 @@ test('preflightMcpDataDir rejects symlink data dir, symlink parent escape, and s
   writeFileSync(dummyManifest, '{}', 'utf8');
   symlinkSync(dummyManifest, path.join(dataWithSymlinkManifest, 'projects-v1', 'workspace-v1.json'));
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataWithSymlinkManifest } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataWithSymlinkManifest } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_SYMLINK',
   );
 });
@@ -191,7 +217,7 @@ test('preflightMcpDataDir rejects unwritable data dir and unwritable projects-v1
   });
 
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: readOnlyDir } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: readOnlyDir } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
   );
 
@@ -204,9 +230,50 @@ test('preflightMcpDataDir rejects unwritable data dir and unwritable projects-v1
   });
 
   assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: writableRoot } }),
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: writableRoot } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_WRITABLE',
   );
+});
+
+test('preflightMcpDataDir rejects group/world (0o077) permission bits on data dir, child dirs, and workspace-v1.json', (t) => {
+  const base = makeTempDir(t);
+
+  for (const mode of [0o755, 0o750, 0o705]) {
+    const looseRoot = path.join(base, `loose-root-${mode.toString(8)}`);
+    mkdirSync(looseRoot, { mode: 0o700 });
+    chmodSync(looseRoot, mode);
+    assert.throws(
+      () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseRoot } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+      `Expected DATA_DIR_INSECURE_PERMISSIONS for root mode ${mode.toString(8)}`,
+    );
+    assert.equal(lstatSync(looseRoot).mode & 0o777, mode, 'preflight must not chmod loose data root');
+  }
+
+  const looseChildRoot = path.join(base, 'loose-source-bytes');
+  const looseBlobs = path.join(looseChildRoot, 'projects-v1', 'source-bytes');
+  mkdirSync(looseBlobs, { recursive: true, mode: 0o700 });
+  chmodSync(looseBlobs, 0o750);
+  assert.throws(
+    () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseChildRoot } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+  );
+  assert.equal(lstatSync(looseBlobs).mode & 0o777, 0o750);
+
+  for (const manifestMode of [0o644, 0o640, 0o604]) {
+    const looseManifestRoot = path.join(base, `loose-manifest-${manifestMode.toString(8)}`);
+    const projectsRoot = path.join(looseManifestRoot, 'projects-v1');
+    mkdirSync(projectsRoot, { recursive: true, mode: 0o700 });
+    const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
+    writeFileSync(manifestPath, '{}', { mode: 0o600 });
+    chmodSync(manifestPath, manifestMode);
+    assert.throws(
+      () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseManifestRoot } }),
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+      `Expected DATA_DIR_INSECURE_PERMISSIONS for manifest mode ${manifestMode.toString(8)}`,
+    );
+    assert.equal(lstatSync(manifestPath).mode & 0o777, manifestMode);
+  }
 });
 
 test('startStdioMcpServer never binds transport on preflight failure and serves read-only tools under valid preflight', async (t) => {
@@ -214,7 +281,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   let transportCreated = false;
   await assert.rejects(
     () => startStdioMcpServer({
-      env: { FOLIOWEAVE_DATA_DIR: path.join(base, 'does-not-exist') },
+      env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: path.join(base, 'does-not-exist') },
       createTransport: () => {
         transportCreated = true;
         return InMemoryTransport.createLinkedPair()[1];
@@ -230,11 +297,12 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   await releaseLeasedTestProjectRepository(appRepository);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const started = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: validDir },
+    env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: validDir },
     transport: serverTransport,
   });
   assert.equal(started.repository.isReadOnly, true);
   assert.equal(started.repository.accessMode, 'read-only');
+  assert.equal(existsSync(started.lease.lockPath), true);
   const client = new Client({ name: 'preflight-inmemory-client', version: '1.0.0' });
   await client.connect(clientTransport);
   t.after(async () => {
@@ -266,6 +334,34 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
     envVar: 'FOLIOWEAVE_DATA_DIR',
     source: 'env',
   });
+
+  const redactedError = formatPreflightError(new Error('sensitive /private/internal/path error'));
+  assert.deepEqual(redactedError, {
+    error: 'MCP_STDIO_PREFLIGHT_FAILED',
+    code: 'MCP_INIT_FAILED',
+    message: 'MCP server initialization failed.',
+    envVar: 'FOLIOWEAVE_DATA_DIR',
+  });
+  assert.equal(redactedError.message.includes('sensitive'), false);
+
+  const redactedString = formatPreflightError('raw-secret-token');
+  assert.equal(redactedString.code, 'MCP_INIT_FAILED');
+  assert.equal(redactedString.message, 'MCP server initialization failed.');
+  assert.equal(redactedString.message.includes('raw-secret-token'), false);
+
+  const leaseError = new LocalDataLeaseConflictError({
+    code: 'EEXIST',
+    lockPath: '/secret/workspace/.data.folioweave-active.lock',
+    pid: 99999,
+    hostname: 'secret-host',
+    acquiredAt: '2026-12-26T00:00:00.000Z',
+    status: 'parsed-json',
+  });
+  const redactedLease = formatPreflightError(leaseError);
+  assert.equal(redactedLease.code, 'DATA_DIR_LEASE_CONFLICT');
+  assert.equal(redactedLease.message.includes('/secret/workspace'), false);
+  assert.equal(redactedLease.message.includes('99999'), false);
+  assert.equal(redactedLease.message.includes('secret-host'), false);
 });
 
 test('stdio subprocess fails closed with structured stderr and zero stdout before transport binding on invalid FOLIOWEAVE_DATA_DIR', (t) => {
@@ -291,6 +387,10 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
   mkdirSync(path.join(corruptRoot, 'projects-v1', 'source-bytes'), { mode: 0o700 });
   writeFileSync(path.join(corruptRoot, 'projects-v1', 'workspace-v1.json'), '{not-valid-json', { mode: 0o600 });
 
+  const looseDir = path.join(base, 'loose-dir');
+  mkdirSync(looseDir, { mode: 0o700 });
+  chmodSync(looseDir, 0o755);
+
   const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string }> = [
     { name: 'unset FOLIOWEAVE_DATA_DIR with uninitialized HOME', dataDir: undefined, expectedCode: 'DATA_DIR_NOT_FOUND' },
     { name: 'empty string', dataDir: '', expectedCode: 'DATA_DIR_MALFORMED' },
@@ -300,11 +400,13 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
     { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY' },
     { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK' },
     { name: 'unwritable directory', dataDir: readOnlyDir, expectedCode: 'DATA_DIR_NOT_WRITABLE' },
+    { name: 'world-readable directory', dataDir: looseDir, expectedCode: 'DATA_DIR_INSECURE_PERMISSIONS' },
     { name: 'corrupt workspace manifest', dataDir: corruptRoot, expectedCode: 'MCP_INIT_FAILED' },
   ];
 
   for (const testCase of cases) {
     const result = runStdioSubprocess({
+      ...OPT_IN_ENV,
       HOME: base,
       FOLIOWEAVE_DATA_DIR: testCase.dataDir,
     });
@@ -314,6 +416,10 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
     assert.equal(parsed.error, 'MCP_STDIO_PREFLIGHT_FAILED');
     assert.equal(parsed.envVar, 'FOLIOWEAVE_DATA_DIR');
     assert.equal(parsed.code, testCase.expectedCode, `${testCase.name} expected ${testCase.expectedCode}`);
+    if (testCase.expectedCode === 'MCP_INIT_FAILED') {
+      assert.equal(parsed.message, 'MCP server initialization failed.');
+      assert.equal(parsed.message.includes('corrupt-workspace'), false);
+    }
   }
 
   assert.equal(existsSync(path.join(base, 'missing-parent')), false);
@@ -346,6 +452,7 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
     childEnv[key] = value;
   }
   childEnv.FOLIOWEAVE_DATA_DIR = dataDir;
+  childEnv[LEGACY_STDIO_OPT_IN_ENV_VAR] = '1';
 
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -402,6 +509,96 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
     sha256: crypto.createHash('sha256').update(readFileSync(path.join(blobsDir, name))).digest('hex'),
   }));
   assert.deepEqual(blobsAfter, blobsBefore, 'all MCP read tools preserve the source blob inventory and bytes');
+
+  // Verify the subprocess released its cooperative local data lease on exit
+  const postExitLease = await acquireLocalDataLease(dataDir, { createRoot: false, adjustRootPermissions: false });
+  await postExitLease.release();
+});
+
+test('startStdioMcpServer acquires cooperative local data lease, fails closed on conflict without reading manifest, and releases on close/SIGTERM', async (t) => {
+  const dataDir = makeTempDir(t, 'folioweave-mcp-lease-');
+  const projectsRoot = path.join(dataDir, 'projects-v1');
+  const blobsDir = path.join(projectsRoot, 'source-bytes');
+  mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+  // Write corrupt JSON: if lease conflict is checked before reading workspace-v1.json, we get DATA_DIR_LEASE_CONFLICT instead of MCP_INIT_FAILED.
+  writeFileSync(path.join(projectsRoot, 'workspace-v1.json'), '{corrupt-manifest', { mode: 0o600 });
+
+  const heldLease = await acquireLocalDataLease(dataDir, { createRoot: false, adjustRootPermissions: false });
+  t.after(() => {
+    heldLease.releaseSync();
+  });
+
+  await assert.rejects(
+    () => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataDir } }),
+    (error: unknown) => (
+      error instanceof McpPreflightError
+      && error.code === 'DATA_DIR_LEASE_CONFLICT'
+      && !error.message.includes(heldLease.lockPath)
+      && !error.message.includes(String(process.pid))
+    ),
+  );
+
+  const conflictSubprocess = runStdioSubprocess({
+    ...OPT_IN_ENV,
+    HOME: dataDir,
+    FOLIOWEAVE_DATA_DIR: dataDir,
+  });
+  assert.equal(conflictSubprocess.status, 1);
+  assert.equal(conflictSubprocess.stdout, '');
+  const conflictPayload = parseStderrError(conflictSubprocess.stderr);
+  assert.equal(conflictPayload.code, 'DATA_DIR_LEASE_CONFLICT');
+  assert.equal(conflictPayload.message.includes(heldLease.lockPath), false);
+  assert.equal(conflictPayload.message.includes(String(process.pid)), false);
+
+  await heldLease.release();
+
+  // Startup failure after acquiring lease (corrupt manifest) must release the lease cleanly
+  await assert.rejects(() => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataDir } }));
+  assert.equal(existsSync(heldLease.lockPath), false, 'lease must be released on startup error');
+
+  // Initialize a valid workspace and verify lease lifecycle on in-memory close and subprocess SIGTERM
+  const validDir = makeTempDir(t, 'folioweave-mcp-lease-valid-');
+  const appRepo = await createLeasedTestProjectRepository(validDir);
+  await appRepo.ensureInitialized();
+  await releaseLeasedTestProjectRepository(appRepo);
+
+  const [, serverTransport] = InMemoryTransport.createLinkedPair();
+  const started = await startStdioMcpServer({
+    env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: validDir },
+    transport: serverTransport,
+  });
+  assert.equal(existsSync(started.lease.lockPath), true);
+  await assert.rejects(
+    () => acquireLocalDataLease(validDir, { createRoot: false, adjustRootPermissions: false }),
+    LocalDataLeaseConflictError,
+  );
+  await started.server.close();
+  assert.equal(existsSync(started.lease.lockPath), false, 'lease must be released when server closes');
+
+  // Subprocess SIGTERM releases lease cleanly
+  const childEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key === 'NODE_TEST_CONTEXT' || value === undefined) continue;
+    childEnv[key] = value;
+  }
+  childEnv.FOLIOWEAVE_DATA_DIR = validDir;
+  childEnv[LEGACY_STDIO_OPT_IN_ENV_VAR] = '1';
+
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/server/mcp/stdio.ts'], {
+    cwd: process.cwd(),
+    env: childEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const lockPath = started.lease.lockPath;
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(lockPath) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(existsSync(lockPath), true, 'subprocess must acquire lease while running');
+
+  child.kill('SIGTERM');
+  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  assert.equal(existsSync(lockPath), false, 'subprocess must release lease on SIGTERM');
 });
 
 test('stdio MCP initialization fails closed on an uninitialized workspace without creating storage or binding transport', async (t) => {
@@ -409,7 +606,7 @@ test('stdio MCP initialization fails closed on an uninitialized workspace withou
   const projectsRoot = path.join(dataDir, 'projects-v1');
   let transportCreated = false;
   await assert.rejects(() => startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: dataDir },
+    env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataDir },
     createTransport: () => {
       transportCreated = true;
       return InMemoryTransport.createLinkedPair()[1];
@@ -456,7 +653,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
   let transportCreated = false;
   await assert.rejects(
     () => startStdioMcpServer({
-      env: { FOLIOWEAVE_DATA_DIR: freshDataDir },
+      env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: freshDataDir },
       createTransport: () => {
         transportCreated = true;
         return InMemoryTransport.createLinkedPair()[1];
@@ -470,6 +667,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
 
   // Subprocess against the same fresh empty directory must also fail closed without mutating disk
   const subprocessResult = runStdioSubprocess({
+    ...OPT_IN_ENV,
     HOME: freshDataDir,
     FOLIOWEAVE_DATA_DIR: freshDataDir,
   });
@@ -484,7 +682,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
   const partialNoBlobsDir = makeTempDir(t, 'folioweave-mcp-r2-partial1-');
   mkdirSync(path.join(partialNoBlobsDir, 'projects-v1'), { mode: 0o700 });
   await assert.rejects(
-    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: partialNoBlobsDir } }),
+    () => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: partialNoBlobsDir } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED',
   );
   assert.deepEqual(readdirSync(path.join(partialNoBlobsDir, 'projects-v1')), []);
@@ -493,7 +691,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
   const partialNoManifestDir = makeTempDir(t, 'folioweave-mcp-r2-partial2-');
   mkdirSync(path.join(partialNoManifestDir, 'projects-v1', 'source-bytes'), { recursive: true, mode: 0o700 });
   await assert.rejects(
-    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: partialNoManifestDir } }),
+    () => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: partialNoManifestDir } }),
     (error: unknown) => error instanceof McpPreflightError && error.code === 'WORKSPACE_NOT_INITIALIZED',
   );
   assert.deepEqual(readdirSync(path.join(partialNoManifestDir, 'projects-v1', 'source-bytes')), []);
@@ -511,8 +709,8 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
   });
 
   await assert.rejects(
-    () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: loosePermDir } }),
-    /Unsafe project persistence root permissions/i,
+    () => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: loosePermDir } }),
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
   );
   assert.equal(lstatSync(looseProjectsRoot).mode & 0o777, 0o755, 'MCP read-only startup must not chmod/repair directory permissions');
 });
@@ -542,7 +740,7 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const started = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: dataDir },
+    env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: dataDir },
     transport: serverTransport,
   });
   const client = new Client({ name: 'r2-readonly-client', version: '1.0.0' });
