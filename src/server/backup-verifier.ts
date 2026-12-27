@@ -6,16 +6,24 @@ import {
   DesignProfileSchema,
   IdmlInspectionReportSchema,
   IssueCompositionRecordSchema,
+  IssuePlanTransitionAuditRecordSchema,
   NativeArtifactMetadataSchema,
   ProjectRecordSchema,
   StructuredArticleSchema,
   UploadedFileRecordSchema,
   VersionedIssuePlanSchema,
+  type IdmlInspectionReport,
   type NativeArtifactMetadata,
   type NativeJobRecord,
+  type ProjectRecord,
   type StructuredArticle,
   type UploadedFileRecord,
+  type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import {
+  PersistedProjectDesignDnaStateSchema,
+  validatePersistedProjectDesignDnaState,
+} from './design-dna-state.ts';
 import { NativeJobStore } from './native-job-store.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -464,7 +472,9 @@ export async function verifyProjectStore(
     !Array.isArray(raw.articles) ||
     !Array.isArray(raw.issuePlans) ||
     !Array.isArray(raw.designProfiles) ||
-    (raw.issueCompositions !== undefined && !Array.isArray(raw.issueCompositions))
+    (raw.issueCompositions !== undefined && !Array.isArray(raw.issueCompositions)) ||
+    (raw.issuePlanTransitions !== undefined && !Array.isArray(raw.issuePlanTransitions)) ||
+    (raw.designDnaStates !== undefined && !Array.isArray(raw.designDnaStates))
   ) {
     throw new Error('Invalid project workspace manifest');
   }
@@ -479,37 +489,62 @@ export async function verifyProjectStore(
     (raw.issueCompositions as unknown[] | undefined) ?? [],
     (value) => IssueCompositionRecordSchema.parse(value),
   );
+  const issuePlanTransitions = ((raw.issuePlanTransitions as unknown[] | undefined) ?? []).map((value) =>
+    IssuePlanTransitionAuditRecordSchema.parse(value),
+  );
+  const designDnaStates = parseTupleArray(
+    (raw.designDnaStates as unknown[] | undefined) ?? [],
+    (value) => PersistedProjectDesignDnaStateSchema.parse(value),
+  );
 
-  const projectIds = new Set(projects.map((project) => project.projectId));
-  if (projectIds.size !== projects.length) {
-    throw new Error('Persisted project manifest contains duplicate project IDs');
+  const projectsById = new Map<string, ProjectRecord>();
+  const projectIds = new Set<string>();
+  for (const project of projects) {
+    if (projectIds.has(project.projectId)) {
+      throw new Error('Persisted project manifest contains duplicate project IDs');
+    }
+    projectIds.add(project.projectId);
+    projectsById.set(project.projectId, project);
   }
 
   const filesById = new Map<string, UploadedFileRecord>();
-  const expectedProjectFiles = new Set<string>();
+  const requiredProjectFiles = new Set<string>();
+  const allowedProjectFiles = new Set<string>();
   for (const file of files) {
     if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
       throw new Error('Persisted source file identity or project reference is invalid');
     }
     filesById.set(file.fileId, file);
-    expectedProjectFiles.add(`${file.fileId}.blob`);
+    const blobName = `${file.fileId}.blob`;
+    allowedProjectFiles.add(blobName);
+    if (file.status !== 'rejected' && file.status !== 'unsupported') {
+      requiredProjectFiles.add(blobName);
+    }
   }
 
   const blobsDir = join(root, SOURCES);
-  if (files.length === 0) {
+  if (requiredProjectFiles.size === 0) {
     await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
   } else {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
   }
 
   const projectBlobs = await readdir(blobsDir);
-  if (projectBlobs.length !== expectedProjectFiles.size || projectBlobs.some((name) => !expectedProjectFiles.has(name))) {
+  const presentProjectBlobs = new Set(projectBlobs);
+  if (
+    projectBlobs.some((name) => !allowedProjectFiles.has(name)) ||
+    [...requiredProjectFiles].some((name) => !presentProjectBlobs.has(name))
+  ) {
     throw new Error('Project backup is incomplete or contains untracked source bytes');
   }
 
   for (const file of files) {
-    const blobPath = join(blobsDir, `${file.fileId}.blob`);
-    const digestKey = `${digestPrefix}${SOURCES}/${file.fileId}.blob`;
+    const blobName = `${file.fileId}.blob`;
+    if (!presentProjectBlobs.has(blobName)) {
+      continue;
+    }
+    const blobPath = join(blobsDir, blobName);
+    const digestKey = `${digestPrefix}${SOURCES}/${blobName}`;
     let valid: boolean;
     try {
       valid = await verifyPrivateBlobDigest(blobPath, file.sizeBytes, file.sha256, digestKey, {
@@ -526,11 +561,13 @@ export async function verifyProjectStore(
     }
   }
 
+  const idmlReportsById = new Map<string, IdmlInspectionReport>();
   for (const [id, value] of idmlReports) {
     const source = filesById.get(id);
     if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
       throw new Error('Persisted IDML report reference is invalid');
     }
+    idmlReportsById.set(id, value);
   }
 
   const articlesById = new Map<string, StructuredArticle>();
@@ -542,6 +579,7 @@ export async function verifyProjectStore(
     articlesById.set(id, value);
   }
 
+  const issuePlansById = new Map<string, VersionedIssuePlan>();
   for (const [id, value] of issuePlans) {
     if (id !== value.planId || !projectIds.has(value.projectId)) {
       throw new Error('Persisted issue plan reference is invalid');
@@ -555,6 +593,7 @@ export async function verifyProjectStore(
         throw new Error('Persisted issue plan contains a foreign layout target');
       }
     }
+    issuePlansById.set(id, value);
   }
 
   for (const [id, value] of designProfiles) {
@@ -567,6 +606,35 @@ export async function verifyProjectStore(
     if (id !== value.compositionId || !projectIds.has(value.projectId)) {
       throw new Error('Persisted composition reference is invalid');
     }
+  }
+
+  for (const transition of issuePlanTransitions) {
+    const plan = issuePlansById.get(transition.planId);
+    if (!projectIds.has(transition.projectId) || !plan || plan.projectId !== transition.projectId) {
+      throw new Error('Persisted issue plan transition reference is invalid');
+    }
+  }
+
+  const seenDesignDnaProjectIds = new Set<string>();
+  for (const [id, value] of designDnaStates) {
+    if (seenDesignDnaProjectIds.has(id)) {
+      throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
+    }
+    const ownerProject = projectsById.get(id);
+    if (!ownerProject) {
+      throw new Error('Persisted Design DNA state project reference is invalid');
+    }
+    seenDesignDnaProjectIds.add(id);
+    const ownedIdmlReports = Array.from(idmlReportsById.values()).filter(
+      (report) => filesById.get(report.fileId)?.projectId === id,
+    );
+    validatePersistedProjectDesignDnaState({
+      projectId: ownerProject.projectId,
+      publicationName: ownerProject.publicationTitle,
+      isSampleData: ownerProject.isSampleData,
+      ownedIdmlReports,
+      state: value,
+    });
   }
 
   return { projectIds, filesById };

@@ -315,20 +315,32 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
     throw error;
   }
   const workspace = parseWorkspace(workspaceBytes);
-  const filesById = new Map<string, { fileId: string; sizeBytes: number; sha256: string }>();
-  let expectedTotalBytes = workspaceBytes.length;
+  const filesById = new Map<string, ParsedWorkspaceFile>();
   for (const file of workspace.files) {
     if (!SOURCE_ID.test(file.fileId) || filesById.has(file.fileId)) throw new Error('Workspace contains an invalid or duplicate source identity');
     filesById.set(file.fileId, file);
-    expectedTotalBytes += file.sizeBytes;
   }
   const sourceDir = join(source, SOURCES);
   await requirePrivateDirectory(sourceDir, 'source bytes directory');
   const entries = await readdir(sourceDir);
-  if (entries.length !== filesById.size || entries.some(name => !SOURCE_ID.test(name.slice(0, -5)) || !name.endsWith('.blob') || !filesById.has(name.slice(0, -5)))) {
-    throw new Error('Source bytes directory is incomplete or contains untracked entries');
+  const presentBlobIds = new Set<string>();
+  for (const name of entries) {
+    const id = name.slice(0, -5);
+    if (!name.endsWith('.blob') || !SOURCE_ID.test(id) || !filesById.has(id)) {
+      throw new Error('Source bytes directory is incomplete or contains untracked entries');
+    }
+    presentBlobIds.add(id);
   }
-  const expectedFileCount = filesById.size + 1;
+  for (const file of filesById.values()) {
+    if (!isBlobOptionalStatus(file.status) && !presentBlobIds.has(file.fileId)) {
+      throw new Error('Source bytes directory is incomplete or contains untracked entries');
+    }
+  }
+  let expectedTotalBytes = workspaceBytes.length;
+  for (const id of presentBlobIds) {
+    expectedTotalBytes += filesById.get(id)!.sizeBytes;
+  }
+  const expectedFileCount = presentBlobIds.size + 1;
   if (expectedFileCount > maxFiles || expectedTotalBytes > maxBytes) throw new Error('Backup exceeds configured file or byte limit');
 
   // mkdir is the exclusive reservation; partial backups remain clearly incomplete rather
@@ -352,7 +364,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
     verifiedDigests.set(WORKSPACE, { sizeBytes: workspaceDigest.sizeBytes, sha256: workspaceDigest.sha256 });
     expectedIdentities.set(WORKSPACE, { dev: workspaceDigest.dev, ino: workspaceDigest.ino });
 
-    for (const id of [...filesById.keys()].sort()) {
+    for (const id of [...presentBlobIds].sort()) {
       const metadata = filesById.get(id)!;
       const relPath = `${SOURCES}/${id}.blob`;
       const remainingBytes = maxBytes - totalBytes;
@@ -437,15 +449,22 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
   const workspaceBytes = await readPrivateFile(join(backup, WORKSPACE), MAX_MANIFEST_BYTES, 'backup workspace manifest');
   if (workspaceEntry?.sizeBytes !== workspaceBytes.length || workspaceEntry.sha256 !== digest(workspaceBytes)) throw new Error('Backup workspace manifest integrity check failed');
   const workspace = parseWorkspace(workspaceBytes);
-  const expectedSourcePaths = new Set(workspace.files.map(file => `${SOURCES}/${file.fileId}.blob`));
+  const requiredSourcePaths = new Set(
+    workspace.files.filter(file => !isBlobOptionalStatus(file.status)).map(file => `${SOURCES}/${file.fileId}.blob`),
+  );
+  const allowedSourcePaths = new Set(workspace.files.map(file => `${SOURCES}/${file.fileId}.blob`));
   const manifestSourcePaths = new Set(manifest.files.filter(file => file.path.startsWith(`${SOURCES}/`)).map(file => file.path));
-  if (expectedSourcePaths.size !== manifestSourcePaths.size || [...expectedSourcePaths].some(name => !manifestSourcePaths.has(name)) || manifest.files.length !== expectedSourcePaths.size + 1) {
+  if (
+    manifest.files.length !== manifestSourcePaths.size + 1 ||
+    [...requiredSourcePaths].some(name => !manifestSourcePaths.has(name)) ||
+    [...manifestSourcePaths].some(name => !allowedSourcePaths.has(name))
+  ) {
     throw new Error('Backup is incomplete or contains unexpected files');
   }
   const backupSourceDir = join(backup, SOURCES);
   await requirePrivateDirectory(backupSourceDir, 'backup source directory');
   const directoryEntries = await readdir(backupSourceDir);
-  if (directoryEntries.length !== expectedSourcePaths.size || directoryEntries.some(name => !expectedSourcePaths.has(`${SOURCES}/${name}`))) throw new Error('Backup source directory is incomplete or contains unexpected files');
+  if (directoryEntries.length !== manifestSourcePaths.size || directoryEntries.some(name => !manifestSourcePaths.has(`${SOURCES}/${name}`))) throw new Error('Backup source directory is incomplete or contains unexpected files');
 
   const staged = join(parent, `.${target.split(sep).at(-1)}.restore-${randomUUID()}`);
   let stagedCreated = false;
@@ -912,14 +931,35 @@ function validateApplicationPath(value: string): void {
   validateApplicationFilePath(value);
 }
 
-function parseWorkspace(bytes: Buffer): { files: Array<{ fileId: string; sizeBytes: number; sha256: string }> } {
+type ParsedWorkspaceFileStatus = 'importing' | 'parsed' | 'partially-parsed' | 'unsupported' | 'rejected';
+
+interface ParsedWorkspaceFile {
+  fileId: string;
+  sizeBytes: number;
+  sha256: string;
+  status: ParsedWorkspaceFileStatus;
+}
+
+const VALID_WORKSPACE_FILE_STATUSES = new Set<string>(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']);
+
+function isBlobOptionalStatus(status: ParsedWorkspaceFileStatus): boolean {
+  return status === 'rejected' || status === 'unsupported';
+}
+
+function parseWorkspace(bytes: Buffer): { files: ParsedWorkspaceFile[] } {
   try {
     const value = JSON.parse(bytes.toString('utf8')) as { schemaVersion?: unknown; files?: unknown };
     if (value.schemaVersion !== 1 || !Array.isArray(value.files)) throw new Error();
     const files = value.files.map((raw: any) => {
       if (!raw || typeof raw !== 'object' || typeof raw.fileId !== 'string' || !SOURCE_ID.test(raw.fileId) ||
-          !Number.isSafeInteger(raw.sizeBytes) || raw.sizeBytes < 0 || typeof raw.sha256 !== 'string' || !HASH.test(raw.sha256)) throw new Error();
-      return { fileId: raw.fileId as string, sizeBytes: raw.sizeBytes as number, sha256: raw.sha256 as string };
+          !Number.isSafeInteger(raw.sizeBytes) || raw.sizeBytes < 0 || typeof raw.sha256 !== 'string' || !HASH.test(raw.sha256) ||
+          typeof raw.status !== 'string' || !VALID_WORKSPACE_FILE_STATUSES.has(raw.status)) throw new Error();
+      return {
+        fileId: raw.fileId as string,
+        sizeBytes: raw.sizeBytes as number,
+        sha256: raw.sha256 as string,
+        status: raw.status as ParsedWorkspaceFileStatus,
+      };
     });
     return { files };
   } catch { throw new Error('Workspace manifest is invalid for backup'); }
