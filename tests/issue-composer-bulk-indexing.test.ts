@@ -429,4 +429,115 @@ test('EditableIssueComposerPanel renders bulk toolbar, auto-sync switch, filters
   assert.match(html, /Yaklaşık yapısal IDML · Adobe InDesign renderı değildir/);
   assert.match(html, /Native InDesign: NOT TESTED/);
   assert.match(html, /Blokları genişlet \(30\)/);
+  assert.match(html, /Kayıp muhasebesi raporu/);
+});
+
+test('R66: mixed emphasized+plain blocks preserve per-block character style, bind lossReportDigest, and fail closed on ambiguous direct emphases', async () => {
+  const mixedArticle = makeArticle('art-r66-mixed', 'Karışık Vurgu Makalesi', [
+    makeSegment(0, {
+      sourceBlockId: 'block-bold-1',
+      role: 'body',
+      text: 'Doğrudan kalın paragraf',
+      inlineFormatting: {
+        hasBold: true,
+        hasItalic: false,
+        hasUnderline: false,
+        hasLinks: false,
+        hasFootnoteRefs: false,
+        isPartialRunFormatting: false,
+      },
+    }),
+    makeSegment(1, {
+      sourceBlockId: 'block-plain-2',
+      role: 'body',
+      text: 'Aynı rolde düz paragraf',
+    }),
+  ]);
+
+  let mappings: ComposerMapping[] = [];
+  mappings = applyBulkStoryToArticle(mappings, mixedArticle, 'u100');
+  mappings = applyBulkRoleStyleToArticle(mappings, mixedArticle, 'body', 'p-body', 'c-emph');
+
+  const indexed = indexMappingsByArticleAndBlock(mappings);
+  const readiness = computeArticleReadiness([mixedArticle], indexed);
+  assert.equal(readiness[0]?.ready, true);
+  assert.equal(readiness[0]?.ambiguousEmphasisRolesCount, 0);
+  assert.equal(readiness[0]?.roleSummaries[0]?.mixedCharacterStyleBlocks, true);
+  assert.equal(readiness[0]?.roleSummaries[0]?.characterStyleBlockCount, 1);
+  assert.deepEqual(readiness[0]?.roleSummaries[0]?.distinctEmphasisKeys, ['bold']);
+
+  // Plain block must not inherit characterStyleId from emphasized sibling
+  assert.equal(indexed.get('art-r66-mixed\u0000block-bold-1')?.characterStyleId, 'c-emph');
+  assert.equal(indexed.get('art-r66-mixed\u0000block-plain-2')?.characterStyleId, null);
+
+  const lossDigest = 'c'.repeat(64);
+  const plan = makePlan([{ articleId: mixedArticle.articleId, position: 1, targetStoryId: 'u100' }]);
+  const { request } = await buildIssueCompositionProposal({
+    projectId: 'proj-test',
+    plan,
+    sourceIdml: sampleIdmlFile,
+    mode: 'single',
+    articleReadiness: readiness,
+    lossReportDigestsByArticleId: new Map([[mixedArticle.articleId, lossDigest]]),
+    idempotencyKey: 'idem-r66-mixed',
+  });
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.equal(parsed.articles[0]?.lossReportDigest, lossDigest);
+  assert.equal(parsed.articles[0]?.roleStyleMappings[0]?.characterStyleId, 'c-emph');
+
+  // Ambiguous direct emphases (bold + italic) in same role must fail closed
+  const ambiguousArticle = makeArticle('art-r66-ambiguous', 'Çakışan Vurgu Makalesi', [
+    makeSegment(0, {
+      sourceBlockId: 'block-bold-a',
+      role: 'body',
+      text: 'Kalın gövde',
+      inlineFormatting: {
+        hasBold: true,
+        hasItalic: false,
+        hasUnderline: false,
+        hasLinks: false,
+        hasFootnoteRefs: false,
+        isPartialRunFormatting: false,
+      },
+    }),
+    makeSegment(1, {
+      sourceBlockId: 'block-italic-b',
+      role: 'body',
+      text: 'İtalik gövde',
+      inlineFormatting: {
+        hasBold: false,
+        hasItalic: true,
+        hasUnderline: false,
+        hasLinks: false,
+        hasFootnoteRefs: false,
+        isPartialRunFormatting: false,
+      },
+    }),
+  ]);
+  const ambMappings = applyBulkRoleStyleToArticle(
+    applyBulkStoryToArticle([], ambiguousArticle, 'u100'),
+    ambiguousArticle,
+    'body',
+    'p-body',
+    'c-emph'
+  );
+  const ambReadiness = computeArticleReadiness(
+    [ambiguousArticle],
+    indexMappingsByArticleAndBlock(ambMappings)
+  );
+  assert.equal(ambReadiness[0]?.ready, false);
+  assert.equal(ambReadiness[0]?.ambiguousEmphasisRolesCount, 1);
+  assert.equal(ambReadiness[0]?.roleSummaries[0]?.hasAmbiguousDirectEmphasis, true);
+
+  await assert.rejects(
+    buildIssueCompositionProposal({
+      projectId: 'proj-test',
+      plan: makePlan([{ articleId: ambiguousArticle.articleId, position: 1, targetStoryId: 'u100' }]),
+      sourceIdml: sampleIdmlFile,
+      mode: 'single',
+      articleReadiness: ambReadiness,
+      idempotencyKey: 'idem-r66-ambiguous',
+    }),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS/
+  );
 });

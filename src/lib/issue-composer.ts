@@ -28,11 +28,24 @@ export interface ComposerBlockFilterState {
   search: string;
 }
 
+export type BlockDirectEmphasisKey =
+  | 'bold'
+  | 'italic'
+  | 'underline'
+  | 'boldItalic'
+  | 'boldUnderline'
+  | 'italicUnderline'
+  | 'boldItalicUnderline';
+
 export interface RoleStyleSummary {
   role: string;
   paragraphStyleId: string | null;
   characterStyleId: string | null;
   blockCount: number;
+  characterStyleBlockCount: number;
+  mixedCharacterStyleBlocks: boolean;
+  distinctEmphasisKeys: BlockDirectEmphasisKey[];
+  hasAmbiguousDirectEmphasis: boolean;
   consistent: boolean;
 }
 
@@ -46,6 +59,7 @@ export interface ArticleReadinessItem {
   ready: boolean;
   blockedCount: number;
   unmappedCount: number;
+  ambiguousEmphasisRolesCount: number;
   roleStylesConsistent: boolean;
 }
 
@@ -74,14 +88,32 @@ export function blockIsBlocked(block: ContentSegment): boolean {
   );
 }
 
-export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
-  return (
-    block.inlineFormatting.hasBold ||
+export function getBlockDirectEmphasisKey(block: ContentSegment): BlockDirectEmphasisKey | null {
+  const bold =
+    block.inlineFormatting.hasBold || block.paragraphFormatting?.hasParagraphDefaultBold === true;
+  const italic =
     block.inlineFormatting.hasItalic ||
-    block.inlineFormatting.hasUnderline ||
-    block.paragraphFormatting?.hasParagraphDefaultBold === true ||
-    block.paragraphFormatting?.hasParagraphDefaultItalic === true
-  );
+    block.paragraphFormatting?.hasParagraphDefaultItalic === true;
+  const underline = block.inlineFormatting.hasUnderline;
+  if (bold && italic && underline) return 'boldItalicUnderline';
+  if (bold && italic) return 'boldItalic';
+  if (bold && underline) return 'boldUnderline';
+  if (italic && underline) return 'italicUnderline';
+  if (bold) return 'bold';
+  if (italic) return 'italic';
+  if (underline) return 'underline';
+  return null;
+}
+
+export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
+  return getBlockDirectEmphasisKey(block) !== null;
+}
+
+export function resolveBlockEffectiveCharacterStyleId(
+  block: ContentSegment,
+  mapping: ComposerMapping | undefined
+): string | null {
+  return blockNeedsCharacterStyle(block) ? mapping?.characterStyleId ?? null : null;
 }
 
 export function isBlockMapped(block: ContentSegment, mapping: ComposerMapping | undefined): boolean {
@@ -162,10 +194,11 @@ export function computeArticleReadiness(
     const roleTracker = new Map<
       string,
       {
-        signature: string | null;
         paragraphStyleId: string | null;
         characterStyleId: string | null;
         blockCount: number;
+        characterStyleBlockCount: number;
+        distinctEmphasisKeys: BlockDirectEmphasisKey[];
         consistent: boolean;
       }
     >();
@@ -197,10 +230,11 @@ export function computeArticleReadiness(
       let tracker = roleTracker.get(block.role);
       if (!tracker) {
         tracker = {
-          signature: null,
           paragraphStyleId: null,
           characterStyleId: null,
           blockCount: 0,
+          characterStyleBlockCount: 0,
+          distinctEmphasisKeys: [],
           consistent: true,
         };
         roleTracker.set(block.role, tracker);
@@ -208,25 +242,51 @@ export function computeArticleReadiness(
       tracker.blockCount += 1;
 
       if (mapping?.styleId) {
-        const signature = `${mapping.styleId}/${mapping.characterStyleId ?? ''}`;
-        if (tracker.signature === null) {
-          tracker.signature = signature;
+        if (tracker.paragraphStyleId === null) {
           tracker.paragraphStyleId = mapping.styleId;
-          tracker.characterStyleId = mapping.characterStyleId ?? null;
-        } else if (tracker.signature !== signature) {
+        } else if (tracker.paragraphStyleId !== mapping.styleId) {
           tracker.consistent = false;
           roleStylesConsistent = false;
+        }
+      }
+
+      const emphasisKey = getBlockDirectEmphasisKey(block);
+      if (emphasisKey !== null) {
+        tracker.characterStyleBlockCount += 1;
+        if (!tracker.distinctEmphasisKeys.includes(emphasisKey)) {
+          tracker.distinctEmphasisKeys.push(emphasisKey);
+        }
+        const effectiveCharStyleId = mapping?.characterStyleId ?? null;
+        if (effectiveCharStyleId) {
+          if (tracker.characterStyleId === null) {
+            tracker.characterStyleId = effectiveCharStyleId;
+          } else if (tracker.characterStyleId !== effectiveCharStyleId) {
+            tracker.consistent = false;
+            roleStylesConsistent = false;
+          }
         }
       }
     }
 
     const roleSummaries: RoleStyleSummary[] = [];
+    let ambiguousEmphasisRolesCount = 0;
     for (const [role, tracker] of roleTracker.entries()) {
+      const mixedCharacterStyleBlocks =
+        tracker.characterStyleBlockCount > 0 &&
+        tracker.characterStyleBlockCount < tracker.blockCount;
+      const hasAmbiguousDirectEmphasis = tracker.distinctEmphasisKeys.length > 1;
+      if (hasAmbiguousDirectEmphasis) {
+        ambiguousEmphasisRolesCount += 1;
+      }
       roleSummaries.push({
         role,
         paragraphStyleId: tracker.paragraphStyleId,
         characterStyleId: tracker.characterStyleId,
         blockCount: tracker.blockCount,
+        characterStyleBlockCount: tracker.characterStyleBlockCount,
+        mixedCharacterStyleBlocks,
+        distinctEmphasisKeys: tracker.distinctEmphasisKeys,
+        hasAmbiguousDirectEmphasis,
         consistent: tracker.consistent,
       });
     }
@@ -235,6 +295,7 @@ export function computeArticleReadiness(
     const ready =
       blocks.length > 0 &&
       blockedCount === 0 &&
+      ambiguousEmphasisRolesCount === 0 &&
       storyIds.size === 1 &&
       unmappedCount === 0 &&
       roleStylesConsistent;
@@ -249,6 +310,7 @@ export function computeArticleReadiness(
       ready,
       blockedCount,
       unmappedCount,
+      ambiguousEmphasisRolesCount,
       roleStylesConsistent,
     };
   });
@@ -373,7 +435,7 @@ export function applyBulkRoleStyleToArticle(
       sourceBlockId: block.sourceBlockId,
       storyId: current?.storyId ?? '',
       styleId: normalizedStyleId,
-      characterStyleId: normalizedCharStyleId,
+      characterStyleId: blockNeedsCharacterStyle(block) ? normalizedCharStyleId : null,
     });
   }
   return [...nextByKey.values()];
@@ -385,15 +447,19 @@ export function extractArticleRoleStyles(
 ): Map<string, { styleId: string; characterStyleId: string | null }> {
   const roleStyles = new Map<string, { styleId: string; characterStyleId: string | null }>();
   for (const block of article.segments) {
-    if (roleStyles.has(block.role)) continue;
     const mapping = mappingsByArticleAndBlock.get(
       makeMappingKey(article.articleId, block.sourceBlockId)
     );
-    if (mapping?.styleId) {
+    if (!mapping?.styleId) continue;
+    const existing = roleStyles.get(block.role);
+    const effectiveCharStyle = resolveBlockEffectiveCharacterStyleId(block, mapping);
+    if (!existing) {
       roleStyles.set(block.role, {
         styleId: mapping.styleId,
-        characterStyleId: mapping.characterStyleId ?? null,
+        characterStyleId: effectiveCharStyle,
       });
+    } else if (!existing.characterStyleId && effectiveCharStyle) {
+      existing.characterStyleId = effectiveCharStyle;
     }
   }
   return roleStyles;
@@ -418,7 +484,7 @@ export function copyRoleStylesFromArticle(
       sourceBlockId: block.sourceBlockId,
       storyId: current?.storyId ?? '',
       styleId: inherited.styleId,
-      characterStyleId: inherited.characterStyleId,
+      characterStyleId: blockNeedsCharacterStyle(block) ? inherited.characterStyleId : null,
     });
   }
   return [...nextByKey.values()];
@@ -438,6 +504,10 @@ export function updateMappingWithSync(
   const targetBlocks = autoSync
     ? field === 'storyId'
       ? article.segments
+      : field === 'characterStyleId'
+      ? article.segments.filter(
+          (candidate) => candidate.role === block.role && blockNeedsCharacterStyle(candidate)
+        )
       : article.segments.filter((candidate) => candidate.role === block.role)
     : [block];
 
@@ -514,6 +584,7 @@ export interface BuildProposalParams {
   sourceIdml: UploadedFileRecord;
   mode: 'single' | 'issue';
   articleReadiness: ArticleReadinessItem[];
+  lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
   idempotencyKey?: string;
 }
 
@@ -523,6 +594,7 @@ export async function buildIssueCompositionProposal({
   sourceIdml,
   mode,
   articleReadiness,
+  lossReportDigestsByArticleId,
   idempotencyKey,
 }: BuildProposalParams): Promise<{ digest: string; request: IssueCompositionRequest }> {
   const resolvedIdempotencyKey =
@@ -538,34 +610,51 @@ export async function buildIssueCompositionProposal({
     planId: plan.planId,
     planVersion: plan.version,
     mode,
-    articles: articleReadiness.map(({ article, blocks, mappingByBlockId, targetStoryId }) => {
-      const roleMappings = new Map<
-        string,
-        { role: string; paragraphStyleId: string; characterStyleId?: string }
-      >();
-      for (const block of blocks) {
-        const mapping = mappingByBlockId.get(block.sourceBlockId);
-        if (!mapping?.styleId) continue;
-        roleMappings.set(block.role, {
-          role: block.role,
-          paragraphStyleId: mapping.styleId,
-          ...(mapping.characterStyleId ? { characterStyleId: mapping.characterStyleId } : {}),
-        });
+    articles: articleReadiness.map(
+      ({ article, blocks, mappingByBlockId, roleSummaries, targetStoryId }) => {
+        for (const summary of roleSummaries) {
+          if (summary.hasAmbiguousDirectEmphasis) {
+            throw new Error(
+              `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}:${summary.role}`
+            );
+          }
+        }
+        const lossReportDigest = lossReportDigestsByArticleId?.get(article.articleId);
+        const roleMappings = new Map<
+          string,
+          { role: string; paragraphStyleId: string; characterStyleId?: string }
+        >();
+        for (const block of blocks) {
+          const mapping = mappingByBlockId.get(block.sourceBlockId);
+          if (!mapping?.styleId) continue;
+          const effectiveCharStyle = resolveBlockEffectiveCharacterStyleId(block, mapping);
+          const existing = roleMappings.get(block.role);
+          if (!existing) {
+            roleMappings.set(block.role, {
+              role: block.role,
+              paragraphStyleId: mapping.styleId,
+              ...(effectiveCharStyle ? { characterStyleId: effectiveCharStyle } : {}),
+            });
+          } else if (!existing.characterStyleId && effectiveCharStyle) {
+            existing.characterStyleId = effectiveCharStyle;
+          }
+        }
+        return {
+          articleId: article.articleId,
+          docxFileId: article.sourceFileId,
+          docxSha256: article.sourceSha256,
+          targetStoryId,
+          ...(lossReportDigest ? { lossReportDigest } : {}),
+          roleStyleMappings: [...roleMappings.values()],
+          blocks: blocks.map((block) => ({
+            sourceBlockId: block.sourceBlockId,
+            orderIndex: block.orderIndex,
+            role: block.role,
+            preservationStatus: block.preservationStatus,
+          })),
+        };
       }
-      return {
-        articleId: article.articleId,
-        docxFileId: article.sourceFileId,
-        docxSha256: article.sourceSha256,
-        targetStoryId,
-        roleStyleMappings: [...roleMappings.values()],
-        blocks: blocks.map((block) => ({
-          sourceBlockId: block.sourceBlockId,
-          orderIndex: block.orderIndex,
-          role: block.role,
-          preservationStatus: block.preservationStatus,
-        })),
-      };
-    }),
+    ),
     idempotencyKey: resolvedIdempotencyKey,
   };
 
