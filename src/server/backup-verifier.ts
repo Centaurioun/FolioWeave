@@ -548,6 +548,7 @@ export async function verifyProjectStore(
     }
     verifiedBlobTotalBytes += file.sizeBytes;
   }
+
   const dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
     enabled: options.dryRunRepositoryLoad ?? false,
     sourceBytesDirectoryAvailable,

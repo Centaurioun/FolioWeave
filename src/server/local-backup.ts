@@ -381,7 +381,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
     }
 
     // The standalone verifier validates manifest schema, source identities, lineage and
-    // persisted digests in O(1) memory without instantiating ProjectRepository.
+    // persisted digests in O(1) memory, and optionally runs a bounded read-only dry-run.
     await verifyProjectStore(target, {
       verifiedDigests,
       maxFileBytes: maxBytes,
