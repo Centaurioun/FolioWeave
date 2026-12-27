@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
@@ -47,6 +47,39 @@ async function start() {
       nativeDiscoveryEnabled: true,
       approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
     });
+    app.get('/tests/e2e/composer-context-harness.html', (_request, response) => {
+      const html = readFileSync(path.resolve('tests/e2e/composer-context-harness.html'), 'utf8');
+      const token = app.locals.localApiToken as string;
+      response.type('html').send(html.replace('<head>', `<head><meta name="folioweave-local-token" content="${token}" />`));
+    });
+    if (!useViteDev) {
+      let cachedComposerHarnessJs: Promise<string> | undefined;
+      app.get('/tests/e2e/composer-context-harness.tsx', async (_request, response, next) => {
+        try {
+          cachedComposerHarnessJs ??= import('esbuild').then(async ({ build }) => {
+            const result = await build({
+              entryPoints: [path.resolve('tests/e2e/composer-context-harness.tsx')],
+              bundle: true,
+              format: 'esm',
+              platform: 'browser',
+              jsx: 'automatic',
+              write: false,
+              define: { 'process.env.NODE_ENV': '"production"' },
+            });
+            const output = result.outputFiles?.[0]?.text;
+            if (!output) {
+              throw new Error('esbuild produced no output for composer-context-harness.tsx');
+            }
+            return output;
+          });
+          const js = await cachedComposerHarnessJs;
+          response.type('application/javascript').send(js);
+        } catch (error) {
+          cachedComposerHarnessJs = undefined;
+          next(error);
+        }
+      });
+    }
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
     await withProjectWriterOperation(repository, async () => {
