@@ -85,7 +85,7 @@ export function normalizeHealthDiagnostics(
     return {
       isLoaded: false,
       phaseLabel: 'Sunucu durumu bekleniyor',
-      storageModeLabel: 'Yerel çalışma alanı',
+      storageModeLabel: 'Bilinmiyor (sunucu yanıtı bekleniyor)',
       deploymentScopeRaw: null,
       deploymentScopeLabel: formatDeploymentScope(null),
       aiStatus: {
@@ -119,7 +119,7 @@ export function normalizeHealthDiagnostics(
   }
 
   const phaseLabel = health.phase?.trim() || 'Bilinmiyor';
-  const storageModeLabel = health.storageMode?.trim() || 'Yerel çalışma alanı';
+  const storageModeLabel = health.storageMode?.trim() || 'Bilinmiyor (depolama modu alınmadı)';
   const deploymentScopeRaw = health.deploymentScope?.trim() || null;
 
   const indesign = Array.isArray(health.renderers)

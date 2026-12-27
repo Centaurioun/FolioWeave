@@ -221,7 +221,7 @@ export default function App({ initialHealth }: AppProps) {
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
-            <div className="break-words">Faz: {healthVm.phaseLabel}</div>
+            <div className="break-words [overflow-wrap:anywhere]">Faz: {healthVm.phaseLabel}</div>
             <div>
               AI Durumu:{' '}
               <span className={healthVm.aiStatus.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
@@ -229,7 +229,7 @@ export default function App({ initialHealth }: AppProps) {
               </span>
             </div>
             <div>InDesign UXP: {healthVm.indesignRenderer.label}</div>
-            <div className="break-words">Depolama: {healthVm.storageModeLabel}</div>
+            <div className="break-words [overflow-wrap:anywhere]">Depolama: {healthVm.storageModeLabel}</div>
           </div>
         </aside>
 

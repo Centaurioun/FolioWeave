@@ -65,7 +65,7 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
           </div>
           <div className="sm:col-span-2">
             <dt className="inline font-normal text-[#625C56]">Kapsam: </dt>
-            <dd className="inline break-words text-[#44403C]">
+            <dd className="inline break-words [overflow-wrap:anywhere] text-[#44403C]">
               {vm.deploymentScopeRaw ?? vm.deploymentScopeLabel}
             </dd>
           </div>
@@ -80,11 +80,11 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
               Kurtarma Tanıları ({vm.jobRecoveryDiagnostics.length} iş deposu ·{' '}
               {vm.approvalClaimDiagnostics.length} onay günlüğü)
             </div>
-            <ul className="list-disc pl-4 space-y-0.5 font-mono break-words">
+            <ul className="list-disc pl-4 space-y-0.5 font-mono break-words [overflow-wrap:anywhere]">
               {[...vm.jobRecoveryDiagnostics, ...vm.approvalClaimDiagnostics]
                 .slice(0, 3)
                 .map((item, idx) => (
-                  <li key={idx} className="break-words">
+                  <li key={idx} className="break-words [overflow-wrap:anywhere]">
                     {item}
                   </li>
                 ))}
@@ -93,7 +93,7 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
         )}
 
         {vm.securityNotice && (
-          <p className="text-[#57534E] leading-relaxed break-words">{vm.securityNotice}</p>
+          <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">{vm.securityNotice}</p>
         )}
 
         <div className="flex flex-wrap gap-2 pt-1">
@@ -156,7 +156,7 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
           <dt className="text-[11px] tracking-wide text-[#625C56] font-semibold">
             Aktif Sunucu Fazı
           </dt>
-          <dd className="font-mono text-[#1C1917] break-words">{vm.phaseLabel}</dd>
+          <dd className="font-mono text-[#1C1917] break-words [overflow-wrap:anywhere]">{vm.phaseLabel}</dd>
         </div>
 
         <div className="space-y-1">
@@ -213,7 +213,7 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
       {/* Security Notice */}
       <div className="p-4 bg-white border border-[#E7E2D8] rounded space-y-1.5">
         <div className="font-semibold text-[#1C1917]">Sunucu Güvenlik Bildirimi (securityNotice)</div>
-        <p className="text-[#57534E] leading-relaxed break-words">
+        <p className="text-[#57534E] leading-relaxed break-words [overflow-wrap:anywhere]">
           {vm.securityNotice ??
             'Sunucu sağlık yanıtı bekleniyor; yerel eşleştirme ve güvenlik sınırı bildirimi henüz alınmadı.'}
         </p>
@@ -260,9 +260,9 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
               {vm.jobRecoveryDiagnostics.length === 0 ? (
                 <p className="text-[#57534E]">Kayıtlı iş deposu kurtarma uyarısı yok.</p>
               ) : (
-                <ul className="list-disc pl-4 space-y-1 font-mono text-[11px] break-words">
+                <ul className="list-disc pl-4 space-y-1 font-mono text-[11px] break-words [overflow-wrap:anywhere]">
                   {vm.jobRecoveryDiagnostics.map((diag, idx) => (
-                    <li key={idx} className="break-words">
+                    <li key={idx} className="break-words [overflow-wrap:anywhere]">
                       {diag}
                     </li>
                   ))}
@@ -277,9 +277,9 @@ export const OperatorStatusAndDiagnosticsPanel: React.FC<OperatorStatusAndDiagno
               {vm.approvalClaimDiagnostics.length === 0 ? (
                 <p className="text-[#57534E]">Kayıtlı onay günlüğü kurtarma uyarısı yok.</p>
               ) : (
-                <ul className="list-disc pl-4 space-y-1 font-mono text-[11px] break-words">
+                <ul className="list-disc pl-4 space-y-1 font-mono text-[11px] break-words [overflow-wrap:anywhere]">
                   {vm.approvalClaimDiagnostics.map((diag, idx) => (
-                    <li key={idx} className="break-words">
+                    <li key={idx} className="break-words [overflow-wrap:anywhere]">
                       {diag}
                     </li>
                   ))}
@@ -351,7 +351,7 @@ export const GlobalRecoveryBanner: React.FC<GlobalRecoveryBannerProps> = ({
             {vm.approvalClaimDiagnostics.length} onay günlüğü tanısı kaydetti.
           </div>
           {previewItems.length > 0 && (
-            <div className="font-mono text-[11px] break-words">
+            <div className="font-mono text-[11px] break-words [overflow-wrap:anywhere]">
               {previewItems.join(' · ')}
             </div>
           )}

@@ -62,11 +62,13 @@ test('normalizeHealthDiagnostics handles null health neutrally without false-gre
   assert.equal(vm.nativeMutation.state, 'unknown');
   assert.equal(vm.securityNotice, null);
   assert.match(vm.phaseLabel, /bekleniyor/i);
+  assert.equal(vm.storageModeLabel, 'Bilinmiyor (sunucu yanıtı bekleniyor)');
 });
 
 test('normalizeHealthDiagnostics normalizes clean and warning health payloads accurately', () => {
   const cleanVm = normalizeHealthDiagnostics(createHealthFixture());
   assert.equal(cleanVm.isLoaded, true);
+  assert.equal(cleanVm.storageModeLabel, 'local-durable-projects-sources-and-artifacts');
   assert.equal(cleanVm.phaseLabel, 'Phase A.5 — Reliability, Security & Real-Document Readiness');
   assert.equal(cleanVm.deploymentScopeRaw, 'loopback-single-user-dev-only');
   assert.equal(cleanVm.localPairing.state, 'disabled');
@@ -92,6 +94,13 @@ test('normalizeHealthDiagnostics normalizes clean and warning health payloads ac
   assert.deepEqual(warningVm.approvalClaimDiagnostics, [
     'Recovered orphan claim journal entry claim-7',
   ]);
+});
+
+test('missing or blank storageMode stays unknown instead of asserting local storage', () => {
+  const missingVm = normalizeHealthDiagnostics(createHealthFixture({ storageMode: undefined }));
+  const blankVm = normalizeHealthDiagnostics(createHealthFixture({ storageMode: '   ' }));
+  assert.equal(missingVm.storageModeLabel, 'Bilinmiyor (depolama modu alınmadı)');
+  assert.equal(blankVm.storageModeLabel, 'Bilinmiyor (depolama modu alınmadı)');
 });
 
 test('OperatorStatusAndDiagnosticsPanel renders full and compact modes across null, clean, and warning states', () => {
@@ -132,6 +141,16 @@ test('OperatorStatusAndDiagnosticsPanel renders full and compact modes across nu
   assert.match(compactWarningHtml, /Job journal truncated tail recovered/);
   assert.match(compactWarningHtml, /href="\/local-pairing"/);
   assert.match(compactWarningHtml, /href="\/native-discovery"/);
+
+  const longDiagnostic = `recovery-${'x'.repeat(110)}`;
+  const longWarningHtml = renderToStaticMarkup(
+    React.createElement(OperatorStatusAndDiagnosticsPanel, {
+      health: createHealthFixture({ jobRecoveryDiagnostics: [longDiagnostic] }),
+      mode: 'full',
+    }),
+  );
+  assert.ok(longWarningHtml.includes(longDiagnostic));
+  assert.match(longWarningHtml, /break-words \[overflow-wrap:anywhere\]/);
 });
 
 test('SettingsView mounts full diagnostics panel and displays accurate read-only STDIO MCP copy', () => {
