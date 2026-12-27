@@ -888,11 +888,12 @@ test('ZIP loader rejects decoy EOCD comments, misaligned comment length, and cdE
     /BOZUK_IDML_ARSIVI/,
   );
 
-  // 3. Negative: decoy EOCD signature embedded inside ZIP comment with misaligned commentLen
+  // 3. Negative: aligned decoy EOCD signature embedded inside ZIP comment (multiple aligned EOCD candidates)
+  const decoySuffix = Buffer.from('-suffix', 'utf8');
   const decoyEocd = Buffer.alloc(22, 0);
   decoyEocd.writeUInt32LE(0x06054b50, 0);
-  decoyEocd.writeUInt16LE(99, 20); // misaligned commentLen
-  const decoyComment = Buffer.concat([Buffer.from('prefix-'), decoyEocd, Buffer.from('-suffix')]);
+  decoyEocd.writeUInt16LE(decoySuffix.byteLength, 20); // aligned with EOF so both real and decoy EOCD match
+  const decoyComment = Buffer.concat([Buffer.from('prefix-', 'utf8'), decoyEocd, decoySuffix]);
   const decoyCommentIdml = Buffer.concat([validIdml, decoyComment]);
   decoyCommentIdml.writeUInt16LE(decoyComment.byteLength, baseIdmlEocdOffset + 20);
   assert.throws(
@@ -934,8 +935,8 @@ test('ZIP loader rejects empty path segments, trailing-slash file entries, and c
   // Direct isUnsafeArchivePath checks
   assert.equal(isUnsafeArchivePath('Stories//Story_u1.xml'), true);
   assert.equal(isUnsafeArchivePath('Stories/Story_u1.xml/'), true);
-  assert.equal(isUnsafeArchivePath('Stories//', { isDirectory: true }), true);
-  assert.equal(isUnsafeArchivePath('Stories/', { isDirectory: true }), false);
+  assert.equal(isUnsafeArchivePath('Stories//', { allowDirectoryTrailingSlash: true }), true);
+  assert.equal(isUnsafeArchivePath('Stories/', { allowDirectoryTrailingSlash: true }), false);
   assert.equal(isUnsafeArchivePath('Stories/Story_u1.xml'), false);
 
   // Positive: legitimate ZIP directory entry (Stories/) alongside file entry is accepted
@@ -1032,14 +1033,14 @@ test('ZIP loader verifies CRC-32 checksums and rejects bit-flipped entry payload
   );
 });
 
-test('overflow-composition-profile routes archive loading through loadAndValidateZipArchive with no direct JSZip.loadAsync calls', async () => {
+test('overflow-composition-profile routes archive loading through inspectIdmlArchiveSession with no direct JSZip.loadAsync calls', async () => {
   const sourceText = await readFile(
     path.resolve(process.cwd(), 'src/server/overflow-composition-profile.ts'),
     'utf8',
   );
   assert.doesNotMatch(sourceText, /JSZip\.loadAsync/);
   assert.doesNotMatch(sourceText, /from\s+['"]jszip['"]/);
-  assert.match(sourceText, /loadAndValidateZipArchive/);
+  assert.match(sourceText, /inspectIdmlArchiveSession/);
 });
 
 // ---------------------------------------------------------------------------
