@@ -10,7 +10,11 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  classifyStyleRole,
   collapseStyleName,
+  inferSpreadContentRole,
+  mapStyleRoleToPlannerSlot,
+  type EditorialStyleRole,
 } from '../../contracts/src/index.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
@@ -52,6 +56,13 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
     list.push(story);
   }
 
+  const stylesByKey = new Map<string, IdmlInspectionReport['styles'][number]>();
+  for (const style of report.styles) {
+    if (style.kind !== 'paragraph') continue;
+    stylesByKey.set(style.styleId, style);
+    stylesByKey.set(style.name, style);
+  }
+
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
@@ -62,24 +73,43 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
       }
       const expectedSlots = new Set<string>();
+      const detectedRoles: EditorialStyleRole[] = [];
+      const styleNames: string[] = [];
+      let observedWordCount = 0;
       for (const storyId of storyIds) {
         const stories = activeStoriesById.get(storyId);
         if (!stories) continue;
         for (const story of stories) {
-          for (const styleName of story.appliedParagraphStyles) {
-            const normalized = normalizeSlot(styleName);
-            if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) expectedSlots.add('caption');
-            else if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) expectedSlots.add('subtitle');
-            else if (/heading|arabaslik/.test(normalized)) expectedSlots.add('heading');
-            else if (/headline|title|baslik/.test(normalized)) expectedSlots.add('headline');
-            else if (/byline|author|yazar|imza/.test(normalized)) expectedSlots.add('byline');
-            else if (/quote|alinti/.test(normalized)) expectedSlots.add('pullQuote');
+          observedWordCount += Math.max(0, story.wordCount ?? 0);
+          for (const charStyle of story.appliedCharacterStyles ?? []) {
+            styleNames.push(charStyle);
+          }
+          for (const styleRef of story.appliedParagraphStyles) {
+            const matchedStyle = stylesByKey.get(styleRef);
+            const resolvedName = matchedStyle?.name ?? styleRef;
+            styleNames.push(resolvedName);
+            const role = classifyStyleRole(resolvedName, { pointSize: matchedStyle?.pointSize });
+            detectedRoles.push(role);
+            const plannerSlot = mapStyleRoleToPlannerSlot(role);
+            if (plannerSlot) expectedSlots.add(plannerSlot);
+          }
+          for (const construct of story.unsupportedConstructs ?? []) {
+            if (/table|tablo/i.test(construct)) expectedSlots.add('table');
+            if (/footnote|dipnot/i.test(construct)) expectedSlots.add('footnote');
           }
         }
       }
       if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+      const contentRole = inferSpreadContentRole({
+        pageCount: spread.pageCount || spread.pages.length || 1,
+        textFrameCount: textFrames.length,
+        imageFrameCount: imageFrames.length,
+        observedWordCount,
+        detectedRoles,
+        styleNames,
+      });
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -89,7 +119,7 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],

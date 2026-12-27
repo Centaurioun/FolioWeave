@@ -1,3 +1,5 @@
+import type { MarginsSource } from '../../../contracts/src/index.ts';
+
 export interface ExtractedPageGeometry {
   pageId: string;
   pageName: string;
@@ -21,6 +23,7 @@ export interface ExtractedPageGeometry {
     inside: number;
     outside: number;
   } | null;
+  marginsSource?: MarginsSource;
   liveAreaBounds: {
     top: number;
     left: number;
@@ -122,6 +125,10 @@ export interface ExtractedSpreadFeatures {
   occupancy: ExtractedImageOccupancy;
   titleZone: ExtractedTitlePlacementZones;
   threads: ExtractedStoryThreading[];
+  observedConstructs?: {
+    hasTables: boolean;
+    hasFootnotes: boolean;
+  };
 }
 
 export interface ExtractedPublicationFeatures {
@@ -140,6 +147,7 @@ export interface ExtractedPublicationFeatures {
       inside: number;
       outside: number;
     } | null;
+    marginsSource?: MarginsSource;
   };
   aggregateBaselineTypography: {
     primaryBodyFontFamily: string | null;

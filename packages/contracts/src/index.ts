@@ -1,6 +1,16 @@
 import { z } from 'zod';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export {
+  classifyStyleRole,
+  mapStyleRoleToArchetypeSlotRole,
+  mapStyleRoleToPlannerSlot,
+  inferSpreadContentRole,
+  type EditorialStyleRole,
+  type ArchetypeSlotRole,
+  type ClassifyStyleRoleOptions,
+  type SpreadContentRoleSignals,
+} from './editorial-roles.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -2265,6 +2275,13 @@ export const ArchetypeSlotSchema = z.object({
 });
 export type ArchetypeSlot = z.infer<typeof ArchetypeSlotSchema>;
 
+export const MarginsSourceSchema = z.enum([
+  'native-guide',
+  'frame-envelope-inferred',
+  'unknown',
+]);
+export type MarginsSource = z.infer<typeof MarginsSourceSchema>;
+
 export const ProvenanceRichLayoutArchetypeSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
   archetypeId: z.string().min(1),
@@ -2289,6 +2306,7 @@ export const ProvenanceRichLayoutArchetypeSchema = z.object({
       inside: z.number().nonnegative(),
       outside: z.number().nonnegative(),
     }).optional(),
+    marginsSource: MarginsSourceSchema.optional(),
   }),
 
   // Density & Ratios
@@ -2332,7 +2350,7 @@ export const ProvenanceRichLayoutArchetypeSchema = z.object({
   supportCount: z.number().int().nonnegative().optional(),
   measurementAvailability: z.object({
     pageDimensions: z.enum(['measured', 'unknown']),
-    margins: z.enum(['measured', 'unknown']),
+    margins: z.enum(['measured', 'inferred-envelope', 'unknown']),
     grid: z.enum(['measured', 'unknown']),
     imageOccupancy: z.enum(['measured', 'unknown']),
     whitespace: z.enum(['measured', 'unknown']),

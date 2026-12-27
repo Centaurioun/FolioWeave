@@ -1,9 +1,17 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import { ExtractedStoryThreading, ExtractedTypographyHierarchy } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
+
+const BASELINE_WORDS_PER_PT2 = 0.0042; // 10pt text on 14pt leading
+const BASELINE_TYPO_AREA_PT2 = 10 * 14;
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  typography?: Pick<
+    ExtractedTypographyHierarchy,
+    'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'
+  > | null
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
   for (const f of textFrames) {
@@ -81,18 +89,34 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity from usable frame geometry
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
+      const bounds = usableFrameBounds(f);
+      if (bounds) {
+        const w = Math.max(0, bounds.right - bounds.left);
+        const h = Math.max(0, bounds.bottom - bounds.top);
         totalAreaPt2 += w * h;
       }
     }
 
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
+    // Adjust baseline density (10pt / 14pt leading) using extracted body typography when available
+    let wordsPerPt2 = BASELINE_WORDS_PER_PT2;
+    const bodySize = typography?.primaryBodyPointSizePt ?? null;
+    if (bodySize !== null && Number.isFinite(bodySize) && bodySize > 0) {
+      const rawLeading = typography?.primaryBodyLeadingPt ?? null;
+      const bodyLeading =
+        rawLeading !== null && Number.isFinite(rawLeading) && rawLeading > 0
+          ? rawLeading
+          : bodySize * 1.4;
+      const densityScale = Math.max(
+        0.25,
+        Math.min(4.0, BASELINE_TYPO_AREA_PT2 / (bodySize * bodyLeading))
+      );
+      wordsPerPt2 = BASELINE_WORDS_PER_PT2 * densityScale;
+    }
+
+    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
     const estimatedCharacterCapacity = estimatedWordCapacity * 6;
 
     results.push({

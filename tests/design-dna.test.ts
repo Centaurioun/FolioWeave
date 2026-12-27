@@ -51,8 +51,12 @@ test('Design DNA: Feature Extraction across single pages, spreads, and margins (
   assert.ok(spread.pages[0].widthMm === null || spread.pages[0].widthMm > 0, 'Known page width in mm must be positive');
   assert.ok(spread.pages[0].heightMm === null || spread.pages[0].heightMm > 0, 'Known page height in mm must be positive');
 
-  // Verify inside/outside margins
-  assert.equal(spread.pages[0].marginsPt, null, 'Page bounds do not prove margin guides');
+  // Verify inside/outside margins: page 0 has strictly inset visible frames (envelope-inferred),
+  // while page 1 has no frames and stays unknown/null.
+  assert.ok(spread.pages[0].marginsPt !== null, 'Strictly inset frames produce frame-envelope inferred margins');
+  assert.equal(spread.pages[0].marginsSource, 'frame-envelope-inferred');
+  assert.equal(spread.pages[1].marginsPt, null, 'Empty pages without inset frames keep marginsPt null');
+  assert.equal(spread.pages[1].marginsSource, 'unknown');
 
   // Verify grid and whitespace
   assert.ok(spread.grid.columnCount === null || (spread.grid.columnCount >= 1 && spread.grid.columnCount <= 6));

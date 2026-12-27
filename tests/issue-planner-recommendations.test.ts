@@ -226,3 +226,68 @@ test('deriveArchetypesFromIdml classifies Turkish Alt Başlık, Ara Başlık, Re
   assert.equal(recommendations.length, 1);
   assert.equal(recommendations[0].score, 1);
 });
+
+test('deriveArchetypesFromIdml emits body, footnote, and table slots alongside headline and infers consistent contentRole', () => {
+  const makeReport = (appliedParagraphStyles: string[], appliedCharacterStyles: string[] = [], pageCount = 2) => ({
+    schemaVersion: SCHEMA_VERSION,
+    fileId: 'shared-role-idml',
+    fileName: 'shared-role.idml',
+    sha256: 'd'.repeat(64),
+    documentFingerprint: 'fp-shared-role',
+    inspectedAt: '2026-01-01T00:00:00.000Z',
+    idmlVersion: '19.0',
+    status: 'parsed' as const,
+    previewMode: 'approximate-structural-idml' as const,
+    counts: {
+      zipEntries: 1, totalUncompressedBytes: 100, spreads: 1, masterSpreads: 0, pages: pageCount,
+      storiesTotal: 1, storiesActive: 1, storiesOrphan: 0, storiesMasterOnly: 0,
+      textFrames: 1, imageFrames: 1, nestedGroupFrames: 0, paragraphStyles: appliedParagraphStyles.length,
+      characterStyles: appliedCharacterStyles.length, objectStyles: 0, swatches: 0,
+    },
+    zipManifest: [],
+    spreads: [{
+      spreadId: 'spread-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread' as const,
+      pageCount, pages: [], textFrameIds: ['tf-1'], imageFrameIds: ['img-1'],
+    }],
+    stories: [{
+      storyId: 'st-1', filePath: 'Stories/Story_1.xml', characterCount: 1000, wordCount: 200, paragraphCount: 6,
+      sampleExcerpt: '', appliedParagraphStyles, appliedCharacterStyles,
+      referencedByFrameIds: ['tf-1'], referencedOnSpreadIds: ['spread-1'],
+      referencedByMasterFrameIds: [], referencedOnMasterSpreadIds: [],
+      isActive: true, storyContext: 'document-active' as const, editSafety: 'safe-editable' as const,
+      unsupportedConstructs: [],
+    }],
+    textFrames: [{
+      frameId: 'tf-1', spreadId: 'spread-1', spreadType: 'document-spread' as const, isVisible: true,
+      parentStoryId: 'st-1', parentStoryResolved: true, previousFrameId: null, nextFrameId: null,
+      nestingDepth: 0, resolutionConfidence: 'exact' as const,
+      bounds: { top: 40, left: 40, bottom: 700, right: 500 }, columnCount: 2,
+    }],
+    imageFrames: [{
+      frameId: 'img-1', spreadId: 'spread-1', spreadType: 'document-spread' as const, isVisible: true,
+      nestingDepth: 0, resolutionConfidence: 'exact' as const, linkedResourceUri: null,
+      bounds: { top: 40, left: 600, bottom: 400, right: 1000 },
+    }],
+    styles: [],
+    swatches: [],
+    fonts: [],
+    findings: [],
+    isSampleData: false,
+  });
+
+  const [essayCandidate] = deriveArchetypesFromIdml(
+    makeReport(['Başlık', 'Alt Başlık', 'Gövde Metni', 'Dipnot', 'Tablo'])
+  );
+  assert.equal(essayCandidate.contentRole, 'essay');
+  assert.deepEqual(essayCandidate.expectedSlots, ['body', 'footnote', 'headline', 'image', 'subtitle', 'table']);
+
+  const [interviewCandidate] = deriveArchetypesFromIdml(
+    makeReport(['Başlık', 'Gövde Metni'], ['Konusmaci_Kalin'])
+  );
+  assert.equal(interviewCandidate.contentRole, 'interview');
+
+  const [columnCandidate] = deriveArchetypesFromIdml(
+    makeReport(['Başlık', 'Gövde Metni'], [], 1)
+  );
+  assert.equal(columnCandidate.contentRole, 'column');
+});

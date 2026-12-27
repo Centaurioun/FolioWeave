@@ -39,7 +39,21 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames);
+    const threads = extractStoryThreading(report.stories, textFrames, typography);
+
+    const activeSpreadStoryIds = new Set(
+      textFrames
+        .filter((f) => f.isVisible && f.spreadType === 'document-spread' && f.parentStoryId)
+        .map((f) => f.parentStoryId!)
+    );
+    const activeSpreadStories = report.stories.filter(
+      (s) => s.isActive && s.storyContext === 'document-active' && activeSpreadStoryIds.has(s.storyId)
+    );
+    const spreadConstructs = activeSpreadStories.flatMap((s) => s.unsupportedConstructs ?? []);
+    const observedConstructs = {
+      hasTables: spreadConstructs.some((c) => /table|tablo/i.test(c)),
+      hasFootnotes: spreadConstructs.some((c) => /footnote|dipnot/i.test(c)),
+    };
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,
@@ -53,6 +67,7 @@ export function extractPublicationLayoutFeatures(
       occupancy,
       titleZone,
       threads,
+      observedConstructs,
     });
   }
 
@@ -76,14 +91,22 @@ export function extractPublicationLayoutFeatures(
         ).pop() ?? null
       : null;
 
-  // Average margins
-  const topMargins = allPages.map((p) => p.marginsMm?.top ?? null);
-  const bottomMargins = allPages.map((p) => p.marginsMm?.bottom ?? null);
-  const insideMargins = allPages.map((p) => p.marginsMm?.inside ?? null);
-  const outsideMargins = allPages.map((p) => p.marginsMm?.outside ?? null);
-
-  const avgMargin = (arr: Array<number | null>) => average(arr);
-  const avgTop = avgMargin(topMargins), avgBottom = avgMargin(bottomMargins), avgInside = avgMargin(insideMargins), avgOutside = avgMargin(outsideMargins);
+  // Average margins across pages with observed or inferred margins
+  const pagesWithMargins = allPages.filter((p) => p.marginsMm !== null);
+  const averageObserved = (values: number[]): number | null =>
+    values.length > 0
+      ? Number((values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1))
+      : null;
+  const avgTop = averageObserved(pagesWithMargins.map((p) => p.marginsMm!.top));
+  const avgBottom = averageObserved(pagesWithMargins.map((p) => p.marginsMm!.bottom));
+  const avgInside = averageObserved(pagesWithMargins.map((p) => p.marginsMm!.inside));
+  const avgOutside = averageObserved(pagesWithMargins.map((p) => p.marginsMm!.outside));
+  const aggregateMarginsSource =
+    pagesWithMargins.length === 0
+      ? ('unknown' as const)
+      : pagesWithMargins.every((p) => p.marginsSource === 'native-guide')
+        ? ('native-guide' as const)
+        : ('frame-envelope-inferred' as const);
 
   const primaryTypography =
     spreadsFeatures.length > 0
@@ -119,6 +142,7 @@ export function extractPublicationLayoutFeatures(
         inside: avgInside,
         outside: avgOutside,
       } : null,
+      marginsSource: aggregateMarginsSource,
     },
     aggregateBaselineTypography: {
       primaryBodyFontFamily: consistentString(spreadsFeatures.map((s) => s.typography.primaryBodyFontFamily)),
