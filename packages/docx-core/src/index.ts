@@ -38,12 +38,11 @@ import {
   parseRelationships,
   resolvePartTarget,
   selectAlternateContentBranch,
-  traverseTableNode,
   type OrderedXmlNode,
   type RelationshipEntry,
   type RelationshipMap,
-  type TraversedTable,
 } from './ooxml-traversal.ts';
+import { extractTableSummary } from './table-extraction.ts';
 
 export {
   assertXmlNestingDepth,
@@ -538,149 +537,6 @@ export function walkParagraphChildren(
   }
 }
 
-interface TableExtractionSummary {
-  text: string;
-  rows: number;
-  cols: number;
-  revisions: DocxTrackedRevision[];
-  footnoteIds: string[];
-  endnoteIds: string[];
-  embedRelIds: string[];
-  hasMath: boolean;
-  hasBold: boolean;
-  hasItalic: boolean;
-  hasUnderline: boolean;
-  hasLinks: boolean;
-  hasDrawingOrImage: boolean;
-  unsupportedFlags: string[];
-  hasUnsupportedConstruct: boolean;
-}
-
-function formatTraversedTableText(table: TraversedTable<ParagraphExtraction>): string {
-  return table.rows
-    .map((row) =>
-      row.cells
-        .map((cell) =>
-          cell.contents
-            .map((content) =>
-              content.kind === 'paragraph'
-                ? content.paragraph.text.replace(/\r\n/g, '\n')
-                : formatTraversedTableText(content.table)
-            )
-            .join(' / ')
-        )
-        .join(' | ')
-    )
-    .join('\n');
-}
-
-function collectTraversedTableParagraphs(
-  table: TraversedTable<ParagraphExtraction>
-): ParagraphExtraction[] {
-  const out: ParagraphExtraction[] = [];
-  for (const row of table.rows) {
-    for (const cell of row.cells) {
-      for (const content of cell.contents) {
-        if (content.kind === 'paragraph') {
-          out.push(content.paragraph);
-        } else {
-          out.push(...collectTraversedTableParagraphs(content.table));
-        }
-      }
-    }
-  }
-  return out;
-}
-
-function extractTableSummary(
-  tblNode: OrderedXmlNode,
-  prefix: string,
-  maxXmlDepth = DEFAULT_MAX_XML_NESTING_DEPTH
-): TableExtractionSummary {
-  const traversed = traverseTableNode<ParagraphExtraction>(
-    tblNode,
-    prefix,
-    {
-      parseParagraph: (pNode) => {
-        const acc = createEmptyParagraphExtraction();
-        walkParagraphChildren(
-          getChildren(pNode),
-          acc,
-          { inDeletion: false, inInsertion: false, revisionBuffer: null },
-          0,
-          maxXmlDepth
-        );
-        const flags = Array.from(acc.unsupportedFlags);
-        return {
-          paragraph: acc,
-          unsupportedFlags: flags,
-          hasUnsupportedConstruct:
-            acc.hasMath ||
-            acc.hasUnsupportedConstruct ||
-            flags.some(isUnsupportedConstructFlag),
-        };
-      },
-    },
-    0,
-    maxXmlDepth
-  );
-
-  const allParagraphs = collectTraversedTableParagraphs(traversed);
-  const revisions: DocxTrackedRevision[] = [];
-  const footnoteIds: string[] = [];
-  const endnoteIds: string[] = [];
-  const embedRelIds: string[] = [];
-  const unsupportedFlags = new Set<string>(traversed.unsupportedFlags);
-  let hasMath = false;
-  let hasBold = false;
-  let hasItalic = false;
-  let hasUnderline = false;
-  let hasLinks = false;
-  let hasDrawingOrImage = false;
-  let hasUnsupportedConstruct = traversed.hasUnsupportedConstruct;
-
-  for (const p of allParagraphs) {
-    revisions.push(...p.revisions);
-    for (const fnId of p.footnoteIds) {
-      if (!footnoteIds.includes(fnId)) footnoteIds.push(fnId);
-    }
-    for (const enId of p.endnoteIds) {
-      if (!endnoteIds.includes(enId)) endnoteIds.push(enId);
-    }
-    embedRelIds.push(...p.embedRelIds);
-    if (p.hasMath) {
-      hasMath = true;
-      unsupportedFlags.add('oMath');
-      hasUnsupportedConstruct = true;
-    }
-    if (p.hasBold) hasBold = true;
-    if (p.hasItalic) hasItalic = true;
-    if (p.hasUnderline) hasUnderline = true;
-    if (p.hasLinks) hasLinks = true;
-    if (p.hasDrawingOrImage) hasDrawingOrImage = true;
-    if (p.hasUnsupportedConstruct) hasUnsupportedConstruct = true;
-    for (const flag of p.unsupportedFlags) unsupportedFlags.add(flag);
-  }
-
-  return {
-    text: formatTraversedTableText(traversed),
-    rows: traversed.rowCount,
-    cols: traversed.maxCols,
-    revisions,
-    footnoteIds,
-    endnoteIds,
-    embedRelIds,
-    hasMath,
-    hasBold,
-    hasItalic,
-    hasUnderline,
-    hasLinks,
-    hasDrawingOrImage,
-    unsupportedFlags: Array.from(unsupportedFlags),
-    hasUnsupportedConstruct,
-  };
-}
-
 function inferEditorialType(segments: ContentSegment[]): EditorialContentRole {
   const bodySegments = segments.filter((s) => s.role === 'body' || s.role === 'lead');
   const fullText = segments.map((s) => s.text).join('\n');
@@ -1091,6 +947,17 @@ export async function parseDocxBuffer(
       const tblSummary = extractTableSummary(
         blockNode,
         `word/document.xml/body/tbl[${tablesDetected - 1}]`,
+        (pNode, depthLimit) => {
+          const acc = createEmptyParagraphExtraction();
+          walkParagraphChildren(
+            getChildren(pNode),
+            acc,
+            { inDeletion: false, inInsertion: false, revisionBuffer: null },
+            0,
+            depthLimit
+          );
+          return acc;
+        },
         maxXmlDepth
       );
       trackedInsertionsCount += tblSummary.revisions.filter((r) => r.type === 'insertion').length;

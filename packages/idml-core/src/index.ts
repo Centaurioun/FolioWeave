@@ -7,7 +7,6 @@ import {
   DEFAULT_MAX_XML_DEPTH,
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
-  detectAndDecodeXmlBuffer,
   parseSafeXml,
   resolveXmlDepthLimit,
   scanArchiveXmlEntries,
@@ -66,6 +65,7 @@ export {
   DEFAULT_MAX_XML_DEPTH,
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
+  decodeXmlBuffer,
   detectAndDecodeXmlBuffer,
   isXmlOrRelsPath,
   parseSafeXml,
@@ -200,13 +200,6 @@ export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Prom
 function toArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
-}
-
-/**
- * Decodes an XML buffer synchronously (UTF-8, UTF-16LE, UTF-16BE) via the unified XML security gate.
- */
-export function decodeXmlBuffer(buffer: Buffer, entryPath: string): string {
-  return detectAndDecodeXmlBuffer(buffer, entryPath).text;
 }
 
 function classifyZipEntry(path: string): ZipManifestEntry['category'] {
