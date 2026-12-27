@@ -1659,3 +1659,128 @@ test('composes a populated multi-article 120+ block issue with article Story see
   expect(axeAudit.violations).toEqual([]);
 });
 
+async function buildThousandBlockLongFirstParagraphDocxBuffer(): Promise<{
+  buffer: Buffer;
+  longFirstBlockText: string;
+}> {
+  const repeatedSegment =
+    'İstanbul ve İzmir kent belleği üzerine uzun Türkçe mimarlık ve tipografi incelemesi; satır kırılımları korunarak tam metin okunabilir olmalıdır. ';
+  const longFirstBlockText =
+    `BAŞLANGIÇ-İŞARETİ ${repeatedSegment.repeat(4)}ORTA-İŞARETİ ${repeatedSegment.repeat(4)}SON-İŞARETİ`;
+  expect(longFirstBlockText.length).toBeGreaterThan(600);
+
+  const paragraphs: string[] = [
+    `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">${longFirstBlockText}</w:t></w:r></w:p>`,
+  ];
+  for (let index = 2; index <= 1000; index += 1) {
+    paragraphs.push(
+      `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Sentetik blok satırı #${index} — kaynak sırası doğrulaması.</w:t></w:r></w:p>`,
+    );
+  }
+
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>${paragraphs.join('')}</w:body>
+</w:document>`,
+  );
+
+  return {
+    buffer: await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' }),
+    longFirstBlockText,
+  };
+}
+
+test('composer keeps long source text reachable by keyboard and pointer across 1,000 blocks and article changes', async ({ page }) => {
+  const projectName = `[Block Detail 1000-Block E2E] ${Date.now()}`;
+  const { buffer: longArticle, longFirstBlockText } = await buildThousandBlockLongFirstParagraphDocxBuffer();
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Synthetic Block Detail Press');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  const upload = async (file: { name: string; buffer: Buffer }) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
+    await expect(page.getByRole('status')).toContainText(file.name);
+  };
+
+  await upload({ name: 'block-detail-layout.idml', buffer: await buildSyntheticIdmlBuffer('threaded-story') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'block-detail-1000.docx', buffer: longArticle });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'block-detail-short.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+
+  await openSection(page, /Sayı Planlayıcı/);
+  const addButtons = page.getByRole('button', { name: 'Plana Ekle' });
+  await expect(addButtons).toHaveCount(2);
+  await addButtons.first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  const savePlanResponse = page.waitForResponse(
+    (response) => response.url().includes('/api/issue-plans/') && response.request().method() === 'PATCH',
+  );
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await savePlanResponse).status()).toBe(200);
+
+  await openSection(page, /Mizanpaj Çalışma Alanı/);
+  const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
+  await expect(composer).toBeVisible();
+  const blockList = composer.getByRole('region', { name: /filtrelenmiş kaynak blokları/ });
+  await expect(blockList.locator('article')).toHaveCount(50);
+
+  await composer.getByRole('button', { name: 'Tam metni incele — block-1', exact: true }).click();
+  const detail = composer.getByTestId('selected-block-detail-scroll');
+  await expect(detail).toContainText('BAŞLANGIÇ-İŞARETİ');
+  await expect(detail).toContainText('ORTA-İŞARETİ');
+  await expect(detail).toContainText('SON-İŞARETİ');
+  expect((await detail.textContent())?.length).toBe(longFirstBlockText.length);
+  expect(await detail.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+
+  await detail.focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
+  await expect(detail).toBeFocused();
+  await expect(detail).toHaveCSS('outline-style', 'solid');
+  await page.keyboard.press('PageDown');
+  expect(await detail.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const detailBox = await detail.boundingBox();
+  expect(detailBox).not.toBeNull();
+  await detail.evaluate((element) => { element.scrollTop = 0; });
+  await page.mouse.move(detailBox!.x + detailBox!.width / 2, detailBox!.y + detailBox!.height / 2);
+  await page.mouse.wheel(0, 420);
+  await expect.poll(() => detail.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  await detail.focus();
+  await page.keyboard.press('End');
+  await expect.poll(() => detail.evaluate((element) => element.scrollTop + element.clientHeight >= element.scrollHeight - 2)).toBe(true);
+
+  const search = composer.getByLabel('Blok ara');
+  await search.fill('block-995');
+  await expect(detail).toHaveCount(0);
+  await expect(blockList.locator('article')).toHaveCount(1);
+
+  await search.fill('');
+  await composer.getByRole('button', { name: 'Tam metni incele — block-1', exact: true }).click();
+  await expect(detail).toContainText('SON-İŞARETİ');
+  const secondArticle = composer.getByRole('checkbox', { name: /İstanbul kıyısında yeni eşikler/ });
+  await secondArticle.check();
+  await composer.getByLabel('Etkin makale').selectOption({ index: 1 });
+  await expect(detail).toHaveCount(0);
+  await expect(search).toHaveValue('');
+});
+
