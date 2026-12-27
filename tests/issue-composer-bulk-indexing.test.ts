@@ -848,7 +848,7 @@ test('buildComposerProposalInputsKey invalidates confirmation when composite, di
   assert.notEqual(keyInitial, keyChangedNamed);
 });
 
-test('EditableIssueComposerPanel SSR renders emphasis mapping card and Column 3 summary for partial inline runs without false block badge', () => {
+test('EditableIssueComposerPanel SSR renders shared issue emphasis palette, per-article override toggles, and Column 3 summary for partial inline runs without false block badge', () => {
   const article = makeArticle('art-partial-ssr', 'Satır İçi Vurgu Makalesi', [
     makeSegment(0, { role: 'headline', text: 'Başlık' }),
     makeSegment(1, {
@@ -883,12 +883,54 @@ test('EditableIssueComposerPanel SSR renders emphasis mapping card and Column 3 
     })
   );
 
-  assert.match(html, /data-testid="article-emphasis-mapping-card"/);
-  assert.match(html, /Makale düzeyi satır içi vurgu ve karakter stilleri/);
+  assert.match(html, /Sayı geneli vurgu eşlemeleri/);
   assert.match(html, /Kalın \(bold\)/);
   assert.match(html, /İtalik \(italic\)/);
-  assert.match(html, /id="emphasis-art-partial-ssr-bold"/);
-  assert.match(html, /id="emphasis-art-partial-ssr-italic"/);
-  assert.match(html, /Makale vurgu ve karakter stili eşlemeleri/);
+  assert.match(html, /id="issue-emphasis-direct-bold"/);
+  assert.match(html, /id="issue-emphasis-direct-italic"/);
+  assert.match(html, /Etkin makale geçersiz kılmaları/);
+  assert.match(html, /Bu makale için geçersiz kıl/);
+  assert.match(html, /Etkin vurgu eşlemeleri/);
   assert.doesNotMatch(html, /Bu blok desteklenmiyor veya editoryal inceleme bekliyor/);
+});
+
+test('EditableIssueComposerPanel remounts inner state when projectId, planId, or sourceIdmlFileId changes', () => {
+  const renderContext = (EditableIssueComposerPanel as unknown as {
+    type: (props: Record<string, unknown>) => React.ReactElement;
+  }).type;
+  assert.equal(
+    (EditableIssueComposerPanel as unknown as { $$typeof?: symbol }).$$typeof,
+    Symbol.for('react.memo')
+  );
+  const baseProps = {
+    projectId: 'proj-a',
+    plan: makePlan([]),
+    idmlSources: [sampleIdmlFile],
+    sourceIdmlFileId: 'idml-1',
+    onSourceIdmlFileIdChange: () => {},
+    articles: [],
+    activeStories: [],
+    styles: sampleStyles,
+    confirmed: false,
+    onConfirmationChange: () => {},
+    onCompose: () => {},
+  };
+  const keyA = renderContext(baseProps).key;
+  const keyDiffPlan = renderContext({
+    ...baseProps,
+    plan: { ...baseProps.plan, planId: 'plan-b' },
+  }).key;
+  const keyDiffProject = renderContext({
+    ...baseProps,
+    projectId: 'proj-b',
+  }).key;
+  const keyDiffSource = renderContext({
+    ...baseProps,
+    sourceIdmlFileId: 'idml-2',
+  }).key;
+
+  assert.ok(keyA);
+  assert.notEqual(keyA, keyDiffPlan);
+  assert.notEqual(keyA, keyDiffProject);
+  assert.notEqual(keyA, keyDiffSource);
 });
