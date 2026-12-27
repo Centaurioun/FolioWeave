@@ -1782,5 +1782,14 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await composer.getByLabel('Etkin makale').selectOption({ index: 1 });
   await expect(detail).toHaveCount(0);
   await expect(search).toHaveValue('');
+
+  await composer.getByLabel('Etkin makale').selectOption({ index: 0 });
+  await composer.getByRole('button', { name: 'Tam metni incele — block-1', exact: true }).click();
+  await expect(detail).toContainText('BAŞLANGIÇ-İŞARETİ');
+  const activeProject = page.getByLabel(projectSelect);
+  await activeProject.selectOption({ label: syntheticProject });
+  await activeProject.selectOption({ label: projectName });
+  await expect(composer).toBeVisible();
+  await expect(detail).toHaveCount(0);
 });
 
