@@ -1137,6 +1137,138 @@ async function buildInlineEmphasisAndNamedStyleDocx(): Promise<Buffer> {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
+async function buildCombinedNamedStyleAndDirectEmphasisDocx(): Promise<Buffer> {
+  const base = await buildInlineEmphasisAndNamedStyleDocx();
+  const zip = await JSZip.loadAsync(base);
+  const documentFile = zip.file('word/document.xml');
+  assert.ok(documentFile);
+  const documentXml = await documentFile.async('string');
+  const combinedParagraph = '<w:p><w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:b/><w:i/></w:rPr><w:t xml:space="preserve"> birleşik biçim </w:t></w:r></w:p>';
+  assert.ok(documentXml.includes('</w:body>'));
+  zip.file('word/document.xml', documentXml.replace('</w:body>', `${combinedParagraph}</w:body>`));
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+async function buildNamedStyleWithExplicitOffDocx(): Promise<Buffer> {
+  const base = await buildInlineEmphasisAndNamedStyleDocx();
+  const zip = await JSZip.loadAsync(base);
+  const documentFile = zip.file('word/document.xml');
+  assert.ok(documentFile);
+  const documentXml = await documentFile.async('string');
+  const overrideParagraph = '<w:p><w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:b w:val="0"/></w:rPr><w:t xml:space="preserve"> vurgu kapalı </w:t></w:r></w:p>';
+  assert.ok(documentXml.includes('</w:body>'));
+  zip.file('word/document.xml', documentXml.replace('</w:body>', `${overrideParagraph}</w:body>`));
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+function makeRequestedCompositionArticle(
+  article: StructuredArticle,
+  lossReportDigest: string,
+  emphasisStyleMappings: NonNullable<Parameters<typeof validateAndResolveCompiledArticle>[0]['requested']['emphasisStyleMappings']>
+) {
+  return {
+    articleId: article.articleId,
+    docxFileId: article.sourceFileId,
+    docxSha256: article.sourceSha256,
+    targetStoryId: 'u1a4',
+    lossReportDigest,
+    roleStyleMappings: [...new Set(article.segments.map((segment) => segment.role))].map((role) => ({
+      role,
+      paragraphStyleId: 'ParagraphStyle/Body',
+    })),
+    emphasisStyleMappings,
+    blocks: article.segments.map((segment, orderIndex) => ({
+      sourceBlockId: segment.sourceBlockId,
+      orderIndex,
+      role: segment.role,
+      preservationStatus: segment.preservationStatus,
+    })),
+  };
+}
+
+test('synthetic DOCX named character style plus direct emphasis fails closed unless both resolve to one explicit composite style', async () => {
+  const docxBytes = await buildCombinedNamedStyleAndDirectEmphasisDocx();
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-combined-style-emphasis',
+    sourceFileId: 'file-combined-style-emphasis',
+    fileName: 'combined-style-emphasis.docx',
+  });
+  const compiled = await compileArticleForComposition({ article, sourceDocxBytes: docxBytes });
+  const combinedRun = compiled.compilation.ir.blocks
+    .flatMap((block) => block.kind === 'paragraph' ? block.runs : [])
+    .find((run) => run.text === ' birleşik biçim ');
+  assert.ok(combinedRun);
+  assert.deepEqual(combinedRun.formatting, {
+    bold: true,
+    italic: true,
+    underline: false,
+    characterStyle: 'Emphasis',
+  });
+
+  const requested = makeRequestedCompositionArticle(article, compiled.lossReportDigest, {
+    bold: 'CharacterStyle/Bold',
+    italic: 'CharacterStyle/Italic',
+    boldItalic: 'CharacterStyle/BoldItalic',
+    characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasis' },
+  });
+  await assert.rejects(
+    validateAndResolveCompiledArticle({ article, sourceDocxBytes: docxBytes, requested }),
+    /COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED/
+  );
+
+  const explicitlyCombined = {
+    ...requested,
+    emphasisStyleMappings: {
+      bold: 'CharacterStyle/Bold',
+      italic: 'CharacterStyle/Italic',
+      boldItalic: 'CharacterStyle/NamedEmphasisBoldItalic',
+      characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasisBoldItalic' },
+    },
+  };
+  const resolved = await validateAndResolveCompiledArticle({
+    article,
+    sourceDocxBytes: docxBytes,
+    requested: explicitlyCombined,
+  });
+  const outputRun = resolved.paragraphs.flatMap((paragraph) => paragraph.characterRuns ?? [])
+    .find((run) => run.text === ' birleşik biçim ');
+  assert.deepEqual(outputRun, {
+    text: ' birleşik biçim ',
+    characterStyleId: 'CharacterStyle/NamedEmphasisBoldItalic',
+  });
+});
+
+test('synthetic DOCX explicit false formatting over a named style is refused until override semantics are represented', async () => {
+  const docxBytes = await buildNamedStyleWithExplicitOffDocx();
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-explicit-off-style',
+    sourceFileId: 'file-explicit-off-style',
+    fileName: 'explicit-off-style.docx',
+  });
+  const compiled = await compileArticleForComposition({ article, sourceDocxBytes: docxBytes });
+  const overrideRun = compiled.compilation.ir.blocks
+    .flatMap((block) => block.kind === 'paragraph' ? block.runs : [])
+    .find((run) => run.text === ' vurgu kapalı ');
+  assert.ok(overrideRun);
+  assert.deepEqual(overrideRun.formatting, {
+    bold: false,
+    italic: false,
+    underline: false,
+    characterStyle: 'Emphasis',
+  });
+  assert.ok(compiled.lossReport.findings.some((finding) => finding.construct === 'run-formatting-explicit-off-toggle:bold'));
+  await assert.rejects(
+    validateAndResolveCompiledArticle({
+      article,
+      sourceDocxBytes: docxBytes,
+      requested: makeRequestedCompositionArticle(article, compiled.lossReportDigest, {
+        characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasis' },
+      }),
+    }),
+    /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/
+  );
+});
+
 test('partial inline runs and named DOCX character styles map through composerModel and pass server validateAndResolveCompiledArticle', async () => {
   const docxBytes = await buildInlineEmphasisAndNamedStyleDocx();
   const parsedArticle = await parseDocxBuffer(docxBytes, {
