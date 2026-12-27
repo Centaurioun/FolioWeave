@@ -314,6 +314,8 @@ test('LocalArtifactStore aborts manifest commit before rename when .folioweave-a
   );
 
   assert.deepEqual(await readFile(manifestPath), beforeManifest, 'manifest must remain intact after fenced abort');
+  assert.deepEqual((await store.list()).map((item) => item.artifactId), [first.artifactId], 'uncommitted artifact must not enter the manifest');
+  assert.equal((await store.audit()).orphanFileIds.length, 1, 'blob published before manifest failure must remain explicitly detectable as an orphan');
   const entries = await readdir(path.join(root, 'artifacts-v1'));
   assert.equal(entries.some((name) => name.startsWith('.manifest-')), false, 'temp manifest must be cleaned up');
   await access(lockPathFor(root));
