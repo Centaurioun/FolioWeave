@@ -203,3 +203,72 @@ For the composer family, reuse the current paginated source list and preserve so
 For #222, missing layout measurements must remain explicitly unknown throughout drift scoring, warnings, and classification. Never convert absent margin evidence into a factual “unchanged” result. A candidate that widens a versioned contract requires explicit compatibility evidence and current-target tests before acceptance.
 
 At a six-cycle refinement gate, each cycle must respond to evidence from the previous one by changing design, implementation, tests, or disposition. Repeated prose without a new counterexample or correction does not count. Record the exact candidate/target, changed files, tests, hosted evidence, residual limits, and whether an independent final review actually occurred. Do not claim a reviewer or skill that was not used.
+
+## FW-STITCH-R97 operating amendment — residual disposition and independent frontier (2026-12-27)
+
+R97 accepts the #280 instance-bound architecture and the four-store qualification matrix. Preserve the evidence distinction between exact local verification, independent source review, hosted checks, and integration. Publish signed forward-only candidate #335; exact-head hosted CI is required. The artifact residual is acceptable for final consideration only with its supported-path evidence and limitations recorded: orphan objects are not retrievable or adoptable through supported store/API paths; retries use fresh identities and no-replace publication; repeated post-publication failures can accumulate disk objects without quota or supported cleanup; this behavior already existed on main, and the candidate adds authority loss as another possible cause. Actual occurrence rate and capacity impact are unmeasured. No merge is authorized for #280 until an explicit final controller ruling.
+
+R97 accepts #297's retrospective evidence and closes observation 012. Preserve the historical premature-integration sequence as finding 011's resolved-by-retrospective disposition; do not rewrite the timeline or overstate synthetic matcher results as publication performance.
+
+R97 authorizes #332 publication and routine integration after immutable candidate publication, independent final review, exact-current-target hosted CI, target revalidation, expected-tree checks, and the canonical serialized integration lane. The accessibility evidence remains limited to source and automated checks; no screen-reader or rendered-wrap claim is made. Keep #315 open until successor integration and contribution reconciliation.
+
+R97 holds #333's nullable-margin schema expansion under v1. No migration is authorized. The spread-total capacity predicate is separable, but no independent requirement or empirical threshold calibration was found; do not accept that predicate without a demonstrated need. Review any other claimed contribution separately before closing the PR.
+
+Advance independent work on #303/#306, #307, #324/#317/#322, #327/#320/#330, #323/#325/#316, #299/#304/#305, and #302/#308. Reuse prior evidence only when exact candidate identity and dependency analysis justify it. No protected native, production, real-approval, or destructive restore work is authorized.
+
+## FW-STITCH-R98 operating amendment — requalification and selective contribution
+
+R98 requalified #280 against current main `ca474b7`. The orphan assessment found no supported retrieval, adoption or cleanup path; retries use new identifiers and no-replace publication. Repeated failures can accumulate physical blobs, but equivalent retention existed on main and no material new exhaustion behavior was demonstrated. Record the residual; do not add cleanup under invalid authority. #335 exact-head CI now passes, but integration remains blocked on an explicit final controller acceptance.
+
+#336 is integrated and its exact post-merge main CI passed. Close #332 as superseded because its current rebased head had an empty diff. Do not close #315 merely because #336 integrated: review its exact current head and compare every remaining contribution. Reject duplicate recovery banners and repeated security notices; selectively retain evidence-backed UI improvements in a separate current-main successor. Keep #315 open until the selected replacement is integrated or the remaining delta is explicitly rejected.
+
+For new backup/artifact candidates, compare by problem family and current exact head. Review #132/#147 and #124/#139 read-only first. Never run destructive restore against user data. Keep current-main requalification and independent review separate from historical CI. Routine publication of a draft does not authorize merge; use the canonical serialized lane only after applicable controller authority and every integration gate.
+
+### R98 follow-up — post-merge verification and backup family disposition
+
+#337 integrated at `d9f52cc382454f60f508c3de7d2cb39af0116aeb` after exact-head CI `52094981966`, clean target/expected-tree checks, and independent review. Do not mark it `INTEGRATED_VERIFIED` until post-merge main CI `52095511328` succeeds. #315 is closed as superseded after retaining only Settings text wrapping and rejecting duplicate warning/security UI.
+
+Keep #335 unmerged until the Co-Owner supplies the final controller integration acceptance requested in Exchange 0179. Exact-current-target local and hosted qualification passes, and the orphan limitation was not materially worsened, but technical acceptance does not replace this explicit gate.
+
+The #132/#147/#124/#139 review found no integration-ready candidate. #147 has a v1 manifest compatibility blocker; #132 publishes before authority rebinding; #139's orphan unlink lacks a source identity recheck and overlaps #336. #124 has the strongest narrow mechanics, but its 96-commit target gap requires fresh exact-main qualification. Any successor must use synthetic adversarial filesystem fixtures; no live-user restore or cleanup.
+
+### FW-STITCH-R100 — read-only observation and current-target execution
+
+Artifact observation and artifact remediation are separate authority layers. The observation path is lease-free and must have no application-initiated filesystem writes, including transient lock files. It must use only read-only filesystem operations and report missing, corrupt, orphaned, unsafe, unstable, and unestablished-consistency states without presenting incomplete results as complete. A stable result means only that the implemented checks found no change during that pass; it does not imply linearizability or authorize recovery. Do not use store-loading APIs that create directories, repair journals, write manifests, or change modes.
+
+Offline backup and restore retain their existing exclusive-lease contract. Any future quarantine, replacement, repair, or deletion requires a separate remediation design, fresh exclusive authority and identity checks, explicit final controller acceptance, and truthful completed/refused/failed/uncertain outcome reporting. No automatic rollback is assumed safe.
+
+Before publication, inspect the canonical backup and artifact callers. Qualify no-write behavior through the read-only filesystem port, source call-graph inspection, instrumentation, and before/after synthetic fixture checks. Exercise missing roots/manifests, invalid manifests, unterminated journals, symlinks, hard links, replacements, unexpected entries, concurrent changes, read failures, deterministic repeated observations, and inspection limits. Do not claim snapshot isolation where only identity rechecks are available.
+
+#335 is now integrated and verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #324 is selected as the Composer foundation but still requires exact-current-main qualification after #335, unique contribution reconciliation against #317/#322, cumulative six-cycle refinement evidence, independent final review, and hosted gates before routine integration. The full live portfolio must be refreshed before reporting totals.
+
+
+### R100 execution follow-up — Exchange 0183
+
+The earlier instruction in this document to keep #335 unmerged is superseded by the R100 integration receipt: #335 is integrated and post-merge verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #339 is an open draft for a lease-free read-only artifact observer; do not infer that this observation authorizes recovery. #324 has passed exact-current-target local gates, but a combined named-character-style and direct-emphasis case remains unqualified. Do not publish or integrate #324 until this fidelity point is tested and dispositioned. Keep historical entries intact; this dated amendment is authoritative for current status.
+
+### FW-STITCH-R101 — combined formatting and observer qualification
+
+For DOCX runs carrying both a named character style and direct emphasis, a single placement style ID cannot silently represent two different target styles. Accept only an explicit shared composite target mapping; otherwise refuse composition. Explicit OOXML off toggles must retain override meaning or force review/refusal, since Boolean false cannot distinguish absent from explicitly disabled. Verify this with synthetic DOCX inputs, the mapping/confirmation path, and actual placement-command construction. Do not claim effective native rendering without InDesign evidence.
+
+For #339, distinguish concurrent replacement detection from writer exclusion. Map each R100 matrix item to a test or source/instrumentation receipt. A simulated concurrent writer demonstrates unstable-state reporting only; it does not establish a consistent offline snapshot. Publish the exact signed SHA/tree and hosted check identity.
+
+### FW-STITCH-R102 — composite mapping, eager shell, and final observer gate
+
+For #340, the one-style-ID placement contract accepts a composite source only when the operator explicitly maps the direct-format requirement and named source style to the same target. The complete mapping is part of confirmation identity; changed or partial mappings invalidate it. Conflicts and unsupported explicit-off overrides fail closed before placement. Keep target-style semantics operator-declared and native rendering unverified.
+
+Keep the root workbench App and its skip link plus meaningful focus target eager. Lazy-load independent child views and dedicated routes. Qualify with a deterministic delayed child chunk, failure recovery and keyboard navigation. Compare exact main, #307 and the corrected successor using production requests/bytes and repeated cold/warm observations; do not claim improvement from chunk movement alone.
+
+For #339, the source and test port expose only `lstat`, streamed `openDirectory` and `openRead`. Instrumented calls contain only those operations; the test asserts no unsupported port keys and unchanged tree bytes. This establishes that the observed application path issued no write through its injected filesystem interface. The synthetic callback mutation is not a live writer or exclusion test.
+
+Native decomposition candidates must preserve the direct-dispatch refusal, coordinator-bound route, durable host lock, post-dispatch barrier, safe close, source-integrity check and receipt finalization. New 1000-LOC module limits may be calibrated once against exact adoption target counts only when the checker is newly introduced; record those exact counts and keep the ceiling fixed thereafter. No native execution is implied.
+
+### FW-STITCH-R102 — Exchange 0187 verified integration and portfolio continuation
+
+Current canonical `origin/main` is `397477fb45d19d9ba9e3ad31748bd007796e516e`, tree `c249cc6396ffb545bb828f033beccf988cd6e04a`. #339 and #340 are integrated with successful post-merge CI. #324's merge is an ancestor of #340's candidate and is carried forward in that Composer lineage. #341's current-main merge preview is conflict-free and path-disjoint from changes since its prior base; this is not native qualification or a combined current-target test. The current full all-state census is 340 PRs: 152 open, 162 merged, 26 closed-unmerged, 30 drafts; classify branch-name heuristics as discovery indicators only. See the Exchange 0187 dated ledger and qualification receipts for exact identities. Continue #341 and projection-family review without repeating superseded qualification. No protected native, production, or destructive data action is authorized.
+
+### FW-STITCH-R105 canonical integration repair amendment — 2026-12-27
+
+The #341 merge exposed a combined-target qualification gap: candidate-head CI and path-disjointness did not exercise the interaction between #342's accepted source growth and #341's shrink-only LOC ceilings. Before any consequential publication, closure, acceptance, or integration, re-read the live candidate head and base immediately before acting and compare them with the reviewed identities. Use an expected-head guard where supported; if the head or base changed, stop the action and complete a bounded requalification first. For integration, freeze exact candidate and target identities, inspect direct and indirect interactions (including toolchain budgets, dependency constraints, schemas, resource limits, and test assumptions), and run the affected checks on the exact target-composed tree. Then use the guarded canonical merge and verify its exact parents, tree, ancestry, and post-merge CI. Preserve the original CI receipt when a combined-target failure occurs; do not rewrite history or describe the failure as successful.
+
+For the one-time R105 repair, the four ceiling updates are limited to source growth from accepted #342/#327 between `397477fb45d19d9ba9e3ad31748bd007796e` and `0ebb21accafc8986b404a668af6c16b60a8b5ee2`: `server.ts` 3266→3270 (+4), `DesignDnaAndQualityViews.tsx` 1591→1865 (+274), `useFolioWeaveWorkbench.ts` 1224→1492 (+268), and `repository.ts` 1722→1787 (+65). The intervening #341 merge adds no source lines to these four modules. These exact maxima preserve the existing shrink-only check; they add no discretionary headroom or new allowlist entries. The frontend growth remains an open maintainability residual for a separate read-only assessment, not an immediate split campaign.
