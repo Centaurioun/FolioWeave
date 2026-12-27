@@ -17,6 +17,7 @@ import {
 import { normalizeNativeInspectorReport } from '../../renderer-contracts/src/native-inspector-report-normalizer.ts';
 import type { DurableHostLockHandle } from './durable-host-lock.ts';
 import { buildScrubbedChildEnv } from './child-env.ts';
+import { escapeExtendScriptLineSeparators, escapeExtendScriptString } from './extendscript-serialization.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from './target-resolver.ts';
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -233,10 +234,6 @@ function validateParamsValue(value: unknown, depth: number, seen: Set<object>): 
   seen.delete(value);
 }
 
-function escapeExtendScriptLineSeparators(serializedJson: string): string {
-  return serializedJson.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
-}
-
 function validateAndSerializeParams(params: unknown): string {
   if (params === null || typeof params !== 'object' || Array.isArray(params)) {
     throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must be a plain object.');
@@ -388,10 +385,6 @@ export async function writePrivateFileExclusive(filePath: string, content: strin
   } finally {
     await handle.close();
   }
-}
-
-function escapeExtendScriptString(value: string): string {
-  return escapeExtendScriptLineSeparators(JSON.stringify(value));
 }
 
 export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerOptions): AppleEventScriptRunner {
