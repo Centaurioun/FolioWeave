@@ -103,14 +103,18 @@ export function decodeXmlEntities(value: string): string {
 
 const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
 
-function normalizeStyleIdForXmlAttribute(styleId: string): string {
+export function normalizeIdmlStyleId(styleId: string): string {
   // If the caller already decoded the style ID and it contains raw unescaped XML
-  // characters (`<`, `"`, or a bare `&`), escape directly without decoding
+  // characters (`<`, `"`, or a bare `&`), return it as-is without decoding
   // entity-like substrings so literal `&amp;` / `&lt;` sequences are not corrupted.
   if (RAW_UNESCAPED_XML_ATTR_CHAR.test(styleId)) {
-    return escapeXml(styleId);
+    return styleId;
   }
-  return escapeXml(decodeXmlEntities(styleId));
+  return decodeXmlEntities(styleId);
+}
+
+function normalizeStyleIdForXmlAttribute(styleId: string): string {
+  return escapeXml(normalizeIdmlStyleId(styleId));
 }
 
 function toIdmlText(value: string): string {
@@ -581,6 +585,12 @@ export async function composeIdmlStoriesWithSessions(
     sourceSession = await inspectIdmlArchiveSession(request.source, { fileId: 'batch-source', fileName: 'source.idml' });
   }
   const sourceEntries = sourceSession.entries;
+  const normalizedParagraphStyleIds = new Set(
+    [...sourceSession.paragraphStyleIds].map((styleId) => normalizeIdmlStyleId(styleId))
+  );
+  const normalizedCharacterStyleIds = new Set(
+    [...sourceSession.characterStyleIds].map((styleId) => normalizeIdmlStyleId(styleId))
+  );
   const targetXml = new Map<string, Buffer>();
   for (const replacement of request.replacements) {
     const matches = sourceSession.storiesById.get(replacement.storyId) ?? [];
@@ -591,10 +601,10 @@ export async function composeIdmlStoriesWithSessions(
     }
     const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
     for (const paragraph of paragraphs) {
-      if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-      if (paragraph.characterStyleId && !sourceSession.characterStyleIds.has(paragraph.characterStyleId)) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      if (!normalizedParagraphStyleIds.has(normalizeIdmlStyleId(paragraph.paragraphStyleId))) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      if (paragraph.characterStyleId && !normalizedCharacterStyleIds.has(normalizeIdmlStyleId(paragraph.characterStyleId))) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
       for (const run of paragraph.characterRuns ?? []) {
-        if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
+        if (run.characterStyleId && !normalizedCharacterStyleIds.has(normalizeIdmlStyleId(run.characterStyleId))) {
           throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
         }
       }

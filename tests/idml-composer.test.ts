@@ -5,7 +5,7 @@ import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { inspectIdmlArchiveSession, inspectIdmlBuffer, normalizeIdmlStyleId } from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -367,4 +367,82 @@ test('round-trips DOCX XML entities through parseDocxBuffer and composeIdmlStori
   assert.ok(!story310Xml.includes('&amp;amp;'));
   assert.ok(story320Xml.includes('<Content>InDesign &amp; Ofset</Content>'));
   assert.ok(!story320Xml.includes('&amp;amp;'));
+});
+
+test('normalizeIdmlStyleId canonicalizes encoded and decoded XML-entity style IDs without corrupting Turkish Unicode', () => {
+  assert.equal(normalizeIdmlStyleId('ParagraphStyle/R&amp;D'), 'ParagraphStyle/R&D');
+  assert.equal(normalizeIdmlStyleId('ParagraphStyle/R&D'), 'ParagraphStyle/R&D');
+  assert.equal(normalizeIdmlStyleId('ParagraphStyle/Kültür &amp; Sanat'), 'ParagraphStyle/Kültür & Sanat');
+  assert.equal(normalizeIdmlStyleId('ParagraphStyle/Kültür & Sanat'), 'ParagraphStyle/Kültür & Sanat');
+  assert.equal(
+    normalizeIdmlStyleId('ParagraphStyle/Q&amp;A &lt;B&gt; &quot;C&quot; &apos;D&apos;'),
+    'ParagraphStyle/Q&A <B> "C" \'D\'',
+  );
+  assert.equal(
+    normalizeIdmlStyleId('ParagraphStyle/Q&A <B> "C" \'D\''),
+    'ParagraphStyle/Q&A <B> "C" \'D\'',
+  );
+  assert.equal(
+    normalizeIdmlStyleId('ParagraphStyle/&#x130;stanbul &amp; &#305;zmir'),
+    'ParagraphStyle/İstanbul & ızmir',
+  );
+  assert.equal(
+    normalizeIdmlStyleId(normalizeIdmlStyleId('ParagraphStyle/Kültür &amp; Sanat')),
+    'ParagraphStyle/Kültür & Sanat',
+  );
+});
+
+test('inspectIdmlArchiveSession preserves raw XML-encoded style IDs while composeIdmlStories accepts both encoded and decoded forms', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  const encodedParaStyle = 'ParagraphStyle/Kültür &amp; Sanat &lt;1&gt; &quot;Özel&quot; &apos;A&apos;';
+  const decodedParaStyle = 'ParagraphStyle/Kültür & Sanat <1> "Özel" \'A\'';
+  const encodedCharStyle = 'CharacterStyle/Note &amp; Ref &lt;2&gt; &quot;Vurgu&quot; &apos;B&apos;';
+  const decodedCharStyle = 'CharacterStyle/Note & Ref <2> "Vurgu" \'B\'';
+  const updatedStylesXml = stylesXml
+    .replace(
+      '</RootParagraphStyleGroup>',
+      `  <ParagraphStyle Self="${encodedParaStyle}" Name="Kültür &amp; Sanat &lt;1&gt; &quot;Özel&quot; &apos;A&apos;" PointSize="11"/>\n  </RootParagraphStyleGroup>`,
+    )
+    .replace(
+      '</RootCharacterStyleGroup>',
+      `  <CharacterStyle Self="${encodedCharStyle}" Name="Note &amp; Ref &lt;2&gt; &quot;Vurgu&quot; &apos;B&apos;"/>\n  </RootCharacterStyleGroup>`,
+    );
+  zip.file('Resources/Styles.xml', updatedStylesXml);
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Requirement 1: inspectIdmlArchiveSession keeps raw XML-encoded @_Self style IDs unchanged
+  const session = await inspectIdmlArchiveSession(source, { fileId: 'entity-styles', fileName: 'entity-styles.idml' });
+  assert.equal(session.paragraphStyleIds.has(encodedParaStyle), true);
+  assert.equal(session.characterStyleIds.has(encodedCharStyle), true);
+  assert.ok(session.report.styles.some((s) => s.kind === 'paragraph' && s.styleId === encodedParaStyle));
+  assert.ok(session.report.styles.some((s) => s.kind === 'character' && s.styleId === encodedCharStyle));
+
+  // Both raw XML-encoded and decoded style IDs compose cleanly without double-escaping
+  for (const [pStyle, cStyle] of [
+    [encodedParaStyle, encodedCharStyle],
+    [decodedParaStyle, decodedCharStyle],
+  ] as const) {
+    const composed = await composeIdmlStories({
+      source,
+      replacements: [
+        {
+          storyId: 'u201',
+          paragraphs: [
+            {
+              text: 'İstanbul & İzmir',
+              paragraphStyleId: pStyle,
+              characterStyleId: cStyle,
+            },
+          ],
+        },
+      ],
+    });
+    const outZip = await JSZip.loadAsync(composed.buffer);
+    const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+    assert.ok(storyXml.includes(`AppliedParagraphStyle="${encodedParaStyle}"`));
+    assert.ok(storyXml.includes(`AppliedCharacterStyle="${encodedCharStyle}"`));
+    assert.ok(!storyXml.includes('&amp;amp;'));
+  }
 });

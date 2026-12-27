@@ -312,3 +312,84 @@ test('QC continues rejecting unsupported rich-object children on metadata-bearin
     );
   }
 });
+
+test('QC passes for both raw XML-encoded and decoded style IDs containing &, <, >, ", and \'', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  const encodedParaHeading = 'ParagraphStyle/Kültür &amp; Sanat';
+  const decodedParaHeading = 'ParagraphStyle/Kültür & Sanat';
+  const encodedParaBody = 'ParagraphStyle/Q&amp;A &lt;Body&gt; &quot;Tr&quot; &apos;1&apos;';
+  const decodedParaBody = 'ParagraphStyle/Q&A <Body> "Tr" \'1\'';
+  const encodedCharEmphasis = 'CharacterStyle/Note &amp; Ref &lt;i&gt; &quot;Q&quot; &apos;x&apos;';
+  const decodedCharEmphasis = 'CharacterStyle/Note & Ref <i> "Q" \'x\'';
+
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        `  <ParagraphStyle Self="${encodedParaHeading}" Name="Kültür &amp; Sanat" PointSize="16"/>\n` +
+        `  <ParagraphStyle Self="${encodedParaBody}" Name="Q&amp;A &lt;Body&gt; &quot;Tr&quot; &apos;1&apos;" PointSize="10"/>\n  </RootParagraphStyleGroup>`,
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        `  <CharacterStyle Self="${encodedCharEmphasis}" Name="Note &amp; Ref &lt;i&gt; &quot;Q&quot; &apos;x&apos;"/>\n  </RootCharacterStyleGroup>`,
+      ),
+  );
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  for (const variant of [
+    {
+      label: 'raw-xml-encoded',
+      headingStyle: encodedParaHeading,
+      bodyStyle: encodedParaBody,
+      charStyle: encodedCharEmphasis,
+    },
+    {
+      label: 'decoded',
+      headingStyle: decodedParaHeading,
+      bodyStyle: decodedParaBody,
+      charStyle: decodedCharEmphasis,
+    },
+  ]) {
+    const paragraphs = [
+      {
+        text: 'Kültür & Sanat Dosyası',
+        paragraphStyleId: variant.headingStyle,
+        characterStyleId: variant.charStyle,
+      },
+      {
+        text: 'Düz metin ve vurgulu ifade.',
+        paragraphStyleId: variant.bodyStyle,
+        characterRuns: [
+          { text: 'Düz metin ve ' },
+          { text: 'vurgulu ifade.', characterStyleId: variant.charStyle },
+        ],
+      },
+    ];
+    const composed = await composeIdmlStories({
+      source,
+      replacements: [{ storyId: 'u201', paragraphs }],
+    });
+    const qc = await validateIssueCompositionOutput(source, composed.buffer, [
+      { storyId: 'u201', paragraphs },
+    ]);
+    assert.equal(qc.status, 'passed', `expected QC to pass for ${variant.label} entity style IDs`);
+    assert.deepEqual(qc.verifiedStories, ['u201']);
+
+    // Negative check: mismatched entity-bearing style ID must still fail QC
+    await assert.rejects(
+      validateIssueCompositionOutput(source, composed.buffer, [
+        {
+          storyId: 'u201',
+          paragraphs: [
+            { ...paragraphs[0]!, paragraphStyleId: 'ParagraphStyle/Kültür &amp; Bilim' },
+            paragraphs[1]!,
+          ],
+        },
+      ]),
+      /QC_STYLE_MISMATCH:u201:0/,
+    );
+  }
+});

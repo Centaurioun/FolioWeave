@@ -24,6 +24,7 @@ import {
   type TransformResolution,
 } from './geometry.ts';
 import { analyzeStoryXml } from './composer/index.ts';
+export { normalizeIdmlStyleId } from './composer/index.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 

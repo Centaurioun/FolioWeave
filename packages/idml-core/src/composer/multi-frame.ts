@@ -15,6 +15,7 @@ import {
   type OverflowLayoutResult,
 } from '../../../story-flow/src/overflow-layout.ts';
 import {
+  normalizeIdmlStyleId,
   rewriteStoryXml,
   type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
@@ -410,7 +411,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
     const child = styleRanges[rangeIndex]!;
     const childTag = getOrderedTagName(child);
     if (!childTag) continue;
-    const pStyle = unescapeXmlEntities(child[':@']?.['@_AppliedParagraphStyle'] ?? '');
+    const pStyle = normalizeIdmlStyleId(child[':@']?.['@_AppliedParagraphStyle'] ?? '');
     if (!previousRangeEndedWithBreak && pending && rangeIndex > 0) {
       throw new Error('ParagraphStyleRange boundary is missing the preceding IDML paragraph <Br/> terminator.');
     }
@@ -433,7 +434,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
           for (const inner of getOrderedChildren(contentNode, contentTag)) {
             if ('#text' in inner && typeof inner['#text'] === 'string') {
               pending.text += unescapeXmlEntities(inner['#text']);
-              const decodedStyle = cStyle ? unescapeXmlEntities(cStyle) : undefined;
+              const decodedStyle = cStyle ? normalizeIdmlStyleId(cStyle) : undefined;
               if (pending.characterStyleId === undefined && decodedStyle) pending.characterStyleId = decodedStyle;
               const lastRun = pending.characterRuns[pending.characterRuns.length - 1];
               if (lastRun && lastRun.characterStyleId === decodedStyle) lastRun.text += unescapeXmlEntities(inner['#text']);
@@ -876,18 +877,24 @@ export async function composeMultiFrameIdmlPackage(
     request.paragraphStyleId,
     request.characterStyleId
   );
+  const normalizedParagraphStyleIds = new Set(
+    [...sourceSession.paragraphStyleIds].map((styleId) => normalizeIdmlStyleId(styleId))
+  );
+  const normalizedCharacterStyleIds = new Set(
+    [...sourceSession.characterStyleIds].map((styleId) => normalizeIdmlStyleId(styleId))
+  );
   for (const paragraph of paragraphs) {
-    if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) {
+    if (!normalizedParagraphStyleIds.has(normalizeIdmlStyleId(paragraph.paragraphStyleId))) {
       throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
     }
     if (
       paragraph.characterStyleId &&
-      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
+      !normalizedCharacterStyleIds.has(normalizeIdmlStyleId(paragraph.characterStyleId))
     ) {
       throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
     }
     for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
+      if (run.characterStyleId && !normalizedCharacterStyleIds.has(normalizeIdmlStyleId(run.characterStyleId))) {
         throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
       }
     }
@@ -1016,28 +1023,34 @@ export async function composeMultiFrameIdmlPackage(
     if (extractedParagraphs[i]!.text !== expectedText) {
       throw new Error(`Story round-trip text mismatch at paragraph ${i}.`);
     }
-    if (extractedParagraphs[i]!.paragraphStyleId !== paragraphs[i]!.paragraphStyleId) {
+    if (normalizeIdmlStyleId(extractedParagraphs[i]!.paragraphStyleId) !== normalizeIdmlStyleId(paragraphs[i]!.paragraphStyleId)) {
       throw new Error(
         `Paragraph style substitution detected at paragraph ${i}: expected "${paragraphs[i]!.paragraphStyleId}", got "${extractedParagraphs[i]!.paragraphStyleId}".`
       );
     }
     if (
       paragraphs[i]!.characterStyleId !== undefined &&
-      extractedParagraphs[i]!.characterStyleId !== paragraphs[i]!.characterStyleId
+      (extractedParagraphs[i]!.characterStyleId === undefined ||
+        normalizeIdmlStyleId(extractedParagraphs[i]!.characterStyleId!) !== normalizeIdmlStyleId(paragraphs[i]!.characterStyleId!))
     ) {
       throw new Error(
         `Character style substitution detected at paragraph ${i}: expected "${paragraphs[i]!.characterStyleId}", got "${extractedParagraphs[i]!.characterStyleId}".`
       );
     }
     if (paragraphs[i]!.characterRuns) {
+      const normalizeOptionalStyleId = (styleId: string | undefined): string | undefined =>
+        styleId !== undefined ? normalizeIdmlStyleId(styleId) : undefined;
       const expectedRuns = paragraphs[i]!.characterRuns!.map((run) => ({
         text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-        characterStyleId: run.characterStyleId ?? paragraphs[i]!.characterStyleId,
+        characterStyleId: normalizeOptionalStyleId(run.characterStyleId ?? paragraphs[i]!.characterStyleId),
       }));
-      const actualRuns = extractedParagraphs[i]!.characterRuns ?? [{
+      const actualRuns = (extractedParagraphs[i]!.characterRuns ?? [{
         text: extractedParagraphs[i]!.text,
         characterStyleId: extractedParagraphs[i]!.characterStyleId,
-      }];
+      }]).map((run) => ({
+        text: run.text,
+        characterStyleId: normalizeOptionalStyleId(run.characterStyleId),
+      }));
       const compact = (runs: Array<{ text: string; characterStyleId?: string }>) => runs.reduce<Array<{ text: string; characterStyleId?: string }>>((out, run) => {
         const last = out[out.length - 1];
         if (last && last.characterStyleId === run.characterStyleId) last.text += run.text;

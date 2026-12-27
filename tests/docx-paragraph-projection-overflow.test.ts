@@ -1044,3 +1044,112 @@ test('composeOverflowSafeV1 preserves #153 Story metadata children and rejects S
     /QC_STORY_METADATA_CHANGED:u201/,
   );
 });
+
+test('composeOverflowSafeV1 passes accounting, run fidelity, and QC for templates with XML-entity style IDs (encoded and decoded)', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  const stylesXml = await sourceZip.file('Resources/Styles.xml')!.async('string');
+  const encodedHeadingStyle = 'ParagraphStyle/Kültür &amp; Sanat';
+  const decodedHeadingStyle = 'ParagraphStyle/Kültür & Sanat';
+  const encodedBodyStyle = 'ParagraphStyle/Q&amp;A &lt;Body&gt; &quot;Tr&quot; &apos;1&apos;';
+  const decodedBodyStyle = 'ParagraphStyle/Q&A <Body> "Tr" \'1\'';
+  const encodedItalicStyle = 'CharacterStyle/Note &amp; Ref &lt;i&gt; &quot;Q&quot; &apos;x&apos;';
+  const decodedItalicStyle = 'CharacterStyle/Note & Ref <i> "Q" \'x\'';
+
+  sourceZip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        `  <ParagraphStyle Self="${encodedHeadingStyle}" Name="Kültür &amp; Sanat" PointSize="16"/>\n` +
+        `  <ParagraphStyle Self="${encodedBodyStyle}" Name="Q&amp;A &lt;Body&gt; &quot;Tr&quot; &apos;1&apos;" PointSize="10"/>\n  </RootParagraphStyleGroup>`,
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        `  <CharacterStyle Self="${encodedItalicStyle}" Name="Note &amp; Ref &lt;i&gt; &quot;Q&quot; &apos;x&apos;"/>\n  </RootCharacterStyleGroup>`,
+      ),
+  );
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Kültür & Sanat Söyleşisi', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>' +
+      '<w:r><w:t xml:space="preserve">Soru ve yanıt akışında </w:t></w:r>' +
+      '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">vurgulu alıntı</w:t></w:r>' +
+      '<w:r><w:t xml:space="preserve"> eksiksiz korunur.</w:t></w:r></w:p>',
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-overflow-entity-styles',
+    sourceFileId: 'file-docx-overflow-entity-styles',
+    fileName: 'overflow-entity-styles.docx',
+  });
+  const compiledDocx = await compileDocxFidelity(docxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'overflow-entity-styles.docx',
+  });
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+
+  for (const variant of [
+    {
+      label: 'raw-xml-encoded',
+      headingStyle: encodedHeadingStyle,
+      bodyStyle: encodedBodyStyle,
+      italicStyle: encodedItalicStyle,
+    },
+    {
+      label: 'decoded',
+      headingStyle: decodedHeadingStyle,
+      bodyStyle: decodedBodyStyle,
+      italicStyle: decodedItalicStyle,
+    },
+  ]) {
+    const unsigned = {
+      schemaVersion: SCHEMA_VERSION,
+      projectId: 'proj-entity-overflow-test',
+      idmlSourceFileId: 'file-idml-entity-styles',
+      idmlSourceSha256: sha256(sourceIdmlBytes),
+      planId: 'plan-entity-overflow-test',
+      planVersion: 1,
+      mode: 'single' as const,
+      producer: 'overflow-safe-v1' as const,
+      profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+      articles: [
+        {
+          articleId: article.articleId,
+          docxFileId: article.sourceFileId,
+          docxSha256: article.sourceSha256,
+          targetStoryId: 'u201',
+          lossReportDigest: computeDocxLossReportDigest(compiledDocx.lossReport),
+          roleStyleMappings: roles.map((role) => ({
+            role,
+            paragraphStyleId: role === 'headline' || role === 'heading' ? variant.headingStyle : variant.bodyStyle,
+          })),
+          emphasisStyleMappings: {
+            italic: variant.italicStyle,
+          },
+          blocks: article.segments.map((segment, orderIndex) => ({
+            sourceBlockId: segment.sourceBlockId,
+            orderIndex,
+            role: segment.role,
+            preservationStatus: segment.preservationStatus,
+          })),
+        },
+      ],
+      idempotencyKey: `overflow-entity-styles-${variant.label}`,
+    };
+    const request: IssueCompositionRequest = {
+      ...unsigned,
+      proposalDigest: await digestIssueCompositionProposal(unsigned),
+    };
+
+    const result = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes: docxBytes,
+    });
+    assert.equal(result.structuralValidationReport.status, 'passed', `overflow-safe-v1 should pass for ${variant.label}`);
+    assert.equal(result.paragraphCount, 2);
+  }
+});
