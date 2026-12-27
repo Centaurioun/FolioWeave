@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import {
+  acquireProjectWriterLease,
+  bindProjectRepository,
+  getProjectWriterFenceToken,
+} from '../src/server/writer-authority.ts';
+import {
   generateLocalApiToken,
   LOCAL_API_TOKEN_HEADER,
 } from '../src/server/local-api-token.ts';
@@ -267,82 +272,93 @@ async function prepareCorpus(tier: CorpusTierConfig, dataRoot: string): Promise<
 }> {
   const projectsDir = path.join(dataRoot, 'projects-v1');
   const artifactsDir = path.join(dataRoot, 'artifacts-v1');
-  const repo = new ProjectRepository(projectsDir);
-  await repo.ensureInitialized();
-  const artifactStore = new LocalArtifactStore(artifactsDir);
-  await artifactStore.load();
-
-  const project = repo.createProject({
-    name: `Benchmark Corpus ${tier.label}`,
-    publicationTitle: `FolioWeave Synthetic Benchmark ${tier.id.toUpperCase()}`,
-    issnOrCode: `BENCH-${tier.id.toUpperCase()}`,
+  const lease = await acquireProjectWriterLease(dataRoot, {
+    createRoot: true,
+    adjustRootPermissions: false,
   });
+  try {
+    const repo = new ProjectRepository(projectsDir);
+    bindProjectRepository(lease, repo);
+    await repo.ensureInitialized();
+    const artifactStore = new LocalArtifactStore(artifactsDir, {
+      fenceToken: getProjectWriterFenceToken(repo),
+    });
+    await artifactStore.load();
 
-  const idmlVariants = ['minimal-valid', 'two-stories-with-orphan'] as const;
-  const docxVariants = ['simple-article', 'complex-article'] as const;
+    const project = repo.createProject({
+      name: `Benchmark Corpus ${tier.label}`,
+      publicationTitle: `FolioWeave Synthetic Benchmark ${tier.id.toUpperCase()}`,
+      issnOrCode: `BENCH-${tier.id.toUpperCase()}`,
+    });
 
-  let accumulatedBytes = 0;
-  let ingestedCount = 0;
+    const idmlVariants = ['minimal-valid', 'two-stories-with-orphan'] as const;
+    const docxVariants = ['simple-article', 'complex-article'] as const;
 
-  for (let i = 0; i < tier.idmlCount; i++) {
-    const variant = idmlVariants[i % idmlVariants.length]!;
-    const buf = await buildSyntheticIdmlBuffer(variant);
-    await repo.ingestBuffer(project.projectId, `bench_${tier.id}_${i + 1}.idml`, buf, true);
-    await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
-    accumulatedBytes += buf.byteLength;
-    ingestedCount++;
+    let accumulatedBytes = 0;
+    let ingestedCount = 0;
+
+    for (let i = 0; i < tier.idmlCount; i++) {
+      const variant = idmlVariants[i % idmlVariants.length]!;
+      const buf = await buildSyntheticIdmlBuffer(variant);
+      await repo.ingestBuffer(project.projectId, `bench_${tier.id}_${i + 1}.idml`, buf, true);
+      await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
+      accumulatedBytes += buf.byteLength;
+      ingestedCount++;
+    }
+
+    for (let i = 0; i < tier.docxCount; i++) {
+      const variant = docxVariants[i % docxVariants.length]!;
+      const buf = await buildSyntheticDocxBuffer(variant);
+      await repo.ingestBuffer(project.projectId, `bench_${tier.id}_${i + 1}.docx`, buf, true);
+      await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
+      accumulatedBytes += buf.byteLength;
+      ingestedCount++;
+    }
+
+    const bulkFileCount = tier.pdfCount + tier.pngCount;
+    const remainingBytes = tier.targetCorpusBytes - accumulatedBytes;
+    const baseBulkSize = Math.floor(remainingBytes / bulkFileCount);
+    const remainderBytes = remainingBytes - baseBulkSize * bulkFileCount;
+
+    if (baseBulkSize + remainderBytes > 25 * MB) {
+      throw new Error(
+        `Tier ${tier.id} exceeds 25 MB per-file cap (${baseBulkSize + remainderBytes} bytes)`
+      );
+    }
+
+    let bulkIndex = 0;
+    for (let i = 0; i < tier.pdfCount; i++) {
+      const size = baseBulkSize + (bulkIndex === 0 ? remainderBytes : 0);
+      const buf = buildSyntheticPdfOfSize(size, `${tier.id}-pdf-${i + 1}`);
+      await repo.ingestBuffer(project.projectId, `bench_${tier.id}_proof_${i + 1}.pdf`, buf, true);
+      await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
+      accumulatedBytes += buf.byteLength;
+      ingestedCount++;
+      bulkIndex++;
+    }
+
+    for (let i = 0; i < tier.pngCount; i++) {
+      const size = baseBulkSize + (bulkIndex === 0 ? remainderBytes : 0);
+      const buf = buildSyntheticPngOfSize(size, `${tier.id}-png-${i + 1}`);
+      await repo.ingestBuffer(project.projectId, `bench_${tier.id}_image_${i + 1}.png`, buf, true);
+      await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
+      accumulatedBytes += buf.byteLength;
+      ingestedCount++;
+      bulkIndex++;
+    }
+
+    if (ingestedCount !== tier.fileCount) {
+      throw new Error(`Expected ${tier.fileCount} files for tier ${tier.id}, ingested ${ingestedCount}`);
+    }
+
+    return {
+      projectId: project.projectId,
+      syntheticFileCount: ingestedCount,
+      syntheticCorpusBytes: accumulatedBytes,
+    };
+  } finally {
+    await lease.release();
   }
-
-  for (let i = 0; i < tier.docxCount; i++) {
-    const variant = docxVariants[i % docxVariants.length]!;
-    const buf = await buildSyntheticDocxBuffer(variant);
-    await repo.ingestBuffer(project.projectId, `bench_${tier.id}_${i + 1}.docx`, buf, true);
-    await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
-    accumulatedBytes += buf.byteLength;
-    ingestedCount++;
-  }
-
-  const bulkFileCount = tier.pdfCount + tier.pngCount;
-  const remainingBytes = tier.targetCorpusBytes - accumulatedBytes;
-  const baseBulkSize = Math.floor(remainingBytes / bulkFileCount);
-  const remainderBytes = remainingBytes - baseBulkSize * bulkFileCount;
-
-  if (baseBulkSize + remainderBytes > 25 * MB) {
-    throw new Error(
-      `Tier ${tier.id} exceeds 25 MB per-file cap (${baseBulkSize + remainderBytes} bytes)`
-    );
-  }
-
-  let bulkIndex = 0;
-  for (let i = 0; i < tier.pdfCount; i++) {
-    const size = baseBulkSize + (bulkIndex === 0 ? remainderBytes : 0);
-    const buf = buildSyntheticPdfOfSize(size, `${tier.id}-pdf-${i + 1}`);
-    await repo.ingestBuffer(project.projectId, `bench_${tier.id}_proof_${i + 1}.pdf`, buf, true);
-    await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
-    accumulatedBytes += buf.byteLength;
-    ingestedCount++;
-    bulkIndex++;
-  }
-
-  for (let i = 0; i < tier.pngCount; i++) {
-    const size = baseBulkSize + (bulkIndex === 0 ? remainderBytes : 0);
-    const buf = buildSyntheticPngOfSize(size, `${tier.id}-png-${i + 1}`);
-    await repo.ingestBuffer(project.projectId, `bench_${tier.id}_image_${i + 1}.png`, buf, true);
-    await artifactStore.putSource({ projectId: project.projectId, bytes: buf });
-    accumulatedBytes += buf.byteLength;
-    ingestedCount++;
-    bulkIndex++;
-  }
-
-  if (ingestedCount !== tier.fileCount) {
-    throw new Error(`Expected ${tier.fileCount} files for tier ${tier.id}, ingested ${ingestedCount}`);
-  }
-
-  return {
-    projectId: project.projectId,
-    syntheticFileCount: ingestedCount,
-    syntheticCorpusBytes: accumulatedBytes,
-  };
 }
 
 function measurePersistedBlobs(projectsDir: string): { count: number; bytes: number } {
@@ -366,28 +382,33 @@ async function runWorkerBenchmark(
   const persistedBlobs = measurePersistedBlobs(projectsDir);
 
   // 1. Cold startup via initializeWorkspace
-  const beforeInit = snapshotMemory();
-  const repo = new ProjectRepository(projectsDir);
-  const tStartupStart = performance.now();
-  await repo.ensureInitialized();
-  const coldStartupMs = round2(performance.now() - tStartupStart);
-  const afterInitSteadyState = snapshotMemory();
-
-  // Boot real Express app server on ephemeral loopback port
-  const approvalHmacKey = crypto.randomBytes(32).toString('hex');
-  const localApiToken = generateLocalApiToken();
-  const app = await createAppServer({
-    dataRoot,
-    projectRepository: repo,
-    approvalHmacKey,
-    localApiToken,
+  const lease = await acquireProjectWriterLease(dataRoot, {
+    createRoot: false,
+    adjustRootPermissions: false,
   });
-
-  const server = await new Promise<ReturnType<typeof listenLocalOnly>>((resolve) => {
-    const srv = listenLocalOnly(app, 0, () => resolve(srv));
-  });
-
+  let server: ReturnType<typeof listenLocalOnly> | undefined;
   try {
+    const beforeInit = snapshotMemory();
+    const repo = new ProjectRepository(projectsDir);
+    bindProjectRepository(lease, repo);
+    const tStartupStart = performance.now();
+    await repo.ensureInitialized();
+    const coldStartupMs = round2(performance.now() - tStartupStart);
+    const afterInitSteadyState = snapshotMemory();
+
+    // Boot real Express app server on ephemeral loopback port
+    const approvalHmacKey = crypto.randomBytes(32).toString('hex');
+    const localApiToken = generateLocalApiToken();
+    const app = await createAppServer({
+      dataRoot,
+      projectRepository: repo,
+      approvalHmacKey,
+      localApiToken,
+    });
+
+    server = await new Promise<ReturnType<typeof listenLocalOnly>>((resolve) => {
+      const srv = listenLocalOnly(app, 0, () => resolve(srv));
+    });
     const address = server.address() as AddressInfo;
     const baseUrl = `http://127.0.0.1:${address.port}`;
 
@@ -560,7 +581,10 @@ async function runWorkerBenchmark(
       },
     };
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    await lease.release();
   }
 }
 
