@@ -18,6 +18,7 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import type { ApprovalRecord, ApprovalScope } from './approval-store.ts';
 import type { ApprovalClaimEvent, ApprovalClaimRecord } from './approval-claim-journal.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export const LEDGER_FILENAME = 'ledger-v1.sqlite';
 const ZERO_DIGEST = '0'.repeat(64);
@@ -269,6 +270,10 @@ export interface LegacyImportResult {
   claimsImported: number;
 }
 
+export interface UnifiedSqliteLedgerOptions {
+  fenceToken?: WriterFenceToken;
+}
+
 /**
  * Unified transactional SQLite WAL ledger consolidating approvals, approval claims,
  * claim hash-chain events, native jobs, and job hash-chain events under `0600`
@@ -277,12 +282,13 @@ export interface LegacyImportResult {
 export class UnifiedSqliteLedger {
   private readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly fenceToken?: WriterFenceToken;
   private readonly stmtCache = new Map<string, StatementSync>();
   private closed = false;
   private poisoned = false;
   private txDepth = 0;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: UnifiedSqliteLedgerOptions = {}) {
     if (!path.isAbsolute(dbPath)) {
       throw new Error('SQLITE_LEDGER_PATH_MUST_BE_ABSOLUTE');
     }
@@ -291,15 +297,18 @@ export class UnifiedSqliteLedger {
       throw new Error('SQLITE_LEDGER_PATH_MUST_BE_CANONICAL');
     }
     this.dbPath = resolvedPath;
+    this.fenceToken = options.fenceToken;
 
     const dir = path.dirname(resolvedPath);
     if (!existsSync(dir)) {
+      assertWriterFenceToken(this.fenceToken);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     assertPrivateDirectorySync(dir);
 
     let created = false;
     if (!existsSync(resolvedPath)) {
+      assertWriterFenceToken(this.fenceToken);
       const fd = openSync(resolvedPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
       closeSync(fd);
       chmodSync(resolvedPath, 0o600);
@@ -392,12 +401,14 @@ export class UnifiedSqliteLedger {
   /** Executes a write transaction (`BEGIN IMMEDIATE`). Supports re-entrant nesting via savepoints. */
   transaction<T>(fn: () => T): T {
     this.assertOpen();
+    assertWriterFenceToken(this.fenceToken);
     if (this.txDepth > 0) {
       const savepoint = `sp_${this.txDepth}_${randomUUID().replace(/-/g, '')}`;
       this.db.exec(`SAVEPOINT ${savepoint}`);
       this.txDepth += 1;
       try {
         const result = fn();
+        assertWriterFenceToken(this.fenceToken);
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
         return result;
       } catch (error) {
@@ -418,6 +429,7 @@ export class UnifiedSqliteLedger {
     let result: T;
     try {
       result = fn();
+      assertWriterFenceToken(this.fenceToken);
     } catch (error) {
       this.txDepth = 0;
       try {

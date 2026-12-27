@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { z } from 'zod';
@@ -36,9 +36,11 @@ import {
   ApprovalClaimStateSchema,
 } from '../../packages/contracts/src/index.ts';
 import type { ApprovalScope, LocalApprovalStore } from './approval-store.ts';
+import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';
 import type { UnifiedSqliteLedger } from './sqlite-ledger.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
 const SHA256_HEX = /^[a-f0-9]{64}$/;
@@ -133,6 +135,7 @@ export interface ApprovalClaimJournalOptions {
   approvalStorePath?: string;
   fault?: (point: string) => void | Promise<void>;
   ledger?: UnifiedSqliteLedger;
+  fenceToken?: WriterFenceToken;
 }
 
 export type AdmissionFaultPoint =
@@ -292,6 +295,8 @@ function cloneClaim(record: ApprovalClaimRecord): ApprovalClaimRecord {
  * Lock acquisition follows strict total order:
  * `claims.writer-lock -> approval.writer-lock -> jobs.writer-lock`.
  */
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
+
 export class ApprovalClaimJournal {
   private readonly root: string;
   private readonly now: () => number;
@@ -299,6 +304,13 @@ export class ApprovalClaimJournal {
   private readonly approvalStorePath?: string;
   private readonly fault?: (point: string) => void | Promise<void>;
   private readonly ledger?: UnifiedSqliteLedger;
+  private fenceToken?: WriterFenceToken;
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.fenceToken = token;
+  }
   private readonly claims = new Map<string, ApprovalClaimRecord>();
   private readonly claimByIdempotency = new Map<string, string>();
   private readonly consumedApprovalToClaim = new Map<string, string>();
@@ -320,6 +332,7 @@ export class ApprovalClaimJournal {
     this.approvalStorePath = options.approvalStorePath ? path.resolve(options.approvalStorePath) : undefined;
     this.fault = options.fault;
     this.ledger = options.ledger;
+    this.fenceToken = options.fenceToken;
   }
 
   getRoot(): string {
@@ -373,10 +386,12 @@ export class ApprovalClaimJournal {
     const completeBytes = bytes.subarray(0, completeLength);
     const tailBytes = bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
+      assertWriterFenceToken(this.fenceToken);
       this.diagnostics.push(
         'Final unterminated approval claim journal bytes were quarantined in a private recovery sidecar.',
       );
       await this.preserveTornTail(tailBytes);
+      assertWriterFenceToken(this.fenceToken);
       const before = await lstat(journalPath);
       const handle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
       try {
@@ -1806,31 +1821,19 @@ export class ApprovalClaimJournal {
     const line = `${JSON.stringify(event)}\n`;
 
     const journalPath = path.join(this.root, 'approval-claims.journal');
-    const priorStat = await lstatOptional(journalPath);
-    if (priorStat && (!priorStat.isFile() || priorStat.isSymbolicLink() || priorStat.nlink !== 1 || (priorStat.mode & 0o077) !== 0)) {
-      throw new Error('Approval claim journal must be a private regular file');
-    }
-    const handle = await open(
+    await fencedAppendJournalLine({
       journalPath,
-      constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    try {
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
-          (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino))) {
-        throw new Error('Approval claim journal changed during open');
-      }
-      await handle.writeFile(line);
-      await this.fault?.('claim-journal-write');
-      await handle.sync();
-      await this.fault?.('claim-journal-sync');
-    } catch (error) {
-      this.poisoned = true;
-      throw error;
-    } finally {
-      await handle.close();
-    }
+      line,
+      fenceToken: this.fenceToken,
+      invalidFileMessage: 'Approval claim journal must be a private regular file',
+      changedDuringOpenMessage: 'Approval claim journal changed during open',
+      onBeforeWrite: () => this.fault?.('claim-journal-before-write'),
+      onAfterWrite: () => this.fault?.('claim-journal-write'),
+      onAfterSync: () => this.fault?.('claim-journal-sync'),
+      onWriteOrSyncError: () => {
+        this.poisoned = true;
+      },
+    });
     this.applyEvent(event);
     return cloneClaim(this.claims.get(event.claimId)!);
   }
@@ -1981,6 +1984,7 @@ export class ApprovalClaimJournal {
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.fenceToken);
     const lockPath = path.join(this.root, 'claims.writer-lock');
     const lockHandle = await this.acquireWriterLock(lockPath);
     try {
@@ -2051,21 +2055,16 @@ export class ApprovalClaimJournal {
   private async preserveTornTail(tail: Buffer): Promise<void> {
     const recoveryPath = path.join(this.root, `claims.recovery-tail.${randomUUID()}`);
     const tempPath = `${recoveryPath}.tmp`;
-    const handle = await open(
+    await fencedAtomicReplaceFile({
+      targetPath: recoveryPath,
       tempPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    try {
-      await handle.writeFile(tail);
-      await this.fault?.('recovery-tail-write');
-      await handle.sync();
-      await this.fault?.('recovery-tail-sync');
-    } finally {
-      await handle.close();
-    }
-    await rename(tempPath, recoveryPath);
-    await this.syncRootDirectory();
+      content: tail,
+      directoryPath: this.root,
+      fenceToken: this.fenceToken,
+      ignoreUnsupportedDirSync: true,
+      onAfterWrite: () => this.fault?.('recovery-tail-write'),
+      onAfterSync: () => this.fault?.('recovery-tail-sync'),
+    });
   }
 
   private async syncRootDirectory(): Promise<void> {
@@ -2403,4 +2402,14 @@ export async function admitApprovedNativeOperation(
     expectedBindingDigest: input.expectedBindingDigest,
     fault: input.fault,
   });
+}
+
+export function bindApprovalClaimJournalWriterFence(store: ApprovalClaimJournal, token: WriterFenceToken): void {
+  if (!(store instanceof ApprovalClaimJournal)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertApprovalClaimJournalWriterFenceBinding(store: ApprovalClaimJournal, token: WriterFenceToken): void {
+  if (!(store instanceof ApprovalClaimJournal)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
 }

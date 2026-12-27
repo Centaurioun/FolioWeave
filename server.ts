@@ -68,19 +68,21 @@ import {
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
 import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore, ApprovalScope } from './src/server/approval-store.ts';
+import { LocalApprovalStore, ApprovalScope, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
   ApprovalAdmissionError,
   ApprovalClaimJournal,
+  bindApprovalClaimJournalWriterFence,
+  assertApprovalClaimJournalWriterFenceBinding,
   computeTargetSafetyFacts,
   sha256Utf8NfcJson,
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
-import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
-import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
+import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { importLegacyLedgersIntoSqlite, LEDGER_FILENAME, UnifiedSqliteLedger } from './src/server/sqlite-ledger.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -392,11 +394,22 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
+  // Pre-validate any injected persistence dependencies before initializing a shared SQLite ledger
+  // so a foreign-leased injected store fails closed without touching the filesystem.
+  if (writerFenceToken) {
+    if (options.jobStore) assertNativeJobStoreWriterFenceBinding(options.jobStore, writerFenceToken);
+    if (options.artifactStore) assertArtifactStoreWriterFenceBinding(options.artifactStore, writerFenceToken);
+    if (options.approvalStore) assertApprovalStoreWriterFenceBinding(options.approvalStore, writerFenceToken);
+    if (options.claimJournal) assertApprovalClaimJournalWriterFenceBinding(options.claimJournal, writerFenceToken);
+  }
   const approvalStorePath = getDefaultApprovalStorePath(dataRoot);
   const useUnifiedLedger = !readOnly && !options.jobStore && !options.approvalStore && !options.claimJournal;
   let sharedLedger: UnifiedSqliteLedger | undefined;
   if (useUnifiedLedger) {
-    sharedLedger = new UnifiedSqliteLedger(path.join(dataRoot, 'native-jobs-v1', LEDGER_FILENAME));
+    sharedLedger = new UnifiedSqliteLedger(path.join(dataRoot, 'native-jobs-v1', LEDGER_FILENAME), {
+      ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    });
     await importLegacyLedgersIntoSqlite({
       ledger: sharedLedger,
       jobsRoot: path.join(dataRoot, 'native-jobs-v1'),
@@ -408,25 +421,41 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
     ...(sharedLedger ? { ledger: sharedLedger } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
+  const approvalStore = options.approvalStore ?? new LocalApprovalStore(approvalStorePath, {
+    now: options.now,
+    ...(sharedLedger ? { ledger: sharedLedger } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    ...(options.now ? { now: options.now } : {}),
+    approvalStorePath: approvalStore.getStoragePath(),
+    ...(sharedLedger ? { ledger: sharedLedger } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+  });
+  // Validate every injected persistence dependency before mutating any instance's
+  // binding. A late mismatch must not strand earlier stores on a partial setup.
+  if (writerFenceToken) {
+    assertNativeJobStoreWriterFenceBinding(jobStore, writerFenceToken);
+    assertArtifactStoreWriterFenceBinding(artifactStore, writerFenceToken);
+    assertApprovalStoreWriterFenceBinding(approvalStore, writerFenceToken);
+    assertApprovalClaimJournalWriterFenceBinding(claimJournal, writerFenceToken);
+    bindNativeJobStoreWriterFence(jobStore, writerFenceToken);
+    bindArtifactStoreWriterFence(artifactStore, writerFenceToken);
+    bindApprovalStoreWriterFence(approvalStore, writerFenceToken);
+    bindApprovalClaimJournalWriterFence(claimJournal, writerFenceToken);
+  }
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
     assertProjectRepositoryWritable(repository);
     await jobStore.recover();
     assertProjectRepositoryWritable(repository);
   }
-  const approvalStore = options.approvalStore ?? new LocalApprovalStore(approvalStorePath, {
-    now: options.now,
-    ...(sharedLedger ? { ledger: sharedLedger } : {}),
-  });
-  const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
-    ...(options.now ? { now: options.now } : {}),
-    approvalStorePath: approvalStore.getStoragePath(),
-    ...(sharedLedger ? { ledger: sharedLedger } : {}),
-  });
   if (!readOnly) {
     await approvalStore.load();
     assertProjectRepositoryWritable(repository);
@@ -2235,6 +2264,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
+        ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
     execute: async (authority, input) => {
