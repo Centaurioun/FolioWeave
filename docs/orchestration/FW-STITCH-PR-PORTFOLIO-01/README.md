@@ -2,7 +2,7 @@
 
 Campaign: `FW-STITCH-PR-PORTFOLIO-01`
 Protocol: Adaptive Engineering Governance v2
-Status date: 2026-12-26
+Status date: 2026-12-27
 
 This directory is the durable campaign record for portfolio discovery, candidate decisions, qualification receipts, integration blockers, and current handoff. It supplements the repository's existing security and architectural records; it does not replace them. Historical decisions remain in their original records and are superseded only by dated entries here.
 
@@ -14,7 +14,7 @@ The root [AGENTS.md](../../../AGENTS.md) and existing R67, #110, and #111 record
 
 Candidate acceptance is separate from integration. Integration uses the authenticated GitHub CLI, exact-head and target guards, impact-based requalification, expected-tree checks, and post-integration verification. FW-STITCH-R32 definitively reconciles the R15-era blocker with R19/R20 and later R27–R30 reaffirmations: `FW-STITCH-BLOCKER-001 = RESOLVED — AUTHENTICATED_GITHUB_CLI_QUALIFIED`. R38 reaffirmed this effective state after the #184 and #232 integrations; the historical connector 403 does not supersede the separately qualified CLI. Routine qualified integrations remain delegated under their technical gates. The #226 squash-method question is tracked separately; future integrations should use the previously qualified standard merge-commit procedure while that preference is clarified.
 
-The `Current authority and boundaries` section in this README is the stable operational authority summary, now amended by R42. Its dated evidence and supersession history are maintained in [the qualification register](qualification-register.md); the portfolio ledger carries the latest inventory and candidate dispositions. PR #185 is an earlier historical governance checkpoint. PR #229 consolidated the R32 authority reconciliation and is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with verified tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; its exact-head CI `51920251603` and post-merge CI `51920807341` passed. Neither PR number is itself the current authority source.
+The `Current authority and boundaries` section in this README is the stable operational authority summary, now amended by R76. Its dated evidence and supersession history are maintained in [the qualification register](qualification-register.md); the portfolio ledger carries the latest inventory and candidate dispositions. PR #185 is an earlier historical governance checkpoint. PR #229 consolidated the R32 authority reconciliation and is integrated at `3b910902badc0263c663e42fec599e9961c1aa11` with verified tree `e00da7bbbbd1eaed8637c81a819d874f225bc85d`; its exact-head CI `51920251603` and post-merge CI `51920807341` passed. Neither PR number is itself the current authority source.
 
 ## Canonical records
 
@@ -170,7 +170,7 @@ At the R41 observation, #236 remained unintegrated pending exact-head CI and tre
 
 | Current authority dimension | Status | Effective rule |
 | --- | --- | --- |
-| Adaptive campaign governance | ACTIVE | R15, explicitly amended through R42; historical product-delivery controller remains suspended. |
+| Adaptive campaign governance | ACTIVE | R15, explicitly amended through R66; historical product-delivery controller remains suspended. |
 | Authenticated GitHub CLI | AUTHORIZED — SERIALIZED | R19/R20/R32 and later receipts; integration remains subject to exact-head, target, tree, CI, review, and post-merge gates. |
 | Candidate branch updates | AUTHORIZED WITH EXISTING PERMISSIONS | R42 permits ordinary non-force candidate updates through legitimate authenticated mechanisms; no credential scope, branch protection, or security-setting change. |
 | Independent agents | DELEGATED — BOUNDED | Codex remains accountable; critics are read-only; writers have exclusive ownership. No protected operation or authority expansion. |
@@ -239,3 +239,69 @@ R46 accepts #153/#169 integration within structural/source-projection scope and 
 ## Current checkpoint amendment — FW-STITCH-R51 (2026-12-26)
 
 Current `main` is `d33890f53825a2e92938c5b576e31cd5042d415a`, tree `63b3b00bf109db5414779f023ad5b62e3edd9bb2`. After #244 integration, the complete all-state query returned 243 PRs: 111 open, 119 merged, 13 closed-unmerged, 25 open drafts, 80 open Stitch-authored, and 31 other open. These are observation-time counts. #244 is integrated and post-merge verified. #155 remains blocked on source-ingest persistence atomicity and project-bound Design DNA provenance. The writer architecture is still a conditional research recommendation; production migration is not authorized. #162/#166 remain a screened, complementary Turkish-style classification family without acceptance or integration. See the dated entries in the [qualification register](qualification-register.md) and [portfolio ledger](portfolio-ledger.md), and the [EXP-02 decision package](../../../research/sra-exp-02/DECISION-PACKAGE.md).
+
+
+## Current checkpoint amendment — FW-STITCH-R66 (2026-12-26)
+
+R66 preserves the campaign scope and records #223, #225, and #224 as integrated and verified; the exact receipts and intervening #224 candidate delta are in the dated portfolio ledger. The durable PR inventory at this observation is 249 total: 101 open, 132 merged, 16 closed-unmerged, 26 open drafts, and 69 open Stitch-authored PRs. Main is `a91063f53c291ed65c1bc20c96e3b50f3540a01a`. Counts are observation-time values.
+
+#249's signed successor `49d490ac633952e5e6971e9a5cc2cfada4ac2a22` is published to the existing PR branch and verifies with the configured SSH fingerprint. Its current-target combined tree is `13105979321705253098f519ef3736f932aa1796`. An earlier reported tree `3326f5c7f373d2994e5113c2c1b0c23c41107c76` omitted the correction because the index tree was calculated before staging; that value is superseded. Tests were run against the corresponding corrected working-tree content. Hosted run `52004424042` was in progress at the initial observation and later completed successfully on the exact candidate head. No #249 merge is authorized or claimed.
+
+The same checkpoint retains #249 independent lifecycle review PASS and local qualification (1507/1507 unit/contract, 32/32 E2E, lint and build pass, isolated EADDRINUSE cleanup check), with current-target requalification and the final integration gate as remaining requirements. The R55 scoring rubric is confirmed as 30/25/20/15/10 with minimum 8 and critical override; this is R65 authority confirmation, not recovered original R55 text, and remains distinct from R45.
+
+
+## Rolling portfolio update after FW-STITCH-R66
+
+The later live inventory is 250 total PRs (102 open, 132 merged, 16 closed-unmerged, 27 drafts, including #251, 69 open Stitch-authored and 33 other open). #113/#119/#121/#129/#154/#170/#171 are integrated; #126 is closed unmerged and superseded by #237. Exact merge and CI receipts are recorded in the portfolio ledger. Bounded review feedback is pending for #122/#141/#159/#165/#178.
+
+
+Latest main is `921e9edfc8961ad3266a6cc3816b95220028a365` after #159 merged. Its post-merge CI is pending run `52008279671`; #141's exact head and CI passed against the preceding target, but requires impact-based qualification against the new tree. Current inventory is 250 PRs: 101 open, 133 merged, 16 closed-unmerged, 27 drafts (including #251), 68 open Stitch-authored and 33 other open.
+
+
+Subsequent R66 update: #159 is now `INTEGRATED_VERIFIED` after post-merge run `52008279671` succeeded on `921e9edfc8961ad3266a6cc3816b95220028a365`. #141 was refreshed to that main at `e3df763f7733ec3fac4f9ba427d70d7f2313042d`, expected tree `b017b95781fc8b76145433525cba596b414e024c`; exact-head CI `52008782471` is pending.
+
+## Current checkpoint amendment — FW-STITCH-R70 (2026-12-26)
+
+#249 received R70 final technical acceptance and exact-target integration authorization. It is merged as `ad5edc885264dfded062243a2e244f452a82e898` with parents `b36084da44f3c6e4c6659c7bb31e163386a38ba2` and `215c41e1f91d75d319f27d7b4ac7452666762077`; resulting tree `291fab70905f36a2e9c91ea98be018d595e2fce7` matches the authorized expected tree. Exact-head CI `52016529399` passed; post-merge CI `52017336054` completed successfully across typecheck, deterministic unit/security/contract tests, frontend build and editorial browser regression. The accepted fail-closed shutdown residual is recorded in the detailed receipt. See the dated R70 entries in the portfolio ledger and qualification register.
+
+## FW-STITCH-R70 follow-up — benchmark qualification and review findings
+
+An independent current-target review found a real #118 regression: the default and `legacy` CLI paths created an unbound `ProjectRepository`, which the integrated writer-authority contract rejects. Reproduction returned `PROJECT_WRITER_AUTHORITY_REQUIRED`. The isolated candidate now binds its synthetic repository to a temporary writer lease, releases the lease before temporary cleanup, and has a direct regression test. `--mode=legacy --warm-runs=1` completed after the fix. The current multi-article benchmark evaluator now returns `inconclusive_missing_required_corpus` when required 50/100-story tiers are absent, requests a measured candidate comparison after measured latency or maximum-observed-after-stage RSS triggers, and does not treat hypothetical nested-ZIP recompression as evidence to promote archive-session reuse. RSS fields explicitly say that they are sampled after stages and do not claim a transient process peak. Exact identities and the final suite result are in the dated qualification entry.
+
+## FW-STITCH-R71 rolling checkpoint — 2026-12-26T22:45Z
+
+#118's independently reviewed benchmark correction is published as signed head `1614240068c77fe28a7798059f4fb07c9e20ac96`, tree `de21d34e4c8fac29c518531ff45736903b505666`, on current main `ad5edc885264dfded062243a2e244f452a82e898`; exact-head CI `52020088653` was queued. The R70 RSS and hypothetical ZIP-ratio interpretations are corrected in the dated ledger amendment. `FW-TEST-OBSERVATION-001` records two concurrent R66 protocol assertion failures on the candidate and their pass on an isolated, equivalently loaded baseline; no timeout or assertion changes were made. See the [R71 portfolio entry](portfolio-ledger.md) and [qualification entry](qualification-register.md) for exact scope and evidence.
+
+## FW-STITCH-R72 rolling checkpoint — 2026-12-26T23:10Z
+
+#118 exact-head CI `52020088653` succeeded. The authorized three-pair concurrent baseline/candidate qualification yielded a mixed result: pair 1 failed different R66 cases on each side; pairs 2 and 3 passed on both. No timeout or assertion was changed. Causal attribution remains inconclusive and requires independent review; #118 is not yet technically accepted or integrated.
+
+#165 was updated forward-only to signed head `e593b80c3b2596e92894dbea25d885bb460e3492` after current-main reconciliation. A reproduced DOCX ledger identity-key collision is fixed by an unambiguous JSON tuple. The exact current-target combined tree is `f8318948f74a960191aa5897e9aaed124865e7da`. Local verification passed 1,544/1,544 tests, lint/toolchain hygiene, build, and diff check. Independent source review found no blocker for the scoped identity/cache behavior; it did not run tests. Exact-head hosted CI has not yet appeared. Final integrated-scope security acceptance remains open until CI and the independent final gate are recorded.
+
+The complete all-state live inventory at the R72 observation was 251 PRs: 98 open, 137 merged, 16 closed-unmerged, and 26 open drafts; 66 open Stitch-origin and 32 other open. This 23:10Z observation preceded creation of #253 at 23:14Z. #123 was already closed unmerged; its earlier contribution may be historically complementary to the #131/#186 succession, but it is not an active candidate. #249 is `INTEGRATED_VERIFIED`. See the dated R72 entries in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md).
+
+## FW-STITCH-R73 rolling checkpoint — 2026-12-26T23:18Z
+
+#165’s exact candidate `e593b80c3b2596e92894dbea25d885bb460e3492` passed hosted run `52022918462`, including editorial browser regression. Per R73, Package A is now technically accepted and closed; the future option-key completeness obligation is registered as `FW-ARCH-RESIDUAL-CACHE-003`. Packages B and C remain open; no #165 integration authorization is granted.
+
+#118 CI `52020088653` passed. Independent source/log review found no attribution from the three paired experiment results, but identified a plausible discriminator: the candidate adds CPU-heavy benchmark tests under the unchanged Node test runner, which has no explicit concurrency cap; those may increase contention against R66’s 800 ms stage timeout. A bounded paired full-suite rerun without concurrent lint/build completed with 1,528/1,528 baseline and 1,533/1,533 candidate tests passing. This weakens the hypothesis that the benchmark tests alone reproduce the failure, but does not establish the prior mixed failures as harmless or clear the required causal assessment. No fourth concurrent three-pair experiment is planned without a new discriminating hypothesis.
+
+The inventory captured at 23:10Z (251 PRs) preceded #253 creation at 23:14Z. A new paginated all-state query after creation returns 252 PRs: 99 open, 137 merged, 16 closed-unmerged, 27 open drafts, 66 open Stitch-origin and 33 other open. #123 is live `CLOSED`, `mergedAt=null`; it was closed unmerged on 2026-12-26T02:52:38Z and remains historically superseded by the #131/#186 succession. Register `FW-STITCH-GOV-FINDING-008 — HISTORICAL_DISPOSITION_AMBIGUITY` for the earlier phrasing that called it an active complementary candidate.
+
+R73 also records `FW-STITCH-OPS-FINDING-001 — INDEPENDENT_FRONTIER_STARVATION`. The #228 long-content geometry defect is now submitted as a bounded exact-head refinement request. #227’s style-copy contribution is useful only with a source-consistency guard and is not safe to transplant as-is; selective incorporation should wait until shared composer changes no longer conflict. #178 passed exact-head hosted CI and independent static review on current main. #215 has no GitHub-visible Stitch response or newer head and remains stale against current main; no activity outside GitHub is inferred. See the R73 amendment in the [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md).
+
+## FW-STITCH-R74 rolling checkpoint — 2026-12-26T23:30Z
+
+R74 accepts the #118 timing observation as `FW-TEST-OBSERVATION-001 — OBSERVED_CONCURRENT_TIMING_SENSITIVITY_WITH_UNRESOLVED_CAUSAL_ATTRIBUTION`. This is an explicit bounded risk disposition, not proof that the cause is environmental or harmless. Routine integration was authorized for exact head `1614240068c77fe28a7798059f4fb07c9e20ac96`, tree `de21d34e4c8fac29c518531ff45736903b505666`, against target `ad5edc885264dfded062243a2e244f452a82e898`. PR #118 merged as `6ac089a8f190e293f464d3f85dc2c85e273dc26f`, with exact parents [target, candidate] and expected tree. Post-merge run `52025109529` was queued; do not label integration verified until it succeeds.
+
+R74 restores the effective integration authority recorded in R32/R38 and the earlier governance summary: `FW-STITCH-BLOCKER-001 = RESOLVED — AUTHENTICATED_GITHUB_CLI_QUALIFIED`. R73's statement that the blocker was active was a recurrence and is superseded; extend `FW-STITCH-GOV-FINDING-007 — HISTORICAL_INTEGRATION_BLOCKER_REINTRODUCTION`. No new permission failure was observed. Routine integrations remain subject to exact-head, target, expected-tree and post-merge gates. #165 Package A is closed and verified; Packages B/C remain open. #253 must carry a forward-only documentation correction, exact current target and passing exact-head hosted CI before its routine integration is considered.
+
+## FW-STITCH-R74 continuation — 2026-12-26T23:50Z
+
+#118 post-merge CI `52025109529` passed, so #118 is now `INTEGRATED_VERIFIED`; the bounded timing residual remains as documented. #178 exact candidate `7cbccee653faf649523b4740b3552c2f2278cb78` passed its exact-head CI and independent source review. Against main `6ac089a8f190e293f464d3f85dc2c85e273dc26f`, its conflict-free merge tree `1ee8a776d17e58ad8f16ef19a580e628fc8e77cc` passed the complete local test suite, lint and build in an isolated worktree. The guarded merge created `cb9b9224a97a5407bcd1fc644858665cb8359e18` with expected tree and parents `[6ac089a8f190e293f464d3f85dc2c85e273dc26f, 7cbccee653faf649523b4740b3552c2f2278cb78]`. Post-merge CI `52026781547` was still running at this observation; #178 is not yet marked `INTEGRATED_VERIFIED`.
+
+#165 exact head `4e1cfcf6edfa2f53672687940328203f67865dd9` and hosted CI `52026145824` passed. Independent review accepts Package B's configured cache-entry accounting and eviction behavior, with actual heap/RSS limits unproven. For Package C, the repository has a production caller for package-level IDML caching, but no production caller for the server cache wrapper or DOCX-ledger warm path. Keep #165 unintegrated until the useful cache contribution is separated from or justified alongside that unconnected wrapper. #215's Stitch Loop UI now shows a completed refinement, but GitHub still reports exact head `28c4d92ea6d06dffbe31f7da1f87b272ba10f6ef`, stale base `cb5e5f95820716829437cabd6d34cee0f80d5dd3`, no comments or reviews, and no newer commit. Treat the UI result as a lead for qualification, not an accepted GitHub candidate. Exact receipts and limitations are in the dated portfolio and qualification entries.
+
+## FW-STITCH-R76 rolling checkpoint — 2026-12-27T00:31Z
+
+The live all-state inventory and the disposition of the current #254 successor are recorded in the dated [portfolio ledger](portfolio-ledger.md) and [qualification register](qualification-register.md). #165 is closed with a forward correction recording its later merge-only head. #178 and #253 are `INTEGRATED_VERIFIED`; exact post-merge evidence is recorded. #228 acquired a newer head after R76; its successful CI does not replace exact contribution review. #254 is a draft direct successor; exact-head CI passed, with controller review pending. The historical product-delivery controller remains suspended; this checkpoint does not change that authority boundary.
