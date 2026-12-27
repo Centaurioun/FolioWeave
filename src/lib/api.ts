@@ -54,6 +54,13 @@ export interface EditorialOverrideTraceDto {
   auditSha256: string;
 }
 
+export interface DesignEraSnapshotDto {
+  eraId: string;
+  archetypes: ProvenanceRichLayoutArchetype[];
+  rules: SynthesizedDesignRule[];
+  overrideTraces: EditorialOverrideTraceDto[];
+}
+
 export interface ProjectDesignDnaSummaryDto {
   stateVersion: number;
   activeEraId: string;
@@ -62,6 +69,7 @@ export interface ProjectDesignDnaSummaryDto {
   archetypes: ProvenanceRichLayoutArchetype[];
   rules: SynthesizedDesignRule[];
   overrideTraces: EditorialOverrideTraceDto[];
+  eraSnapshots: Record<string, DesignEraSnapshotDto>;
   chainVerification: { valid: true; count: number } | { valid: false; error: string };
   lastExtractedAt: string | null;
   calibratedNativeMeasurement: false;

@@ -1799,3 +1799,92 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('creates a new Design Era inline, switches eras with zero network calls, reviews non-active era items, and filters recommendations to approved same-era archetypes', async ({ page }) => {
+  const projectName = `[Multi-Era Design DNA E2E] ${Date.now()}`;
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
+  await page.getByLabel('Proje Çalışma Adı *').fill(projectName);
+  await page.getByLabel('Dergi / Yayın Adı *').fill('Çok Dönemli E2E Dergisi');
+  await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
+  await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
+
+  const upload = async (file: { name: string; buffer: Buffer }) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
+    await expect(page.getByRole('status')).toContainText(file.name);
+  };
+  await upload({ name: 'multi-era-layout.idml', buffer: await buildSyntheticIdmlBuffer('minimal-valid') });
+  await openSection(page, /Kontrol Merkezi/);
+  await upload({ name: 'multi-era-article.docx', buffer: await buildSyntheticDocxBuffer('plain-article') });
+
+  await openSection(page, /Tasarım DNA/);
+  await expect(page.getByRole('heading', { name: 'Çok Dönemli E2E Dergisi' })).toBeVisible();
+
+  // Create a second era via the inline header form
+  await page.getByLabel('Yeni Dönem Kimliği (eraId)').fill('era-2026-fall');
+  await page.getByLabel('Dönem Etiketi (eraLabel)').fill('Sonbahar 2026 Yenilemesi');
+  const extractResponse = page.waitForResponse(
+    (res) => res.url().includes('/design-dna/extract') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Yeni Dönem Oluştur' }).click();
+  expect((await extractResponse).status()).toBe(200);
+
+  // New era is selected automatically and both eras are available in Dönem Seçimi
+  const eraSelect = page.getByLabel('Dönem Seçimi');
+  await expect(eraSelect).toHaveValue('era-2026-fall');
+  await expect(eraSelect.locator('option')).toHaveCount(2);
+
+  // Unapproved candidates in era-2026-fall must NOT be ranked in article recommendations
+  const recommendationsSection = page.locator('section[aria-labelledby="arketip-onerileri-baslik"]');
+  await expect(recommendationsSection).toContainText('Seçili dönem için onaylı mizanpaj arketipi yok');
+
+  // Switch back to non-active era (era-2026-default) and verify ZERO network requests are fired
+  const networkRequestsDuringSwitch: string[] = [];
+  const onRequest = (req: { url: () => string }) => {
+    if (req.url().includes('/api/')) {
+      networkRequestsDuringSwitch.push(req.url());
+    }
+  };
+  page.on('request', onRequest);
+  await eraSelect.selectOption('era-2026-default');
+  await expect(eraSelect).toHaveValue('era-2026-default');
+  page.off('request', onRequest);
+  expect(networkRequestsDuringSwitch).toEqual([]);
+
+  // Approve first rule and first archetype in non-active era-2026-default -> HTTP 200 and stays on era-2026-default
+  const rulesSection = page.locator('section[aria-labelledby="tasarim-kurallari-baslik"]');
+  const ruleReviewResponse = page.waitForResponse(
+    (res) => res.url().includes('/design-dna/rules/') && res.url().endsWith('/review') && res.request().method() === 'POST'
+  );
+  await rulesSection.getByRole('button', { name: 'Onayla' }).first().click();
+  expect((await ruleReviewResponse).status()).toBe(200);
+  await expect(eraSelect).toHaveValue('era-2026-default');
+  await expect(rulesSection).toContainText('Onaylandı');
+
+  const archetypesSection = page.locator('section[aria-labelledby="arketip-listesi-baslik"]');
+  const archReviewResponse = page.waitForResponse(
+    (res) => res.url().includes('/design-dna/archetypes/') && res.url().endsWith('/review') && res.request().method() === 'POST'
+  );
+  await archetypesSection.getByRole('button', { name: 'Onayla' }).first().click();
+  expect((await archReviewResponse).status()).toBe(200);
+  await expect(eraSelect).toHaveValue('era-2026-default');
+
+  // Approved archetype in era-2026-default now appears in override selector and article recommendations
+  await expect(page.getByLabel('Yerine Önerilen Arketip')).toBeEnabled();
+  await expect(recommendationsSection).toContainText('Yapısal puan');
+
+  // Switching back to era-2026-fall immediately hides era-2026-default approved recommendations with 0 network calls
+  page.on('request', onRequest);
+  await eraSelect.selectOption('era-2026-fall');
+  await expect(recommendationsSection).toContainText('Seçili dönem için onaylı mizanpaj arketipi yok');
+  page.off('request', onRequest);
+  expect(networkRequestsDuringSwitch).toEqual([]);
+
+  // Accessibility check on Design DNA view
+  const audit = await new AxeBuilder({ page }).include('main').analyze();
+  expect(audit.violations).toEqual([]);
+});
+
+

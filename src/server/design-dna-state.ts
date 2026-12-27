@@ -39,6 +39,10 @@ import {
   type ExtractedPublicationFeatures,
 } from '../../packages/design-dna/src/index.ts';
 import { isVerifiedRealProvenance } from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import {
+  mapRichArchetypeToProfileArchetype,
+  mapSynthesizedRuleToProfileRule,
+} from '../lib/design-dna-view-model.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
@@ -184,6 +188,13 @@ export function assertDesignDnaStateVersion(
   }
 }
 
+export interface DesignEraSnapshot {
+  eraId: string;
+  archetypes: ProvenanceRichLayoutArchetype[];
+  rules: SynthesizedDesignRule[];
+  overrideTraces: EditorialOverrideTrace[];
+}
+
 export interface ProjectDesignDnaSummary {
   stateVersion: number;
   activeEraId: string;
@@ -192,6 +203,7 @@ export interface ProjectDesignDnaSummary {
   archetypes: ProvenanceRichLayoutArchetype[];
   rules: SynthesizedDesignRule[];
   overrideTraces: EditorialOverrideTrace[];
+  eraSnapshots: Record<string, DesignEraSnapshot>;
   chainVerification: { valid: true; count: number } | { valid: false; error: string };
   lastExtractedAt: string | null;
   calibratedNativeMeasurement: false;
@@ -252,121 +264,6 @@ function collectFontFamilies(
     }
   }
   return uniqueSorted(fonts);
-}
-
-function mapSynthesizedRuleToProfileRule(rule: SynthesizedDesignRule): DesignRule {
-  const sourceRefs =
-    rule.supportingSources && rule.supportingSources.length > 0
-      ? rule.supportingSources.map(
-          (src) => `${src.issueId} / s.${src.pageIndex} (#${src.sourceFileHash.slice(0, 8)})`
-        )
-      : [`${rule.provenance.issueId} (#${rule.provenance.sourceSha256.slice(0, 8)})`];
-
-  return {
-    ruleId: rule.ruleId,
-    category: rule.category,
-    title: rule.title,
-    rationale: rule.rationale,
-    enforcement: rule.enforcement,
-    supportCount: rule.supportCount,
-    confidence: null,
-    sourceReferences: sourceRefs,
-    status: rule.status,
-  };
-}
-
-const DESIGN_DNA_SLOT_TO_EXPECTED_SLOT: Record<ArchetypeSlot['role'], string> = {
-  headline: 'headline',
-  subtitle: 'subtitle',
-  byline: 'byline',
-  'lead-paragraph': 'lead',
-  'body-flow': 'body',
-  pullquote: 'pullQuote',
-  'author-bio': 'byline',
-  'footnote-zone': 'footnote',
-  'hero-image': 'image',
-  'secondary-image': 'image',
-  'author-portrait': 'image',
-  thumbnail: 'image',
-  caption: 'caption',
-  'table-zone': 'table',
-};
-
-function normalizeSlotName(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
-}
-
-function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype): LayoutArchetype {
-  const slotSet = new Set<string>();
-  for (const slot of arch.slots) {
-    slotSet.add(DESIGN_DNA_SLOT_TO_EXPECTED_SLOT[slot.role]);
-  }
-  for (const styleName of arch.typography.appliedParagraphStyles) {
-    const normalized = normalizeSlotName(styleName);
-    if (/headline|title|başlık|baslik/.test(normalized)) slotSet.add('headline');
-    else if (/subtitle|dek|spot|altbaşlık|altbaslik/.test(normalized)) slotSet.add('subtitle');
-    else if (/byline|author|yazar/.test(normalized)) slotSet.add('byline');
-    else if (/quote|alıntı|alinti/.test(normalized)) slotSet.add('pullQuote');
-    else if (/caption|altyazı|altyazi/.test(normalized)) slotSet.add('caption');
-    else if (/heading|arabaşlık|arabaslik/.test(normalized)) slotSet.add('heading');
-    else if (/body|text|metin|gövde|govde/.test(normalized)) slotSet.add('body');
-  }
-  const hasTextSlot = Array.from(slotSet).some((slot) => slot !== 'image');
-  if (
-    !hasTextSlot &&
-    (arch.typography.appliedParagraphStyles.length > 0 ||
-      Boolean(arch.typography.bodyFontFamily) ||
-      arch.metrics.wordCapacityEstimate !== undefined)
-  ) {
-    slotSet.add('body');
-  }
-  const expectedSlots = slotSet.size > 0 ? uniqueSorted(slotSet) : ['body'];
-
-  const hardConstraints: string[] = [];
-  if (arch.hardConstraints.minWords !== undefined && arch.hardConstraints.maxWords !== undefined) {
-    hardConstraints.push(`Kelime aralığı: ${arch.hardConstraints.minWords}–${arch.hardConstraints.maxWords}`);
-  }
-  hardConstraints.push(
-    `Görsel yuvaları: ${arch.hardConstraints.minImages}–${arch.hardConstraints.maxImages}`
-  );
-  if (arch.grid.columnCount) {
-    hardConstraints.push(`${arch.grid.columnCount} sütun`);
-  }
-
-  const softConstraints: string[] = [];
-  if (arch.softConstraints.optimalWords !== undefined) {
-    softConstraints.push(`İdeal kelime: ~${arch.softConstraints.optimalWords}`);
-  }
-  if (arch.softConstraints.targetWhitespaceRatio !== undefined) {
-    softConstraints.push(
-      `Hedef beyaz alan: %${Math.round(arch.softConstraints.targetWhitespaceRatio * 100)}`
-    );
-  }
-
-  return {
-    schemaVersion: SCHEMA_VERSION,
-    archetypeId: arch.archetypeId,
-    label: arch.label,
-    description:
-      arch.description ??
-      `${arch.pageCount} sayfa · ${arch.grid.columnCount ?? '?'} sütun · dönem: ${arch.designEraId}`,
-    sourceEvidence: [
-      {
-        issueId: arch.provenance.issueId,
-        pageIndex: arch.provenance.pageNumber ?? 1,
-        sourceFileHash: arch.provenance.sourceSha256,
-        spreadId: arch.provenance.spreadId,
-      },
-    ],
-    contentRole: arch.contentRole,
-    expectedSlots,
-    hardConstraints,
-    softConstraints,
-    recommendedColumns: arch.grid.columnCount,
-    adjustableGeometry: arch.adjustableGeometry,
-    confidence: null,
-    status: arch.status,
-  };
 }
 
 export function syncDesignProfileFromLibrary(params: {
@@ -690,11 +587,37 @@ export function buildProjectDesignDnaSummary(
 ): ProjectDesignDnaSummary {
   const activeEraId = requestedEraId?.trim() || state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(state.library);
-  const eraArchetypes = filterByDesignEraStrict(activeEraId, store.getAllArchetypes());
-  const eraRules = filterByDesignEraStrict(activeEraId, store.getAllRules());
+  const allArchetypes = store.getAllArchetypes();
+  const allRules = store.getAllRules();
+  const eraArchetypes = filterByDesignEraStrict(activeEraId, allArchetypes);
+  const eraRules = filterByDesignEraStrict(activeEraId, allRules);
 
   const ledger = EditorialOverrideTraceLedger.fromJSON(state.overrideTraces);
+  const allOverrideTraces = ledger.getAll();
   const chainVerification = ledger.verifyChain();
+
+  // Hydrate all known eras so DesignDnaView can switch eras client-side with zero latency.
+  // Tradeoff note: if an archive accumulates dozens of eras, add a cap or pagination later.
+  const allEraIds = uniqueSorted([
+    activeEraId,
+    state.activeEraId,
+    ...state.eras.map((era) => era.eraId),
+    ...allArchetypes.map((arch) => arch.designEraId),
+    ...allRules.map((rule) => rule.designEraId),
+    ...allOverrideTraces.flatMap((trace) => [trace.targetDesignEraId, trace.selectedDesignEraId]),
+  ]);
+
+  const eraSnapshots: Record<string, DesignEraSnapshot> = {};
+  for (const eraId of allEraIds) {
+    eraSnapshots[eraId] = {
+      eraId,
+      archetypes: filterByDesignEraStrict(eraId, allArchetypes),
+      rules: filterByDesignEraStrict(eraId, allRules),
+      overrideTraces: allOverrideTraces.filter(
+        (trace) => trace.targetDesignEraId === eraId || trace.selectedDesignEraId === eraId
+      ),
+    };
+  }
 
   const driftReports: StyleDriftReport[] = [];
   if (state.eras.length >= 2) {
@@ -715,7 +638,8 @@ export function buildProjectDesignDnaSummary(
     driftReports,
     archetypes: eraArchetypes,
     rules: eraRules,
-    overrideTraces: ledger.getAll(),
+    overrideTraces: allOverrideTraces,
+    eraSnapshots,
     chainVerification,
     lastExtractedAt: state.lastExtractedAt,
     calibratedNativeMeasurement: false,

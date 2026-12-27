@@ -33,6 +33,10 @@ import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
 import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
 import { api } from '../src/lib/api.ts';
+import {
+  resolveNextSelectedEraId,
+  resolveSelectedEraViewModel,
+} from '../src/lib/design-dna-view-model.ts';
 import { createAppServer } from '../server.ts';
 
 test('1. ArchetypeLibraryStore review transitions admit approved archetypes in evaluateHardConstraints and enforce era isolation', async () => {
@@ -1847,3 +1851,312 @@ test('11. Review transition semantics contract: reversible latest-decision overw
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('12. Multi-era workspace snapshot hydrates eraSnapshots with strict era isolation and allows HTTP 200 review in non-active era', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-multiera-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(tmpDir);
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const localGetHeaders = {
+        [LOCAL_API_TOKEN_HEADER]: localApiToken,
+      };
+      const localHeaders = {
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        [LOCAL_API_TOKEN_HEADER]: localApiToken,
+      };
+
+      const project = repo.createProject({
+        name: 'Çok Dönemli Dergi',
+        publicationTitle: 'Çok Dönemli Yayın',
+      });
+      const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+      await repo.ingestBuffer(project.projectId, 'issue-01.idml', idmlBuf, false);
+
+      // Extract Era 1 (era-2026-default)
+      const extract1Res = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ eraId: 'era-2026-default', eraLabel: 'İlkbahar 2026' }),
+      });
+      assert.equal(extract1Res.status, 200);
+
+      // Extract Era 2 (era-2026-fall) — becomes activeEraId
+      const extract2Res = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ eraId: 'era-2026-fall', eraLabel: 'Sonbahar 2026' }),
+      });
+      assert.equal(extract2Res.status, 200);
+
+      // Fetch full workspace snapshot (strictly read-only, no eraId query)
+      const snapRes = await fetch(`${baseUrl}/api/projects/${project.projectId}`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(snapRes.status, 200);
+      const snapshot = await snapRes.json();
+      assert.ok(snapshot.designDna, 'workspace snapshot must include designDna');
+      assert.equal(snapshot.designDna.activeEraId, 'era-2026-fall');
+
+      // Backward-compatible top-level arrays remain scoped to activeEraId
+      assert.ok(snapshot.designDna.rules.length > 0);
+      assert.ok(snapshot.designDna.archetypes.length > 0);
+      assert.ok(snapshot.designDna.rules.every((r: { designEraId: string }) => r.designEraId === 'era-2026-fall'));
+      assert.ok(snapshot.designDna.archetypes.every((a: { designEraId: string }) => a.designEraId === 'era-2026-fall'));
+
+      // Hydrated eraSnapshots map contains isolated buckets for both eras even when margins are unmeasured
+      const defaultBucket = snapshot.designDna.eraSnapshots['era-2026-default'];
+      const fallBucket = snapshot.designDna.eraSnapshots['era-2026-fall'];
+      assert.ok(defaultBucket, 'eraSnapshots must contain era-2026-default');
+      assert.ok(fallBucket, 'eraSnapshots must contain era-2026-fall');
+      assert.ok(defaultBucket.rules.length > 0);
+      assert.ok(defaultBucket.archetypes.length > 0);
+      assert.ok(defaultBucket.rules.every((r: { designEraId: string }) => r.designEraId === 'era-2026-default'));
+      assert.ok(defaultBucket.archetypes.every((a: { designEraId: string }) => a.designEraId === 'era-2026-default'));
+      assert.ok(fallBucket.rules.every((r: { designEraId: string }) => r.designEraId === 'era-2026-fall'));
+      assert.ok(fallBucket.archetypes.every((a: { designEraId: string }) => a.designEraId === 'era-2026-fall'));
+
+      // Review a rule and archetype in the NON-ACTIVE era (era-2026-default) with matching expectedEraId
+      const nonActiveRule = defaultBucket.rules[0];
+      const nonActiveArch = defaultBucket.archetypes[0];
+
+      const reviewRuleRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(nonActiveRule.ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-workbench',
+            reason: 'Geçmiş dönem kuralı onaylandı',
+            expectedEraId: nonActiveRule.designEraId,
+            expectedStateVersion: snapshot.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(reviewRuleRes.status, 200);
+      const afterRuleReview = await reviewRuleRes.json();
+
+      const reviewArchRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(nonActiveArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-workbench',
+            reason: 'Geçmiş dönem arketipi onaylandı',
+            expectedEraId: nonActiveArch.designEraId,
+            expectedStateVersion: afterRuleReview.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(reviewArchRes.status, 200);
+      const afterArchReview = await reviewArchRes.json();
+
+      // Record an override in the non-active era and verify overrideTraces bucketing
+      const overrideRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/overrides`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          targetDesignEraId: 'era-2026-default',
+          selectedDesignEraId: 'era-2026-default',
+          selectedArchetypeId: nonActiveArch.archetypeId,
+          actorId: 'editor-workbench',
+          reason: 'Geçmiş dönem editoryal geçersiz kılma',
+          expectedStateVersion: afterArchReview.designDna.stateVersion,
+        }),
+      });
+      assert.equal(overrideRes.status, 201);
+
+      // Refresh workspace snapshot and confirm activeEraId remained era-2026-fall while default bucket reflects updates
+      const refreshedSnapRes = await fetch(`${baseUrl}/api/projects/${project.projectId}`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(refreshedSnapRes.status, 200);
+      const refreshed = await refreshedSnapRes.json();
+      assert.equal(refreshed.designDna.activeEraId, 'era-2026-fall');
+      const updatedDefaultBucket = refreshed.designDna.eraSnapshots['era-2026-default'];
+      const updatedFallBucket = refreshed.designDna.eraSnapshots['era-2026-fall'];
+      assert.equal(
+        updatedDefaultBucket.rules.find((r: { ruleId: string }) => r.ruleId === nonActiveRule.ruleId)?.status,
+        'approved'
+      );
+      assert.equal(
+        updatedDefaultBucket.archetypes.find((a: { archetypeId: string }) => a.archetypeId === nonActiveArch.archetypeId)?.status,
+        'approved'
+      );
+      assert.equal(updatedDefaultBucket.overrideTraces.length, 1);
+      assert.equal(updatedFallBucket.overrideTraces.length, 0);
+    } finally {
+      server.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('13. Design DNA view-model switches eras client-side, preserves selectedEraId, and filters recommendations to approved same-era archetypes only', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-viewmodel-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(tmpDir);
+    const project = repo.createProject({
+      name: 'ViewModel Test',
+      publicationTitle: 'ViewModel Dergi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    await repo.ingestBuffer(project.projectId, 'vm-01.idml', idmlBuf, false);
+
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await repo.ingestBuffer(project.projectId, 'article.docx', docxBuf, false);
+
+    repo.extractDesignDna(project.projectId, { eraId: 'era-2026-default', eraLabel: 'İlkbahar 2026' });
+    const extracted2 = repo.extractDesignDna(project.projectId, { eraId: 'era-2026-fall', eraLabel: 'Sonbahar 2026' });
+
+    // Approve one archetype in era-2026-default only; leave era-2026-fall unapproved
+    const defaultArch = extracted2.designDna.eraSnapshots['era-2026-default'].archetypes[0];
+    assert.ok(defaultArch);
+    repo.reviewDesignDnaArchetype(project.projectId, defaultArch.archetypeId, {
+      decision: 'approved',
+      actorId: 'editor-test',
+      reason: 'Onaylandı',
+      expectedEraId: 'era-2026-default',
+      expectedStateVersion: extracted2.designDna.stateVersion,
+    });
+
+    const snap = repo.getWorkspaceSnapshot(project.projectId);
+    assert.ok(snap?.designDna);
+    const article = snap.articles[0];
+    assert.ok(article);
+
+    const sourceHash = defaultArch.provenance.sourceSha256;
+    // Populate distinct DesignEra metadata for both eras to verify per-era style readout switching
+    const customizedDesignDna = {
+      ...snap.designDna,
+      eras: [
+        {
+          schemaVersion: SCHEMA_VERSION,
+          eraId: 'era-2026-default',
+          publicationName: 'ViewModel Dergi',
+          label: 'İlkbahar 2026',
+          startIssueNumber: 1,
+          endIssueNumber: 10,
+          issueCount: 1,
+          contributingIssueHashes: [sourceHash],
+          baselineGeometry: {
+            trimWidthMm: 215,
+            trimHeightMm: 280,
+            defaultColumns: 3,
+            defaultMarginsMm: { top: 15, bottom: 18, inside: 16, outside: 14 },
+          },
+          baselineTypography: {
+            primaryBodyFontFamily: 'CustomSerif',
+            primaryBodySizePt: 10.5,
+            primaryLeadingPt: 13.5,
+            primaryHeadlineFontFamily: 'CustomDisplay',
+          },
+          archetypeIds: [defaultArch.archetypeId],
+          status: 'historical-locked' as const,
+        },
+        {
+          schemaVersion: SCHEMA_VERSION,
+          eraId: 'era-2026-fall',
+          publicationName: 'ViewModel Dergi',
+          label: 'Sonbahar 2026',
+          startIssueNumber: 11,
+          endIssueNumber: null,
+          issueCount: 1,
+          contributingIssueHashes: [sourceHash],
+          baselineGeometry: {
+            trimWidthMm: 210,
+            trimHeightMm: 297,
+            defaultColumns: 2,
+            defaultMarginsMm: { top: 20, bottom: 20, inside: 18, outside: 18 },
+          },
+          baselineTypography: {
+            primaryBodyFontFamily: 'Source Serif 4',
+            primaryBodySizePt: 9.5,
+            primaryLeadingPt: 13,
+            primaryHeadlineFontFamily: 'Fraunces',
+          },
+          archetypeIds: snap.designDna.eraSnapshots['era-2026-fall'].archetypes.map((a) => a.archetypeId),
+          status: 'active-current' as const,
+        },
+      ],
+    };
+
+    // View model for active era (era-2026-fall): all candidates are unapproved -> 0 recommendations
+    const fallView = resolveSelectedEraViewModel({
+      designDna: customizedDesignDna,
+      designProfile: snap.designProfile,
+      selectedEraId: 'era-2026-fall',
+    });
+    assert.equal(fallView.styleReadout.pageDimensionsLabel, '210 × 297 mm');
+    assert.equal(fallView.approvedSameEraArchetypes.length, 0);
+    assert.equal(fallView.recommendationArchetypes.length, 0);
+    assert.deepEqual(recommendArchetypes(article, fallView.recommendationArchetypes), []);
+    assert.ok(fallView.archetypes.every((a) => fallView.richArchetypesById.get(a.archetypeId)?.designEraId === 'era-2026-fall'));
+
+    // View model for non-active era (era-2026-default): shows custom style readout + approved recommendation only
+    const defaultView = resolveSelectedEraViewModel({
+      designDna: customizedDesignDna,
+      designProfile: snap.designProfile,
+      selectedEraId: 'era-2026-default',
+    });
+    assert.equal(defaultView.styleReadout.pageDimensionsLabel, '215 × 280 mm');
+    assert.equal(defaultView.styleReadout.bodyTypographyLabel, '10.5 pt / 13.5 pt');
+    assert.equal(defaultView.styleReadout.fontFamiliesLabel, 'CustomDisplay · CustomSerif');
+    assert.match(defaultView.styleReadout.columnGridLabel, /^3 sütun · marj/);
+    assert.equal(defaultView.approvedSameEraArchetypes.length, 1);
+    assert.equal(defaultView.approvedSameEraArchetypes[0].archetypeId, defaultArch.archetypeId);
+
+    const recs = recommendArchetypes(article, defaultView.recommendationArchetypes);
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].archetypeId, defaultArch.archetypeId);
+    assert.equal(recs[0].status, 'approved');
+
+    // resolveNextSelectedEraId preserves selectedEraId across refresh when it still exists
+    assert.deepEqual(
+      resolveNextSelectedEraId({
+        currentSelectedEraId: 'era-2026-default',
+        pendingCreatedEraId: null,
+        designDna: customizedDesignDna,
+      }),
+      { nextEraId: 'era-2026-default', clearPending: false }
+    );
+
+    // resolveNextSelectedEraId switches automatically to pendingCreatedEraId once hydrated
+    assert.deepEqual(
+      resolveNextSelectedEraId({
+        currentSelectedEraId: 'era-2026-default',
+        pendingCreatedEraId: 'era-2026-fall',
+        designDna: customizedDesignDna,
+      }),
+      { nextEraId: 'era-2026-fall', clearPending: true }
+    );
+
+    // resolveNextSelectedEraId falls back to activeEraId when switching to a project without the old era
+    assert.deepEqual(
+      resolveNextSelectedEraId({
+        currentSelectedEraId: 'era-other-project',
+        pendingCreatedEraId: null,
+        designDna: customizedDesignDna,
+      }),
+      { nextEraId: 'era-2026-fall', clearPending: false }
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
