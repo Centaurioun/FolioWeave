@@ -8,6 +8,13 @@ import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
+import {
+  invertTransform,
+  parseAffineTransform,
+  polygonBounds,
+  transformBounds,
+  transformPolygon,
+} from '../../packages/idml-core/src/geometry.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
@@ -45,12 +52,13 @@ export const OVERFLOW_SAFE_V1_PROFILE_CONTENT = Object.freeze({
     insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
     fontSizePt: 10,
     leadingPt: 14,
-    marginsPt: Object.freeze({ top: 56, right: 56, bottom: 56, left: 56 }),
+    marginsPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.marginsPt }),
     paragraphSpaceAfterPt: 6,
     avgCharWidthRatio: 0.56,
   }),
   geometry: Object.freeze({
     continuationPage: 'match-inspected-initial-page-v1',
+    marginPolicy: 'idml-margin-preference-with-36pt-fallback-v1',
     allowFrameExpansion: false,
     allowPageExpansion: true,
     maxContinuationFrames: 0,
@@ -244,20 +252,35 @@ export async function composeOverflowSafeV1(input: {
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
   if (story.length !== 1 || activeFrames.length !== 1) throw new CompositionRefusalError('OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME');
   const initialFrame = activeFrames[0]!;
-  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+  if (!initialFrame.worldBounds || !initialFrame.pageId || !initialFrame.spreadId) throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
   const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
   const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
-  if (!page?.rawBounds) throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
-  const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
-  const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
-  const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
+  if (!page?.rawBounds || !page.itemTransform) throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  const pageTransformResolution = parseAffineTransform(page.itemTransform);
+  if (pageTransformResolution.status !== 'resolved') throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  const inversePageTransform = invertTransform(pageTransformResolution.transform);
+  if (inversePageTransform.status !== 'resolved') throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  const pageLocalFrameBounds =
+    initialFrame.geometry?.polygon && initialFrame.geometry.polygon.length >= 3
+      ? polygonBounds(transformPolygon(inversePageTransform.transform, initialFrame.geometry.polygon))
+      : transformBounds(inversePageTransform.transform, initialFrame.worldBounds);
+  const roundPt = (value: number): number => {
+    const rounded = Number(value.toFixed(4));
+    return rounded === 0 ? 0 : rounded;
+  };
+  const frameTopPt = roundPt(pageLocalFrameBounds.top);
+  const frameLeftPt = roundPt(pageLocalFrameBounds.left);
+  const frameWidthPt = roundPt(pageLocalFrameBounds.right - pageLocalFrameBounds.left);
+  const frameHeightPt = roundPt(pageLocalFrameBounds.bottom - pageLocalFrameBounds.top);
+  const pageWidthPt = roundPt(page.rawBounds.right - page.rawBounds.left);
+  const pageHeightPt = roundPt(page.rawBounds.bottom - page.rawBounds.top);
+  const resolvedMarginsPt = page.marginsPt ?? profile.typography.marginsPt;
+  const typography = { ...profile.typography, marginsPt: { ...resolvedMarginsPt }, insetPt: { ...profile.typography.insetPt } };
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
     initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
       widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: initialFrame.columnCount ?? 1,
-      columnGutterPt: profile.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
+      columnGutterPt: profile.geometry.columnGutterPt, topPt: frameTopPt, leftPt: frameLeftPt,
       pageBoundsPt: page.rawBounds }],
     typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,

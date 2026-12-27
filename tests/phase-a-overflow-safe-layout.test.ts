@@ -2376,3 +2376,128 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
     );
   }
 });
+
+test('composeMultiFrameIdmlFromOverflowLayout preserves existing frame ItemTransform, GeometricBounds, and centered PathGeometry', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(baseIdml);
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const spreadXml = await zip.file(spreadPath)!.async('string');
+
+  const centeredPathXml =
+    '<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>' +
+    '<PathPointType Anchor="-110 -55" LeftDirection="-110 -55" RightDirection="-110 -55"/>' +
+    '<PathPointType Anchor="-110 55" LeftDirection="-110 55" RightDirection="-110 55"/>' +
+    '<PathPointType Anchor="110 55" LeftDirection="110 55" RightDirection="110 55"/>' +
+    '<PathPointType Anchor="110 -55" LeftDirection="110 -55" RightDirection="110 -55"/>' +
+    '</PathPointArray></GeometryPathType></PathGeometry></Properties>';
+  const customTransform = '1 0 0 1 146 91';
+  const mutatedSpread = spreadXml.replace(
+    /<TextFrame Self="tf_headline_12"[^>]*>[\s\S]*?<\/TextFrame>/,
+    `<TextFrame Self="tf_headline_12" Name="tf_headline_12" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" GeometricBounds="-55 -110 55 110" ItemTransform="${customTransform}"><TextFramePreference TextColumnCount="1"/>${centeredPathXml}</TextFrame>`,
+  );
+  assert.notEqual(mutatedSpread, spreadXml);
+  zip.file(spreadPath, mutatedSpread);
+  const sourceIdml = await zip.generateAsync({ type: 'nodebuffer' });
+  const sourceHash = sha256(sourceIdml);
+
+  const blocks = makeTurkishFeatureBlocks();
+  const layout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [
+      makeBaseFrame({
+        frameId: 'tf_headline_12',
+        pageIndex: 0,
+        pageId: 'p12',
+        spreadId: 'u101',
+        topPt: 36,
+        leftPt: 36,
+        widthPt: 220,
+        heightPt: 110,
+      }),
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    planRevision: 1,
+    sourceDocumentSha256: sourceHash,
+    policy: makeBasePolicy({
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 220,
+        frameHeightPt: 110,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  });
+  assert.equal(layout.status, 'fit');
+  assert.ok(layout.totalFramesUsed > 1, 'overflow should generate continuation frames');
+
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(sourceIdml, layout, {
+    paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+    expectedStoryId: 'u201',
+    expectedSourceTextHash: layout.binding.sourceTextHash,
+    expectedPlanRevision: 1,
+    expectedSourceDocumentSha256: sourceHash,
+    expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outSpreadXml = await outZip.file(spreadPath)!.async('string');
+  const existingFrameXml = outSpreadXml.match(/<TextFrame Self="tf_headline_12"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(existingFrameXml, 'existing TextFrame must remain in spread XML');
+  assert.match(existingFrameXml, new RegExp(`ItemTransform="${customTransform}"`));
+  assert.match(existingFrameXml, /GeometricBounds="-55 -110 55 110"/);
+  assert.ok(existingFrameXml.includes(centeredPathXml), 'existing centered PathGeometry must be preserved verbatim');
+  assert.match(existingFrameXml, new RegExp(`NextTextFrame="${layout.binding.orderedFrameIds[1]}"`));
+});
+
+test('inspectIdmlBuffer exposes page itemTransform and MarginPreference with Resources/Preferences.xml fallback', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+
+  // 1. Missing MarginPreference everywhere -> marginsPt is null, itemTransform is exposed
+  const baseReport = await inspectIdmlBuffer(baseIdml, { fileId: 'margin-none', fileName: 'margin-none.idml' });
+  const basePage = baseReport.spreads.find((s) => s.spreadType === 'document-spread')!.pages[0]!;
+  assert.equal(basePage.itemTransform, '1 0 0 1 0 0');
+  assert.equal(basePage.marginsPt, null);
+
+  // 2. Document-level MarginPreference in Resources/Preferences.xml -> inherited by pages without page-level MarginPreference
+  const docPrefsZip = await JSZip.loadAsync(baseIdml);
+  const prefsXml = await docPrefsZip.file('Resources/Preferences.xml')!.async('string');
+  docPrefsZip.file(
+    'Resources/Preferences.xml',
+    prefsXml.replace(
+      '</idPkg:Preferences>',
+      '  <MarginPreference Top="48" Right="42" Bottom="50" Left="44"/>\n</idPkg:Preferences>',
+    ),
+  );
+  const docPrefsReport = await inspectIdmlBuffer(await docPrefsZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'margin-doc',
+    fileName: 'margin-doc.idml',
+  });
+  const docPrefsPage = docPrefsReport.spreads.find((s) => s.spreadType === 'document-spread')!.pages[0]!;
+  assert.deepEqual(docPrefsPage.marginsPt, { top: 48, right: 42, bottom: 50, left: 44 });
+
+  // 3. Page-level MarginPreference overrides document-level MarginPreference
+  const pagePrefsZip = await JSZip.loadAsync(await docPrefsZip.generateAsync({ type: 'nodebuffer' }));
+  const spreadXml = await pagePrefsZip.file('Spreads/Spread_u101.xml')!.async('string');
+  pagePrefsZip.file(
+    'Spreads/Spread_u101.xml',
+    spreadXml.replace(
+      '<Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>',
+      '<Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -297.64 -420.945"><MarginPreference Top="36" Right="36" Bottom="36" Left="36"/></Page>',
+    ),
+  );
+  const pagePrefsReport = await inspectIdmlBuffer(await pagePrefsZip.generateAsync({ type: 'nodebuffer' }), {
+    fileId: 'margin-page',
+    fileName: 'margin-page.idml',
+  });
+  const pagePrefsPage = pagePrefsReport.spreads.find((s) => s.spreadType === 'document-spread')!.pages[0]!;
+  assert.equal(pagePrefsPage.itemTransform, '1 0 0 1 -297.64 -420.945');
+  assert.deepEqual(pagePrefsPage.marginsPt, { top: 36, right: 36, bottom: 36, left: 36 });
+});

@@ -1650,9 +1650,9 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
       spreadId: assignment.spreadId,
       pageId: assignment.pageId,
       pageName: String(assignment.pageIndex + 1),
-      ...(geomBounds ? { geometricBounds: geomBounds } : {}),
+      ...(assignment.isGenerated && geomBounds ? { geometricBounds: geomBounds } : {}),
       ...(pageBounds ? { pageBounds } : {}),
-      itemTransform: '1 0 0 1 0 0',
+      ...(assignment.isGenerated ? { itemTransform: '1 0 0 1 0 0' } : {}),
       columnCount: assignment.capacity.columnCount,
       name: assignment.isGenerated ? `FW Continuation Frame ${idx + 1}` : assignment.frameId,
     };

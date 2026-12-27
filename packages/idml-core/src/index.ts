@@ -730,6 +730,7 @@ export async function inspectIdmlArchiveSession(
   const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const declaredPreferencesRefs = toArray(docNode['idPkg:Preferences']).map((n: any) => n?.['@_src']).filter(Boolean);
   const layerVisibility = new Map<string, boolean>();
   for (const layer of toArray(docNode.Layer)) {
     const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
@@ -761,6 +762,48 @@ export async function inspectIdmlArchiveSession(
     for (const layer of toArray(layerRoot?.Layer)) {
       const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
       if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
+    }
+  }
+
+  const parseMarginPreference = (
+    node: unknown
+  ): { top: number; right: number; bottom: number; left: number } | null => {
+    const entry = toArray(node)[0];
+    if (!entry || typeof entry !== 'object') return null;
+    const record = entry as Record<string, unknown>;
+    const parseSide = (raw: unknown): number | null => {
+      if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+      const trimmed = String(raw).trim();
+      if (!trimmed) return null;
+      const value = Number(trimmed);
+      return Number.isFinite(value) && value >= 0 ? value : null;
+    };
+    const top = parseSide(record['@_Top']);
+    const right = parseSide(record['@_Right']);
+    const bottom = parseSide(record['@_Bottom']);
+    const left = parseSide(record['@_Left']);
+    if (top === null || right === null || bottom === null || left === null) return null;
+    return { top, right, bottom, left };
+  };
+
+  let documentMarginsPt: { top: number; right: number; bottom: number; left: number } | null = null;
+  const preferenceCandidates = Array.from(
+    new Set([...declaredPreferencesRefs, 'Resources/Preferences.xml'])
+  );
+  for (const prefPath of preferenceCandidates) {
+    const prefXml = rawFiles.get(prefPath);
+    if (!prefXml) continue;
+    let parsedPrefs: any;
+    try {
+      parsedPrefs = xmlParser.parse(prefXml);
+    } catch (err) {
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${prefPath}" ayrıştırılamadı (${(err as Error).message}).`);
+    }
+    const prefRoot = parsedPrefs?.['idPkg:Preferences'] ?? parsedPrefs?.Preferences ?? parsedPrefs;
+    const parsedMargins = parseMarginPreference(prefRoot?.MarginPreference);
+    if (parsedMargins) {
+      documentMarginsPt = parsedMargins;
+      break;
     }
   }
 
@@ -842,6 +885,11 @@ export async function inspectIdmlArchiveSession(
       worldBounds: pageGeometries[idx]!.worldBounds,
       coordinateFrame: 'raw-object' as const,
       polygon: pageGeometries[idx]!.polygon,
+      itemTransform:
+        typeof p['@_ItemTransform'] === 'string' && p['@_ItemTransform'].trim() !== ''
+          ? p['@_ItemTransform'].trim()
+          : null,
+      marginsPt: parseMarginPreference(p.MarginPreference) ?? documentMarginsPt,
     }));
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
