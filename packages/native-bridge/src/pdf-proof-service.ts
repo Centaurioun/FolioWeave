@@ -5,6 +5,7 @@ import { access, lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { inflateSync } from 'node:zlib';
+import { createUtf16AhoCorasick } from './aho-corasick.ts';
 import {
   verifyAndHashRegularFile,
   type AppleEventScriptRunner,
@@ -595,6 +596,32 @@ export function normalizePdfExtractionText(text: string): string {
     .trim();
 }
 
+function hasNonWhitespaceInRange(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i += 1) {
+    if (text.charCodeAt(i) !== 32) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findFirstOverlappingPageStreamIndex(
+  pageStreams: ReadonlyArray<{ readonly startOffset: number; readonly endOffset: number }>,
+  matchStart: number,
+): number {
+  let lo = 0;
+  let hi = pageStreams.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pageStreams[mid]!.endOffset <= matchStart) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
 ): PdfTextCoverageResult {
@@ -658,23 +685,36 @@ export function verifyOrderedPdfTextCoverage(
       continue;
     }
 
-    const firstAnywhere = combinedText.indexOf(expectedPara, 0);
-    if (firstAnywhere === -1) {
-      missingParagraphIndices.push(i);
-      continue;
+    let probe = cursor;
+    while (probe < combinedText.length && combinedText.charCodeAt(probe) === 32) {
+      probe += 1;
     }
 
-    const matchStart = combinedText.indexOf(expectedPara, cursor);
-    if (matchStart === -1) {
-      reorderedParagraphIndices.push(i);
-      continue;
+    let matchStart: number;
+    let matchedViaAlignedFastPath = false;
+    if (combinedText.startsWith(expectedPara, probe)) {
+      matchStart = probe;
+      matchedViaAlignedFastPath = true;
+    } else {
+      matchStart = combinedText.indexOf(expectedPara, probe);
+      if (matchStart === -1) {
+        const firstAnywhere = cursor > 0 ? combinedText.indexOf(expectedPara, 0) : -1;
+        if (firstAnywhere === -1) {
+          missingParagraphIndices.push(i);
+        } else {
+          reorderedParagraphIndices.push(i);
+        }
+        continue;
+      }
     }
 
     const matchEnd = matchStart + expectedPara.length;
 
-    const overlapsPrevious = matchedSpans.some(
-      (span) => matchStart < span.end && matchEnd > span.start,
-    );
+    const lastMatchedSpan = matchedSpans[matchedSpans.length - 1];
+    const overlapsPrevious =
+      lastMatchedSpan !== undefined &&
+      matchStart < lastMatchedSpan.end &&
+      matchEnd > lastMatchedSpan.start;
     if (overlapsPrevious) {
       ambiguousMatches.push({
         paragraphIndex: i,
@@ -683,9 +723,12 @@ export function verifyOrderedPdfTextCoverage(
       continue;
     }
 
-    const interiorGap = matchedSpans.length > 0 ? combinedText.slice(cursor, matchStart).trim() : '';
-    const hasLaterCandidate = combinedText.indexOf(expectedPara, matchStart + 1) !== -1;
-    if (interiorGap.length > 0 && hasLaterCandidate) {
+    if (
+      !matchedViaAlignedFastPath &&
+      matchedSpans.length > 0 &&
+      hasNonWhitespaceInRange(combinedText, cursor, matchStart) &&
+      combinedText.indexOf(expectedPara, matchStart + 1) !== -1
+    ) {
       ambiguousMatches.push({
         paragraphIndex: i,
         reason: 'multiple-candidate-alignments-with-interior-gap',
@@ -697,36 +740,33 @@ export function verifyOrderedPdfTextCoverage(
     cursor = matchEnd;
 
     const touchedPages: number[] = [];
-    for (const ps of pageStreams) {
-      if (ps.startOffset < matchEnd && ps.endOffset > matchStart) {
-        touchedPages.push(ps.pageIndex);
-        perPageBlockIndicesRaw[ps.pageIndex]!.push(i);
-      }
+    const firstPageIdx = findFirstOverlappingPageStreamIndex(pageStreams, matchStart);
+    for (let p = firstPageIdx; p < pageStreams.length; p += 1) {
+      const ps = pageStreams[p]!;
+      if (ps.startOffset >= matchEnd) break;
+      touchedPages.push(ps.pageIndex);
+      perPageBlockIndicesRaw[ps.pageIndex]!.push(i);
     }
     perBlockPageIndices[i] = touchedPages;
   }
 
-  // Build uncovered gap slices outside matchedSpans once for both duplicate and unexpected-text checks
-  const uncoveredRanges: Array<{ readonly start: number; readonly end: number }> = [];
+  // Build uncovered gap slices outside matchedSpans once for both duplicate and unexpected-text checks,
+  // filtering out whitespace-only gaps while preserving original start/end offsets.
+  const nonWhitespaceUncoveredRanges: Array<{ readonly start: number; readonly end: number }> = [];
+  const pushUncoveredRangeIfNonWhitespace = (start: number, end: number): void => {
+    if (end > start && hasNonWhitespaceInRange(combinedText, start, end)) {
+      nonWhitespaceUncoveredRanges.push({ start, end });
+    }
+  };
+
   if (matchedSpans.length === 0) {
-    if (combinedText.length > 0) {
-      uncoveredRanges.push({ start: 0, end: combinedText.length });
-    }
+    pushUncoveredRangeIfNonWhitespace(0, combinedText.length);
   } else {
-    if (matchedSpans[0]!.start > 0) {
-      uncoveredRanges.push({ start: 0, end: matchedSpans[0]!.start });
-    }
+    pushUncoveredRangeIfNonWhitespace(0, matchedSpans[0]!.start);
     for (let k = 0; k < matchedSpans.length - 1; k += 1) {
-      const gapStart = matchedSpans[k]!.end;
-      const gapEnd = matchedSpans[k + 1]!.start;
-      if (gapEnd > gapStart) {
-        uncoveredRanges.push({ start: gapStart, end: gapEnd });
-      }
+      pushUncoveredRangeIfNonWhitespace(matchedSpans[k]!.end, matchedSpans[k + 1]!.start);
     }
-    const lastEnd = matchedSpans[matchedSpans.length - 1]!.end;
-    if (lastEnd < combinedText.length) {
-      uncoveredRanges.push({ start: lastEnd, end: combinedText.length });
-    }
+    pushUncoveredRangeIfNonWhitespace(matchedSpans[matchedSpans.length - 1]!.end, combinedText.length);
   }
 
   // Count matched occurrences per normalized expected paragraph text
@@ -736,23 +776,27 @@ export function verifyOrderedPdfTextCoverage(
     matchedCountByText.set(text, (matchedCountByText.get(text) ?? 0) + 1);
   }
 
-  // Detect duplicated paragraphs only from extra occurrences in uncovered gap slices
+  // Detect duplicated paragraphs only from extra occurrences in non-whitespace uncovered gap slices
   // (or if matchedSpans claimed more than expectedCount) — never penalizing substrings
   // inside another legitimately matched paragraph span.
+  let duplicatedTextsInGaps: Set<string> | undefined;
+  if (nonWhitespaceUncoveredRanges.length > 0 && expectedCounts.size > 0) {
+    let maxGapLength = 0;
+    for (const range of nonWhitespaceUncoveredRanges) {
+      const len = range.end - range.start;
+      if (len > maxGapLength) maxGapLength = len;
+    }
+    const automaton = createUtf16AhoCorasick(expectedCounts.keys(), maxGapLength);
+    duplicatedTextsInGaps = automaton.findMatchedPatternsInRanges(
+      combinedText,
+      nonWhitespaceUncoveredRanges,
+    );
+  }
+
   for (const [text, expectedCount] of expectedCounts.entries()) {
     const matchedCount = matchedCountByText.get(text) ?? 0;
-    let uncoveredOccurrences = 0;
-    for (const range of uncoveredRanges) {
-      if (range.end - range.start < text.length) continue;
-      let searchFrom = range.start;
-      while (searchFrom <= range.end - text.length) {
-        const idx = combinedText.indexOf(text, searchFrom);
-        if (idx === -1 || idx + text.length > range.end) break;
-        uncoveredOccurrences += 1;
-        searchFrom = idx + text.length;
-      }
-    }
-    if (uncoveredOccurrences > 0 || matchedCount > expectedCount) {
+    const foundInUncoveredGap = duplicatedTextsInGaps?.has(text) ?? false;
+    if (foundInUncoveredGap || matchedCount > expectedCount) {
       for (const idx of indicesByText.get(text) ?? []) {
         duplicatedParagraphIndicesSet.add(idx);
       }
@@ -762,7 +806,7 @@ export function verifyOrderedPdfTextCoverage(
 
   // Detect unmatched leading, interior, and trailing non-whitespace text slices
   if (rejectUnexpectedText) {
-    for (const range of uncoveredRanges) {
+    for (const range of nonWhitespaceUncoveredRanges) {
       const trimmed = combinedText.slice(range.start, range.end).trim();
       if (trimmed.length > 0) {
         unexpectedTextSegments.push({

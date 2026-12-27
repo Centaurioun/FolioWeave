@@ -2827,3 +2827,134 @@ test('R15 Case 5: synthetic-harness mode requires mock runner and completes all 
     (err: unknown) => err instanceof PdfProofExportError && err.code === 'PDF_QUALIFICATION_UNVERIFIED',
   );
 });
+
+// =============================================================================
+// Aligned startsWith Fast Path & Aho-Corasick Gap Scanner Tests
+// =============================================================================
+
+test('verifyOrderedPdfTextCoverage: aligned startsWith fast path preserves Turkish cross-page continuations, empty pages, and short heading substrings', () => {
+  const expected = [
+    'Giriş',
+    'İstanbul kıyılarından başlayan ğüşiöçİĞÜŞÖÇ değerlendirmesi ilk sayfanın sonundan ikinci sayfaya kesintisiz akar.',
+    'Bu bölümde Giriş kısmındaki I/İ/ı/i ayrımı ve üçüncü sayfa kapanışı incelenir.',
+  ];
+
+  const result = verifyOrderedPdfTextCoverage({
+    pagesText: [
+      '  Giriş\n\nİstanbul kıyılarından başlayan ğüşiöçİĞÜŞÖÇ değerlendirmesi ilk sayfanın  ',
+      '   ',
+      'sonundan ikinci sayfaya kesintisiz akar.\nBu bölümde Giriş kısmındaki I/İ/ı/i ayrımı',
+      've üçüncü sayfa kapanışı incelenir.',
+    ],
+    expectedTextParagraphs: expected,
+  });
+
+  assert.equal(result.normalizationContract, PDF_EXTRACTION_NORMALIZATION_CONTRACT);
+  assert.equal(result.matchedParagraphCount, 3);
+  assert.deepEqual(result.perBlockPageIndices, [[0], [0, 2], [2, 3]]);
+  assert.deepEqual(result.perPageBlockIndices, [[0, 1], [], [1, 2], [2]]);
+  assert.deepEqual(result.missingParagraphIndices, []);
+  assert.deepEqual(result.reorderedParagraphIndices, []);
+  assert.deepEqual(result.duplicatedParagraphIndices, []);
+  assert.deepEqual(result.unexpectedTextSegments, []);
+  assert.deepEqual(result.ambiguousMatches, []);
+});
+
+test('verifyOrderedPdfTextCoverage: Aho-Corasick gap scanner detects overlapping/nested duplicates across multiple gaps without case-folding or cross-gap false positives', () => {
+  // 1. Overlapping/nested expected paragraphs inside multiple uncovered gaps with rejectUnexpectedText: false
+  const nestedExpected = [
+    'Giriş',
+    'iş',
+    'İstanbul',
+    'bul',
+    'Kapanış paragrafı.',
+  ];
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: [
+          'Giriş\niş\nAra not: Giriş.\nİstanbul\nbul\nSon boşlukta İstanbul geçti.\nKapanış paragrafı.',
+        ],
+        expectedTextParagraphs: nestedExpected,
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message.includes('duplicated=[0, 1, 2, 3]') &&
+      err.message.includes('ambiguousCount=1'),
+  );
+
+  // 2. No case-folding in UTF-16 Aho-Corasick: Turkish I/İ/ı/i differences in uncovered gaps must NOT trigger false duplicate
+  const turkishCaseSensitive = verifyOrderedPdfTextCoverage({
+    pagesText: [
+      'İstanbul\nAra metin: istanbul ISTANBUL İSTANBUL ıstanbul.\nIrmak\nAra metin: ırmak İrmak irmak.\nKapanış.',
+    ],
+    expectedTextParagraphs: ['İstanbul', 'Irmak', 'Kapanış.'],
+    rejectUnexpectedText: false,
+  });
+  assert.equal(turkishCaseSensitive.matchedParagraphCount, 3);
+  assert.deepEqual(turkishCaseSensitive.duplicatedParagraphIndices, []);
+
+  // 3. Range boundary isolation: separate gaps whose text concatenated across a matched span would spell a pattern must NOT false-positive
+  const boundaryIsolated = verifyOrderedPdfTextCoverage({
+    pagesText: [
+      'Önsöz.\nBirinci bölüm: İst\nOrta blok.\nanbul ikinci bölüm.\nİstanbul\nSonuç.',
+    ],
+    expectedTextParagraphs: ['Önsöz.', 'Orta blok.', 'İstanbul', 'Sonuç.'],
+    rejectUnexpectedText: false,
+  });
+  assert.equal(boundaryIsolated.matchedParagraphCount, 4);
+  assert.deepEqual(boundaryIsolated.duplicatedParagraphIndices, []);
+});
+
+test('verifyOrderedPdfTextCoverage: 96-page (2,400-paragraph) aligned proof and multi-gap duplicate detection', () => {
+  const pageCount = 96;
+  const paragraphsPerPage = 25;
+  const expectedParagraphs: string[] = [];
+  const pagesText: string[] = [];
+
+  for (let p = 0; p < pageCount; p += 1) {
+    const pageLines: string[] = [];
+    for (let j = 0; j < paragraphsPerPage; j += 1) {
+      const idx = p * paragraphsPerPage + j;
+      const para = `Sayfa ${p + 1} Paragraf ${idx}: İstanbul ve Anadolu tasarım notları (ğüşiöçİĞÜŞÖÇ).`;
+      expectedParagraphs.push(para);
+      pageLines.push(para);
+    }
+    pagesText.push(pageLines.join('\n'));
+  }
+
+  // Clean aligned 96-page proof
+  const cleanResult = verifyOrderedPdfTextCoverage({
+    pagesText,
+    expectedTextParagraphs: expectedParagraphs,
+  });
+  assert.equal(cleanResult.matchedParagraphCount, pageCount * paragraphsPerPage);
+  assert.equal(cleanResult.perBlockPageIndices.length, pageCount * paragraphsPerPage);
+  assert.equal(cleanResult.perPageBlockIndices.length, pageCount);
+  assert.deepEqual(cleanResult.perBlockPageIndices[0], [0]);
+  assert.deepEqual(cleanResult.perBlockPageIndices[pageCount * paragraphsPerPage - 1], [pageCount - 1]);
+  assert.equal(cleanResult.perPageBlockIndices[0]!.length, paragraphsPerPage);
+  assert.equal(cleanResult.perPageBlockIndices[pageCount - 1]!.length, paragraphsPerPage);
+
+  // Multi-gap duplicate proof on 96 pages with rejectUnexpectedText: false (leading, interior, trailing gaps)
+  const dupPages = [...pagesText];
+  dupPages[0] = `${expectedParagraphs[2399]!}\n${dupPages[0]!}`;
+  dupPages[48] = `BEKLENMEDİK ARA BÖLÜM ${expectedParagraphs[500]!}\n${dupPages[48]!}`;
+  dupPages[pageCount - 1] = `${dupPages[pageCount - 1]!}\n${expectedParagraphs[12]!}`;
+
+  assert.throws(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: dupPages,
+        expectedTextParagraphs: expectedParagraphs,
+        rejectUnexpectedText: false,
+      }),
+    (err: unknown) =>
+      err instanceof PdfProofExportError &&
+      err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
+      err.message.includes('duplicated=[12, 500, 2399]'),
+  );
+});
+
