@@ -1694,17 +1694,17 @@ test('virtualized block inspector drawer preserves fixed outer row geometry, scr
   await expandedTextRegion.focus();
   await expect(expandedTextRegion).toBeFocused();
   await page.keyboard.press('PageDown');
+  await expect
+    .poll(() => expandedTextRegion.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(0);
   const innerScrollState = await expandedTextRegion.evaluate((el) => {
-    const afterPageDown = el.scrollTop;
     el.scrollTop = el.scrollHeight;
     return {
-      afterPageDown,
       atEndScrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
       scrollHeight: el.scrollHeight,
     };
   });
-  expect(innerScrollState.afterPageDown).toBeGreaterThan(0);
   expect(innerScrollState.atEndScrollTop + innerScrollState.clientHeight).toBeGreaterThanOrEqual(
     innerScrollState.scrollHeight - 2,
   );
