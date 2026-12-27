@@ -19,6 +19,7 @@ import {
   StyleDriftReport,
   StructuredArticle,
   SynthesizedDesignRule,
+  collapseStyleName,
 } from '../../packages/contracts/src/index.ts';
 import {
   ArchetypeLibraryStore,
@@ -292,24 +293,20 @@ const DESIGN_DNA_SLOT_TO_EXPECTED_SLOT: Record<ArchetypeSlot['role'], string> = 
   'table-zone': 'table',
 };
 
-function normalizeSlotName(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
-}
-
 function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype): LayoutArchetype {
   const slotSet = new Set<string>();
   for (const slot of arch.slots) {
     slotSet.add(DESIGN_DNA_SLOT_TO_EXPECTED_SLOT[slot.role]);
   }
   for (const styleName of arch.typography.appliedParagraphStyles) {
-    const normalized = normalizeSlotName(styleName);
-    if (/headline|title|başlık|baslik/.test(normalized)) slotSet.add('headline');
-    else if (/subtitle|dek|spot|altbaşlık|altbaslik/.test(normalized)) slotSet.add('subtitle');
-    else if (/byline|author|yazar/.test(normalized)) slotSet.add('byline');
-    else if (/quote|alıntı|alinti/.test(normalized)) slotSet.add('pullQuote');
-    else if (/caption|altyazı|altyazi/.test(normalized)) slotSet.add('caption');
-    else if (/heading|arabaşlık|arabaslik/.test(normalized)) slotSet.add('heading');
-    else if (/body|text|metin|gövde|govde/.test(normalized)) slotSet.add('body');
+    const normalized = collapseStyleName(styleName);
+    if (/subtitle|subhead|subheading|dek|deck|spot|altbaslik/.test(normalized)) slotSet.add('subtitle');
+    else if (/heading|arabaslik/.test(normalized)) slotSet.add('heading');
+    else if (/headline|title|baslik/.test(normalized)) slotSet.add('headline');
+    else if (/byline|author|yazar|imza/.test(normalized)) slotSet.add('byline');
+    else if (/quote|alinti/.test(normalized)) slotSet.add('pullQuote');
+    else if (/caption|altyazi/.test(normalized)) slotSet.add('caption');
+    else if (/body|text|metin|govde/.test(normalized)) slotSet.add('body');
   }
   const hasTextSlot = Array.from(slotSet).some((slot) => slot !== 'image');
   if (
