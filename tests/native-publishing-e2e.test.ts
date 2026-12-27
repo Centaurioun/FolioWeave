@@ -8,6 +8,7 @@ import {
   canonicalizeUtf8NfcJson,
   type SemanticDocumentContext,
 } from '../packages/contracts/src/index.ts';
+import { buildDocxContentLedger } from '../packages/docx-core/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   ensureSafePublishingDirectory,
@@ -18,6 +19,15 @@ import {
   type NativePublishingApproval,
 } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { DurableRecoveryStore, reconcileJob, releaseReconciledHostLock } from '../packages/native-bridge/src/recovery-engine.ts';
+import { DocxPlacementError } from '../packages/native-bridge/src/story-placement-service.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+  type EditorialFlowBlock,
+  type LayoutFrameGeometry,
+  type OverflowExpansionPolicy,
+  type OverflowLayoutResult,
+} from '../packages/story-flow/src/index.ts';
 import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native-inspector/run-native-publishing-engine.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
@@ -1423,6 +1433,449 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
       });
       assert.equal(receipt.ok, true);
     }
+  } finally {
+    if (prevLockPath === undefined) {
+      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    } else {
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    }
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function buildDirectDocxOverflowFixtures(params: {
+  storyId: string;
+  blocks: EditorialFlowBlock[];
+  docxSha256: string;
+  planRevision: number;
+  overset?: boolean;
+}): OverflowLayoutResult {
+  const frame: LayoutFrameGeometry = params.overset
+    ? {
+        frameId: 'tf_tiny_1',
+        pageIndex: 0,
+        pageId: 'p1',
+        spreadId: 's1',
+        widthPt: 60,
+        heightPt: 14,
+        columnCount: 1,
+        columnGutterPt: 12,
+      }
+    : {
+        frameId: 'tf_main_1',
+        pageIndex: 0,
+        pageId: 'p1',
+        spreadId: 's1',
+        widthPt: 460,
+        heightPt: 700,
+        columnCount: 1,
+        columnGutterPt: 12,
+      };
+  const policy: OverflowExpansionPolicy = {
+    allowFrameExpansion: false,
+    allowPageExpansion: false,
+    maxContinuationFrames: 0,
+    maxContinuationPages: 0,
+    targetPageBudget: 1,
+    templatePageGeometry: {
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      frameWidthPt: frame.widthPt,
+      frameHeightPt: frame.heightPt,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+  };
+  return solveOverflowLayout({
+    storyId: params.storyId,
+    blocks: params.blocks,
+    initialFrames: [frame],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy,
+    sourceDocumentSha256: params.docxSha256,
+    planRevision: params.planRevision,
+  });
+}
+
+test('R10-04 direct DOCX overflow contract: rejects overset, mutated, invalid-thread, and binding-mismatched overflowLayout before dispatch', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r10-04-refuse-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const ledger = await buildDocxContentLedger(docxBuf, {
+      articleId: 'art-401',
+      sourceFileId: `file-${docxSha.slice(0, 12)}`,
+    });
+    const flowBlocks: EditorialFlowBlock[] = ledger.blocks
+      .filter((b) => b.kind === 'paragraph')
+      .map((b) => ({
+        sourceBlockId: b.id,
+        orderIndex: b.sourceOrder,
+        role: 'body',
+        text: b.text,
+        styleName: b.styleName ?? 'Normal',
+        headingLevel: null,
+      }));
+
+    const validLayout = buildDirectDocxOverflowFixtures({
+      storyId: '401',
+      blocks: flowBlocks,
+      docxSha256: docxSha,
+      planRevision: 2,
+    });
+    assert.equal(validLayout.status, 'fit');
+    assert.equal(validLayout.hasOverset, false);
+
+    const oversetLayout = buildDirectDocxOverflowFixtures({
+      storyId: '401',
+      blocks: flowBlocks,
+      docxSha256: docxSha,
+      planRevision: 2,
+      overset: true,
+    });
+    assert.equal(oversetLayout.hasOverset, true);
+
+    const wrongStoryLayout = buildDirectDocxOverflowFixtures({
+      storyId: '999',
+      blocks: flowBlocks,
+      docxSha256: docxSha,
+      planRevision: 2,
+    });
+
+    const staleRevisionLayout = buildDirectDocxOverflowFixtures({
+      storyId: '401',
+      blocks: flowBlocks,
+      docxSha256: docxSha,
+      planRevision: 1,
+    });
+
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r10-04-direct',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+
+    const refusalCases: Array<{
+      name: string;
+      overflowLayout: OverflowLayoutResult;
+      expectedOverflowPlanRevision?: number;
+      expectedOverflowFrameAssignmentsHash?: string;
+      expectedReason: RegExp;
+    }> = [
+      {
+        name: 'overset layout',
+        overflowLayout: oversetLayout,
+        expectedReason: /OVERSET_DETECTED/,
+      },
+      {
+        name: 'typography mutation',
+        overflowLayout: {
+          ...validLayout,
+          typographyCheck: { unchanged: false, mutations: ['fontSizePt mutated'] },
+        },
+        expectedReason: /TYPOGRAPHY_MUTATION_FORBIDDEN/,
+      },
+      {
+        name: 'thread invalidation',
+        overflowLayout: {
+          ...validLayout,
+          threadCheck: {
+            ...validLayout.threadCheck,
+            status: 'invalid',
+            diagnostics: ['broken thread chain'],
+          },
+        },
+        expectedReason: /THREAD_CHECK_INVALID/,
+      },
+      {
+        name: 'planRevision mismatch against currentPlanVersion',
+        overflowLayout: staleRevisionLayout,
+        expectedReason: /PLAN_REVISION_MISMATCH/,
+      },
+      {
+        name: 'explicit expectedOverflowPlanRevision mismatch',
+        overflowLayout: validLayout,
+        expectedOverflowPlanRevision: 99,
+        expectedReason: /PLAN_REVISION_MISMATCH/,
+      },
+      {
+        name: 'expectedOverflowFrameAssignmentsHash mismatch',
+        overflowLayout: validLayout,
+        expectedOverflowFrameAssignmentsHash: 'f'.repeat(64),
+        expectedReason: /GEOMETRY_BINDING_MISMATCH/,
+      },
+      {
+        name: 'sourceDocumentSha256 mismatch',
+        overflowLayout: {
+          ...validLayout,
+          binding: { ...validLayout.binding, sourceDocumentSha256: '0'.repeat(64) },
+        },
+        expectedReason: /SOURCE_DOCUMENT_SHA_MISMATCH/,
+      },
+      {
+        name: 'storyId mismatch',
+        overflowLayout: wrongStoryLayout,
+        expectedReason: /STORY_ID_MISMATCH/,
+      },
+    ];
+
+    for (let i = 0; i < refusalCases.length; i += 1) {
+      const tc = refusalCases[i]!;
+      const jobId = `job-r10-refuse-${i}`;
+      const opId = `op-r10-refuse-${i}`;
+      const runId = `r10-refuse-${i}`;
+      const outputDir = publishingOutputDir(tempDir, runId);
+      const claim = makeAdmissionClaim({
+        jobId,
+        operationId: opId,
+        sourceSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint,
+        targetStoryId: '401',
+        expectedVersion: 2,
+        planVersion: 2,
+        outputScope: outputDir,
+      });
+
+      let runnerCalls = 0;
+      let beforeDispatchCalls = 0;
+      const baseHooks = makeTestJobLifecycleHooks();
+      const trackedHooks: NativeJobLifecycleHooks = {
+        ...baseHooks,
+        async onBeforeDispatch(input) {
+          beforeDispatchCalls += 1;
+          return baseHooks.onBeforeDispatch(input);
+        },
+      };
+
+      await assert.rejects(
+        () =>
+          executeNativePublishingPipeline({
+            jobId,
+            docxPath: sourceDocxPath,
+            targetStoryId: '401',
+            semanticContext,
+            expectedVersion: 2,
+            currentPlanVersion: 2,
+            approvedOperationId: opId,
+            overflowLayout: tc.overflowLayout,
+            expectedOverflowPlanRevision: tc.expectedOverflowPlanRevision,
+            expectedOverflowFrameAssignmentsHash: tc.expectedOverflowFrameAssignmentsHash,
+            approval: signApproval({
+              jobId,
+              operationId: opId,
+              sourceDocxSha256: docxSha,
+              documentFingerprint: semanticContext.fingerprint,
+              targetStoryId: '401',
+              expectedVersion: 2,
+              planVersion: 2,
+              outputScope: outputDir,
+            }),
+            admissionClaim: claim,
+            options: {
+              workspaceRoot: tempDir,
+              outputDir,
+              runId,
+              runner: async (input) => {
+                runnerCalls += 1;
+                return host.runDispatch(input);
+              },
+              admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+              jobLifecycleHooks: trackedHooks,
+            },
+          }),
+        (err: unknown) =>
+          err instanceof DocxPlacementError &&
+          err.code === 'OVERFLOW_YERLESIM_REDDEDILDI' &&
+          tc.expectedReason.test(err.message),
+        `expected OVERFLOW_YERLESIM_REDDEDILDI (${tc.expectedReason}) for ${tc.name}`,
+      );
+      assert.equal(beforeDispatchCalls, 0, `${tc.name}: onBeforeDispatch must not run before refusal`);
+      assert.equal(runnerCalls, 0, `${tc.name}: no native runner command may dispatch before refusal`);
+    }
+
+    // Verify overflowLayout is also forwarded into placeDocxIntoNativeStory:
+    // with targetStoryId === 'auto', effectiveStoryId resolves to '401' after fixture creation,
+    // and placeDocxIntoNativeStory refuses wrongStoryLayout ('999') BEFORE place-docx-target-story runs.
+    const autoJobId = 'job-r10-auto-story-mismatch';
+    const autoOpId = 'op-r10-auto-story-mismatch';
+    const autoRunId = 'r10-auto-story-mismatch';
+    const autoOutputDir = publishingOutputDir(tempDir, autoRunId);
+    const autoClaim = makeAdmissionClaim({
+      jobId: autoJobId,
+      operationId: autoOpId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: 'auto',
+      expectedVersion: 2,
+      planVersion: 2,
+      outputScope: autoOutputDir,
+    });
+    const dispatchedOperations: string[] = [];
+    await assert.rejects(
+      () =>
+        executeNativePublishingPipeline({
+          jobId: autoJobId,
+          docxPath: sourceDocxPath,
+          targetStoryId: 'auto',
+          semanticContext,
+          expectedVersion: 2,
+          currentPlanVersion: 2,
+          approvedOperationId: autoOpId,
+          overflowLayout: wrongStoryLayout,
+          approval: signApproval({
+            jobId: autoJobId,
+            operationId: autoOpId,
+            sourceDocxSha256: docxSha,
+            documentFingerprint: semanticContext.fingerprint,
+            targetStoryId: 'auto',
+            expectedVersion: 2,
+            planVersion: 2,
+            outputScope: autoOutputDir,
+          }),
+          admissionClaim: autoClaim,
+          options: {
+            workspaceRoot: tempDir,
+            outputDir: autoOutputDir,
+            runId: autoRunId,
+            runner: async (input) => {
+              dispatchedOperations.push(String(input.params.operation ?? input.stepName));
+              return host.runDispatch(input);
+            },
+            admissionClaimVerifier: makeClaimVerifier(new Set([autoClaim.claimId])),
+            jobLifecycleHooks: makeTestJobLifecycleHooks(),
+          },
+        }),
+      (err: unknown) =>
+        err instanceof DocxPlacementError &&
+        err.code === 'OVERFLOW_YERLESIM_REDDEDILDI' &&
+        /STORY_ID_MISMATCH/.test(err.message),
+    );
+    assert.equal(
+      dispatchedOperations.includes('place-docx-target-story'),
+      false,
+      'place-docx-target-story must never be dispatched when placeDocxIntoNativeStory rejects overflowLayout',
+    );
+  } finally {
+    if (prevLockPath === undefined) {
+      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    } else {
+      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
+    }
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('R10-04 direct DOCX overflow contract: valid bound overflowLayout passes pre-dispatch and completes placement', async () => {
+  const host = createMockExtendScriptHost();
+  const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r10-04-pass-')));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine.lock');
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  const sourceDocxPath = path.join(tempDir, 'article.docx');
+
+  try {
+    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+    await writeFile(sourceDocxPath, docxBuf);
+    const docxSha = sha256Hex(docxBuf);
+    const ledger = await buildDocxContentLedger(docxBuf, {
+      articleId: 'art-401',
+      sourceFileId: `file-${docxSha.slice(0, 12)}`,
+    });
+    const flowBlocks: EditorialFlowBlock[] = ledger.blocks
+      .filter((b) => b.kind === 'paragraph')
+      .map((b) => ({
+        sourceBlockId: b.id,
+        orderIndex: b.sourceOrder,
+        role: 'body',
+        text: b.text,
+        styleName: b.styleName ?? 'Normal',
+        headingLevel: null,
+      }));
+
+    const validLayout = buildDirectDocxOverflowFixtures({
+      storyId: '401',
+      blocks: flowBlocks,
+      docxSha256: docxSha,
+      planRevision: 2,
+    });
+    assert.equal(validLayout.status, 'fit');
+    assert.equal(validLayout.hasOverset, false);
+
+    const jobId = 'job-r10-pass-1';
+    const opId = 'op-r10-pass-1';
+    const runId = 'r10-pass-1';
+    const outputDir = publishingOutputDir(tempDir, runId);
+    const semanticContext: SemanticDocumentContext = {
+      fingerprint: 'fp-r10-04-pass',
+      activeStoryIds: new Set(['401']),
+      orphanStoryIds: new Set(['uc29']),
+      knownFrameIds: new Set(['501']),
+      knownArchetypeIds: new Set(),
+      approvedOperationIds: new Set(),
+    };
+    const claim = makeAdmissionClaim({
+      jobId,
+      operationId: opId,
+      sourceSha256: docxSha,
+      documentFingerprint: semanticContext.fingerprint,
+      targetStoryId: '401',
+      expectedVersion: 2,
+      planVersion: 2,
+      outputScope: outputDir,
+    });
+
+    const receipt = await executeNativePublishingPipeline({
+      jobId,
+      docxPath: sourceDocxPath,
+      targetStoryId: '401',
+      semanticContext,
+      expectedVersion: 2,
+      currentPlanVersion: 2,
+      approvedOperationId: opId,
+      overflowLayout: validLayout,
+      expectedOverflowPlanRevision: 2,
+      expectedOverflowFrameAssignmentsHash: validLayout.binding.frameAssignmentsHash,
+      approval: signApproval({
+        jobId,
+        operationId: opId,
+        sourceDocxSha256: docxSha,
+        documentFingerprint: semanticContext.fingerprint,
+        targetStoryId: '401',
+        expectedVersion: 2,
+        planVersion: 2,
+        outputScope: outputDir,
+      }),
+      admissionClaim: claim,
+      options: {
+        workspaceRoot: tempDir,
+        outputDir,
+        runId,
+        runner: host.runDispatch,
+        admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
+        jobLifecycleHooks: makeTestJobLifecycleHooks(),
+      },
+    });
+
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.placement?.targetStoryId, '401');
+    assert.equal(receipt.placement?.textMatchVerified, true);
+    assert.ok((receipt.placement?.placedBlockCount ?? 0) > 0);
   } finally {
     if (prevLockPath === undefined) {
       delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;

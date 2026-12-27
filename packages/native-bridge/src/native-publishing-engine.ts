@@ -88,6 +88,7 @@ import { createFirstDocumentSpawnFence } from './native-dispatch-fence.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
+  validateOverflowLayoutBeforePlacement,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
 
@@ -245,6 +246,8 @@ export interface NativePublishingRequest {
   readonly templateInddPath?: string;
   readonly composedIdmlPath?: string;
   readonly overflowLayout?: OverflowLayoutResult;
+  readonly expectedOverflowPlanRevision?: number;
+  readonly expectedOverflowFrameAssignmentsHash?: string;
   readonly expectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
   readonly expectedFontFamilies?: readonly string[];
   readonly approvedOperationId?: string;
@@ -1371,6 +1374,60 @@ async function executeNativePublishingPipelineInternal(
       fingerprint,
       effectiveContext: preDispatchContext,
     });
+  } else if (request.overflowLayout !== undefined) {
+    // R10-04: Enforce fail-closed overflow validation in direct DOCX mode BEFORE
+    // directory creation, host lock acquisition, onBeforeDispatch, or fixture creation.
+    const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
+      articleId: `art-${request.targetStoryId}`,
+      sourceFileId: `file-${docxStat.sha256.slice(0, 12)}`,
+    });
+    const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
+    if (
+      unsupportedBlocks.length > 0 ||
+      contentLedger.accounting.unsupportedBlocks > 0 ||
+      contentLedger.accounting.unsupportedConstructCount > 0 ||
+      contentLedger.unsupportedConstructs.length > 0
+    ) {
+      throw new DocxPlacementError(
+        'DESTEKLENMEYEN_ICERIK',
+        'DOCX contains unsupported block(s) or constructs. Cannot place silently without content loss.',
+      );
+    }
+    const paragraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
+    if (paragraphBlocks.length === 0) {
+      throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+    }
+    if (paragraphBlocks.length !== contentLedger.blocks.length) {
+      throw new DocxPlacementError(
+        'ICERIK_KAYBI',
+        `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${paragraphBlocks.length} could be placed. Silent loss is forbidden.`,
+      );
+    }
+    const expectedSourceTextHash = computeOverflowSourceTextHash(
+      paragraphBlocks.map((b) => ({
+        sourceBlockId: b.id,
+        orderIndex: b.sourceOrder,
+        text: b.text,
+      })),
+    );
+    const expectedOverflowPlanRevision = request.expectedOverflowPlanRevision ?? request.currentPlanVersion;
+    const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
+      ...(request.targetStoryId !== 'auto' ? { expectedStoryId: request.targetStoryId } : {}),
+      expectedBlockCount: paragraphBlocks.length,
+      expectedSourceDocumentSha256: docxStat.sha256,
+      expectedSourceTextHash,
+      expectedPlanRevision: expectedOverflowPlanRevision,
+      ...(request.expectedOverflowFrameAssignmentsHash !== undefined
+        ? { expectedFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash }
+        : {}),
+      requireZeroOverset: true,
+    });
+    if (!preflight.ok) {
+      throw new DocxPlacementError(
+        'OVERFLOW_YERLESIM_REDDEDILDI',
+        `Pre-flight overflow layout validation refused placement: ${preflight.reasons.join(' | ')}`,
+      );
+    }
   }
 
   const runDir = await ensureSafePublishingDirectory(
@@ -1878,6 +1935,15 @@ async function executeNativePublishingPipelineInternal(
             currentPlanVersion: request.currentPlanVersion,
             expectedDocumentFingerprint: request.expectedDocumentFingerprint,
             operationId: request.approvedOperationId,
+            ...(request.overflowLayout !== undefined
+              ? {
+                  overflowLayout: request.overflowLayout,
+                  expectedOverflowPlanRevision: request.expectedOverflowPlanRevision ?? request.currentPlanVersion,
+                  ...(request.expectedOverflowFrameAssignmentsHash !== undefined
+                    ? { expectedOverflowFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash }
+                    : {}),
+                }
+              : {}),
             runner,
             timeoutMs: request.options?.timeoutMs,
           });
