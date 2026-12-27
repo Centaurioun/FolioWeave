@@ -4,8 +4,18 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
-import { composeIdmlStories, composeIdmlStory, extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/index.ts';
-import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import {
+  composeIdmlStories,
+  composeIdmlStoriesWithSessions,
+  composeIdmlStory,
+  composeMultiFrameIdmlPackage,
+  extractStoryParagraphsFromXml,
+} from '../packages/idml-core/src/composer/index.ts';
+import {
+  canonicalizeIdmlStyleId,
+  inspectIdmlArchiveSession,
+  inspectIdmlBuffer,
+} from '../packages/idml-core/src/index.ts';
 
 test('composes a single active simple Story and labels structural-only proof', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -252,7 +262,7 @@ test('inspectIdmlBuffer preserves interleaved Content/Br order, direct Paragraph
   assert.equal(story.paragraphCount, 3);
 });
 
-test('composeIdmlStory does not double-escape pre-escaped style IDs from Resources/Styles.xml', async () => {
+test('composeIdmlStory decodes style IDs on ingest and accepts both canonical and legacy pre-escaped IDs without double-escaping', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
   const zip = await JSZip.loadAsync(source);
   const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
@@ -260,7 +270,7 @@ test('composeIdmlStory does not double-escape pre-escaped style IDs from Resourc
     'Resources/Styles.xml',
     stylesXml.replace(
       '</RootParagraphStyleGroup>',
-      '    <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Q&amp;A" PointSize="11"/>\n  </RootParagraphStyleGroup>',
+      '    <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Q&amp;A" PointSize="11"><Properties><BasedOn type="string">ParagraphStyle/Kültür &amp; Sanat</BasedOn></Properties></ParagraphStyle>\n    <ParagraphStyle Self="ParagraphStyle/Kültür &amp; Sanat" Name="Kültür &amp; Sanat" PointSize="11"/>\n  </RootParagraphStyleGroup>',
     ).replace(
       '</RootCharacterStyleGroup>',
       '    <CharacterStyle Self="CharacterStyle/R&amp;D" Name="R&amp;D"/>\n  </RootCharacterStyleGroup>',
@@ -268,32 +278,151 @@ test('composeIdmlStory does not double-escape pre-escaped style IDs from Resourc
   );
   const modifiedSource = await zip.generateAsync({ type: 'nodebuffer' });
 
-  const inspected = await inspectIdmlBuffer(modifiedSource, {
+  const session = await inspectIdmlArchiveSession(modifiedSource, {
     fileId: 'qa-style-source',
     fileName: 'qa-style-source.idml',
   });
-  const qaStyle = inspected.styles.find((s) => s.styleId === 'ParagraphStyle/Q&amp;A');
-  const rdStyle = inspected.styles.find((s) => s.styleId === 'CharacterStyle/R&amp;D');
-  assert.ok(qaStyle, 'Resources/Styles.xml exposes pre-escaped ParagraphStyle/Q&amp;A');
-  assert.ok(rdStyle, 'Resources/Styles.xml exposes pre-escaped CharacterStyle/R&amp;D');
+  const qaStyle = session.report.styles.find((s) => s.styleId === 'ParagraphStyle/Q&A');
+  const rdStyle = session.report.styles.find((s) => s.styleId === 'CharacterStyle/R&D');
+  assert.ok(qaStyle, 'Resources/Styles.xml decodes @_Self to canonical ParagraphStyle/Q&A');
+  assert.equal(qaStyle.name, 'Q&A');
+  assert.equal(qaStyle.basedOn, 'ParagraphStyle/Kültür & Sanat');
+  assert.ok(rdStyle, 'Resources/Styles.xml decodes @_Self to canonical CharacterStyle/R&D');
+  assert.equal(rdStyle.name, 'R&D');
+  assert.equal(session.paragraphStyleIds.has('ParagraphStyle/Q&A'), true);
+  assert.equal(session.paragraphStyleIds.has('ParagraphStyle/Q&amp;A'), false);
+  assert.equal(session.characterStyleIds.has('CharacterStyle/R&D'), true);
 
-  const composed = await composeIdmlStory({
-    source: modifiedSource,
-    storyId: 'u201',
-    paragraphs: [
+  for (const [paragraphStyleId, characterStyleId] of [
+    [qaStyle.styleId, rdStyle.styleId],
+    ['ParagraphStyle/Q&amp;A', 'CharacterStyle/R&amp;D'],
+  ] as const) {
+    const composed = await composeIdmlStory({
+      source: modifiedSource,
+      storyId: 'u201',
+      paragraphs: [
+        {
+          text: 'Soru & Cevap',
+          paragraphStyleId,
+          characterStyleId,
+        },
+      ],
+    });
+
+    const outZip = await JSZip.loadAsync(composed.buffer);
+    const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+    assert.ok(storyXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+    assert.ok(storyXml.includes('AppliedCharacterStyle="CharacterStyle/R&amp;D"'));
+    assert.equal(storyXml.includes('&amp;amp;'), false);
+  }
+});
+
+test('canonicalizeIdmlStyleId, inspection, default composition, and multi-frame composition handle &, <, >, ", \', Turkish UTF-8, and literal entity-like style names', async () => {
+  assert.equal(canonicalizeIdmlStyleId('ParagraphStyle/Kültür &amp; Sanat'), 'ParagraphStyle/Kültür & Sanat');
+  assert.equal(canonicalizeIdmlStyleId('ParagraphStyle/A &lt; B &gt; &quot;C&quot; &apos;D&apos;'), 'ParagraphStyle/A < B > "C" \'D\'');
+  assert.equal(canonicalizeIdmlStyleId('ParagraphStyle/&#x130;stanbul &#38; &#x131;zmir'), 'ParagraphStyle/İstanbul & ızmir');
+  assert.equal(canonicalizeIdmlStyleId('ParagraphStyle/A & B &lt; C'), 'ParagraphStyle/A & B &lt; C');
+
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(source);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        [
+          '    <ParagraphStyle Self="ParagraphStyle/Kültür &amp; Sanat" Name="Kültür &amp; Sanat" PointSize="11"/>',
+          '    <ParagraphStyle Self="ParagraphStyle/All &amp; &lt; &gt; &quot; &apos;" Name="All &amp; &lt; &gt; &quot; &apos;" PointSize="11"/>',
+          '    <ParagraphStyle Self="ParagraphStyle/Literal &amp;amp; Name" Name="Literal &amp;amp; Name" PointSize="11"/>',
+          '  </RootParagraphStyleGroup>',
+        ].join('\n'),
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        [
+          '    <CharacterStyle Self="CharacterStyle/Note &amp; Ref" Name="Note &amp; Ref"/>',
+          '    <CharacterStyle Self="CharacterStyle/Tag &lt;&quot;&apos;&gt; &amp; Co" Name="Tag &lt;&quot;&apos;&gt; &amp; Co"/>',
+          '  </RootCharacterStyleGroup>',
+        ].join('\n'),
+      ),
+  );
+  const entitySource = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const session = await inspectIdmlArchiveSession(entitySource, {
+    fileId: 'entity-styles-source',
+    fileName: 'entity-styles-source.idml',
+  });
+  const pTur = 'ParagraphStyle/Kültür & Sanat';
+  const pAll = 'ParagraphStyle/All & < > " \'';
+  const pLit = 'ParagraphStyle/Literal &amp; Name';
+  const cNote = 'CharacterStyle/Note & Ref';
+  const cAll = 'CharacterStyle/Tag <"\'> & Co';
+
+  assert.equal(session.paragraphStyleIds.has(pTur), true);
+  assert.equal(session.paragraphStyleIds.has(pAll), true);
+  assert.equal(session.paragraphStyleIds.has(pLit), true);
+  assert.equal(session.characterStyleIds.has(cNote), true);
+  assert.equal(session.characterStyleIds.has(cAll), true);
+
+  const composed = await composeIdmlStoriesWithSessions({
+    source: entitySource,
+    sourceSession: session,
+    replacements: [
       {
-        text: 'Soru & Cevap',
-        paragraphStyleId: qaStyle.styleId,
-        characterStyleId: rdStyle.styleId,
+        storyId: 'u201',
+        paragraphs: [
+          {
+            text: 'Kültür & Sanat',
+            paragraphStyleId: pTur,
+            characterRuns: [
+              { text: 'Kültür ', characterStyleId: cNote },
+              { text: '& Sanat', characterStyleId: cAll },
+            ],
+          },
+          { text: 'Entity chars', paragraphStyleId: pAll, characterStyleId: cAll },
+          { text: 'Literal entity name', paragraphStyleId: pLit },
+        ],
       },
     ],
   });
 
-  const outZip = await JSZip.loadAsync(composed.buffer);
-  const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
-  assert.ok(storyXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
-  assert.ok(storyXml.includes('AppliedCharacterStyle="CharacterStyle/R&amp;D"'));
-  assert.equal(storyXml.includes('&amp;amp;'), false);
+  const outStoryXml = composed.outputSession.entries.get('Stories/Story_u201.xml')!.buffer.toString('utf8');
+  assert.ok(outStoryXml.includes('AppliedParagraphStyle="ParagraphStyle/Kültür &amp; Sanat"'));
+  assert.ok(outStoryXml.includes('AppliedParagraphStyle="ParagraphStyle/All &amp; &lt; &gt; &quot; &apos;"'));
+  assert.ok(outStoryXml.includes('AppliedParagraphStyle="ParagraphStyle/Literal &amp;amp; Name"'));
+  assert.ok(outStoryXml.includes('AppliedCharacterStyle="CharacterStyle/Note &amp; Ref"'));
+  assert.ok(outStoryXml.includes('AppliedCharacterStyle="CharacterStyle/Tag &lt;&quot;&apos;&gt; &amp; Co"'));
+
+  const reinspectedStory = composed.outputSession.storiesById.get('u201')![0]!;
+  assert.ok(reinspectedStory.appliedParagraphStyles.includes(pTur));
+  assert.ok(reinspectedStory.appliedParagraphStyles.includes(pAll));
+  assert.ok(reinspectedStory.appliedParagraphStyles.includes(pLit));
+  assert.ok(reinspectedStory.appliedCharacterStyles.includes(cNote));
+  assert.ok(reinspectedStory.appliedCharacterStyles.includes(cAll));
+
+  // Multi-frame composition accepts both canonical decoded and legacy XML-encoded style IDs
+  const multiFrame = await composeMultiFrameIdmlPackage({
+    source: entitySource,
+    storyId: 'u201',
+    paragraphs: [
+      {
+        text: 'Multi-frame canonical',
+        paragraphStyleId: pAll,
+        characterStyleId: cAll,
+      },
+      {
+        text: 'Multi-frame legacy',
+        paragraphStyleId: 'ParagraphStyle/Kültür &amp; Sanat',
+        characterStyleId: 'CharacterStyle/Note &amp; Ref',
+      },
+    ],
+    frames: [{ frameId: 'tf_headline_12', spreadId: 'u101', pageId: 'p12' }],
+  });
+  assert.equal(multiFrame.extractedParagraphs[0]?.paragraphStyleId, pAll);
+  assert.equal(multiFrame.extractedParagraphs[0]?.characterStyleId, cAll);
+  assert.equal(multiFrame.extractedParagraphs[1]?.paragraphStyleId, pTur);
+  assert.equal(multiFrame.extractedParagraphs[1]?.characterStyleId, cNote);
 });
 
 test('DOCX entities round-trip through composeIdmlStories without &amp;amp; double-escaping', async () => {

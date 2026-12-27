@@ -23,7 +23,10 @@ import {
   type Point2D,
   type TransformResolution,
 } from './geometry.ts';
-import { analyzeStoryXml } from './composer/index.ts';
+import {
+  analyzeStoryXml,
+  decodeXmlEntities,
+} from './composer/index.ts';
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 
@@ -78,7 +81,12 @@ export interface ValidatedArchiveSession {
 
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
 export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
-export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
+export {
+  STORY_METADATA_LOCAL_TAGS,
+  canonicalizeIdmlStyleId,
+  decodeXmlEntities,
+  resolveCanonicalIdmlStyleId,
+} from './composer/index.ts';
 
 const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
 const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
@@ -1397,7 +1405,8 @@ export async function inspectIdmlArchiveSession(
         if (!groupNode) return;
         const direct = toArray(groupNode[tagName]);
         for (const s of direct) {
-          const styleId = String(s['@_Self'] || '');
+          const rawStyleId = String(s['@_Self'] || '');
+          const styleId = rawStyleId ? decodeXmlEntities(rawStyleId) : '';
           if (!styleId) continue;
           const fontProp = s.Properties?.AppliedFont;
           const fontFamily =
@@ -1415,16 +1424,19 @@ export async function inspectIdmlArchiveSession(
               ? String(leadingProp['#text'])
               : null;
           const basedOnProp = s.Properties?.BasedOn;
-          const basedOn =
+          const basedOnRaw =
             typeof basedOnProp === 'string'
               ? basedOnProp
               : basedOnProp?.['#text']
               ? String(basedOnProp['#text'])
               : null;
+          const basedOn = basedOnRaw !== null ? decodeXmlEntities(basedOnRaw) : null;
+          const rawName = s['@_Name'] !== undefined && s['@_Name'] !== null ? String(s['@_Name']) : '';
+          const name = rawName ? decodeXmlEntities(rawName) : styleId;
 
           styles.push({
             styleId,
-            name: String(s['@_Name'] || styleId),
+            name,
             kind,
             basedOn,
             fontFamily,

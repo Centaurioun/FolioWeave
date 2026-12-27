@@ -312,3 +312,78 @@ test('QC continues rejecting unsupported rich-object children on metadata-bearin
     );
   }
 });
+
+test('QC passes for paragraph and character style IDs containing &, <, >, ", \', and Turkish UTF-8 (canonical and legacy expected IDs)', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        [
+          '    <ParagraphStyle Self="ParagraphStyle/Kültür &amp; Sanat" Name="Kültür &amp; Sanat" PointSize="11"/>',
+          '    <ParagraphStyle Self="ParagraphStyle/A &lt; B &gt; &quot;C&quot; &apos;D&apos;" Name="A &lt; B &gt; &quot;C&quot; &apos;D&apos;" PointSize="11"/>',
+          '  </RootParagraphStyleGroup>',
+        ].join('\n'),
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        [
+          '    <CharacterStyle Self="CharacterStyle/Note &amp; Ref" Name="Note &amp; Ref"/>',
+          '    <CharacterStyle Self="CharacterStyle/Mark &lt;&quot;&apos;&gt; &amp; 1" Name="Mark &lt;&quot;&apos;&gt; &amp; 1"/>',
+          '  </RootCharacterStyleGroup>',
+        ].join('\n'),
+      ),
+  );
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const canonicalParagraphs = [
+    {
+      text: 'Kültür & Sanat dosya başlığı',
+      paragraphStyleId: 'ParagraphStyle/Kültür & Sanat',
+      characterRuns: [
+        { text: 'Kültür & Sanat ', characterStyleId: 'CharacterStyle/Note & Ref' },
+        { text: 'dosya başlığı', characterStyleId: 'CharacterStyle/Mark <"\'> & 1' },
+      ],
+    },
+    {
+      text: 'Özel karakter stilleri',
+      paragraphStyleId: 'ParagraphStyle/A < B > "C" \'D\'',
+      characterStyleId: 'CharacterStyle/Mark <"\'> & 1',
+    },
+  ];
+
+  const composed = await composeIdmlStories({
+    source,
+    replacements: [{ storyId: 'u201', paragraphs: canonicalParagraphs }],
+  });
+
+  const qcCanonical = await validateIssueCompositionOutput(source, composed.buffer, [
+    { storyId: 'u201', paragraphs: canonicalParagraphs },
+  ]);
+  assert.equal(qcCanonical.status, 'passed');
+  assert.deepEqual(qcCanonical.verifiedStories, ['u201']);
+
+  // Backwards compatibility: callers passing legacy XML-encoded expected style IDs also pass QC
+  const legacyParagraphs = [
+    {
+      text: 'Kültür & Sanat dosya başlığı',
+      paragraphStyleId: 'ParagraphStyle/Kültür &amp; Sanat',
+      characterRuns: [
+        { text: 'Kültür & Sanat ', characterStyleId: 'CharacterStyle/Note &amp; Ref' },
+        { text: 'dosya başlığı', characterStyleId: 'CharacterStyle/Mark &lt;&quot;&apos;&gt; &amp; 1' },
+      ],
+    },
+    {
+      text: 'Özel karakter stilleri',
+      paragraphStyleId: 'ParagraphStyle/A &lt; B &gt; &quot;C&quot; &apos;D&apos;',
+      characterStyleId: 'CharacterStyle/Mark &lt;&quot;&apos;&gt; &amp; 1',
+    },
+  ];
+  const qcLegacy = await validateIssueCompositionOutput(source, composed.buffer, [
+    { storyId: 'u201', paragraphs: legacyParagraphs },
+  ]);
+  assert.equal(qcLegacy.status, 'passed');
+});

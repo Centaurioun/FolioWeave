@@ -103,14 +103,29 @@ export function decodeXmlEntities(value: string): string {
 
 const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
 
-function normalizeStyleIdForXmlAttribute(styleId: string): string {
-  // If the caller already decoded the style ID and it contains raw unescaped XML
-  // characters (`<`, `"`, or a bare `&`), escape directly without decoding
-  // entity-like substrings so literal `&amp;` / `&lt;` sequences are not corrupted.
+export function canonicalizeIdmlStyleId(styleId: string): string {
+  // If the style ID already contains raw unescaped XML attribute characters
+  // (`<`, `"`, or a bare `&`), return it as-is so literal entity-like
+  // substrings (for example `A & B &lt; C` or `<Tag>&amp;1`) are not corrupted.
   if (RAW_UNESCAPED_XML_ATTR_CHAR.test(styleId)) {
-    return escapeXml(styleId);
+    return styleId;
   }
-  return escapeXml(decodeXmlEntities(styleId));
+  return decodeXmlEntities(styleId);
+}
+
+export function resolveCanonicalIdmlStyleId(
+  styleId: string,
+  knownStyleIds: ReadonlySet<string>,
+): string | null {
+  if (knownStyleIds.has(styleId)) {
+    return styleId;
+  }
+  const canonical = canonicalizeIdmlStyleId(styleId);
+  return knownStyleIds.has(canonical) ? canonical : null;
+}
+
+function normalizeStyleIdForXmlAttribute(styleId: string): string {
+  return escapeXml(canonicalizeIdmlStyleId(styleId));
 }
 
 function toIdmlText(value: string): string {
@@ -468,7 +483,11 @@ function locateSingleStoryNode(ast: OrderedXmlNode[]): { storyNode: OrderedXmlNo
   throw new Error('Target Story XML boundaries are ambiguous.');
 }
 
-export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagraph[]): string {
+export function rewriteStoryXml(
+  sourceXml: string,
+  paragraphs: ComposeIdmlParagraph[],
+  options?: { canonicalStyleIds?: boolean },
+): string {
   assertXmlSafeNoEntities(sourceXml, 'Story.xml');
   const validation = XMLValidator.validate(sourceXml, { allowBooleanAttributes: false });
   if (validation !== true) {
@@ -516,6 +535,8 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     throw new Error('Target Story contains no supported paragraph runs.');
   }
 
+  const serializeStyleId = options?.canonicalStyleIds ? escapeXml : normalizeStyleIdForXmlAttribute;
+
   const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph, index) => {
     const runs = paragraph.characterRuns?.length
       ? paragraph.characterRuns
@@ -523,7 +544,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     const charNodes: OrderedXmlNode[] = runs.map((run) => {
       const charAttrs: Record<string, string> = {};
       const styleId = run.characterStyleId ?? paragraph.characterStyleId;
-      if (styleId) charAttrs['@_AppliedCharacterStyle'] = normalizeStyleIdForXmlAttribute(styleId);
+      if (styleId) charAttrs['@_AppliedCharacterStyle'] = serializeStyleId(styleId);
       return {
         CharacterStyleRange: [{ Content: [{ '#text': escapeXml(toIdmlText(run.text)) }] }],
         ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
@@ -537,7 +558,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     return {
       ParagraphStyleRange: charNodes,
       ':@': {
-        '@_AppliedParagraphStyle': normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId),
+        '@_AppliedParagraphStyle': serializeStyleId(paragraph.paragraphStyleId),
       },
     };
   });
@@ -590,19 +611,36 @@ export async function composeIdmlStoriesWithSessions(
       throw new Error(`Target Story is not an active editable document Story (${target.storyId}/${target.storyContext}/${target.editSafety}).`);
     }
     const paragraphs = normalizeParagraphs({ paragraphs: replacement.paragraphs, paragraphStyleId: replacement.paragraphStyleId, characterStyleId: replacement.characterStyleId });
-    for (const paragraph of paragraphs) {
-      if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
-      if (paragraph.characterStyleId && !sourceSession.characterStyleIds.has(paragraph.characterStyleId)) throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
-      for (const run of paragraph.characterRuns ?? []) {
-        if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
+    const resolvedParagraphs: ComposeIdmlParagraph[] = paragraphs.map((paragraph) => {
+      const canonicalParagraphStyleId = resolveCanonicalIdmlStyleId(paragraph.paragraphStyleId, sourceSession.paragraphStyleIds);
+      if (canonicalParagraphStyleId === null) {
+        throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
+      }
+      const canonicalCharacterStyleId = paragraph.characterStyleId !== undefined
+        ? resolveCanonicalIdmlStyleId(paragraph.characterStyleId, sourceSession.characterStyleIds)
+        : undefined;
+      if (canonicalCharacterStyleId === null) {
+        throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+      }
+      const resolvedRuns = paragraph.characterRuns?.map((run) => {
+        if (run.characterStyleId === undefined) return run;
+        const canonicalRunStyleId = resolveCanonicalIdmlStyleId(run.characterStyleId, sourceSession.characterStyleIds);
+        if (canonicalRunStyleId === null) {
           throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
         }
-      }
-    }
+        return { ...run, characterStyleId: canonicalRunStyleId };
+      });
+      return {
+        ...paragraph,
+        paragraphStyleId: canonicalParagraphStyleId,
+        ...(canonicalCharacterStyleId !== undefined ? { characterStyleId: canonicalCharacterStyleId } : {}),
+        ...(resolvedRuns !== undefined ? { characterRuns: resolvedRuns } : {}),
+      };
+    });
     const entry = sourceEntries.get(target.filePath);
     if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
     if (targetXml.has(target.filePath)) throw new Error(`Multiple target identities resolve to one Story entry: ${target.filePath}`);
-    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entry.buffer.toString('utf8'), paragraphs), 'utf8'));
+    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(entry.buffer.toString('utf8'), resolvedParagraphs, { canonicalStyleIds: true }), 'utf8'));
   }
 
   const zip = new JSZip();
@@ -845,7 +883,7 @@ export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): Ord
   const walkCharacterStyleRange = (node: OrderedXmlNode, tagName: string): void => {
     const attrs = node[':@'];
     if (attrs?.['@_AppliedCharacterStyle']) {
-      appliedCStyles.add(String(attrs['@_AppliedCharacterStyle']));
+      appliedCStyles.add(decodeXmlEntities(String(attrs['@_AppliedCharacterStyle'])));
     }
     for (const child of getOrderedChildren(node, tagName)) {
       if (isTriviaNode(child)) continue;
@@ -875,7 +913,7 @@ export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): Ord
     paragraphRangeCount++;
     const attrs = node[':@'];
     if (attrs?.['@_AppliedParagraphStyle']) {
-      appliedPStyles.add(String(attrs['@_AppliedParagraphStyle']));
+      appliedPStyles.add(decodeXmlEntities(String(attrs['@_AppliedParagraphStyle'])));
     }
     for (const child of getOrderedChildren(node, tagName)) {
       if (isTriviaNode(child)) continue;

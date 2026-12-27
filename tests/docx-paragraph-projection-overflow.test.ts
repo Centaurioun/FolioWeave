@@ -1044,3 +1044,122 @@ test('composeOverflowSafeV1 preserves #153 Story metadata children and rejects S
     /QC_STORY_METADATA_CHANGED:u201/,
   );
 });
+
+test('composeOverflowSafeV1 passes text accounting, run fidelity, and structural QC with XML-entity-bearing paragraph and character style IDs', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  const stylesXml = await sourceZip.file('Resources/Styles.xml')!.async('string');
+  sourceZip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        [
+          '    <ParagraphStyle Self="ParagraphStyle/Kültür &amp; Sanat" Name="Kültür &amp; Sanat" PointSize="16"/>',
+          '    <ParagraphStyle Self="ParagraphStyle/Q&amp;A &lt;&quot;&apos;&gt;" Name="Q&amp;A &lt;&quot;&apos;&gt;" PointSize="11"/>',
+          '  </RootParagraphStyleGroup>',
+        ].join('\n'),
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        [
+          '    <CharacterStyle Self="CharacterStyle/Note &amp; Ref" Name="Note &amp; Ref"/>',
+          '    <CharacterStyle Self="CharacterStyle/Bold &lt;&quot;&apos;&gt; &amp; Em" Name="Bold &lt;&quot;&apos;&gt; &amp; Em"/>',
+          '  </RootCharacterStyleGroup>',
+        ].join('\n'),
+      ),
+  );
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Kültür & Sanat Dosyası', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:rStyle w:val="NoteRef"/></w:rPr><w:t xml:space="preserve">Soru ve </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">cevap</w:t></w:r><w:r><w:t xml:space="preserve"> metni.</w:t></w:r></w:p>',
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-entity-style-overflow',
+    sourceFileId: 'file-docx-entity-style-overflow',
+    fileName: 'entity-style-overflow.docx',
+  });
+  const compiled = await compileDocxFidelity(docxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+
+  for (const variant of [
+    {
+      label: 'canonical',
+      headlineStyle: 'ParagraphStyle/Kültür & Sanat',
+      bodyStyle: 'ParagraphStyle/Q&A <"\'>',
+      baseCharStyle: 'CharacterStyle/Note & Ref',
+      boldCharStyle: 'CharacterStyle/Bold <"\'> & Em',
+    },
+    {
+      label: 'legacy-encoded',
+      headlineStyle: 'ParagraphStyle/Kültür &amp; Sanat',
+      bodyStyle: 'ParagraphStyle/Q&amp;A &lt;&quot;&apos;&gt;',
+      baseCharStyle: 'CharacterStyle/Note &amp; Ref',
+      boldCharStyle: 'CharacterStyle/Bold &lt;&quot;&apos;&gt; &amp; Em',
+    },
+  ] as const) {
+    const unsigned = {
+      schemaVersion: SCHEMA_VERSION,
+      projectId: 'proj-entity-overflow-test',
+      idmlSourceFileId: 'file-idml-entity-base',
+      idmlSourceSha256: sha256(sourceIdmlBytes),
+      planId: 'plan-entity-overflow-test',
+      planVersion: 1,
+      mode: 'single' as const,
+      producer: 'overflow-safe-v1' as const,
+      profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+      articles: [
+        {
+          articleId: article.articleId,
+          docxFileId: article.sourceFileId,
+          docxSha256: article.sourceSha256,
+          targetStoryId: 'u201',
+          lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+          roleStyleMappings: roles.map((role) => ({
+            role,
+            paragraphStyleId: role === 'headline' || role === 'heading' ? variant.headlineStyle : variant.bodyStyle,
+            characterStyleId: variant.baseCharStyle,
+          })),
+          emphasisStyleMappings: {
+            bold: variant.boldCharStyle,
+            characterStyles: {
+              NoteRef: variant.baseCharStyle,
+            },
+          },
+          blocks: article.segments.map((segment, orderIndex) => ({
+            sourceBlockId: segment.sourceBlockId,
+            orderIndex,
+            role: segment.role,
+            preservationStatus: segment.preservationStatus,
+          })),
+        },
+      ],
+      idempotencyKey: `entity-overflow-${variant.label}`,
+    };
+    const request: IssueCompositionRequest = {
+      ...unsigned,
+      proposalDigest: await digestIssueCompositionProposal(unsigned),
+    };
+
+    const result = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes: docxBytes,
+    });
+    assert.equal(result.structuralValidationReport.status, 'passed');
+
+    const outZip = await JSZip.loadAsync(result.buffer);
+    const outStoryXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+    assert.ok(outStoryXml.includes('AppliedParagraphStyle="ParagraphStyle/Kültür &amp; Sanat"'));
+    assert.ok(outStoryXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A &lt;&quot;&apos;&gt;"'));
+    assert.ok(outStoryXml.includes('AppliedCharacterStyle="CharacterStyle/Note &amp; Ref"'));
+    assert.ok(outStoryXml.includes('AppliedCharacterStyle="CharacterStyle/Bold &lt;&quot;&apos;&gt; &amp; Em"'));
+    assert.equal(outStoryXml.includes('&amp;amp;'), false);
+  }
+});

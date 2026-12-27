@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { XMLParser } from 'fast-xml-parser';
 import {
+  canonicalizeIdmlStyleId,
   inspectIdmlArchiveSession,
+  resolveCanonicalIdmlStyleId,
   STORY_METADATA_LOCAL_TAGS,
   type ValidatedArchiveSession,
 } from '../../packages/idml-core/src/index.ts';
@@ -233,10 +235,13 @@ export async function validateIssueCompositionOutput(
     }
     for (let i = 0; i < ranges.length; i++) {
       assertSupportedChildren(ranges[i], ['CharacterStyleRange'], expected.storyId, false, ['AppliedParagraphStyle']);
-      if (attr(ranges[i], 'AppliedParagraphStyle') !== expected.paragraphs[i].paragraphStyleId) {
+      const expectedParagraphStyleId =
+        resolveCanonicalIdmlStyleId(expected.paragraphs[i].paragraphStyleId, outputSession.paragraphStyleIds) ??
+        canonicalizeIdmlStyleId(expected.paragraphs[i].paragraphStyleId);
+      if (attr(ranges[i], 'AppliedParagraphStyle') !== expectedParagraphStyleId) {
         throw new Error(`QC_STYLE_MISMATCH:${expected.storyId}:${i}`);
       }
-      const paragraphStyleExists = outputSession.paragraphStyleIds.has(expected.paragraphs[i].paragraphStyleId);
+      const paragraphStyleExists = outputSession.paragraphStyleIds.has(expectedParagraphStyleId);
       if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
       const characterRanges = list(ranges[i].CharacterStyleRange);
       for (const range of characterRanges) {
@@ -246,9 +251,14 @@ export async function validateIssueCompositionOutput(
       const text = characterRanges.map((range: any) => list(range.Content).map(decodeContents).join('')).join('');
       const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
       if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
+      const resolveExpectedCharacterStyleId = (styleId: string | undefined): string | undefined =>
+        styleId === undefined
+          ? undefined
+          : (resolveCanonicalIdmlStyleId(styleId, outputSession.characterStyleIds) ?? canonicalizeIdmlStyleId(styleId));
+      const expectedCharacterStyleId = resolveExpectedCharacterStyleId(expected.paragraphs[i].characterStyleId);
       const expectedRuns = expected.paragraphs[i].characterRuns?.map((run) => ({
         text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-        characterStyleId: run.characterStyleId ?? expected.paragraphs[i].characterStyleId,
+        characterStyleId: resolveExpectedCharacterStyleId(run.characterStyleId) ?? expectedCharacterStyleId,
       }));
       const actualRuns = characterRanges.map((range: any) => ({
         text: list(range.Content).map(decodeContents).join(''),
@@ -256,10 +266,10 @@ export async function validateIssueCompositionOutput(
       }));
       const allMapped = expectedRuns
         ? JSON.stringify(actualRuns) === JSON.stringify(expectedRuns)
-        : characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expected.paragraphs[i].characterStyleId);
+        : characterRanges.length > 0 && characterRanges.every((range: any) => attr(range, 'AppliedCharacterStyle') === expectedCharacterStyleId);
       const expectedCharacterStyles = new Set<string>();
-      if (expected.paragraphs[i].characterStyleId) {
-        expectedCharacterStyles.add(expected.paragraphs[i].characterStyleId!);
+      if (expectedCharacterStyleId) {
+        expectedCharacterStyles.add(expectedCharacterStyleId);
       }
       for (const run of expectedRuns ?? []) {
         if (run.characterStyleId) expectedCharacterStyles.add(run.characterStyleId);

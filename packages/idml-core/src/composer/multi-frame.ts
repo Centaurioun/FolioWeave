@@ -15,6 +15,8 @@ import {
   type OverflowLayoutResult,
 } from '../../../story-flow/src/overflow-layout.ts';
 import {
+  decodeXmlEntities,
+  resolveCanonicalIdmlStyleId,
   rewriteStoryXml,
   type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
@@ -172,25 +174,7 @@ function escapeXml(value: string): string {
 }
 
 function unescapeXmlEntities(value: string): string {
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
-    (match, entity: string) => {
-      if (entity === 'lt') return '<';
-      if (entity === 'gt') return '>';
-      if (entity === 'quot') return '"';
-      if (entity === 'apos') return "'";
-      if (entity === 'amp') return '&';
-      if (entity.startsWith('#x')) {
-        const cp = Number.parseInt(entity.slice(2), 16);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      if (entity.startsWith('#')) {
-        const cp = Number.parseInt(entity.slice(1), 10);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      return match;
-    }
-  );
+  return decodeXmlEntities(value);
 }
 
 function getOrderedTagName(node: OrderedXmlNode): string | null {
@@ -871,27 +855,44 @@ export async function composeMultiFrameIdmlPackage(
     );
   }
 
-  const paragraphs = normalizeParagraphs(
+  const normalizedParagraphs = normalizeParagraphs(
     request.paragraphs,
     request.paragraphStyleId,
     request.characterStyleId
   );
-  for (const paragraph of paragraphs) {
-    if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) {
+  const paragraphs: ComposeIdmlParagraph[] = normalizedParagraphs.map((paragraph) => {
+    const canonicalParagraphStyleId = resolveCanonicalIdmlStyleId(
+      paragraph.paragraphStyleId,
+      sourceSession.paragraphStyleIds
+    );
+    if (canonicalParagraphStyleId === null) {
       throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
     }
-    if (
-      paragraph.characterStyleId &&
-      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
-    ) {
+    const canonicalCharacterStyleId =
+      paragraph.characterStyleId !== undefined
+        ? resolveCanonicalIdmlStyleId(paragraph.characterStyleId, sourceSession.characterStyleIds)
+        : undefined;
+    if (canonicalCharacterStyleId === null) {
       throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
     }
-    for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
+    const resolvedRuns = paragraph.characterRuns?.map((run) => {
+      if (run.characterStyleId === undefined) return run;
+      const canonicalRunStyleId = resolveCanonicalIdmlStyleId(
+        run.characterStyleId,
+        sourceSession.characterStyleIds
+      );
+      if (canonicalRunStyleId === null) {
         throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
       }
-    }
-  }
+      return { ...run, characterStyleId: canonicalRunStyleId };
+    });
+    return {
+      ...paragraph,
+      paragraphStyleId: canonicalParagraphStyleId,
+      ...(canonicalCharacterStyleId !== undefined ? { characterStyleId: canonicalCharacterStyleId } : {}),
+      ...(resolvedRuns !== undefined ? { characterRuns: resolvedRuns } : {}),
+    };
+  });
 
   const existingFramesById = sourceSession.textFramesById;
   const existingSpreadsById = sourceSession.spreadsById;
@@ -1001,7 +1002,9 @@ export async function composeMultiFrameIdmlPackage(
   if (!storyEntry) {
     throw new Error(`Target Story package entry is missing: ${targetStory.filePath}`);
   }
-  const updatedStoryXml = rewriteStoryXml(storyEntry.buffer.toString('utf8'), paragraphs);
+  const updatedStoryXml = rewriteStoryXml(storyEntry.buffer.toString('utf8'), paragraphs, {
+    canonicalStyleIds: true,
+  });
   const updatedStoryBuf = Buffer.from(updatedStoryXml, 'utf8');
 
   // Verify Story XML round-trip preserves exact paragraph count, text, and style IDs.
