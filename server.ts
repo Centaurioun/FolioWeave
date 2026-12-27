@@ -3201,9 +3201,13 @@ async function startServer() {
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
     readIpcHost = await startHostReadIpcServer({ dataRoot, repository, jobStore });
 
-    const spa = process.env.NODE_ENV !== 'production'
-      ? await attachSpaFrontend(app, { mode: 'vite', createViteServer: (await import('vite')).createServer })
-      : await attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
+    let spa: { close: () => Promise<void> };
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      spa = await attachSpaFrontend(app, { mode: 'vite', createViteServer });
+    } else {
+      spa = await attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
+    }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
