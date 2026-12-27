@@ -14,6 +14,9 @@ import {
   Settings,
 } from 'lucide-react';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
+import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import type { HealthResponse } from './lib/api.ts';
+import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
   NAV_SECTIONS,
   SYNTHETIC_FIXTURES,
@@ -44,7 +47,11 @@ const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }
   ayarlar: Settings,
 };
 
-export default function App() {
+export interface AppProps {
+  initialHealth?: HealthResponse | null;
+}
+
+export default function App({ initialHealth }: AppProps) {
   const {
     activeNav,
     setHasUnsavedIssuePlanChanges,
@@ -90,11 +97,24 @@ export default function App() {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    selectedDesignEraId,
+    viewedDesignProfile,
+    viewedDesignDna,
+    isViewedDesignEraSynced,
+    isLoadingDesignEra,
+    designEraError,
+    designDnaActionError,
+    selectDesignEra,
+    retryDesignEraLoad,
+    clearDesignDnaActionError,
     handleExtractDesignDna,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
+
+  const effectiveHealth = health ?? initialHealth ?? null;
+  const healthVm = normalizeHealthDiagnostics(effectiveHealth);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
@@ -211,20 +231,26 @@ export default function App() {
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
-            <div>Faz: A (IDML + DOCX + Plan)</div>
+            <div className="break-words [overflow-wrap:anywhere]">Faz: {healthVm.phaseLabel}</div>
             <div>
               AI Durumu:{' '}
-              <span className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
-                {health?.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
+              <span className={healthVm.aiStatus.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
+                {healthVm.aiStatus.label}
               </span>
             </div>
-            <div>InDesign UXP: Bağlı Değil (Faz D)</div>
-            <div>Depolama: {health?.storageMode ?? 'Yerel çalışma alanı'}</div>
+            <div>InDesign UXP: {healthVm.indesignRenderer.label}</div>
+            <div className="break-words [overflow-wrap:anywhere]">Depolama: {healthVm.storageModeLabel}</div>
           </div>
         </aside>
 
         {/* Main Content Viewport */}
         <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {/* Conditional Global Recovery Diagnostics Banner */}
+          <GlobalRecoveryBanner
+            health={effectiveHealth}
+            onOpenSettings={() => requestNavigation('ayarlar')}
+          />
+
           {/* Prominent Sample Data Separation Banner (Rule 8) */}
           {snapshot?.project.isSampleData && (
             <div className="p-3.5 bg-[#FFFBEB] border border-[#F59E0B] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
@@ -555,11 +581,19 @@ export default function App() {
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView
-              designProfile={snapshot.designProfile}
-              designDna={snapshot.designDna}
+              designProfile={viewedDesignProfile ?? snapshot.designProfile}
+              designDna={viewedDesignDna ?? snapshot.designDna}
               articles={snapshot.articles}
               idmlCount={Object.keys(snapshot.idmlReports).length}
               isBusy={isBusy}
+              selectedEraId={selectedDesignEraId}
+              isLoadingEra={isLoadingDesignEra}
+              isEraSynced={isViewedDesignEraSynced}
+              eraError={designEraError}
+              actionError={designDnaActionError}
+              onSelectEra={selectDesignEra}
+              onRetryEraLoad={retryDesignEraLoad}
+              onDismissActionError={clearDesignDnaActionError}
               onExtractDesignDna={handleExtractDesignDna}
               onReviewRule={handleReviewDesignDnaRule}
               onReviewArchetype={handleReviewDesignDnaArchetype}
@@ -638,6 +672,7 @@ export default function App() {
               plan={activeIssuePlan}
               idmlReports={snapshot.idmlReports}
               files={snapshot.files}
+              health={effectiveHealth}
               onRunRenderJob={runRenderJob}
               onGenerateProductionOutput={generateProductionOutput}
               onLoadJobHistory={loadJobHistory}
@@ -646,7 +681,7 @@ export default function App() {
           )}
 
           {/* VIEW 09: AYARLAR */}
-          {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={health} /></Suspense>}
+          {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={effectiveHealth} /></Suspense>}
         </main>
       </div>
     </div>
