@@ -438,6 +438,15 @@ export async function validateAndResolveCompiledArticle(input: {
             `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
           );
         }
+        const emphasisKey = resolveEmphasisKey(run.formatting);
+        if (emphasisKey !== null) {
+          const emphasisMapped = emphasisStyleMappings?.[emphasisKey];
+          if (!emphasisMapped || emphasisMapped !== mapped) {
+            throw new CompositionRefusalError(
+              `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
+            );
+          }
+        }
         return { text: run.text, characterStyleId: mapped };
       }
 
