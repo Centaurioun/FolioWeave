@@ -14,7 +14,10 @@ import {
 } from '../packages/issue-planner/src/server-guards.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 async function buildCustomDocxBuffer(paragraphs: string[]): Promise<Buffer> {
@@ -62,8 +65,9 @@ const tokensByBaseUrl = new Map<string, string>();
 async function createTestServer(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-guards-wiring-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const projectsRoot = path.join(root, 'projects');
-  const repository = new ProjectRepository(projectsRoot);
+  const dataRoot = path.join(root, 'runtime');
+  const projectsRoot = path.join(dataRoot, 'projects-v1');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({
     name: 'Typography & Pagination Guards Project',
@@ -71,7 +75,7 @@ async function createTestServer(t: test.TestContext) {
   });
   const app = await createAppServer({
     projectRepository: repository,
-    dataRoot: path.join(root, 'runtime'),
+    dataRoot,
   });
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -92,6 +96,7 @@ async function createTestServer(t: test.TestContext) {
     localToken,
     project,
     repository,
+    dataRoot,
     projectsRoot,
   };
 }
@@ -130,7 +135,7 @@ test('server-guards barrel exports server-only guards while browser barrel stays
 });
 
 test('POST /api/projects/:projectId/files runs Turkish typography & BiDi audits without mutating prose and hydrates snapshot + legacy workspace-v1.json', async (t) => {
-  const { baseUrl, localToken, project, projectsRoot } = await createTestServer(t);
+  const { baseUrl, localToken, project, repository, dataRoot, projectsRoot } = await createTestServer(t);
 
   // Decomposed NFD Turkish diacritics + bad soft hyphens + undeclared Arabic RTL text
   const nfdHeadline = 'I\u0307stanbul ve c\u0327ag\u0306das\u0327 mizanpaj';
@@ -203,7 +208,8 @@ test('POST /api/projects/:projectId/files runs Turkish typography & BiDi audits 
   ) as Record<string, unknown>;
   assert.equal(Object.hasOwn(manifestRaw, 'articleTypographyAudits'), false);
 
-  const reopenedRepo = new ProjectRepository(projectsRoot);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopenedRepo = await createLeasedTestProjectRepository(dataRoot);
   await reopenedRepo.ensureInitialized();
   const reopenedSnapshot = reopenedRepo.getWorkspaceSnapshot(project.projectId);
   assert.ok(reopenedSnapshot);
