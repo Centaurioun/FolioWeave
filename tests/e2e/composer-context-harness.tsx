@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import type {
   IdmlStoryRecord,
@@ -99,6 +99,11 @@ function ComposerHarness() {
     setConfirmed(false);
   }, [context.projectId, sourceIdmlFileId]);
 
+  const handleConfirmationChange = useCallback((next: boolean) => {
+    events.push({ kind: 'confirmation', confirmed: next, contextId });
+    setConfirmed(next);
+  }, [contextId]);
+
   return (
     <>
       <output data-testid="harness-context">{contextId}:{planChoice}:{sourceChoice}</output>
@@ -113,10 +118,7 @@ function ComposerHarness() {
         activeStories={context.activeStories}
         styles={context.styles}
         confirmed={confirmed}
-        onConfirmationChange={(next) => {
-          events.push({ kind: 'confirmation', confirmed: next, contextId });
-          setConfirmed(next);
-        }}
+        onConfirmationChange={handleConfirmationChange}
         onCompose={(payload: IssueCompositionRequest) => {
           events.push({ kind: 'compose', contextId });
           void payload;
