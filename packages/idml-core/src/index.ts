@@ -1,5 +1,23 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
+import {
+  assertXmlSafeNoEntities,
+  assertXmlTraversalDepth,
+  createSafeXmlParser,
+  DEFAULT_MAX_XML_DEPTH,
+  MAX_SUPPORTED_XML_DEPTH,
+  decodeAndValidateXmlBuffer,
+  detectAndDecodeXmlBuffer,
+  parseSafeXml,
+  resolveXmlDepthLimit,
+  scanArchiveXmlEntries,
+  validateXmlSecurity,
+  type DecodedXmlBuffer,
+  type SafeXmlEntityDecodingConfig,
+  type SafeXmlParser,
+  type SafeXmlParserConfig,
+  type SupportedXmlEncoding,
+  type XmlSecurityValidationOptions,
+} from './xml-security-gate.ts';
 import {
   type IdmlImageFrameRecord,
   type IdmlInspectionReport,
@@ -40,6 +58,26 @@ export {
   type ValidatedZipEntry,
   type ZipSecurityLimits,
 } from './zip-reader.ts';
+export {
+  assertXmlSafeNoEntities,
+  assertXmlTraversalDepth,
+  createSafeXmlParser,
+  DEFAULT_MAX_XML_DEPTH,
+  MAX_SUPPORTED_XML_DEPTH,
+  decodeAndValidateXmlBuffer,
+  detectAndDecodeXmlBuffer,
+  isXmlOrRelsPath,
+  parseSafeXml,
+  resolveXmlDepthLimit,
+  scanArchiveXmlEntries,
+  validateXmlSecurity,
+  type DecodedXmlBuffer,
+  type SafeXmlEntityDecodingConfig,
+  type SafeXmlParser,
+  type SafeXmlParserConfig,
+  type SupportedXmlEncoding,
+  type XmlSecurityValidationOptions,
+} from './xml-security-gate.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -86,17 +124,6 @@ const DEFAULT_MAX_COMPRESSION_RATIO = 120;
 function toArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
-}
-
-/**
- * Scans the entire XML text (not just the first 8KB) for DTD, DOCTYPE, or ENTITY declarations.
- */
-export function assertXmlSafeNoEntities(xmlText: string, entryPath: string): void {
-  if (/<!\s*(DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b/i.test(xmlText)) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`
-    );
-  }
 }
 
 function classifyZipEntry(path: string): ZipManifestEntry['category'] {
@@ -202,7 +229,7 @@ function isVisibleAttribute(value: unknown): boolean {
 
 /**
  * Recursively collects TextFrames and Graphic/Image frames (Rectangle, Oval, Polygon)
- * across Spread, Page, and arbitrarily nested Group containers.
+ * across Spread, Page, and bounded Group containers.
  */
 function collectFramesRecursively(
   container: Record<string, any>,
@@ -213,6 +240,9 @@ function collectFramesRecursively(
   parentTransformChain: TransformResolution[] = []
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
+  if (nestingDepth > DEFAULT_MAX_XML_DEPTH) {
+    throw new Error(`GUVENLIK_IHLALI_XML_DEPTH: IDML Group traversal exceeded ${DEFAULT_MAX_XML_DEPTH} levels.`);
+  }
 
   for (const tf of toArray(container.TextFrame)) {
     if (tf && typeof tf === 'object') {
@@ -281,6 +311,8 @@ export async function inspectIdmlArchiveSession(
   const zipManifest: ZipManifestEntry[] = [];
   const rawFiles = new Map<string, string>();
 
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+
   for (const [name, entry] of entries.entries()) {
     zipManifest.push({
       path: name,
@@ -290,16 +322,11 @@ export async function inspectIdmlArchiveSession(
       category: classifyZipEntry(name),
     });
 
-    const lowerName = name.toLowerCase();
-    const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
-    if (isXmlOrRels || name === 'mimetype') {
-      const text = entry.buffer.toString('utf8');
-      if (isXmlOrRels) {
-        assertXmlSafeNoEntities(text, name);
-      }
-      if (name.endsWith('.xml') || name === 'mimetype') {
-        rawFiles.set(name, text);
-      }
+    if (name.toLowerCase().endsWith('.xml')) {
+      const text = decodedXmlEntries.get(name);
+      if (text !== undefined) rawFiles.set(name, text);
+    } else if (name === 'mimetype') {
+      rawFiles.set(name, entry.buffer.toString('utf8'));
     }
   }
 
@@ -310,10 +337,9 @@ export async function inspectIdmlArchiveSession(
     );
   }
 
-  const xmlParser = new XMLParser({
+  const xmlParser = createSafeXmlParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
-    processEntities: false,
     parseTagValue: false,
     trimValues: false,
   });
@@ -339,7 +365,7 @@ export async function inspectIdmlArchiveSession(
 
   let designMapDoc: any;
   try {
-    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!);
+    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!, 'designmap.xml');
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -378,7 +404,7 @@ export async function inspectIdmlArchiveSession(
     if (!xmlText) continue;
     let parsedLayer: any;
     try {
-      parsedLayer = xmlParser.parse(xmlText);
+      parsedLayer = xmlParser.parse(xmlText, ref);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -413,7 +439,7 @@ export async function inspectIdmlArchiveSession(
 
     let parsed: any;
     try {
-      parsed = xmlParser.parse(xmlText);
+      parsed = xmlParser.parse(xmlText, entry.path);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -429,7 +455,7 @@ export async function inspectIdmlArchiveSession(
     const pageNodes = toArray(spreadNode.Page);
     if (
       spreadType === 'document-spread' &&
-      entry.path.endsWith('.xml') &&
+      entry.path.toLowerCase().endsWith('.xml') &&
       parsed['idPkg:Spread']?.Spread
     ) {
       for (const p of pageNodes) {
@@ -1010,7 +1036,7 @@ export async function inspectIdmlArchiveSession(
   const styles: IdmlStyleRecord[] = [];
   if (rawFiles.has('Resources/Styles.xml')) {
     try {
-      const stylesDoc = xmlParser.parse(rawFiles.get('Resources/Styles.xml')!);
+      const stylesDoc = xmlParser.parse<any>(rawFiles.get('Resources/Styles.xml')!, 'Resources/Styles.xml');
       const root = stylesDoc['idPkg:Styles'] || stylesDoc;
 
       const collectStyles = (
@@ -1075,7 +1101,7 @@ export async function inspectIdmlArchiveSession(
   const swatches: string[] = [];
   if (rawFiles.has('Resources/Graphic.xml')) {
     try {
-      const graphicDoc = xmlParser.parse(rawFiles.get('Resources/Graphic.xml')!);
+      const graphicDoc = xmlParser.parse<any>(rawFiles.get('Resources/Graphic.xml')!, 'Resources/Graphic.xml');
       const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
       for (const c of toArray(root.Color)) {
         if (c['@_Self'] || c['@_Name']) {
@@ -1091,7 +1117,7 @@ export async function inspectIdmlArchiveSession(
   const fonts: string[] = [];
   if (rawFiles.has('Resources/Fonts.xml')) {
     try {
-      const fontsDoc = xmlParser.parse(rawFiles.get('Resources/Fonts.xml')!);
+      const fontsDoc = xmlParser.parse<any>(rawFiles.get('Resources/Fonts.xml')!, 'Resources/Fonts.xml');
       const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
       for (const ff of toArray(root.FontFamily)) {
         if (ff['@_Name']) {
