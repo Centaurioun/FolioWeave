@@ -197,35 +197,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
-  const previousContextKeyRef = useRef(
-    buildComposerMappingContextKey(projectId, plan.planId, sourceIdmlFileId)
-  );
+  const mountedRef = useRef(true);
 
-  // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
   useEffect(() => {
-    const nextContextKey = buildComposerMappingContextKey(projectId, plan.planId, sourceIdmlFileId);
-    if (previousContextKeyRef.current === nextContextKey) return;
-    previousContextKeyRef.current = nextContextKey;
-
-    const nextSelected = getInitialSelectedArticleIds(articles, plan);
-    setSelectedArticleIds(nextSelected);
-    setViewArticleId(nextSelected[0] ?? '');
-    setArticleMappings(
-      seedArticleMappings({
-        selectedArticleIds: nextSelected,
-        plan,
-        sourceIdmlFileId,
-        activeEditableStoryIds,
-      })
-    );
-    setIssueEmphasisPalette(createEmptyIssueEmphasisPalette());
-    setBlockSearch('');
-    setRoleFilter('all');
-    setBlockedOnly(false);
-    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
-    setExpandedArticleBlocks({});
-  }, [projectId, sourceIdmlFileId, articles, plan, activeEditableStoryIds]);
-
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // Keep selectedArticleIds constrained to non-sample planned articles when plan or articles update.
   useEffect(() => {
     const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
@@ -776,17 +755,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         compiledContractsByArticleId,
         lossReportDigestsByArticleId,
       });
+      if (!mountedRef.current) return;
       setConfirmedProposal(created.request);
       setConfirmedProposalInputsKey(proposalInputsKey);
       setProposalDigest(created.digest);
       onConfirmationChange(true);
     } catch {
+      if (!mountedRef.current) return;
       setProposalDigest('');
       setConfirmedProposal(null);
       setConfirmedProposalInputsKey('');
       onConfirmationChange(false);
     } finally {
-      setDigestPending(false);
+      if (mountedRef.current) setDigestPending(false);
     }
   };
 
@@ -1809,4 +1790,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 };
 
-export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelInner);
+const EditableIssueComposerPanelContext: React.FC<EditableIssueComposerPanelProps> = (props) => (
+  <EditableIssueComposerPanelInner
+    key={buildComposerMappingContextKey(props.projectId, props.plan.planId, props.sourceIdmlFileId)}
+    {...props}
+  />
+);
+
+export const EditableIssueComposerPanel = React.memo(EditableIssueComposerPanelContext);

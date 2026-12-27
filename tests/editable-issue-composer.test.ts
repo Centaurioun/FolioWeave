@@ -44,7 +44,10 @@ import {
   summarizeArticleStyleGroups,
   summarizeIssueEmphasisRequirements,
 } from '../src/components/composerModel.ts';
-import { EditableIssueComposerPanel } from '../src/components/EditableIssueComposerPanel.tsx';
+import {
+  EditableIssueComposerPanel,
+  type EditableIssueComposerPanelProps,
+} from '../src/components/EditableIssueComposerPanel.tsx';
 import {
   compileArticleForComposition,
   validateAndResolveCompiledArticle,
@@ -62,6 +65,25 @@ test('Composer mapping context is isolated by project, issue plan, and source ID
   assert.notEqual(context, buildComposerMappingContextKey('project-a', 'plan-b', 'source-a'));
   assert.notEqual(context, buildComposerMappingContextKey('project-b', 'plan-a', 'source-a'));
   assert.notEqual(context, buildComposerMappingContextKey('project-a', 'plan-a', 'source-b'));
+});
+
+test('Composer remounts mapping state synchronously when project, plan, or source identity changes', () => {
+  const renderContext = (EditableIssueComposerPanel as unknown as {
+    type: (props: EditableIssueComposerPanelProps) => React.ReactElement;
+  }).type;
+  const baseProps = {
+    projectId: 'project-a',
+    plan: { planId: 'plan-a' },
+    sourceIdmlFileId: 'source-a',
+  } as EditableIssueComposerPanelProps;
+  const renderKey = (props: EditableIssueComposerPanelProps) => renderContext(props).key;
+
+  const planAKey = renderKey(baseProps);
+  const planBKey = renderKey({ ...baseProps, plan: { planId: 'plan-b' } as VersionedIssuePlan });
+  assert.notEqual(planAKey, planBKey, 'Plan A state must be unmounted before Plan B renders');
+  assert.notEqual(planBKey, renderKey(baseProps), 'Returning to Plan A must not revive its old state');
+  assert.notEqual(planAKey, renderKey({ ...baseProps, projectId: 'project-b' }));
+  assert.notEqual(planAKey, renderKey({ ...baseProps, sourceIdmlFileId: 'source-b' }));
 });
 
 function makeBlock(
