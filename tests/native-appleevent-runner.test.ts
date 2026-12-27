@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
+  createOsascriptAppleEventRunner,
   createSingleFlightQueue,
   DEFAULT_HOST_RUNTIME_JSX_PATH,
   executeGoalATask02NativeExperiment,
+  RunnerSandboxError,
   type AppleEventDispatchInput,
   type AppleEventDispatchOutput,
+  acquireDurableHostLock,
+  HostLockStateError,
+  type HostLockPayload,
+  type RunnerLifecycleEvent,
 } from '@folioweave/native-bridge';
 
 const jsxSource = readFileSync(DEFAULT_HOST_RUNTIME_JSX_PATH, 'utf8');
@@ -343,5 +351,213 @@ test('executeGoalATask02NativeExperiment refuses output directories outside .loc
   } finally {
     host.cleanup();
     await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+async function createPostDispatchRunnerFixture(prefix: string) {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), prefix)));
+  const runDir = path.join(base, 'run');
+  const scriptDir = path.join(base, 'scripts');
+  const binDir = path.join(base, 'bin');
+  await mkdir(runDir, { mode: 0o700 });
+  await mkdir(scriptDir, { mode: 0o700 });
+  await mkdir(binDir, { mode: 0o700 });
+
+  const scriptPath = path.join(scriptDir, 'stub-runtime.jsx');
+  await writeFile(scriptPath, '// synthetic host runtime jsx\n', { mode: 0o600 });
+
+  const stubBin = path.join(binDir, 'stub-osascript');
+  await writeFile(stubBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await chmod(stubBin, 0o755);
+
+  const makeChild = (pid: number) => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      pid: number;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    };
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.pid = pid;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+    return child;
+  };
+
+  return {
+    base,
+    runDir,
+    scriptDir,
+    scriptPath,
+    stubBin,
+    makeChild,
+    cleanup: () => rm(base, { recursive: true, force: true }),
+  };
+}
+
+test('createOsascriptAppleEventRunner wraps malformed post-dispatch result JSON into RUNNER_PROCESS_FAILED without emitting refused', async () => {
+  const fx = await createPostDispatchRunnerFixture('fw-runner-malformed-');
+  try {
+    const lockPath = path.join(fx.base, 'host.lock');
+    const lock = await acquireDurableHostLock('job-malformed-result', {
+      lockFilePath: lockPath,
+      heartbeatIntervalMs: 0,
+    });
+    const events: RunnerLifecycleEvent[] = [];
+
+    const stubSpawn = (() => {
+      const child = fx.makeChild(71001);
+      setImmediate(async () => {
+        child.emit('spawn');
+        const resultPath = path.join(fx.runDir, '01-malformed-result.json');
+        await writeFile(resultPath, '{not-valid-json', { mode: 0o600 });
+        child.stdout.end('OK\n');
+        child.stderr.end();
+        child.exitCode = 0;
+        child.emit('close', 0, null);
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      durableLock: lock,
+      spawn: stubSpawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '01-malformed', params: { operation: 'preflight-host' }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_PROCESS_FAILED');
+        assert.match(err.message, /Malformed JSON in IPC result file/);
+        return true;
+      },
+    );
+
+    const states = events.map((e) => e.state);
+    assert.deepEqual(states, ['preflight-validated', 'locked', 'dispatched', 'unknown-outcome']);
+    assert.equal(states.includes('refused'), false);
+    assert.equal(lock.state, 'unknown-outcome');
+    assert.equal(lock.isReleased, false);
+    await assert.rejects(() => lock.release(), HostLockStateError);
+    const onDisk = JSON.parse(await readFile(lockPath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.state, 'unknown-outcome');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('createOsascriptAppleEventRunner wraps symlinked post-dispatch result file into RUNNER_PROCESS_FAILED without emitting refused', async () => {
+  const fx = await createPostDispatchRunnerFixture('fw-runner-symlink-');
+  try {
+    const lockPath = path.join(fx.base, 'host.lock');
+    const lock = await acquireDurableHostLock('job-symlink-result', {
+      lockFilePath: lockPath,
+      heartbeatIntervalMs: 0,
+    });
+    const events: RunnerLifecycleEvent[] = [];
+    const decoyPath = path.join(fx.base, 'decoy.json');
+    await writeFile(decoyPath, JSON.stringify({ ok: true }), { mode: 0o600 });
+
+    const stubSpawn = (() => {
+      const child = fx.makeChild(71002);
+      setImmediate(async () => {
+        child.emit('spawn');
+        const resultPath = path.join(fx.runDir, '02-symlink-result.json');
+        await unlink(resultPath);
+        await symlink(decoyPath, resultPath);
+        child.stdout.end('OK\n');
+        child.stderr.end();
+        child.exitCode = 0;
+        child.emit('close', 0, null);
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      durableLock: lock,
+      spawn: stubSpawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '02-symlink', params: { operation: 'preflight-host' }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_PROCESS_FAILED');
+        assert.match(err.message, /Failed to verify IPC result file/);
+        return true;
+      },
+    );
+
+    const states = events.map((e) => e.state);
+    assert.deepEqual(states, ['preflight-validated', 'locked', 'dispatched', 'unknown-outcome']);
+    assert.equal(states.includes('refused'), false);
+    assert.equal(lock.state, 'unknown-outcome');
+    assert.equal(lock.isReleased, false);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('createOsascriptAppleEventRunner preserves pre-dispatch refused event for invalid input and timeout', async () => {
+  const fx = await createPostDispatchRunnerFixture('fw-runner-refused-');
+  try {
+    const events: RunnerLifecycleEvent[] = [];
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      spawn: (() => {
+        throw new Error('spawn must not be called for pre-dispatch rejections');
+      }) as unknown as typeof import('node:child_process').spawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '../bad-step', params: { operation: 'preflight-host' }, timeoutMs: 1000 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_INVALID_INPUT');
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: 'valid-step', params: { operation: 'preflight-host' }, timeoutMs: 0 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_INVALID_TIMEOUT');
+        return true;
+      },
+    );
+
+    assert.deepEqual(
+      events.map((e) => e.state),
+      ['refused', 'refused'],
+    );
+  } finally {
+    await fx.cleanup();
   }
 });
