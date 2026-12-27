@@ -6,7 +6,8 @@ import { mkdtemp, realpath, rm, writeFile, readFile, chmod, unlink } from 'node:
 import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { connectReadIpc, listenReadIpc } from '../src/server/mcp/read-ipc-auth.ts';
+import { connectReadIpc, listenReadIpc, READ_IPC_MAX_LOOKUP_QUEUE } from '../src/server/mcp/read-ipc-auth.ts';
+import { READ_IPC_MAX_CONNECTIONS } from '../src/server/mcp/read-ipc-contract.ts';
 import { createReadIpcFrameChannel, createReadIpcRpcTransport } from '../src/server/mcp/read-ipc-frames.ts';
 import { createReadSessionAuthority } from '../src/server/mcp/read-session-authority.ts';
 
@@ -176,6 +177,316 @@ test('close reports unresolved session work after its bounded deadline', async (
   } finally {
     release();
     channel.close();
+    await host.close().catch(() => {});
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('burst of 16 concurrent RPCs smooths through the bounded FIFO lookup queue', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const credential = authority.issue({ binding, actorId: 'actor', capabilities: ['system_status'],
+    projectIds: [], jobIds: [] }, 60_000);
+  const secret = randomBytes(32).toString('base64url');
+  let active = 0;
+  let maxActive = 0;
+  let delayLookups = false;
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    async resolveSession(id) {
+      if (id !== 'session') return null;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (delayLookups) await new Promise(resolve => setTimeout(resolve, 15));
+        return { secret, readCredential: credential };
+      } finally {
+        active--;
+      }
+    },
+    source: { async read(identity) { return { binding, actorId: identity.actorId,
+      revision: 'r1', projects: [], jobs: [] }; } },
+  });
+  const client = new Client({ name: 'test', version: '1' });
+  try {
+    const channel = await connectReadIpc({ socketPath, binding, sessionId: 'session', secret });
+    await client.connect(createReadIpcRpcTransport(channel));
+    delayLookups = true;
+    const responses = await Promise.all(
+      Array.from({ length: 16 }, () => client.callTool({ name: 'system_status', arguments: {} })),
+    );
+    assert.equal(responses.length, 16);
+    for (const response of responses) {
+      assert.equal((response.structuredContent as { result: { status: string } }).result.status, 'OK');
+    }
+    assert.equal(maxActive, READ_IPC_MAX_CONNECTIONS);
+  } finally {
+    await client.close();
+    await host.close();
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('lookup queue overflow returns retryable UNAVAILABLE while queued RPCs succeed', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const credential = authority.issue({ binding, actorId: 'actor', capabilities: ['system_status'],
+    projectIds: [], jobIds: [] }, 60_000);
+  const secret = randomBytes(32).toString('base64url');
+  let gated = false;
+  let gatedCalls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    async resolveSession(id) {
+      if (id !== 'session') return null;
+      if (gated) {
+        gatedCalls++;
+        await gate;
+      }
+      return { secret, readCredential: credential };
+    },
+    source: { async read(identity) { return { binding, actorId: identity.actorId,
+      revision: 'r1', projects: [], jobs: [] }; } },
+  });
+  const clients = [
+    new Client({ name: 'c1', version: '1' }),
+    new Client({ name: 'c2', version: '1' }),
+    new Client({ name: 'c3', version: '1' }),
+  ];
+  try {
+    for (const client of clients) {
+      const channel = await connectReadIpc({ socketPath, binding, sessionId: 'session', secret });
+      await client.connect(createReadIpcRpcTransport(channel));
+    }
+    gated = true;
+    const expectedOverflow = (clients.length * 16) - READ_IPC_MAX_CONNECTIONS - READ_IPC_MAX_LOOKUP_QUEUE;
+    assert.ok(expectedOverflow > 0);
+    const earlyErrors: Array<{ code: string; retryable: boolean }> = [];
+    let notifyOverflow!: () => void;
+    const overflowReached = new Promise<void>(resolve => { notifyOverflow = resolve; });
+    const allCalls = clients.flatMap(client =>
+      Array.from({ length: 16 }, () => client.callTool({ name: 'system_status', arguments: {} }).then(response => {
+        const result = (response.structuredContent as { result: { status: string; error?: { code: string; retryable: boolean } } }).result;
+        if (result.status === 'ERROR' && result.error) {
+          earlyErrors.push(result.error);
+          if (earlyErrors.length === expectedOverflow) notifyOverflow();
+        }
+        return result;
+      })),
+    );
+    await Promise.race([
+      overflowReached,
+      new Promise<never>((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('overflow errors not observed')), 1500);
+        timer.unref();
+      }),
+    ]);
+    assert.equal(gatedCalls, READ_IPC_MAX_CONNECTIONS);
+    assert.equal(earlyErrors.length, expectedOverflow);
+    for (const err of earlyErrors) {
+      assert.equal(err.code, 'UNAVAILABLE');
+      assert.equal(err.retryable, true);
+    }
+    gated = false;
+    release();
+    const results = await Promise.all(allCalls);
+    const okCount = results.filter(r => r.status === 'OK').length;
+    const unavailableCount = results.filter(r => r.status === 'ERROR' && r.error?.code === 'UNAVAILABLE' && r.error?.retryable === true).length;
+    assert.equal(okCount, READ_IPC_MAX_CONNECTIONS + READ_IPC_MAX_LOOKUP_QUEUE);
+    assert.equal(unavailableCount, expectedOverflow);
+  } finally {
+    gated = false;
+    release();
+    await Promise.allSettled(clients.map(c => c.close()));
+    await host.close();
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('queued revalidation waiter timeout returns retryable UNAVAILABLE without invoking resolveSession', { timeout: 8000 }, async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const credential = authority.issue({ binding, actorId: 'actor', capabilities: ['system_status'],
+    projectIds: [], jobIds: [] }, 60_000);
+  const secret = randomBytes(32).toString('base64url');
+  let gated = false;
+  let gatedCalls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const waiters: (() => void)[] = [];
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    async resolveSession(id) {
+      if (id !== 'session') return null;
+      if (gated) {
+        gatedCalls++;
+        for (const notify of waiters.splice(0)) notify();
+        await gate;
+      }
+      return { secret, readCredential: credential };
+    },
+    source: { async read(identity) { return { binding, actorId: identity.actorId,
+      revision: 'r1', projects: [], jobs: [] }; } },
+  });
+  const client = new Client({ name: 'test', version: '1' });
+  try {
+    const channel = await connectReadIpc({ socketPath, binding, sessionId: 'session', secret });
+    await client.connect(createReadIpcRpcTransport(channel));
+    gated = true;
+    const activeCalls = Array.from({ length: READ_IPC_MAX_CONNECTIONS }, () =>
+      client.callTool({ name: 'system_status', arguments: {} }));
+    while (gatedCalls < READ_IPC_MAX_CONNECTIONS) {
+      await Promise.race([
+        new Promise<void>(resolve => waiters.push(resolve)),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('active slots not filled')), 1500);
+          timer.unref();
+        }),
+      ]);
+    }
+    const timedOutResponse = await client.callTool({ name: 'system_status', arguments: {} });
+    const timedOutResult = (timedOutResponse.structuredContent as {
+      result: { status: string; error?: { code: string; retryable: boolean } };
+    }).result;
+    assert.equal(timedOutResult.status, 'ERROR');
+    assert.equal(timedOutResult.error?.code, 'UNAVAILABLE');
+    assert.equal(timedOutResult.error?.retryable, true);
+    assert.equal(gatedCalls, READ_IPC_MAX_CONNECTIONS);
+    gated = false;
+    release();
+    const activeResults = await Promise.all(activeCalls);
+    for (const response of activeResults) {
+      assert.equal((response.structuredContent as { result: { status: string } }).result.status, 'OK');
+    }
+  } finally {
+    gated = false;
+    release();
+    await client.close();
+    await host.close();
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('canceled queued handshakes do not invoke resolveSession while remaining queued handshakes proceed', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const seenIds: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<null>(resolve => { release = () => resolve(null); });
+  const waiters: (() => void)[] = [];
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    resolveSession(id) {
+      seenIds.push(id);
+      for (const notify of waiters.splice(0)) notify();
+      return gate;
+    },
+    source: { async read() { return null; } },
+  });
+  const channels: ReturnType<typeof createReadIpcFrameChannel>[] = [];
+  async function open(sessionId: string) {
+    const socket = createConnection(socketPath);
+    socket.on('error', () => {});
+    const channel = createReadIpcFrameChannel(socket);
+    channels.push(channel);
+    await channel.send({ type: 'hello', version: 1, binding, sessionId,
+      clientNonce: randomBytes(32).toString('base64url') });
+    return channel;
+  }
+  async function waitForSeen(predicate: () => boolean) {
+    while (!predicate()) {
+      await Promise.race([
+        new Promise<void>(resolve => waiters.push(resolve)),
+        new Promise<never>((_, reject) => {
+          const timer = setTimeout(() => reject(new Error('lookup not reached')), 1500);
+          timer.unref();
+        }),
+      ]);
+    }
+  }
+  try {
+    for (let i = 1; i <= READ_IPC_MAX_CONNECTIONS; i++) {
+      const channel = await open(`held-${i}`);
+      await waitForSeen(() => seenIds.length >= i);
+      channel.close();
+    }
+    const canceled = await open('canceled-handshake');
+    const kept = await open('kept-handshake');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    canceled.close();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(seenIds.length, READ_IPC_MAX_CONNECTIONS);
+    release();
+    await waitForSeen(() => seenIds.includes('kept-handshake'));
+    await assert.rejects(kept.receive());
+    assert.equal(seenIds.includes('canceled-handshake'), false);
+    assert.equal(seenIds.includes('kept-handshake'), true);
+  } finally {
+    release();
+    for (const channel of channels) channel.close();
+    await host.close();
+    authority.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('listener close rejects queued waiters immediately without starting resolveSession', async () => {
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-auth-')));
+  const socketPath = path.join(dir, 'read.sock');
+  const authority = createReadSessionAuthority({ binding });
+  const seenIds: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<null>(resolve => { release = () => resolve(null); });
+  const waiters: (() => void)[] = [];
+  const host = await listenReadIpc({ socketPath, binding, authority,
+    resolveSession(id) {
+      seenIds.push(id);
+      for (const notify of waiters.splice(0)) notify();
+      return gate;
+    },
+    source: { async read() { return null; } },
+  });
+  const channels: ReturnType<typeof createReadIpcFrameChannel>[] = [];
+  async function open(sessionId: string) {
+    const socket = createConnection(socketPath);
+    socket.on('error', () => {});
+    const channel = createReadIpcFrameChannel(socket);
+    channels.push(channel);
+    await channel.send({ type: 'hello', version: 1, binding, sessionId,
+      clientNonce: randomBytes(32).toString('base64url') });
+    return channel;
+  }
+  try {
+    for (let i = 1; i <= READ_IPC_MAX_CONNECTIONS; i++) {
+      const channel = await open(`held-${i}`);
+      while (seenIds.length < i) {
+        await Promise.race([
+          new Promise<void>(resolve => waiters.push(resolve)),
+          new Promise<never>((_, reject) => {
+            const timer = setTimeout(() => reject(new Error('lookup not reached')), 1500);
+            timer.unref();
+          }),
+        ]);
+      }
+      channel.close();
+    }
+    const queued = await open('queued-before-close');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const closing = host.close();
+    await assert.rejects(queued.receive());
+    release();
+    await closing;
+    assert.equal(seenIds.includes('queued-before-close'), false);
+    assert.equal(seenIds.length, READ_IPC_MAX_CONNECTIONS);
+  } finally {
+    release();
+    for (const channel of channels) channel.close();
     await host.close().catch(() => {});
     authority.close();
     await rm(dir, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createReadQueryService, createReadSourceWorkGroup, READ_MAX_SOURCE_WORK } from '../src/server/mcp/read-service.ts';
+import { ReadIpcLookupBusyError } from '../src/server/mcp/read-ipc-auth.ts';
 import { READ_SCHEMA_VERSION, type ReadIdentity, type ReadSnapshot } from '../src/server/mcp/read-contract.ts';
 
 const binding = { workspaceId:'workspace', serviceId:'service', runtimeVersion:'1',
@@ -108,5 +109,73 @@ test('listener close reports noncooperative source after its client disconnects'
     await host.close().catch(() => {});
     authority.close();
     await rm(dir, { recursive:true, force:true });
+  }
+});
+
+test('ReadIpcLookupBusyError maps to retryable UNAVAILABLE while null stays UNAUTHENTICATED', async () => {
+  let reads = 0;
+  const source = { async read() { reads++; return snapshot; } };
+
+  const preBusy = createReadQueryService({
+    binding,
+    channel: { async resolveIdentity() { throw new ReadIpcLookupBusyError('queue full'); } },
+    source,
+  });
+  const preBusyResult = await preBusy.query({ kind: 'system_status' });
+  assert.equal(preBusyResult.status, 'ERROR');
+  if (preBusyResult.status === 'ERROR') {
+    assert.equal(preBusyResult.error.code, 'UNAVAILABLE');
+    assert.equal(preBusyResult.error.retryable, true);
+  }
+  assert.equal(reads, 0);
+
+  let postBusyCalls = 0;
+  const postBusy = createReadQueryService({
+    binding,
+    channel: {
+      async resolveIdentity() {
+        postBusyCalls++;
+        if (postBusyCalls === 1) return identity;
+        throw new ReadIpcLookupBusyError('wait timed out');
+      },
+    },
+    source,
+  });
+  const postBusyResult = await postBusy.query({ kind: 'system_status' });
+  assert.equal(postBusyResult.status, 'ERROR');
+  if (postBusyResult.status === 'ERROR') {
+    assert.equal(postBusyResult.error.code, 'UNAVAILABLE');
+    assert.equal(postBusyResult.error.retryable, true);
+  }
+  assert.equal(reads, 1);
+
+  const preNull = createReadQueryService({
+    binding,
+    channel: { async resolveIdentity() { return null; } },
+    source,
+  });
+  const preNullResult = await preNull.query({ kind: 'system_status' });
+  assert.equal(preNullResult.status, 'ERROR');
+  if (preNullResult.status === 'ERROR') {
+    assert.equal(preNullResult.error.code, 'UNAUTHENTICATED');
+    assert.equal(preNullResult.error.retryable, false);
+  }
+
+  let postNullCalls = 0;
+  const postNull = createReadQueryService({
+    binding,
+    channel: {
+      async resolveIdentity() {
+        postNullCalls++;
+        return postNullCalls === 1 ? identity : null;
+      },
+    },
+    source,
+  });
+  const postNullResult = await postNull.query({ kind: 'system_status' });
+  assert.equal(postNullResult.status, 'ERROR');
+  if (postNullResult.status === 'ERROR') {
+    assert.equal(postNullResult.error.code, 'UNAUTHENTICATED');
+    assert.equal(postNullResult.error.retryable, false);
   }
 });

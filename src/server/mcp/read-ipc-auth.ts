@@ -7,8 +7,9 @@ import { z } from 'zod';
 import { ReadBindingSchema, ReadId } from './read-contract.ts';
 import {
   READ_IPC_VERSION, READ_IPC_HANDSHAKE_MS, READ_IPC_MAX_CONNECTIONS,
+  READ_IPC_MAX_PENDING, READ_IPC_REQUEST_MS,
   ReadIpcClientConfigSchema, ReadIpcSecret,
-  type ReadIpcClientConfig, type ReadIpcFrameChannel, type ReadIpcHostOptions,
+  type ReadIpcClientConfig, type ReadIpcFrameChannel, type ReadIpcHostOptions, type ReadIpcSession,
 } from './read-ipc-contract.ts';
 import { createReadIpcFrameChannel, createReadIpcRpcTransport } from './read-ipc-frames.ts';
 import { createReadOnlyMcpHostSession } from './read-host.ts';
@@ -21,6 +22,16 @@ const Hello = z.object({ type: z.literal('hello'), version: z.literal(READ_IPC_V
 const Challenge = z.object({ type: z.literal('challenge'), serverNonce: Token, proof: Token }).strict();
 const Proof = z.object({ type: z.literal('proof'), proof: Token }).strict();
 const Ready = z.object({ type: z.literal('ready'), proof: Token }).strict();
+
+export const READ_IPC_MAX_LOOKUP_QUEUE = READ_IPC_MAX_PENDING * 2;
+const READ_IPC_REVALIDATION_WAIT_MS = Math.min(READ_IPC_HANDSHAKE_MS, READ_IPC_REQUEST_MS);
+
+export class ReadIpcLookupBusyError extends Error {
+  override readonly name = 'ReadIpcLookupBusyError';
+  constructor(message = 'Read IPC session lookup busy') {
+    super(message);
+  }
+}
 
 function fail(): never { throw new Error('Read IPC authentication failed'); }
 function proof(secret: string, role: 'server' | 'client' | 'ready',
@@ -88,14 +99,85 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
   const sourceWork = createReadSourceWorkGroup();
   // A disconnected socket cannot cancel an arbitrary host resolver. Keep its
   // slot until it settles, including lookups made during read revalidation.
+  type LookupWaiter = {
+    id: string;
+    socket: Socket;
+    resolve: (value: ReadIpcSession | null) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
   const lookups = new Set<Promise<unknown>>();
+  const lookupQueue: LookupWaiter[] = [];
   let closing = false;
-  function resolveSession(id: string) {
-    if (closing || lookups.size >= READ_IPC_MAX_CONNECTIONS) return Promise.resolve(null);
+  function removeWaiter(waiter: LookupWaiter): boolean {
+    const index = lookupQueue.indexOf(waiter);
+    if (index === -1) return false;
+    lookupQueue.splice(index, 1);
+    clearTimeout(waiter.timer);
+    return true;
+  }
+  function cancelSocketWaiters(socket: Socket) {
+    for (let i = lookupQueue.length - 1; i >= 0; i--) {
+      if (lookupQueue[i].socket !== socket) continue;
+      const [waiter] = lookupQueue.splice(i, 1);
+      clearTimeout(waiter.timer);
+      waiter.reject(new ReadIpcLookupBusyError('Read IPC socket closed while waiting for session lookup'));
+    }
+  }
+  function rejectAllQueuedWaiters(reason: string) {
+    const waiters = lookupQueue.splice(0);
+    for (const waiter of waiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new ReadIpcLookupBusyError(reason));
+    }
+  }
+  function startLookup(id: string): Promise<ReadIpcSession | null> {
     const work = Promise.resolve().then(() => options.resolveSession(id));
     lookups.add(work);
-    void work.then(() => lookups.delete(work), () => lookups.delete(work));
+    const release = () => {
+      lookups.delete(work);
+      drainLookupQueue();
+    };
+    void work.then(release, release);
     return work;
+  }
+  function drainLookupQueue() {
+    while (!closing && lookups.size < READ_IPC_MAX_CONNECTIONS && lookupQueue.length > 0) {
+      const waiter = lookupQueue.shift()!;
+      clearTimeout(waiter.timer);
+      if (waiter.socket.destroyed) {
+        waiter.reject(new ReadIpcLookupBusyError('Read IPC socket closed while waiting for session lookup'));
+        continue;
+      }
+      void startLookup(waiter.id).then(waiter.resolve, waiter.reject);
+    }
+  }
+  function resolveSession(id: string, socket: Socket, timeoutMs: number): Promise<ReadIpcSession | null> {
+    if (closing || socket.destroyed) {
+      return Promise.reject(new ReadIpcLookupBusyError(
+        closing ? 'Read IPC listener is closing' : 'Read IPC socket closed',
+      ));
+    }
+    if (lookups.size < READ_IPC_MAX_CONNECTIONS && lookupQueue.length === 0) {
+      return startLookup(id);
+    }
+    if (lookupQueue.length >= READ_IPC_MAX_LOOKUP_QUEUE) {
+      return Promise.reject(new ReadIpcLookupBusyError('Read IPC session lookup queue full'));
+    }
+    return new Promise<ReadIpcSession | null>((resolve, reject) => {
+      const waiter: LookupWaiter = {
+        id,
+        socket,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          if (removeWaiter(waiter)) {
+            reject(new ReadIpcLookupBusyError('Read IPC session lookup wait timed out'));
+          }
+        }, timeoutMs),
+      };
+      lookupQueue.push(waiter);
+    });
   }
   const server = createServer(socket => {
     socket.on('error', () => {});
@@ -104,6 +186,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
     let session: { close(): Promise<void> } | undefined;
     socket.once('close', () => {
       sockets.delete(socket);
+      cancelSocketWaiters(socket);
       if (session) { sessions.delete(session); void session.close().catch(() => {}); }
     });
     const channel = createReadIpcFrameChannel(socket);
@@ -115,7 +198,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         const hello = Hello.parse(await channel.receive());
         if (!isDeepStrictEqual(hello.binding, binding)) fail();
         sessionId = hello.sessionId;
-        const resolved = await resolveSession(sessionId);
+        const resolved = await resolveSession(sessionId, socket, READ_IPC_HANDSHAKE_MS);
         if (socket.destroyed || closing) fail();
         if (!resolved || !Token.safeParse(resolved.secret).success) fail();
         const identity = await options.authority.channel(resolved.readCredential).resolveIdentity();
@@ -136,7 +219,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         channel: (provided: string) => ({
           async resolveIdentity() {
             if (provided !== initialCredential) return null;
-            const current = await resolveSession(initialId);
+            const current = await resolveSession(initialId, socket, READ_IPC_REVALIDATION_WAIT_MS);
             if (!current || current.readCredential !== initialCredential ||
               !equal(current.secret, initialSecret)) return null;
             return options.authority.channel(initialCredential).resolveIdentity();
@@ -173,6 +256,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
   return { close() {
     return closePromise ??= (async () => {
       closing = true;
+      rejectAllQueuedWaiters('Read IPC listener is closing');
       // Close admission immediately. Capture rejection while socket and
       // listener cleanup proceeds so an unresolved source stays charged.
       const sourceDrain = sourceWork.close().then(() => null, error => error as Error);
