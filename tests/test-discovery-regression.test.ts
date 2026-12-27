@@ -172,3 +172,22 @@ test('child failure propagates and a non-Git directory fails explicitly', () => 
     rmSync(nonGit, { recursive: true, force: true });
   }
 });
+
+test('large ignored node_modules trees exceeding 1 MiB of path output do not fail discovery', () => {
+  const root = createRepository(['.gitignore', 'tests/visible.test.ts'], {
+    ignored: ['node_modules/'],
+  });
+  try {
+    const deepDir = join(root, 'node_modules', '.bun', 'pkg@1.0.0', 'node_modules', 'very-long-package-name-segment');
+    mkdirSync(deepDir, { recursive: true });
+    // Create enough ignored files under node_modules/ so an unscoped `git ls-files --others --ignored`
+    // would exceed Node's 1 MiB default execFileSync maxBuffer (ENOBUFS).
+    const filePrefix = 'a'.repeat(120);
+    for (let i = 0; i < 6500; i += 1) {
+      writeFileSync(join(deepDir, `${filePrefix}-${i}.js`), '');
+    }
+    assert.deepEqual(discoverUnitTestFiles(root), ['tests/visible.test.ts']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

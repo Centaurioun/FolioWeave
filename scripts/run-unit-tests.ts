@@ -11,9 +11,17 @@ const isUnitTestPath = (path: string) =>
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runnerPath = fileURLToPath(import.meta.url);
 
+const testDiscoveryPathspecs = ['--', 'tests', 'packages'] as const;
+const gitMaxBufferBytes = 64 * 1024 * 1024;
+
 function gitPaths(repositoryRoot: string, args: string[]): string[] {
   try {
-    const output = execFileSync('git', args, { cwd: repositoryRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const output = execFileSync('git', args, {
+      cwd: repositoryRoot,
+      encoding: 'utf8',
+      maxBuffer: gitMaxBufferBytes,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
     return output.split('\0').filter(Boolean);
   } catch {
     throw new Error('Test discovery requires a Git working tree with an available Git executable.');
@@ -29,9 +37,9 @@ export function discoverUnitTestFiles(repositoryRoot: string): string[] {
   if (realpathSync(treeRoot) !== realpathSync(repositoryRoot)) {
     throw new Error(`Test discovery must run from the Git worktree root: ${treeRoot}`);
   }
-  const indexed = gitPaths(repositoryRoot, ['ls-files', '--cached', '-z']);
-  const untracked = gitPaths(repositoryRoot, ['ls-files', '--others', '--exclude-standard', '-z']);
-  const ignored = gitPaths(repositoryRoot, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z']);
+  const indexed = gitPaths(repositoryRoot, ['ls-files', '--cached', '-z', ...testDiscoveryPathspecs]);
+  const untracked = gitPaths(repositoryRoot, ['ls-files', '--others', '--exclude-standard', '-z', ...testDiscoveryPathspecs]);
+  const ignored = gitPaths(repositoryRoot, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', ...testDiscoveryPathspecs]);
 
   const ignoredTests = sortUniquePaths(ignored).filter((path) => !excludedPath.test(path) && isUnitTestPath(path));
   if (ignoredTests.length > 0) {
