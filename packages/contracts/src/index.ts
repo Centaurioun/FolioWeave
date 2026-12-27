@@ -1,16 +1,9 @@
 import { z } from 'zod';
 
+import { ArchetypeSlotSchema, MarginsSourceSchema } from './editorial-roles.ts';
+
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
-export {
-  classifyStyleRole,
-  mapStyleRoleToArchetypeSlotRole,
-  mapStyleRoleToPlannerSlot,
-  inferSpreadContentRole,
-  type EditorialStyleRole,
-  type ArchetypeSlotRole,
-  type ClassifyStyleRoleOptions,
-  type SpreadContentRoleSignals,
-} from './editorial-roles.ts';
+export * from './editorial-roles.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -2253,34 +2246,6 @@ export const LayoutProvenanceSchema = z.object({
   reviewNote: z.string().optional(),
 });
 export type LayoutProvenance = z.infer<typeof LayoutProvenanceSchema>;
-
-export const ArchetypeSlotSchema = z.object({
-  slotId: z.string().min(1),
-  role: z.enum([
-    'headline', 'subtitle', 'byline', 'lead-paragraph', 'body-flow',
-    'pullquote', 'author-bio', 'footnote-zone', 'hero-image',
-    'secondary-image', 'author-portrait', 'thumbnail', 'caption', 'table-zone'
-  ]),
-  isRequired: z.boolean(),
-  relativeBounds: z.object({
-    top: z.number().min(0).max(1),
-    left: z.number().min(0).max(1),
-    bottom: z.number().min(0).max(1),
-    right: z.number().min(0).max(1),
-  }).nullable(),
-  coordinateSpace: z.enum(['page', 'spread']).optional(),
-  columnSpan: z.number().int().positive().optional(),
-  targetFrameId: z.string().optional(),
-  pageId: z.string().min(1).optional(),
-});
-export type ArchetypeSlot = z.infer<typeof ArchetypeSlotSchema>;
-
-export const MarginsSourceSchema = z.enum([
-  'native-guide',
-  'frame-envelope-inferred',
-  'unknown',
-]);
-export type MarginsSource = z.infer<typeof MarginsSourceSchema>;
 
 export const ProvenanceRichLayoutArchetypeSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
