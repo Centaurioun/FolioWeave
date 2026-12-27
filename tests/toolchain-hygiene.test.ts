@@ -7,10 +7,14 @@ import test from 'node:test';
 import {
   checkBunLockHygiene,
   checkDeclaredDependencies,
+  checkModuleLocBudget,
   checkRuntimePins,
   checkScriptTargets,
   checkToolchainHygiene,
+  countSourceLines,
+  OVERSIZED_MODULE_LOC_BASELINE,
   parseJsonc,
+  PRODUCTION_MODULE_MAX_LOC,
   RETIRED_SCRIPT_TARGET,
 } from '../scripts/check-toolchain-hygiene.ts';
 
@@ -252,11 +256,69 @@ test('fails when a script references a missing file or the retired native publis
   assert.ok(issues.some((i) => /native:publish.*retired CLI/.test(i.message)));
 });
 
-test('repository manifest, runtime pins, and script targets pass invariants 1, 3, and 4', () => {
+test('fails when a new non-test production TS/TSX module exceeds the 1,000-LOC budget', (t) => {
+  const oversizedContent = `${Array.from({ length: PRODUCTION_MODULE_MAX_LOC + 1 }, (_, i) => `export const line_${i} = ${i};`).join('\n')}\n`;
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/oversized-new-module.ts': oversizedContent,
+      'tests/large-fixture.test.ts': oversizedContent,
+      'src/ignored-unit.spec.tsx': oversizedContent,
+    },
+  });
+
+  const issues = checkModuleLocBudget(root);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0]!.invariant, 'module-loc-budget');
+  assert.match(issues[0]!.message, /src\/oversized-new-module\.ts/);
+  assert.match(issues[0]!.message, /1001 LOC/);
+
+  const cli = spawnSync(
+    process.execPath,
+    ['scripts/check-toolchain-hygiene.ts', root],
+    { cwd: process.cwd(), encoding: 'utf8' },
+  );
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /\[module-loc-budget\].*src\/oversized-new-module\.ts/);
+});
+
+test('fails when an allowlisted oversized module exceeds its baseline ceiling and passes at ceiling', (t) => {
+  const baselineCeiling = PRODUCTION_MODULE_MAX_LOC + 25;
+  const atCeilingContent = `${Array.from({ length: baselineCeiling }, (_, i) => `export const ok_${i} = ${i};`).join('\n')}\n`;
+  const regressedContent = `${Array.from({ length: baselineCeiling + 1 }, (_, i) => `export const reg_${i} = ${i};`).join('\n')}\n`;
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/legacy-ok.ts': atCeilingContent,
+      'src/legacy-regressed.tsx': regressedContent,
+    },
+  });
+
+  const customBaseline = {
+    'src/legacy-ok.ts': baselineCeiling,
+    'src/legacy-regressed.tsx': baselineCeiling,
+  };
+  const issues = checkModuleLocBudget(root, customBaseline);
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0]!.invariant, 'module-loc-budget');
+  assert.match(issues[0]!.message, /src\/legacy-regressed\.tsx/);
+  assert.match(issues[0]!.message, /exceeding its recorded baseline ceiling/);
+});
+
+test('repository manifest, runtime pins, script targets, and module LOC budgets pass', () => {
   const repoRoot = process.cwd();
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
 
   assert.deepEqual(checkDeclaredDependencies(repoRoot, manifest), []);
   assert.deepEqual(checkRuntimePins(repoRoot, manifest), []);
   assert.deepEqual(checkScriptTargets(repoRoot, manifest), []);
+  assert.deepEqual(checkModuleLocBudget(repoRoot), []);
+
+  assert.equal(
+    'packages/native-bridge/src/native-publishing-engine.ts' in OVERSIZED_MODULE_LOC_BASELINE,
+    false,
+    'native-publishing-engine.ts must be removed from the oversized baseline list',
+  );
+  const engineLoc = countSourceLines(
+    readFileSync(join(repoRoot, 'packages/native-bridge/src/native-publishing-engine.ts'), 'utf8'),
+  );
+  assert.ok(engineLoc < 400, `Expected native-publishing-engine.ts < 400 LOC, got ${engineLoc}`);
 });
