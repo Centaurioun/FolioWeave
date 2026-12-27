@@ -160,20 +160,12 @@ const IssuePlanCreateRequestSchema = z.object({
   isSampleData: z.boolean().optional(),
 }).strict();
 
-const OfflinePatchableIssuePlanStatusSchema = z.enum([
-  'proposed',
-  'approved',
-  'processing',
-  'structurally-validated',
-  'failed',
-]);
-
 const IssuePlanPatchRequestSchema = z.object({
   expectedVersion: z.number().int().positive(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
   targetPageBudget: z.number().int().positive().optional(),
-  status: OfflinePatchableIssuePlanStatusSchema.optional(),
+  status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'failed']).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
