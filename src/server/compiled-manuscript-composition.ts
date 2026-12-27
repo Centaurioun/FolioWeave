@@ -46,6 +46,86 @@ export function computeDocxLossReportDigest(lossReport: DocxLossAccountingReport
   return sha256Hex(canonicalizeIssueCompositionProposal(lossReport));
 }
 
+/**
+ * Explicit composition-layer allowlist of non-blocking Word presentation
+ * properties that IDML paragraph/character styles intentionally override.
+ *
+ * Raw `DocxContentLedger` and `DocxLossAccountingReport` remain strictly
+ * exhaustive (their `overallDisposition` and `DocxNativePlacementPlan.placementEligibility`
+ * remain `review-required` for standard Word files); this policy applies ONLY at
+ * the server IDML composition gate and records every permitted construct as a
+ * deterministic provenance warning.
+ */
+export const NON_BLOCKING_WORD_PRESENTATION_CONSTRUCTS: ReadonlySet<string> = new Set([
+  'paragraph-property:w:spacing',
+  'paragraph-property:w:jc',
+  'paragraph-property:w:ind',
+  'paragraph-property:w:keepNext',
+  'paragraph-property:w:keepLines',
+  'paragraph-property:w:widowControl',
+  'paragraph-property:w:pageBreakBefore',
+  'paragraph-property:w:contextualSpacing',
+  'paragraph-property:w:bidi',
+  'paragraph-property:w:tabs',
+  'paragraph-property:w:rPr',
+  'run-property:w:lang',
+  'run-property:w:rFonts',
+  'run-property:w:sz',
+  'run-property:w:szCs',
+  'run-property:w:color',
+  'run-property:w:kern',
+  'run-property:w:noProof',
+  'run-property:w:rtl',
+  'run-property:w:cs',
+  'run-property:w:spacing',
+  'run-property:w:w',
+  'run-property:w:position',
+]);
+
+export interface CompositionNonBlockingMetadataWarning {
+  code: 'COMPOSITION_WORD_PRESENTATION_OVERRIDDEN';
+  articleId: string;
+  construct: string;
+  count: number;
+  sourcePaths: string[];
+  message: string;
+}
+
+export function hasBlockingParagraphRPrFlags(
+  article: Pick<StructuredArticle, 'segments'>,
+  sourcePath?: string,
+  segmentBySourcePath?: ReadonlyMap<string, StructuredArticle['segments'][number]>,
+): boolean {
+  if (sourcePath && segmentBySourcePath) {
+    const matched = segmentBySourcePath.get(sourcePath);
+    if (matched) {
+      return (matched.unsupportedFormattingFlags?.length ?? 0) > 0;
+    }
+  }
+  return article.segments.some((segment) => (segment.unsupportedFormattingFlags?.length ?? 0) > 0);
+}
+
+export function isPermittedNonBlockingWordProperty(
+  construct: string,
+  disposition: 'review-required' | 'unsupported',
+  context: {
+    article: Pick<StructuredArticle, 'segments'>;
+    sourcePath?: string;
+    segmentBySourcePath?: ReadonlyMap<string, StructuredArticle['segments'][number]>;
+  },
+): boolean {
+  if (disposition !== 'review-required') {
+    return false;
+  }
+  if (!NON_BLOCKING_WORD_PRESENTATION_CONSTRUCTS.has(construct)) {
+    return false;
+  }
+  if (construct === 'paragraph-property:w:rPr') {
+    return !hasBlockingParagraphRPrFlags(context.article, context.sourcePath, context.segmentBySourcePath);
+  }
+  return true;
+}
+
 export interface CompiledArticleArtifact {
   compilation: DocxFidelityCompilationResult;
   contract: CompiledManuscriptCompositionContract;
@@ -58,6 +138,8 @@ export interface ValidatedCompiledArticle extends CompiledArticleArtifact {
   targetStoryId: string;
   capabilities: CompositionCapabilityFlags;
   paragraphs: ComposeIdmlParagraph[];
+  metadataWarnings: CompositionNonBlockingMetadataWarning[];
+  warnings: string[];
 }
 
 function runFormattingSignature(run: DocxFidelityRun): string {
@@ -80,13 +162,16 @@ export function hasCompiledBlockContent(block: DocxFidelityBlock): boolean {
   if (block.kind !== 'paragraph') {
     return true;
   }
+  const blockingUnsupportedCount = block.unsupportedConstructs.filter(
+    (construct) => !NON_BLOCKING_WORD_PRESENTATION_CONSTRUCTS.has(construct),
+  ).length;
   return (
     hasParagraphContent({
       text: block.text,
       revisionCount: block.revisions.length,
       hasMedia: block.media.length > 0,
       hasNoteReferences: block.noteReferences.length > 0,
-      unsupportedConstructCount: block.unsupportedConstructs.length,
+      unsupportedConstructCount: blockingUnsupportedCount,
     }) ||
     block.hyperlinks.length > 0 ||
     block.fieldReferences.length > 0
@@ -259,6 +344,15 @@ export async function validateAndResolveCompiledArticle(input: {
   ) {
     throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
   }
+  const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
+  const segmentBySourcePath = new Map<string, StructuredArticle['segments'][number]>();
+  if (projectedIrBlocks.length === article.segments.length) {
+    for (let index = 0; index < projectedIrBlocks.length; index++) {
+      segmentBySourcePath.set(projectedIrBlocks[index]!.sourcePath, article.segments[index]!);
+    }
+  }
+
+  const permittedWordConstructPaths = new Map<string, Set<string>>();
   for (const finding of lossReport.findings) {
     if (finding.disposition === 'unsupported') {
       throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
@@ -270,12 +364,42 @@ export async function validateAndResolveCompiledArticle(input: {
       ) {
         continue;
       }
+      if (
+        isPermittedNonBlockingWordProperty(finding.construct, finding.disposition, {
+          article,
+          sourcePath: finding.sourcePath,
+          segmentBySourcePath,
+        })
+      ) {
+        let paths = permittedWordConstructPaths.get(finding.construct);
+        if (!paths) {
+          paths = new Set<string>();
+          permittedWordConstructPaths.set(finding.construct, paths);
+        }
+        paths.add(finding.sourcePath);
+        continue;
+      }
       throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
     }
   }
 
+  const metadataWarnings: CompositionNonBlockingMetadataWarning[] = [...permittedWordConstructPaths.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([construct, paths]) => {
+      const sourcePaths = [...paths].sort((left, right) => left.localeCompare(right));
+      const count = sourcePaths.length;
+      return {
+        code: 'COMPOSITION_WORD_PRESENTATION_OVERRIDDEN',
+        articleId: requested.articleId,
+        construct,
+        count,
+        sourcePaths,
+        message: `COMPOSITION_WORD_PRESENTATION_OVERRIDDEN:${requested.articleId}:${construct} (IDML styles overrode non-blocking Word presentation property ${construct} in ${count} location${count === 1 ? '' : 's'})`,
+      };
+    });
+  const warnings = metadataWarnings.map((warning) => warning.message);
+
   // 4. Verify exact block alignment and zero silent prose rewrites
-  const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
   if (projectedIrBlocks.length !== article.segments.length || projectedIrBlocks.length !== requested.blocks.length) {
     throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
   }
@@ -375,18 +499,19 @@ export async function validateAndResolveCompiledArticle(input: {
         );
       }
 
-      // Plain run: check paragraph-level default bold/italic if uniform
+      // Plain run: inherit paragraph-level default bold/italic (including inside mixed-run paragraphs)
       if (
-        !hasPartialInlineFormatting &&
-        (segment.paragraphFormatting?.hasParagraphDefaultBold ||
-          segment.paragraphFormatting?.hasParagraphDefaultItalic)
+        segment.paragraphFormatting?.hasParagraphDefaultBold ||
+        segment.paragraphFormatting?.hasParagraphDefaultItalic
       ) {
         const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
         const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
         const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
         const mapped =
           emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
+          (!hasPartialInlineFormatting
+            ? resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role)
+            : undefined);
         if (!mapped) {
           throw new CompositionRefusalError(
             `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
@@ -438,5 +563,7 @@ export async function validateAndResolveCompiledArticle(input: {
     targetStoryId: requested.targetStoryId,
     capabilities: resolvedCapabilities,
     paragraphs,
+    metadataWarnings,
+    warnings,
   };
 }

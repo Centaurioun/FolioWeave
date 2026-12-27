@@ -24,6 +24,8 @@ import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
 import {
   CompositionRefusalError,
   hasCompiledBlockContent,
+  isPermittedNonBlockingWordProperty,
+  NON_BLOCKING_WORD_PRESENTATION_CONSTRUCTS,
   validateAndResolveCompiledArticle,
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
@@ -191,10 +193,29 @@ export async function composeOverflowSafeV1(input: {
   if (hasEndnoteContent) {
     throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote');
   }
-  if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
+  const projection = projectDocxLedgerParagraphs(ledger.blocks, {
+    ignoreUnsupportedConstruct: (construct) => NON_BLOCKING_WORD_PRESENTATION_CONSTRUCTS.has(construct),
+  });
+  const segmentBySourcePath = new Map<string, StructuredArticle['segments'][number]>();
+  if (projection.blocks.length === article.segments.length) {
+    for (let index = 0; index < projection.blocks.length; index++) {
+      const ledgerBlock = ledger.blocks[projection.blocks[index]!.ledgerSourceOrder];
+      if (ledgerBlock) {
+        segmentBySourcePath.set(ledgerBlock.sourcePath, article.segments[index]!);
+      }
+    }
+  }
+  const hasBlockingLedgerConstruct = ledger.unsupportedConstructs.some(
+    (entry) =>
+      !isPermittedNonBlockingWordProperty(entry.construct, entry.disposition, {
+        article,
+        sourcePath: entry.sourcePath,
+        segmentBySourcePath,
+      }),
+  );
+  if (hasBlockingLedgerConstruct || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
     throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
   }
-  const projection = projectDocxLedgerParagraphs(ledger.blocks);
   if (
     projection.blocks.length !== article.segments.length ||
     projection.blocks.some((projected, index) => {
@@ -377,7 +398,13 @@ export async function composeOverflowSafeV1(input: {
     typographyHash: layout.binding.typographyHash, overflowLayoutSha256,
     orderedFrameIds: [...layout.binding.orderedFrameIds], totalPagesUsed: layout.totalPagesUsed,
     totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount, producerBinding,
-    warnings: [...composed.warnings, 'Approximate structural output only; native layout and overset were not measured.'],
+    warnings: Array.from(
+      new Set([
+        ...composed.warnings,
+        ...compiled.warnings,
+        'Approximate structural output only; native layout and overset were not measured.',
+      ]),
+    ),
     structuralValidationReport: { status: 'passed', sourceSha256: request.idmlSourceSha256, outputSha256: composed.outputSha256,
       sourceBytesPreserved: true, verifiedStories: [item.targetStoryId], unchangedEntryCount,
       nativeLayoutVerified: false },

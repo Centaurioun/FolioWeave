@@ -760,3 +760,475 @@ test('R66: same-role same-source-style blocks differing in direct whole-paragrap
   assert.equal(biResolved.paragraphs[1]!.characterStyleId, 'CharacterStyle/Konusmaci_Kalin');
   assert.equal(biResolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
 });
+
+test('standard Word/Google Docs/LibreOffice DOCX properties pass existing-story-v1 and overflow-safe-v1 with strict ledger preserved and provenance warnings persisted', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-word-props-gate-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Word Props Gate', publicationTitle: 'Dergi' });
+  const sourceIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+
+  const standardWordDocx = await buildCustomDocx(`
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Title"/>
+        <w:spacing w:before="240" w:after="120" w:line="276" w:lineRule="auto"/>
+        <w:jc w:val="center"/>
+        <w:keepNext/>
+        <w:keepLines/>
+        <w:widowControl/>
+        <w:pageBreakBefore w:val="0"/>
+        <w:contextualSpacing/>
+        <w:rPr>
+          <w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/>
+          <w:sz w:val="32"/>
+          <w:lang w:val="tr-TR"/>
+        </w:rPr>
+      </w:pPr>
+      <w:r>
+        <w:rPr>
+          <w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/>
+          <w:sz w:val="32"/>
+          <w:szCs w:val="32"/>
+          <w:color w:val="1A1A1A"/>
+          <w:lang w:val="tr-TR"/>
+        </w:rPr>
+        <w:t>İstanbul Kültür ve Tipografi Dosyası</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:spacing w:after="120"/>
+      </w:pPr>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:spacing w:after="160"/>
+        <w:jc w:val="both"/>
+        <w:ind w:firstLine="360"/>
+        <w:bidi w:val="0"/>
+        <w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs>
+      </w:pPr>
+      <w:r>
+        <w:rPr>
+          <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>
+          <w:sz w:val="22"/>
+          <w:szCs w:val="22"/>
+          <w:color w:val="000000"/>
+          <w:kern w:val="2"/>
+          <w:noProof/>
+          <w:rtl w:val="0"/>
+          <w:cs/>
+          <w:spacing w:val="10"/>
+          <w:w w:val="100"/>
+          <w:position w:val="0"/>
+          <w:lang w:val="tr-TR"/>
+        </w:rPr>
+        <w:t>Standart Word, Google Docs ve LibreOffice çıktıları eksiksiz dizilir.</w:t>
+      </w:r>
+    </w:p>
+  `);
+
+  const idml = await repository.ingestBuffer(project.projectId, 'issue.idml', sourceIdml, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'word-export.docx', standardWordDocx, false);
+  assert.ok(idml.idmlReport);
+  assert.ok(docx.article);
+  const targetStory = idml.idmlReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+
+  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const plan = {
+    ...initialPlan,
+    version: initialPlan.version + 1,
+    updatedAt: new Date().toISOString(),
+    articles: [{
+      articleId: docx.article.articleId,
+      position: 1,
+      sectionLabel: 'Kültür',
+      archetypeCandidates: ['synthetic'],
+      estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: idml.file.fileId,
+      targetStoryId: targetStory.storyId,
+      bindingStatus: 'confirmed' as const,
+      locked: false,
+      reviewRequired: false,
+    }],
+  };
+  repository.saveIssuePlan(plan);
+
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts'));
+  const jobStore = new NativeJobStore(path.join(root, 'jobs'));
+  const approvalStore = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
+  const claimJournal = new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    approvalStorePath: approvalStore.getStoragePath(),
+  });
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore,
+    jobStore,
+    approvalStore,
+    claimJournal,
+    dataRoot,
+    executionAuthorityRoot: path.join(root, 'authority'),
+    pairingSecret: PAIRING_SECRET,
+    approvalHmacKey: APPROVAL_KEY,
+  });
+  const target = await listen(app);
+  t.after(async () => new Promise<void>((resolve, reject) => target.server.close((err) => err ? reject(err) : resolve())));
+
+  // 1. Raw ledger and loss report remain strictly exhaustive (overallDisposition === 'review-required')
+  const compiled = await compileDocxFidelity(standardWordDocx, {
+    articleId: docx.article.articleId,
+    sourceFileId: docx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  assert.equal(compiled.lossReport.overallDisposition, 'review-required');
+  const expectedConstructs = [
+    'paragraph-property:w:bidi',
+    'paragraph-property:w:contextualSpacing',
+    'paragraph-property:w:ind',
+    'paragraph-property:w:jc',
+    'paragraph-property:w:keepLines',
+    'paragraph-property:w:keepNext',
+    'paragraph-property:w:pageBreakBefore',
+    'paragraph-property:w:rPr',
+    'paragraph-property:w:spacing',
+    'paragraph-property:w:tabs',
+    'paragraph-property:w:widowControl',
+    'run-property:w:color',
+    'run-property:w:cs',
+    'run-property:w:kern',
+    'run-property:w:lang',
+    'run-property:w:noProof',
+    'run-property:w:position',
+    'run-property:w:rFonts',
+    'run-property:w:rtl',
+    'run-property:w:spacing',
+    'run-property:w:sz',
+    'run-property:w:szCs',
+    'run-property:w:w',
+  ];
+  const rawFindingConstructs = new Set(compiled.lossReport.findings.map((f) => f.construct));
+  for (const construct of expectedConstructs) {
+    assert.ok(rawFindingConstructs.has(construct), `Raw lossReport must retain ${construct}`);
+  }
+
+  const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
+  const roleStyleMappings = [...new Set(docx.article.segments.map((segment) => segment.role))].map((role) => ({
+    role,
+    paragraphStyleId: role === 'headline' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+  }));
+  const unsignedRequest = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    planId: plan.planId,
+    planVersion: plan.version,
+    mode: 'single' as const,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: targetStory.storyId,
+      lossReportDigest,
+      roleStyleMappings,
+      blocks: docx.article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'word-props-existing-story-001',
+  };
+  const signedRequest = {
+    ...unsignedRequest,
+    proposalDigest: await digestIssueCompositionProposal(unsignedRequest),
+  };
+
+  // 2. existing-story-v1 succeeds with HTTP 201 and persists deterministic provenance warnings
+  const composeRes = await fetch(
+    `${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/compose-idml`,
+    {
+      method: 'POST',
+      headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': target.localApiToken },
+      body: JSON.stringify(signedRequest),
+    },
+  );
+  assert.equal(composeRes.status, 201, await composeRes.clone().text());
+  const composeBody = await composeRes.json() as {
+    composition: {
+      qcArtifactId: string;
+      warnings: string[];
+    };
+  };
+  for (const construct of expectedConstructs) {
+    assert.ok(
+      composeBody.composition.warnings.some((w) =>
+        w.includes(`COMPOSITION_WORD_PRESENTATION_OVERRIDDEN:${docx.article!.articleId}:${construct}`),
+      ),
+      `Persisted composition warnings must include provenance for ${construct}`,
+    );
+  }
+  const qcBytes = await artifactStore.read(composeBody.composition.qcArtifactId);
+  const qcJson = JSON.parse(qcBytes.toString('utf8')) as { warnings: string[] };
+  for (const construct of expectedConstructs) {
+    assert.ok(
+      qcJson.warnings.some((w) =>
+        w.includes(`COMPOSITION_WORD_PRESENTATION_OVERRIDDEN:${docx.article!.articleId}:${construct}`),
+      ),
+      `QC report warnings must include provenance for ${construct}`,
+    );
+  }
+
+  // 3. overflow-safe-v1 also succeeds and returns provenance warnings
+  const overflowUnsigned = {
+    ...unsignedRequest,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    idempotencyKey: 'word-props-overflow-001',
+  };
+  const overflowRequest = {
+    ...overflowUnsigned,
+    proposalDigest: await digestIssueCompositionProposal(overflowUnsigned),
+  } as IssueCompositionRequest;
+  const overflowResult = await composeOverflowSafeV1({
+    request: overflowRequest,
+    sourceIdmlBytes: sourceIdml,
+    article: docx.article,
+    sourceDocxBytes: standardWordDocx,
+  });
+  assert.equal(overflowResult.structuralValidationReport.status, 'passed');
+  for (const construct of expectedConstructs) {
+    assert.ok(
+      overflowResult.warnings.some((w) =>
+        w.includes(`COMPOSITION_WORD_PRESENTATION_OVERRIDDEN:${docx.article!.articleId}:${construct}`),
+      ),
+      `overflow-safe-v1 warnings must include provenance for ${construct}`,
+    );
+  }
+});
+
+test('mixed-run paragraph-default emphasis (<w:pPr><w:rPr>) inherits bold/italic onto plain sibling runs', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-ppr-rpr-mixed-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Mixed Default Emphasis', publicationTitle: 'Dergi' });
+  const sourceIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const idml = await repository.ingestBuffer(project.projectId, 'base.idml', sourceIdml, false);
+  assert.ok(idml.idmlReport);
+  const targetStory = idml.idmlReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+
+  const mixedDefaultDocx = await buildCustomDocx(`
+    <w:p>
+      <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+      <w:r><w:t>Paragraf Varsayılan Vurgu</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:rPr><w:b/><w:lang w:val="tr-TR"/></w:rPr>
+      </w:pPr>
+      <w:r><w:t xml:space="preserve">Varsayılan kalın metin ve </w:t></w:r>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>italik parça</w:t></w:r>
+      <w:r><w:t> birlikte korunur.</w:t></w:r>
+    </w:p>
+  `);
+  const docx = await repository.ingestBuffer(project.projectId, 'mixed-default.docx', mixedDefaultDocx, false);
+  assert.ok(docx.article);
+  assert.equal(docx.article.segments[1]!.paragraphFormatting?.hasParagraphDefaultBold, true);
+
+  const compiled = await compileDocxFidelity(mixedDefaultDocx, {
+    articleId: docx.article.articleId,
+    sourceFileId: docx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
+  const requestedBase: IssueCompositionRequest['articles'][number] = {
+    articleId: docx.article.articleId,
+    docxFileId: docx.file.fileId,
+    docxSha256: docx.file.sha256,
+    targetStoryId: targetStory.storyId,
+    lossReportDigest,
+    roleStyleMappings: [
+      { role: 'headline', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+      { role: 'body', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+    ],
+    emphasisStyleMappings: {
+      bold: 'CharacterStyle/Konusmaci_Kalin',
+      italic: 'CharacterStyle/Vurgu_Italik',
+    },
+    blocks: docx.article.segments.map((segment, orderIndex) => ({
+      sourceBlockId: segment.sourceBlockId,
+      orderIndex,
+      role: segment.role,
+      preservationStatus: segment.preservationStatus,
+    })),
+  };
+
+  const resolved = await validateAndResolveCompiledArticle({
+    article: docx.article,
+    sourceDocxBytes: mixedDefaultDocx,
+    requested: requestedBase,
+  });
+  assert.deepEqual(resolved.paragraphs[1]!.characterRuns, [
+    { text: 'Varsayılan kalın metin ve ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+    { text: 'italik parça', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+    { text: ' birlikte korunur.', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+  ]);
+  assert.ok(
+    resolved.metadataWarnings.some((w) => w.construct === 'paragraph-property:w:rPr'),
+    'Structured metadataWarnings must record paragraph-property:w:rPr',
+  );
+
+  // Missing bold emphasis mapping on mixed-run paragraph with paragraph-default bold fails closed
+  await assert.rejects(
+    validateAndResolveCompiledArticle({
+      article: docx.article,
+      sourceDocxBytes: mixedDefaultDocx,
+      requested: {
+        ...requestedBase,
+        emphasisStyleMappings: { italic: 'CharacterStyle/Vurgu_Italik' },
+      },
+    }),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/,
+  );
+
+  // End-to-end overflow-safe-v1 preserves mixed-run paragraph-default bold in output Story XML
+  const overflowUnsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    planId: 'plan-mixed-default-1',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [requestedBase],
+    idempotencyKey: 'mixed-default-overflow-001',
+  };
+  const overflowRequest = {
+    ...overflowUnsigned,
+    proposalDigest: await digestIssueCompositionProposal(overflowUnsigned),
+  } as IssueCompositionRequest;
+  const overflowResult = await composeOverflowSafeV1({
+    request: overflowRequest,
+    sourceIdmlBytes: sourceIdml,
+    article: docx.article,
+    sourceDocxBytes: mixedDefaultDocx,
+  });
+  const outZip = await JSZip.loadAsync(overflowResult.buffer);
+  const storyXml = await outZip.file(targetStory.filePath)!.async('string');
+  const extracted = extractStoryParagraphsFromXml(storyXml);
+  assert.deepEqual(extracted[1]!.characterRuns, [
+    { text: 'Varsayılan kalın metin ve ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+    { text: 'italik parça', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+    { text: ' birlikte korunur.', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+  ]);
+});
+
+test('blocking Word properties and guarded pPr/rPrChange still fail closed with COMPOSITION_DOCX_FIDELITY_UNSUPPORTED', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-blocking-word-props-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Blocking Props', publicationTitle: 'Dergi' });
+
+  const blockingCases: Array<{ name: string; bodyXml: string }> = [
+    {
+      name: 'w:numPr',
+      bodyXml: `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Liste maddesi</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:framePr',
+      bodyXml: `<w:p><w:pPr><w:framePr w:w="2880"/></w:pPr><w:r><w:t>Çerçeve metni</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:pPrChange',
+      bodyXml: `<w:p><w:pPr><w:pPrChange w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>Değişen paragraf</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'pPr:rPrChange',
+      bodyXml: `<w:p><w:pPr><w:rPr><w:b/><w:rPrChange w:id="2" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr></w:pPr><w:r><w:t>Gizli değişiklik</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:strike',
+      bodyXml: `<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Üstü çizili</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:dstrike',
+      bodyXml: `<w:p><w:r><w:rPr><w:dstrike/></w:rPr><w:t>Çift üstü çizili</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:vertAlign',
+      bodyXml: `<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>Üst simge</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:highlight',
+      bodyXml: `<w:p><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>Vurgulu</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:shd',
+      bodyXml: `<w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="FFFF00"/></w:rPr><w:t>Gölgeli</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'w:rPrChange',
+      bodyXml: `<w:p><w:r><w:rPr><w:rPrChange w:id="3" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>Revizyonlu koşu</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'unknown-pPr-tag',
+      bodyXml: `<w:p><w:pPr><w:customUnknownPPr/></w:pPr><w:r><w:t>Bilinmeyen paragraf özelliği</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'unknown-rPr-tag',
+      bodyXml: `<w:p><w:r><w:rPr><w:customUnknownRPr/></w:rPr><w:t>Bilinmeyen koşu özelliği</w:t></w:r></w:p>`,
+    },
+  ];
+
+  for (const testCase of blockingCases) {
+    const docxBytes = await buildCustomDocx(testCase.bodyXml);
+    const ingested = await repository.ingestBuffer(project.projectId, `${testCase.name}.docx`, docxBytes, false);
+    assert.ok(ingested.article, `Ingest should succeed for ${testCase.name}`);
+    const compiled = await compileDocxFidelity(docxBytes, {
+      articleId: ingested.article.articleId,
+      sourceFileId: ingested.file.fileId,
+      fileName: 'composition-source.docx',
+    });
+    const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
+    await assert.rejects(
+      validateAndResolveCompiledArticle({
+        article: ingested.article,
+        sourceDocxBytes: docxBytes,
+        requested: {
+          articleId: ingested.article.articleId,
+          docxFileId: ingested.file.fileId,
+          docxSha256: ingested.file.sha256,
+          targetStoryId: 'u320',
+          lossReportDigest,
+          roleStyleMappings: [...new Set(ingested.article.segments.map((s) => s.role))].map((role) => ({
+            role,
+            paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+          })),
+          blocks: ingested.article.segments.map((s, orderIndex) => ({
+            sourceBlockId: s.sourceBlockId,
+            orderIndex,
+            role: s.role,
+            preservationStatus: s.preservationStatus,
+          })),
+        },
+      }),
+      /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
+      `Blocking construct ${testCase.name} must fail closed with COMPOSITION_DOCX_FIDELITY_UNSUPPORTED`,
+    );
+  }
+});

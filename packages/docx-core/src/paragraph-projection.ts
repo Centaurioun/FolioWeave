@@ -50,20 +50,31 @@ export function hasParagraphContent(input: ParagraphContentPresence): boolean {
   );
 }
 
+export interface LedgerProjectionOptions {
+  ignoreUnsupportedConstruct?: (construct: string) => boolean;
+}
+
 /**
  * Returns `true` if a raw `ContentLedgerBlock` carries content and should not
  * be skipped as an empty spacer paragraph during layout projection.
  */
-export function hasLedgerBlockContent(block: ContentLedgerBlock): boolean {
+export function hasLedgerBlockContent(
+  block: ContentLedgerBlock,
+  options?: LedgerProjectionOptions,
+): boolean {
   if (block.kind !== 'paragraph') {
     return true;
   }
+  const ignore = options?.ignoreUnsupportedConstruct;
+  const effectiveUnsupportedCount = ignore
+    ? block.unsupportedConstructs.filter((construct) => !ignore(construct)).length
+    : block.unsupportedConstructs.length;
   return hasParagraphContent({
     text: block.text,
     revisionCount: block.revisions.length,
     hasMedia: block.media.length > 0,
     hasNoteReferences: block.noteReferences.length > 0,
-    unsupportedConstructCount: block.unsupportedConstructs.length,
+    unsupportedConstructCount: effectiveUnsupportedCount,
   });
 }
 
@@ -148,7 +159,8 @@ export function inferDocxParagraphRoleAndHeading(
  * rules used by `parseDocxBuffer`.
  */
 export function projectDocxLedgerParagraphs(
-  ledgerBlocks: readonly ContentLedgerBlock[]
+  ledgerBlocks: readonly ContentLedgerBlock[],
+  options?: LedgerProjectionOptions,
 ): DocxLedgerProjectionResult {
   const blocks: ProjectedDocxBlock[] = [];
   const flowBlocks: EditorialFlowBlock[] = [];
@@ -156,7 +168,7 @@ export function projectDocxLedgerParagraphs(
   let nonEmptyParagraphIndex = 0;
 
   for (const block of ledgerBlocks) {
-    if (!hasLedgerBlockContent(block)) {
+    if (!hasLedgerBlockContent(block, options)) {
       omittedEmptyParagraphCount++;
       continue;
     }

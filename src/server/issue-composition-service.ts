@@ -252,9 +252,16 @@ export class IssueCompositionService {
         throw new Error(`COMPOSITION_QC_NOT_COMPLETE:${output.classification}`);
       }
 
+      const mergedWarnings = Array.from(
+        new Set([
+          ...output.warnings,
+          ...validated.compiledArticles.flatMap((item) => item.warnings),
+        ]),
+      );
+
       derivative = await this.getOrPutArtifact('derivative', request.projectId, sourceArtifact.artifactId, job.jobId, output.bytes);
       await this.dependencies.fault?.('after-derivative');
-      const qcPayload = this.buildQc(request, digest, derivative.sha256, output, validated.compositionMetadata);
+      const qcPayload = this.buildQc(request, digest, derivative.sha256, output, validated.compositionMetadata, mergedWarnings);
       qcArtifact = await this.getOrPutArtifact('report', request.projectId, sourceArtifact.artifactId, job.jobId, qcPayload);
       await this.dependencies.fault?.('after-qc');
 
@@ -265,7 +272,7 @@ export class IssueCompositionService {
         classification: output.classification,
         producerBinding: output.producerBinding,
         compositionMetadata: validated.compositionMetadata,
-        warnings: output.warnings,
+        warnings: mergedWarnings,
       }, saved);
       await this.dependencies.fault?.('before-pending-record');
       this.dependencies.repository.saveIssueComposition(pendingRecord);
@@ -488,6 +495,7 @@ export class IssueCompositionService {
     derivativeSha256: string,
     output: IssueCompositionOutput,
     compositionMetadata: CompositionJobMetadata,
+    warnings: string[] = output.warnings,
   ): Buffer {
     return Buffer.from(JSON.stringify({
       schemaVersion: '1.0.0', kind: 'editable-idml-structural-qc', classification: output.classification,
@@ -497,7 +505,7 @@ export class IssueCompositionService {
       capabilities: compositionMetadata.capabilities,
       articleLossReportDigests: compositionMetadata.articleLossReportDigests,
       compositionMetadata,
-      articles: request.articles, derivativeSha256, warnings: output.warnings,
+      articles: request.articles, derivativeSha256, warnings,
       ...(output.producerBinding ? { producerBinding: output.producerBinding } : {}),
       structuralValidationReport: output.structuralValidationReport,
       overset: 'not-measured', nativeLayoutVerified: false, nativeCompatibility: 'NOT TESTED',
