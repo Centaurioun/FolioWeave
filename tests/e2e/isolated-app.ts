@@ -1,5 +1,6 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
+import { build as buildEsbuild } from 'esbuild';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
@@ -27,6 +28,36 @@ export interface IsolatedAppServer {
   port: number;
   dataRoot: string;
   stop: () => Promise<void>;
+}
+
+let composerContextHarnessBundlePromise: Promise<string> | null = null;
+
+function getComposerContextHarnessBundle(): Promise<string> {
+  if (!composerContextHarnessBundlePromise) {
+    composerContextHarnessBundlePromise = buildEsbuild({
+      entryPoints: [path.resolve('tests/e2e/composer-context-harness.tsx')],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      jsx: 'automatic',
+      write: false,
+      define: {
+        'process.env.NODE_ENV': '"production"',
+      },
+    })
+      .then((result) => {
+        const output = result.outputFiles?.[0]?.text;
+        if (!output) {
+          throw new Error('Failed to bundle tests/e2e/composer-context-harness.tsx for E2E static server.');
+        }
+        return output;
+      })
+      .catch((error) => {
+        composerContextHarnessBundlePromise = null;
+        throw error;
+      });
+  }
+  return composerContextHarnessBundlePromise;
 }
 
 export async function startIsolatedAppServer(options: IsolatedAppServerOptions = {}): Promise<IsolatedAppServer> {
@@ -87,6 +118,18 @@ export async function startIsolatedAppServer(options: IsolatedAppServerOptions =
       pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
       nativeDiscoveryEnabled: true,
       approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
+    });
+    app.get('/tests/e2e/composer-context-harness.html', (_request, response) => {
+      const html = readFileSync(path.resolve('tests/e2e/composer-context-harness.html'), 'utf8');
+      const token = app.locals.localApiToken as string;
+      response.type('html').send(html.replace('<head>', `<head><meta name="folioweave-local-token" content="${token}" />`));
+    });
+    app.get('/tests/e2e/composer-context-harness.tsx', (_request, response, next) => {
+      void getComposerContextHarnessBundle()
+        .then((code) => {
+          response.type('application/javascript').send(code);
+        })
+        .catch(next);
     });
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
