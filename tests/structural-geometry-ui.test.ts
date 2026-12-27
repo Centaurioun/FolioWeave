@@ -45,18 +45,100 @@ test('orphan stories are explicitly inspection-only', () => {
   assert.match(html, /Yetim.*Salt okunur/);
 });
 
-test('layer settings change SVG evidence and omit raw-object geometry from the spatial canvas', () => {
+test('layer settings change HTML canvas evidence, render native buttons, and omit raw-object geometry from the spatial canvas', () => {
   const spread = report.spreads[0]!;
-  const base = { activeSpread: spread, spreadImages: [], spreadFrames: report.textFrames.filter((frame) => frame.spreadId === spread.spreadId), selectedFrameId: null, onSelectFrame: () => {}, findings: report.findings };
+  const base = { activeSpread: spread, spreadImages: [], spreadFrames: report.textFrames.filter((frame) => frame.spreadId === spread.spreadId), selectedFrameId: 'tf-resolved', onSelectFrame: () => {}, findings: report.findings };
   const full = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { ...base, layers: DEFAULT_GEOMETRY_LAYERS }));
-  assert.match(full, /tf-resolved/);
-  assert.match(full, /Raw object coordinates are listed in inspector/);
-  assert.match(full, /warning: AMBIGUOUS_RESOLUTION/);
-  const hidden = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { ...base, layers: { ...DEFAULT_GEOMETRY_LAYERS, text: false, identity: false, raw: false, findings: false, pages: false } }));
-  assert.doesNotMatch(hidden, /tf-resolved/);
+  assert.doesNotMatch(full, /<svg\b/);
+  assert.match(full, /id="structural-spread-canvas"/);
+  assert.match(full, /role="region"/);
+  assert.match(full, /aspect-ratio:1\.5/);
+  assert.match(full, /<button[^>]*type="button"[^>]*data-structural-frame="tf-resolved"/);
+  assert.match(full, /aria-pressed="true"/);
+  assert.match(full, /aria-label="TextFrame: tf-resolved/);
+  assert.match(full, /focus-visible:ring-2/);
+  assert.doesNotMatch(full, /data-structural-frame="tf-ambiguous"/);
+  assert.match(full, /<footer[\s\S]*Raw object coordinates are listed in inspector[\s\S]*<\/footer>/);
+  assert.match(full, /<footer[\s\S]*warning: AMBIGUOUS_RESOLUTION[\s\S]*<\/footer>/);
+  const hidden = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { ...base, layers: { ...DEFAULT_GEOMETRY_LAYERS, text: false, identity: false, raw: false, resolved: false, ambiguous: false, findings: false, pages: false } }));
+  assert.doesNotMatch(hidden, /data-structural-frame="tf-resolved"/);
   assert.doesNotMatch(hidden, /warning: AMBIGUOUS_RESOLUTION/);
   assert.doesNotMatch(hidden, /Raw object coordinates are listed in inspector/);
-  assert.match(full, /raw-object geometry from the spatial canvas|Raw object coordinates are listed/);
+  assert.doesNotMatch(hidden, /Ambiguous raw-object bounds remain in inspector/);
+});
+
+test('normalized HTML canvas renders negative-X facing-page spreads and stacks smaller nested text frames above larger frames and images', () => {
+  const facingSpread = {
+    spreadId: 'spread-facing-1',
+    filePath: 'Spreads/Spread_facing.xml',
+    spreadType: 'document-spread' as const,
+    pageCount: 2,
+    pages: [
+      { pageId: 'page-verso', name: '2', appliedMaster: null, geometricBounds: null, rawBounds: null, worldBounds: { top: 0, left: -600, bottom: 1000, right: 0 } },
+      { pageId: 'page-recto', name: '3', appliedMaster: null, geometricBounds: null, rawBounds: null, worldBounds: { top: 0, left: 0, bottom: 1000, right: 600 } },
+    ],
+    textFrameIds: ['tf-verso-outer', 'tf-verso-inner'],
+    imageFrameIds: ['img-bg'],
+  };
+  const bgImage = {
+    frameId: 'img-bg',
+    spreadId: 'spread-facing-1',
+    spreadType: 'document-spread' as const,
+    isVisible: true,
+    pageId: 'page-verso',
+    pageName: '2',
+    nestingDepth: 0,
+    resolutionConfidence: 'exact' as const,
+    linkedResourceUri: 'file:///hero.tif',
+    bounds: null,
+    worldBounds: { top: 0, left: -600, bottom: 1000, right: 0 },
+    geometry: { version: '1.0.0' as const, coordinateFrame: 'spread-world' as const, geometryResolution: 'resolved' as const },
+  };
+  const outerFrame = {
+    frameId: 'tf-verso-outer',
+    spreadId: 'spread-facing-1',
+    spreadType: 'document-spread' as const,
+    isVisible: true,
+    pageId: 'page-verso',
+    pageName: '2',
+    parentStoryId: 'story-active',
+    parentStoryResolved: true,
+    previousFrameId: null,
+    nextFrameId: null,
+    nestingDepth: 0,
+    resolutionConfidence: 'exact' as const,
+    bounds: null,
+    worldBounds: { top: 100, left: -540, bottom: 900, right: -60 },
+    geometry: { version: '1.0.0' as const, coordinateFrame: 'spread-world' as const, geometryResolution: 'resolved' as const },
+  };
+  const innerFrame = {
+    ...outerFrame,
+    frameId: 'tf-verso-inner',
+    worldBounds: { top: 200, left: -480, bottom: 400, right: -120 },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(StructuralSpreadCanvas, {
+      activeSpread: facingSpread,
+      spreadImages: [bgImage],
+      spreadFrames: [outerFrame, innerFrame],
+      selectedFrameId: null,
+      onSelectFrame: () => {},
+      layers: DEFAULT_GEOMETRY_LAYERS,
+    })
+  );
+
+  // Non-A4 1200x1000 spread -> aspect-ratio 1.2; verso at left:0%, recto at left:50%
+  assert.match(html, /aspect-ratio:1\.2/);
+  assert.match(html, /data-structural-page="page-verso"[^>]*style="left:0%;top:0%;width:50%;height:100%;z-index:1"/);
+  assert.match(html, /data-structural-page="page-recto"[^>]*style="left:50%;top:0%;width:50%;height:100%;z-index:1"/);
+  assert.match(html, /Sayfa 2 \(page-verso\)/);
+  assert.match(html, /Sayfa 3 \(page-recto\)/);
+
+  // Verso frames normalized into positive percentages without clipping
+  assert.match(html, /data-structural-frame="tf-verso-outer"[^>]*style="left:5%;top:10%;width:40%;height:80%;z-index:20"/);
+  assert.match(html, /data-structural-frame="tf-verso-inner"[^>]*style="left:10%;top:20%;width:30%;height:20%;z-index:21"/);
+  assert.match(html, /data-structural-image="img-bg"[^>]*style="left:0%;top:0%;width:50%;height:100%;z-index:10"/);
 });
 
 test('legacy geometry reports explain unavailable positioning and preserve IDs and raw coordinates in the inspector', () => {
@@ -65,7 +147,8 @@ test('legacy geometry reports explain unavailable positioning and preserve IDs a
   const spread = report.spreads[0]!;
   const canvas = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, { activeSpread: spread, spreadImages: [legacyImage as never], spreadFrames: [legacyFrame as never], selectedFrameId: null, onSelectFrame: () => {} }));
   assert.match(canvas, /2.*nesne.*konumlandırılamadı|konumlandırılamayan nesne: 2/i);
-  assert.doesNotMatch(canvas, /<rect[^>]*x="22"[^>]*y="11"/);
+  assert.doesNotMatch(canvas, /data-structural-frame="legacy-tf"/);
+  assert.doesNotMatch(canvas, /data-structural-image="legacy-image"/);
   const inspector = renderToStaticMarkup(React.createElement(StructuralGeometryInspector, { report: { ...report, textFrames: [legacyFrame], imageFrames: [legacyImage] } as never, spreadId: 'spread-syn-1', layers: DEFAULT_GEOMETRY_LAYERS, onToggleLayer: () => {} }));
   assert.match(inspector, /legacy-tf/);
   assert.match(inspector, /legacy-image/);
