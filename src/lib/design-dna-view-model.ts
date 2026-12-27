@@ -163,6 +163,7 @@ export function getAvailableEraIds(designDna?: ProjectDesignDnaSummaryDto): stri
   if (!designDna) return [];
   return uniqueSorted([
     designDna.activeEraId,
+    ...(designDna.availableEraIds ?? []),
     ...designDna.eras.map((era) => era.eraId),
     ...Object.keys(designDna.eraSnapshots ?? {}),
   ]);

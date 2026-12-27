@@ -1838,7 +1838,7 @@ test('creates a new Design Era inline, switches eras with zero network calls, re
 
   // Unapproved candidates in era-2026-fall must NOT be ranked in article recommendations
   const recommendationsSection = page.locator('section[aria-labelledby="arketip-onerileri-baslik"]');
-  await expect(recommendationsSection).toContainText('Seçili dönem için onaylı mizanpaj arketipi yok');
+  await expect(recommendationsSection).toContainText('Seçili dönem (era-2026-fall) için henüz onaylanmış arketip bulunmuyor');
 
   // Switch back to non-active era (era-2026-default) and verify ZERO network requests are fired
   const networkRequestsDuringSwitch: string[] = [];
@@ -1878,7 +1878,7 @@ test('creates a new Design Era inline, switches eras with zero network calls, re
   // Switching back to era-2026-fall immediately hides era-2026-default approved recommendations with 0 network calls
   page.on('request', onRequest);
   await eraSelect.selectOption('era-2026-fall');
-  await expect(recommendationsSection).toContainText('Seçili dönem için onaylı mizanpaj arketipi yok');
+  await expect(recommendationsSection).toContainText('Seçili dönem (era-2026-fall) için henüz onaylanmış arketip bulunmuyor');
   page.off('request', onRequest);
   expect(networkRequestsDuringSwitch).toEqual([]);
 
