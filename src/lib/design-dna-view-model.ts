@@ -12,6 +12,7 @@ import type {
   DesignEraSnapshotDto,
   EditorialOverrideTraceDto,
   ProjectDesignDnaSummaryDto,
+  WorkspaceSnapshot,
 } from './api.ts';
 
 function uniqueSorted(values: Iterable<string>): string[] {
@@ -318,4 +319,82 @@ export function resolveSelectedEraViewModel(params: {
     overrideTraces: snapshot.overrideTraces,
     styleReadout: buildStyleReadout(selectedEra, designProfile),
   };
+}
+
+export interface ViewedDesignDnaState {
+  projectId: string;
+  eraId: string;
+  designProfile: DesignProfile;
+  designDna: ProjectDesignDnaSummaryDto | null;
+}
+
+export function resolveViewedDesignDna(params: {
+  snapshot: WorkspaceSnapshot | null;
+  selectedProjectId: string;
+  selectedDesignEraId: string;
+  viewedState: ViewedDesignDnaState | null;
+}): {
+  effectiveEraId: string;
+  designProfile: DesignProfile | null;
+  designDna: ProjectDesignDnaSummaryDto | undefined;
+  matchesSelectedEra: boolean;
+} {
+  const { snapshot } = params;
+  if (!snapshot) {
+    return {
+      effectiveEraId: params.selectedDesignEraId.trim() || 'era-2026-default',
+      designProfile: null,
+      designDna: undefined,
+      matchesSelectedEra: false,
+    };
+  }
+  const snapshotEraId = snapshot.designDna?.activeEraId ?? 'era-2026-default';
+  const effectiveEraId = params.selectedDesignEraId.trim() || snapshotEraId;
+  if (
+    params.viewedState &&
+    params.viewedState.projectId === params.selectedProjectId &&
+    params.viewedState.eraId === effectiveEraId
+  ) {
+    return {
+      effectiveEraId,
+      designProfile: params.viewedState.designProfile,
+      designDna: params.viewedState.designDna ?? snapshot.designDna,
+      matchesSelectedEra:
+        !params.viewedState.designDna ||
+        params.viewedState.designDna.activeEraId === effectiveEraId,
+    };
+  }
+  const hasHydratedEra = Boolean(snapshot.designDna?.eraSnapshots?.[effectiveEraId]);
+  return {
+    effectiveEraId,
+    designProfile: snapshot.designProfile,
+    designDna: snapshot.designDna,
+    matchesSelectedEra:
+      !snapshot.designDna ||
+      snapshot.designDna.activeEraId === effectiveEraId ||
+      hasHydratedEra,
+  };
+}
+
+export function validateNewDesignEraInput(input: {
+  eraId: string;
+  eraLabel: string;
+}):
+  | { valid: true; eraId: string; eraLabel: string }
+  | { valid: false; error: string } {
+  const eraId = input.eraId.trim();
+  const eraLabel = input.eraLabel.trim();
+  if (!eraId) {
+    return { valid: false, error: 'Lütfen geçerli bir dönem kimliği (eraId) girin.' };
+  }
+  if (eraId.length > 80) {
+    return { valid: false, error: 'Dönem kimliği en fazla 80 karakter olabilir.' };
+  }
+  if (!eraLabel) {
+    return { valid: false, error: 'Lütfen dönem için açıklayıcı bir etiket girin.' };
+  }
+  if (eraLabel.length > 120) {
+    return { valid: false, error: 'Dönem etiketi en fazla 120 karakter olabilir.' };
+  }
+  return { valid: true, eraId, eraLabel };
 }
