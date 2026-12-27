@@ -1089,6 +1089,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
+  const isDesignDnaWriteBlockedError = (message: string): boolean =>
+    message.startsWith('REPOSITORY_READ_ONLY') ||
+    message.startsWith('PROJECT_WRITER_') ||
+    message.startsWith('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+
   app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
@@ -1105,6 +1110,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (isDesignDnaWriteBlockedError(message)) {
+        return res.status(503).json({ error: message });
+      }
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
       return res.status(status).json({ error: message });
     }
@@ -1126,6 +1134,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (isDesignDnaWriteBlockedError(message)) {
+        return res.status(503).json({ error: message });
+      }
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
           error: message,
@@ -1160,6 +1171,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (isDesignDnaWriteBlockedError(message)) {
+        return res.status(503).json({ error: message });
+      }
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
           error: message,
@@ -1190,6 +1204,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(201).json(result);
     } catch (err) {
       const message = (err as Error).message;
+      if (isDesignDnaWriteBlockedError(message)) {
+        return res.status(503).json({ error: message });
+      }
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
           error: message,

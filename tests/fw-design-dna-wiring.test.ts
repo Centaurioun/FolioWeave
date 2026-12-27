@@ -27,7 +27,10 @@ import {
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { SCHEMA_VERSION } from '../packages/contracts/src/index.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
-import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
+import {
+  createLeasedTestProjectRepository,
+  releaseLeasedTestProjectRepository,
+} from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
 import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
@@ -273,6 +276,10 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       Origin: baseUrl,
       [LOCAL_API_TOKEN_HEADER]: 'wrong-token-value-123456789012345678901234567890',
     };
+
+    let createdProjectId = '';
+    let reloadedFirstRuleId = '';
+    let reloadedCurrentVersion = 0;
 
     try {
       // 1. Create a real user project; before any IDML ingest, GET summary & bundle are read-only and do not fabricate state
@@ -631,21 +638,42 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
         reloadedSnap.designDna.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
         'approved'
       );
-      // Stale version is still rejected deterministically after repository reload
+      createdProjectId = created.projectId;
+      reloadedFirstRuleId = firstRuleId;
+      reloadedCurrentVersion = currentVersion;
+      // Read-only reload refuses writes before inspecting version conflict
       assert.throws(
         () =>
           reloadedRepo.reviewDesignDnaRule(created.projectId, firstRuleId, {
             decision: 'rejected',
             actorId: 'editor-after-reload',
-            reason: 'Yeniden yükleme sonrası eski sürüm reddi',
+            reason: 'Salt okunur depoda yazma reddi',
             expectedEraId: 'era-2026-sonbahar',
             expectedStateVersion: currentVersion - 1,
           }),
-        /DESIGN_DNA_VERSION_CONFLICT/
+        /REPOSITORY_READ_ONLY/
       );
     } finally {
       server.close();
     }
+
+    // Stale version is still rejected deterministically after writable repository reload
+    await releaseLeasedTestProjectRepository(repo);
+    const writableReloadedRepo = await createLeasedTestProjectRepository(tmpDir);
+    await writableReloadedRepo.ensureInitialized();
+    const reloadedAfterRelease = writableReloadedRepo.getWorkspaceSnapshot(createdProjectId);
+    assert.ok(reloadedAfterRelease?.designDna);
+    assert.throws(
+      () =>
+        writableReloadedRepo.reviewDesignDnaRule(createdProjectId, reloadedFirstRuleId, {
+          decision: 'rejected',
+          actorId: 'editor-after-reload',
+          reason: 'Yeniden yükleme sonrası eski sürüm reddi',
+          expectedEraId: 'era-2026-sonbahar',
+          expectedStateVersion: reloadedCurrentVersion - 1,
+        }),
+      /DESIGN_DNA_VERSION_CONFLICT/
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -1595,6 +1623,10 @@ test('11. Review transition semantics contract: reversible latest-decision overw
       [LOCAL_API_TOKEN_HEADER]: localApiToken,
     };
 
+    let reloadedProjectId = '';
+    let reloadedTargetArchId = '';
+    let reloadedStaleVersion = 0;
+
     try {
       const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
 
@@ -1830,20 +1862,661 @@ test('11. Review transition semantics contract: reversible latest-decision overw
       assert.equal(reloadedRule?.status, 'rejected');
       assert.equal(reloadedRule?.provenance.reviewedBy, 'editor-beta');
       assert.equal(reloadedRule?.provenance.reviewNote, 'Kural reddi');
+      reloadedProjectId = project.projectId;
+      reloadedTargetArchId = targetArch.archetypeId;
+      reloadedStaleVersion = v1;
+      // Read-only reload refuses writes before inspecting version conflict
       assert.throws(
         () =>
           reloadedRepo.reviewDesignDnaArchetype(project.projectId, targetArch.archetypeId, {
             decision: 'approved',
             actorId: 'editor-stale-reload',
-            reason: 'Reload sonrası bayat sürüm',
+            reason: 'Salt okunur depoda yazma reddi',
             expectedStateVersion: v1,
           }),
-        /DESIGN_DNA_VERSION_CONFLICT/
+        /REPOSITORY_READ_ONLY/
+      );
+    } finally {
+      server.close();
+    }
+
+    // Writable reload still rejects stale versions deterministically
+    await releaseLeasedTestProjectRepository(repo);
+    const writableReloadedRepo = await createLeasedTestProjectRepository(tmpDir);
+    await writableReloadedRepo.ensureInitialized();
+    assert.throws(
+      () =>
+        writableReloadedRepo.reviewDesignDnaArchetype(reloadedProjectId, reloadedTargetArchId, {
+          decision: 'approved',
+          actorId: 'editor-stale-reload',
+          reason: 'Reload sonrası bayat sürüm',
+          expectedStateVersion: reloadedStaleVersion,
+        }),
+      /DESIGN_DNA_VERSION_CONFLICT/
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('12. Repository Design DNA mutation methods enforce pre-mutation assertWritable() for read-only, unleased, and revoked-lease repositories without mutating in-memory state', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-write-guards-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(tmpDir);
+    await repo.ensureInitialized();
+    const project = repo.createProject({
+      name: 'Write Guard Test Project',
+      publicationTitle: 'Yazma Koruması Dergisi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    await repo.ingestBuffer(project.projectId, 'guard-issue.idml', idmlBuf, false);
+
+    const initialSummary = repo.getDesignDnaSummary(project.projectId);
+    assert.ok(initialSummary);
+    const ruleId = initialSummary.rules[0]!.ruleId;
+    const archId = initialSummary.archetypes[0]!.archetypeId;
+    const activeEraId = initialSummary.activeEraId;
+    const committedVersion = initialSummary.stateVersion;
+
+    // 1. Read-only repository rejects all 4 mutations (and rejects before project lookup)
+    const readOnlyRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'), undefined, {
+      accessMode: 'read-only',
+    });
+    await readOnlyRepo.ensureInitialized();
+    const readOnlyBeforeSummary = structuredClone(readOnlyRepo.getDesignDnaSummary(project.projectId));
+    const readOnlyBeforeProfile = structuredClone(readOnlyRepo.getWorkspaceSnapshot(project.projectId)?.designProfile);
+
+    assert.throws(
+      () => readOnlyRepo.extractDesignDna('non-existent-project-id', { eraId: 'era-blocked' }),
+      /REPOSITORY_READ_ONLY/
+    );
+    assert.throws(
+      () => readOnlyRepo.extractDesignDna(project.projectId, { eraId: 'era-blocked', eraLabel: 'Blocked' }),
+      /REPOSITORY_READ_ONLY/
+    );
+    assert.throws(
+      () =>
+        readOnlyRepo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-ro',
+          reason: 'Read-only rule review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /REPOSITORY_READ_ONLY/
+    );
+    assert.throws(
+      () =>
+        readOnlyRepo.reviewDesignDnaArchetype(project.projectId, archId, {
+          decision: 'approved',
+          actorId: 'editor-ro',
+          reason: 'Read-only archetype review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /REPOSITORY_READ_ONLY/
+    );
+    assert.throws(
+      () =>
+        readOnlyRepo.recordDesignDnaOverride(project.projectId, {
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-ro',
+          reason: 'Read-only override',
+          expectedStateVersion: committedVersion,
+        }),
+      /REPOSITORY_READ_ONLY/
+    );
+    assert.deepEqual(readOnlyRepo.getDesignDnaSummary(project.projectId), readOnlyBeforeSummary);
+    assert.deepEqual(readOnlyRepo.getWorkspaceSnapshot(project.projectId)?.designProfile, readOnlyBeforeProfile);
+
+    // 2. Unleased repository rejects all 4 mutations with PROJECT_WRITER_AUTHORITY_REQUIRED
+    const unleasedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const unleasedBeforeSummary = unleasedRepo.getDesignDnaSummary(project.projectId);
+    const unleasedBeforeProfile = unleasedRepo.getWorkspaceSnapshot(project.projectId)?.designProfile;
+
+    assert.throws(
+      () => unleasedRepo.extractDesignDna(project.projectId, { eraId: 'era-unleased' }),
+      /PROJECT_WRITER_AUTHORITY_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        unleasedRepo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-unleased',
+          reason: 'Unleased rule review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        unleasedRepo.reviewDesignDnaArchetype(project.projectId, archId, {
+          decision: 'approved',
+          actorId: 'editor-unleased',
+          reason: 'Unleased archetype review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        unleasedRepo.recordDesignDnaOverride(project.projectId, {
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-unleased',
+          reason: 'Unleased override',
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_REQUIRED/
+    );
+    assert.deepEqual(unleasedRepo.getDesignDnaSummary(project.projectId), unleasedBeforeSummary);
+    assert.deepEqual(unleasedRepo.getWorkspaceSnapshot(project.projectId)?.designProfile, unleasedBeforeProfile);
+
+    // 3. Revoked writer lease rejects all 4 mutations with PROJECT_WRITER_AUTHORITY_RELEASED
+    const revokedBeforeSummary = structuredClone(repo.getDesignDnaSummary(project.projectId));
+    const revokedBeforeProfile = structuredClone(repo.getWorkspaceSnapshot(project.projectId)?.designProfile);
+    await releaseLeasedTestProjectRepository(repo);
+
+    assert.throws(
+      () => repo.extractDesignDna(project.projectId, { eraId: 'era-released' }),
+      /PROJECT_WRITER_AUTHORITY_RELEASED/
+    );
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-released',
+          reason: 'Released lease rule review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_RELEASED/
+    );
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaArchetype(project.projectId, archId, {
+          decision: 'approved',
+          actorId: 'editor-released',
+          reason: 'Released lease archetype review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_RELEASED/
+    );
+    assert.throws(
+      () =>
+        repo.recordDesignDnaOverride(project.projectId, {
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-released',
+          reason: 'Released lease override',
+          expectedStateVersion: committedVersion,
+        }),
+      /PROJECT_WRITER_AUTHORITY_RELEASED/
+    );
+    assert.deepEqual(repo.getDesignDnaSummary(project.projectId), revokedBeforeSummary);
+    assert.deepEqual(repo.getWorkspaceSnapshot(project.projectId)?.designProfile, revokedBeforeProfile);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('13. Repository Design DNA mutations roll back in-memory state on persistence faults and mid-operation persistence uncertainty', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-persist-rollback-'));
+  try {
+    let failStep: string | null = null;
+    const repo = await createLeasedTestProjectRepository(tmpDir, {
+      fault: (step) => {
+        if (failStep && step === failStep) {
+          throw new Error(`INJECTED_PERSIST_FAULT_${step}`);
+        }
+      },
+    });
+    await repo.ensureInitialized();
+
+    const project = repo.createProject({
+      name: 'Persistence Rollback Test Project',
+      publicationTitle: 'Geri Alma Dergisi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    await repo.ingestBuffer(project.projectId, 'rollback-issue.idml', idmlBuf, false);
+
+    const preApproveSummary = repo.getDesignDnaSummary(project.projectId);
+    assert.ok(preApproveSummary);
+    const ruleId = preApproveSummary.rules[0]!.ruleId;
+    const archId = preApproveSummary.archetypes[0]!.archetypeId;
+    const activeEraId = preApproveSummary.activeEraId;
+
+    // Approve the archetype first so recordDesignDnaOverride reaches persist()
+    repo.reviewDesignDnaArchetype(project.projectId, archId, {
+      decision: 'approved',
+      actorId: 'editor-setup',
+      reason: 'Setup approval for override rollback test',
+      expectedEraId: activeEraId,
+      expectedStateVersion: preApproveSummary.stateVersion,
+    });
+
+    const committedSummary = structuredClone(repo.getDesignDnaSummary(project.projectId));
+    assert.ok(committedSummary);
+    const committedProfile = structuredClone(repo.getWorkspaceSnapshot(project.projectId)?.designProfile);
+    assert.ok(committedProfile);
+    const committedVersion = committedSummary.stateVersion;
+
+    const assertStateMatchesCommitted = () => {
+      assert.deepEqual(repo.getDesignDnaSummary(project.projectId), committedSummary);
+      assert.deepEqual(repo.getWorkspaceSnapshot(project.projectId)?.designProfile, committedProfile);
+    };
+
+    // 1. manifest-write fault across all 4 Design DNA mutation methods restores committed workspace
+    failStep = 'manifest-write';
+    assert.throws(
+      () => repo.extractDesignDna(project.projectId, { eraId: 'era-fault-extract', eraLabel: 'Fault' }),
+      /INJECTED_PERSIST_FAULT_manifest-write/
+    );
+    assertStateMatchesCommitted();
+
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-fault',
+          reason: 'Should roll back on fault',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /INJECTED_PERSIST_FAULT_manifest-write/
+    );
+    assertStateMatchesCommitted();
+
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaArchetype(project.projectId, archId, {
+          decision: 'approved',
+          actorId: 'editor-fault',
+          reason: 'Should roll back on fault',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /INJECTED_PERSIST_FAULT_manifest-write/
+    );
+    assertStateMatchesCommitted();
+
+    assert.throws(
+      () =>
+        repo.recordDesignDnaOverride(project.projectId, {
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-fault',
+          reason: 'Should roll back on fault',
+          expectedStateVersion: committedVersion,
+        }),
+      /INJECTED_PERSIST_FAULT_manifest-write/
+    );
+    assertStateMatchesCommitted();
+
+    // 2. manifest-directory-fsync fault triggers persistenceUncertain and rolls back in-memory state;
+    // subsequent calls to all 4 Design DNA methods fail with PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED
+    failStep = 'manifest-directory-fsync';
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-fsync',
+          reason: 'Fsync fault triggers uncertain state',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /INJECTED_PERSIST_FAULT_manifest-directory-fsync/
+    );
+    assertStateMatchesCommitted();
+
+    failStep = null;
+    assert.throws(
+      () => repo.extractDesignDna(project.projectId, { eraId: 'era-uncertain' }),
+      /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaRule(project.projectId, ruleId, {
+          decision: 'approved',
+          actorId: 'editor-uncertain',
+          reason: 'Uncertain state rule review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        repo.reviewDesignDnaArchetype(project.projectId, archId, {
+          decision: 'approved',
+          actorId: 'editor-uncertain',
+          reason: 'Uncertain state archetype review',
+          expectedEraId: activeEraId,
+          expectedStateVersion: committedVersion,
+        }),
+      /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        repo.recordDesignDnaOverride(project.projectId, {
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-uncertain',
+          reason: 'Uncertain state override',
+          expectedStateVersion: committedVersion,
+        }),
+      /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/
+    );
+    assertStateMatchesCommitted();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('14. HTTP Design DNA POST endpoints return 503 for revoked writer leases and persistence-uncertain state while preserving unchanged GET state', async () => {
+  // Part A: Revoked writer lease returns HTTP 503 across all 4 Design DNA POST endpoints
+  const tmpDirLease = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-http-503-lease-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(tmpDirLease);
+    const app = await createAppServer({
+      dataRoot: tmpDirLease,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const project = repo.createProject({
+        name: 'HTTP 503 Lease Project',
+        publicationTitle: 'HTTP 503 Dergisi',
+      });
+      await repo.ingestBuffer(
+        project.projectId,
+        'http503.idml',
+        await buildSyntheticIdmlBuffer('minimal-valid'),
+        false
+      );
+      const beforeSummary = repo.getDesignDnaSummary(project.projectId);
+      assert.ok(beforeSummary);
+      const ruleId = beforeSummary.rules[0]!.ruleId;
+      const archId = beforeSummary.archetypes[0]!.archetypeId;
+      const activeEraId = beforeSummary.activeEraId;
+      const committedVersion = beforeSummary.stateVersion;
+
+      // Revoke the writer lease
+      await releaseLeasedTestProjectRepository(repo);
+
+      const extractRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ eraId: 'era-revoked-http', eraLabel: 'Revoked' }),
+      });
+      assert.equal(extractRes.status, 503);
+      assert.match((await extractRes.json()).error, /PROJECT_WRITER_/);
+
+      const ruleRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-503',
+            reason: 'Lease revoked',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(ruleRes.status, 503);
+      assert.match((await ruleRes.json()).error, /PROJECT_WRITER_/);
+
+      const archRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(archId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-503',
+            reason: 'Lease revoked',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(archRes.status, 503);
+      assert.match((await archRes.json()).error, /PROJECT_WRITER_/);
+
+      const overrideRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/overrides`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-503',
+          reason: 'Lease revoked',
+          expectedStateVersion: committedVersion,
+        }),
+      });
+      assert.equal(overrideRes.status, 503);
+      assert.match((await overrideRes.json()).error, /PROJECT_WRITER_/);
+
+      // In-memory state remains completely unchanged
+      assert.deepEqual(repo.getDesignDnaSummary(project.projectId), beforeSummary);
+    } finally {
+      server.close();
+    }
+  } finally {
+    await fs.rm(tmpDirLease, { recursive: true, force: true });
+  }
+
+  // Part B: Persistence fault rollback and PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED -> HTTP 503 across all 4 POST endpoints
+  const tmpDirFault = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-http-503-fault-'));
+  try {
+    let failStep: string | null = null;
+    const repo = await createLeasedTestProjectRepository(tmpDirFault, {
+      fault: (step) => {
+        if (failStep && step === failStep) {
+          throw new Error(`HTTP_PERSIST_FAULT_${step}`);
+        }
+      },
+    });
+    const app = await createAppServer({
+      dataRoot: tmpDirFault,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localGetHeaders = {
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const project = repo.createProject({
+        name: 'HTTP 503 Fault Project',
+        publicationTitle: 'HTTP Fault Dergisi',
+      });
+      await repo.ingestBuffer(
+        project.projectId,
+        'http-fault.idml',
+        await buildSyntheticIdmlBuffer('minimal-valid'),
+        false
+      );
+
+      const preApproveSummary = repo.getDesignDnaSummary(project.projectId);
+      assert.ok(preApproveSummary);
+      const ruleId = preApproveSummary.rules[0]!.ruleId;
+      const archId = preApproveSummary.archetypes[0]!.archetypeId;
+      const activeEraId = preApproveSummary.activeEraId;
+
+      // Approve archetype before injecting faults so POST /overrides reaches persist()
+      repo.reviewDesignDnaArchetype(project.projectId, archId, {
+        decision: 'approved',
+        actorId: 'editor-setup',
+        reason: 'Setup approval for HTTP 503 override test',
+        expectedEraId: activeEraId,
+        expectedStateVersion: preApproveSummary.stateVersion,
+      });
+
+      const initialGetRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(initialGetRes.status, 200);
+      const initialGet = await initialGetRes.json();
+      const committedVersion = initialGet.designDna.stateVersion;
+
+      // 1. manifest-write fault rolls back in-memory state so GET still shows committed state
+      failStep = 'manifest-write';
+      const failedRuleRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-fault',
+            reason: 'Write fault should roll back',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(failedRuleRes.status, 422);
+
+      const afterWriteFaultGet = await (
+        await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna`, { headers: localGetHeaders })
+      ).json();
+      assert.deepEqual(afterWriteFaultGet.designDna, initialGet.designDna);
+
+      // 2. Trigger persistenceUncertain via manifest-directory-fsync fault
+      failStep = 'manifest-directory-fsync';
+      const fsyncFaultRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(archId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-fsync',
+            reason: 'Fsync fault triggers uncertain state',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(fsyncFaultRes.status, 422);
+
+      // 3. All 4 POST endpoints now return HTTP 503 with PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED
+      failStep = null;
+      const extract503 = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ eraId: 'era-uncertain-http' }),
+      });
+      assert.equal(extract503.status, 503);
+      assert.match((await extract503.json()).error, /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/);
+
+      const rule503 = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-uncertain',
+            reason: 'Uncertain state',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(rule503.status, 503);
+      assert.match((await rule503.json()).error, /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/);
+
+      const arch503 = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(archId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-uncertain',
+            reason: 'Uncertain state',
+            expectedEraId: activeEraId,
+            expectedStateVersion: committedVersion,
+          }),
+        }
+      );
+      assert.equal(arch503.status, 503);
+      assert.match((await arch503.json()).error, /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/);
+
+      const override503 = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/overrides`, {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({
+          targetDesignEraId: activeEraId,
+          selectedDesignEraId: activeEraId,
+          selectedArchetypeId: archId,
+          actorId: 'editor-uncertain',
+          reason: 'Uncertain state',
+          expectedStateVersion: committedVersion,
+        }),
+      });
+      assert.equal(override503.status, 503);
+      assert.match((await override503.json()).error, /PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED/);
+
+      // GET /design-dna and GET /design-dna/bundle still reflect unchanged committed state
+      const afterUncertainGet = await (
+        await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna`, { headers: localGetHeaders })
+      ).json();
+      assert.deepEqual(afterUncertainGet.designDna, initialGet.designDna);
+
+      const afterUncertainBundleRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+        headers: localGetHeaders,
+      });
+      assert.equal(afterUncertainBundleRes.status, 200);
+      const afterUncertainBundle = await afterUncertainBundleRes.json();
+      assert.equal(
+        afterUncertainBundle.rules.find((r: { ruleId: string; status: string }) => r.ruleId === ruleId)?.status,
+        initialGet.designDna.rules[0].status
+      );
+      assert.equal(
+        afterUncertainBundle.archetypes.find((a: { archetypeId: string; status: string }) => a.archetypeId === archId)?.status,
+        initialGet.designDna.archetypes[0].status
       );
     } finally {
       server.close();
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDirFault, { recursive: true, force: true });
   }
 });

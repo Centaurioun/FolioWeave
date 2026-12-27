@@ -1266,6 +1266,7 @@ export class ProjectRepository {
     projectId: string,
     options?: { eraId?: string; eraLabel?: string }
   ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    this.assertWritable();
     const project = this.projects.get(projectId);
     if (!project) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -1300,7 +1301,12 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, state);
     this.designProfiles.set(projectId, designProfile);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
 
     return {
       designProfile,
@@ -1319,6 +1325,7 @@ export class ProjectRepository {
       expectedStateVersion: number;
     }
   ) {
+    this.assertWritable();
     const project = this.projects.get(projectId);
     if (!project) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
@@ -1352,7 +1359,12 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, nextState);
     this.designProfiles.set(projectId, nextProfile);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
 
     return {
       rule: updatedRule,
@@ -1372,6 +1384,7 @@ export class ProjectRepository {
       expectedStateVersion: number;
     }
   ) {
+    this.assertWritable();
     const project = this.projects.get(projectId);
     if (!project) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
@@ -1405,7 +1418,12 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, nextState);
     this.designProfiles.set(projectId, nextProfile);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
 
     return {
       archetype: updatedArchetype,
@@ -1431,6 +1449,7 @@ export class ProjectRepository {
     chainVerification: { valid: true; count: number } | { valid: false; error: string };
     designDna: ProjectDesignDnaSummary;
   } {
+    this.assertWritable();
     const project = this.projects.get(projectId);
     if (!project) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
@@ -1467,7 +1486,12 @@ export class ProjectRepository {
     });
 
     this.designDnaStates.set(projectId, nextState);
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
 
     return {
       trace,
@@ -1477,7 +1501,12 @@ export class ProjectRepository {
   }
 
   private persist(): void {
-    this.assertWritable();
+    try {
+      this.assertWritable();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
