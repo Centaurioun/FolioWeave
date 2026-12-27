@@ -58,7 +58,7 @@ export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
   let ended = false;
   const queue: unknown[] = [];
   let waiter: { resolve(value: unknown): void; reject(error: Error): void } | undefined;
-  const writes = new Set<(error: Error) => void>();
+  const writes = new Map<(error: Error) => void, ReturnType<typeof setTimeout>>();
 
   function close() {
     if (ended) return;
@@ -67,7 +67,7 @@ export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
     body = undefined;
     waiter?.reject(invalid());
     waiter = undefined;
-    for (const reject of writes) reject(invalid());
+    for (const [reject, timer] of writes) { clearTimeout(timer); reject(invalid()); }
     writes.clear();
     socket.destroy();
   }
@@ -129,13 +129,15 @@ export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
       let frame: Buffer;
       try { frame = encode(value); } catch { close(); return Promise.reject(invalid()); }
       return new Promise<void>((resolve, reject) => {
-        writes.add(reject);
+        const timer = setTimeout(close, READ_IPC_REQUEST_MS);
+        writes.set(reject, timer);
         try {
           socket.write(frame, error => {
+            clearTimeout(timer);
             writes.delete(reject);
             if (error) { reject(invalid()); close(); } else resolve();
           });
-        } catch { writes.delete(reject); reject(invalid()); close(); }
+        } catch { clearTimeout(timer); writes.delete(reject); reject(invalid()); close(); }
       });
     },
     close,
@@ -156,7 +158,7 @@ function checkedMessage(value: unknown): JSONRPCMessage {
 
 type RequestId = string | number;
 
-/** Canceled IDs stay retired for the entire connection. A late or duplicate
+/** Completed and canceled IDs stay retired for the entire connection. A late or duplicate
  * response can then never be mistaken for a newer request using the same ID. */
 export function createReadIpcRequestWindow(onTimeout: () => void) {
   const active = new Map<RequestId, ReturnType<typeof setTimeout>>();
@@ -164,7 +166,8 @@ export function createReadIpcRequestWindow(onTimeout: () => void) {
   return {
     get size() { return active.size; },
     start(id: RequestId) {
-      if (active.has(id) || retired.has(id) || active.size >= READ_IPC_MAX_PENDING) throw invalid();
+      if (active.has(id) || retired.has(id) || active.size >= READ_IPC_MAX_PENDING ||
+        active.size + retired.size >= READ_IPC_MAX_PENDING * 16) throw invalid();
       active.set(id, setTimeout(onTimeout, READ_IPC_REQUEST_MS));
     },
     cancel(id: RequestId) {
@@ -182,6 +185,7 @@ export function createReadIpcRequestWindow(onTimeout: () => void) {
       if (!timer) throw invalid();
       clearTimeout(timer);
       active.delete(id);
+      retired.add(id);
       return true;
     },
     clear() {
@@ -197,9 +201,9 @@ export function readIpcCancellationId(message: JSONRPCMessage): RequestId | unde
   if (!('method' in message) || message.method !== 'notifications/cancelled') return undefined;
   if ('id' in message || !message.params || typeof message.params !== 'object') throw invalid();
   const id = (message.params as Record<string, unknown>).requestId;
-  // The installed SDK treats falsy cancellation IDs as absent. Fail closed
-  // before retiring or forwarding them. Ordinary request ID 0 remains valid.
-  if (id === 0 || id === '') throw invalid();
+  // Empty string IDs remain unsupported for cancellation. The host boundary
+  // translates numeric zero before delivering cancellation to the SDK.
+  if (id === '') throw invalid();
   if (typeof id === 'number' ? !Number.isSafeInteger(id) :
     typeof id !== 'string' || Buffer.byteLength(id, 'utf8') > 128) throw invalid();
   return id as RequestId;
