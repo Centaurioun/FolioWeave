@@ -608,8 +608,27 @@ test('disconnecting a client during an async route handler keeps .folioweave-act
   nextLease.releaseSync();
 });
 
+test('execution authority rejects a symlink alias instead of accepting a noncanonical root', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-authority-root-alias-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'authority-real');
+  const alias = path.join(root, 'authority-alias');
+  const { mkdir, symlink } = await import('node:fs/promises');
+  const { openExecutionAuthority } = await import('../src/server/execution-authority-store.ts');
+  const { access } = await import('node:fs/promises');
+  await mkdir(target, { mode: 0o700 });
+  await symlink(target, alias);
+
+  assert.throws(
+    () => openExecutionAuthority({ dataRoot: alias, initialize: true }),
+    /EXECUTION_AUTHORITY_UNSAFE_ROOT/,
+  );
+  await assert.rejects(access(path.join(target, 'execution-authority-v1.sqlite')), { code: 'ENOENT' });
+});
+
 test('invalidating the lock file causes auxiliary-store mutation routes to return HTTP 503 without writing to disk', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-http-fence-'));
+  const { realpath } = await import('node:fs/promises');
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-http-fence-')));
   const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
   const repository = new ProjectRepository(path.join(root, 'projects-v1'));
   bindProjectRepository(lease, repository);
