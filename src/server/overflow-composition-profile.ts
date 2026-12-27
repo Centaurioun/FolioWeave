@@ -8,7 +8,10 @@ import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
-import { inspectIdmlArchiveSession } from '../../packages/idml-core/src/index.ts';
+import {
+  inspectIdmlArchiveSession,
+  withIdmlArchiveSessionScope,
+} from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
@@ -154,6 +157,7 @@ export async function composeOverflowSafeV1(input: {
   article: StructuredArticle;
   sourceDocxBytes: Buffer;
 }): Promise<OverflowSafeCompositionResult> {
+  return withIdmlArchiveSessionScope(async () => {
   const { request, sourceIdmlBytes, article, sourceDocxBytes } = input;
   const reference = request.profileRef;
   if (request.producer !== 'overflow-safe-v1' || !reference) throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
@@ -330,8 +334,7 @@ export async function composeOverflowSafeV1(input: {
   ) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
-  const outputStoryEntry = outputSession.entries.get(outStory[0]!.filePath);
-  const outputStoryXml = outputStoryEntry?.buffer.toString('utf8');
+  const outputStoryXml = outputSession.entries.get(outStory[0]!.filePath)?.buffer.toString('utf8');
   if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
@@ -361,18 +364,13 @@ export async function composeOverflowSafeV1(input: {
       }
     }
   }
-  await validateIssueCompositionOutput(
+  const qcReport = await validateIssueCompositionOutput(
     sourceIdmlBytes,
     composed.buffer,
     [{ storyId: item.targetStoryId, paragraphs: compiled.paragraphs }],
     { allowLayoutSpreadChanges: true, sourceSession, outputSession },
   );
-  let unchangedEntryCount = 0;
-  for (const [entryPath, sourceEntry] of sourceSession.entries.entries()) {
-    const outputEntry = outputSession.entries.get(entryPath);
-    if (!outputEntry) throw new CompositionRefusalError(`OVERFLOW_OUTPUT_SOURCE_ENTRY_MISSING:${entryPath}`);
-    if (sourceEntry.buffer.equals(outputEntry.buffer)) unchangedEntryCount += 1;
-  }
+  const unchangedEntryCount = qcReport.unchangedEntryCount;
   const overflowLayoutSha256 = sha256(JSON.stringify(layout));
   const paragraphCount = paragraphs.length;
   const characterCount = actualText.length;
@@ -393,4 +391,5 @@ export async function composeOverflowSafeV1(input: {
       sourceBytesPreserved: true, verifiedStories: [item.targetStoryId], unchangedEntryCount,
       nativeLayoutVerified: false },
   };
+  });
 }
