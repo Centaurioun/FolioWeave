@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
-import type { Express, Request, Response } from 'express';
+import type { IRouter, Request, Response } from 'express';
 import { z } from 'zod';
 import {
   assertNoDuplicateRawJsonKeys,
@@ -45,7 +45,7 @@ function sendFailure(res: Response, status: number, error: string) {
 }
 
 /** Register authenticated routes. Scope resolution and execution are trusted server dependencies. */
-export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
+export function registerExecutionAuthorityRoutes(app: IRouter, deps: ExecutionAuthorityRouteDependencies): void {
   const base = '/api/operations/execution-authority';
   app.use(base, strictJsonPreflightMiddleware);
   function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {

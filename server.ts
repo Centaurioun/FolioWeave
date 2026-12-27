@@ -244,6 +244,11 @@ function getDefaultDataRoot(): string {
 
 const LOCAL_SERVER_HOST = '127.0.0.1' as const;
 
+function isApiRequestPath(requestPath: string): boolean {
+  const normalizedPath = requestPath.toLowerCase();
+  return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
+}
+
 export function listenLocalOnly(app: express.Express, port: number, callback?: () => void) {
   return app.listen(port, LOCAL_SERVER_HOST, callback);
 }
@@ -436,6 +441,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+    readOnly,
   });
   if (!readOnly) {
     await nativeDiscovery.load();
@@ -523,7 +529,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
   const resolveExpectedOrigin = (req: express.Request): string | undefined => {
     if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
-    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+    const normalizedPath = req.path.toLowerCase();
+    if (isApiRequestPath(req.path) && (normalizedPath.startsWith('/api/native-discovery/') || normalizedPath === '/api/local-identity/status')) {
       return discoveryEndpointOrigin;
     }
     const socketPort = req.socket?.localPort;
@@ -574,9 +581,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     });
 
   const app = express();
+  app.set('case sensitive routing', true);
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
+  const readOnlyApiRouter = express.Router({ caseSensitive: true });
+  const readWriteApiRouter = express.Router({ caseSensitive: true });
   if (!readOnly) {
     app.use((req, res, next) => {
       void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
@@ -590,8 +600,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     });
   }
   app.use((req, res, next) => {
-    const normalizedPath = req.path.toLowerCase();
-    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
+    if (!isApiRequestPath(req.path)) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -610,24 +619,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
     return next();
   });
-  if (readOnly) {
-    const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
-      ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
-      ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
-      ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
-      ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
-      ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
-      ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
-      ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
-      ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
-    ];
-    app.use((req, res, next) => {
-      if (!req.path.startsWith('/api/')) return next();
-      if (readOnlyApiRoutes.some(([method, route]) => req.method === method && route.test(req.path))) return next();
-      return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
-    });
-  }
-  app.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
+  readWriteApiRouter.post('/api/native-channel/report', express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }), async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false, nativeCommandDispatches: 0 as const };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_HOST_ORIGIN_REQUIRED', ...disabled });
@@ -644,7 +636,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
   const operatorCapabilities = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false } as const;
-  app.get('/api/native-discovery/operator-status', async (req, res) => {
+  readOnlyApiRouter.get('/api/native-discovery/operator-status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
     const candidateRoot = path.resolve(process.cwd(), 'tools/native-inspector/discovery-candidate');
@@ -666,18 +658,18 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       candidateSha256: reviewedHashes, candidateInventoryMatches,
       hostValuesAreExpectedClaims: true, nativeCapabilities: operatorCapabilities, ...operatorCapabilities });
   });
-  app.get('/api/native-discovery/sessions', async (req, res) => {
+  readOnlyApiRouter.get('/api/native-discovery/sessions', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...operatorCapabilities });
     try { return res.json({ sessions: await nativeDiscovery.list(), ...operatorCapabilities }); }
     catch { return res.status(503).json({ error: 'NATIVE_DISCOVERY_STATUS_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...operatorCapabilities }); }
   });
-  app.options('/api/native-discovery/report', (_req, res) => {
+  readWriteApiRouter.options('/api/native-discovery/report', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...discoveryDisabled });
   });
-  app.post('/api/native-discovery/report', (req, res, next) => {
+  readWriteApiRouter.post('/api/native-discovery/report', (req, res, next) => {
     express.raw({ type: 'application/json', limit: 8 * 1024 })(req, res, (error) => {
       if (!error) return next();
       if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_HOST_ORIGIN_REQUIRED', ...discoveryDisabled });
@@ -700,12 +692,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return result.status === 'accepted-untrusted' ? res.status(200).json({ ...result, transportObserved: true, hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE' })
       : res.status(409).json({ error: 'NATIVE_DISCOVERY_REPORT_REFUSED', reason: result.reason, ...discoveryDisabled });
   });
-  app.use(express.json({
+  readWriteApiRouter.use(express.json({
     limit: '5mb',
     verify: captureRawBodyText,
   }));
-  app.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
-  app.post('/api/native-discovery/activation', async (req, res) => {
+  readOnlyApiRouter.get('/api/ai/disclosure', (_req, res) => res.json({ provider: 'Google Gemini API', purpose: AI_CONSENT_PURPOSE, scope: AI_CONSENT_SCOPE, retention: AI_CONSENT_RETENTION, disclosureVersion: 'gemini-minimized-v1' }));
+  readWriteApiRouter.post('/api/native-discovery/activation', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY !== '1' && options.nativeDiscoveryEnabled !== true) return res.status(403).json({ error: 'NATIVE_DISCOVERY_DISABLED', ...discoveryDisabled });
@@ -733,7 +725,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(409).json({ error: 'NATIVE_DISCOVERY_ACTIVATION_REFUSED', reason, ...discoveryDisabled });
     }
   });
-  app.post('/api/native-discovery/sessions/:sessionId/revoke', async (req, res) => {
+  readWriteApiRouter.post('/api/native-discovery/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
@@ -744,7 +736,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(503).json({ error: 'NATIVE_DISCOVERY_REVOCATION_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...discoveryDisabled });
     }
   });
-  app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
+  readOnlyApiRouter.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...discoveryDisabled });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...discoveryDisabled });
@@ -758,7 +750,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
-  app.post('/api/native-channel/pilot-activation', (req, res) => {
+  readWriteApiRouter.post('/api/native-channel/pilot-activation', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -786,7 +778,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     })).catch(() => res.status(409).json({ error: 'NATIVE_CHANNEL_SESSION_REFUSED', ...disabled }));
   });
 
-  app.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
+  readWriteApiRouter.post('/api/native-channel/sessions/:sessionId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -801,7 +793,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
+  readOnlyApiRouter.get('/api/native-channel/sessions/:jobId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...disabled });
@@ -814,7 +806,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // Synthetic readiness only. The route resolves IDs through current application state,
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
-  app.post('/api/native-readiness', async (req, res) => {
+  readWriteApiRouter.post('/api/native-readiness', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
@@ -942,7 +934,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 1. GET /api/health
-  app.get('/api/health', async (_req, res) => {
+  readOnlyApiRouter.get('/api/health', async (_req, res) => {
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();
     const indesignCaps = await indesignAdapter.capabilities();
@@ -977,14 +969,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 2. GET /api/projects
-  app.get('/api/projects', (_req, res) => {
+  readOnlyApiRouter.get('/api/projects', (_req, res) => {
     res.json({
       projects: repository.listProjects(),
     });
   });
 
   // 3. POST /api/projects
-  app.post('/api/projects', (req, res) => {
+  readWriteApiRouter.post('/api/projects', (req, res) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
       if (!name || typeof name !== 'string' || !name.trim()) {
@@ -1005,7 +997,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 4. GET /api/projects/:projectId
-  app.get('/api/projects/:projectId', (req, res) => {
+  readOnlyApiRouter.get('/api/projects/:projectId', (req, res) => {
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
@@ -1022,7 +1014,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
-  app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1038,7 +1030,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
-  app.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/story-flow/continuation', async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'STORY_FLOW_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -1054,7 +1046,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
-  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+  readOnlyApiRouter.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) {
@@ -1071,7 +1063,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
-  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+  readOnlyApiRouter.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
       ? req.query.eraId.trim()
@@ -1089,7 +1081,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1110,7 +1102,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1140,7 +1132,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1174,7 +1166,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/design-dna/overrides', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1260,7 +1252,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   };
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
-  app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
     try {
       const { projectId } = req.params;
       if (!req.file) {
@@ -1287,7 +1279,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync (Idempotent recovery for post-commit artifact-store failures)
-  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/files/:fileId/artifact-sync', async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
     }
@@ -1323,7 +1315,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 6. POST /api/projects/:projectId/fixtures (Generate & ingest a synthetic redistributable fixture)
-  app.post('/api/projects/:projectId/fixtures', async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:projectId/fixtures', async (req, res) => {
     try {
       const { projectId } = req.params;
       const { fixtureKey } = req.body ?? {};
@@ -1407,7 +1399,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 7. GET /api/files/:fileId/inspection
-  app.get('/api/files/:fileId/inspection', (req, res) => {
+  readOnlyApiRouter.get('/api/files/:fileId/inspection', (req, res) => {
     const report = repository.getIdmlReport(req.params.fileId);
     if (!report) {
       return res.status(404).json({ error: 'Bu dosya için IDML yapısal denetim raporu bulunamadı.' });
@@ -1416,7 +1408,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 8. GET /api/files/:fileId/articles
-  app.get('/api/files/:fileId/articles', (req, res) => {
+  readOnlyApiRouter.get('/api/files/:fileId/articles', (req, res) => {
     const article = repository.getArticleByFileId(req.params.fileId);
     if (!article) {
       return res.status(404).json({ error: 'Bu dosya için ayrıştırılmış DOCX makalesi bulunamadı.' });
@@ -1425,7 +1417,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 9. GET /api/files/:fileId/download
-  app.get('/api/files/:fileId/download', (req, res) => {
+  readOnlyApiRouter.get('/api/files/:fileId/download', (req, res) => {
     if (!isSupportedDownloadRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
@@ -1472,7 +1464,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.send(buf);
   });
 
-  app.get('/api/artifacts/:artifactId/download', async (req, res) => {
+  readOnlyApiRouter.get('/api/artifacts/:artifactId/download', async (req, res) => {
     try {
       const metadata = await artifactStore.get(req.params.artifactId);
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });
@@ -1500,7 +1492,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+  readOnlyApiRouter.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
     try {
       const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
       if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
@@ -1523,7 +1515,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
+  readWriteApiRouter.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
     try {
       const parsed = IssueCompositionRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
@@ -1549,7 +1541,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.get('/api/compositions/:id', async (req, res) => {
+  readOnlyApiRouter.get('/api/compositions/:id', async (req, res) => {
     const record = repository.getIssueComposition(req.params.id);
     if (!record) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
     if (record.projectId !== String(req.query.projectId ?? '')) return res.status(404).json({ error: 'COMPOSITION_NOT_FOUND' });
@@ -1574,7 +1566,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 10. POST /api/issue-plans
-  app.post('/api/issue-plans', (req, res) => {
+  readWriteApiRouter.post('/api/issue-plans', (req, res) => {
     try {
       const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
@@ -1622,7 +1614,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 11. GET /api/issue-plans/:id
-  app.get('/api/issue-plans/:id', (req, res) => {
+  readOnlyApiRouter.get('/api/issue-plans/:id', (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
@@ -1631,7 +1623,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 11b. GET /api/issue-plans/:id/transitions (read-only audit history)
-  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+  readOnlyApiRouter.get('/api/issue-plans/:id/transitions', (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
@@ -1640,7 +1632,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 11c. POST /api/projects/:id/issue-plans/optimize-preview (read-only dry-run schedule & budget optimization)
-  app.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
+  readWriteApiRouter.post('/api/projects/:id/issue-plans/optimize-preview', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       const result = await previewIssuePlanOptimization(
@@ -1666,7 +1658,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 12. PATCH /api/issue-plans/:id
-  app.patch('/api/issue-plans/:id', (req, res) => {
+  readWriteApiRouter.patch('/api/issue-plans/:id', (req, res) => {
     try {
       const existing = repository.getIssuePlan(req.params.id);
       if (!existing) {
@@ -1727,7 +1719,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 13. GET /api/issue-plans/:id/export
-  app.get('/api/issue-plans/:id/export', (req, res) => {
+  readOnlyApiRouter.get('/api/issue-plans/:id/export', (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });
@@ -1754,7 +1746,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.send(jsonBytes);
   });
 
-  app.post('/api/issue-plans/:id/production-output', async (req, res) => {
+  readWriteApiRouter.post('/api/issue-plans/:id/production-output', async (req, res) => {
     try {
       const plan = repository.getIssuePlan(req.params.id);
       if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
@@ -1830,7 +1822,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
-  app.get('/api/local-identity/status', (req, res) => {
+  readOnlyApiRouter.get('/api/local-identity/status', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -1838,7 +1830,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const identity = localPairing.authenticate(getCookie(req, 'folio_local_session'));
     return res.json({ pairingConfigured: localPairing.enabled, paired: Boolean(identity), expiresAt: identity?.expiresAt ?? null });
   });
-  app.post('/api/local-identity/pair', (req, res) => {
+  readWriteApiRouter.post('/api/local-identity/pair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -1860,7 +1852,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return res.json({ paired: true, actorId: paired.identity.actorId, expiresAt: paired.identity.expiresAt });
   });
 
-  app.post('/api/local-identity/unpair', (req, res) => {
+  readWriteApiRouter.post('/api/local-identity/unpair', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -2121,7 +2113,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return { productionRunId: resolved.productionRunId, workspaceIdentity: executionWorkspaceIdentity(),
       descriptor: resolved.descriptor, approvalScope: resolved.scope };
   }
-  registerExecutionAuthorityRoutes(app, {
+  registerExecutionAuthorityRoutes(readWriteApiRouter, {
     authenticate: (req) => isSameOriginLoopbackBrowserRequest(req)
       ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null : null,
     resolveScope: async (value) => executionProjection(await resolveExecutionDescriptor(value)),
@@ -2298,7 +2290,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     ...(options.now ? { now: options.now } : {}),
   });
 
-  app.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
+  readWriteApiRouter.post('/api/operations/approvals', strictJsonPreflightMiddleware, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
@@ -2394,7 +2386,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  app.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
+  readWriteApiRouter.post('/api/operations/approvals/:approvalId/revoke', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
@@ -2410,7 +2402,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
-  app.post('/api/operations/validate', async (req, res) => {
+  readWriteApiRouter.post('/api/operations/validate', async (req, res) => {
     try {
       const { fileId, operation, planId, expectedVersion, approvalId, nativePublish, compositionId, idempotencyKey } = req.body ?? {};
       const file = repository.getFile(String(fileId || ''));
@@ -2493,7 +2485,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // Atomic single-use approval consumption + durable queued job admission (Option B).
   // Preserves nativeMutationEnabled: false and never dispatches to live InDesign.
-  app.post('/api/operations/admit', async (req, res) => {
+  readWriteApiRouter.post('/api/operations/admit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const disabled = { nativeMutationEnabled: false, nativeCommandDispatches: 0 as const };
     if (!isSameOriginLoopbackBrowserRequest(req)) {
@@ -2777,7 +2769,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // Read-only, project-scoped projection for durable job history. Keep host/worker
   // lifecycle material private to the local job journal.
-  app.get('/api/render-jobs', async (req, res) => {
+  readOnlyApiRouter.get('/api/render-jobs', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const projectId = req.query.projectId;
     if (typeof projectId !== 'string' || !projectId.trim()) {
@@ -2800,7 +2792,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 15. POST /api/render-jobs
-  app.post('/api/render-jobs', async (req, res) => {
+  readWriteApiRouter.post('/api/render-jobs', async (req, res) => {
     try {
       const { adapterId, projectId, issuePlanId, sourceFileId, idempotencyKey } = req.body ?? {};
       const adapter =
@@ -2940,7 +2932,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   // 16. Explicit, short-lived consent and single-use Gemini request.
-  app.post('/api/ai/consent', (req, res) => {
+  readWriteApiRouter.post('/api/ai/consent', (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
     const normalizedProjectId = String(projectId || '');
@@ -2952,11 +2944,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const grant = aiConsentGrants.issue(project.projectId, article.articleId, article.sourceSha256);
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
-  app.post('/api/ai/consent/revoke', (req, res) => {
+  readWriteApiRouter.post('/api/ai/consent/revoke', (req, res) => {
     const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
     return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
   });
-  app.post('/api/ai/suggest-article', async (req, res) => {
+  readWriteApiRouter.post('/api/ai/suggest-article', async (req, res) => {
     const { projectId, articleId, grant } = req.body ?? {};
     const normalizedProjectId = String(projectId || '');
     const project = repository.getProject(normalizedProjectId);
@@ -2975,8 +2967,18 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
+  app.use(readOnlyApiRouter);
+  if (readOnly) {
+    app.use((req, res, next) => {
+      if (!isApiRequestPath(req.path)) return next();
+      return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+    });
+  } else {
+    app.use(readWriteApiRouter);
+  }
+
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (!isApiRequestPath(req.path)) return next(error);
     res.setHeader('Cache-Control', 'no-store');
     const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
     return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
@@ -3023,7 +3025,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      if (isApiRequestPath(req.path)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -3039,7 +3041,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    if (isApiRequestPath(req.path)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);

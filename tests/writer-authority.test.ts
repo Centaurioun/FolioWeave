@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createAppServer } from '../server.ts';
+import { attachSpaFrontend, createAppServer } from '../server.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from '../src/server/graceful-shutdown.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository, withProjectWriterOperation } from '../src/server/writer-authority.ts';
@@ -545,4 +546,294 @@ test('read-only app rejects every mounted mutating route before persistence', as
     assert.equal(typeof (await response.json() as { error: string }).error, 'string', `${method} ${route}`);
   }
   assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('read-only app mounts zero mutating handlers in its Express router stack', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-stack-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  lease.releaseSync();
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+
+  assert.equal(app.get('case sensitive routing'), true);
+
+  type RouterLayer = {
+    route?: { path?: string; methods?: Record<string, boolean> };
+    handle?: { stack?: RouterLayer[] };
+  };
+  const collected: Array<{ path: string; methods: string[] }> = [];
+  const walkStack = (stack: RouterLayer[] | undefined) => {
+    if (!Array.isArray(stack)) return;
+    for (const layer of stack) {
+      if (layer.route?.path && layer.route.methods) {
+        collected.push({
+          path: layer.route.path,
+          methods: Object.keys(layer.route.methods).filter((m) => layer.route!.methods![m]),
+        });
+      } else if (layer.handle?.stack) {
+        walkStack(layer.handle.stack);
+      }
+    }
+  };
+  walkStack((app as unknown as { _router?: { stack?: RouterLayer[] } })._router?.stack);
+
+  assert.equal(collected.length, 21, 'read-only app must register exactly the 21 read-only GET routes');
+  for (const entry of collected) {
+    assert.deepEqual(entry.methods, ['get'], `read-only route ${entry.path} must only allow GET`);
+  }
+  const paths = new Set(collected.map((entry) => entry.path));
+  assert.ok(paths.has('/api/projects/:projectId/design-dna'));
+  assert.ok(paths.has('/api/projects/:projectId/design-dna/bundle'));
+  assert.ok(paths.has('/api/projects/:projectId/articles/:articleId/compiled-manuscript'));
+  assert.ok(paths.has('/api/issue-plans/:id/transitions'));
+});
+
+test('read-only app blocks mixed-case /API/* requests with 403 and zero filesystem writes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-mixedcase-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  lease.releaseSync();
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const headers = {
+    'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  const mixedCaseRequests: Array<[string, string, string]> = [
+    ['POST', '/API/render-jobs', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/operations/approvals', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/operations/admit', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/operations/execution-authority/create-run', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/projects/project/files/file/artifact-sync', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/Api/projects', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/native-channel/report', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['POST', '/API/native-discovery/report', 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED'],
+    ['POST', '/api/projects/project/issue-plans/optimize-preview', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['GET', '/API/projects', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['GET', '/API/nonexistent', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+    ['GET', '/API', 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED'],
+  ];
+
+  const { readdir } = await import('node:fs/promises');
+  const before = await readdir(root, { recursive: true });
+  for (const [method, route, expectedError] of mixedCaseRequests) {
+    const response = await fetch(`${origin}${route}`, {
+      method,
+      headers,
+      ...(method === 'GET' ? {} : { body: '{}' }),
+    });
+    assert.equal(response.status, 403, `${method} ${route} must return 403 in read-only mode`);
+    const body = await response.json() as { error: string };
+    assert.equal(body.error, expectedError, `${method} ${route}`);
+  }
+  assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('read-only app serves the four restored read-only GET routes without filesystem writes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-restored-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  const project = writer.listProjects()[0];
+  assert.ok(project, 'demo project must be seeded');
+  const snapshot = writer.getWorkspaceSnapshot(project.projectId);
+  assert.ok(snapshot, 'demo workspace snapshot must exist');
+  const article = snapshot.articles[0];
+  assert.ok(article, 'demo workspace must include a DOCX article');
+  const plan = snapshot.issuePlans[0];
+  assert.ok(plan, 'demo workspace must include an issue plan');
+  lease.releaseSync();
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const headers = { 'X-FolioWeave-Local-Token': app.locals.localApiToken as string, Origin: origin };
+
+  const { readdir } = await import('node:fs/promises');
+  const before = await readdir(root, { recursive: true });
+
+  const designDnaRes = await fetch(`${origin}/api/projects/${encodeURIComponent(project.projectId)}/design-dna`, { headers });
+  assert.equal(designDnaRes.status, 200);
+  const designDnaBody = await designDnaRes.json() as { designDna?: unknown };
+  assert.ok('designDna' in designDnaBody);
+
+  const bundleRes = await fetch(`${origin}/api/projects/${encodeURIComponent(project.projectId)}/design-dna/bundle`, { headers });
+  assert.notEqual(bundleRes.status, 403, 'design-dna/bundle must not be blocked by read-only router');
+  assert.ok(bundleRes.status === 200 || bundleRes.status === 404);
+
+  const compiledRes = await fetch(
+    `${origin}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(article.articleId)}/compiled-manuscript`,
+    { headers },
+  );
+  assert.equal(compiledRes.status, 200);
+  const compiledBody = await compiledRes.json() as { contract?: unknown; lossReport?: unknown };
+  assert.ok(compiledBody.contract && compiledBody.lossReport);
+
+  const transitionsRes = await fetch(`${origin}/api/issue-plans/${encodeURIComponent(plan.planId)}/transitions`, { headers });
+  assert.equal(transitionsRes.status, 200);
+  const transitionsBody = await transitionsRes.json() as { transitions?: unknown };
+  assert.ok(Array.isArray(transitionsBody.transitions));
+
+  assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('NativeDiscoverySessionStore.status() in readOnly mode reports expired session without modifying journal.json', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-discovery-'));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const journalPath = path.join(root, 'native-discovery-v1', 'journal.json');
+  let now = 1_700_000_000_000;
+  const writerStore = new NativeDiscoverySessionStore(journalPath, { enabled: true, now: () => now });
+  await writerStore.load();
+  const ticket = await writerStore.activate('21.6.0', 'uxp-9.3.0-local');
+
+  const beforeBytes = await readFile(journalPath);
+  const beforeMtime = (await stat(journalPath)).mtimeMs;
+
+  // Advance clock past ticket expiry and read via readOnly store.
+  now = Date.parse(ticket.expiresAt) + 10_000;
+  const readOnlyStore = new NativeDiscoverySessionStore(journalPath, { enabled: true, readOnly: true, now: () => now });
+  assert.equal(readOnlyStore.enabled, false);
+  const status = await readOnlyStore.status(ticket.sessionId);
+  assert.deepEqual(status, {
+    sessionId: ticket.sessionId,
+    state: 'expired',
+    expiresAt: ticket.expiresAt,
+  });
+
+  assert.deepEqual(await readFile(journalPath), beforeBytes, 'journal.json bytes must remain unmodified in readOnly mode');
+  assert.equal((await stat(journalPath)).mtimeMs, beforeMtime, 'journal.json mtime must remain unmodified in readOnly mode');
+});
+
+test('mixed-case /API/* requests sanitize JSON errors, exclude SPA HTML/cookies, and resolve discovery origin', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-api-case-guards-'));
+  await chmod(root, 0o700);
+  const distPath = path.join(root, 'dist');
+  await mkdir(distPath, { recursive: true });
+  await writeFile(path.join(distPath, 'index.html'), '<!doctype html><html><head></head><body>SPA_OK</body></html>', 'utf8');
+
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writerRepo = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writerRepo);
+  const rwApp = await createAppServer({ dataRoot: root, projectRepository: writerRepo });
+  await attachSpaFrontend(rwApp, { mode: 'static', distPath });
+  const rwListener = rwApp.listen(0, '127.0.0.1');
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => rwListener.close(() => resolve()));
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await new Promise<void>((resolve) => rwListener.once('listening', resolve));
+  const rwAddress = rwListener.address();
+  assert.ok(rwAddress && typeof rwAddress !== 'string');
+  const rwOrigin = `http://127.0.0.1:${rwAddress.port}`;
+  const rwToken = rwApp.locals.localApiToken as string;
+
+  // 1. resolveExpectedOrigin treats mixed-case /API/native-discovery/* and /API/local-identity/status identically.
+  const resolveExpectedOrigin = rwApp.locals.resolveExpectedOrigin as (req: { path: string; socket?: { localPort?: number } }) => string | undefined;
+  assert.equal(
+    resolveExpectedOrigin({ path: '/API/native-discovery/operator-status', socket: { localPort: rwAddress.port } }),
+    resolveExpectedOrigin({ path: '/api/native-discovery/operator-status', socket: { localPort: rwAddress.port } }),
+  );
+  assert.equal(
+    resolveExpectedOrigin({ path: '/API/local-identity/status', socket: { localPort: rwAddress.port } }),
+    resolveExpectedOrigin({ path: '/api/local-identity/status', socket: { localPort: rwAddress.port } }),
+  );
+
+  // 2. Malformed JSON on mixed-case /API/* returns sanitized JSON API_REQUEST_INVALID (never HTML).
+  const malformedRes = await fetch(`${rwOrigin}/API/projects`, {
+    method: 'POST',
+    headers: {
+      Origin: rwOrigin,
+      'X-FolioWeave-Local-Token': rwToken,
+      'Content-Type': 'application/json',
+    },
+    body: '{"broken":',
+  });
+  assert.equal(malformedRes.status, 400);
+  assert.match(malformedRes.headers.get('content-type') ?? '', /application\/json/i);
+  assert.deepEqual(await malformedRes.json(), { error: 'API_REQUEST_INVALID' });
+
+  // 3. GET /API/nonexistent never returns SPA HTML or a Set-Cookie header.
+  const missingApiRes = await fetch(`${rwOrigin}/API/nonexistent`, {
+    headers: {
+      Origin: rwOrigin,
+      'X-FolioWeave-Local-Token': rwToken,
+    },
+  });
+  assert.equal(missingApiRes.status, 404);
+  assert.equal(missingApiRes.headers.get('set-cookie'), null);
+  const missingApiText = await missingApiRes.text();
+  assert.ok(!missingApiText.includes('SPA_OK'));
+  assert.ok(!missingApiText.includes(rwToken));
+
+  // 4. Non-API SPA route still serves injected HTML and Set-Cookie normally.
+  const spaRes = await fetch(`${rwOrigin}/`, { headers: { Origin: rwOrigin } });
+  assert.equal(spaRes.status, 200);
+  assert.ok(spaRes.headers.get('set-cookie'));
+  assert.match(await spaRes.text(), /SPA_OK/);
+
+  // 5. Read-only app with SPA attached also blocks GET /API/nonexistent with 403 and zero Set-Cookie / SPA HTML.
+  const roApp = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+  await attachSpaFrontend(roApp, { mode: 'static', distPath });
+  const roListener = roApp.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise<void>((resolve) => roListener.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => roListener.once('listening', resolve));
+  const roAddress = roListener.address();
+  assert.ok(roAddress && typeof roAddress !== 'string');
+  const roOrigin = `http://127.0.0.1:${roAddress.port}`;
+  const roRes = await fetch(`${roOrigin}/API/nonexistent`, {
+    headers: {
+      Origin: roOrigin,
+      'X-FolioWeave-Local-Token': roApp.locals.localApiToken as string,
+    },
+  });
+  assert.equal(roRes.status, 403);
+  assert.equal(roRes.headers.get('set-cookie'), null);
+  assert.deepEqual(await roRes.json(), { error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
 });

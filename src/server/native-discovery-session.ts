@@ -26,10 +26,10 @@ export class NativeDiscoverySessionStore {
   private queue: Promise<void> = Promise.resolve();
   private queued = 0;
   private readonly rate = new Map<string, { start: number; count: number }>();
-  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void } = {}) {
+  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; readOnly?: boolean; fault?: (point: string) => void } = {}) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
   }
-  get enabled(): boolean { return this.options.enabled === true && this.ready && !this.blocked; }
+  get enabled(): boolean { return this.options.enabled === true && !this.options.readOnly && this.ready && !this.blocked; }
   async activationReady(): Promise<boolean> {
     if (!this.enabled) return false;
     try { await lstat(`${this.journalPath}.activation-lock`); return false; }
@@ -153,6 +153,9 @@ export class NativeDiscoverySessionStore {
       const record = this.journal.records.find((item) => item.sessionId === sessionId);
       if (!record) return null;
       if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
+        if (this.options.readOnly) {
+          return { sessionId: record.sessionId, state: 'expired', expiresAt: record.expiresAt };
+        }
         record.state = 'expired';
         try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; }
       }
@@ -192,6 +195,7 @@ export class NativeDiscoverySessionStore {
     try { await this.persist(); return refused(reason); } catch { this.blocked = true; return refused('discovery-outcome-uncertain'); }
   }
   private async persist(): Promise<void> {
+    if (this.options.readOnly) throw new Error('discovery-store-read-only');
     const dir = path.dirname(this.journalPath); await mkdir(dir, { recursive: true, mode: 0o700 });
     const directoryMetadata = await lstat(dir);
     if (!directoryMetadata.isDirectory() || directoryMetadata.isSymbolicLink() || (directoryMetadata.mode & 0o077) !== 0 ||
