@@ -145,6 +145,15 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   const [mode, setMode] = useState<'single' | 'issue'>('issue');
   const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(defaultArticleIds);
   const [viewArticleId, setViewArticleId] = useState(defaultArticleIds[0] ?? '');
+  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<{
+    projectId: string;
+    sourceIdmlFileId: string;
+    articleId: string;
+    sourceBlockId: string;
+    blockSearch: string;
+    roleFilter: string;
+    statusFilter: ComposerBlockStatusFilter;
+  } | null>(null);
   const [proposalDigest, setProposalDigest] = useState('');
   const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
   const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
@@ -387,9 +396,56 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
   );
 
   const col1Slice = useMemo(
-    () => paginateItems(filteredCurrentBlocks, col1Page, pageSize),
-    [filteredCurrentBlocks, col1Page, pageSize]
+    () => paginateItems(filteredCurrentBlocks, col1Page, 50),
+    [filteredCurrentBlocks, col1Page]
   );
+
+  const inspectedBlock =
+    inspectedSourceBlock?.projectId === projectId &&
+    inspectedSourceBlock.sourceIdmlFileId === sourceIdmlFileId &&
+    inspectedSourceBlock.articleId === currentArticle?.articleId &&
+    inspectedSourceBlock.blockSearch === blockSearch &&
+    inspectedSourceBlock.roleFilter === roleFilter &&
+    inspectedSourceBlock.statusFilter === statusFilter
+      ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
+      : null;
+
+  const openBlockForInspection = (sourceBlockId: string) => {
+    if (!currentArticle) return;
+    setInspectedSourceBlock({
+      projectId,
+      sourceIdmlFileId,
+      articleId: currentArticle.articleId,
+      sourceBlockId,
+      blockSearch,
+      roleFilter,
+      statusFilter,
+    });
+  };
+
+  const handleDetailScrollKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const pageStep = Math.max(1, element.clientHeight - 32);
+    if (
+      event.key === 'PageDown' ||
+      event.key === 'PageUp' ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === ' '
+    ) {
+      event.preventDefault();
+      if (event.key === 'Home') element.scrollTop = 0;
+      else if (event.key === 'End') element.scrollTop = element.scrollHeight;
+      else {
+        const direction = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) ? -1 : 1;
+        element.scrollTop += direction * pageStep;
+      }
+    }
+  };
+
+  useEffect(() => {
+    setInspectedSourceBlock(null);
+  }, [projectId, sourceIdmlFileId, currentArticle?.articleId]);
 
   const col2Slice = useMemo(
     () => paginateItems(filteredCurrentBlocks, col2Page, pageSize),
@@ -899,7 +955,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                       <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#625C56]" />
                       <input
                         id="composer-col1-search"
-                        aria-label="Kaynak bloklarında ara"
+                        aria-label="Blok ara"
                         type="search"
                         value={blockSearch}
                         onChange={(event) => setBlockSearch(event.target.value)}
@@ -958,7 +1014,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                     className="max-h-[300px] space-y-2 overflow-y-auto pr-1"
                     tabIndex={0}
                     role="region"
-                    aria-label="Sayfalanmış kaynak blokları"
+                    aria-label={`${currentArticle.title} filtrelenmiş kaynak blokları`}
                   >
                     {col1Slice.items.map((block) => {
                       const blocked = blockIsBlocked(block);
@@ -976,7 +1032,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                             <code className="font-mono-tabular text-xs font-medium text-[#57534E]">
                               {block.sourceBlockId} · #{block.orderIndex + 1}
                             </code>
-                            <div className="flex items-center gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
                               <span className="rounded bg-[#F5F2EC] px-1.5 py-0.5 text-[11px] font-medium text-[#57534E]">
                                 {block.role}
                               </span>
@@ -991,6 +1047,16 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                               >
                                 {blocked ? 'Engelli' : mapped ? 'Eşlendi' : 'Eşlenmemiş'}
                               </span>
+                              {(block.text.length > 280 || block.text.includes('\n')) && (
+                                <button
+                                  type="button"
+                                  onClick={() => openBlockForInspection(block.sourceBlockId)}
+                                  aria-label={`Tam metni incele — ${block.sourceBlockId}`}
+                                  className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                                >
+                                  Tam metni incele
+                                </button>
+                              )}
                             </div>
                           </div>
                           <p className="mt-1.5 line-clamp-2 whitespace-pre-wrap break-words text-xs text-[#1C1917]">
@@ -1013,6 +1079,38 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
                       </p>
                     )}
                   </div>
+
+                  {inspectedBlock && currentArticle && (
+                    <section className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label="Seçili kaynak bloğu">
+                      <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h4 className="text-xs font-semibold text-[#1C1917]">
+                            Tam kaynak bloğu · <code className="font-mono-tabular">{inspectedBlock.sourceBlockId}</code>
+                          </h4>
+                          <p className="mt-1 text-[11px] text-[#625C56]">
+                            {inspectedBlock.role}{inspectedBlock.styleName ? ` · ${inspectedBlock.styleName}` : ''} · {inspectedBlock.text.length} karakter
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInspectedSourceBlock(null)}
+                          className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#57534E] hover:bg-[#F3EFE6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                        >
+                          Kapat
+                        </button>
+                      </div>
+                      <div
+                        data-testid="selected-block-detail-scroll"
+                        role="region"
+                        aria-label={`${currentArticle.title} · ${inspectedBlock.sourceBlockId} tam blok metni`}
+                        tabIndex={0}
+                        onKeyDown={handleDetailScrollKeys}
+                        className="max-h-60 overflow-y-auto rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                      >
+                        <p className="whitespace-pre-wrap break-words">{inspectedBlock.text || '(Boş kaynak bloğu)'}</p>
+                      </div>
+                    </section>
+                  )}
 
                   {/* Column 1 Pagination */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E2D8] pt-2 text-xs">
@@ -1522,7 +1620,7 @@ export const EditableIssueComposerPanel: React.FC<EditableIssueComposerPanelProp
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#625C56]" />
               <input
                 id="composer-col3-search"
-                aria-label="Teklif incelemesinde blok ara"
+                aria-label="Teklif incelemesinde ara"
                 type="search"
                 value={reviewSearch}
                 onChange={(event) => setReviewSearch(event.target.value)}
