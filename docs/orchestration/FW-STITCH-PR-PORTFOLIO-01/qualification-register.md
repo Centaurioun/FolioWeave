@@ -756,3 +756,32 @@ For #141, the independent source-only review of predecessor `2ce540b6c9203f7e623
 - **Package C: PARTIAL CONTRIBUTION; WRAPPER WARM-PATH NOT ESTABLISHED.** `inspectIdmlBuffer` has a production package-level IDML-cache caller. No repository production caller was found for the server wrapper `serverParsedArchiveCache` or `getOrBuildDocxLedger`; this search cannot exclude external/dynamic consumers. Keep #165 unintegrated until the wrapper/DOCX ledger benefit is supported by a real repository call path or removed/narrowed from the accepted scope. Do not describe estimated retained cache bytes as a process memory bound.
 
 **#215 Stitch Loop vs GitHub.** The authorized Stitch Loop page showed a completed refinement naming `28c4d92ea6d06dffbe31f7da1f87b272ba10f6ef`. Live GitHub still reports that same exact PR head, base `cb5e5f95820716829437cabd6d34cee0f80d5dd3`, open/non-draft, no comments or reviews, and prior workflow `51998333689` success on the old candidate. This is not a new GitHub revision or a qualification receipt. Keep unqualified until the exact current head, target, changed scope and applicable checks are reconciled.
+
+## FW-STITCH-R76 qualification amendments — 2026-12-27T00:31Z
+
+### #254 — FW-COMPOSER-CONSOLIDATION-SUCCESSOR-01
+
+- **Identity:** target `7e5190008acaefb29a4b3620403b7aabf29c6023`; exact head `622f20b58836412c3f9d4d6440749ef5b3f8c5a3`; tree `048c2617662bee498cc452b05127024c083a9831`; signed commits `884a4134` and `622f20b5`, signature verified at fingerprint `SHA256:krasL3b0r/WLfZR85fBc7b8d3yMEs9qScDYfS5wN0+A`.
+- **Scope:** only `src/components/EditableIssueComposerPanel.tsx` and `tests/e2e/editorial.spec.ts`. The existing 50-block pagination stays. Long/multiline blocks expose an accessible detail action. Selection matches project ID, IDML source ID, article ID, source block ID, and active filters; stale details disappear after filter/article/project/source changes.
+- **Behavior evidence:** synthetic 1,000-block DOCX with a >600-character first block; text length and markers match; PageDown and End handling plus pointer-wheel scrolling reach the complete text; visible focus is checked; filter, article and project switching do not carry stale detail. Full existing editorial E2E protects #178 and preceding composition contracts.
+- **Six cumulative cycles:** (1) choose existing pagination plus a separate detail surface over fixed-row virtualization; (2) bind state to stable project/source/article/block/filter identity; (3) add exact full-text rendering; (4) test keyboard and pointer independently and add bounded keyboard scrolling when native focus behavior did not scroll; (5) address an axe `label-content-name-mismatch` by including the visible action label in the accessible name; (6) cover filter/article/project identity changes and rerun the full and focused gates. Each correction followed observed test or accessibility evidence.
+- **Local verification:** `bun run lint` PASS, zero toolchain hygiene issues; `bun run test` PASS, 1,542/1,542; `bun run build` PASS for frontend and server; `bun run e2e -- tests/e2e/editorial.spec.ts` PASS, 23/23 including project-switch coverage; same file with `--grep 'composer keeps long source text'` PASS, 1/1; `git diff --check` PASS.
+- **Hosted:** exact-head run `52031481684` completed successfully. Draft only. No integration, native InDesign, private manuscript, or production claim.
+- **Residual:** local tests and hosted CI do not establish native InDesign layout fidelity. The dedicated details region is limited to text/metadata already loaded for the selected article.
+
+### #165 closure identity correction
+
+Candidate head `4e1cfcf6edfa2f53672687940328203f67865dd9` and exact-head CI `52026145824` underlie the disposition. The post-closure head `ac948aaf82bc87d3b63b5aa3f3ca8580360dd955` has parents `[4e1cfcf6edfa2f53672687940328203f67865dd9, 7e5190008acaefb29a4b3620403b7aabf29c6023]` and is a merge-current-main commit. No cache-product delta was added after `4e1cfcf6...`; no CI or technical acceptance is attributed to `ac948aaf...`. The corrective GitHub comment is https://github.com/Centaurioun/FolioWeave/pull/165#issuecomment-8107514216.
+
+### #222 family screen
+
+Candidate head `4455e0fed99da52e282620f5d06bdcbce5aaec96` uses a stale merge base `dad6d80e608f33cfea4598352938695884ff93d2`; workflow `51971620030` is historical to that candidate. The null-margin drift path treats missing margins as “not changed” without a warning and can classify a pair as identical based on the remaining dimensions. No current-target qualification, product regression run, or integration is recorded. Disposition: screened, not accepted; request explicit unknown-margin semantics and current-target evidence before reconsideration.
+
+### #227 composer-family screen
+
+Candidate head `201ada4d40504921944caa889af2ed329fb74c30` has successful CI `52025208022` on its historical candidate, which is not target qualification. The broad component replacement and deletion of the existing composer model/regression test carry high integration cost. `copyRoleStylesFromArticle` indexes source role styles only by `block.role`; it cannot preserve distinct `sourceStyleName` values within a role. No independent contribution was transplanted into #254.
+
+### #178 and #253 post-merge receipts
+
+- #178 merge `cb9b9224a97a5407bcd1fc644858665cb8359e18`; expected tree `1ee8a776d17e58ad8f16ef19a580e628fc8e77cc`; post-merge run `52026781547` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
+- #253 merge/current main `7e5190008acaefb29a4b3620403b7aabf29c6023`; parents `[cb9b9224a97a5407bcd1fc644858665cb8359e18, 9096a7dff45810bc6d131f52ecccfefe2581b3ae]`; tree `e9f957fbb7837033ca5e9812deccb2b93181770c`; post-merge run `52027938056` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
