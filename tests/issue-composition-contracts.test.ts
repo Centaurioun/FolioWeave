@@ -101,6 +101,63 @@ test('legacy records remain readable but only complete V2 records can satisfy co
   assert.equal(isIssueCompositionRecordComplete({ ...complete, lifecycleStatus: 'reconciliation-required' }), false);
 });
 
+test('emphasisStyleMappings validates optional character styles strictly and binds into proposal digest', async () => {
+  const withEmphasis = {
+    ...proposal,
+    articles: [
+      {
+        ...article(1),
+        emphasisStyleMappings: {
+          bold: 'CharacterStyle/Konusmaci_Kalin',
+          italic: 'CharacterStyle/Vurgu_Italik',
+          underline: 'CharacterStyle/Alti_Cizili',
+          boldItalic: 'CharacterStyle/Kalin_Italik',
+        },
+      },
+      ...proposal.articles.slice(1),
+    ],
+  };
+  assert.equal(IssueCompositionRequestSchema.safeParse(withEmphasis).success, true);
+  assert.notEqual(
+    canonicalizeIssueCompositionProposal(proposal),
+    canonicalizeIssueCompositionProposal(withEmphasis),
+  );
+  assert.notEqual(
+    await digestIssueCompositionProposal(proposal),
+    await digestIssueCompositionProposal(withEmphasis),
+  );
+  assert.equal(
+    IssueCompositionRequestSchema.safeParse({
+      ...proposal,
+      articles: [
+        { ...article(1), emphasisStyleMappings: { bold: '' } },
+        ...proposal.articles.slice(1),
+      ],
+    }).success,
+    false,
+  );
+  assert.equal(
+    IssueCompositionRequestSchema.safeParse({
+      ...proposal,
+      articles: [
+        { ...article(1), emphasisStyleMappings: { bold: '   ' } },
+        ...proposal.articles.slice(1),
+      ],
+    }).success,
+    false,
+  );
+  assert.equal(
+    IssueCompositionRequestSchema.safeParse({
+      ...proposal,
+      articles: [
+        { ...article(1), emphasisStyleMappings: { bold: 'CharacterStyle/Kalin', unknownKey: 'CharacterStyle/X' } },
+        ...proposal.articles.slice(1),
+      ],
+    }).success,
+    false,
+  );
+});
+
 test('validates CompiledManuscriptCompositionContract, capability flags, emphasis mappings, and loss-report digest', async () => {
   assert.deepEqual(CompositionCapabilityFlagsSchema.parse({}), DEFAULT_COMPOSITION_CAPABILITY_FLAGS);
   assert.equal(DEFAULT_COMPOSITION_CAPABILITY_FLAGS.inlineRuns, true);

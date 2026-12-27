@@ -1022,6 +1022,7 @@ export async function composeMultiFrameIdmlPackage(
       );
     }
     if (
+      !paragraphs[i]!.characterRuns &&
       paragraphs[i]!.characterStyleId !== undefined &&
       extractedParagraphs[i]!.characterStyleId !== paragraphs[i]!.characterStyleId
     ) {
@@ -1692,7 +1693,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: expectedBlock.text,
         paragraphStyleId: item.paragraphStyleId,
         characterStyleId: item.characterStyleId ?? options.characterStyleId,
-        ...(item.characterRuns ? { characterRuns: item.characterRuns } : {}),
+        ...(item.characterRuns !== undefined ? { characterRuns: item.characterRuns } : {}),
       };
     });
   } else {
@@ -1708,7 +1709,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: block.text,
         paragraphStyleId,
         characterStyleId: resolved?.characterStyleId ?? options.characterStyleId,
-        ...(resolved?.characterRuns ? { characterRuns: resolved.characterRuns } : {}),
+        ...(resolved?.characterRuns !== undefined ? { characterRuns: resolved.characterRuns } : {}),
       };
     });
   }

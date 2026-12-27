@@ -240,6 +240,9 @@ export async function composeOverflowSafeV1(input: {
 
   const report = await inspectIdmlBuffer(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
+  const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
+  const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
+
   const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
   if (story.length !== 1 || activeFrames.length !== 1) throw new CompositionRefusalError('OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME');
@@ -274,8 +277,6 @@ export async function composeOverflowSafeV1(input: {
   if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain' || sourceFlow.orderedFrameIds.length !== 1 || sourceFlow.pageIds.length !== 1) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
   }
-  const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
-  const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
   for (const block of blocks) {
     const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
     if (!mapping?.paragraphStyleId || !paragraphStyleIds.has(mapping.paragraphStyleId) ||
@@ -323,6 +324,9 @@ export async function composeOverflowSafeV1(input: {
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
   const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
+  const outputCharacterStyleIds = new Set(
+    outputReport.styles.filter((style) => style.kind === 'character').map((style) => style.styleId),
+  );
   const expectedStyles = compiled.paragraphs.map((paragraph) => paragraph.paragraphStyleId);
   if (paragraphs.length !== blocks.length || actualText !== expectedText ||
       paragraphs.some((paragraph, index) => paragraph.paragraphStyleId !== expectedStyles[index])) {
@@ -343,7 +347,10 @@ export async function composeOverflowSafeV1(input: {
         text: run.text,
         characterStyleId: run.characterStyleId,
       }));
-      if (JSON.stringify(actualRuns) !== JSON.stringify(expectedRuns)) {
+      if (
+        JSON.stringify(actualRuns) !== JSON.stringify(expectedRuns) ||
+        actualRuns.some((run) => run.characterStyleId !== undefined && !outputCharacterStyleIds.has(run.characterStyleId))
+      ) {
         throw new CompositionRefusalError('OVERFLOW_OUTPUT_RUN_FIDELITY_FAILED');
       }
     }
