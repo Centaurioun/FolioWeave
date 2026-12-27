@@ -6,6 +6,7 @@ import {
   STORY_METADATA_LOCAL_TAGS,
   type ValidatedArchiveSession,
 } from '../../packages/idml-core/src/index.ts';
+import { decodeXmlEntities } from '../../packages/docx-core/src/xml-entities.ts';
 
 export interface ExpectedStoryParagraph {
   text: string;
@@ -36,7 +37,15 @@ export interface ValidateIssueCompositionOptions {
   allowLayoutSpreadChanges?: boolean;
 }
 
-const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  textNodeName: '#text',
+  processEntities: false,
+  parseTagValue: false,
+  trimValues: false,
+});
+export { parser as issueCompositionQcXmlParser };
 const orderedParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
@@ -139,7 +148,7 @@ function assertSupportedChildren(
 }
 const decodeContents = (value: unknown): string => {
   if (value === undefined || value === null) return '';
-  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'string' || typeof value === 'number') return decodeXmlEntities(String(value));
   if (Array.isArray(value)) return value.map(decodeContents).join('');
   if (typeof value === 'object') return decodeContents((value as any)['#text']);
   return '';

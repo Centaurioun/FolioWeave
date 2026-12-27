@@ -6,10 +6,13 @@ export const SAFE_DOCX_XML_ENTITY_LIMITS = {
   maxExpandedLength: 100_000,
 } as const;
 
+export const SAFE_DOCX_XML_MAX_DEPTH = 128;
+
 export interface SafeDocxXmlParserOptions {
   preserveOrder?: boolean;
   maxTotalExpansions?: number;
   maxExpandedLength?: number;
+  maxDepth?: number;
 }
 
 const PREDEFINED_XML_ENTITIES: Record<string, string> = {
@@ -162,9 +165,120 @@ export function createBoundedXmlEntityDecoder(limits?: {
   };
 }
 
+function isXmlTagNameStartChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    code === 0x5f || // _
+    code === 0x3a || // :
+    code >= 0x80
+  );
+}
+
 /**
- * Enforces `assertXmlSafeNoEntities` before parsing DOCX XML with bounded
- * `fast-xml-parser` entity decoding (`htmlEntities: false`).
+ * Lightweight linear-time tag-depth scanner that rejects XML nesting deeper
+ * than `maxDepth` before invoking `fast-xml-parser`.
+ */
+export function assertXmlNestingDepth(
+  xmlText: string,
+  entryPath: string,
+  maxDepth = SAFE_DOCX_XML_MAX_DEPTH,
+): void {
+  const effectiveMaxDepth = Math.max(1, maxDepth);
+  const len = xmlText.length;
+  let depth = 0;
+  let i = 0;
+
+  while (i < len) {
+    const lt = xmlText.indexOf('<', i);
+    if (lt === -1 || lt + 1 >= len) break;
+
+    const nextCode = xmlText.charCodeAt(lt + 1);
+
+    // Comment <!-- ... -->, CDATA <![CDATA[ ... ]]>, or declaration <! ... >
+    if (nextCode === 0x21) {
+      if (xmlText.startsWith('<!--', lt)) {
+        const end = xmlText.indexOf('-->', lt + 4);
+        if (end === -1) break;
+        i = end + 3;
+        continue;
+      }
+      if (xmlText.startsWith('<![CDATA[', lt)) {
+        const end = xmlText.indexOf(']]>', lt + 9);
+        if (end === -1) break;
+        i = end + 3;
+        continue;
+      }
+      const end = xmlText.indexOf('>', lt + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+
+    // Processing instruction / XML declaration <? ... ?>
+    if (nextCode === 0x3f) {
+      const end = xmlText.indexOf('?>', lt + 2);
+      if (end === -1) break;
+      i = end + 2;
+      continue;
+    }
+
+    // Closing tag </ ... >
+    if (nextCode === 0x2f) {
+      const end = xmlText.indexOf('>', lt + 2);
+      if (end === -1) break;
+      if (depth > 0) depth -= 1;
+      i = end + 1;
+      continue;
+    }
+
+    // Opening or self-closing tag <Name ... > / <Name ... />
+    if (!isXmlTagNameStartChar(nextCode)) {
+      i = lt + 1;
+      continue;
+    }
+
+    let j = lt + 2;
+    let quote = 0;
+    let closeIdx = -1;
+    while (j < len) {
+      const ch = xmlText.charCodeAt(j);
+      if (quote !== 0) {
+        if (ch === quote) quote = 0;
+      } else if (ch === 0x22 || ch === 0x27) {
+        quote = ch;
+      } else if (ch === 0x3e) {
+        closeIdx = j;
+        break;
+      }
+      j += 1;
+    }
+
+    if (closeIdx === -1) break;
+
+    const isSelfClosing = closeIdx > lt + 1 && xmlText.charCodeAt(closeIdx - 1) === 0x2f;
+    if (isSelfClosing) {
+      if (depth + 1 > effectiveMaxDepth) {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "${entryPath}" içinde XML iç içe geçme derinliği sınırını aştı (${depth + 1} > ${effectiveMaxDepth}).`,
+        );
+      }
+    } else {
+      depth += 1;
+      if (depth > effectiveMaxDepth) {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "${entryPath}" içinde XML iç içe geçme derinliği sınırını aştı (${depth} > ${effectiveMaxDepth}).`,
+        );
+      }
+    }
+
+    i = closeIdx + 1;
+  }
+}
+
+/**
+ * Enforces `assertXmlSafeNoEntities` and `assertXmlNestingDepth` before
+ * parsing DOCX XML with bounded `fast-xml-parser` entity decoding (`htmlEntities: false`).
  */
 export function parseSafeDocxXml<T = unknown>(
   xmlText: string,
@@ -172,6 +286,7 @@ export function parseSafeDocxXml<T = unknown>(
   options: SafeDocxXmlParserOptions = {},
 ): T {
   assertXmlSafeNoEntities(xmlText, entryPath);
+  assertXmlNestingDepth(xmlText, entryPath, options.maxDepth ?? SAFE_DOCX_XML_MAX_DEPTH);
 
   const preserveOrder = options.preserveOrder ?? true;
   const maxTotalExpansions =

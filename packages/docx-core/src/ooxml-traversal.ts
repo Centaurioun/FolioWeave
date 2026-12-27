@@ -73,7 +73,18 @@ export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
   return value !== '0' && value !== 'false' && value !== 'none';
 }
 
-export function collectAllText(nodes: OrderedXmlNode[]): string {
+export const MAX_OOXML_TRAVERSAL_DEPTH = 128;
+
+function assertOoxmlTraversalDepth(depth: number, walkerName: string): void {
+  if (depth > MAX_OOXML_TRAVERSAL_DEPTH) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "${walkerName}" OOXML gezinme derinliği sınırını aştı (${depth} > ${MAX_OOXML_TRAVERSAL_DEPTH}).`
+    );
+  }
+}
+
+export function collectAllText(nodes: OrderedXmlNode[], depth = 0): string {
+  assertOoxmlTraversalDepth(depth, 'collectAllText');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 't') || isTag(node, 'delText')) {
@@ -87,13 +98,14 @@ export function collectAllText(nodes: OrderedXmlNode[]): string {
     } else if (isTag(node, 'noBreakHyphen')) {
       text += '\u2011';
     } else {
-      text += collectAllText(getChildren(node));
+      text += collectAllText(getChildren(node), depth + 1);
     }
   }
   return text;
 }
 
-export function collectAcceptedText(nodes: OrderedXmlNode[]): string {
+export function collectAcceptedText(nodes: OrderedXmlNode[], depth = 0): string {
+  assertOoxmlTraversalDepth(depth, 'collectAcceptedText');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 'del') || isTag(node, 'moveFrom') || isTag(node, 'delText')) continue;
@@ -108,7 +120,7 @@ export function collectAcceptedText(nodes: OrderedXmlNode[]): string {
     } else if (isTag(node, 'noBreakHyphen')) {
       text += '\u2011';
     } else {
-      text += collectAcceptedText(getChildren(node));
+      text += collectAcceptedText(getChildren(node), depth + 1);
     }
   }
   return text;

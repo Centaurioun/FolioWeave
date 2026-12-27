@@ -9,7 +9,7 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
-  assertXmlSafeNoEntities,
+  assertXmlBufferUtf8Safe,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
@@ -27,6 +27,7 @@ import {
   getChildren,
   getTagName,
   isUnsupportedConstructFlag,
+  MAX_OOXML_TRAVERSAL_DEPTH,
   matchesTag,
   parseRelationships,
   selectAlternateContentBranch,
@@ -37,9 +38,11 @@ import {
 } from './ooxml-traversal.ts';
 
 export {
+  assertXmlNestingDepth,
   parseSafeDocxXml,
   createBoundedXmlEntityDecoder,
   SAFE_DOCX_XML_ENTITY_LIMITS,
+  SAFE_DOCX_XML_MAX_DEPTH,
 } from './safe-xml-parser.ts';
 export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 
@@ -158,7 +161,7 @@ export interface DocxParseOptions {
   maxCompressionRatio?: number;
 }
 
-interface ParagraphExtraction {
+export interface ParagraphExtraction {
   text: string;
   styleVal: string | null;
   alignment: string | null;
@@ -183,7 +186,7 @@ interface ParagraphExtraction {
   unsupportedFlags: Set<string>;
 }
 
-function createEmptyParagraphExtraction(): ParagraphExtraction {
+export function createEmptyParagraphExtraction(): ParagraphExtraction {
   return {
     text: '',
     styleVal: null,
@@ -245,13 +248,23 @@ function inspectParagraphProperties(pPrChildren: OrderedXmlNode[], acc: Paragrap
   }
 }
 
-interface WalkContext {
+export interface WalkContext {
   inDeletion: boolean;
   inInsertion: boolean;
   revisionBuffer: { text: string } | null;
 }
 
-function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ctx: WalkContext): void {
+function walkRunNode(
+  runChildren: OrderedXmlNode[],
+  acc: ParagraphExtraction,
+  ctx: WalkContext,
+  depth = 0
+): void {
+  if (depth > MAX_OOXML_TRAVERSAL_DEPTH) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "walkParagraphChildren" OOXML gezinme derinliği sınırını aştı (${depth} > ${MAX_OOXML_TRAVERSAL_DEPTH}).`
+    );
+  }
   let runBold = false;
   let runItalic = false;
   let runUnderline = false;
@@ -328,7 +341,7 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
       acc.unsupportedFlags.add('commentReference');
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict') || matchesTag(tag, 'object')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(grandChildren, acc, ctx);
+      walkParagraphChildren(grandChildren, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara')) {
       acc.hasMath = true;
       acc.hasUnsupportedConstruct = true;
@@ -337,10 +350,10 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(grandChildren);
       if (selected.children.length > 0) {
-        walkRunNode(selected.children, acc, ctx);
+        walkRunNode(selected.children, acc, ctx, depth + 1);
       }
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(grandChildren, acc, ctx);
+      walkRunNode(grandChildren, acc, ctx, depth + 1);
     } else {
       const specialToken = extractSpecialInlineToken(child);
       if (specialToken) {
@@ -360,7 +373,7 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
           acc.hasUnsupportedConstruct = true;
         }
       } else if (grandChildren.length > 0) {
-        walkParagraphChildren(grandChildren, acc, ctx);
+        walkParagraphChildren(grandChildren, acc, ctx, depth + 1);
       }
     }
   }
@@ -376,11 +389,18 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
   }
 }
 
-function walkParagraphChildren(
+export function walkParagraphChildren(
   nodes: OrderedXmlNode[],
   acc: ParagraphExtraction,
-  ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null }
+  ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null },
+  depth = 0
 ): void {
+  if (depth > MAX_OOXML_TRAVERSAL_DEPTH) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "walkParagraphChildren" OOXML gezinme derinliği sınırını aştı (${depth} > ${MAX_OOXML_TRAVERSAL_DEPTH}).`
+    );
+  }
+
   for (const node of nodes) {
     if ('#text' in node) {
       continue;
@@ -391,7 +411,7 @@ function walkParagraphChildren(
     if (matchesTag(tag, 'pPr')) {
       inspectParagraphProperties(children, acc);
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(children, acc, ctx);
+      walkRunNode(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'ins')) {
       acc.hasTrackedChanges = true;
       const author = getAttr(node, 'author');
@@ -401,7 +421,7 @@ function walkParagraphChildren(
         inDeletion: false,
         inInsertion: true,
         revisionBuffer: revBuf,
-      });
+      }, depth + 1);
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -417,7 +437,7 @@ function walkParagraphChildren(
         inDeletion: true,
         inInsertion: false,
         revisionBuffer: revBuf,
-      });
+      }, depth + 1);
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -434,7 +454,7 @@ function walkParagraphChildren(
         inDeletion: true,
         inInsertion: false,
         revisionBuffer: revBuf,
-      });
+      }, depth + 1);
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -451,7 +471,7 @@ function walkParagraphChildren(
         inDeletion: false,
         inInsertion: true,
         revisionBuffer: revBuf,
-      });
+      }, depth + 1);
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -460,19 +480,19 @@ function walkParagraphChildren(
       });
     } else if (matchesTag(tag, 'hyperlink')) {
       acc.hasLinks = true;
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'fldSimple')) {
       acc.unsupportedFlags.add('fldSimple');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'sdt')) {
       acc.unsupportedFlags.add('structuredDocumentTag(w:sdt)');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'smartTag')) {
       acc.unsupportedFlags.add('smartTag');
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     } else if (matchesTag(tag, 'blip')) {
       const embed = getAttr(node, 'embed');
       if (embed) acc.embedRelIds.push(embed);
@@ -484,10 +504,10 @@ function walkParagraphChildren(
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(children);
       if (selected.children.length > 0) {
-        walkParagraphChildren(selected.children, acc, ctx);
+        walkParagraphChildren(selected.children, acc, ctx, depth + 1);
       }
     } else if (children.length > 0) {
-      walkParagraphChildren(children, acc, ctx);
+      walkParagraphChildren(children, acc, ctx, depth + 1);
     }
   }
 }
@@ -677,9 +697,9 @@ export async function parseDocxBuffer(
     if (name.startsWith('word/media/')) {
       embeddedMediaCount++;
     }
-    if (name.endsWith('.xml') || name.endsWith('.rels')) {
-      const xmlStr = entry.buffer.toString('utf8');
-      assertXmlSafeNoEntities(xmlStr, name);
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
+      assertXmlBufferUtf8Safe(entry.buffer, name);
     }
   }
 

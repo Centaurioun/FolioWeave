@@ -103,6 +103,81 @@ export function isUnsafeArchivePath(entryPath: string): boolean {
   return false;
 }
 
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Enforces strict UTF-8 encoding on raw XML/RELS archive buffers before any
+ * string scanning or parsing. Rejects UTF-16LE/BE and UTF-32LE/BE BOMs,
+ * embedded NUL bytes, invalid UTF-8 byte sequences, and non-UTF-8 XML prolog
+ * encoding declarations. Only UTF-8 encoded XML is supported.
+ */
+export function assertXmlBufferStrictUtf8(buffer: Buffer, entryPath: string): string {
+  if (buffer.byteLength >= 4) {
+    if (buffer[0] === 0x00 && buffer[1] === 0x00 && buffer[2] === 0xfe && buffer[3] === 0xff) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" UTF-32BE BOM içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+      );
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xfe && buffer[2] === 0x00 && buffer[3] === 0x00) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" UTF-32LE BOM içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+      );
+    }
+  }
+  if (buffer.byteLength >= 2) {
+    if (buffer[0] === 0xfe && buffer[1] === 0xff) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" UTF-16BE BOM içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+      );
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xfe) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" UTF-16LE BOM içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+      );
+    }
+  }
+
+  if (buffer.includes(0x00)) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" gömülü NUL (0x00) bayt içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+    );
+  }
+
+  let xmlText: string;
+  try {
+    xmlText = STRICT_UTF8_DECODER.decode(buffer);
+  } catch {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz UTF-8 bayt dizisi içeriyor. Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+    );
+  }
+
+  const prologMatch = xmlText.match(/^\uFEFF?\s*<\?xml\b([\s\S]*?)\?>/i);
+  if (prologMatch) {
+    const encodingMatch = prologMatch[1].match(/\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (encodingMatch) {
+      const declaredEncoding = (encodingMatch[1] ?? encodingMatch[2] ?? '').trim().toLowerCase();
+      if (declaredEncoding !== 'utf-8' && declaredEncoding !== 'utf8') {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" UTF-8 olmayan XML kodlama bildirimi içeriyor ("${declaredEncoding}"). Yalnızca UTF-8 kodlamalı XML desteklenir (Only UTF-8 XML is supported).`
+        );
+      }
+    }
+  }
+
+  return xmlText;
+}
+
+/**
+ * Validates that a raw XML/RELS buffer is strictly UTF-8 and contains no
+ * forbidden DTD, DOCTYPE, or ENTITY declarations, returning the decoded string.
+ */
+export function assertXmlBufferUtf8Safe(buffer: Buffer, entryPath: string): string {
+  const xmlText = assertXmlBufferStrictUtf8(buffer, entryPath);
+  assertXmlSafeNoEntities(xmlText, entryPath);
+  return xmlText;
+}
+
 /**
  * Scans the entire XML text (not just the first 8KB) for DTD, DOCTYPE, or ENTITY declarations.
  */
@@ -668,10 +743,9 @@ export async function inspectIdmlArchiveSession(
     const lowerName = name.toLowerCase();
     const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
     if (isXmlOrRels || name === 'mimetype') {
-      const text = entry.buffer.toString('utf8');
-      if (isXmlOrRels) {
-        assertXmlSafeNoEntities(text, name);
-      }
+      const text = isXmlOrRels
+        ? assertXmlBufferUtf8Safe(entry.buffer, name)
+        : entry.buffer.toString('utf8');
       if (name.endsWith('.xml') || name === 'mimetype') {
         rawFiles.set(name, text);
       }

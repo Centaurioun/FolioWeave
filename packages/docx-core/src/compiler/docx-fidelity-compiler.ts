@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { XMLBuilder } from 'fast-xml-parser';
 import {
-  assertXmlSafeNoEntities,
+  assertXmlBufferUtf8Safe,
   loadAndValidateZipArchive,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
@@ -85,8 +85,9 @@ export async function compileDocxFidelity(
   }
 
   for (const [name, entry] of entries) {
-    if (name.endsWith('.xml') || name.endsWith('.rels')) {
-      assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
+      assertXmlBufferUtf8Safe(entry.buffer, name);
     }
   }
 

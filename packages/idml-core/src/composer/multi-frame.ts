@@ -151,9 +151,10 @@ const orderedBuilder = new XMLBuilder({
   suppressEmptyNode: true,
 });
 
-const geometryParser = new XMLParser({
+export const geometryParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
+  processEntities: false,
   parseTagValue: false,
   trimValues: false,
 });

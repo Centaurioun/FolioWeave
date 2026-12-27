@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import {
-  assertXmlSafeNoEntities,
+  assertXmlBufferUtf8Safe,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
@@ -558,7 +558,12 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits);
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) if (name.endsWith('.xml') || name.endsWith('.rels')) assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
+  for (const [name, entry] of entries) {
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
+      assertXmlBufferUtf8Safe(entry.buffer, name);
+    }
+  }
   return buildDocxContentLedgerFromEntries(
     {
       entries,
