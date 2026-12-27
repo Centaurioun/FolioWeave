@@ -81,7 +81,7 @@ import {
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
 import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
-import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
+import { registerGracefulShutdown } from './src/server/graceful-shutdown.ts';
 import { startHostReadIpc, type HostReadIpcHandle } from './src/server/mcp/read-ipc-host.ts';
 import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
@@ -3234,42 +3234,17 @@ async function startServer() {
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    const cleanup = () => {
-      readIpcHost?.cleanupSync();
-      cleanupTokenFile();
-      lease.releaseSync();
-    };
-    let shutdownStarted = false;
-    let shutdownKeepAlive: NodeJS.Timeout | undefined;
-    const shutdown = (signal: NodeJS.Signals) => {
-      if (shutdownStarted) return;
-      shutdownStarted = true;
-      shutdownKeepAlive = setInterval(() => {
-        console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
-      }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease, {
-        beforeWriterRelease: async () => {
-          await readIpcHost?.close();
-        },
-      }).then(({ spaError, beforeReleaseError }) => {
-        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-        cleanupTokenFile();
-        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        if (beforeReleaseError !== undefined) console.error('FolioWeave MCP read IPC shutdown reported an error before writer release.', beforeReleaseError);
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
-      });
-    };
-    const handleSignal = () => shutdown('SIGTERM');
-    const handleInterrupt = () => shutdown('SIGINT');
-    process.on('SIGTERM', handleSignal);
-    process.on('SIGINT', handleInterrupt);
-    listener.once('close', cleanupTokenFile);
-    process.once('exit', cleanup);
+    registerGracefulShutdown({
+      listener,
+      spa,
+      lease,
+      beforeWriterRelease: async () => { await readIpcHost?.close(); },
+      onSyncCleanup: () => { readIpcHost?.cleanupSync(); },
+      onCleanupTokenFile: cleanupTokenFile,
+      onBeforeReleaseError: (error) => {
+        console.error('FolioWeave MCP read IPC shutdown reported an error before writer release.', error);
+      },
+    });
   } catch (error) {
     readIpcHost?.cleanupSync();
     cleanupTokenFile();

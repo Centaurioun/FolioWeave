@@ -61,3 +61,54 @@ export class ServerShutdownPhaseError extends Error {
     this.name = 'ServerShutdownPhaseError';
   }
 }
+
+export interface RegisterGracefulShutdownOptions {
+  listener: ShutdownListener & { once(event: 'close', listener: () => void): unknown };
+  spa: { close: () => Promise<void> };
+  lease: ProjectWriterLease;
+  beforeWriterRelease?: () => Promise<void>;
+  onSyncCleanup?: () => void;
+  onCleanupTokenFile?: () => void;
+  onBeforeReleaseError?: (error: unknown) => void;
+}
+
+export function registerGracefulShutdown(options: RegisterGracefulShutdownOptions): void {
+  const { listener, spa, lease, beforeWriterRelease, onSyncCleanup, onCleanupTokenFile, onBeforeReleaseError } = options;
+  const cleanup = () => {
+    onSyncCleanup?.();
+    onCleanupTokenFile?.();
+    lease.releaseSync();
+  };
+  let shutdownStarted = false;
+  let shutdownKeepAlive: NodeJS.Timeout | undefined;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    shutdownKeepAlive = setInterval(() => {
+      console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
+    }, 30_000);
+    void closeServerAndDrainWriter(listener, spa, lease, {
+      ...(beforeWriterRelease ? { beforeWriterRelease } : {}),
+    }).then(({ spaError, beforeReleaseError }) => {
+      if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
+      onCleanupTokenFile?.();
+      if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+      if (beforeReleaseError !== undefined) {
+        if (onBeforeReleaseError) onBeforeReleaseError(beforeReleaseError);
+        else console.error('FolioWeave pre-release shutdown hook reported an error before writer release.', beforeReleaseError);
+      }
+      process.removeListener('SIGTERM', handleSignal);
+      process.removeListener('SIGINT', handleInterrupt);
+      process.kill(process.pid, signal);
+    }, (error) => {
+      const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+      console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
+    });
+  };
+  const handleSignal = () => shutdown('SIGTERM');
+  const handleInterrupt = () => shutdown('SIGINT');
+  process.on('SIGTERM', handleSignal);
+  process.on('SIGINT', handleInterrupt);
+  if (onCleanupTokenFile) listener.once('close', onCleanupTokenFile);
+  process.once('exit', cleanup);
+}
