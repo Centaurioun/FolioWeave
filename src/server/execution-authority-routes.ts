@@ -20,6 +20,7 @@ export interface ExecutionAuthorityRouteDependencies {
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
   runWithWriterScope?: <T>(operation: () => Promise<T>) => Promise<T>;
+  runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
   wrapRoute?: (handler: RequestHandler) => RequestHandler;
   assertWritable?: () => void;
 }
@@ -59,7 +60,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
     app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      const runAction = async () => {
+      const runHandler = async () => {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
         const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
@@ -83,10 +84,11 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
       };
       try {
-        if (deps.runWithWriterScope) {
-          await deps.runWithWriterScope(runAction);
+        const runScoped = deps.runWithWriterScope ?? deps.runWriterOperation;
+        if (runScoped) {
+          await runScoped(runHandler);
         } else {
-          await runAction();
+          await runHandler();
         }
       } catch (error) {
         if (res.headersSent || res.destroyed) return;
