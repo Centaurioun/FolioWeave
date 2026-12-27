@@ -219,3 +219,104 @@ export class PageObstacleIndex {
     return this.occupiedPages;
   }
 }
+
+const SLOT_GEOMETRY_EPS = 1e-6;
+
+function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = SLOT_GEOMETRY_EPS): boolean {
+  return (
+    inner.left >= outer.left - eps &&
+    inner.top >= outer.top - eps &&
+    inner.right <= outer.right + eps &&
+    inner.bottom <= outer.bottom + eps
+  );
+}
+
+function dedupeSortedCoords(values: number[], eps = SLOT_GEOMETRY_EPS): number[] {
+  const sorted = [...values].sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const v of sorted) {
+    if (out.length === 0 || Math.abs(v - out[out.length - 1]) > eps) {
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+export function findNonOverlappingSlotOnPage(
+  safeBox: BoundsPt,
+  frameWidthPt: number,
+  frameHeightPt: number,
+  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[],
+  gapPt: number
+): BoundsPt | null {
+  if (
+    safeBox.right - safeBox.left < frameWidthPt - SLOT_GEOMETRY_EPS ||
+    safeBox.bottom - safeBox.top < frameHeightPt - SLOT_GEOMETRY_EPS
+  ) {
+    return null;
+  }
+
+  const maxLeft = safeBox.right - frameWidthPt;
+  const maxTop = safeBox.bottom - frameHeightPt;
+
+  const grid =
+    obstaclesOrGrid instanceof UniformSpatialGrid2D ? obstaclesOrGrid : null;
+  const obstacles = grid ? grid.getObstacles() : (obstaclesOrGrid as readonly BoundsPt[]);
+
+  const rawXs: number[] = [safeBox.left];
+  const rawYs: number[] = [safeBox.top];
+  for (const obs of obstacles) {
+    rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
+    rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
+  }
+
+  const xs = dedupeSortedCoords(
+    rawXs.filter((x) => x >= safeBox.left - SLOT_GEOMETRY_EPS && x <= maxLeft + SLOT_GEOMETRY_EPS)
+  );
+  const ys = dedupeSortedCoords(
+    rawYs.filter((y) => y >= safeBox.top - SLOT_GEOMETRY_EPS && y <= maxTop + SLOT_GEOMETRY_EPS)
+  );
+
+  for (const y of ys) {
+    const top = Math.max(safeBox.top, Math.min(maxTop, y));
+    const bottom = top + frameHeightPt;
+    if (top < safeBox.top - SLOT_GEOMETRY_EPS || bottom > safeBox.bottom + SLOT_GEOMETRY_EPS) {
+      continue;
+    }
+    let yBandObstacles: BoundsPt[] | null = null;
+    if (!grid) {
+      yBandObstacles = [];
+      for (const obs of obstacles) {
+        if (top < obs.bottom - SLOT_GEOMETRY_EPS && bottom > obs.top + SLOT_GEOMETRY_EPS) {
+          yBandObstacles.push(obs);
+        }
+      }
+    }
+    for (const x of xs) {
+      const left = Math.max(safeBox.left, Math.min(maxLeft, x));
+      const right = left + frameWidthPt;
+      const candidate: BoundsPt = {
+        top,
+        left,
+        bottom,
+        right,
+      };
+      if (!isInsideBounds(candidate, safeBox)) continue;
+      let collides: boolean;
+      if (grid) {
+        collides = grid.hasOverlap(candidate, SLOT_GEOMETRY_EPS);
+      } else {
+        collides = false;
+        for (const obs of yBandObstacles!) {
+          if (left < obs.right - SLOT_GEOMETRY_EPS && right > obs.left + SLOT_GEOMETRY_EPS) {
+            collides = true;
+            break;
+          }
+        }
+      }
+      if (!collides) return candidate;
+    }
+  }
+
+  return null;
+}

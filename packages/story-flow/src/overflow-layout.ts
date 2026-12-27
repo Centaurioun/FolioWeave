@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  findNonOverlappingSlotOnPage,
   hasAabbOverlap,
   PageObstacleIndex,
   UniformSpatialGrid2D,
@@ -1002,15 +1003,6 @@ export function verifySourceTextBijection(
 const GEOMETRY_EPS = 1e-6;
 const DEFAULT_CONTINUATION_FRAME_GAP_PT = 12;
 
-function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = GEOMETRY_EPS): boolean {
-  return (
-    inner.left >= outer.left - eps &&
-    inner.top >= outer.top - eps &&
-    inner.right <= outer.right + eps &&
-    inner.bottom <= outer.bottom + eps
-  );
-}
-
 function getSafeEditorialBox(
   pageBounds: BoundsPt,
   margins: TypographyLockSpec['marginsPt']
@@ -1021,96 +1013,6 @@ function getSafeEditorialBox(
     bottom: pageBounds.bottom - margins.bottom,
     right: pageBounds.right - margins.right,
   };
-}
-
-function dedupeSortedCoords(values: number[], eps = GEOMETRY_EPS): number[] {
-  const sorted = [...values].sort((a, b) => a - b);
-  const out: number[] = [];
-  for (const v of sorted) {
-    if (out.length === 0 || Math.abs(v - out[out.length - 1]) > eps) {
-      out.push(v);
-    }
-  }
-  return out;
-}
-
-function findNonOverlappingSlotOnPage(
-  safeBox: BoundsPt,
-  frameWidthPt: number,
-  frameHeightPt: number,
-  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[],
-  gapPt: number
-): BoundsPt | null {
-  if (
-    safeBox.right - safeBox.left < frameWidthPt - GEOMETRY_EPS ||
-    safeBox.bottom - safeBox.top < frameHeightPt - GEOMETRY_EPS
-  ) {
-    return null;
-  }
-
-  const maxLeft = safeBox.right - frameWidthPt;
-  const maxTop = safeBox.bottom - frameHeightPt;
-
-  const grid =
-    obstaclesOrGrid instanceof UniformSpatialGrid2D ? obstaclesOrGrid : null;
-  const obstacles = grid ? grid.getObstacles() : (obstaclesOrGrid as readonly BoundsPt[]);
-
-  const rawXs: number[] = [safeBox.left];
-  const rawYs: number[] = [safeBox.top];
-  for (const obs of obstacles) {
-    rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
-    rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
-  }
-
-  const xs = dedupeSortedCoords(
-    rawXs.filter((x) => x >= safeBox.left - GEOMETRY_EPS && x <= maxLeft + GEOMETRY_EPS)
-  );
-  const ys = dedupeSortedCoords(
-    rawYs.filter((y) => y >= safeBox.top - GEOMETRY_EPS && y <= maxTop + GEOMETRY_EPS)
-  );
-
-  for (const y of ys) {
-    const top = Math.max(safeBox.top, Math.min(maxTop, y));
-    const bottom = top + frameHeightPt;
-    if (top < safeBox.top - GEOMETRY_EPS || bottom > safeBox.bottom + GEOMETRY_EPS) {
-      continue;
-    }
-    let yBandObstacles: BoundsPt[] | null = null;
-    if (!grid) {
-      yBandObstacles = [];
-      for (const obs of obstacles) {
-        if (top < obs.bottom - GEOMETRY_EPS && bottom > obs.top + GEOMETRY_EPS) {
-          yBandObstacles.push(obs);
-        }
-      }
-    }
-    for (const x of xs) {
-      const left = Math.max(safeBox.left, Math.min(maxLeft, x));
-      const right = left + frameWidthPt;
-      const candidate: BoundsPt = {
-        top,
-        left,
-        bottom,
-        right,
-      };
-      if (!isInsideBounds(candidate, safeBox)) continue;
-      let collides: boolean;
-      if (grid) {
-        collides = grid.hasOverlap(candidate, GEOMETRY_EPS);
-      } else {
-        collides = false;
-        for (const obs of yBandObstacles!) {
-          if (left < obs.right - GEOMETRY_EPS && right > obs.left + GEOMETRY_EPS) {
-            collides = true;
-            break;
-          }
-        }
-      }
-      if (!collides) return candidate;
-    }
-  }
-
-  return null;
 }
 
 function computeSha256Constants(): { h: number[]; k: number[] } {
