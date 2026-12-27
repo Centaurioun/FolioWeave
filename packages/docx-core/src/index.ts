@@ -9,8 +9,10 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
-  assertXmlBufferUtf8Safe,
+  assertXmlTraversalDepth,
+  DEFAULT_MAX_XML_DEPTH,
   loadAndValidateZipArchive,
+  scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
@@ -26,23 +28,22 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  IMAGE_RELATIONSHIP_TYPE,
   isUnsupportedConstructFlag,
-  MAX_OOXML_TRAVERSAL_DEPTH,
   matchesTag,
   parseRelationships,
   selectAlternateContentBranch,
   traverseTableNode,
   type OrderedXmlNode,
+  type RelationshipEntry,
   type RelationshipMap,
   type TraversedTable,
 } from './ooxml-traversal.ts';
 
 export {
-  assertXmlNestingDepth,
   parseSafeDocxXml,
   createBoundedXmlEntityDecoder,
   SAFE_DOCX_XML_ENTITY_LIMITS,
-  SAFE_DOCX_XML_MAX_DEPTH,
 } from './safe-xml-parser.ts';
 export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 
@@ -161,7 +162,7 @@ export interface DocxParseOptions {
   maxCompressionRatio?: number;
 }
 
-export interface ParagraphExtraction {
+interface ParagraphExtraction {
   text: string;
   styleVal: string | null;
   alignment: string | null;
@@ -186,7 +187,7 @@ export interface ParagraphExtraction {
   unsupportedFlags: Set<string>;
 }
 
-export function createEmptyParagraphExtraction(): ParagraphExtraction {
+function createEmptyParagraphExtraction(): ParagraphExtraction {
   return {
     text: '',
     styleVal: null,
@@ -248,7 +249,7 @@ function inspectParagraphProperties(pPrChildren: OrderedXmlNode[], acc: Paragrap
   }
 }
 
-export interface WalkContext {
+interface WalkContext {
   inDeletion: boolean;
   inInsertion: boolean;
   revisionBuffer: { text: string } | null;
@@ -258,13 +259,10 @@ function walkRunNode(
   runChildren: OrderedXmlNode[],
   acc: ParagraphExtraction,
   ctx: WalkContext,
-  depth = 0
+  depth = 0,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > MAX_OOXML_TRAVERSAL_DEPTH) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "walkParagraphChildren" OOXML gezinme derinliği sınırını aştı (${depth} > ${MAX_OOXML_TRAVERSAL_DEPTH}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML run traversal');
   let runBold = false;
   let runItalic = false;
   let runUnderline = false;
@@ -341,7 +339,7 @@ function walkRunNode(
       acc.unsupportedFlags.add('commentReference');
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict') || matchesTag(tag, 'object')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(grandChildren, acc, ctx, depth + 1);
+      walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara')) {
       acc.hasMath = true;
       acc.hasUnsupportedConstruct = true;
@@ -350,10 +348,10 @@ function walkRunNode(
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(grandChildren);
       if (selected.children.length > 0) {
-        walkRunNode(selected.children, acc, ctx, depth + 1);
+        walkRunNode(selected.children, acc, ctx, depth + 1, maxDepth);
       }
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(grandChildren, acc, ctx, depth + 1);
+      walkRunNode(grandChildren, acc, ctx, depth + 1, maxDepth);
     } else {
       const specialToken = extractSpecialInlineToken(child);
       if (specialToken) {
@@ -373,7 +371,7 @@ function walkRunNode(
           acc.hasUnsupportedConstruct = true;
         }
       } else if (grandChildren.length > 0) {
-        walkParagraphChildren(grandChildren, acc, ctx, depth + 1);
+        walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
       }
     }
   }
@@ -393,14 +391,10 @@ export function walkParagraphChildren(
   nodes: OrderedXmlNode[],
   acc: ParagraphExtraction,
   ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null },
-  depth = 0
+  depth = 0,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > MAX_OOXML_TRAVERSAL_DEPTH) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH_LIMIT: "walkParagraphChildren" OOXML gezinme derinliği sınırını aştı (${depth} > ${MAX_OOXML_TRAVERSAL_DEPTH}).`
-    );
-  }
-
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML paragraph traversal');
   for (const node of nodes) {
     if ('#text' in node) {
       continue;
@@ -411,17 +405,23 @@ export function walkParagraphChildren(
     if (matchesTag(tag, 'pPr')) {
       inspectParagraphProperties(children, acc);
     } else if (matchesTag(tag, 'r')) {
-      walkRunNode(children, acc, ctx, depth + 1);
+      walkRunNode(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'ins')) {
       acc.hasTrackedChanges = true;
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: false,
-        inInsertion: true,
-        revisionBuffer: revBuf,
-      }, depth + 1);
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: false,
+          inInsertion: true,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -433,11 +433,17 @@ export function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: true,
-        inInsertion: false,
-        revisionBuffer: revBuf,
-      }, depth + 1);
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: true,
+          inInsertion: false,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -450,11 +456,17 @@ export function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: true,
-        inInsertion: false,
-        revisionBuffer: revBuf,
-      }, depth + 1);
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: true,
+          inInsertion: false,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'deletion',
         author,
@@ -467,11 +479,17 @@ export function walkParagraphChildren(
       const author = getAttr(node, 'author');
       const date = getAttr(node, 'date');
       const revBuf = { text: '' };
-      walkParagraphChildren(children, acc, {
-        inDeletion: false,
-        inInsertion: true,
-        revisionBuffer: revBuf,
-      }, depth + 1);
+      walkParagraphChildren(
+        children,
+        acc,
+        {
+          inDeletion: false,
+          inInsertion: true,
+          revisionBuffer: revBuf,
+        },
+        depth + 1,
+        maxDepth
+      );
       acc.revisions.push({
         type: 'insertion',
         author,
@@ -480,19 +498,19 @@ export function walkParagraphChildren(
       });
     } else if (matchesTag(tag, 'hyperlink')) {
       acc.hasLinks = true;
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'fldSimple')) {
       acc.unsupportedFlags.add('fldSimple');
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'sdt')) {
       acc.unsupportedFlags.add('structuredDocumentTag(w:sdt)');
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'smartTag')) {
       acc.unsupportedFlags.add('smartTag');
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict')) {
       acc.hasDrawingOrImage = true;
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     } else if (matchesTag(tag, 'blip')) {
       const embed = getAttr(node, 'embed');
       if (embed) acc.embedRelIds.push(embed);
@@ -504,10 +522,10 @@ export function walkParagraphChildren(
       acc.hasUnsupportedConstruct = true;
       const selected = selectAlternateContentBranch(children);
       if (selected.children.length > 0) {
-        walkParagraphChildren(selected.children, acc, ctx, depth + 1);
+        walkParagraphChildren(selected.children, acc, ctx, depth + 1, maxDepth);
       }
     } else if (children.length > 0) {
-      walkParagraphChildren(children, acc, ctx, depth + 1);
+      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
     }
   }
 }
@@ -692,25 +710,19 @@ export async function parseDocxBuffer(
     );
   }
 
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+
   let embeddedMediaCount = 0;
-  for (const [name, entry] of entries.entries()) {
+  for (const name of entries.keys()) {
     if (name.startsWith('word/media/')) {
       embeddedMediaCount++;
     }
-    const lowerName = name.toLowerCase();
-    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
-      assertXmlBufferUtf8Safe(entry.buffer, name);
-    }
   }
 
-  const docXmlText = entries.get('word/document.xml')!.buffer.toString('utf8');
+  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
 
-  // Parse relationship map if present using shared OOXML relationship parser
+  // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml');
-  const relMap = new Map<string, string>();
-  for (const [id, rel] of relEntries.entries()) {
-    relMap.set(id, rel.target);
-  }
 
   interface ExtractedNoteData {
     text: string;
@@ -798,17 +810,31 @@ export async function parseDocxBuffer(
   const recordedImageTargets = new Set<string>();
 
   const recordEmbeddedImage = (
-    targetPath: string,
+    rId: string,
+    rel: RelationshipEntry | undefined,
     captionCandidate: string | null,
     deduplicateExisting = false
   ): void => {
+    const targetPath = rel?.target ?? `word/media/${rId}`;
     if (deduplicateExisting && recordedImageTargets.has(targetPath)) return;
     recordedImageTargets.add(targetPath);
+    if (rel?.ambiguous) {
+      warnings.push(`Görsel ilişkisi belirsiz (yinelenen ilişki kimliği): ${rId} -> ${targetPath}`);
+    }
+    if (rel?.external) {
+      warnings.push(`Harici görsel ilişkisi tespit edildi (TargetMode="External"): ${rId} -> ${targetPath}`);
+    }
+    if (rel && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
+      warnings.push(`Beklenmeyen görsel ilişki türü (${rel.type ?? 'null'}): ${rId} -> ${targetPath}`);
+    }
     images.push({
       imageId: `img-${images.length + 1}`,
       targetPath,
       captionCandidate,
       status: 'embedded-reference',
+      external: rel?.external ?? false,
+      relationshipType: rel?.type ?? null,
+      ambiguous: Boolean(rel?.ambiguous),
     });
   };
 
@@ -831,8 +857,8 @@ export async function parseDocxBuffer(
         trackedInsertionsCount += fnData.revisions.filter((r) => r.type === 'insertion').length;
         trackedDeletionsCount += fnData.revisions.filter((r) => r.type === 'deletion').length;
         for (const rId of fnData.embedRelIds) {
-          const targetPath = fnData.rels.get(rId)?.target ?? relMap.get(rId) ?? `word/media/${rId}`;
-          recordEmbeddedImage(targetPath, fnData.text.trim() || null);
+          const rel = fnData.rels.get(rId) ?? relEntries.get(rId);
+          recordEmbeddedImage(rId, rel, fnData.text.trim() || null);
         }
 
         segments.push({
@@ -933,8 +959,8 @@ export async function parseDocxBuffer(
         const msg = `${sourceBlockId}: Paragraf içi gömülü görsel/çizim referansı tespit edildi.`;
         notes.push(msg);
         for (const rId of acc.embedRelIds) {
-          const targetPath = relMap.get(rId) ?? `word/media/${rId}`;
-          recordEmbeddedImage(targetPath, rawText.trim() || null);
+          const rel = relEntries.get(rId);
+          recordEmbeddedImage(rId, rel, rawText.trim() || null);
         }
       }
       if (acc.hasFootnoteRefs) {
@@ -1034,8 +1060,8 @@ export async function parseDocxBuffer(
       tableNotes.push(warnMsg);
 
       for (const rId of tblSummary.embedRelIds) {
-        const targetPath = relMap.get(rId) ?? `word/media/${rId}`;
-        recordEmbeddedImage(targetPath, tblSummary.text.trim() || null, true);
+        const rel = relEntries.get(rId);
+        recordEmbeddedImage(rId, rel, tblSummary.text.trim() || null, true);
       }
       if (tblSummary.hasMath) {
         const mathMsg = `${sourceBlockId}: Tablo hücresinde Word matematiksel denklem (oMath) öğesi tespit edildi; manuel kontrol gerekir.`;
@@ -1199,8 +1225,8 @@ export async function parseDocxBuffer(
       trackedInsertionsCount += enData.revisions.filter((r) => r.type === 'insertion').length;
       trackedDeletionsCount += enData.revisions.filter((r) => r.type === 'deletion').length;
       for (const rId of enData.embedRelIds) {
-        const targetPath = enData.rels.get(rId)?.target ?? relMap.get(rId) ?? `word/media/${rId}`;
-        recordEmbeddedImage(targetPath, enData.text.trim() || null);
+        const rel = enData.rels.get(rId) ?? relEntries.get(rId);
+        recordEmbeddedImage(rId, rel, enData.text.trim() || null);
       }
 
       segments.push({

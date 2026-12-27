@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import {
-  assertXmlBufferUtf8Safe,
+  DEFAULT_MAX_XML_DEPTH,
   loadAndValidateZipArchive,
+  scanArchiveXmlEntries,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { hasLedgerBlockContent } from './paragraph-projection.ts';
@@ -184,7 +185,12 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
     const endCodePoint = codePointCursor;
     out.runs.push({ id: '', sourceOrder: -1, text: value, startUtf16, endUtf16, startCodePoint, endCodePoint, formatting: { ...style }, revision, hyperlinkTarget });
   };
-  const walk = (nodes: XmlNode[], style: InlineStyle, revision: ContentLedgerRun['revision'], hyperlinkTarget: string | null): void => {
+  const walk = (nodes: XmlNode[], style: InlineStyle, revision: ContentLedgerRun['revision'], hyperlinkTarget: string | null, depth = 0): void => {
+    if (depth > DEFAULT_MAX_XML_DEPTH) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_DEPTH: OOXML içerik defteri paragraf geçişi maksimum derinlik sınırını aştı (${depth} > ${DEFAULT_MAX_XML_DEPTH}).`
+      );
+    }
     for (const child of nodes) {
       if ('#text' in child) continue;
       if (is(child, 'pPr')) {
@@ -206,7 +212,7 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
           else mark(sourcePath, `run-property:${tag(prop) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
         }
         const segmentStart = out.runs.length;
-        walk(children(child), runStyle, revision, hyperlinkTarget);
+        walk(children(child), runStyle, revision, hyperlinkTarget, depth + 1);
         const segments = out.runs.splice(segmentStart);
         if (segments.length && segments.every((segment) => segment.revision === segments[0].revision && segment.hyperlinkTarget === segments[0].hyperlinkTarget)) {
           const text = segments.map((segment) => segment.text).join('');
@@ -240,27 +246,41 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
         } else if (is(child, 'hyperlink')) {
           const rid = attr(child, 'id'); const relationship = rid ? rels.get(rid) : undefined;
           const target = relationship && relationship.type === HYPERLINK_RELATIONSHIP_TYPE && !relationship.ambiguous ? (relationship.external ? relationship.target : resolvePartTarget('word/document.xml', relationship.target)) : null;
-          const begin = out.text.length; walk(children(child), style, revision, target);
+          const begin = out.text.length; walk(children(child), style, revision, target, depth + 1);
           out.hyperlinks.push({ relationshipId: rid, target, displayText: out.text.slice(begin), startUtf16: begin, endUtf16: out.text.length, sourcePath });
           if (!target) mark(sourcePath, relationship?.ambiguous ? 'hyperlink-relationship-ambiguous' : relationship && relationship.type !== HYPERLINK_RELATIONSHIP_TYPE ? 'hyperlink-relationship-type-mismatch' : 'hyperlink-target-unresolved', 'review-required', unsupportedAll, out.unsupported);
         } else if (is(child, 'ins') || is(child, 'del') || is(child, 'moveTo') || is(child, 'moveFrom')) {
           const kind = is(child, 'ins') || is(child, 'moveTo') ? 'insertion' : 'deletion';
           const begin = out.text.length; const revText: string[] = [];
-          if (kind === 'insertion') walk(children(child), style, 'accepted-insertion', hyperlinkTarget);
+          if (kind === 'insertion') walk(children(child), style, 'accepted-insertion', hyperlinkTarget, depth + 1);
           else {
-            const collectDeleted = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'delText') || is(item, 't')) revText.push(getTextElement(item)); else collectDeleted(children(item)); } };
+            const collectDeleted = (items: XmlNode[], delDepth = depth + 1) => {
+              if (delDepth > DEFAULT_MAX_XML_DEPTH) {
+                throw new Error(
+                  `GUVENLIK_IHLALI_XML_DEPTH: OOXML silinen metin geçişi maksimum derinlik sınırını aştı (${delDepth} > ${DEFAULT_MAX_XML_DEPTH}).`
+                );
+              }
+              for (const item of items) { if (is(item, 'delText') || is(item, 't')) revText.push(getTextElement(item)); else collectDeleted(children(item), delDepth + 1); }
+            };
             collectDeleted(children(child));
           }
           out.revisions.push({ kind, revisionId: attr(child, 'id'), author: attr(child, 'author'), date: attr(child, 'date'), text: kind === 'insertion' ? out.text.slice(begin) : revText.join(''), startUtf16: kind === 'insertion' ? begin : null, endUtf16: kind === 'insertion' ? out.text.length : null });
           mark(sourcePath, `tracked-${kind}`, 'review-required', unsupportedAll, out.unsupported);
         } else if (is(child, 'drawing') || is(child, 'pict')) {
-          const findBlips = (items: XmlNode[]) => { for (const item of items) { if (is(item, 'blip')) { const rid = attr(item, 'embed'); if (rid) out.mediaIds.push(rid); } else findBlips(children(item)); } };
+          const findBlips = (items: XmlNode[], blipDepth = depth + 1) => {
+            if (blipDepth > DEFAULT_MAX_XML_DEPTH) {
+              throw new Error(
+                `GUVENLIK_IHLALI_XML_DEPTH: OOXML görsel geçişi maksimum derinlik sınırını aştı (${blipDepth} > ${DEFAULT_MAX_XML_DEPTH}).`
+              );
+            }
+            for (const item of items) { if (is(item, 'blip')) { const rid = attr(item, 'embed'); if (rid) out.mediaIds.push(rid); } else findBlips(children(item), blipDepth + 1); }
+          };
           findBlips(children(child));
           mark(sourcePath, 'embedded-image-reference', 'review-required', unsupportedAll, out.unsupported, collectAllText(children(child)) || null);
         } else if (is(child, 'fldSimple')) {
           const startUtf16 = out.text.length;
           const startCodePoint = codePointCursor;
-          walk(children(child), style, revision, hyperlinkTarget);
+          walk(children(child), style, revision, hyperlinkTarget, depth + 1);
           const cachedResult = out.text.slice(startUtf16);
           const instruction = attr(child, 'instr');
           if (instruction) {
@@ -285,9 +305,9 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
             ? selectAlternateContentBranch(children(child)).children
             : children(child);
           mark(sourcePath, construct, 'unsupported', unsupportedAll, out.unsupported, collectAllText(evidenceNodes) || null);
-          if (!ambiguousAlternative) walk(children(child), style, revision, hyperlinkTarget);
+          if (!ambiguousAlternative) walk(children(child), style, revision, hyperlinkTarget, depth + 1);
         } else if (is(child, 'instrText')) mark(sourcePath, 'complex-field-instruction', 'unsupported', unsupportedAll, out.unsupported);
-        else if (children(child).length) walk(children(child), style, revision, hyperlinkTarget);
+        else if (children(child).length) walk(children(child), style, revision, hyperlinkTarget, depth + 1);
         else mark(sourcePath, `unhandled-word-element:${tag(child) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
       }
     }
@@ -433,7 +453,7 @@ export function buildDocxContentLedgerFromEntries(
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
   const rels = parseRelationships(entries, partPath);
   const document = (archive.parsedDocumentXml ??
-    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer.toString('utf8'), partPath)) as XmlNode[];
+    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer, partPath)) as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -501,8 +521,8 @@ export function buildDocxContentLedgerFromEntries(
   // are not placement blocks, but any text they contain must remain explicitly visible.
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    if (!name.startsWith('word/') || !name.endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer.toString('utf8'), name);
+    if (!name.startsWith('word/') || !name.toLowerCase().endsWith('.xml') || modeledParts.has(name)) continue;
+    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer, name);
     const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));
@@ -558,12 +578,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits);
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  for (const [name, entry] of entries) {
-    const lowerName = name.toLowerCase();
-    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
-      assertXmlBufferUtf8Safe(entry.buffer, name);
-    }
-  }
+  scanArchiveXmlEntries(entries);
   return buildDocxContentLedgerFromEntries(
     {
       entries,
