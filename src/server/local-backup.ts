@@ -12,6 +12,7 @@ import {
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
+  type RepositoryDryRunResult,
   type VerifiedFileDigest,
 } from './backup-verifier.ts';
 import {
@@ -90,6 +91,10 @@ export interface LocalBackupOptions {
   maxFiles?: number;
   now?: () => Date;
   onFileHashed?: (event: { path: string; phase: 'transfer' | 'verify' | 'delta-rehash' }) => void;
+  /** Run a bounded read-only ProjectRepository load on restore (default true). */
+  dryRunRepositoryLoad?: boolean;
+  maxDryRunBlobBytes?: number;
+  onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
   /** Deterministic fault points used by focused recovery/atomicity tests. */
   fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
@@ -99,6 +104,11 @@ export interface LocalBackupResult {
   fileCount: number;
   totalBytes: number;
   manifestPath: string;
+  /** Present for restores; records source-byte verification separately from repository-load validation. */
+  projectStoreVerification?: {
+    verifiedBlobTotalBytes: number;
+    repositoryDryRun: RepositoryDryRunResult;
+  };
 }
 
 export interface LocalDataLease {
@@ -376,6 +386,9 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
       verifiedDigests,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? false,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
     await syncDirectory(join(target, SOURCES));
@@ -472,13 +485,25 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     }
     await syncDirectory(join(staged, SOURCES));
     await syncDirectory(staged);
-    await verifyProjectStore(staged, {
+    const projectStoreResult = await verifyProjectStore(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
     await publishStagedRestore(parent, staged, target, options);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: manifest.totalBytes, manifestPath: join(backup, BACKUP_MANIFEST) };
+    return {
+      backupId: manifest.backupId,
+      fileCount: manifest.fileCount,
+      totalBytes: manifest.totalBytes,
+      manifestPath: join(backup, BACKUP_MANIFEST),
+      projectStoreVerification: {
+        verifiedBlobTotalBytes: projectStoreResult.verifiedBlobTotalBytes,
+        repositoryDryRun: projectStoreResult.dryRun,
+      },
+    };
   } catch (error) {
     if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
@@ -547,6 +572,9 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       verifiedDigests: state.fileMap,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? false,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
     // Delta re-hash only files modified or newly created during normalization.
@@ -671,10 +699,13 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     if (streamedBytes !== totalBytes) {
       throw new Error('Application backup has inconsistent size metadata');
     }
-    await verifyAndNormalizeApplicationPayload(staged, {
+    const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
+      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+      onRepositoryDryRun: options.onRepositoryDryRun,
     });
     await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
       schemaVersion: 1,
@@ -684,7 +715,13 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     })));
     await syncTreeDirectories(staged);
     await publishStagedRestore(parent, staged, target, options);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes, manifestPath };
+    return {
+      backupId: manifest.backupId,
+      fileCount: manifest.fileCount,
+      totalBytes,
+      manifestPath,
+      projectStoreVerification: payloadVerification.projectStoreVerification,
+    };
   } catch (error) {
     if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);

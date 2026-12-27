@@ -17,6 +17,14 @@ import {
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_DRY_RUN_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+
+export interface RepositoryDryRunResult {
+  executed: boolean;
+  skippedReason?: 'disabled' | 'blob-bytes-exceed-threshold' | 'source-bytes-directory-missing';
+  totalBlobBytes: number;
+  maxBlobBytes: number;
+}
 
 const WORKSPACE = 'workspace-v1.json';
 const SOURCES = 'source-bytes';
@@ -61,11 +69,18 @@ export interface VerifyProjectStoreOptions {
   maxFileBytes?: number;
   /** Optional observer invoked whenever a file is hashed from disk during verification. */
   onFileHashed?: (relativePath: string) => void;
+  /** Run a bounded, read-only ProjectRepository load after streaming checks pass. */
+  dryRunRepositoryLoad?: boolean;
+  /** Maximum total source bytes eligible for the in-memory dry-run load. */
+  maxDryRunBlobBytes?: number;
+  onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
 }
 
 export interface VerifyProjectStoreResult {
   projectIds: Set<string>;
   filesById: Map<string, UploadedFileRecord>;
+  verifiedBlobTotalBytes: number;
+  dryRun: RepositoryDryRunResult;
 }
 
 export interface VerifyApplicationPayloadOptions {
@@ -80,6 +95,10 @@ export interface VerifyApplicationPayloadOptions {
   maxFileBytes?: number;
   /** Optional observer invoked whenever a file is hashed from disk during verification. */
   onFileHashed?: (relativePath: string) => void;
+  /** Run a bounded, read-only ProjectRepository load after streaming checks pass. */
+  dryRunRepositoryLoad?: boolean;
+  maxDryRunBlobBytes?: number;
+  onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
 }
 
 export interface ApplicationPayloadNormalizationResult {
@@ -87,6 +106,11 @@ export interface ApplicationPayloadNormalizationResult {
   modifiedPaths: string[];
   /** Relative paths under the payload root that were newly created during normalization. */
   addedPaths: string[];
+  /** Separates streamed source-blob verification from the optional repository load check. */
+  projectStoreVerification?: {
+    verifiedBlobTotalBytes: number;
+    repositoryDryRun: RepositoryDryRunResult;
+  };
 }
 
 function ownedByCurrentUser(uid: number): boolean {
@@ -406,11 +430,53 @@ async function verifyPrivateBlobDigest(
   return true;
 }
 
+async function runReadOnlyRepositoryDryRun(
+  projectRoot: string,
+  totalBlobBytes: number,
+  options: {
+    enabled: boolean;
+    sourceBytesDirectoryAvailable: boolean;
+    maxDryRunBlobBytes?: number;
+    onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  },
+): Promise<RepositoryDryRunResult> {
+  const maxBlobBytes = options.maxDryRunBlobBytes ?? DEFAULT_DRY_RUN_MAX_BLOB_BYTES;
+  if (!Number.isSafeInteger(maxBlobBytes) || maxBlobBytes < 0) {
+    throw new Error('Invalid maxDryRunBlobBytes limit');
+  }
+  if (!options.enabled || totalBlobBytes > maxBlobBytes) {
+    const result: RepositoryDryRunResult = {
+      executed: false,
+      skippedReason: options.enabled ? 'blob-bytes-exceed-threshold' : 'disabled',
+      totalBlobBytes,
+      maxBlobBytes,
+    };
+    options.onRepositoryDryRun?.(result);
+    return result;
+  }
+  if (!options.sourceBytesDirectoryAvailable) {
+    const result: RepositoryDryRunResult = {
+      executed: false,
+      skippedReason: 'source-bytes-directory-missing',
+      totalBlobBytes,
+      maxBlobBytes,
+    };
+    options.onRepositoryDryRun?.(result);
+    return result;
+  }
+  const { ProjectRepository } = await import('./repository.ts');
+  const dryRunRepository = new ProjectRepository(projectRoot, undefined, { accessMode: 'read-only' });
+  await dryRunRepository.ensureInitialized();
+  const result: RepositoryDryRunResult = { executed: true, totalBlobBytes, maxBlobBytes };
+  options.onRepositoryDryRun?.(result);
+  return result;
+}
+
 /**
  * Standalone streaming verifier for a `projects-v1` store.
  * Enforces strict schema, lineage, orphan, and SHA-256 parity with
- * `ProjectRepository.initializeWorkspace` without instantiating `ProjectRepository`
- * or buffering source blobs in RAM.
+ * `ProjectRepository.initializeWorkspace` without buffering source blobs in RAM.
+ * An optional bounded dry-run performs a second read-only repository load.
  */
 export async function verifyProjectStore(
   projectRoot: string,
@@ -435,18 +501,29 @@ export async function verifyProjectStore(
   const { workspace, projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
   const blobsDir = join(root, SOURCES);
+  let sourceBytesDirectoryAvailable = true;
   if (workspace.files.length === 0) {
-    await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
+    if (options.dryRunRepositoryLoad) {
+      try {
+        await requirePrivateDirectory(blobsDir, 'project source bytes directory');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        sourceBytesDirectoryAvailable = false;
+      }
+    } else {
+      await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
+    }
   } else {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
   }
 
-  const projectBlobs = await readdir(blobsDir);
+  const projectBlobs = sourceBytesDirectoryAvailable ? await readdir(blobsDir) : [];
   const { presentBlobFiles, missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(filesById, projectBlobs);
   if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0) {
     throw new Error('Project backup is incomplete or contains untracked source bytes');
   }
 
+  let verifiedBlobTotalBytes = 0;
   for (const file of presentBlobFiles) {
     const blobName = projectSourceBlobFileName(file.fileId);
     const blobPath = join(blobsDir, blobName);
@@ -465,9 +542,15 @@ export async function verifyProjectStore(
     if (!valid) {
       throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
     }
+    verifiedBlobTotalBytes += file.sizeBytes;
   }
-
-  return { projectIds, filesById };
+  const dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
+    enabled: options.dryRunRepositoryLoad ?? false,
+    sourceBytesDirectoryAvailable,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
+  });
+  return { projectIds, filesById, verifiedBlobTotalBytes, dryRun };
 }
 
 /**
@@ -489,14 +572,18 @@ export async function verifyAndNormalizeApplicationPayload(
   const modifiedPaths: string[] = [];
   const addedPaths: string[] = [];
 
-  // 1. Verify projects-v1 without instantiating ProjectRepository.
+  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
   const projectRoot = join(payload, 'projects-v1');
-  const { projectIds } = await verifyProjectStore(projectRoot, {
+  const projectStoreResult = await verifyProjectStore(projectRoot, {
     verifiedDigests: options.verifiedDigests,
     digestKeyPrefix: 'projects-v1/',
     maxFileBytes,
     onFileHashed: options.onFileHashed,
+    dryRunRepositoryLoad: options.dryRunRepositoryLoad,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
   });
+  const { projectIds } = projectStoreResult;
 
   // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
   const artifactRoot = join(payload, 'artifacts-v1');
@@ -672,5 +759,13 @@ export async function verifyAndNormalizeApplicationPayload(
   return {
     modifiedPaths: modifiedPaths.sort(),
     addedPaths: addedPaths.sort(),
+    ...(options.dryRunRepositoryLoad !== undefined
+      ? {
+          projectStoreVerification: {
+            verifiedBlobTotalBytes: projectStoreResult.verifiedBlobTotalBytes,
+            repositoryDryRun: projectStoreResult.dryRun,
+          },
+        }
+      : {}),
   };
 }

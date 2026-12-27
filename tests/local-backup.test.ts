@@ -41,6 +41,15 @@ test('local backup restores validated workspace and exact source bytes with priv
 
   const restored = await restoreLocalBackup(backupPath, restoreRoot);
   assert.equal(restored.fileCount, 7);
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.executed, true);
+  const boundedRestore = await restoreLocalBackup(backupPath, path.join(root, 'restored-bounded'), { maxDryRunBlobBytes: 0 });
+  assert.ok(boundedRestore.projectStoreVerification);
+  assert.deepEqual(boundedRestore.projectStoreVerification?.repositoryDryRun, {
+    executed: false,
+    skippedReason: 'blob-bytes-exceed-threshold',
+    totalBlobBytes: boundedRestore.projectStoreVerification.verifiedBlobTotalBytes,
+    maxBlobBytes: 0,
+  });
   const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
@@ -296,6 +305,72 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const orphanBlobDir = await cloneStore('orphan-blob');
   await writeFile(path.join(orphanBlobDir, 'source-bytes', 'file-deadbeef.blob'), Buffer.from('orphan'), { mode: 0o600 });
   await assert.rejects(verifyProjectStore(orphanBlobDir), /untracked source bytes/i);
+});
+
+test('persisted workspace retains prior acceptance of unknown top-level keys', async (t) => {
+  const root = await tempRoot('folioweave-backup-strict-manifest-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
+  const manifestPath = path.join(root, 'projects-v1', 'workspace-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, unknown>;
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, unrecognizedAuthority: true }), { mode: 0o600 });
+  const readOnlyRepository = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await readOnlyRepository.ensureInitialized();
+  const verified = await verifyProjectStore(path.join(root, 'projects-v1'));
+  assert.equal(verified.projectIds.size, (manifest.projects as unknown[]).length);
+});
+
+test('verifyProjectStore reports bounded read-only dry-run evidence and never creates a missing source directory', async (t) => {
+  const root = await tempRoot('folioweave-backup-read-only-dry-run-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Dry run', publicationTitle: 'Journal' });
+  await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
+  const projectRoot = path.join(root, 'projects-v1');
+  const manifestPath = path.join(projectRoot, 'workspace-v1.json');
+  const manifestBefore = await lstat(manifestPath);
+  const observed: Array<{ executed: boolean; skippedReason?: string }> = [];
+  const result = await verifyProjectStore(projectRoot, {
+    dryRunRepositoryLoad: true,
+    onRepositoryDryRun: (value) => observed.push(value),
+  });
+  const manifestAfter = await lstat(manifestPath);
+  assert.equal(result.dryRun.executed, true);
+  assert.deepEqual(observed, [{ executed: true, totalBlobBytes: result.verifiedBlobTotalBytes, maxBlobBytes: 64 * 1024 * 1024 }]);
+  assert.equal(manifestAfter.ino, manifestBefore.ino);
+  assert.equal(manifestAfter.mtimeMs, manifestBefore.mtimeMs);
+
+  const skipped = await verifyProjectStore(projectRoot, { dryRunRepositoryLoad: true, maxDryRunBlobBytes: 0 });
+  assert.deepEqual(skipped.dryRun, {
+    executed: false,
+    skippedReason: 'blob-bytes-exceed-threshold',
+    totalBlobBytes: result.verifiedBlobTotalBytes,
+    maxBlobBytes: 0,
+  });
+
+  const emptyRoot = path.join(root, 'empty-project-store');
+  await mkdir(emptyRoot, { mode: 0o700 });
+  await writeFile(path.join(emptyRoot, 'workspace-v1.json'), JSON.stringify({
+    schemaVersion: 1,
+    projects: [],
+    files: [],
+    idmlReports: [],
+    articles: [],
+    issuePlans: [],
+    designProfiles: [],
+  }), { mode: 0o600 });
+  const emptyResult = await verifyProjectStore(emptyRoot, { dryRunRepositoryLoad: true });
+  assert.deepEqual(emptyResult.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(path.join(emptyRoot, 'source-bytes')), { code: 'ENOENT' });
 });
 
 test('createLocalBackup hashes source blobs during transfer and verification and fails closed on same-size post-transfer mutation', async (t) => {

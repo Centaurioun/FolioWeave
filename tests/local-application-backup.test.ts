@@ -154,7 +154,9 @@ test('application backup includes durable content and restores uncertain jobs on
     assert.equal((await readFile(payloadPath)).includes(Buffer.from(ticket.credential)), false, `excluded session credential must not appear in ${item.path}`);
   }
 
-  await restoreApplicationBackup(bundle, target);
+  const restored = await restoreApplicationBackup(bundle, target, { maxDryRunBlobBytes: 0 });
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.executed, false);
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.skippedReason, 'blob-bytes-exceed-threshold');
   const externalApprovalPath = path.join(root, 'external-approvals.json');
   const externalApprovals = new LocalApprovalStore(externalApprovalPath);
   await externalApprovals.load();

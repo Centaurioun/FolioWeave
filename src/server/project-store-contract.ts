@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   DesignProfileSchema,
   IdmlInspectionReportSchema,
@@ -39,6 +40,20 @@ export interface PersistedWorkspace {
   issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
   designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
+
+/** One shared schema for the known fields of persisted schema-v1 workspace manifests. */
+export const PersistedWorkspaceManifestSchema = z.object({
+  schemaVersion: z.literal(1),
+  projects: z.array(ProjectRecordSchema),
+  files: z.array(UploadedFileRecordSchema),
+  idmlReports: z.array(z.tuple([z.string(), IdmlInspectionReportSchema])),
+  articles: z.array(z.tuple([z.string(), StructuredArticleSchema])),
+  issuePlans: z.array(z.tuple([z.string(), VersionedIssuePlanSchema])),
+  designProfiles: z.array(z.tuple([z.string(), DesignProfileSchema])),
+  issueCompositions: z.array(z.tuple([z.string(), IssueCompositionRecordSchema])).optional(),
+  issuePlanTransitions: z.array(IssuePlanTransitionAuditRecordSchema).optional(),
+  designDnaStates: z.array(z.tuple([z.string(), PersistedProjectDesignDnaStateSchema])).optional(),
+});
 
 export interface ValidatedPersistedWorkspace {
   workspace: PersistedWorkspace;
@@ -120,66 +135,30 @@ export function classifySourceBlobEntries(
   return { presentBlobFiles, missingRequiredFileIds, untrackedEntries };
 }
 
-function parseTupleArray<T>(raw: unknown[], parseValue: (value: unknown) => T): Array<[string, T]> {
-  return raw.map((entry) => {
-    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
-      throw new Error('Invalid project workspace manifest');
-    }
-    return [entry[0], parseValue(entry[1])];
-  });
-}
-
 export function parsePersistedWorkspace(input: string | Buffer): PersistedWorkspace {
-  let raw: Record<string, unknown>;
+  let raw: unknown;
   try {
     const text = typeof input === 'string' ? input : input.toString('utf8');
-    const parsedJson = JSON.parse(text) as unknown;
-    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
-      throw new Error();
-    }
-    raw = parsedJson as Record<string, unknown>;
+    raw = JSON.parse(text) as unknown;
   } catch {
     throw new Error('Invalid project workspace manifest');
   }
-
-  if (
-    raw.schemaVersion !== 1 ||
-    !Array.isArray(raw.projects) ||
-    !Array.isArray(raw.files) ||
-    !Array.isArray(raw.idmlReports) ||
-    !Array.isArray(raw.articles) ||
-    !Array.isArray(raw.issuePlans) ||
-    !Array.isArray(raw.designProfiles) ||
-    (raw.issueCompositions !== undefined && !Array.isArray(raw.issueCompositions)) ||
-    (raw.issuePlanTransitions !== undefined && !Array.isArray(raw.issuePlanTransitions)) ||
-    (raw.designDnaStates !== undefined && !Array.isArray(raw.designDnaStates))
-  ) {
+  const result = PersistedWorkspaceManifestSchema.safeParse(raw);
+  if (!result.success) {
     throw new Error('Invalid project workspace manifest');
   }
-
+  const parsed = result.data;
   return {
     schemaVersion: 1,
-    projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-    files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-    idmlReports: parseTupleArray(raw.idmlReports, (value) => IdmlInspectionReportSchema.parse(value)),
-    articles: parseTupleArray(raw.articles, (value) => StructuredArticleSchema.parse(value)),
-    issuePlans: parseTupleArray(raw.issuePlans, (value) => VersionedIssuePlanSchema.parse(value)),
-    designProfiles: parseTupleArray(raw.designProfiles, (value) => DesignProfileSchema.parse(value)),
-    issueCompositions: parseTupleArray(
-      (raw.issueCompositions as unknown[] | undefined) ?? [],
-      (value) => IssueCompositionRecordSchema.parse(value),
-    ),
-    ...(raw.issuePlanTransitions !== undefined
-      ? {
-          issuePlanTransitions: raw.issuePlanTransitions.map((value) =>
-            IssuePlanTransitionAuditRecordSchema.parse(value),
-          ),
-        }
-      : {}),
-    designDnaStates: parseTupleArray(
-      (raw.designDnaStates as unknown[] | undefined) ?? [],
-      (value) => PersistedProjectDesignDnaStateSchema.parse(value),
-    ),
+    projects: parsed.projects,
+    files: parsed.files,
+    idmlReports: parsed.idmlReports,
+    articles: parsed.articles,
+    issuePlans: parsed.issuePlans,
+    designProfiles: parsed.designProfiles,
+    issueCompositions: parsed.issueCompositions ?? [],
+    ...(parsed.issuePlanTransitions !== undefined ? { issuePlanTransitions: parsed.issuePlanTransitions } : {}),
+    designDnaStates: parsed.designDnaStates ?? [],
   };
 }
 
