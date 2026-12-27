@@ -11,6 +11,8 @@ import {
   HardDrive,
   Info,
   Play,
+  Plus,
+  RefreshCw,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -26,6 +28,7 @@ import {
 import { HealthResponse } from '../lib/api.ts';
 import { recommendArchetypes } from '../../packages/issue-planner/src/index.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { validateNewDesignEraInput } from '../hooks/useFolioWeaveWorkbench.ts';
 
 export function resolveFindingWorkspaceSelection(report: IdmlInspectionReport, targetId?: string): DesignerWorkspaceSelection | null {
   if (!targetId) return null;
@@ -114,8 +117,15 @@ export const DesignDnaView: React.FC<{
   articles?: StructuredArticle[];
   idmlCount?: number;
   isBusy?: boolean;
-  onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<void> | void;
+  selectedEraId?: string;
+  isLoadingEra?: boolean;
+  isEraSynced?: boolean;
+  eraError?: string | null;
+  actionError?: string | null;
   onSelectEra?: (payload: { eraId: string; expectedStateVersion: number }) => Promise<void> | void;
+  onRetryEraLoad?: () => void;
+  onDismissActionError?: () => void;
+  onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<boolean | void> | void;
   onReviewRule?: (
     ruleId: string,
     payload: {
@@ -152,18 +162,26 @@ export const DesignDnaView: React.FC<{
   articles = [],
   idmlCount = 0,
   isBusy = false,
-  onExtractDesignDna,
+  selectedEraId: controlledSelectedEraId,
+  isLoadingEra = false,
+  isEraSynced = true,
+  eraError = null,
+  actionError = null,
   onSelectEra,
+  onRetryEraLoad,
+  onDismissActionError,
+  onExtractDesignDna,
   onReviewRule,
   onReviewArchetype,
   onRecordOverride,
 }) => {
   const activeEraId = designDna?.activeEraId ?? 'era-2026-default';
   const [isSwitchingEra, setIsSwitchingEra] = useState<boolean>(false);
-  const [showCreateEraForm, setShowCreateEraForm] = useState<boolean>(false);
+  const selectedEraId = controlledSelectedEraId?.trim() || activeEraId;
+  const [showNewEraForm, setShowNewEraForm] = useState<boolean>(false);
   const [newEraId, setNewEraId] = useState<string>('');
   const [newEraLabel, setNewEraLabel] = useState<string>('');
-  const [createEraError, setCreateEraError] = useState<string | null>(null);
+  const [newEraValidationError, setNewEraValidationError] = useState<string | null>(null);
   const [selectedArticleId, setSelectedArticleId] = useState<string>(articles[0]?.articleId ?? '');
   const [selectedOverrideArchetypeId, setSelectedOverrideArchetypeId] = useState<string>('');
   const [overrideReason, setOverrideReason] = useState<string>('');
@@ -185,6 +203,9 @@ export const DesignDnaView: React.FC<{
       arch.status === 'approved' &&
       arch.provenance.reviewLifecycleStatus === 'approved'
   );
+  const approvedSameEraArchetypeIds = new Set(
+    approvedSameEraArchetypes.map((arch) => arch.archetypeId)
+  );
 
   useEffect(() => {
     if (
@@ -197,21 +218,37 @@ export const DesignDnaView: React.FC<{
     }
   }, [approvedSameEraArchetypes, selectedOverrideArchetypeId]);
 
-  const recommendableArchetypes = filterRecommendableActiveEraArchetypes(designProfile, designDna);
+  const recommendableArchetypes = designProfile.isSampleData
+    ? designProfile.archetypes
+    : filterRecommendableActiveEraArchetypes(designProfile, designDna);
 
   const recommendations = articles.map((article) => ({
     article,
-    options: recommendArchetypes(article, recommendableArchetypes),
+    options: designProfile.isSampleData
+      ? recommendArchetypes(article, recommendableArchetypes)
+      : recommendArchetypes(article, recommendableArchetypes, 3, { approvedOnly: true }),
   }));
 
-  const eraOptions =
-    designDna && designDna.eras.length > 0
-      ? designDna.eras.map((era) => ({ id: era.eraId, label: era.label }))
-      : [{ id: activeEraId, label: activeEraId }];
+  const eraLabelById = new Map((designDna?.eras ?? []).map((era) => [era.eraId, era.label]));
+  const combinedEraIds = Array.from(
+    new Set([
+      ...(designDna?.eras.map((era) => era.eraId) ?? []),
+      ...(designDna?.availableEraIds ?? []),
+      activeEraId,
+      selectedEraId,
+    ].filter(Boolean))
+  );
+  const selectableEraOptions = combinedEraIds.map((id) => ({
+    id,
+    label: eraLabelById.get(id) ?? id,
+  }));
 
-  const canMutateProject = !designProfile.isSampleData && !isBusy && !isSwitchingEra;
+  const canMutateProject = !designProfile.isSampleData && !isBusy && !isLoadingEra && !isSwitchingEra;
+  const canMutateSelectedEra = canMutateProject && isEraSynced && !eraError;
 
   const handleEraSelectionChange = async (nextEraId: string) => {
+    setOverrideFeedback(null);
+    setOverrideError(null);
     if (!designDna || !onSelectEra || designProfile.isSampleData || nextEraId === activeEraId) {
       return;
     }
@@ -228,29 +265,25 @@ export const DesignDnaView: React.FC<{
 
   const handleCreateEraSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    setCreateEraError(null);
+    setNewEraValidationError(null);
     if (!onExtractDesignDna) return;
-    const trimmedEraId = newEraId.trim();
-    const trimmedEraLabel = newEraLabel.trim() || trimmedEraId;
-    if (!trimmedEraId) {
-      setCreateEraError('Yeni dönem için geçerli bir dönem kimliği (eraId) girilmelidir.');
-      return;
-    }
-    if (trimmedEraId.length > 80) {
-      setCreateEraError('Dönem kimliği en fazla 80 karakter olabilir.');
-      return;
-    }
-    if (trimmedEraLabel.length > 120) {
-      setCreateEraError('Dönem etiketi en fazla 120 karakter olabilir.');
-      return;
-    }
-    await onExtractDesignDna({
-      eraId: trimmedEraId,
-      eraLabel: trimmedEraLabel,
+    const validation = validateNewDesignEraInput({
+      eraId: newEraId,
+      eraLabel: newEraLabel,
     });
-    setNewEraId('');
-    setNewEraLabel('');
-    setShowCreateEraForm(false);
+    if (!validation.valid) {
+      setNewEraValidationError(validation.error);
+      return;
+    }
+    const result = await onExtractDesignDna({
+      eraId: validation.eraId,
+      eraLabel: validation.eraLabel,
+    });
+    if (result !== false) {
+      setNewEraId('');
+      setNewEraLabel('');
+      setShowNewEraForm(false);
+    }
   };
 
   const handleOverrideSubmit = async (event: React.FormEvent) => {
@@ -258,6 +291,10 @@ export const DesignDnaView: React.FC<{
     setOverrideFeedback(null);
     setOverrideError(null);
     if (!onRecordOverride || !designDna) return;
+    if (!canMutateSelectedEra) {
+      setOverrideError('Seçili dönem verileri yüklenmeden editoryal değişiklik kaydedilemez.');
+      return;
+    }
     if (!selectedOverrideArchetypeId) {
       setOverrideError('Değişiklik kaydı için aynı dönemden onaylı bir arketip seçilmelidir.');
       return;
@@ -305,14 +342,14 @@ export const DesignDnaView: React.FC<{
           <select
             id="design-dna-era-select"
             aria-label="Dönem Seçimi"
-            value={activeEraId}
+            value={selectedEraId}
             disabled={!canMutateProject || !designDna || !onSelectEra}
             onChange={(e) => {
               void handleEraSelectionChange(e.target.value);
             }}
             className="bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-medium text-[#1C1917] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
           >
-            {eraOptions.map((era) => (
+            {selectableEraOptions.map((era) => (
               <option key={era.id} value={era.id}>
                 Dönem: {era.label}
               </option>
@@ -321,20 +358,23 @@ export const DesignDnaView: React.FC<{
           {!designProfile.isSampleData && (
             <button
               type="button"
+              aria-expanded={showNewEraForm}
+              aria-controls="design-dna-new-era-form"
               disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
               onClick={() => {
-                setCreateEraError(null);
-                setShowCreateEraForm((prev) => !prev);
+                setNewEraValidationError(null);
+                setShowNewEraForm((open) => !open);
               }}
               className="inline-flex items-center gap-1.5 border border-[#E7E2D8] bg-white hover:bg-[#FBF9F5] disabled:opacity-50 disabled:cursor-not-allowed text-[#1C1917] text-xs font-medium px-3 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
             >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Yeni Dönem Oluştur</span>
             </button>
           )}
           <button
             type="button"
             disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
-            onClick={() => onExtractDesignDna?.({ eraId: activeEraId })}
+            onClick={() => void onExtractDesignDna?.({ eraId: activeEraId })}
             className="inline-flex items-center gap-2 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412] focus:ring-offset-1"
           >
             <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
@@ -343,33 +383,47 @@ export const DesignDnaView: React.FC<{
         </div>
       </div>
 
-      {/* Inline Era Creation Panel */}
-      {showCreateEraForm && !designProfile.isSampleData && (
-        <section
-          aria-labelledby="create-era-heading"
+      {/* Inline Collapsible New Era Form */}
+      {showNewEraForm && !designProfile.isSampleData && (
+        <form
+          id="design-dna-new-era-form"
+          onSubmit={(e) => void handleCreateEraSubmit(e)}
           className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg space-y-3"
         >
-          <div className="flex items-center justify-between gap-2">
-            <h2 id="create-era-heading" className="text-sm font-semibold text-[#1C1917]">
-              Yeni Tasarım Dönemi Oluştur ve Çıkar
-            </h2>
-            <span className="font-mono text-[11px] text-[#57534E]">
-              Aktif dönem güncellenir · kayma raporu hesaplanır
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#1C1917]">Yeni Tasarım Dönemi Oluştur</h2>
+              <p className="text-xs text-[#57534E]">
+                Mevcut IDML kaynaklarını yeni bir dönem kimliğiyle çıkararak dönemler arası stil kaymasını izleyin.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewEraValidationError(null);
+                setShowNewEraForm(false);
+              }}
+              className="text-xs text-[#57534E] hover:text-[#1C1917]"
+            >
+              İptal
+            </button>
           </div>
-          <form onSubmit={handleCreateEraSubmit} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
             <div className="md:col-span-4">
               <label
                 htmlFor="design-dna-new-era-id"
                 className="block text-xs font-medium text-[#1C1917] mb-1"
               >
-                Dönem Kimliği (eraId)
+                Dönem Kimliği (eraId) *
               </label>
               <input
                 id="design-dna-new-era-id"
                 type="text"
                 value={newEraId}
-                onChange={(e) => setNewEraId(e.target.value)}
+                onChange={(e) => {
+                  setNewEraId(e.target.value);
+                  if (newEraValidationError) setNewEraValidationError(null);
+                }}
                 maxLength={80}
                 placeholder="Örn: era-2026-sonbahar"
                 className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs font-mono text-[#1C1917] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
@@ -380,44 +434,111 @@ export const DesignDnaView: React.FC<{
                 htmlFor="design-dna-new-era-label"
                 className="block text-xs font-medium text-[#1C1917] mb-1"
               >
-                Dönem Etiketi (eraLabel)
+                Dönem Etiketi *
               </label>
               <input
                 id="design-dna-new-era-label"
                 type="text"
                 value={newEraLabel}
-                onChange={(e) => setNewEraLabel(e.target.value)}
+                onChange={(e) => {
+                  setNewEraLabel(e.target.value);
+                  if (newEraValidationError) setNewEraValidationError(null);
+                }}
                 maxLength={120}
-                placeholder="Örn: 2026 Sonbahar Yenilemesi"
+                placeholder="Örn: 2026 Sonbahar Yeniden Tasarım"
                 className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] placeholder:text-[#78716C] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
               />
             </div>
-            <div className="md:col-span-3 flex items-center gap-2">
+            <div className="md:col-span-3">
               <button
                 type="submit"
                 disabled={!canMutateProject || !onExtractDesignDna || idmlCount === 0}
-                className="flex-1 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-3 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
+                className="w-full inline-flex items-center justify-center gap-1.5 bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
               >
-                Dönemi Çıkar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCreateEraForm(false);
-                  setCreateEraError(null);
-                }}
-                className="border border-[#E7E2D8] bg-white hover:bg-[#F5EFE6] text-[#57534E] text-xs font-medium px-3 py-2 rounded-md transition-colors"
-              >
-                Vazgeç
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Yeni Dönemi Çıkar</span>
               </button>
             </div>
-            {createEraError && (
-              <p role="alert" className="md:col-span-12 text-xs text-[#991B1B] font-medium">
-                {createEraError}
-              </p>
+          </div>
+          {newEraValidationError && (
+            <p role="alert" className="text-xs text-[#991B1B] font-medium">
+              {newEraValidationError}
+            </p>
+          )}
+        </form>
+      )}
+
+      {/* Era Loading & Error Feedback */}
+      {(isLoadingEra || isSwitchingEra) && (
+        <div
+          role="status"
+          className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-lg text-xs text-[#57534E] flex items-center gap-2"
+        >
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#9A3412]" aria-hidden="true" />
+          <span>
+            <strong className="font-semibold text-[#1C1917]">{selectedEraId}</strong> dönemi verileri
+            yükleniyor; bu sırada inceleme işlemleri geçici olarak devre dışıdır…
+          </span>
+        </div>
+      )}
+
+      {eraError && (
+        <div
+          role="alert"
+          className="p-3.5 bg-[#FEF2F2] border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Dönem verisi yüklenemedi:</strong> {eraError}
+            </span>
+          </div>
+          {onRetryEraLoad && (
+            <button
+              type="button"
+              onClick={onRetryEraLoad}
+              className="inline-flex items-center gap-1.5 bg-white border border-[#FCA5A5] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-medium px-3 py-1 rounded-md transition-colors"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              <span>Tekrar Dene</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 bg-[#FEF2F2] border border-[#FCA5A5] rounded-lg text-xs text-[#991B1B] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Tasarım DNA işlem hatası:</strong> {actionError}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onRetryEraLoad && (
+              <button
+                type="button"
+                onClick={onRetryEraLoad}
+                className="inline-flex items-center gap-1 bg-white border border-[#FCA5A5] hover:bg-[#FEE2E2] text-[#991B1B] text-xs font-medium px-2.5 py-1 rounded-md transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                <span>Yenile</span>
+              </button>
             )}
-          </form>
-        </section>
+            {onDismissActionError && (
+              <button
+                type="button"
+                onClick={onDismissActionError}
+                className="text-xs underline text-[#991B1B]"
+              >
+                Kapat
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Evidence Boundary Banner */}
@@ -555,7 +676,12 @@ export const DesignDnaView: React.FC<{
             {designProfile.rules.map((rule) => {
               const richRule = richRulesById.get(rule.ruleId);
               const badge = formatReviewBadge(richRule?.provenance.reviewLifecycleStatus ?? rule.status);
-              const canReviewThisRule = canMutateProject && Boolean(onReviewRule) && Boolean(richRule) && Boolean(designDna);
+              const canReviewThisRule =
+                canMutateSelectedEra &&
+                Boolean(onReviewRule) &&
+                Boolean(richRule) &&
+                Boolean(designDna) &&
+                richRule?.designEraId === selectedEraId;
               return (
                 <div
                   key={rule.ruleId}
@@ -588,11 +714,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisRule}
                           onClick={() =>
                             designDna &&
+                            richRule &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
-                              expectedEraId: designDna.activeEraId,
+                              expectedEraId: richRule.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -605,11 +732,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisRule}
                           onClick={() =>
                             designDna &&
+                            richRule &&
                             onReviewRule?.(rule.ruleId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
-                              expectedEraId: designDna.activeEraId,
+                              expectedEraId: richRule.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -654,7 +782,11 @@ export const DesignDnaView: React.FC<{
               const badge = formatReviewBadge(lifecycle);
               const isApproved = lifecycle === 'approved';
               const canReviewThisArch =
-                canMutateProject && Boolean(onReviewArchetype) && Boolean(richArch) && Boolean(designDna);
+                canMutateSelectedEra &&
+                Boolean(onReviewArchetype) &&
+                Boolean(richArch) &&
+                Boolean(designDna) &&
+                richArch?.designEraId === selectedEraId;
               const primaryEv = arch.sourceEvidence[0];
               return (
                 <div
@@ -703,11 +835,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisArch}
                           onClick={() =>
                             designDna &&
+                            richArch &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'approved',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile onaylandı.',
-                              expectedEraId: designDna.activeEraId,
+                              expectedEraId: richArch.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -720,11 +853,12 @@ export const DesignDnaView: React.FC<{
                           disabled={!canReviewThisArch}
                           onClick={() =>
                             designDna &&
+                            richArch &&
                             onReviewArchetype?.(arch.archetypeId, {
                               decision: 'rejected',
                               actorId: 'editor-workbench',
                               reason: 'Editör tarafından yerel inceleme ile reddedildi.',
-                              expectedEraId: designDna.activeEraId,
+                              expectedEraId: richArch.designEraId,
                               expectedStateVersion: designDna.stateVersion,
                             })
                           }
@@ -806,7 +940,7 @@ export const DesignDnaView: React.FC<{
                   id="replacement-archetype"
                   value={selectedOverrideArchetypeId}
                   onChange={(e) => setSelectedOverrideArchetypeId(e.target.value)}
-                  disabled={approvedSameEraArchetypes.length === 0 || !canMutateProject}
+                  disabled={approvedSameEraArchetypes.length === 0 || !canMutateSelectedEra}
                   className="w-full bg-white border border-[#E7E2D8] rounded-md px-3 py-2 text-xs text-[#1C1917] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
                 >
                   {approvedSameEraArchetypes.length === 0 ? (
@@ -839,7 +973,7 @@ export const DesignDnaView: React.FC<{
               <div className="lg:col-span-2">
                 <button
                   type="submit"
-                  disabled={!canMutateProject || approvedSameEraArchetypes.length === 0}
+                  disabled={!canMutateSelectedEra || approvedSameEraArchetypes.length === 0}
                   className="w-full bg-[#9A3412] hover:bg-[#7C2D12] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-4 py-2 rounded-md transition-colors focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
                 >
                   Değişikliği Kaydet
@@ -896,6 +1030,12 @@ export const DesignDnaView: React.FC<{
           {articles.length === 0 ? (
             <p className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs text-[#57534E]">
               Öneri oluşturmak için bu projede ayrıştırılmış DOCX makalesi gerekir.
+            </p>
+          ) : !designProfile.isSampleData && approvedSameEraArchetypes.length === 0 ? (
+            <p className="p-3 bg-[#FFF7ED] border border-[#FDBA74] rounded-md text-xs text-[#7C2D12]">
+              Seçili dönem (<code className="font-mono">{selectedEraId}</code>) için henüz onaylanmış arketip
+              bulunmuyor. Makale önerilerinin sıralanabilmesi için yukarıdaki listeden bu döneme ait en az bir
+              arketipi onaylayın.
             </p>
           ) : (
             recommendations.map(({ article, options }) => (
