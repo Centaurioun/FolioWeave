@@ -1,9 +1,11 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import { ExtractedStoryThreading, ExtractedTypographyHierarchy } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  typography?: Pick<ExtractedTypographyHierarchy, 'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'>
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
   for (const f of textFrames) {
@@ -81,19 +83,47 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity from usable resolved frame geometry
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
-        totalAreaPt2 += w * h;
+      const bounds = usableFrameBounds(f);
+      if (bounds) {
+        const w = bounds.right - bounds.left;
+        const h = bounds.bottom - bounds.top;
+        if (w > 0 && h > 0) {
+          totalAreaPt2 += w * h;
+        }
       }
     }
 
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
-    const estimatedCharacterCapacity = estimatedWordCapacity * 6;
+    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading,
+    // scaled by extracted body typography when measured. Zero/missing usable area yields 0.
+    let estimatedWordCapacity = 0;
+    let estimatedCharacterCapacity = 0;
+    if (totalAreaPt2 > 0) {
+      const bodySize =
+        typography?.primaryBodyPointSizePt !== undefined &&
+        typography.primaryBodyPointSizePt !== null &&
+        Number.isFinite(typography.primaryBodyPointSizePt) &&
+        typography.primaryBodyPointSizePt > 0
+          ? typography.primaryBodyPointSizePt
+          : 10;
+      const bodyLeading =
+        typography?.primaryBodyLeadingPt !== undefined &&
+        typography.primaryBodyLeadingPt !== null &&
+        Number.isFinite(typography.primaryBodyLeadingPt) &&
+        typography.primaryBodyLeadingPt > 0
+          ? typography.primaryBodyLeadingPt
+          : bodySize * 1.4;
+      const densityScale = (10 * 14) / (bodySize * bodyLeading);
+      const wordsPerPt2 = 0.0042 * densityScale;
+      estimatedWordCapacity = Math.max(1, Math.round(totalAreaPt2 * wordsPerPt2));
+      estimatedCharacterCapacity = estimatedWordCapacity * 6;
+    }
+
+    const constructs = story.unsupportedConstructs ?? [];
+    const hasTables = constructs.some((c) => /table/i.test(c));
+    const hasFootnotes = constructs.some((c) => /footnote|endnote/i.test(c));
 
     results.push({
       storyId: story.storyId,
@@ -107,6 +137,8 @@ export function extractStoryThreading(
       isReciprocal,
       estimatedWordCapacity,
       estimatedCharacterCapacity,
+      ...(hasTables ? { hasTables: true } : {}),
+      ...(hasFootnotes ? { hasFootnotes: true } : {}),
     });
   }
 

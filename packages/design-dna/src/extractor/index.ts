@@ -39,7 +39,7 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames);
+    const threads = extractStoryThreading(report.stories, textFrames, typography);
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,

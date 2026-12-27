@@ -24,7 +24,21 @@ export function extractTypographyHierarchy(
   const appliedParagraphStyles = styles.filter((s) => s.kind === 'paragraph' && (appliedParagraphIds.has(s.styleId) || appliedParagraphIds.has(s.name)));
   const appliedCharacterStyles = styles.filter((s) => s.kind === 'character' && (appliedCharacterIds.has(s.styleId) || appliedCharacterIds.has(s.name)));
 
-  const detectedRoles = appliedParagraphStyles.map((style) => {
+  const storyFrequencyByStyleKey = new Map<string, number>();
+  for (const style of appliedParagraphStyles) {
+    let freq = 0;
+    for (const story of activeStories) {
+      if (
+        story.appliedParagraphStyles.includes(style.styleId) ||
+        story.appliedParagraphStyles.includes(style.name)
+      ) {
+        freq++;
+      }
+    }
+    storyFrequencyByStyleKey.set(style.styleId, freq);
+  }
+
+  const detectedRoleEntries = appliedParagraphStyles.map((style) => {
     const name = normalizeStyleName(style.name);
     const collapsed = collapseStyleName(style.name);
     const size = typeof style.pointSize === 'number' && Number.isFinite(style.pointSize) && style.pointSize > 0 ? style.pointSize : null;
@@ -54,14 +68,81 @@ export function extractTypographyHierarchy(
     } else if (size !== null && size < 8.5) {
       role = 'caption';
     }
-    return { role, styleName: style.name, fontFamily: style.fontFamily, pointSize: size, leading };
+    return {
+      detected: { role, styleName: style.name, fontFamily: style.fontFamily, pointSize: size, leading },
+      styleId: style.styleId,
+      basedOn: style.basedOn,
+      normalizedName: name,
+      collapsedName: collapsed,
+      storyFrequency: storyFrequencyByStyleKey.get(style.styleId) ?? 0,
+    };
   });
 
-  const body = detectedRoles.filter((r) => r.role === 'body');
-  const headline = detectedRoles.filter((r) => r.role === 'headline');
-  // Do not infer a publication-wide token from a lone unrelated style or a missing value.
-  const primary = body.length === 1 ? body[0] : null;
-  const heading = headline.length === 1 ? headline[0] : null;
+  const detectedRoles = detectedRoleEntries.map((entry) => entry.detected);
+
+  const selectPrimary = (
+    targetRole: 'body' | 'headline',
+    canonicalBasePattern: RegExp
+  ) => {
+    const candidates = detectedRoleEntries.filter((entry) => entry.detected.role === targetRole);
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0].detected;
+
+    const candidateKeys = new Set<string>();
+    for (const c of candidates) {
+      candidateKeys.add(c.styleId);
+      candidateKeys.add(c.detected.styleName);
+      candidateKeys.add(c.normalizedName);
+    }
+
+    const isBaseStyle = (entry: (typeof candidates)[number]): number => {
+      if (!entry.basedOn) return 1;
+      const normalizedBasedOn = normalizeStyleName(entry.basedOn);
+      return candidateKeys.has(entry.basedOn) || candidateKeys.has(normalizedBasedOn) ? 0 : 1;
+    };
+
+    const metricCompleteness = (entry: (typeof candidates)[number]): number => {
+      const d = entry.detected;
+      if (targetRole === 'body') {
+        return Number(d.fontFamily !== null) + Number(d.pointSize !== null) + Number(d.leading !== null);
+      }
+      return Number(d.fontFamily !== null) + Number(d.pointSize !== null);
+    };
+
+    const sorted = [...candidates].sort((a, b) => {
+      if (b.storyFrequency !== a.storyFrequency) return b.storyFrequency - a.storyFrequency;
+      const baseDiff = isBaseStyle(b) - isBaseStyle(a);
+      if (baseDiff !== 0) return baseDiff;
+      const canonicalDiff =
+        Number(canonicalBasePattern.test(b.collapsedName)) -
+        Number(canonicalBasePattern.test(a.collapsedName));
+      if (canonicalDiff !== 0) return canonicalDiff;
+      const completenessDiff = metricCompleteness(b) - metricCompleteness(a);
+      if (completenessDiff !== 0) return completenessDiff;
+      if (targetRole === 'headline') {
+        const sizeA = a.detected.pointSize ?? -1;
+        const sizeB = b.detected.pointSize ?? -1;
+        if (sizeB !== sizeA) return sizeB - sizeA;
+      }
+      if (a.normalizedName.length !== b.normalizedName.length) {
+        return a.normalizedName.length - b.normalizedName.length;
+      }
+      const nameCmp = a.detected.styleName.localeCompare(b.detected.styleName, 'en');
+      if (nameCmp !== 0) return nameCmp;
+      return a.styleId.localeCompare(b.styleId, 'en');
+    });
+
+    return sorted[0].detected;
+  };
+
+  const primary = selectPrimary(
+    'body',
+    /^(?:govde|govdemetni|metin|body|bodytext|normal|normalparagraphstyle|paragraf|text)$/
+  );
+  const heading = selectPrimary(
+    'headline',
+    /^(?:baslik|anabaslik|headline|title|mainheadline|maintitle)$/
+  );
   const ratio = heading?.pointSize && primary?.pointSize ? Number((heading.pointSize / primary.pointSize).toFixed(2)) : null;
   const leadingRatio = primary?.leading && primary.pointSize ? Number((primary.leading / primary.pointSize).toFixed(2)) : null;
 

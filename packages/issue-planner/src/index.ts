@@ -57,29 +57,88 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
     .map((spread, pageIndex) => {
       const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
       const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
-      const storyIds = new Set<string>();
-      for (const frame of textFrames) {
-        if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
-      }
       const expectedSlots = new Set<string>();
-      for (const storyId of storyIds) {
-        const stories = activeStoriesById.get(storyId);
-        if (!stories) continue;
+      let hasBodyOrUnclassifiedTextFrame = false;
+      let totalWords = 0;
+      let hasInterviewSignal = false;
+      let hasPoetrySignal = false;
+      let hasReviewSignal = false;
+
+      const countedStories = new Set<string>();
+      for (const frame of textFrames) {
+        if (!frame.parentStoryId) {
+          hasBodyOrUnclassifiedTextFrame = true;
+          continue;
+        }
+        const stories = activeStoriesById.get(frame.parentStoryId);
+        if (!stories || stories.length === 0) {
+          hasBodyOrUnclassifiedTextFrame = true;
+          continue;
+        }
         for (const story of stories) {
+          if (!countedStories.has(story.storyId)) {
+            countedStories.add(story.storyId);
+            totalWords += story.wordCount ?? 0;
+          }
+          const constructs = story.unsupportedConstructs ?? [];
+          if (constructs.some((c) => /table/i.test(c))) expectedSlots.add('table');
+          if (constructs.some((c) => /footnote|endnote/i.test(c))) expectedSlots.add('footnote');
+
+          if (story.appliedParagraphStyles.length === 0) {
+            hasBodyOrUnclassifiedTextFrame = true;
+            continue;
+          }
           for (const styleName of story.appliedParagraphStyles) {
             const normalized = normalizeSlot(styleName);
+            if (/soylesi|roportaj|interview|soru|cevap|question|answer/.test(normalized)) {
+              hasInterviewSignal = true;
+            }
+            if (/siir|poetry|poem|dize|misra/.test(normalized)) {
+              hasPoetrySignal = true;
+            }
+            if (/elestiri|inceleme|kritik|review/.test(normalized)) {
+              hasReviewSignal = true;
+            }
+
             if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) expectedSlots.add('caption');
+            else if (/footnote|dipnot/.test(normalized)) expectedSlots.add('footnote');
+            else if (/table|tablo/.test(normalized)) expectedSlots.add('table');
             else if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) expectedSlots.add('subtitle');
             else if (/heading|arabaslik/.test(normalized)) expectedSlots.add('heading');
             else if (/headline|title|baslik/.test(normalized)) expectedSlots.add('headline');
             else if (/byline|author|yazar|imza/.test(normalized)) expectedSlots.add('byline');
             else if (/quote|alinti/.test(normalized)) expectedSlots.add('pullQuote');
+            else if (/govde|metin|body|normal|paragraf|text|basicparagraph/.test(normalized)) expectedSlots.add('body');
+            else hasBodyOrUnclassifiedTextFrame = true;
           }
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+      if (hasBodyOrUnclassifiedTextFrame) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+
+      const spreadPages = spread.pages.length || spread.pageCount;
+      const isSpread = spreadPages >= 2;
+      const isPhotoHeavy =
+        imageFrames.length >= 2 && (totalWords < 150 || imageFrames.length > textFrames.length);
+      const contentRole: LayoutArchetype['contentRole'] = hasInterviewSignal
+        ? 'interview'
+        : hasPoetrySignal
+        ? 'poetry'
+        : hasReviewSignal
+        ? 'review'
+        : isPhotoHeavy
+        ? 'photo-essay'
+        : !isSpread
+        ? 'column'
+        : totalWords > 1500
+        ? 'dossier'
+        : textFrames.length > 0
+        ? 'essay'
+        : imageFrames.length > 0
+        ? 'photo-essay'
+        : 'other';
+
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -89,7 +148,7 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],

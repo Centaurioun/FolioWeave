@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { extractPageGeometries } from './extractor/geometry.ts';
+import { extractGridStructure } from './extractor/grids.ts';
+import { extractStoryThreading } from './extractor/threading.ts';
 import { extractTypographyHierarchy } from './extractor/typography.ts';
 import { partitionDesignEras } from './eras/change-point.ts';
+import { calculateStyleDrift } from './eras/drift.ts';
 import { extractImageOccupancy } from './extractor/occupancy.ts';
 import { extractWhitespaceMetrics } from './extractor/whitespace.ts';
 import { extractTitlePlacementZones } from './extractor/zones.ts';
 import { deriveArchetypeFromSpread } from './archetypes/derivation.ts';
+import { evaluateHardConstraints } from './retrieval/filters.ts';
+import { scoreCandidateArchetype } from './retrieval/scoring.ts';
 import { toOfflinePlanningArchetype } from './planning-compat.ts';
 import { synthesizeDesignRules } from './archetypes/rules.ts';
 import type { ExtractedPublicationFeatures } from './extractor/types.ts';
-import { LayoutProvenanceSchema } from '../../contracts/src/index.ts';
+import { DesignEraSchema, LayoutProvenanceSchema } from '../../contracts/src/index.ts';
 
 const baseSpread = {
   spreadId: 'spread-1', filePath: 'Spreads/Spread_1.xml', spreadType: 'document-spread' as const,
@@ -362,4 +367,222 @@ test('extractTypographyHierarchy classifies ANA BAŞLIK variants (precomposed/de
   for (const style of styles) {
     assert.equal(roleByStyle.get(style.name), 'headline', `Expected headline role for IDML paragraph style "${style.name}"`);
   }
+});
+
+test('multi-style spreads deterministically pick primary body and headline styles by story frequency and canonical base-style tie-breaking', () => {
+  const styles = [
+    { styleId: 'p-body-base', name: 'Gövde Metni', kind: 'paragraph', basedOn: null, fontFamily: 'Source Serif 4', pointSize: 10, leading: '14pt' },
+    { styleId: 'p-body-drop', name: 'Gövde Metni Giriş', kind: 'paragraph', basedOn: 'p-body-base', fontFamily: 'Source Serif 4', pointSize: 10.5, leading: '14pt' },
+    { styleId: 'p-head-main', name: 'Ana Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 28, leading: '32pt' },
+    { styleId: 'p-head-box', name: 'Başlık Kutu', kind: 'paragraph', basedOn: 'p-head-main', fontFamily: 'Display Sans', pointSize: 20, leading: '24pt' },
+  ];
+  const stories = [
+    {
+      storyId: 'story-1', filePath: 'Stories/Story_1.xml', characterCount: 300, wordCount: 50, paragraphCount: 3, sampleExcerpt: '',
+      appliedParagraphStyles: ['p-body-base', 'p-body-drop', 'p-head-main', 'p-head-box'], appliedCharacterStyles: [],
+      referencedByFrameIds: ['frame-1'], referencedOnSpreadIds: ['spread-1'], isActive: true, storyContext: 'document-active', unsupportedConstructs: [],
+    },
+    {
+      storyId: 'story-2', filePath: 'Stories/Story_2.xml', characterCount: 200, wordCount: 35, paragraphCount: 2, sampleExcerpt: '',
+      appliedParagraphStyles: ['p-body-base'], appliedCharacterStyles: [],
+      referencedByFrameIds: ['frame-2'], referencedOnSpreadIds: ['spread-1'], isActive: true, storyContext: 'document-active', unsupportedConstructs: [],
+    },
+  ];
+  const frames = [
+    { frameId: 'frame-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, parentStoryId: 'story-1', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: { top: 0, left: 0, bottom: 200, right: 200 } },
+    { frameId: 'frame-2', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, parentStoryId: 'story-2', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: { top: 210, left: 0, bottom: 400, right: 200 } },
+  ];
+
+  const result = extractTypographyHierarchy(stories as never, styles as never, frames as never);
+  assert.equal(result.primaryBodyFontFamily, 'Source Serif 4');
+  assert.equal(result.primaryBodyPointSizePt, 10);
+  assert.equal(result.primaryBodyLeadingPt, 14);
+  assert.equal(result.primaryHeadingFontFamily, 'Display Serif');
+  assert.equal(result.primaryHeadingPointSizePt, 28);
+  assert.equal(result.headlineToBodyRatio, 2.8);
+  assert.equal(result.bodyLeadingRatio, 1.4);
+
+  // Order-independence check: reversing style order yields identical primary selection
+  const reversed = extractTypographyHierarchy(stories as never, [...styles].reverse() as never, frames as never);
+  assert.equal(reversed.primaryBodyFontFamily, result.primaryBodyFontFamily);
+  assert.equal(reversed.primaryBodyPointSizePt, result.primaryBodyPointSizePt);
+  assert.equal(reversed.primaryHeadingFontFamily, result.primaryHeadingFontFamily);
+  assert.equal(reversed.primaryHeadingPointSizePt, result.primaryHeadingPointSizePt);
+});
+
+test('mixed-column spreads select dominant columnCount by area-weighted mode and compute average per-column width', () => {
+  const pages = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ pageId: 'page-1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 842, right: 595 } }],
+  } as never, [], []);
+
+  const frames = [
+    // Small 1-column headline frame (width 500, height 60 => area 30,000)
+    { frameId: 'f-head', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 1, bounds: { top: 40, left: 45, bottom: 100, right: 545 } },
+    // Large 2-column body frame (width 500, height 640 => area 320,000; per-column width = 250)
+    { frameId: 'f-body-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 2, bounds: { top: 120, left: 45, bottom: 760, right: 545 } },
+    // Secondary 2-column frame (width 460, height 100 => area 46,000; per-column width = 230)
+    { frameId: 'f-body-2', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 2, bounds: { top: 660, left: 45, bottom: 760, right: 505 } },
+  ];
+
+  const grid = extractGridStructure(frames as never, [], pages);
+  assert.equal(grid.columnCount, 2);
+  assert.equal(grid.columnWidthPt, 240);
+});
+
+test('null or invalid bounds yield 0 word capacity and unknown wordCapacity availability, while valid bounds scale by typography', () => {
+  const story = {
+    storyId: 's-1', filePath: 'Stories/Story_1.xml', characterCount: 0, wordCount: 0, paragraphCount: 1, sampleExcerpt: '',
+    appliedParagraphStyles: [], appliedCharacterStyles: [], referencedByFrameIds: ['f-null'], referencedOnSpreadIds: ['spread-1'],
+    isActive: true, storyContext: 'document-active', unsupportedConstructs: [],
+  };
+  const nullFrame = {
+    frameId: 'f-null', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true,
+    parentStoryId: 's-1', parentStoryResolved: true, previousFrameId: null, nextFrameId: null, bounds: null,
+  };
+  const [nullThread] = extractStoryThreading([story] as never, [nullFrame] as never);
+  assert.equal(nullThread.estimatedWordCapacity, 0);
+  assert.equal(nullThread.estimatedCharacterCapacity, 0);
+
+  const pages = extractPageGeometries({
+    ...baseSpread,
+    pages: [{ pageId: 'page-1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 842, right: 595 } }],
+  } as never, [], []);
+  const spreadWithNullCapacity = {
+    spreadId: 'spread-null-cap', spreadIndex: 0, spreadType: 'document-spread', pageCount: 1, pages,
+    grid: { columnCount: 2, columnWidthPt: 240, gutterWidthPt: null, baselineGridPt: null, baselineGridConformance: null, isAsymmetric: null },
+    whitespace: { totalWhitespaceRatio: null, internalLiveAreaWhitespaceRatio: null, marginWhitespaceRatio: null, contentAreaPt2: null },
+    typography: { primaryBodyFontFamily: null, primaryBodyPointSizePt: null, primaryBodyLeadingPt: null, primaryHeadingFontFamily: null, primaryHeadingPointSizePt: null, headlineToBodyRatio: null, bodyLeadingRatio: null, detectedRoles: [], appliedParagraphStyles: [], appliedCharacterStyles: [] },
+    occupancy: { imageCount: 0, totalImageAreaPt2: null, imageOccupancyRatio: null, hasHeroImage: false, frames: [] },
+    titleZone: { hasTitle: false, availability: 'no-candidate', titleFrameId: null, pageId: null, verticalZone: null, horizontalZone: null, normalizedCentroid: null, normalizedBounds: null },
+    threads: [nullThread],
+  };
+  const arch = deriveArchetypeFromSpread(spreadWithNullCapacity as never, 'issue-1', 'issue-1.idml', 'a'.repeat(64), 'era-1', 0)!;
+  assert.equal(arch.metrics.wordCapacityEstimate, undefined);
+  assert.equal(arch.measurementAvailability?.wordCapacity, 'unknown');
+
+  // Typography density scaling check
+  const validFrame = { ...nullFrame, frameId: 'f-valid', bounds: { top: 0, left: 0, bottom: 500, right: 400 } };
+  const [compact] = extractStoryThreading([story] as never, [validFrame] as never, { primaryBodyPointSizePt: 9, primaryBodyLeadingPt: 11 });
+  const [airy] = extractStoryThreading([story] as never, [validFrame] as never, { primaryBodyPointSizePt: 12, primaryBodyLeadingPt: 18 });
+  assert.ok(compact.estimatedWordCapacity > airy.estimatedWordCapacity, 'Smaller body size/leading must yield higher estimated word capacity');
+});
+
+test('deriveArchetypeFromSpread emits structural slots, boolean table/footnote flags, and avoids false interview classification', () => {
+  const pages = extractPageGeometries({
+    ...baseSpread,
+    pageCount: 2,
+    pages: [
+      { pageId: 'p1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 842, right: 595 } },
+      { pageId: 'p2', name: '2', appliedMaster: null, geometricBounds: { top: 0, left: 595, bottom: 842, right: 1190 } },
+    ],
+  } as never, [], []);
+
+  const spread = {
+    spreadId: 'spread-editorial', spreadIndex: 0, spreadType: 'document-spread', pageCount: 2, pages,
+    grid: { columnCount: 2, columnWidthPt: 240, gutterWidthPt: null, baselineGridPt: null, baselineGridConformance: null, isAsymmetric: null },
+    whitespace: { totalWhitespaceRatio: 0.35, internalLiveAreaWhitespaceRatio: null, marginWhitespaceRatio: null, contentAreaPt2: 300000 },
+    typography: {
+      primaryBodyFontFamily: 'Source Serif 4', primaryBodyPointSizePt: 10, primaryBodyLeadingPt: 14,
+      primaryHeadingFontFamily: 'Display Serif', primaryHeadingPointSizePt: 28, headlineToBodyRatio: 2.8, bodyLeadingRatio: 1.4,
+      detectedRoles: [
+        { role: 'headline', styleName: 'Başlık', fontFamily: 'Display Serif', pointSize: 28, leading: 32 },
+        { role: 'subtitle', styleName: 'Alt Başlık', fontFamily: 'Display Serif', pointSize: 15, leading: 19 },
+        { role: 'byline', styleName: 'İmza', fontFamily: 'Sans', pointSize: 9, leading: 12 },
+        { role: 'pullquote', styleName: 'Alıntı', fontFamily: 'Serif Italic', pointSize: 13, leading: 17 },
+        { role: 'caption', styleName: 'Resim Altı', fontFamily: 'Sans', pointSize: 8.5, leading: 11 },
+        { role: 'footnote', styleName: 'Dipnot', fontFamily: 'Source Serif 4', pointSize: 7.5, leading: 9.5 },
+        { role: 'body', styleName: 'Gövde Metni', fontFamily: 'Source Serif 4', pointSize: 10, leading: 14 },
+      ],
+      appliedParagraphStyles: ['Başlık', 'Alt Başlık', 'İmza', 'Alıntı', 'Resim Altı', 'Dipnot', 'Gövde Metni'],
+      appliedCharacterStyles: [],
+    },
+    occupancy: {
+      imageCount: 1, totalImageAreaPt2: 80000, imageOccupancyRatio: 0.08, hasHeroImage: true,
+      frames: [{ frameId: 'img-1', pageId: 'p1', bounds: { top: 100, left: 50, bottom: 300, right: 450 }, widthPt: 400, heightPt: 200, aspectRatio: 2, orientation: 'landscape', isHero: true }],
+    },
+    titleZone: { hasTitle: true, availability: 'observed', titleFrameId: 'f-title', pageId: 'p1', verticalZone: 'top', horizontalZone: 'centered', normalizedCentroid: { x: 0.5, y: 0.1 }, normalizedBounds: { top: 0.05, left: 0.1, bottom: 0.15, right: 0.9 } },
+    threads: [
+      { storyId: 's-1', isActive: true, storyContext: 'document-active', frameCount: 1, frameIdsOrdered: ['f-body-1'], pageSpanCount: 1, continuationType: 'single-page', hasCycle: false, isReciprocal: true, estimatedWordCapacity: 400, estimatedCharacterCapacity: 2400, hasTables: true },
+      { storyId: 's-2', isActive: true, storyContext: 'document-active', frameCount: 1, frameIdsOrdered: ['f-body-2'], pageSpanCount: 1, continuationType: 'single-page', hasCycle: false, isReciprocal: true, estimatedWordCapacity: 400, estimatedCharacterCapacity: 2400 },
+    ],
+  };
+
+  const derived = deriveArchetypeFromSpread(spread as never, 'issue-1', 'issue-1.idml', 'a'.repeat(64), 'era-1', 0)!;
+  assert.equal(derived.contentRole, 'essay', '2-thread hero spread without interview signals must not default to interview');
+  assert.equal(derived.hardConstraints.supportsTables, true);
+  assert.equal(derived.hardConstraints.supportsFootnotes, true);
+
+  const slotRoles = new Set(derived.slots.map((s) => s.role));
+  for (const expectedRole of ['headline', 'body-flow', 'subtitle', 'byline', 'pullquote', 'caption', 'footnote-zone', 'table-zone', 'hero-image']) {
+    assert.ok(slotRoles.has(expectedRole as never), `Expected derived archetype to contain slot "${expectedRole}"`);
+  }
+
+  // Verify retrieval hard-filter & structuralFit scoring work with derived archetype
+  const approved = {
+    ...derived,
+    status: 'approved' as const,
+    provenance: { ...derived.provenance, measurementConfidence: 0.9, reviewLifecycleStatus: 'approved' as const },
+  };
+  const req = {
+    schemaVersion: '1.0.0' as const,
+    requestId: 'req-struct',
+    targetDesignEraId: 'era-1',
+    editorialContentRole: 'essay' as const,
+    manuscriptMetrics: {
+      wordCount: 800, characterCount: 4800, paragraphCount: 10, imageCount: 1,
+      tableCount: 1, footnoteCount: 2, hasSubtitle: true, hasByline: true, pullquoteCount: 1,
+    },
+    editorialPreferences: { targetPageBudget: 2, allowPageBudgetFlexibility: false, minimumConfidenceThreshold: 0.5 },
+  };
+  assert.equal(evaluateHardConstraints(approved, req).passed, true);
+  assert.equal(scoreCandidateArchetype(approved, req).factorBreakdown.structuralFit.score, 1);
+
+  // Interview signals DO classify as interview
+  const interviewSpread = {
+    ...spread,
+    typography: { ...spread.typography, appliedParagraphStyles: [...spread.typography.appliedParagraphStyles, 'Söyleşi Soru'] },
+  };
+  assert.equal(deriveArchetypeFromSpread(interviewSpread as never, 'issue-1', 'issue-1.idml', 'a'.repeat(64), 'era-1', 0)!.contentRole, 'interview');
+});
+
+test('partitionDesignEras and calculateStyleDrift handle nullable defaultMarginsMm honestly', () => {
+  const makePub = (issueId: string, trimWidthMm: number, defaultColumns: number): ExtractedPublicationFeatures => ({
+    issueId,
+    fileName: `${issueId}.idml`,
+    sha256: issueId === 'issue-1' ? 'a'.repeat(64) : 'b'.repeat(64),
+    documentFingerprint: `fp-${issueId}`,
+    spreads: [],
+    aggregateBaselineGeometry: {
+      trimWidthMm,
+      trimHeightMm: 297,
+      defaultColumns,
+      defaultMarginsMm: null,
+    },
+    aggregateBaselineTypography: {
+      primaryBodyFontFamily: 'Source Serif 4',
+      primaryBodySizePt: 10,
+      primaryLeadingPt: 14,
+      primaryHeadlineFontFamily: 'Display Serif',
+    },
+  });
+
+  const eras = partitionDesignEras([makePub('issue-1', 210, 2), makePub('issue-2', 195, 3)], 'Nullable Margins Mag', {
+    'issue-1': 1,
+    'issue-2': 2,
+  });
+  assert.equal(eras.length, 2);
+  assert.equal(DesignEraSchema.parse(eras[0]).baselineGeometry.defaultMarginsMm, null);
+  assert.equal(DesignEraSchema.parse(eras[1]).baselineGeometry.defaultMarginsMm, null);
+
+  // Drift between identical eras with null margins must not crash and must not claim identical without margin evidence
+  const nullMarginSelfDrift = calculateStyleDrift(eras[0], eras[0]);
+  assert.equal(nullMarginSelfDrift.classification, 'compatible-evolution');
+  assert.ok(nullMarginSelfDrift.warnings.some((w) => w.includes('marj')));
+
+  // Drift between redesigned eras with null margins still classifies as breaking-redesign
+  const nullMarginRedesignDrift = calculateStyleDrift(eras[0], eras[1]);
+  assert.equal(nullMarginRedesignDrift.classification, 'breaking-redesign');
+  assert.equal(nullMarginRedesignDrift.geometricShift.pageSizeChanged, true);
+  assert.equal(nullMarginRedesignDrift.gridShift.columnCountChanged, true);
 });

@@ -24,31 +24,46 @@ export function calculateStyleDrift(
   const maxW = Math.max(geomA.trimWidthMm, geomB.trimWidthMm, 1);
   const maxH = Math.max(geomA.trimHeightMm, geomB.trimHeightMm, 1);
 
-  const marginNormA = Math.sqrt(
-    geomA.defaultMarginsMm.top ** 2 +
-    geomA.defaultMarginsMm.bottom ** 2 +
-    geomA.defaultMarginsMm.inside ** 2 +
-    geomA.defaultMarginsMm.outside ** 2
-  );
-  const marginNormB = Math.sqrt(
-    geomB.defaultMarginsMm.top ** 2 +
-    geomB.defaultMarginsMm.bottom ** 2 +
-    geomB.defaultMarginsMm.inside ** 2 +
-    geomB.defaultMarginsMm.outside ** 2
-  );
-  const marginDiff = Math.sqrt(
-    (geomA.defaultMarginsMm.top - geomB.defaultMarginsMm.top) ** 2 +
-    (geomA.defaultMarginsMm.bottom - geomB.defaultMarginsMm.bottom) ** 2 +
-    (geomA.defaultMarginsMm.inside - geomB.defaultMarginsMm.inside) ** 2 +
-    (geomA.defaultMarginsMm.outside - geomB.defaultMarginsMm.outside) ** 2
-  );
+  const marginsA = geomA.defaultMarginsMm;
+  const marginsB = geomB.defaultMarginsMm;
+  const marginsMeasured = marginsA !== null && marginsB !== null;
 
-  const geometricDrift = Number(
-    Math.min(
-      1.0,
-      (widthDeltaMm / maxW + heightDeltaMm / maxH + marginDiff / (marginNormA + marginNormB || 1)) / 3.0
-    ).toFixed(4)
-  );
+  let geometricDrift: number;
+  let marginsChanged = false;
+  if (marginsMeasured) {
+    const marginNormA = Math.sqrt(
+      marginsA.top ** 2 +
+      marginsA.bottom ** 2 +
+      marginsA.inside ** 2 +
+      marginsA.outside ** 2
+    );
+    const marginNormB = Math.sqrt(
+      marginsB.top ** 2 +
+      marginsB.bottom ** 2 +
+      marginsB.inside ** 2 +
+      marginsB.outside ** 2
+    );
+    const marginDiff = Math.sqrt(
+      (marginsA.top - marginsB.top) ** 2 +
+      (marginsA.bottom - marginsB.bottom) ** 2 +
+      (marginsA.inside - marginsB.inside) ** 2 +
+      (marginsA.outside - marginsB.outside) ** 2
+    );
+    geometricDrift = Number(
+      Math.min(
+        1.0,
+        (widthDeltaMm / maxW + heightDeltaMm / maxH + marginDiff / (marginNormA + marginNormB || 1)) / 3.0
+      ).toFixed(4)
+    );
+    marginsChanged = marginDiff > 2.0;
+  } else {
+    geometricDrift = Number(
+      Math.min(1.0, (widthDeltaMm / maxW + heightDeltaMm / maxH) / 2.0).toFixed(4)
+    );
+    warnings.push(
+      'Sayfa kenar boşluğu (marj) ölçümleri eksik olduğu için marj sapması doğrulanamadı.'
+    );
+  }
 
   const pageSizeChanged = widthDeltaMm > 1.0 || heightDeltaMm > 1.0;
   if (pageSizeChanged) {
@@ -56,8 +71,6 @@ export function calculateStyleDrift(
       `Sayfa ebadı değişti: [${geomA.trimWidthMm}x${geomA.trimHeightMm}mm] -> [${geomB.trimWidthMm}x${geomB.trimHeightMm}mm]`
     );
   }
-
-  const marginsChanged = marginDiff > 2.0;
 
   // 2. Typographic Drift
   const bodyFontChanged =
@@ -97,7 +110,7 @@ export function calculateStyleDrift(
   );
 
   let classification: 'identical' | 'compatible-evolution' | 'breaking-redesign' = 'compatible-evolution';
-  if (compositeDriftScore < 0.05 && !bodyFontChanged && !pageSizeChanged && !columnCountChanged) {
+  if (marginsMeasured && compositeDriftScore < 0.05 && !bodyFontChanged && !pageSizeChanged && !columnCountChanged) {
     classification = 'identical';
   } else if (compositeDriftScore >= 0.35 || bodyFontChanged || pageSizeChanged) {
     classification = 'breaking-redesign';

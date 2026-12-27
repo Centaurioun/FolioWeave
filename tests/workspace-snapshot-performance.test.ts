@@ -47,6 +47,21 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
       if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+      const totalWords = stories.reduce((sum, story) => sum + (story.wordCount ?? 0), 0);
+      const spreadPages = spread.pages.length || spread.pageCount;
+      const isSpread = spreadPages >= 2;
+      const isPhotoHeavy = imageFrames.length >= 2 && (totalWords < 150 || imageFrames.length > textFrames.length);
+      const contentRole: LayoutArchetype['contentRole'] = isPhotoHeavy
+        ? 'photo-essay'
+        : !isSpread
+        ? 'column'
+        : totalWords > 1500
+        ? 'dossier'
+        : textFrames.length > 0
+        ? 'essay'
+        : imageFrames.length > 0
+        ? 'photo-essay'
+        : 'other';
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -56,7 +71,7 @@ function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutA
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
