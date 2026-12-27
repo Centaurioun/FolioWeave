@@ -7,6 +7,10 @@ import {
   STORY_METADATA_LOCAL_TAGS,
   type ValidatedArchiveSession,
 } from '../../packages/idml-core/src/index.ts';
+import {
+  createBoundedXmlEntityDecoder,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from '../../packages/docx-core/src/index.ts';
 
 export interface ExpectedStoryParagraph {
   text: string;
@@ -43,6 +47,12 @@ const parser = createSafeXmlParser({
   textNodeName: '#text',
   parseTagValue: false,
   trimValues: false,
+  entityDecoding: {
+    enabled: true,
+    maxTotalExpansions: SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions,
+    maxExpandedLength: SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength,
+    entityDecoder: createBoundedXmlEntityDecoder(),
+  },
 });
 const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,

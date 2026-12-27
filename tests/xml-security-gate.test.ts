@@ -411,3 +411,40 @@ test('Canonical .rels resolver handles mixed-case .RELS and UTF-16, and parseDoc
     'Ambiguous image relationship must emit an explicit warning',
   );
 });
+
+test('validateIssueCompositionOutput decodes predefined XML entities in composed Story content without enabling DTD/HTML entities', async () => {
+  const sourceIdml = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const paragraphWithEntities = `Ankara ve İzmir'deki "brüt" & <ışık> kırıcılar`;
+  const paragraphStyleId = 'ParagraphStyle/Baslik_Ana';
+
+  const composed = await composeIdmlStories({
+    source: sourceIdml,
+    replacements: [
+      {
+        storyId: 'u310',
+        paragraphs: [
+          {
+            text: paragraphWithEntities,
+            paragraphStyleId,
+          },
+        ],
+      },
+    ],
+  });
+
+  const qcReport = await validateIssueCompositionOutput(sourceIdml, composed.buffer, [
+    {
+      storyId: 'u310',
+      paragraphs: [
+        {
+          text: paragraphWithEntities,
+          paragraphStyleId,
+        },
+      ],
+    },
+  ]);
+
+  assert.equal(qcReport.status, 'passed');
+  assert.deepEqual(qcReport.verifiedStories, ['u310']);
+});
+
