@@ -292,6 +292,17 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       const emptyGet = await emptyGetRes.json();
       assert.equal(emptyGet.designDna, null);
 
+      const emptyProjectEraRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna?eraId=era-empty-project`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(emptyProjectEraRes.status, 404);
+      const emptyEraParameterRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna?eraId=`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(emptyEraParameterRes.status, 422);
+
       const emptyBundleRes = await fetch(`${baseUrl}/api/projects/${created.projectId}/design-dna/bundle`, {
         headers: localGetHeaders,
       });
@@ -314,6 +325,17 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       assert.ok(afterAutoIngest.rules.length > 0);
       assert.ok(afterAutoIngest.archetypes.length > 0);
       assert.ok(afterAutoIngest.lastExtractedAt !== null);
+
+      const unknownEraRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna?eraId=era-does-not-exist`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(unknownEraRes.status, 404, 'Unknown era identity must not return the active era profile');
+      const duplicateEraParameterRes = await fetch(
+        `${baseUrl}/api/projects/${created.projectId}/design-dna?eraId=era-2026-default&eraId=era-other`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(duplicateEraParameterRes.status, 422);
 
       const docxBuf = await buildSyntheticDocxBuffer('simple-article');
       const ingestedDocx = await repo.ingestBuffer(
@@ -1971,6 +1993,12 @@ test('12. Multi-era GET /design-dna?eraId=... returns era-scoped designProfile r
       assert.ok(
         era1View.designProfile.rules.every((r: { ruleId: string }) => era1RuleIds.has(r.ruleId))
       );
+
+      const unknownEraRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna?eraId=era-unknown`,
+        { headers: localGetHeaders }
+      );
+      assert.equal(unknownEraRes.status, 404);
 
       // Verify state.activeEraId was NOT mutated by GET ?eraId=...
       const defaultSummary = repository.getDesignDnaSummary(project.projectId);
