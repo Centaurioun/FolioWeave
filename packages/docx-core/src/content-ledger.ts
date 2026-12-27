@@ -190,14 +190,24 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
     rPrNode: XmlNode,
     targetStyle: InlineStyle,
     context: 'run' | 'paragraph-default',
+    explicitOffToggles?: Set<'bold' | 'italic' | 'underline'>,
   ): void => {
     for (const prop of children(rPrNode)) {
       if ('#text' in prop) continue;
       const decision = classifyRunProperty(prop, context);
-      if (decision.kind === 'bold') targetStyle.bold = isOn(prop);
-      else if (decision.kind === 'italic') targetStyle.italic = isOn(prop);
-      else if (decision.kind === 'underline') targetStyle.underline = isOn(prop);
-      else if (decision.kind === 'character-style') targetStyle.characterStyle = attr(prop, 'val');
+      if (decision.kind === 'bold') {
+        targetStyle.bold = isOn(prop);
+        if (!targetStyle.bold) explicitOffToggles?.add('bold');
+        else explicitOffToggles?.delete('bold');
+      } else if (decision.kind === 'italic') {
+        targetStyle.italic = isOn(prop);
+        if (!targetStyle.italic) explicitOffToggles?.add('italic');
+        else explicitOffToggles?.delete('italic');
+      } else if (decision.kind === 'underline') {
+        targetStyle.underline = isOn(prop);
+        if (!targetStyle.underline) explicitOffToggles?.add('underline');
+        else explicitOffToggles?.delete('underline');
+      } else if (decision.kind === 'character-style') targetStyle.characterStyle = attr(prop, 'val');
       else if (decision.kind === 'benign') continue;
       else mark(sourcePath, decision.ledgerConstruct, 'review-required', unsupportedAll, out.unsupported);
     }
@@ -226,7 +236,20 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
         // Formatting is read inside a run, never as visible text.
       } else if (is(child, 'r')) {
         const runStyle: InlineStyle = { ...style };
-        for (const item of children(child)) if (is(item, 'rPr')) applyRunProperties(item, runStyle, 'run');
+        const explicitOffToggles = new Set<'bold' | 'italic' | 'underline'>();
+        for (const item of children(child)) if (is(item, 'rPr')) applyRunProperties(item, runStyle, 'run', explicitOffToggles);
+        const unresolvedOffToggles = [...explicitOffToggles]
+          .filter((toggle) => runStyle.characterStyle !== null || !style[toggle])
+          .sort();
+        if (unresolvedOffToggles.length > 0) {
+          mark(
+            sourcePath,
+            `run-formatting-explicit-off-toggle:${unresolvedOffToggles.join(',')}`,
+            'review-required',
+            unsupportedAll,
+            out.unsupported,
+          );
+        }
         const segmentStart = out.runs.length;
         walk(children(child), runStyle, revision, hyperlinkTarget, depth + 1);
         const segments = out.runs.splice(segmentStart);
