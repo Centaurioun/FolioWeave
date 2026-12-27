@@ -1750,7 +1750,13 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toContainText('ORTA-İŞARETİ');
   await expect(detail).toContainText('SON-İŞARETİ');
   expect((await detail.textContent())?.length).toBe(longFirstBlockText.length);
+  expect(await detail.locator('p').textContent()).toBe(longFirstBlockText);
   expect(await detail.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+
+  await composer.getByRole('button', { name: 'Kapat' }).click();
+  await expect(detail).toHaveCount(0);
+  await composer.getByRole('button', { name: 'Tam metni incele — block-1', exact: true }).click();
+  await expect(detail.locator('p')).toHaveText(longFirstBlockText);
 
   await detail.focus();
   await page.keyboard.press('Shift+Tab');
