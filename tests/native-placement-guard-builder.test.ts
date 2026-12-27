@@ -338,6 +338,24 @@ test('Direct DOCX pipeline rejects invalid overflowLayout with OVERFLOW_YERLESIM
         },
       },
       {
+        label: 'mutated typography result',
+        overflowLayout: {
+          ...validLayout,
+          typographyCheck: { unchanged: false, mutations: ['fontSizePt mutated'] },
+        },
+      },
+      {
+        label: 'invalid thread status',
+        overflowLayout: {
+          ...validLayout,
+          threadCheck: {
+            ...validLayout.threadCheck,
+            status: 'invalid',
+            diagnostics: ['broken thread chain'],
+          },
+        },
+      },
+      {
         label: 'wrong target storyId',
         overflowLayout: await buildBoundOverflowLayout({
           docxBuf,
@@ -521,7 +539,6 @@ test('Direct DOCX pipeline with valid bound overflowLayout succeeds end-to-end',
       currentPlanVersion: 2,
       expectedDocumentFingerprint: fingerprint,
       overflowLayout: validLayout,
-      expectedOverflowPlanRevision: 2,
       expectedOverflowFrameAssignmentsHash: validLayout.binding.frameAssignmentsHash,
       approvedOperationId: opId,
       approval,
@@ -611,6 +628,7 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
     });
 
     const dispatchedSteps: string[] = [];
+    let onBeforeDispatchCalled = false;
     await assert.rejects(
       () =>
         executeSyntheticNativePublishingPipeline({
@@ -630,7 +648,9 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
             outputDir: outputScope,
             runId,
             admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
-            jobLifecycleHooks: makeTrackedLifecycleHooks(() => {}),
+            jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
+              onBeforeDispatchCalled = true;
+            }),
             runner: async (input) => {
               dispatchedSteps.push(input.stepName);
               return host.runDispatch(input);
@@ -645,6 +665,12 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
       dispatchedSteps.includes('place-docx-target-story'),
       false,
       'place-docx-target-story must never be dispatched when storyId binding fails',
+    );
+    assert.equal(onBeforeDispatchCalled, true, 'auto-target identity is resolved after lifecycle admission');
+    assert.equal(
+      dispatchedSteps.includes('02-create-fixture'),
+      true,
+      'auto-target qualification permits creation of the isolated fixture before story identity is known',
     );
   } finally {
     host.cleanup();
