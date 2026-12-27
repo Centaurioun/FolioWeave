@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -14,6 +14,8 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
+import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
 const DiskEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
@@ -52,6 +54,7 @@ export interface NativeJobStoreOptions {
   now?: () => number;
   snapshotEvery?: number;
   fault?: (point: string) => void | Promise<void>;
+  fenceToken?: WriterFenceToken;
 }
 
 export class IdempotencyConflictError extends Error {
@@ -115,8 +118,10 @@ export class NativeJobStore {
     const completeBytes = bytes.subarray(0, completeLength);
     const tailBytes = bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
+      assertWriterFenceToken(this.options.fenceToken);
       this.diagnostics.push('Final unterminated journal bytes were preserved in a private recovery sidecar; only this uncommitted suffix was removed from the active journal.');
       await this.preserveTornTail(tailBytes);
+      assertWriterFenceToken(this.options.fenceToken);
       const before = await lstat(journalPath);
       const handle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
       try {
@@ -346,6 +351,7 @@ export class NativeJobStore {
     };
     const event = DiskEventSchema.parse({ ...base, digest: hash(canonicalJson(base)) });
     const line = `${JSON.stringify(event)}\n`;
+    assertWriterFenceToken(this.options.fenceToken);
     const lockPath = path.join(this.root, 'jobs.writer-lock');
     const lock = await acquireWriterLock(lockPath);
     try {
@@ -353,23 +359,17 @@ export class NativeJobStore {
       await lock.writeFile(`${process.pid}\n`);
       await lock.sync();
       const journalPath = path.join(this.root, 'jobs.journal');
-      const priorStat = await lstatOptional(journalPath);
-      if (priorStat && (!priorStat.isFile() || priorStat.isSymbolicLink() || priorStat.nlink !== 1 || (priorStat.mode & 0o077) !== 0)) {
-        throw new Error('Native job journal must be a private regular file');
-      }
-      const handle = await open(journalPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-      try {
-        const opened = await handle.stat();
-        if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
-            (priorStat && (opened.dev !== priorStat.dev || opened.ino !== priorStat.ino))) {
-          throw new Error('Native job journal changed during open');
-        }
-        await handle.writeFile(line);
-        await this.options.fault?.('journal-write');
-        await handle.sync();
-        await this.options.fault?.('journal-sync');
-      } catch (error) { this.poisoned = true; throw error; }
-      finally { await handle.close(); }
+      await fencedAppendJournalLine({
+        journalPath,
+        line,
+        fenceToken: this.options.fenceToken,
+        invalidFileMessage: 'Native job journal must be a private regular file',
+        changedDuringOpenMessage: 'Native job journal changed during open',
+        onBeforeWrite: () => this.options.fault?.('journal-before-write'),
+        onAfterWrite: () => this.options.fault?.('journal-write'),
+        onAfterSync: () => this.options.fault?.('journal-sync'),
+        onWriteOrSyncError: () => { this.poisoned = true; },
+      });
       this.applyEvent(event);
       if (this.sequence % this.options.snapshotEvery === 0) {
         try { await this.writeSnapshot(); }
@@ -436,16 +436,18 @@ export class NativeJobStore {
     const snapshot = SnapshotSchema.parse({ schemaVersion: 1, sequence: this.sequence, lastDigest: this.lastDigest, jobs: [...this.jobs.values()] });
     const target = path.join(this.root, 'jobs.snapshot');
     const temp = path.join(this.root, `.jobs.snapshot.${randomUUID()}.tmp`);
-    const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-    try {
-      await handle.writeFile(JSON.stringify(snapshot));
-      await this.options.fault?.('snapshot-write');
-      await handle.sync();
-      await this.options.fault?.('snapshot-sync');
-    } finally { await handle.close(); }
-    await rename(temp, target);
-    await this.options.fault?.('snapshot-rename');
-    await this.syncRootDirectory();
+    await fencedAtomicReplaceFile({
+      targetPath: target,
+      tempPath: temp,
+      content: JSON.stringify(snapshot),
+      directoryPath: this.root,
+      fenceToken: this.options.fenceToken,
+      ignoreUnsupportedDirSync: true,
+      onAfterWrite: () => this.options.fault?.('snapshot-write'),
+      onAfterSync: () => this.options.fault?.('snapshot-sync'),
+      onBeforeRename: () => this.options.fault?.('snapshot-before-rename'),
+      onAfterRename: () => this.options.fault?.('snapshot-rename'),
+    });
   }
 
   private async assertJournalHeadMatchesMemory(): Promise<void> {
@@ -479,15 +481,16 @@ export class NativeJobStore {
   private async preserveTornTail(tail: Buffer): Promise<void> {
     const recoveryPath = path.join(this.root, `jobs.recovery-tail.${randomUUID()}`);
     const tempPath = `${recoveryPath}.tmp`;
-    const handle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-    try {
-      await handle.writeFile(tail);
-      await this.options.fault?.('recovery-tail-write');
-      await handle.sync();
-      await this.options.fault?.('recovery-tail-sync');
-    } finally { await handle.close(); }
-    await rename(tempPath, recoveryPath);
-    await this.syncRootDirectory();
+    await fencedAtomicReplaceFile({
+      targetPath: recoveryPath,
+      tempPath,
+      content: tail,
+      directoryPath: this.root,
+      fenceToken: this.options.fenceToken,
+      ignoreUnsupportedDirSync: true,
+      onAfterWrite: () => this.options.fault?.('recovery-tail-write'),
+      onAfterSync: () => this.options.fault?.('recovery-tail-sync'),
+    });
   }
 
   private async syncRootDirectory(): Promise<void> {

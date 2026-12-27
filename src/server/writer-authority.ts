@@ -16,11 +16,27 @@ interface LeaseRecord {
   readonly lockPath: string;
   readonly lockDev: number;
   readonly lockIno: number;
+  readonly leaseEpoch: number;
   readonly lease: LocalDataLease;
   state: LeaseState;
   repository: WriterBoundRepository | null;
   activeOperations: number;
   releaseWaiters: Array<() => void>;
+}
+
+const WRITER_FENCE_TOKEN_BRAND = Symbol('FolioWeaveWriterFenceToken');
+
+/** Opaque, non-serializable fence token tied to a live ProjectWriterLease. */
+export interface WriterFenceToken {
+  readonly [WRITER_FENCE_TOKEN_BRAND]: true;
+  readonly leaseEpoch: number;
+  assertWritable(): void;
+  toJSON(): never;
+}
+
+interface FenceTokenBinding {
+  readonly record: LeaseRecord;
+  readonly leaseEpoch: number;
 }
 
 /** Internal repository surface. This type and registry stay inside src/server. */
@@ -36,8 +52,11 @@ export interface ProjectWriterLease {
   releaseSync(): void;
 }
 
+let nextLeaseEpoch = 0;
 const leases = new WeakMap<ProjectWriterLease, LeaseRecord>();
 const repositories = new WeakMap<WriterBoundRepository, LeaseRecord>();
+const fenceTokens = new WeakMap<WriterFenceToken, FenceTokenBinding>();
+const recordTokens = new WeakMap<LeaseRecord, WriterFenceToken>();
 const operationContext = new AsyncLocalStorage<OperationContext>();
 
 export async function acquireProjectWriterLease(
@@ -51,12 +70,14 @@ export async function acquireProjectWriterLease(
     const lock = lstatSync(lease.lockPath);
     if (!lock.isFile() || lock.isSymbolicLink()) throw new Error('PROJECT_WRITER_LOCK_IDENTITY_INVALID');
 
+    const leaseEpoch = ++nextLeaseEpoch;
     const record: LeaseRecord = {
       appDataRoot: canonicalRoot,
       storeRoot: path.resolve(canonicalRoot, 'projects-v1'),
       lockPath: lease.lockPath,
       lockDev: Number(lock.dev),
       lockIno: Number(lock.ino),
+      leaseEpoch,
       lease,
       state: 'active',
       repository: null,
@@ -171,6 +192,58 @@ export async function withProjectWriterOperation<T>(
 export function assertProjectRepositoryWritable(repository: WriterBoundRepository): void {
   const record = repositories.get(repository);
   if (!record || record.repository !== repository) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  assertRecordWritable(record, record.leaseEpoch);
+}
+
+/** Return the opaque, non-serializable fence token bound to a leased repository. */
+export function getProjectWriterFenceToken(repository: WriterBoundRepository): WriterFenceToken {
+  const record = repositories.get(repository);
+  if (!record || record.repository !== repository) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  return getOrCreateFenceToken(record);
+}
+
+/** Return the opaque, non-serializable fence token tied to a ProjectWriterLease. */
+export function getLeaseWriterFenceToken(lease: ProjectWriterLease): WriterFenceToken {
+  const record = leases.get(lease);
+  if (!record) throw new Error('PROJECT_WRITER_LEASE_REQUIRED');
+  return getOrCreateFenceToken(record);
+}
+
+/** Verify an optional WriterFenceToken against its lease epoch, drain state, and lock inode. */
+export function assertWriterFenceToken(token?: WriterFenceToken): void {
+  if (token === undefined) return;
+  const binding = fenceTokens.get(token);
+  if (!binding) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  assertRecordWritable(binding.record, binding.leaseEpoch);
+}
+
+function getOrCreateFenceToken(record: LeaseRecord): WriterFenceToken {
+  const existing = recordTokens.get(record);
+  if (existing) return existing;
+  const leaseEpoch = record.leaseEpoch;
+  const token: WriterFenceToken = Object.freeze({
+    [WRITER_FENCE_TOKEN_BRAND]: true as const,
+    get leaseEpoch() {
+      return leaseEpoch;
+    },
+    assertWritable() {
+      assertRecordWritable(record, leaseEpoch);
+    },
+    toJSON(): never {
+      throw new Error('PROJECT_WRITER_FENCE_TOKEN_NOT_SERIALIZABLE');
+    },
+  });
+  fenceTokens.set(token, { record, leaseEpoch });
+  recordTokens.set(record, token);
+  return token;
+}
+
+function assertRecordWritable(record: LeaseRecord, expectedEpoch: number): void {
+  if (record.leaseEpoch !== expectedEpoch) {
+    record.state = 'invalidated';
+    finishDrainIfIdle(record);
+    throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  }
   const current = operationContext.getStore();
   if (current) {
     if (current.record !== record) throw new Error('PROJECT_WRITER_OPERATION_REPOSITORY_MISMATCH');
@@ -181,6 +254,7 @@ export function assertProjectRepositoryWritable(repository: WriterBoundRepositor
   if (record.state === 'invalidated') throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   if (!leaseIdentityMatches(record)) {
     record.state = 'invalidated';
+    finishDrainIfIdle(record);
     throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   }
 }

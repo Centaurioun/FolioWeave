@@ -18,6 +18,7 @@ export interface ExecutionAuthorityRouteDependencies {
   openAuthority(): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
+  runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
 }
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/);
@@ -51,7 +52,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
   function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
     app.post(`${base}/${action}`, async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      try {
+      const runHandler = async () => {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
         const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
@@ -66,12 +67,22 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         const authority = deps.openAuthority();
         try {
           const result = await handle(authority, actorId, parsed.data as never);
-          res.json(result);
+          if (!res.headersSent && !res.destroyed) res.json(result);
         } finally {
           authority.close();
         }
+      };
+      try {
+        if (deps.runWriterOperation) {
+          await deps.runWriterOperation(runHandler);
+        } else {
+          await runHandler();
+        }
       } catch (error) {
-        if (res.headersSent) return;
+        if (res.headersSent || res.destroyed) return;
+        if (error instanceof Error && /^PROJECT_WRITER_[A-Z_]+$/.test(error.message)) {
+          return sendFailure(res, 503, error.message);
+        }
         if (error instanceof Error && error.message === 'EXECUTION_AUTHORITY_NOT_INITIALIZED') {
           res.set('Cache-Control', 'no-store');
           return res.status(503).json({

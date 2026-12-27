@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export interface ApprovalScope {
   projectId: string;
@@ -218,7 +220,9 @@ export class LocalApprovalStore {
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly now: () => number;
   private readonly persistenceHook?: PersistenceHook;
+  private readonly beforeRenameHook?: () => void | Promise<void>;
   private readonly afterRenameHook?: AfterRenameHook;
+  private readonly fenceToken?: WriterFenceToken;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
 
@@ -227,7 +231,9 @@ export class LocalApprovalStore {
     options: {
       now?: () => number;
       persistenceHook?: PersistenceHook;
+      beforeRenameHook?: () => void | Promise<void>;
       afterRenameHook?: AfterRenameHook;
+      fenceToken?: WriterFenceToken;
       lockPath?: string;
       lockTimeoutMs?: number;
     } = {}
@@ -235,7 +241,9 @@ export class LocalApprovalStore {
     if (!path.isAbsolute(storagePath)) throw new Error('APPROVAL_STORE_PATH_MUST_BE_ABSOLUTE');
     this.now = options.now ?? Date.now;
     this.persistenceHook = options.persistenceHook;
+    this.beforeRenameHook = options.beforeRenameHook;
     this.afterRenameHook = options.afterRenameHook;
+    this.fenceToken = options.fenceToken;
     this.lockPath = options.lockPath ? path.resolve(options.lockPath) : `${this.storagePath}.writer-lock`;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
   }
@@ -374,6 +382,7 @@ export class LocalApprovalStore {
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.fenceToken);
     const lockHandle = await this.acquireWriterLock();
     try {
       this.records = await this.readStore();
@@ -523,32 +532,30 @@ export class LocalApprovalStore {
   }
 
   private async persistAtomically(records: readonly ApprovalRecord[]): Promise<void> {
+    assertWriterFenceToken(this.fenceToken);
     const directory = path.dirname(this.storagePath);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.storagePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records }, null, 2) + '\n');
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
-    let renamed = false;
     try {
-      handle = await open(temporaryPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-      await handle.writeFile(bytes);
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await rename(temporaryPath, this.storagePath);
-      renamed = true;
-      await this.afterRenameHook?.();
-      await chmod(this.storagePath, 0o600);
-      const directoryHandle = await open(directory, fsConstants.O_RDONLY);
-      try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+      await fencedAtomicReplaceFile({
+        targetPath: this.storagePath,
+        tempPath: temporaryPath,
+        content: bytes,
+        directoryPath: directory,
+        fenceToken: this.fenceToken,
+        chmodTarget: true,
+        onBeforeRename: () => this.beforeRenameHook?.(),
+        onAfterRename: () => this.afterRenameHook?.(),
+        onFailure: ({ error, renamed }) => {
+          if (renamed) {
+            const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
+            Object.assign(uncertain, { approvalStoreStateUncertain: true });
+            throw uncertain;
+          }
+        },
+      });
     } catch (error) {
-      if (handle) await handle.close().catch(() => undefined);
-      await unlink(temporaryPath).catch(() => undefined);
-      if (renamed) {
-        const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
-        Object.assign(uncertain, { approvalStoreStateUncertain: true });
-        throw uncertain;
-      }
       throw error;
     }
   }

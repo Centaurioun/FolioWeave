@@ -78,7 +78,7 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
@@ -391,11 +391,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
+  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   if (!readOnly) {
     await Promise.all([artifactStore.load(), jobStore.load()]);
@@ -405,10 +408,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   }
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
     ...(options.now ? { now: options.now } : {}),
     approvalStorePath: approvalStore.getStoragePath(),
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   if (!readOnly) {
     await approvalStore.load();
@@ -578,10 +583,82 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
   if (!readOnly) {
+    const writerRequestTrackers = new WeakMap<express.Response, { beginHandler: () => void; endHandler: () => void }>();
+    const wrapWriterRouteHandler = (candidate: unknown): unknown => {
+      if (Array.isArray(candidate)) return candidate.map(wrapWriterRouteHandler);
+      if (typeof candidate !== 'function' || candidate.length >= 4) return candidate;
+      const handler = candidate as express.RequestHandler;
+      return function writerTrackedHandler(
+        this: unknown,
+        req: express.Request,
+        res: express.Response,
+        next: express.NextFunction,
+      ) {
+        const tracker = writerRequestTrackers.get(res);
+        if (!tracker) return handler.call(this, req, res, next);
+        tracker.beginHandler();
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          tracker.endHandler();
+        };
+        try {
+          const result: unknown = handler.call(this, req, res, next);
+          if (result && (typeof result === 'object' || typeof result === 'function') && typeof (result as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(result).then(
+              () => finish(),
+              (error: unknown) => {
+                finish();
+                if (!res.headersSent && !res.destroyed) next(error);
+              },
+            );
+            return result;
+          }
+          finish();
+          return result;
+        } catch (error) {
+          finish();
+          throw error;
+        }
+      };
+    };
+    for (const method of ['get', 'post', 'put', 'patch', 'delete', 'all'] as const) {
+      const original = app[method].bind(app) as (...args: unknown[]) => unknown;
+      (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (...args: unknown[]) => {
+        if (method === 'get' && args.length === 1) return original(...args);
+        if (args.length < 2) return original(...args);
+        const [routePath, ...handlers] = args;
+        return original(routePath, ...handlers.map(wrapWriterRouteHandler));
+      };
+    }
     app.use((req, res, next) => {
       void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
-        res.once('finish', resolve);
-        res.once('close', resolve);
+        let pendingHandlers = 0;
+        let responseEnded = false;
+        let settled = false;
+        const maybeResolve = () => {
+          if (!settled && responseEnded && pendingHandlers === 0) {
+            settled = true;
+            writerRequestTrackers.delete(res);
+            resolve();
+          }
+        };
+        writerRequestTrackers.set(res, {
+          beginHandler: () => {
+            pendingHandlers += 1;
+          },
+          endHandler: () => {
+            pendingHandlers = Math.max(0, pendingHandlers - 1);
+            maybeResolve();
+          },
+        });
+        const markResponseEnded = () => {
+          responseEnded = true;
+          maybeResolve();
+        };
+        res.once('finish', markResponseEnded);
+        res.once('close', markResponseEnded);
         next();
       })).catch((error: unknown) => {
         if (res.headersSent || res.destroyed) return;
@@ -2133,8 +2210,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
+        ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
+    ...(readOnly ? {} : { runWriterOperation: <T>(operation: () => Promise<T>) => withProjectWriterOperation(repository, operation) }),
     execute: async (authority, input) => {
       // The coordinator owns the durable reservation and terminal outcome. No
       // legacy job admission or caller supplied native request is accepted.

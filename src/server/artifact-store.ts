@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, lstat, link, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 const ManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
@@ -16,6 +18,7 @@ export interface LocalArtifactStoreOptions {
   fault?: (point: string) => void | Promise<void>;
   /** Missing, failed, or nonterminal lookups never authorize derivative deletion. */
   jobStateLookup?: (jobId: string) => Promise<NativeJobState | null>;
+  fenceToken?: WriterFenceToken;
 }
 
 /**
@@ -30,6 +33,7 @@ export class LocalArtifactStore {
   private readonly now: () => number;
   private readonly fault: (point: string) => void | Promise<void>;
   private readonly jobStateLookup?: LocalArtifactStoreOptions['jobStateLookup'];
+  private readonly fenceToken?: WriterFenceToken;
   private artifacts = new Map<string, NativeArtifactMetadata>();
   private loaded = false;
   private poisoned = false;
@@ -41,6 +45,7 @@ export class LocalArtifactStore {
     this.now = options.now ?? Date.now;
     this.fault = options.fault ?? (() => undefined);
     this.jobStateLookup = options.jobStateLookup;
+    this.fenceToken = options.fenceToken;
   }
 
   async load(): Promise<void> {
@@ -191,6 +196,7 @@ export class LocalArtifactStore {
           const stat = await lstat(path);
           if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) continue;
           await this.fault('artifact-cleanup-unlink');
+          assertWriterFenceToken(this.fenceToken);
           await unlink(path);
           removed.push(item.artifactId);
           completed.add(item.artifactId);
@@ -212,6 +218,7 @@ export class LocalArtifactStore {
 
   private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative' | 'report'): Promise<NativeArtifactMetadata> {
     this.requireWritable();
+    assertWriterFenceToken(this.fenceToken);
     if (!input.projectId || input.projectId.length > 128 || !Buffer.isBuffer(input.bytes)) throw new Error('Invalid artifact input');
     if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
       throw new Error('Native-app-verified status requires validated native proof evidence');
@@ -236,6 +243,7 @@ export class LocalArtifactStore {
       throw error;
     }
     try {
+      assertWriterFenceToken(this.fenceToken);
       await link(tempPath, finalPath); // Atomic no-replace publication on the same filesystem.
       await unlink(tempPath);
       await this.syncDirectory(folder);
@@ -279,38 +287,30 @@ export class LocalArtifactStore {
     const path = join(this.root, MANIFEST);
     const temp = join(this.root, `.manifest-${randomUUID()}.tmp`);
     const content = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: [...entries.values()] }));
-    const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
-    let renamed = false;
-    let directorySynced = false;
-    try {
-      try {
-        await file.writeFile(content);
-        await this.fault('manifest-write');
-        await file.sync();
-        await this.fault('manifest-sync');
-      } finally { await file.close(); }
-      await this.fault('manifest-before-rename');
-      await rename(temp, path);
-      renamed = true;
-      await this.fault('manifest-after-rename');
-      await this.fault('manifest-directory-sync');
-      await this.syncDirectory(this.root);
-      directorySynced = true;
+    await fencedAtomicReplaceFile({
+      targetPath: path,
+      tempPath: temp,
+      content,
+      directoryPath: this.root,
+      fenceToken: this.fenceToken,
+      onAfterWrite: () => this.fault('manifest-write'),
+      onAfterSync: () => this.fault('manifest-sync'),
+      onBeforeRename: () => this.fault('manifest-before-rename'),
+      onAfterRename: () => this.fault('manifest-after-rename'),
+      onBeforeDirSync: () => this.fault('manifest-directory-sync'),
       // Kept as a post-durability injection point for existing callers/tests.
-      await this.fault('manifest-rename');
-    } catch (error) {
-      if (!renamed) {
-        try { await unlink(temp); } catch { /* absent after an earlier cleanup */ }
-      } else {
-        try {
-          this.artifacts = await this.readManifest(path);
-        } catch {
-          this.poisoned = true;
+      onAfterDirSync: () => this.fault('manifest-rename'),
+      onFailure: async ({ renamed, directorySynced }) => {
+        if (renamed) {
+          try {
+            this.artifacts = await this.readManifest(path);
+          } catch {
+            this.poisoned = true;
+          }
+          if (!directorySynced) this.poisoned = true;
         }
-        if (!directorySynced) this.poisoned = true;
-      }
-      throw error;
-    }
+      },
+    });
   }
 
   private async readManifest(manifestPath: string): Promise<Map<string, NativeArtifactMetadata>> {
