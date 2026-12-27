@@ -1142,17 +1142,21 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
+    const parsedEraId = hasEraId
+      ? z.string().trim().min(1).max(80).safeParse(req.query.eraId)
+      : null;
+    if (parsedEraId && !parsedEraId.success) {
+      return res.status(422).json({ error: 'Dönem kimliği geçersiz.' });
+    }
+    const eraId = parsedEraId?.success ? parsedEraId.data : undefined;
+    const projection = repository.getDesignDnaProjection(req.params.projectId, eraId);
+    if (!projection || (eraId && !projection.eraFound)) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
-      ? req.query.eraId.trim()
-      : undefined;
-    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
-      designDna,
+      designProfile: projection.designProfile,
+      designDna: projection.designDna,
     });
   });
 
