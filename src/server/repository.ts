@@ -1162,6 +1162,19 @@ export class ProjectRepository {
     return buildProjectDesignDnaSummary(state, eraId);
   }
 
+  /** Strictly read-only: projects an era-scoped DesignProfile without mutating state.activeEraId or persisted profile. */
+  getDesignProfileForEra(projectId: string, eraId?: string): DesignProfile | null {
+    if (!this.projects.has(projectId)) return null;
+    const existingProfile = this.designProfiles.get(projectId);
+    const state = this.designDnaStates.get(projectId);
+    if (!existingProfile || !state) return null;
+    return syncDesignProfileFromLibrary({
+      existingProfile,
+      state,
+      eraId,
+    });
+  }
+
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
   buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
     const project = this.projects.get(projectId);
@@ -1268,10 +1281,20 @@ export class ProjectRepository {
     this.designProfiles.set(projectId, nextProfile);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       rule: updatedRule,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 
@@ -1321,10 +1344,20 @@ export class ProjectRepository {
     this.designProfiles.set(projectId, nextProfile);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       archetype: updatedArchetype,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 

@@ -1128,8 +1128,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       ? req.query.eraId.trim()
       : undefined;
     const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
+    const designProfile = eraId
+      ? repository.getDesignProfileForEra(req.params.projectId, eraId) ?? snap.designProfile
+      : snap.designProfile;
     return res.json({
-      designProfile: snap.designProfile,
+      designProfile,
       designDna,
     });
   });
