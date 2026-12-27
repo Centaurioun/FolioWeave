@@ -97,6 +97,16 @@ export default function App({ initialHealth }: AppProps) {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    selectedDesignEraId,
+    viewedDesignProfile,
+    viewedDesignDna,
+    isViewedDesignEraSynced,
+    isLoadingDesignEra,
+    designEraError,
+    designDnaActionError,
+    selectDesignEra,
+    retryDesignEraLoad,
+    clearDesignDnaActionError,
     handleExtractDesignDna,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
@@ -571,11 +581,19 @@ export default function App({ initialHealth }: AppProps) {
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView
-              designProfile={snapshot.designProfile}
-              designDna={snapshot.designDna}
+              designProfile={viewedDesignProfile ?? snapshot.designProfile}
+              designDna={viewedDesignDna ?? snapshot.designDna}
               articles={snapshot.articles}
               idmlCount={Object.keys(snapshot.idmlReports).length}
               isBusy={isBusy}
+              selectedEraId={selectedDesignEraId}
+              isLoadingEra={isLoadingDesignEra}
+              isEraSynced={isViewedDesignEraSynced}
+              eraError={designEraError}
+              actionError={designDnaActionError}
+              onSelectEra={selectDesignEra}
+              onRetryEraLoad={retryDesignEraLoad}
+              onDismissActionError={clearDesignDnaActionError}
               onExtractDesignDna={handleExtractDesignDna}
               onReviewRule={handleReviewDesignDnaRule}
               onReviewArchetype={handleReviewDesignDnaArchetype}
