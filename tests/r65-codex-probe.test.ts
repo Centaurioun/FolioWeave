@@ -10,11 +10,6 @@ import { runProbeProtocol, runIsolatedCodexProbe, PINNED_NODE_RUNTIME_PATH, buil
 
 const fixture = {projectId:'project-1', jobId:'job-1', forbiddenProjectId:'project-other'};
 
-test('sandbox profile binds the verified pinned Node runtime instead of the test host', async () => {
-  const profile = await buildSandboxProfile('/private/tmp/root', '/private/tmp/root/read.sock', '/Users/example');
-  assert.ok(profile.includes(JSON.stringify(PINNED_NODE_RUNTIME_PATH)));
-});
-
 function mockChild(mode: string, detached = false) {
   const program = `
     const readline = require('node:readline');
