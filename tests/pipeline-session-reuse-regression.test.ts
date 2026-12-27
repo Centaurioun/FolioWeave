@@ -6,6 +6,7 @@ import { XMLParser } from 'fast-xml-parser';
 import {
   inspectIdmlArchiveSession,
   inspectIdmlBuffer,
+  withIdmlArchiveSessionScope,
   zipArchiveReaderHooks,
 } from '../packages/idml-core/src/index.ts';
 import {
@@ -755,6 +756,302 @@ test('composeMultiFrameIdmlPackageWithSessions and composeMultiFrameIdmlFromOver
     });
     assert.equal(fromLayoutPlain.buffer.equals(fromLayoutWithSessions.result.buffer), true);
     assert.equal(fromLayoutPlain.outputSha256, fromLayoutWithSessions.result.outputSha256);
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});
+
+test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls via withIdmlArchiveSessionScope and preserves output SHA-256 and unchangedEntryCount', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const docxZip = new JSZip();
+  docxZip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  docxZip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  docxZip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">İstanbul ve Iğdır Baskı Disiplini: ŞĞÜÖÇİ şğüöçı</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">Hazırlayan: Deniz Kaya</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">İstek kapsamlı IDML oturum önbelleği, aynı kaynak ve çıktı arşivlerinin gereksiz yere yeniden açılmasını önlerken deterministik bayt bütünlüğünü korur.</w:t></w:r></w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`
+  );
+  const sourceDocxBytes = await docxZip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(sourceDocxBytes, {
+    articleId: 'art-overflow-scope-1',
+    sourceFileId: 'file-docx-scope-1',
+    fileName: 'overflow-scope.docx',
+  });
+  const compiled = await compileDocxFidelity(sourceDocxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
+
+  const styleForRole = (role: string): string => {
+    if (role === 'headline' || role === 'heading') return 'ParagraphStyle/Baslik_Ana';
+    if (role === 'subtitle' || role === 'byline' || role === 'lead' || role === 'pullQuote') {
+      return 'ParagraphStyle/Spot_Giris';
+    }
+    return 'ParagraphStyle/Govde_Metin';
+  };
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+  const unsignedRequest = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'proj-overflow-scope-test',
+    idmlSourceFileId: 'file-idml-scope-base',
+    idmlSourceSha256: sha256(sourceIdmlBytes),
+    planId: 'plan-overflow-scope-test',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [
+      {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId: 'u201',
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+        roleStyleMappings: roles.map((role) => ({
+          role,
+          paragraphStyleId: styleForRole(role),
+        })),
+        blocks: article.segments.map((segment, orderIndex) => ({
+          sourceBlockId: segment.sourceBlockId,
+          orderIndex,
+          role: segment.role,
+          preservationStatus: segment.preservationStatus,
+        })),
+      },
+    ],
+    idempotencyKey: 'overflow-scope-regression-1',
+  };
+  const request: IssueCompositionRequest = {
+    ...unsignedRequest,
+    proposalDigest: await digestIssueCompositionProposal(unsignedRequest),
+  };
+
+  const sourceIdmlSha256 = sha256(sourceIdmlBytes);
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const loadedIdmlHashes: string[] = [];
+
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    const [buffer, limits] = args;
+    if (limits.archiveLabel === 'IDML') {
+      loadedIdmlHashes.push(sha256(buffer));
+    }
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    const first = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+
+    assert.equal(
+      loadedIdmlHashes.length,
+      2,
+      `Expected exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls (1 source + 1 output), got ${loadedIdmlHashes.length}`
+    );
+    assert.deepEqual(loadedIdmlHashes, [sourceIdmlSha256, first.outputSha256]);
+    assert.equal(first.structuralValidationReport.status, 'passed');
+    assert.equal(first.structuralValidationReport.nativeLayoutVerified, false);
+
+    // Determinism & scope cleanup: a second call performs its own 2 IDML decompressions and produces identical bytes
+    loadedIdmlHashes.length = 0;
+    const second = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+    assert.equal(loadedIdmlHashes.length, 2, `Expected 2 fresh IDML decompressions in second scope, got ${loadedIdmlHashes.length}`);
+    assert.equal(second.buffer.equals(first.buffer), true);
+    assert.equal(second.outputSha256, first.outputSha256);
+    assert.equal(
+      second.structuralValidationReport.unchangedEntryCount,
+      first.structuralValidationReport.unchangedEntryCount
+    );
+
+    // Verify unchangedEntryCount matches standalone validateIssueCompositionOutput
+    const standaloneQc = await validateIssueCompositionOutput(
+      sourceIdmlBytes,
+      first.buffer,
+      [
+        {
+          storyId: 'u201',
+          paragraphs: article.segments.map((segment) => ({
+            text: segment.text,
+            paragraphStyleId: styleForRole(segment.role),
+          })),
+        },
+      ],
+      { allowLayoutSpreadChanges: true }
+    );
+    assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});
+
+test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/reject, and keys by exact SHA-256 and ZipSecurityLimits', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  // Create a 1-byte distinct valid IDML (mutating a non-structural story XML comment)
+  const mutatedZip = await JSZip.loadAsync(source);
+  const storyPath = Object.keys(mutatedZip.files).find((name) => name.startsWith('Stories/') && name.endsWith('.xml'))!;
+  const storyText = await mutatedZip.file(storyPath)!.async('string');
+  mutatedZip.file(storyPath, `${storyText} `);
+  const mutatedSource = await mutatedZip.generateAsync({ type: 'nodebuffer' });
+  assert.notEqual(sha256(source), sha256(mutatedSource));
+
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    // 1. Outside any scope, there is zero global caching
+    archiveLoadCalls = 0;
+    await inspectIdmlArchiveSession(source, { fileId: 'unscoped-1', fileName: 'a.idml' });
+    await inspectIdmlArchiveSession(source, { fileId: 'unscoped-2', fileName: 'b.idml' });
+    assert.equal(archiveLoadCalls, 2, 'Outside withIdmlArchiveSessionScope, each call must decompress independently');
+
+    // 2. Inside a scope, repeated calls with matching SHA-256 & limits hit cache while preserving report metadata
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      const s1 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
+      const s2 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
+      const r3 = await inspectIdmlBuffer(source, { fileId: 'scoped-3', fileName: 'third.idml', isSampleData: true });
+      assert.equal(archiveLoadCalls, 1, 'Expected single zipArchiveReaderHooks.readZipArchive within scope for identical buffer & limits');
+      assert.notEqual(s1, s2, 'Cache hits must return isolated session projections');
+      assert.notEqual(
+        s1.entries.get('designmap.xml')?.buffer,
+        s2.entries.get('designmap.xml')?.buffer,
+        'Cache hits must not share mutable ZIP entry buffers with consumers'
+      );
+      assert.equal(
+        s1.entries.get('designmap.xml')?.buffer.equals(s2.entries.get('designmap.xml')?.buffer ?? Buffer.alloc(0)),
+        true,
+        'Isolated cache projections must retain the validated ZIP entry bytes'
+      );
+      assert.equal(r3.fileId, 'scoped-3');
+      assert.equal(r3.fileName, 'third.idml');
+      assert.equal(r3.isSampleData, true);
+      assert.equal(s1.report.fileId, 'scoped-1', 'Cached session report must not be mutated in place');
+    });
+
+    // 3. After scope resolves, cached sessions are discarded
+    archiveLoadCalls = 0;
+    await inspectIdmlArchiveSession(source, { fileId: 'post-resolve', fileName: 'post.idml' });
+    assert.equal(archiveLoadCalls, 1, 'Session must be discarded once withIdmlArchiveSessionScope resolves');
+
+    // 4. After scope rejects, cached sessions are discarded
+    archiveLoadCalls = 0;
+    await assert.rejects(
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'reject-1', fileName: 'reject.idml' });
+        assert.equal(archiveLoadCalls, 1);
+        throw new Error('SIMULATED_SCOPE_FAILURE');
+      }),
+      /SIMULATED_SCOPE_FAILURE/
+    );
+    await withIdmlArchiveSessionScope(async () => {
+      await inspectIdmlArchiveSession(source, { fileId: 'after-reject', fileName: 'after-reject.idml' });
+    });
+    assert.equal(archiveLoadCalls, 2, 'Session must be discarded when withIdmlArchiveSessionScope rejects');
+
+    // 5. Concurrent async scopes remain strictly isolated
+    archiveLoadCalls = 0;
+    await Promise.all([
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-a-1', fileName: 'a.idml' });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-a-2', fileName: 'a.idml' });
+      }),
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-b-1', fileName: 'b.idml' });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-b-2', fileName: 'b.idml' });
+      }),
+    ]);
+    assert.equal(archiveLoadCalls, 2, 'Two concurrent scopes must each perform 1 isolated archive read (2 total)');
+
+    // 6. Distinct buffer bytes force fresh validation within the same scope
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      const s1 = await inspectIdmlArchiveSession(source, { fileId: 'orig', fileName: 'orig.idml' });
+      const s2 = await inspectIdmlArchiveSession(mutatedSource, { fileId: 'mut', fileName: 'mut.idml' });
+      assert.equal(archiveLoadCalls, 2, 'Any byte change must produce a new SHA-256 cache key');
+      assert.notEqual(s1.sha256, s2.sha256);
+    });
+
+    // 7. Stricter ZipSecurityLimits never reuse a session validated under looser limits
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      await inspectIdmlArchiveSession(source, { fileId: 'loose', fileName: 'loose.idml' });
+      assert.equal(archiveLoadCalls, 1);
+
+      // Different valid limits must miss cache and re-validate
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'different-valid',
+        fileName: 'different.idml',
+        maxEntries: 500,
+      });
+      assert.equal(archiveLoadCalls, 2, 'Different ZipSecurityLimits must not reuse a cached session');
+
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key',
+        fileName: 'third.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 3, 'A scope may validate a third archive key without caching it');
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key-again',
+        fileName: 'third-again.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 4, 'The two-session cache cap must not retain a third key');
+
+      // Stricter limit that violates archive size/entry count must fail closed (never reuse looser cached session)
+      await assert.rejects(
+        inspectIdmlArchiveSession(source, {
+          fileId: 'strict-entries',
+          fileName: 'strict.idml',
+          maxEntries: 1,
+        }),
+        /GIRIS_SINIRI_ASILDI/
+      );
+      await assert.rejects(
+        inspectIdmlArchiveSession(source, {
+          fileId: 'strict-uncompressed',
+          fileName: 'strict.idml',
+          maxUncompressedBytes: 64,
+        }),
+        /GIRIS_ACILMIS_BOYUT_ASILDI|TOPLAM_ACILMIS_BOYUT_ASILDI/
+      );
+    });
   } finally {
     zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
