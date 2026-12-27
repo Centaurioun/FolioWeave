@@ -52,7 +52,10 @@ import {
   compileArticleForComposition,
   validateAndResolveCompiledArticle,
 } from '../src/server/compiled-manuscript-composition.ts';
-import { buildComposerMappingContextKey } from '../src/components/composerEmphasisPalette.ts';
+import {
+  buildComposerMappingContextKey,
+  suggestEmphasisStyleMappings,
+} from '../src/components/composerEmphasisPalette.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -192,6 +195,37 @@ const STYLES: IdmlStyleRecord[] = [
   { styleId: 'ParagraphStyle/Quote', name: 'PullQuote_Terracotta', kind: 'paragraph', basedOn: null, fontFamily: null, pointSize: null, leading: null },
   { styleId: 'CharacterStyle/Italic', name: 'Italic_Emphasis', kind: 'character', basedOn: null, fontFamily: null, pointSize: null, leading: null },
 ];
+
+test('composer style suggestions are exact, unambiguous, additive, and leave overrides untouched', () => {
+  const empty = createEmptyIssueEmphasisPalette();
+  const suggested = suggestEmphasisStyleMappings({
+    requirements: { directEmphasisKeys: ['bold', 'italic'], characterStyles: ['Editorial Note'] },
+    characterStyles: [
+      { styleId: 'CharacterStyle/Bold', name: 'Bold' },
+      { styleId: 'CharacterStyle/Italic', name: 'Italic' },
+      { styleId: 'CharacterStyle/EditorialNote', name: 'Editorial Note' },
+      { styleId: 'CharacterStyle/EditorialNoteAlt', name: 'Editorial Note' },
+      { styleId: 'CharacterStyle/BoldStrong', name: 'Bold' },
+    ],
+    existing: empty,
+  });
+  assert.deepEqual(suggested.direct, { italic: 'CharacterStyle/Italic' });
+  assert.deepEqual(suggested.characterStyles, {});
+  assert.deepEqual(suggested.ambiguous, ['direct:bold', 'character:Editorial Note']);
+  assert.deepEqual(suggested.basis, { 'direct:italic': 'exact-style-name' });
+
+  const existing = createEmptyIssueEmphasisPalette();
+  existing.direct.bold = 'CharacterStyle/OwnerChoice';
+  existing.characterStyles['Editorial Note'] = 'CharacterStyle/OwnerNote';
+  const preserved = suggestEmphasisStyleMappings({
+    requirements: { directEmphasisKeys: ['bold'], characterStyles: ['Editorial Note'] },
+    characterStyles: [{ styleId: 'CharacterStyle/Bold', name: 'Bold' }],
+    existing,
+  });
+  assert.deepEqual(preserved, { direct: {}, characterStyles: {}, ambiguous: [], basis: {} });
+  assert.equal(existing.direct.bold, 'CharacterStyle/OwnerChoice');
+  assert.equal(existing.characterStyles['Editorial Note'], 'CharacterStyle/OwnerNote');
+});
 
 const IDML_SOURCES: UploadedFileRecord[] = [
   {
@@ -2394,6 +2428,7 @@ test('EditableIssueComposerPanel renders shared issue emphasis palette, per-arti
   assert.match(html, /İtalik \(italic\)/);
   assert.match(html, /id="issue-emphasis-direct-bold"/);
   assert.match(html, /id="issue-emphasis-direct-italic"/);
+  assert.match(html, /Stil adlarına göre boş eşlemeleri öner/);
   assert.match(html, /Etkin makale geçersiz kılmaları/);
   assert.match(html, /Bu makale için geçersiz kıl/);
   // Column 3 renders effective emphasis summary

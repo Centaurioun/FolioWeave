@@ -3,6 +3,7 @@ import {
   type CompiledManuscriptRunFormatting,
   type CompositionEmphasisStyleMappings,
   type ContentSegment,
+  type IdmlStyleRecord,
   type StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 
@@ -53,6 +54,79 @@ export interface ArticleEmphasisStyleMappingState {
 export interface IssueEmphasisPaletteState {
   direct: Partial<Record<BlockDirectEmphasisKey, string | null>>;
   characterStyles: Record<string, string | null>;
+}
+
+export interface EmphasisStyleSuggestion {
+  direct: Partial<Record<BlockDirectEmphasisKey, string>>;
+  characterStyles: Record<string, string>;
+  ambiguous: string[];
+  basis: Record<string, 'exact-style-name' | 'exact-style-id-suffix'>;
+}
+
+const EXACT_DIRECT_STYLE_NAMES: Record<BlockDirectEmphasisKey, ReadonlySet<string>> = {
+  bold: new Set(['bold', 'kalın', 'kalin', 'koyu', 'strong']),
+  italic: new Set(['italic', 'ıtalic', 'italik', 'eğik', 'egik', 'oblique']),
+  underline: new Set(['underline', 'underlıne', 'altı çizili', 'alti cizili', 'altıçizili', 'alticizili']),
+  boldItalic: new Set(['bold italic', 'bold ıtalic', 'kalın italik', 'kalin italik', 'kalın eğik']),
+  boldUnderline: new Set(['bold underline', 'bold underlıne', 'kalın altı çizili', 'kalin alti cizili']),
+  italicUnderline: new Set(['italic underline', 'ıtalic underline', 'italik altı çizili', 'italik alti cizili']),
+  boldItalicUnderline: new Set(['bold italic underline', 'bold ıtalic underline', 'kalın italik altı çizili', 'kalin italik alti cizili']),
+};
+
+function normalizeSuggestionName(value: string): string {
+  return value.normalize('NFC')
+    .replace(/([\p{Ll}\p{Nd}])([\p{Lu}])/gu, '$1 $2')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[_/.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Suggest only unique exact name matches; suggestions never modify the palette themselves. */
+export function suggestEmphasisStyleMappings(input: {
+  requirements: Pick<ArticleEmphasisRequirements, 'directEmphasisKeys' | 'characterStyles'>;
+  characterStyles: readonly Pick<IdmlStyleRecord, 'styleId' | 'name'>[];
+  existing: IssueEmphasisPaletteState;
+}): EmphasisStyleSuggestion {
+  const direct: EmphasisStyleSuggestion['direct'] = {};
+  const characterStyles: Record<string, string> = {};
+  const ambiguous: string[] = [];
+  const basis: EmphasisStyleSuggestion['basis'] = {};
+  const candidates = input.characterStyles.map((style) => ({
+    style,
+    name: normalizeSuggestionName(style.name),
+    id: normalizeSuggestionName(style.styleId.split('/').at(-1) ?? style.styleId),
+  }));
+
+  for (const key of input.requirements.directEmphasisKeys) {
+    if (input.existing.direct[key]) continue;
+    const aliases = EXACT_DIRECT_STYLE_NAMES[key];
+    const nameMatches = candidates.filter((item) => aliases.has(item.name));
+    const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => aliases.has(item.id));
+    const ids = [...new Set(matches.map((item) => item.style.styleId))];
+    if (ids.length === 1) {
+      direct[key] = ids[0]!;
+      basis[`direct:${key}`] = nameMatches.length > 0 ? 'exact-style-name' : 'exact-style-id-suffix';
+    }
+    else if (ids.length > 1) ambiguous.push(`direct:${key}`);
+  }
+
+  for (const sourceName of input.requirements.characterStyles) {
+    if (input.existing.characterStyles[sourceName]) continue;
+    const target = normalizeSuggestionName(sourceName);
+    if (!target) continue;
+    const nameMatches = candidates.filter((item) => item.name === target);
+    const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => item.id === target);
+    const ids = [...new Set(matches.map((item) => item.style.styleId))];
+    if (ids.length === 1) {
+      characterStyles[sourceName] = ids[0]!;
+      basis[`character:${sourceName}`] = nameMatches.length > 0
+        ? 'exact-style-name'
+        : 'exact-style-id-suffix';
+    }
+    else if (ids.length > 1) ambiguous.push(`character:${sourceName}`);
+  }
+  return { direct, characterStyles, ambiguous, basis };
 }
 
 /**

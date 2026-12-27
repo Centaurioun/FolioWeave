@@ -4,6 +4,8 @@ import {
   type ArticleComposerMappingState,
   type ArticleEmphasisRequirements,
   type BlockDirectEmphasisKey,
+  suggestEmphasisStyleMappings,
+  type EmphasisStyleSuggestion,
   formatDirectEmphasisLabel,
   type IssueEmphasisPaletteState,
   type IssueEmphasisRequirements,
@@ -23,6 +25,7 @@ export interface ComposerEmphasisPaletteSectionProps {
   currentArticleOverrideCount: number;
   onUpdateIssueDirectEmphasis: (key: BlockDirectEmphasisKey, styleId: string) => void;
   onUpdateIssueCharacterStyleEmphasis: (styleName: string, styleId: string) => void;
+  onApplyEmphasisSuggestions: (articleId: string, suggestions: EmphasisStyleSuggestion) => void;
   onToggleArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, enabled: boolean) => void;
   onUpdateArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, styleId: string) => void;
   onToggleArticleCharacterStyleOverride: (articleId: string, styleName: string, enabled: boolean) => void;
@@ -30,6 +33,7 @@ export interface ComposerEmphasisPaletteSectionProps {
 }
 
 export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSectionProps) {
+  const [suggestionFeedback, setSuggestionFeedback] = React.useState<{ articleId: string; text: string } | null>(null);
   const {
     issueEmphasisRequirements,
     issueEmphasisPalette,
@@ -43,6 +47,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
     currentArticleOverrideCount,
     onUpdateIssueDirectEmphasis,
     onUpdateIssueCharacterStyleEmphasis,
+    onApplyEmphasisSuggestions,
     onToggleArticleDirectEmphasisOverride,
     onUpdateArticleDirectEmphasisOverride,
     onToggleArticleCharacterStyleOverride,
@@ -147,6 +152,34 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                 {currentArticleOverrideCount} özel geçersiz kılma
               </span>
             </div>
+            <p className="text-[11px] leading-4 text-[#625C56]">
+              Öneriler yalnızca eşsiz, tam stil adı veya stil kimliği son eki eşleşmelerine dayanır. Mevcut eşlemeler ve makale özel geçersiz kılmaları korunur.
+            </p>
+            <button
+              type="button"
+              disabled={disabled || characterStyles.length === 0}
+              onClick={() => {
+                const suggestions = suggestEmphasisStyleMappings({
+                  requirements: currentArticleEmphasisRequirements,
+                  characterStyles,
+                  existing: issueEmphasisPalette,
+                });
+                onApplyEmphasisSuggestions(currentArticle.articleId, suggestions);
+                const count = Object.keys(suggestions.direct).length + Object.keys(suggestions.characterStyles).length;
+                const nameCount = Object.values(suggestions.basis).filter((basis) => basis === 'exact-style-name').length;
+                const idCount = count - nameCount;
+                setSuggestionFeedback({
+                  articleId: currentArticle.articleId,
+                  text: `${count} boş eşleme önerisi uygulandı (${nameCount} tam stil adı, ${idCount} tam stil kimliği son eki); ${suggestions.ambiguous.length} belirsiz eşleşme atlandı.`,
+                });
+              }}
+              className="inline-flex items-center gap-1 rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] transition-colors hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Stil adlarına göre boş eşlemeleri öner
+            </button>
+            {suggestionFeedback?.articleId === currentArticle.articleId && (
+              <p role="status" className="text-[11px] leading-4 text-[#625C56]">{suggestionFeedback.text}</p>
+            )}
 
             {currentArticleEmphasisRequirements.directEmphasisKeys.map((key) => {
               const hasOverride =

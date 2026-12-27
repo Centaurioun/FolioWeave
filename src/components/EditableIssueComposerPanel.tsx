@@ -27,7 +27,10 @@ import {
   ComposerEffectiveEmphasisSummary,
   ComposerEmphasisPaletteSection,
 } from './ComposerEmphasisControls.tsx';
-import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
+import {
+  buildComposerMappingContextKey,
+  type EmphasisStyleSuggestion,
+} from './composerEmphasisPalette.ts';
 import {
   type BlockDirectEmphasisKey,
   blockIsBlocked,
@@ -610,6 +613,21 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     }));
   };
 
+  const applyEmphasisSuggestions = (articleId: string, suggestions: EmphasisStyleSuggestion) => {
+    if (!currentArticle || currentArticle.articleId !== articleId) return;
+    setIssueEmphasisPalette((previous) => {
+      const direct = { ...previous.direct };
+      const characterStyles = { ...previous.characterStyles };
+      for (const [key, styleId] of Object.entries(suggestions.direct) as [BlockDirectEmphasisKey, string][]) {
+        if (!direct[key]) direct[key] = styleId;
+      }
+      for (const [sourceName, styleId] of Object.entries(suggestions.characterStyles)) {
+        if (!characterStyles[sourceName]) characterStyles[sourceName] = styleId;
+      }
+      return { direct, characterStyles };
+    });
+  };
+
   const toggleArticleDirectEmphasisOverride = (
     articleId: string,
     key: BlockDirectEmphasisKey,
@@ -1182,6 +1200,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               currentArticleOverrideCount={currentArticleReadiness?.resolvedEmphasis.overrideCount ?? 0}
               onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
               onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
+              onApplyEmphasisSuggestions={applyEmphasisSuggestions}
               onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
               onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
               onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
