@@ -5,9 +5,7 @@ import { constants as fsConstants, existsSync, openSync, closeSync, readFileSync
 import { chmod, lstat, mkdir, open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import {
   DesignProfile,
-  DesignProfileSchema,
   IdmlInspectionReport,
-  IdmlInspectionReportSchema,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
@@ -16,12 +14,9 @@ import {
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
-  ProjectRecordSchema,
   SCHEMA_VERSION,
   StructuredArticle,
-  StructuredArticleSchema,
   UploadedFileRecord,
-  UploadedFileRecordSchema,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
@@ -51,8 +46,14 @@ import {
   buildProjectDesignDnaSummary,
   extractProjectDesignDna,
   syncDesignProfileFromLibrary,
-  validatePersistedProjectDesignDnaState,
 } from './design-dna-state.ts';
+import {
+  PROJECT_SOURCE_FILE_ID,
+  isSourceBlobRequired,
+  parseAndValidatePersistedWorkspace,
+  projectSourceBlobFileName,
+  type PersistedWorkspace,
+} from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
@@ -72,20 +73,6 @@ export function sanitizeFilename(rawName: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
-interface PersistedWorkspace {
-  schemaVersion: 1;
-  projects: ProjectRecord[];
-  files: UploadedFileRecord[];
-  idmlReports: Array<[string, IdmlInspectionReport]>;
-  articles: Array<[string, StructuredArticle]>;
-  issuePlans: Array<[string, VersionedIssuePlan]>;
-  designProfiles: Array<[string, DesignProfile]>;
-  issueCompositions: Array<[string, IssueCompositionRecord]>;
-  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
-  designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
-}
-
-const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_MAX_BLOB_CACHE_BYTES = 16 * 1024 * 1024;
@@ -330,103 +317,33 @@ export class ProjectRepository {
       const manifestHandle = await open(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
       let manifestBytes: string;
       try { manifestBytes = await manifestHandle.readFile('utf8'); } finally { await manifestHandle.close(); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-        ...(raw.issuePlanTransitions !== undefined
-          ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
-          : {}),
-        designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
-      };
-      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-      const filesById = new Map<string, UploadedFileRecord>();
-      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
-      for (const project of parsed.projects) this.projects.set(project.projectId, project);
+      const validated = parseAndValidatePersistedWorkspace(manifestBytes);
       const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-      for (const file of parsed.files) {
-        if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-          throw new Error('Persisted source file identity or project reference is invalid');
-        }
-        filesById.set(file.fileId, file);
-        this.files.set(file.fileId, file);
-        if (file.status === 'rejected' || file.status === 'unsupported') {
+      const activeFileIds = new Set<string>();
+      let activeBlobBytes = 0;
+      for (const file of validated.workspace.files) {
+        if (!isSourceBlobRequired(file.status)) {
           continue;
         }
-        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+        const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
         await this.verifyBlobOnDisk(blobPath, file, chunk);
-        this.activeFileIds.add(file.fileId);
-        this.activeBlobBytes += file.sizeBytes;
+        activeFileIds.add(file.fileId);
+        activeBlobBytes += file.sizeBytes;
       }
-      for (const [id, value] of parsed.idmlReports) {
-        const source = filesById.get(id);
-        if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
-        this.idmlReports.set(id, value);
-      }
-      for (const [id, value] of parsed.articles) {
-        const source = filesById.get(value.sourceFileId);
-        if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
-        this.articles.set(id, value);
-      }
-      for (const [id, value] of parsed.issuePlans) {
-        if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
-        for (const item of value.articles) {
-          const article = this.articles.get(item.articleId);
-          if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
-          if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
-        }
-        this.issuePlans.set(id, value);
-      }
-      for (const [id, value] of parsed.designProfiles) {
-        if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
-        this.designProfiles.set(id, value);
-      }
-      for (const [id, value] of parsed.issueCompositions) {
-        if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
-        this.issueCompositions.set(id, value);
-      }
-      this.issuePlanTransitions = [];
-      for (const transition of parsed.issuePlanTransitions ?? []) {
-        if (!projectIds.has(transition.projectId) || !this.issuePlans.has(transition.planId)) {
-          throw new Error('Persisted issue plan transition reference is invalid');
-        }
-        this.issuePlanTransitions.push(transition);
-      }
-      const seenDesignDnaProjectIds = new Set<string>();
-      for (const [id, value] of parsed.designDnaStates ?? []) {
-        if (seenDesignDnaProjectIds.has(id)) {
-          throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
-        }
-        const ownerProject = this.projects.get(id);
-        if (!ownerProject) {
-          throw new Error('Persisted Design DNA state project reference is invalid');
-        }
-        seenDesignDnaProjectIds.add(id);
-        const ownedIdmlReports = Array.from(this.idmlReports.values()).filter(
-          (report) => filesById.get(report.fileId)?.projectId === id
-        );
-        validatePersistedProjectDesignDnaState({
-          projectId: ownerProject.projectId,
-          publicationName: ownerProject.publicationTitle,
-          isSampleData: ownerProject.isSampleData,
-          ownedIdmlReports,
-          state: value,
-        });
-        this.designDnaStates.set(id, value);
-      }
+      for (const [id, project] of validated.projectsById) this.projects.set(id, project);
+      for (const [id, file] of validated.filesById) this.files.set(id, file);
+      for (const fileId of activeFileIds) this.activeFileIds.add(fileId);
+      this.activeBlobBytes += activeBlobBytes;
+      for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
+      for (const [id, value] of validated.articlesById) this.articles.set(id, value);
+      for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
+      for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
+      for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
+      this.issuePlanTransitions = [...validated.issuePlanTransitions];
+      for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
       this.reconcileSourceStorageDirectory();
       this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
+      this.rememberCommittedWorkspace(validated.workspace);
       return;
     } catch (error) {
       if (readOnly) {
@@ -1342,7 +1259,7 @@ export class ProjectRepository {
 
   getFileBuffer(fileId: string): Buffer | undefined {
     const file = this.files.get(fileId);
-    if (!file || !SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
+    if (!file || !PROJECT_SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
     const cached = this.getCachedBlob(fileId);
     if (cached) return cached;
     const bytes = this.readVerifiedBlobSync(fileId, file.sizeBytes, file.sha256);
@@ -1352,7 +1269,7 @@ export class ProjectRepository {
 
   async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
     const file = this.files.get(fileId);
-    if (!file || !SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
+    if (!file || !PROJECT_SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
     const cached = this.getCachedBlob(fileId);
     if (cached) return Buffer.from(cached);
     const bytes = await this.readVerifiedBlobAsync(fileId, file.sizeBytes, file.sha256);
@@ -2005,7 +1922,7 @@ export class ProjectRepository {
 
       const manifestRecord = this.files.get(stem);
       if (manifestRecord !== undefined) {
-        if (manifestRecord.status === 'rejected' || manifestRecord.status === 'unsupported') {
+        if (!isSourceBlobRequired(manifestRecord.status)) {
           retainedLegacyBytes += st.size;
           retainedLegacyBlobCount += 1;
           if (st.size !== manifestRecord.sizeBytes) {
