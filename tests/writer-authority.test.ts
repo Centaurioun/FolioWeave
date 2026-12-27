@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAppServer } from '../server.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from '../src/server/graceful-shutdown.ts';
-import { LocalArtifactStore } from '../src/server/artifact-store.ts';
-import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { LocalArtifactStore, bindArtifactStoreWriterFence } from '../src/server/artifact-store.ts';
+import { ApprovalClaimJournal, bindApprovalClaimJournalWriterFence } from '../src/server/approval-claim-journal.ts';
+import { LocalApprovalStore, bindApprovalStoreWriterFence } from '../src/server/approval-store.ts';
+import { NativeJobStore, bindNativeJobStoreWriterFence } from '../src/server/native-job-store.ts';
+import { getLeaseWriterFenceToken } from '../src/server/writer-authority.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository, withProjectWriterOperation } from '../src/server/writer-authority.ts';
 
@@ -545,4 +548,403 @@ test('read-only app rejects every mounted mutating route before persistence', as
     assert.equal(typeof (await response.json() as { error: string }).error, 'string', `${method} ${route}`);
   }
   assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('disconnecting a client during an async route handler keeps .folioweave-active.lock until the handler promise resolves', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-async-disconnect-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const { access } = await import('node:fs/promises');
+  let handlerEntered!: () => void;
+  let finishHandler!: () => void;
+  let responseClosed!: () => void;
+  const entered = new Promise<void>((resolve) => { handlerEntered = resolve; });
+  const handlerGate = new Promise<void>((resolve) => { finishHandler = resolve; });
+  const closed = new Promise<void>((resolve) => { responseClosed = resolve; });
+
+  const app = await createAppServer({ dataRoot: root, projectRepository: repository });
+  // Route with no nested repository.ingestBuffer() scope: drain must rely solely on handler promise settlement.
+  app.post('/__writer-async-disconnect', async (_req, res) => {
+    res.once('close', responseClosed);
+    handlerEntered();
+    await handlerGate;
+    if (!res.destroyed) res.status(204).end();
+  });
+
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const controller = new AbortController();
+  const request = fetch(`http://127.0.0.1:${address.port}/__writer-async-disconnect`, {
+    method: 'POST',
+    signal: controller.signal,
+  }).catch(() => undefined);
+  await entered;
+  controller.abort();
+  await closed;
+
+  let releaseSettled = false;
+  const releasePromise = lease.release().then(() => { releaseSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(releaseSettled, false, 'lease.release() must wait for the disconnected async handler promise to settle');
+  await access(lockPath);
+  await assert.rejects(acquireProjectWriterLease(root, { adjustRootPermissions: false }));
+
+  finishHandler();
+  await request;
+  await releasePromise;
+  assert.equal(releaseSettled, true);
+  await assert.rejects(access(lockPath), { code: 'ENOENT' });
+
+  const nextLease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  nextLease.releaseSync();
+});
+
+test('invalidating the lock file causes auxiliary-store mutation routes to return HTTP 503 without writing to disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-http-fence-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const { buildSyntheticIdmlBuffer } = await import('../packages/fixtures/src/index.ts');
+  const { openExecutionAuthority } = await import('../src/server/execution-authority-store.ts');
+  const { mkdir, readdir, readFile, unlink, writeFile } = await import('node:fs/promises');
+  const { chmodSync } = await import('node:fs');
+
+  const execAuthorityRoot = path.join(root, 'execution-authority-v1');
+  await mkdir(execAuthorityRoot, { recursive: true, mode: 0o700 });
+  chmodSync(execAuthorityRoot, 0o700);
+  const provisioned = openExecutionAuthority({ dataRoot: execAuthorityRoot, initialize: true });
+  provisioned.close();
+
+  const project = repository.listProjects()[0]!;
+  const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const ingested = await repository.ingestBuffer(project.projectId, 'fence-test.idml', idmlBytes, false);
+  const pairingSecret = 'test-local-pairing-secret-0123456789abcdef';
+
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const probeAddress = probe.address();
+  assert.ok(probeAddress && typeof probeAddress !== 'string');
+  const testPort = probeAddress.port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    pairingSecret,
+    nativeDiscoveryEnabled: true,
+    executionAuthorityRoot: execAuthorityRoot,
+    port: testPort,
+  });
+  const listener = app.listen(testPort, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const baseHeaders = {
+    'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+    Origin: origin,
+    'Content-Type': 'application/json',
+  };
+
+  // Pair local session before invalidating the lock so authenticated routes reach the write boundary.
+  const pairRes = await fetch(`${origin}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: baseHeaders,
+    body: JSON.stringify({ pairingSecret }),
+  });
+  assert.equal(pairRes.status, 200);
+  const sessionCookie = pairRes.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(sessionCookie);
+  const authedHeaders = { ...baseHeaders, Cookie: sessionCookie };
+
+  // Snapshot on-disk files across all auxiliary stores before invalidating the lock.
+  const snapshotTree = async () => {
+    const entries = (await readdir(root, { recursive: true })).sort();
+    const files: Record<string, string> = {};
+    for (const entry of entries) {
+      const fullPath = path.join(root, entry);
+      try {
+        files[entry] = (await readFile(fullPath)).toString('base64');
+      } catch {
+        // directory
+      }
+    }
+    return files;
+  };
+  const beforeDisk = await snapshotTree();
+
+  // Invalidate the writer lock by replacing its inode.
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  await unlink(lockPath);
+  await writeFile(lockPath, 'replacement-lock-inode');
+
+  const mutationRequests: Array<{ name: string; path: string; body: unknown }> = [
+    {
+      name: 'compose-idml',
+      path: '/api/issue-plans/plan-fence/compose-idml',
+      body: { planId: 'plan-fence' },
+    },
+    {
+      name: 'approvals-create',
+      path: '/api/operations/approvals',
+      body: { fileId: ingested.file.fileId, planId: 'plan-fence', expectedVersion: 1, operation: {} },
+    },
+    {
+      name: 'approvals-revoke',
+      path: '/api/operations/approvals/approval-missing/revoke',
+      body: {},
+    },
+    {
+      name: 'operations-admit',
+      path: '/api/operations/admit',
+      body: { projectId: project.projectId, fileId: ingested.file.fileId },
+    },
+    {
+      name: 'render-jobs',
+      path: '/api/render-jobs',
+      body: {
+        projectId: project.projectId,
+        issuePlanId: 'plan-fence',
+        sourceFileId: ingested.file.fileId,
+        idempotencyKey: 'fence-render-1',
+      },
+    },
+    {
+      name: 'artifact-sync',
+      path: `/api/projects/${project.projectId}/files/${ingested.file.fileId}/artifact-sync`,
+      body: {},
+    },
+    {
+      name: 'native-discovery-activation',
+      path: '/api/native-discovery/activation',
+      body: {
+        expectedHostVersion: '21.6.0',
+        expectedUxpVersion: 'uxp-9.3.0-local',
+        confirmZeroDocumentDiscovery: true,
+      },
+    },
+    {
+      name: 'execution-authority-create-run',
+      path: '/api/operations/execution-authority/create-run',
+      body: { scopeRequest: {} },
+    },
+  ];
+
+  for (const req of mutationRequests) {
+    const res = await fetch(`${origin}${req.path}`, {
+      method: 'POST',
+      headers: authedHeaders,
+      body: JSON.stringify(req.body),
+    });
+    assert.equal(res.status, 503, `${req.name} (${req.path}) must fail closed with HTTP 503 after lock invalidation`);
+    const payload = await res.json() as { error: string };
+    assert.equal(payload.error, 'PROJECT_WRITER_AUTHORITY_INVALIDATED', `${req.name} must report PROJECT_WRITER_AUTHORITY_INVALIDATED`);
+  }
+
+  assert.deepEqual(await snapshotTree(), beforeDisk, 'invalidated lock must block every auxiliary store write to disk');
+});
+
+test('mid-request lock invalidation before auxiliary store write returns HTTP 503 without persisting to disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-midreq-fence-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const { buildSyntheticIdmlBuffer } = await import('../packages/fixtures/src/index.ts');
+  const { unlink, writeFile } = await import('node:fs/promises');
+
+  const project = repository.listProjects()[0]!;
+  const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const ingested = await repository.ingestBuffer(project.projectId, 'midreq-fence.idml', idmlBytes, false);
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'));
+  const originalList = artifactStore.list.bind(artifactStore);
+  let putSourceCalls = 0;
+  const originalPutSource = artifactStore.putSource.bind(artifactStore);
+  artifactStore.putSource = async (input) => {
+    putSourceCalls += 1;
+    return originalPutSource(input);
+  };
+  let invalidateOnNextList = false;
+  artifactStore.list = async () => {
+    const items = await originalList();
+    if (invalidateOnNextList) {
+      invalidateOnNextList = false;
+      await unlink(lockPath);
+      await writeFile(lockPath, 'mid-request-replacement');
+    }
+    return items;
+  };
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    artifactStore,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  // Lock is valid when the request enters the route, then invalidated before artifactStore.putSource().
+  invalidateOnNextList = true;
+  const res = await fetch(`${origin}/api/projects/${project.projectId}/files/${ingested.file.fileId}/artifact-sync`, {
+    method: 'POST',
+    headers: {
+      'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+      Origin: origin,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.equal(res.status, 503);
+  assert.equal(((await res.json()) as { error: string }).error, 'PROJECT_WRITER_AUTHORITY_INVALIDATED');
+  assert.equal(putSourceCalls, 0, 'artifactStore.putSource must not be invoked after mid-request lock invalidation');
+});
+
+test('PROJECT_WRITER_OPERATION_ENDED maps to HTTP 503 when headers have not been sent', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-ended-503-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const app = await createAppServer({ dataRoot: root, projectRepository: repository });
+  app.post('/__writer-ended-503', async () => {
+    throw new Error('PROJECT_WRITER_OPERATION_ENDED');
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const res = await fetch(`http://127.0.0.1:${address.port}/__writer-ended-503`, { method: 'POST' });
+  assert.equal(res.status, 503);
+  assert.equal(((await res.json()) as { error: string }).error, 'PROJECT_WRITER_OPERATION_ENDED');
+});
+
+
+test('server binds injected store instances in place and rejects mismatched or released authority', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-injected-store-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const injected = new NativeJobStore(path.join(root, 'injected-jobs-v1'));
+  const app = await createAppServer({ dataRoot: root, projectRepository: repository, jobStore: injected });
+  assert.ok(app);
+  const token = getLeaseWriterFenceToken(lease);
+  lease.releaseSync();
+  await assert.rejects(injected.create({
+    projectId: 'project-1', idempotencyKey: 'request-1', requestDigest: 'a'.repeat(64), mode: 'inspect',
+    documentId: 'document-1', sourceArtifactId: 'source-1', sourceSha256: 'b'.repeat(64), issuePlanId: 'plan-1', issuePlanVersion: 1,
+  }), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+
+  const nextLease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const otherRepository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(nextLease, otherRepository);
+  assert.throws(() => bindNativeJobStoreWriterFence(injected, getLeaseWriterFenceToken(nextLease)), /PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH/);
+  nextLease.releaseSync();
+  assert.equal(token.leaseEpoch > 0, true);
+});
+
+test('all four injected persistence stores bind in place, accept the same authority, and reject stale raw-alias writes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-injected-matrix-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+
+  const jobs = new NativeJobStore(path.join(root, 'injected-jobs-v1'));
+  const artifacts = new LocalArtifactStore(path.join(root, 'injected-artifacts-v1'));
+  const approvals = new LocalApprovalStore(path.join(root, 'injected-approvals-v1.json'));
+  const claims = new ApprovalClaimJournal(path.join(root, 'injected-claims-v1'));
+  const options = { dataRoot: root, projectRepository: repository, jobStore: jobs, artifactStore: artifacts, approvalStore: approvals, claimJournal: claims };
+  const first = await createAppServer(options);
+  const second = await createAppServer(options);
+  assert.notEqual(first, second, 'reusing instances under the same active authority is compatible');
+
+  lease.releaseSync();
+  await assert.rejects(jobs.create({
+    projectId: 'project-1', idempotencyKey: 'request-1', requestDigest: 'a'.repeat(64), mode: 'inspect',
+    documentId: 'document-1', sourceArtifactId: 'source-1', sourceSha256: 'b'.repeat(64), issuePlanId: 'plan-1', issuePlanVersion: 1,
+  }), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(artifacts.putSource({ projectId: 'project-1', bytes: Buffer.from('synthetic') }), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(approvals.create({
+    projectId: 'project-1', documentId: 'document-1', sourceSha256: 'b'.repeat(64), documentFingerprint: 'c'.repeat(64),
+    operationDigest: 'd'.repeat(64), planId: 'plan-1', planVersion: 1, capabilities: ['inspect'],
+  }, 'test-actor', new Date(Date.now() + 60_000).toISOString()), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(claims.reconcileApprovalClaims({ approvalStore: approvals, jobStore: jobs }), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+});
+
+test('each injected store rejects an active foreign lease before initialization', async (t) => {
+  const serverRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-server-root-'));
+  const storeRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-store-root-'));
+  const serverLease = await acquireProjectWriterLease(serverRoot, { adjustRootPermissions: false });
+  const storeLease = await acquireProjectWriterLease(storeRoot, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(serverRoot, 'projects-v1'));
+  bindProjectRepository(serverLease, repository);
+  t.after(async () => {
+    serverLease.releaseSync();
+    storeLease.releaseSync();
+    await rm(serverRoot, { recursive: true, force: true });
+    await rm(storeRoot, { recursive: true, force: true });
+  });
+  const token = getLeaseWriterFenceToken(storeLease);
+  const cases = [
+    ['jobStore', new NativeJobStore(path.join(storeRoot, 'jobs')), bindNativeJobStoreWriterFence],
+    ['artifactStore', new LocalArtifactStore(path.join(storeRoot, 'artifacts')), bindArtifactStoreWriterFence],
+    ['approvalStore', new LocalApprovalStore(path.join(storeRoot, 'approvals.json')), bindApprovalStoreWriterFence],
+    ['claimJournal', new ApprovalClaimJournal(path.join(storeRoot, 'claims')), bindApprovalClaimJournalWriterFence],
+  ] as const;
+  for (const [key, store, bind] of cases) {
+    bind(store as never, token);
+    await assert.rejects(createAppServer({ dataRoot: serverRoot, projectRepository: repository, [key]: store } as never), /PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH/);
+    assert.deepEqual(await readdir(storeRoot), [], `${key} mismatch must be rejected before auxiliary-store initialization`);
+  }
+});
+
+test('failed server construction does not partially bind an earlier injected store', async (t) => {
+  const serverRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-preflight-server-'));
+  const foreignRoot = await mkdtemp(path.join(os.tmpdir(), 'folioweave-writer-preflight-foreign-'));
+  const serverLease = await acquireProjectWriterLease(serverRoot, { adjustRootPermissions: false });
+  const foreignLease = await acquireProjectWriterLease(foreignRoot, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(serverRoot, 'projects-v1'));
+  bindProjectRepository(serverLease, repository);
+  t.after(async () => {
+    serverLease.releaseSync();
+    foreignLease.releaseSync();
+    await rm(serverRoot, { recursive: true, force: true });
+    await rm(foreignRoot, { recursive: true, force: true });
+  });
+  const unboundFirst = new NativeJobStore(path.join(serverRoot, 'jobs'));
+  const foreignArtifactStore = new LocalArtifactStore(path.join(foreignRoot, 'artifacts'));
+  bindArtifactStoreWriterFence(foreignArtifactStore, getLeaseWriterFenceToken(foreignLease));
+  await assert.rejects(createAppServer({
+    dataRoot: serverRoot, projectRepository: repository, jobStore: unboundFirst, artifactStore: foreignArtifactStore,
+  }), /PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH/);
+  // If preflight had already bound this earlier dependency to serverLease, the
+  // supported subsequent binding to the still-active foreign authority would reject.
+  assert.doesNotThrow(() => bindNativeJobStoreWriterFence(unboundFirst, getLeaseWriterFenceToken(foreignLease)));
 });
