@@ -872,6 +872,109 @@ export class ProjectRepository {
     }
   }
 
+  static verifyLegacyWorkspaceDryRun(projectRoot: string, maxManifestBytes = MAX_WORKSPACE_MANIFEST_BYTES): void {
+    const legacyManifestPath = path.join(projectRoot, LEGACY_MANIFEST_FILENAME);
+    const manifestStat = lstatSync(legacyManifestPath);
+    if (
+      !manifestStat.isFile() ||
+      manifestStat.isSymbolicLink() ||
+      manifestStat.nlink !== 1 ||
+      (manifestStat.mode & 0o077) !== 0
+    ) {
+      throw new Error('Unsafe persisted project manifest');
+    }
+    if (manifestStat.size > maxManifestBytes) {
+      throw new Error('Persisted project manifest exceeds the supported size limit');
+    }
+    const manifestFd = openSync(legacyManifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let manifestBytes: string;
+    try {
+      manifestBytes = readFileSync(manifestFd, 'utf8');
+    } finally {
+      closeSync(manifestFd);
+    }
+    const validated = parseAndValidatePersistedWorkspace(manifestBytes);
+    const parsed: PersistedWorkspace = validated.workspace;
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec('PRAGMA foreign_keys = ON;');
+      ProjectRepository.populateDatabaseFromLegacyWorkspace(db, parsed, new Map());
+    } finally {
+      db.close();
+    }
+  }
+
+  private static populateDatabaseFromLegacyWorkspace(
+    db: DatabaseSync,
+    parsed: PersistedWorkspace,
+    artifactIdsByFileId: ReadonlyMap<string, string | null>,
+  ): void {
+    db.exec(WORKSPACE_SCHEMA_SQL);
+    db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(WORKSPACE_SCHEMA_VERSION);
+    const insertProject = db.prepare('INSERT INTO projects(project_id, created_at, record_json) VALUES (?, ?, ?)');
+    for (const project of parsed.projects) {
+      insertProject.run(project.projectId, project.createdAt, JSON.stringify(project));
+    }
+    const insertFile = db.prepare(
+      'INSERT INTO files(file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const file of parsed.files) {
+      insertFile.run(
+        file.fileId,
+        file.projectId,
+        artifactIdsByFileId.get(file.fileId) ?? null,
+        file.sha256,
+        file.sizeBytes,
+        file.kind,
+        JSON.stringify(file),
+      );
+    }
+    const insertReport = db.prepare('INSERT INTO idml_reports(file_id, sha256, report_json) VALUES (?, ?, ?)');
+    for (const [id, report] of parsed.idmlReports) {
+      insertReport.run(id, report.sha256, JSON.stringify(report));
+    }
+    const insertArticle = db.prepare(
+      'INSERT INTO articles(article_id, source_file_id, source_sha256, article_json) VALUES (?, ?, ?, ?)',
+    );
+    for (const [id, article] of parsed.articles) {
+      insertArticle.run(id, article.sourceFileId, article.sourceSha256, JSON.stringify(article));
+    }
+    const insertPlan = db.prepare(
+      'INSERT INTO issue_plans(plan_id, project_id, version, plan_json) VALUES (?, ?, ?, ?)',
+    );
+    for (const [id, plan] of parsed.issuePlans) {
+      insertPlan.run(id, plan.projectId, plan.version, JSON.stringify(plan));
+    }
+    const insertPlanTransition = db.prepare(
+      'INSERT INTO issue_plan_transitions(transition_id, plan_id, project_id, record_json) VALUES (?, ?, ?, ?)',
+    );
+    for (const transition of parsed.issuePlanTransitions ?? []) {
+      insertPlanTransition.run(
+        transition.transitionId,
+        transition.planId,
+        transition.projectId,
+        JSON.stringify(transition),
+      );
+    }
+    const insertProfile = db.prepare('INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)');
+    for (const [id, profile] of parsed.designProfiles) {
+      insertProfile.run(id, JSON.stringify(profile));
+    }
+    const insertComposition = db.prepare(
+      'INSERT INTO issue_compositions(composition_id, project_id, job_id, request_digest, record_json) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (const [id, composition] of parsed.issueCompositions) {
+      insertComposition.run(id, composition.projectId, composition.jobId, composition.requestDigest, JSON.stringify(composition));
+    }
+    const insertDesignDna = db.prepare(
+      'INSERT INTO design_dna_states(project_id, state_json) VALUES (?, ?)',
+    );
+    for (const [id, state] of parsed.designDnaStates ?? []) {
+      insertDesignDna.run(id, JSON.stringify(state));
+    }
+  }
+
   private async migrateLegacyWorkspace(legacyManifestPath: string, dbPath: string): Promise<void> {
     const manifestStat = lstatSync(legacyManifestPath);
     if (
@@ -967,69 +1070,7 @@ export class ProjectRepository {
       tempDb.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA journal_mode = WAL;');
       tempDb.exec('BEGIN IMMEDIATE;');
       try {
-        tempDb.exec(WORKSPACE_SCHEMA_SQL);
-        tempDb.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(WORKSPACE_SCHEMA_VERSION);
-        const insertProject = tempDb.prepare('INSERT INTO projects(project_id, created_at, record_json) VALUES (?, ?, ?)');
-        for (const project of parsed.projects) {
-          insertProject.run(project.projectId, project.createdAt, JSON.stringify(project));
-        }
-        const insertFile = tempDb.prepare(
-          'INSERT INTO files(file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        );
-        for (const file of parsed.files) {
-          insertFile.run(
-            file.fileId,
-            file.projectId,
-            artifactIdsByFileId.get(file.fileId) ?? null,
-            file.sha256,
-            file.sizeBytes,
-            file.kind,
-            JSON.stringify(file),
-          );
-        }
-        const insertReport = tempDb.prepare('INSERT INTO idml_reports(file_id, sha256, report_json) VALUES (?, ?, ?)');
-        for (const [id, report] of parsed.idmlReports) {
-          insertReport.run(id, report.sha256, JSON.stringify(report));
-        }
-        const insertArticle = tempDb.prepare(
-          'INSERT INTO articles(article_id, source_file_id, source_sha256, article_json) VALUES (?, ?, ?, ?)',
-        );
-        for (const [id, article] of parsed.articles) {
-          insertArticle.run(id, article.sourceFileId, article.sourceSha256, JSON.stringify(article));
-        }
-        const insertPlan = tempDb.prepare(
-          'INSERT INTO issue_plans(plan_id, project_id, version, plan_json) VALUES (?, ?, ?, ?)',
-        );
-        for (const [id, plan] of parsed.issuePlans) {
-          insertPlan.run(id, plan.projectId, plan.version, JSON.stringify(plan));
-        }
-        const insertPlanTransition = tempDb.prepare(
-          'INSERT INTO issue_plan_transitions(transition_id, plan_id, project_id, record_json) VALUES (?, ?, ?, ?)',
-        );
-        for (const transition of parsed.issuePlanTransitions ?? []) {
-          insertPlanTransition.run(
-            transition.transitionId,
-            transition.planId,
-            transition.projectId,
-            JSON.stringify(transition),
-          );
-        }
-        const insertProfile = tempDb.prepare('INSERT INTO design_profiles(project_id, profile_json) VALUES (?, ?)');
-        for (const [id, profile] of parsed.designProfiles) {
-          insertProfile.run(id, JSON.stringify(profile));
-        }
-        const insertComposition = tempDb.prepare(
-          'INSERT INTO issue_compositions(composition_id, project_id, job_id, request_digest, record_json) VALUES (?, ?, ?, ?, ?)',
-        );
-        for (const [id, composition] of parsed.issueCompositions) {
-          insertComposition.run(id, composition.projectId, composition.jobId, composition.requestDigest, JSON.stringify(composition));
-        }
-        const insertDesignDna = tempDb.prepare(
-          'INSERT INTO design_dna_states(project_id, state_json) VALUES (?, ?)',
-        );
-        for (const [id, state] of parsed.designDnaStates ?? []) {
-          insertDesignDna.run(id, JSON.stringify(state));
-        }
+        ProjectRepository.populateDatabaseFromLegacyWorkspace(tempDb, parsed, artifactIdsByFileId);
         tempDb.exec('COMMIT;');
       } catch (error) {
         try { tempDb.exec('ROLLBACK;'); } catch { /* ignore */ }

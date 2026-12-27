@@ -494,11 +494,15 @@ async function runReadOnlyRepositoryDryRun(
     return result;
   }
   const { ProjectRepository } = await import('./repository.ts');
-  const dryRunRepository = new ProjectRepository(projectRoot, undefined, { accessMode: 'read-only' });
-  try {
-    await dryRunRepository.ensureInitialized();
-  } finally {
-    dryRunRepository.close();
+  if (!(await pathExists(join(projectRoot, WORKSPACE_DB))) && (await pathExists(join(projectRoot, WORKSPACE)))) {
+    ProjectRepository.verifyLegacyWorkspaceDryRun(projectRoot);
+  } else {
+    const dryRunRepository = new ProjectRepository(projectRoot, undefined, { accessMode: 'read-only' });
+    try {
+      await dryRunRepository.ensureInitialized();
+    } finally {
+      dryRunRepository.close();
+    }
   }
   const result: RepositoryDryRunResult = { executed: true, totalBlobBytes, maxBlobBytes };
   options.onRepositoryDryRun?.(result);
@@ -971,29 +975,33 @@ export async function verifyProjectStore(
     }
   }
 
-  const { workspace, projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
+  const { projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
   const blobsDir = join(root, SOURCES);
   let sourceBytesDirectoryAvailable = true;
-  if (workspace.files.length === 0) {
-    if (options.dryRunRepositoryLoad) {
-      try {
-        await requirePrivateDirectory(blobsDir, 'project source bytes directory');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        sourceBytesDirectoryAvailable = false;
-      }
-    } else {
-      await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
-    }
-  } else {
+  try {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    sourceBytesDirectoryAvailable = false;
   }
 
   const projectBlobs = sourceBytesDirectoryAvailable ? await readdir(blobsDir) : [];
   const { presentBlobFiles, missingRequiredFileIds, untrackedEntries } = classifySourceBlobEntries(filesById, projectBlobs);
   if (missingRequiredFileIds.length > 0 || untrackedEntries.length > 0) {
     throw new Error('Project backup is incomplete or contains untracked source bytes');
+  }
+
+  const presentFileIds = new Set(presentBlobFiles.map((file) => file.fileId));
+  if (options.verifiedDigests !== undefined) {
+    for (const file of filesById.values()) {
+      if (!presentFileIds.has(file.fileId)) {
+        const digestKey = `${digestPrefix}${SOURCES}/${projectSourceBlobFileName(file.fileId)}`;
+        if (options.verifiedDigests.has(digestKey)) {
+          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+        }
+      }
+    }
   }
 
   let verifiedBlobTotalBytes = 0;
