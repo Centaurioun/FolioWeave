@@ -5,13 +5,11 @@ import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
-import { resolveIssueCompositionStyleMapping } from './packages/contracts/src/index.ts';
 import {
   AdobeInDesignUxpRendererAdapter,
   DryRunStructuralRendererAdapter,
 } from './packages/renderer-contracts/src/index.ts';
 import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/src/index.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/index.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
@@ -39,6 +37,7 @@ import {
   LOCAL_API_TOKEN_HEADER_LOWER,
 } from './src/server/local-api-token.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import { validateAndResolveCompiledArticle } from './src/server/compiled-manuscript-composition.ts';
 import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
@@ -248,7 +247,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     },
     artifacts: artifactStore,
     jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles }) => {
+    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
         if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
         const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
@@ -260,25 +259,20 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           producerBinding: result.producerBinding,
         };
       }
-      const replacements = articles.map(({ article }, index) => {
-        const requested = request.articles[index];
-        const ledger = buildDocxFidelityLedger(article);
-        if (ledger.entries.length !== requested.blocks.length || ledger.entries.some((entry, entryIndex) =>
-          entry.classification !== 'preserved-text' || entry.sourceBlockId !== requested.blocks[entryIndex]?.sourceBlockId ||
-          entry.orderIndex !== requested.blocks[entryIndex]?.orderIndex || entry.role !== requested.blocks[entryIndex]?.role)) {
-          throw new Error(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-        }
-        const paragraphs = ledger.entries.map((entry, entryIndex) => {
-          const segment = article.segments[entryIndex];
-          const mapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, {
-            role: entry.role,
-            styleName: segment?.styleName ?? null,
-          });
-          if (!mapping?.paragraphStyleId) throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${entry.role}`);
-          return { text: entry.text, paragraphStyleId: mapping.paragraphStyleId, characterStyleId: mapping.characterStyleId };
-        });
-        return { storyId: requested.targetStoryId, paragraphs };
-      });
+      const resolvedCompiled = compiledArticles ?? await Promise.all(
+        articles.map(({ article, sourceDocxBytes }, index) =>
+          validateAndResolveCompiledArticle({
+            article,
+            sourceDocxBytes,
+            requested: request.articles[index]!,
+            capabilities: request.capabilities,
+          }),
+        ),
+      );
+      const replacements = resolvedCompiled.map((item) => ({
+        storyId: item.targetStoryId,
+        paragraphs: item.paragraphs,
+      }));
       const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
       const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {

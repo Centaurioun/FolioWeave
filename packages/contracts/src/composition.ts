@@ -1,17 +1,44 @@
 import { z } from 'zod';
 import { CompositionProfileRefSchema, SCHEMA_VERSION } from './common.ts';
-import { IssueCompositionArticleSchema, IssueCompositionBlockSchema } from './browser.ts';
+import { CompositionCapabilityFlagsSchema, IssueCompositionArticleSchema, IssueCompositionBlockSchema } from './browser.ts';
 
 export {
   IssueCompositionRoleStyleMappingSchema,
   resolveIssueCompositionStyleMapping,
   IssueCompositionBlockSchema,
+  CompositionCapabilityFlagsSchema,
+  type CompositionCapabilityFlags,
+  DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+  CompositionEmphasisStyleMappingsSchema,
+  type CompositionEmphasisStyleMappings,
+  CompiledManuscriptRunFormattingSchema,
+  type CompiledManuscriptRunFormatting,
+  CompiledManuscriptRunSchema,
+  type CompiledManuscriptRun,
+  CompiledManuscriptBlockSchema,
+  type CompiledManuscriptBlock,
+  CompiledManuscriptIrMetadataSchema,
+  type CompiledManuscriptIrMetadata,
+  CompiledManuscriptCompositionContractSchema,
+  type CompiledManuscriptCompositionContract,
   IssueCompositionArticleSchema,
   IssueCompositionRequestSchema,
   type IssueCompositionRequest,
   canonicalizeIssueCompositionProposal,
   digestIssueCompositionProposal,
+  digestDocxLossAccountingReport,
 } from './browser.ts';
+
+export const CompositionJobMetadataSchema = z.object({
+  compiledIrSchemaVersion: z.literal(SCHEMA_VERSION),
+  capabilities: CompositionCapabilityFlagsSchema,
+  articleLossReportDigests: z.array(z.object({
+    articleId: z.string().min(1),
+    lossReportDigest: z.string().regex(/^[0-9a-f]{64}$/i),
+    irRepresentationSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  }).strict()).min(1),
+}).strict();
+export type CompositionJobMetadata = z.infer<typeof CompositionJobMetadataSchema>;
 
 // ---------------------------------------------------------------------------
 // 5. EDITABLE ISSUE COMPOSITION CONTRACTS
@@ -86,6 +113,7 @@ export const IssueCompositionRecordV2Schema = z.object({
   requestDigest: z.string().regex(/^[0-9a-f]{64}$/i),
   producer: z.enum(['existing-story-v1', 'overflow-safe-v1']).optional(),
   producerBinding: CompositionProducerBindingSchema.optional(),
+  compositionMetadata: CompositionJobMetadataSchema.optional(),
   lifecycleStatus: IssueCompositionLifecycleSchema,
   derivativeArtifactId: z.string().min(1).optional(),
   derivativeSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),

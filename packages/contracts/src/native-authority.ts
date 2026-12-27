@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SCHEMA_VERSION } from './common.ts';
+import { CompositionJobMetadataSchema } from './composition.ts';
 import { IdmlStoryRecordSchema } from './idml.ts';
 import { VersionedIssuePlanSchema } from './issue-plan.ts';
 
@@ -475,6 +476,7 @@ export const NativeJobRecordSchema = z.object({
   issuePlanVersion: z.number().int().positive(),
   operationDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   approvalId: z.string().min(1).max(128).optional(),
+  compositionMetadata: z.lazy(() => CompositionJobMetadataSchema).optional(),
   idmlInddLineage: IdmlInddLineageRecordSchema.optional(),
   hostChannelSession: NativeHostChannelSessionSchema.optional(),
   workerSession: z.object({

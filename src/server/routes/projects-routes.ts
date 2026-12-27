@@ -15,6 +15,7 @@ import type {
 } from '../../../packages/renderer-contracts/src/index.ts';
 import type { ApprovalClaimJournal } from '../approval-claim-journal.ts';
 import type { LocalArtifactStore } from '../artifact-store.ts';
+import { compileArticleForComposition } from '../compiled-manuscript-composition.ts';
 import type { LocalPairing } from '../local-pairing.ts';
 import type { NativeJobStore } from '../native-job-store.ts';
 import { type ProjectRepository, sanitizeFilename } from '../repository.ts';
@@ -478,6 +479,29 @@ export function registerProjectRoutes(
       return res.send(bytes);
     } catch {
       return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    }
+  });
+
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
+      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(req.params.articleId);
+      if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
+      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const compiled = await compileArticleForComposition({
+        article,
+        sourceDocxBytes: Buffer.from(sourceDocxBytes),
+      });
+      return res.json({
+        contract: compiled.contract,
+        lossReport: compiled.lossReport,
+        lossReportDigest: compiled.lossReportDigest,
+      });
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
     }
   });
 }
