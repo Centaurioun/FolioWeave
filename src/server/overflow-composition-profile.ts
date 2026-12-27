@@ -22,8 +22,8 @@ import {
   resolveIssueCompositionStyleMapping,
   type CompositionProfileRef,
   type IssueCompositionRequest,
+  type StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
-import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
 import {
   CompositionRefusalError,
   hasCompiledBlockContent,
@@ -31,6 +31,20 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
+export {
+  composeOverflowSafeDnaV3,
+  isOverflowSafeDnaV3ProfileRef,
+  listCompositionProfiles,
+  OVERFLOW_SAFE_DNA_V3_PROFILE_ID,
+  OVERFLOW_SAFE_DNA_V3_PROFILE_VERSION,
+  resolvePublicationCompositionProfile,
+  type CompositionProfileCatalogEntry,
+  type CompositionProfileProvenanceSource,
+  type ResolvedPublicationCompositionProfile,
+  type ResolvedPublicationCompositionProfileContent,
+  type ResolvePublicationCompositionProfileInput,
+  type VerifiedSourceIdmlFileInfo,
+} from './design-dna-composition-resolver.ts';
 
 export { CompositionRefusalError };
 

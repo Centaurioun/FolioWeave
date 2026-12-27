@@ -12,6 +12,8 @@ import type {
   CompositionProducerBinding,
   IssueCompositionRecord,
   IssueCompositionRequest,
+  IssuePlanArticleItem,
+  IssueSectionConstraint,
   NativeArtifactMetadata,
   NativeJobRecord,
   NativeJobState,
@@ -26,7 +28,11 @@ import {
   validateAndResolveCompiledArticle,
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
-import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
+import {
+  isOverflowSafeDnaV3ProfileRef,
+  resolveOverflowSafeProfile,
+  type ResolvedPublicationCompositionProfile,
+} from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
 
@@ -94,11 +100,17 @@ export interface IssueCompositionServiceDependencies {
   repository: IssueCompositionRepositoryPort;
   artifacts: IssueCompositionArtifactStorePort;
   jobs: IssueCompositionJobStorePort;
+  resolveCompositionProfile?: (input: {
+    projectId: string;
+    plan: VersionedIssuePlan;
+    sourceIdmlFileId: string;
+  }) => ResolvedPublicationCompositionProfile;
   compose(input: {
     request: IssueCompositionRequest;
     sourceIdmlBytes: Buffer;
     articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>;
     compiledArticles?: ValidatedCompiledArticle[];
+    resolvedProfile?: ResolvedPublicationCompositionProfile;
   }): Promise<IssueCompositionOutput> | IssueCompositionOutput;
   fault?: (point: string) => void | Promise<void>;
   now?: () => Date;
@@ -111,6 +123,24 @@ function sha256(bytes: Buffer | string): string {
 function requestDigest(request: IssueCompositionRequest): string {
   const { proposalDigest: _proposalDigest, ...proposal } = request;
   return sha256(canonicalizeIssueCompositionProposal(proposal));
+}
+
+/** DNA v3 does not yet serialize or verify issue-plan placement constraints. */
+export function assertDnaV3PlacementConstraintsSupported(
+  plan: Pick<VersionedIssuePlan, 'articles' | 'sectionConstraints'>,
+  selectedArticleIds: readonly string[]
+): void {
+  const selected = new Set(selectedArticleIds);
+  const selectedPlanArticles: IssuePlanArticleItem[] = plan.articles.filter((article) => selected.has(article.articleId));
+  if (selectedPlanArticles.some((article) => article.locked)) {
+    throw new CompositionRefusalError('OVERFLOW_PROFILE_LOCKED_ARTICLE_UNSUPPORTED');
+  }
+  const selectedSectionIds = new Set(selectedPlanArticles.flatMap((article) => article.sectionId ? [article.sectionId] : []));
+  const selectedSectionConstraint: IssueSectionConstraint | undefined =
+    plan.sectionConstraints?.find((constraint) => selectedSectionIds.has(constraint.sectionId));
+  if (selectedSectionConstraint) {
+    throw new CompositionRefusalError('OVERFLOW_PROFILE_SECTION_CONSTRAINT_UNSUPPORTED');
+  }
 }
 
 /** Cross-store coordinator. NativeJobStore owns key/digest idempotency; repo records are commit evidence. */
@@ -230,6 +260,7 @@ export class IssueCompositionService {
         sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
         articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
         compiledArticles: validated.compiledArticles,
+        ...(validated.resolvedProfile ? { resolvedProfile: validated.resolvedProfile } : {}),
       });
       if (request.producer === 'overflow-safe-v1') {
         if (!output.producerBinding) throw new CompositionRefusalError('OVERFLOW_PRODUCER_BINDING_MISSING');
@@ -390,7 +421,11 @@ export class IssueCompositionService {
   private async validate(
     request: IssueCompositionRequest,
     context: ResolvedIssueComposition,
-  ): Promise<{ compiledArticles: ValidatedCompiledArticle[]; compositionMetadata: CompositionJobMetadata }> {
+  ): Promise<{
+    compiledArticles: ValidatedCompiledArticle[];
+    compositionMetadata: CompositionJobMetadata;
+    resolvedProfile?: ResolvedPublicationCompositionProfile;
+  }> {
     const { project, sourceIdml, sourceIdmlBytes, articles, plan } = context;
     if (project.projectId !== request.projectId || project.isSampleData ||
         sourceIdml.projectId !== project.projectId || sourceIdml.fileId !== request.idmlSourceFileId ||
@@ -400,15 +435,42 @@ export class IssueCompositionService {
         sourceIdml.status !== 'parsed' || sourceIdmlBytes.byteLength !== sourceIdml.sizeBytes || sha256(sourceIdmlBytes) !== sourceIdml.sha256) {
       throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
     }
+    let isDnaV3 = false;
+    let resolvedProfile: ResolvedPublicationCompositionProfile | undefined;
     if (request.producer === 'overflow-safe-v1') {
-      if (request.mode !== 'single' || request.articles.length !== 1 || !request.profileRef ||
-          JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
+      if (!request.profileRef || JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
         throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
       }
-      try {
-        resolveOverflowSafeProfile(request.profileRef);
-      } catch (error) {
-        throw new Error(`COMPOSITION_PROFILE_PREFLIGHT_INVALID:${(error as CompositionRefusalError).refusalCode ?? 'UNKNOWN'}`);
+      if (isOverflowSafeDnaV3ProfileRef(request.profileRef)) {
+        isDnaV3 = true;
+        if (request.mode === 'single' && request.articles.length !== 1) {
+          throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
+        }
+        if (request.articles.length === 0) {
+          throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:OVERFLOW_ARTICLE_SET_MISMATCH');
+        }
+        const resolver = this.dependencies.resolveCompositionProfile;
+        if (!resolver) {
+          throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:COMPOSITION_PROFILE_RESOLVER_UNAVAILABLE');
+        }
+        resolvedProfile = resolver({
+          projectId: project.projectId,
+          plan,
+          sourceIdmlFileId: sourceIdml.fileId,
+        });
+        if (JSON.stringify(resolvedProfile.profileRef) !== JSON.stringify(request.profileRef)) {
+          throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+        }
+        assertDnaV3PlacementConstraintsSupported(plan, request.articles.map((article) => article.articleId));
+      } else {
+        if (request.mode !== 'single' || request.articles.length !== 1) {
+          throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
+        }
+        try {
+          resolveOverflowSafeProfile(request.profileRef);
+        } catch (error) {
+          throw new Error(`COMPOSITION_PROFILE_PREFLIGHT_INVALID:${(error as CompositionRefusalError).refusalCode ?? 'UNKNOWN'}`);
+        }
       }
     }
     const byId = new Map(articles.map((item) => [item.article.articleId, item]));
@@ -436,6 +498,7 @@ export class IssueCompositionService {
         sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),
         requested,
         capabilities: request.capabilities,
+        allowStructuredTablesAndEndnotes: isDnaV3,
       });
       compiledArticles.push(compiled);
     }
@@ -449,7 +512,7 @@ export class IssueCompositionService {
         irRepresentationSha256: item.compilation.ir.fingerprints.representationSha256,
       })),
     };
-    return { compiledArticles, compositionMetadata };
+    return { compiledArticles, compositionMetadata, ...(resolvedProfile ? { resolvedProfile } : {}) };
   }
 
   private async ensureSourceArtifact(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<NativeArtifactMetadata> {

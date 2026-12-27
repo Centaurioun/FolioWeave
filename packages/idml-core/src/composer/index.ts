@@ -10,6 +10,21 @@ import {
   inspectIdmlArchiveSession,
   type ValidatedArchiveSession,
 } from '../index.ts';
+import {
+  buildTableParagraphStyleRangeNode,
+  normalizeComposedParagraphs,
+  type ComposeIdmlEndnote,
+  type ComposeIdmlTable,
+  type ComposeIdmlTableCell,
+  type ComposeIdmlTableRow,
+} from './story-xml-structured.ts';
+
+export type {
+  ComposeIdmlEndnote,
+  ComposeIdmlTable,
+  ComposeIdmlTableCell,
+  ComposeIdmlTableRow,
+};
 
 /** Supported offline operation: replace all text in one simple active Story with plain text. */
 export interface ComposeIdmlCharacterRun {
@@ -23,6 +38,10 @@ export interface ComposeIdmlParagraph {
   characterStyleId?: string;
   /** Optional ordered, plain-text character-style runs; inline objects remain unsupported. */
   characterRuns?: ComposeIdmlCharacterRun[];
+  /** Optional compiled DOCX table structure emitted as valid IDML <Table> XML. */
+  table?: ComposeIdmlTable;
+  /** Optional compiled DOCX endnote metadata emitted as valid IDML Story XML. */
+  endnote?: ComposeIdmlEndnote;
 }
 
 export interface ComposeIdmlStoryRequest {
@@ -391,41 +410,7 @@ function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string):
  * while strictly failing closed on DOCTYPE/ENTITY or unsupported rich markup.
  */
 function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'paragraphs' | 'paragraphStyleId' | 'characterStyleId'>): ComposeIdmlParagraph[] {
-  if (request.text !== undefined && request.paragraphs !== undefined) throw new Error('Provide either text or paragraphs, not both.');
-  if (request.text === undefined && request.paragraphs === undefined) throw new Error('Missing required Story composition input.');
-  const inputParagraphs = request.paragraphs ?? [request.text!];
-  if (!Array.isArray(inputParagraphs) || inputParagraphs.length === 0) throw new Error('Paragraphs must be a non-empty ordered array.');
-  const paragraphs = inputParagraphs.map((item): ComposeIdmlParagraph => {
-    if (typeof item === 'string') {
-      if (!request.paragraphStyleId) throw new Error('paragraphStyleId is required when paragraphs are strings.');
-      return { text: item, paragraphStyleId: request.paragraphStyleId, characterStyleId: request.characterStyleId };
-    }
-    if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) throw new Error('Mapped paragraphs require text and paragraphStyleId.');
-    if ('runs' in item && (item as { runs?: unknown }).runs !== undefined) {
-      throw new Error('Partial multi-run formatting is not supported by the offline Story composer.');
-    }
-    const characterRuns = item.characterRuns?.map((run) => ({
-      text: run.text,
-      ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
-    }));
-    if (characterRuns && (
-      characterRuns.length === 0 || characterRuns.some((run) =>
-        typeof run.text !== 'string' ||
-        (run.characterStyleId !== undefined && (typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0))
-      ) ||
-      characterRuns.map((run) => run.text).join('') !== item.text
-    )) {
-      throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
-    }
-    return {
-      text: item.text,
-      paragraphStyleId: item.paragraphStyleId,
-      characterStyleId: item.characterStyleId ?? request.characterStyleId,
-      ...(characterRuns ? { characterRuns } : {}),
-    };
-  });
-  if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) throw new Error('Text contains XML-invalid control characters.');
-  return paragraphs;
+  return normalizeComposedParagraphs(request);
 }
 
 function locateSingleStoryNode(ast: OrderedXmlNode[]): { storyNode: OrderedXmlNode; storyTagName: string } {
@@ -520,6 +505,20 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
   }
 
   const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph, index) => {
+    const pStyleAttr = normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId);
+    if (paragraph.table && paragraph.table.rows.length > 0) {
+      return buildTableParagraphStyleRangeNode({
+        table: paragraph.table,
+        index,
+        totalParagraphs: paragraphs.length,
+        pStyleAttr,
+        characterStyleId: paragraph.characterStyleId,
+        normalizeStyleIdForXmlAttribute,
+        escapeXml,
+        toIdmlText,
+      });
+    }
+
     const runs = paragraph.characterRuns?.length
       ? paragraph.characterRuns
       : [{ text: paragraph.text, characterStyleId: paragraph.characterStyleId }];
@@ -540,7 +539,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     return {
       ParagraphStyleRange: charNodes,
       ':@': {
-        '@_AppliedParagraphStyle': normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId),
+        '@_AppliedParagraphStyle': pStyleAttr,
       },
     };
   });

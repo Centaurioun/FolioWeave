@@ -11,6 +11,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import {
   CompositionProfileRefSchema,
+  type CompositionProfileRef,
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
   APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
@@ -67,7 +68,8 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
-import { CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import { CompositionRefusalError, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import { createServerCompositionProfileRuntime } from './src/server/composition-profile-routes.ts';
 import { LocalApprovalStore, ApprovalScope, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -460,67 +462,16 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     await nativeDiscovery.load();
     assertProjectRepositoryWritable(repository);
   }
-  const issueCompositionService = new IssueCompositionService({
-    repository: {
-      resolve: (request) => {
-        const project = repository.getProject(request.projectId);
-        const rawSourceIdml = repository.getFile(request.idmlSourceFileId);
-        const sourceIdml = rawSourceIdml?.projectId === request.projectId ? rawSourceIdml : undefined;
-        const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
-        const plan = repository.getIssuePlan(request.planId);
-        if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
-        const articles = request.articles.map((item) => {
-          const rawSourceDocx = repository.getFile(item.docxFileId);
-          const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
-          const article = repository.getArticle(item.articleId);
-          const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
-          return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
-        });
-        const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
-        if (resolvedArticles.length !== articles.length) return undefined;
-        return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
-      },
-      findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
-      findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
-      saveIssueComposition: (record) => repository.saveIssueComposition(record),
-    },
-    artifacts: artifactStore,
-    jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
-      if (request.producer === 'overflow-safe-v1') {
-        if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-        const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
-          article: articles[0]!.article, sourceDocxBytes: articles[0]!.sourceDocxBytes });
-        return {
-          bytes: result.buffer, warnings: result.warnings, overset: 'not-measured',
-          nativeLayoutVerified: false, classification: 'structurally-composed',
-          structuralValidationReport: result.structuralValidationReport,
-          producerBinding: result.producerBinding,
-        };
-      }
-      const resolvedCompiled = compiledArticles ?? await Promise.all(
-        articles.map(({ article, sourceDocxBytes }, index) =>
-          validateAndResolveCompiledArticle({
-            article,
-            sourceDocxBytes,
-            requested: request.articles[index]!,
-            capabilities: request.capabilities,
-          }),
-        ),
-      );
-      const replacements = resolvedCompiled.map((item) => ({
-        storyId: item.targetStoryId,
-        paragraphs: item.paragraphs,
-      }));
-      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
-      return {
-        bytes: result.buffer, warnings: result.warnings, overset: result.overset,
-        nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
-        structuralValidationReport: qc,
-      };
-    },
-    now: options.now ? () => new Date(options.now!()) : undefined,
+  const {
+    validatePlanCompositionProfileRef,
+    registerCompositionProfileRoutes,
+    createIssueCompositionService,
+  } = createServerCompositionProfileRuntime(repository);
+
+  const issueCompositionService = createIssueCompositionService({
+    artifactStore,
+    jobStore,
+    now: options.now,
   });
 
   if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
@@ -666,6 +617,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
       ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
       ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
+      ['GET', /^\/api\/composition-profiles$/], ['GET', /^\/api\/projects\/[^/]+\/composition-profiles\/resolved$/],
       ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
       ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
       ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
@@ -1619,6 +1571,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
+  registerCompositionProfileRoutes(app);
+
   app.post('/api/issue-plans/:id/compose-idml', wrapWriterRoute(async (req, res) => {
     try {
       const parsed = IssueCompositionRequestSchema.safeParse(req.body);
@@ -1678,8 +1632,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
       const payload = parsed.data;
       if (payload.compositionProfileRef) {
-        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
-        catch (error) {
+        try {
+          const sourceIdmlFileId = payload.articles?.find(
+            (article) => article.bindingStatus === 'confirmed' && article.targetIssueFileId,
+          )?.targetIssueFileId;
+          validatePlanCompositionProfileRef(payload.projectId, payload.compositionProfileRef, {
+            sourceIdmlFileId: sourceIdmlFileId ?? undefined,
+            targetPageBudget: payload.targetPageBudget,
+          });
+        } catch (error) {
           return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
         }
       }
@@ -1775,8 +1736,17 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_PATCH', details: parsed.error.issues });
       const payload = parsed.data;
       if (payload.compositionProfileRef) {
-        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
-        catch (error) {
+        try {
+          const mergedArticles = payload.articles ?? existing.articles;
+          const sourceIdmlFileId = mergedArticles.find(
+            (article) => article.bindingStatus === 'confirmed' && article.targetIssueFileId,
+          )?.targetIssueFileId;
+          validatePlanCompositionProfileRef(existing.projectId, payload.compositionProfileRef, {
+            planId: existing.planId,
+            sourceIdmlFileId: sourceIdmlFileId ?? undefined,
+            targetPageBudget: payload.targetPageBudget ?? existing.targetPageBudget,
+          });
+        } catch (error) {
           return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
         }
       }

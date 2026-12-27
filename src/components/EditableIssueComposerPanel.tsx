@@ -12,7 +12,14 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
+import {
+  api,
+  type CompiledManuscriptResponse,
+} from '../lib/api.ts';
+import {
+  ComposerProfileSelectorCard,
+  useComposerProfileState,
+} from './ComposerProfileSelectorCard.tsx';
 import {
   type CompiledManuscriptCompositionContract,
   type ContentSegment,
@@ -68,6 +75,10 @@ export interface EditableIssueComposerPanelProps {
   confirmed: boolean;
   onConfirmationChange: (confirmed: boolean) => void;
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
+  onPlanUpdated?: (plan: VersionedIssuePlan) => void;
+  preferredProfileId?: string | null;
+  handoffArticleId?: string | null;
+  handoffNonce?: number;
   status?: 'idle' | 'loading' | 'refused' | 'success' | 'error';
   statusMessage?: string;
   structuralDownloadUrl?: string | null;
@@ -105,6 +116,10 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     confirmed,
     onConfirmationChange,
     onCompose,
+    onPlanUpdated,
+    preferredProfileId,
+    handoffArticleId,
+    handoffNonce = 0,
     status = 'idle',
     statusMessage,
     structuralDownloadUrl,
@@ -153,6 +168,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const [mode, setMode] = useState<'single' | 'issue'>('issue');
+  const profileState = useComposerProfileState({ projectId, plan, sourceIdmlFileId, onPlanUpdated });
+  const { selectedProfileId, setSelectedProfileId, isOverflowDnaV3, isOverflowV1, activeProfileRef } = profileState;
   const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
     getInitialSelectedArticleIds(articles, plan)
   );
@@ -327,23 +344,44 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     return map;
   }, [selectedArticles]);
 
+  // Apply StoryFlowReviewPanel handoff when triggered by editor.
+  useEffect(() => {
+    if (!handoffNonce) return;
+    if (preferredProfileId) {
+      setSelectedProfileId(preferredProfileId);
+    }
+    if (handoffArticleId && plannedNonSampleArticles.some((article) => article.articleId === handoffArticleId)) {
+      setSelectedArticleIds((previous) =>
+        previous.includes(handoffArticleId) ? previous : [handoffArticleId, ...previous]
+      );
+      setViewArticleId(handoffArticleId);
+    }
+  }, [handoffNonce, preferredProfileId, handoffArticleId, plannedNonSampleArticles, setSelectedProfileId]);
+
+  useEffect(() => {
+    if (isOverflowV1 && mode !== 'single') {
+      setMode('single');
+      setSelectedArticleIds((ids) => ids.slice(0, 1));
+    }
+  }, [isOverflowV1, mode]);
+
   const roleSummariesByArticleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeArticleRoles>>();
     for (const article of selectedArticles) {
       const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleRoles(blocks));
+      map.set(article.articleId, summarizeArticleRoles(blocks, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 }));
     }
     return map;
-  }, [selectedArticles, sortedBlocksByArticleId]);
+  }, [selectedArticles, sortedBlocksByArticleId, isOverflowDnaV3]);
 
   const styleGroupsByArticleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeArticleStyleGroups>>();
     for (const article of selectedArticles) {
       const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleStyleGroups(blocks));
+      map.set(article.articleId, summarizeArticleStyleGroups(blocks, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 }));
     }
     return map;
-  }, [selectedArticles, sortedBlocksByArticleId]);
+  }, [selectedArticles, sortedBlocksByArticleId, isOverflowDnaV3]);
 
   const currentBlocks = useMemo(
     () => (currentArticle ? sortedBlocksByArticleId.get(currentArticle.articleId) ?? [] : []),
@@ -366,8 +404,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const filteredCurrentBlocks = useMemo(
-    () => filterArticleBlocks(currentBlocks, { searchQuery: blockSearch, roleFilter, blockedOnly }),
-    [currentBlocks, blockSearch, roleFilter, blockedOnly]
+    () =>
+      filterArticleBlocks(currentBlocks, {
+        searchQuery: blockSearch,
+        roleFilter,
+        blockedOnly,
+        allowStructuredTablesAndEndnotes: isOverflowDnaV3,
+      }),
+    [currentBlocks, blockSearch, roleFilter, blockedOnly, isOverflowDnaV3]
   );
 
   const visibleCurrentBlocks = useMemo(
@@ -464,6 +508,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         issueEmphasisPalette,
         articleMappings,
         activeEditableStoryIds,
+        allowStructuredTablesAndEndnotes: isOverflowDnaV3,
       }).map((item) => {
         const cacheKey = `${projectId}:${item.article.articleId}:${item.article.sourceSha256}`;
         const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
@@ -521,6 +566,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     () =>
       buildProposalInputsKey({
         mode,
+        selectedProfileId,
+        activeProfileSha: activeProfileRef?.profileContentSha256 ?? null,
         selectedArticleIds,
         sourceIdmlFileId,
         sourceHash: sourceIdml?.sha256,
@@ -541,6 +588,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       }),
     [
       mode,
+      selectedProfileId,
+      activeProfileRef?.profileContentSha256,
       selectedArticleIds,
       sourceIdmlFileId,
       sourceIdml?.sha256,
@@ -744,16 +793,18 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         }
         lossReportDigestsByArticleId.set(article.articleId, compiledEntry.lossReportDigest);
       }
+      const signingPlan = await profileState.ensurePlanBoundForSigning();
       const created = await createSignedIssueCompositionRequest({
         projectId,
         sourceIdml,
-        plan,
+        plan: signingPlan,
         mode,
         articleReadiness,
         articleMappings,
         issueEmphasisPalette,
         compiledContractsByArticleId,
         lossReportDigestsByArticleId,
+        ...profileState.requestProfileOptions,
       });
       if (!mountedRef.current) return;
       setConfirmedProposal(created.request);
@@ -859,6 +910,12 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               Kaynak SHA-256: <code className="font-mono-tabular">{sourceIdml?.sha256 ?? 'kaynak seçilmedi'}</code>
             </p>
           </div>
+
+          <ComposerProfileSelectorCard
+            inputClass={inputClass}
+            profileState={profileState}
+            disabled={busy || disabled}
+          />
 
           <fieldset className="space-y-2" disabled={busy || disabled}>
             <legend className="mb-1.5 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
@@ -1034,7 +1091,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                 aria-label={`${currentArticle.title} filtrelenmiş kaynak blokları`}
               >
                 {visibleCurrentBlocks.map((block) => {
-                  const blocked = blockIsBlocked(block);
+                  const blocked = blockIsBlocked(block, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 });
                   return (
                     <article
                       key={block.sourceBlockId}
@@ -1635,7 +1692,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             const styleText = blockStyle.characterStyleId
                               ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
                               : paragraphStyle?.name ?? 'atanmadı';
-                            const blocked = blockIsBlocked(block);
+                            const blocked = blockIsBlocked(block, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 });
                             return (
                               <li
                                 key={block.sourceBlockId}

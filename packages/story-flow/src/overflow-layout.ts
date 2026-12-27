@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  estimateStructuredBlockLinesWithWrapper,
+  paragraphSpacingLines,
+  validateExistingLinks,
+} from './overflow-structured-blocks.ts';
 
 /**
  * Pure, browser-safe (zero node:* imports) layout-aware capacity estimation,
@@ -41,6 +46,7 @@ export const EditorialFlowBlockRoleSchema = z.enum([
   'pullQuote',
   'caption',
   'footnote',
+  'endnote',
   'table',
   'unsupported',
 ]);
@@ -56,6 +62,19 @@ export const EditorialFlowBlockSchema = z.object({
   headingLevel: z.number().int().min(1).nullable(),
   keepWithNext: z.boolean().optional(),
   pageBreakBefore: z.boolean().optional(),
+  tableMetrics: z
+    .object({
+      rowCount: z.number().int().min(1),
+      columnCount: z.number().int().min(1),
+      cellTexts: z.array(z.array(z.string())).optional(),
+    })
+    .optional(),
+  endnoteMetrics: z
+    .object({
+      endnoteId: z.string().min(1).optional(),
+      referencedCount: z.number().int().min(0).optional(),
+    })
+    .optional(),
 });
 
 export type EditorialFlowBlock = z.infer<typeof EditorialFlowBlockSchema>;
@@ -297,6 +316,8 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
+  /** Optional prefix for generated continuation IDs (default `'cont'`). */
+  readonly generatedIdPrefix?: string;
 }
 
 export const DEFAULT_TURKISH_TYPOGRAPHY_LOCK: TypographyLockSpec = Object.freeze({
@@ -328,7 +349,7 @@ const KEEP_WITH_NEXT_DEFAULT_ROLES = new Set<EditorialFlowBlockRole>([
   'byline',
 ]);
 
-const UNSUPPORTED_ROLES = new Set<EditorialFlowBlockRole>(['table', 'unsupported']);
+const UNSUPPORTED_ROLES = new Set<EditorialFlowBlockRole>(['unsupported']);
 
 const COMBINING_MARK_RE = /^\p{M}$/u;
 
@@ -789,10 +810,16 @@ export function wrapTextPreservingExactCharacters(
   return output;
 }
 
-function paragraphSpacingLines(typography: TypographyLockSpec): number {
-  const totalSpacingPt = typography.paragraphSpaceBeforePt + typography.paragraphSpaceAfterPt;
-  if (totalSpacingPt <= 0) return 0;
-  return Math.ceil(totalSpacingPt / typography.leadingPt);
+/**
+ * Compute deterministic bounded line budgets for editorial blocks including
+ * compiled DOCX tables and endnotes while preserving exact wrapped characters.
+ */
+export function estimateStructuredBlockLines(
+  block: EditorialFlowBlock,
+  charsPerLine: number,
+  typography: TypographyLockSpec
+): { lines: WrappedLine[]; totalLines: number } {
+  return estimateStructuredBlockLinesWithWrapper(block, charsPerLine, typography, wrapTextPreservingExactCharacters);
 }
 
 function isKeepWithNext(block: EditorialFlowBlock): boolean {
@@ -802,94 +829,6 @@ function isKeepWithNext(block: EditorialFlowBlock): boolean {
 
 function isIndivisibleBlock(block: EditorialFlowBlock): boolean {
   return block.role === 'pullQuote';
-}
-
-function validateExistingLinks(
-  initialFrames: readonly LayoutFrameGeometry[],
-  existingLinks: readonly ExistingFrameThreadLink[]
-): { valid: boolean; diagnostics: string[] } {
-  const diagnostics: string[] = [];
-  const frameIds = new Set(initialFrames.map((f) => f.frameId));
-  const linkById = new Map<string, ExistingFrameThreadLink>();
-
-  for (const link of existingLinks) {
-    if (!frameIds.has(link.frameId)) {
-      diagnostics.push(`Link references unknown frame "${link.frameId}".`);
-      continue;
-    }
-    if (linkById.has(link.frameId)) {
-      diagnostics.push(`Duplicate thread link entry for frame "${link.frameId}".`);
-      continue;
-    }
-    linkById.set(link.frameId, link);
-  }
-
-  for (const link of linkById.values()) {
-    if (link.previousFrameId !== null) {
-      const prev = linkById.get(link.previousFrameId);
-      if (!prev) {
-        diagnostics.push(
-          frameIds.has(link.previousFrameId)
-            ? `Frame "${link.frameId}" PreviousTextFrame "${link.previousFrameId}" has no link entry in existingLinks.`
-            : `Frame "${link.frameId}" PreviousTextFrame references unknown frame "${link.previousFrameId}".`
-        );
-      } else if (prev.nextFrameId !== link.frameId) {
-        diagnostics.push(
-          `Non-reciprocal link: "${link.frameId}" -> prev "${link.previousFrameId}", but "${link.previousFrameId}" next is "${String(prev.nextFrameId)}".`
-        );
-      }
-    }
-    if (link.nextFrameId !== null) {
-      const next = linkById.get(link.nextFrameId);
-      if (!next) {
-        diagnostics.push(
-          frameIds.has(link.nextFrameId)
-            ? `Frame "${link.frameId}" NextTextFrame "${link.nextFrameId}" has no link entry in existingLinks.`
-            : `Frame "${link.frameId}" NextTextFrame references unknown frame "${link.nextFrameId}".`
-        );
-      } else if (next.previousFrameId !== link.frameId) {
-        diagnostics.push(
-          `Non-reciprocal link: "${link.frameId}" -> next "${link.nextFrameId}", but "${link.nextFrameId}" prev is "${String(next.previousFrameId)}".`
-        );
-      }
-    }
-  }
-
-  // Detect cycles and multiple heads
-  const heads = [...linkById.values()].filter((l) => l.previousFrameId === null);
-  if (linkById.size > 0 && heads.length === 0) {
-    diagnostics.push('Thread cycle detected: no head frame (previousFrameId === null).');
-  } else if (heads.length > 1) {
-    diagnostics.push(
-      `Ambiguous thread: multiple head frames (${heads.map((h) => h.frameId).join(', ')}).`
-    );
-  }
-
-  for (const head of heads) {
-    const visited = new Set<string>();
-    let current: string | null = head.frameId;
-    let hitUnknownFrame = false;
-    while (current !== null) {
-      if (visited.has(current)) {
-        diagnostics.push(`Thread cycle detected revisiting frame "${current}".`);
-        break;
-      }
-      const node = linkById.get(current);
-      if (!node) {
-        hitUnknownFrame = true;
-        break;
-      }
-      visited.add(current);
-      current = node.nextFrameId;
-    }
-    if (!hitUnknownFrame && heads.length === 1 && visited.size !== linkById.size) {
-      diagnostics.push(
-        `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
-      );
-    }
-  }
-
-  return { valid: diagnostics.length === 0, diagnostics };
 }
 
 /**
@@ -1686,7 +1625,8 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     }
 
     generatedFrameCounter += 1;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const idPrefix = input.generatedIdPrefix ?? 'cont';
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
     const newGeom: LayoutFrameGeometry = {
       frameId,
       pageIndex,
@@ -1771,9 +1711,10 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     generatedFrameCounter += 1;
     const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
-    const pageId = `cont-page-${generatedPageCounter}`;
-    const spreadId = `cont-spread-${generatedPageCounter}`;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const idPrefix = input.generatedIdPrefix ?? 'cont';
+    const pageId = `${idPrefix}-page-${generatedPageCounter}`;
+    const spreadId = `${idPrefix}-spread-${generatedPageCounter}`;
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
 
     const newGeom: LayoutFrameGeometry = {
       frameId,
@@ -1952,8 +1893,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     block: EditorialFlowBlock,
     charsPerLine: number
   ): { lines: WrappedLine[]; totalLines: number } => {
-    const lines = wrapTextPreservingExactCharacters(block.text, charsPerLine);
-    return { lines, totalLines: lines.length + spacingLines };
+    return estimateStructuredBlockLines(block, charsPerLine, snapshot);
   };
 
   /**

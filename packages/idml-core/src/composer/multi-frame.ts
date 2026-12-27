@@ -22,11 +22,28 @@ import {
   type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
 } from './index.ts';
+import { normalizeComposedParagraphs } from './story-xml-structured.ts';
+import {
+  composeMultiArticleOverflowIdmlPackage,
+  extractTableRowsFromXmlNode,
+  type ComposeMultiArticleOverflowIdmlRequest,
+  type ComposeMultiArticleOverflowIdmlResult,
+  type ComposeMultiArticleStoryInput,
+  type ComposeMultiArticleStoryResult,
+} from './multi-article-overflow.ts';
 import {
   composeTransforms,
   parseAffineTransform,
   translation,
 } from '../geometry.ts';
+
+export {
+  composeMultiArticleOverflowIdmlPackage,
+  type ComposeMultiArticleOverflowIdmlRequest,
+  type ComposeMultiArticleOverflowIdmlResult,
+  type ComposeMultiArticleStoryInput,
+  type ComposeMultiArticleStoryResult,
+};
 
 /**
  * Deterministic multi-frame / multi-page IDML thread composer (Phase A, Ruling 09).
@@ -45,10 +62,10 @@ import {
  * (`nativeLayoutVerified: false`, `overset: 'not-measured'`).
  */
 
-const deterministicZipDate = new Date('2000-01-01T00:00:00.000Z');
+export const deterministicZipDate = new Date('2000-01-01T00:00:00.000Z');
 
 const SAFE_ID_REGEX = /^[A-Za-z0-9._-]+$/;
-const NEW_SPREAD_PATH_REGEX = /^Spreads\/Spread_[A-Za-z0-9._-]+\.xml$/;
+export const NEW_SPREAD_PATH_REGEX = /^Spreads\/Spread_[A-Za-z0-9._-]+\.xml$/;
 
 export type GeometricBoundsTuple = readonly [top: number, left: number, bottom: number, right: number];
 
@@ -130,7 +147,7 @@ export interface ComposeMultiFrameIdmlResult {
   proofLabel: 'approximate-structural-idml';
 }
 
-type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+export type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
 const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
@@ -153,7 +170,7 @@ const orderedBuilder = new XMLBuilder({
   suppressEmptyNode: true,
 });
 
-function sha256(value: Buffer | string): string {
+export function sha256(value: Buffer | string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
@@ -219,7 +236,7 @@ function formatBounds(bounds: GeometricBoundsTuple): string {
   return `${top} ${left} ${bottom} ${right}`;
 }
 
-interface NativeFrameGeometry {
+export interface NativeFrameGeometry {
   geometricBounds: GeometricBoundsTuple;
   itemTransform: string;
   pathBounds: GeometricBoundsTuple;
@@ -227,7 +244,7 @@ interface NativeFrameGeometry {
   height: number;
 }
 
-function buildNativeFrameGeometry(slot: MultiFrameSlotSpec, pageTransformRaw: unknown): NativeFrameGeometry {
+export function buildNativeFrameGeometry(slot: MultiFrameSlotSpec, pageTransformRaw: unknown): NativeFrameGeometry {
   if (!slot.geometricBounds) throw new Error(`Frame "${slot.frameId}" requires page-local geometricBounds.`);
   const [top, left, bottom, right] = slot.geometricBounds;
   formatBounds(slot.geometricBounds);
@@ -306,54 +323,18 @@ function replacePathGeometry(frameNode: OrderedXmlNode, geometry: NativeFrameGeo
   frameNode[frameTag] = frameChildren;
 }
 
-function assertSafeId(id: string, label: string): void {
+export function assertSafeId(id: string, label: string): void {
   if (!id || !SAFE_ID_REGEX.test(id)) {
     throw new Error(`Invalid or unsafe ${label} Self ID: "${id}".`);
   }
 }
 
-function normalizeParagraphs(
+export function normalizeParagraphs(
   paragraphs: Array<string | ComposeIdmlParagraph>,
   paragraphStyleId?: string,
   characterStyleId?: string
 ): ComposeIdmlParagraph[] {
-  if (!Array.isArray(paragraphs) || paragraphs.length === 0) {
-    throw new Error('Paragraphs must be a non-empty ordered array.');
-  }
-  const normalized = paragraphs.map((item): ComposeIdmlParagraph => {
-    if (typeof item === 'string') {
-      if (!paragraphStyleId) {
-        throw new Error('paragraphStyleId is required when paragraphs are strings.');
-      }
-      return { text: item, paragraphStyleId, characterStyleId };
-    }
-    if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) {
-      throw new Error('Mapped paragraphs require text and paragraphStyleId.');
-    }
-    const characterRuns = item.characterRuns?.map((run) => ({
-      text: run.text,
-      ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
-    }));
-    if (characterRuns && (
-      characterRuns.length === 0 || characterRuns.some((run) =>
-        typeof run.text !== 'string' ||
-        (run.characterStyleId !== undefined && (typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0))
-      ) ||
-      characterRuns.map((run) => run.text).join('') !== item.text
-    )) {
-      throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
-    }
-    return {
-      text: item.text,
-      paragraphStyleId: item.paragraphStyleId,
-      characterStyleId: item.characterStyleId ?? characterStyleId,
-      ...(characterRuns ? { characterRuns } : {}),
-    };
-  });
-  if (normalized.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) {
-    throw new Error('Text contains XML-invalid control characters.');
-  }
-  return normalized;
+  return normalizeComposedParagraphs({ paragraphs, paragraphStyleId, characterStyleId });
 }
 
 /**
@@ -366,6 +347,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
   paragraphStyleId: string;
   characterStyleId?: string;
   characterRuns?: ComposeIdmlParagraph['characterRuns'];
+  tableRows?: string[][];
 }> {
   assertXmlSafeNoEntities(storyXml, 'Story.xml');
   const ast = orderedParser.parse<OrderedXmlNode[]>(storyXml, 'Story.xml');
@@ -386,18 +368,22 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
     throw new Error('Story node missing from Story XML.');
   }
   const storyTag = getOrderedTagName(storyNode)!;
-  const paragraphs: Array<{ text: string; paragraphStyleId: string; characterStyleId?: string }> = [];
+  type ExtractedParagraph = {
+    text: string;
+    paragraphStyleId: string;
+    characterStyleId?: string;
+    characterRuns?: ComposeIdmlParagraph['characterRuns'];
+    tableRows?: string[][];
+  };
+  const paragraphs: ExtractedParagraph[] = [];
   const styleRanges = getOrderedChildren(storyNode, storyTag).filter((child) => {
     const tag = getOrderedTagName(child);
     return tag !== null && getLocalName(tag) === 'ParagraphStyleRange';
   });
-  let pending: { text: string; paragraphStyleId: string; characterStyleId?: string; characterRuns: NonNullable<ComposeIdmlParagraph['characterRuns']> } | null = null;
+  let pending: (Omit<ExtractedParagraph, 'characterRuns'> & { characterRuns: NonNullable<ComposeIdmlParagraph['characterRuns']> }) | null = null;
   const finishParagraph = (paragraph: NonNullable<typeof pending>) => {
     const { characterRuns, ...base } = paragraph;
-    paragraphs.push({
-      ...base,
-      ...(characterRuns.length > 1 ? { characterRuns } : {}),
-    });
+    paragraphs.push({ ...base, ...(characterRuns.length > 1 ? { characterRuns } : {}) });
   };
   let previousRangeEndedWithBreak = true;
 
@@ -442,6 +428,15 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
               rangeEndedWithBreak = false;
             }
           }
+        } else if (local === 'Table') {
+          const decodedStyle = cStyle ? unescapeXmlEntities(cStyle) : undefined;
+          if (pending.characterStyleId === undefined && decodedStyle) pending.characterStyleId = decodedStyle;
+          const { tableRows, tableFlattened } = extractTableRowsFromXmlNode({
+            contentNode, contentTag, getOrderedChildren, getOrderedTagName, getLocalName, unescapeXmlEntities,
+          });
+          pending.text += tableFlattened;
+          pending.tableRows = tableRows;
+          rangeEndedWithBreak = false;
         } else if (local === 'Br') {
           finishParagraph(pending);
           pending = { text: '', paragraphStyleId: pStyle, characterRuns: [] };
@@ -553,7 +548,7 @@ export function allocateMultiFrameSlots(input: AllocateMultiFrameSlotsInput): Mu
   return slots;
 }
 
-function buildTextFrameNode(
+export function buildTextFrameNode(
   slot: MultiFrameSlotSpec,
   storyId: string,
   prevFrameId: string,
@@ -589,7 +584,7 @@ function buildTextFrameNode(
   return node;
 }
 
-function buildPageNode(slot: MultiFrameSlotSpec): OrderedXmlNode {
+export function buildPageNode(slot: MultiFrameSlotSpec): OrderedXmlNode {
   const bounds = formatBounds(slot.pageBounds!);
   return {
     Page: [],
@@ -603,7 +598,7 @@ function buildPageNode(slot: MultiFrameSlotSpec): OrderedXmlNode {
   };
 }
 
-function buildNewSpreadXml(
+export function buildNewSpreadXml(
   spreadId: string,
   domVersion: string,
   pageNodes: OrderedXmlNode[],
@@ -641,7 +636,7 @@ function buildNewSpreadXml(
   return xml;
 }
 
-function updateSpreadXml(
+export function updateSpreadXml(
   sourceXml: string,
   updates: Array<{ frameId: string; prevFrameId: string; nextFrameId: string; geometry: NativeFrameGeometry | null }>,
   newPages: OrderedXmlNode[],
@@ -727,7 +722,7 @@ function extractRegisteredSpreadPaths(children: OrderedXmlNode[]): Set<string> {
   return registered;
 }
 
-function registerSpreadsInDesignMap(
+export function registerSpreadsInDesignMap(
   designMapXml: string,
   addedSpreadPaths: string[],
   existingTargetSpreadPaths: string[]

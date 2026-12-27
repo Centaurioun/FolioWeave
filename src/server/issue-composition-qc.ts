@@ -17,6 +17,12 @@ export interface ExpectedStoryParagraph {
   paragraphStyleId: string;
   characterStyleId?: string;
   characterRuns?: Array<{ text: string; characterStyleId?: string }>;
+  table?: {
+    rows: Array<{ cells: Array<{ text: string; colSpan?: number; rowSpan?: number }> }>;
+  };
+  endnote?: {
+    endnoteId: string;
+  };
 }
 
 export interface ExpectedStoryReplacement {
@@ -39,6 +45,8 @@ export interface ValidateIssueCompositionOptions {
   outputSession?: ValidatedArchiveSession;
   /** Allow multi-frame overflow producers to update Spreads/* and designmap.xml while still enforcing full Story XML & per-run QC. */
   allowLayoutSpreadChanges?: boolean;
+  /** Allow structured IDML <Table> and endnote XML emitted by overflow-safe-dna-v3 while verifying exact cell/character parity. */
+  allowStructuredTablesAndEndnotes?: boolean;
 }
 
 const parser = createSafeXmlParser({
@@ -255,17 +263,56 @@ export async function validateIssueCompositionOutput(
       const paragraphStyleExists = outputSession.paragraphStyleIds.has(expected.paragraphs[i].paragraphStyleId);
       if (!paragraphStyleExists) throw new Error(`QC_STYLE_REFERENCE_MISSING:${expected.storyId}:${i}`);
       const characterRanges = list(ranges[i].CharacterStyleRange);
-      for (const range of characterRanges) {
-        assertSupportedChildren(range, ['Content', 'Br'], expected.storyId, false, ['AppliedCharacterStyle']);
-        for (const content of list(range.Content)) assertSupportedChildren(content, [], expected.storyId, true, []);
+      const isExpectedTable = Boolean(options.allowStructuredTablesAndEndnotes && expected.paragraphs[i].table);
+      let text = '';
+      if (isExpectedTable) {
+        for (const range of characterRanges) {
+          assertSupportedChildren(range, ['Table', 'Br'], expected.storyId, false, ['AppliedCharacterStyle']);
+        }
+        const tables = characterRanges.flatMap((range: any) => list(range.Table));
+        if (tables.length !== 1) throw new Error(`QC_TABLE_STRUCTURE_MISMATCH:${expected.storyId}:${i}`);
+        const cells = list(tables[0].Cell);
+        const rowsByIdx = new Map<number, Array<{ col: number; text: string }>>();
+        for (const cell of cells) {
+          const name = String(attr(cell, 'Name') ?? '0:0');
+          const [colRaw, rowRaw] = name.split(':');
+          const colIdx = Number.parseInt(colRaw ?? '0', 10) || 0;
+          const rowIdx = Number.parseInt(rowRaw ?? '0', 10) || 0;
+          const cellText = list(cell.ParagraphStyleRange)
+            .map((psr: any) =>
+              list(psr.CharacterStyleRange)
+                .map((csr: any) => list(csr.Content).map(decodeContents).join(''))
+                .join('')
+            )
+            .join(' / ');
+          const bucket = rowsByIdx.get(rowIdx) ?? [];
+          bucket.push({ col: colIdx, text: cellText });
+          rowsByIdx.set(rowIdx, bucket);
+        }
+        const sortedRows = [...rowsByIdx.keys()].sort((a, b) => a - b);
+        text = sortedRows
+          .map((rIdx) =>
+            (rowsByIdx.get(rIdx) ?? [])
+              .sort((a, b) => a.col - b.col)
+              .map((entry) => entry.text)
+              .join(' | ')
+          )
+          .join('\u2028');
+      } else {
+        for (const range of characterRanges) {
+          assertSupportedChildren(range, ['Content', 'Br'], expected.storyId, false, ['AppliedCharacterStyle']);
+          for (const content of list(range.Content)) assertSupportedChildren(content, [], expected.storyId, true, []);
+        }
+        text = characterRanges.map((range: any) => list(range.Content).map(decodeContents).join('')).join('');
       }
-      const text = characterRanges.map((range: any) => list(range.Content).map(decodeContents).join('')).join('');
       const expectedText = expected.paragraphs[i].text.replace(/\r\n?|\n/g, '\u2028');
       if (text !== expectedText) throw new Error(`QC_TEXT_MISMATCH:${expected.storyId}:${i}`);
-      const expectedRuns = expected.paragraphs[i].characterRuns?.map((run) => ({
-        text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-        characterStyleId: run.characterStyleId ?? expected.paragraphs[i].characterStyleId,
-      }));
+      const expectedRuns = isExpectedTable
+        ? undefined
+        : expected.paragraphs[i].characterRuns?.map((run) => ({
+            text: run.text.replace(/\r\n?|\n/g, '\u2028'),
+            characterStyleId: run.characterStyleId ?? expected.paragraphs[i].characterStyleId,
+          }));
       const actualRuns = characterRanges.map((range: any) => ({
         text: list(range.Content).map(decodeContents).join(''),
         characterStyleId: attr(range, 'AppliedCharacterStyle') as string | undefined,
@@ -285,10 +332,17 @@ export async function validateIssueCompositionOutput(
       if (!allMapped || !characterStyleExists) throw new Error(`QC_CHARACTER_STYLE_MISMATCH:${expected.storyId}:${i}`);
     }
     const outputStory = outputSession.storiesById.get(expected.storyId)?.[0];
-    if (!outputStory || outputStory.unsupportedConstructs.length > 0) {
+    const hasExpectedTable = Boolean(
+      options.allowStructuredTablesAndEndnotes && expected.paragraphs.some((p) => Boolean(p.table))
+    );
+    const allowedTableConstructOnly =
+      hasExpectedTable &&
+      outputStory !== undefined &&
+      outputStory.unsupportedConstructs.every((construct) => construct === 'Table');
+    if (!outputStory || (outputStory.unsupportedConstructs.length > 0 && !allowedTableConstructOnly)) {
       throw new Error(`QC_UNSUPPORTED_STORY_STRUCTURE:${expected.storyId}`);
     }
-    if (outputStory.editSafety !== 'safe-editable') {
+    if (outputStory.editSafety !== 'safe-editable' && !allowedTableConstructOnly) {
       throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${expected.storyId}`);
     }
   }
