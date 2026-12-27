@@ -21,6 +21,7 @@ import {
   assertProjectRepositoryWritable,
   bindProjectRepository,
   isProjectRepositoryBound,
+  isProjectWriterAuthorityError,
   withProjectWriterOperation,
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
@@ -230,8 +231,33 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     nativeDiscoveryEndpointOrigin: options.nativeDiscoveryEndpointOrigin,
   });
 
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+  const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
+  const wrapWriterRoute = (handler: express.RequestHandler): express.RequestHandler => {
+    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
+    const wrapped: express.RequestHandler = (req, res, next) => {
+      void withProjectWriterOperation(repository, async () => {
+        await handler(req, res, next);
+      }).catch((error: unknown) => {
+        if (res.headersSent || res.destroyed) return;
+        if (isProjectWriterAuthorityError(error)) {
+          res.status(503).json({ error: error.message });
+          return;
+        }
+        next(error);
+      });
+    };
+    wrappedWriterHandlers.add(wrapped);
+    return wrapped;
+  };
+
   const ctx: ServerRuntimeContext = {
     options,
+    readOnly,
+    assertWritable,
+    wrapWriterRoute,
     repository,
     storyFlowReviewService,
     aiConsentGrants,
@@ -267,16 +293,25 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.resolveExpectedOrigin = security.resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
   if (!readOnly) {
-    app.use((req, res, next) => {
-      void withProjectWriterOperation(repository, () => new Promise<void>((resolve) => {
-        res.once('finish', resolve);
-        res.once('close', resolve);
-        next();
-      })).catch((error: unknown) => {
-        if (res.headersSent || res.destroyed) return;
-        res.status(503).json({ error: error instanceof Error ? error.message : 'PROJECT_WRITER_AUTHORITY_UNAVAILABLE' });
-      });
-    });
+    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
+    for (const method of routeMethods) {
+      const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
+      (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+        if (method === 'get' && args.length === 1) {
+          return original(...args);
+        }
+        if (args.length >= 2) {
+          const lastIndex = args.length - 1;
+          const last = args[lastIndex];
+          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
+            const wrappedArgs = [...args];
+            wrappedArgs[lastIndex] = wrapWriterRoute(last as express.RequestHandler);
+            return original(...wrappedArgs);
+          }
+        }
+        return original(...args);
+      };
+    }
   }
   app.use(security.apiSecurityMiddleware);
   if (readOnly) {
@@ -316,7 +351,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (res.headersSent) return;
     res.setHeader('Cache-Control', 'no-store');
+    if (isProjectWriterAuthorityError(error)) {
+      return res.status(503).json({ error: error.message });
+    }
     const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
     return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
   });

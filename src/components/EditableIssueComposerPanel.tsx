@@ -151,6 +151,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [blockedOnly, setBlockedOnly] = useState(false);
   const [visibleBlockCount, setVisibleBlockCount] = useState(COMPOSER_BLOCKS_PER_PAGE);
+  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<{
+    projectId: string;
+    sourceIdmlFileId: string;
+    articleId: string;
+    sourceBlockId: string;
+    blockSearch: string;
+    roleFilter: string;
+    blockedOnly: boolean;
+  } | null>(null);
 
   // Column 3 collapsible per-article block inspector pagination
   const [expandedArticleBlocks, setExpandedArticleBlocks] = useState<Record<string, number>>({});
@@ -360,6 +369,42 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     () => filteredCurrentBlocks.slice(0, visibleBlockCount),
     [filteredCurrentBlocks, visibleBlockCount]
   );
+
+  const inspectedBlock =
+    inspectedSourceBlock?.projectId === projectId &&
+    inspectedSourceBlock.sourceIdmlFileId === sourceIdmlFileId &&
+    inspectedSourceBlock.articleId === currentArticle?.articleId &&
+    inspectedSourceBlock.blockSearch === blockSearch &&
+    inspectedSourceBlock.roleFilter === roleFilter &&
+    inspectedSourceBlock.blockedOnly === blockedOnly
+      ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
+      : null;
+
+  const openBlockForInspection = (sourceBlockId: string) => {
+    setInspectedSourceBlock({
+      projectId,
+      sourceIdmlFileId,
+      articleId: currentArticle!.articleId,
+      sourceBlockId,
+      blockSearch,
+      roleFilter,
+      blockedOnly,
+    });
+  };
+
+  const handleDetailScrollKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const pageStep = Math.max(1, element.clientHeight - 32);
+    if (event.key === 'PageDown' || event.key === 'PageUp' || event.key === 'Home' || event.key === 'End' || event.key === ' ') {
+      event.preventDefault();
+      if (event.key === 'Home') element.scrollTop = 0;
+      else if (event.key === 'End') element.scrollTop = element.scrollHeight;
+      else {
+        const direction = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) ? -1 : 1;
+        element.scrollTop += direction * pageStep;
+      }
+    }
+  };
 
   // Reset pagination when switching active article or changing Column 1 filters.
   useEffect(() => {
@@ -912,6 +957,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
                             {block.role}
                           </span>
+                          {(block.text.length > 280 || block.text.includes('\n')) && (
+                            <button
+                              type="button"
+                              onClick={() => openBlockForInspection(block.sourceBlockId)}
+                              aria-label={`Tam metni incele — ${block.sourceBlockId}`}
+                              className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                            >
+                              Tam metni incele
+                            </button>
+                          )}
                         </div>
                       </div>
                       <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-[#1C1917]">
@@ -936,6 +991,38 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                   </p>
                 )}
               </div>
+
+              {inspectedBlock && currentArticle && (
+                <section className="border-t border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label="Seçili kaynak bloğu">
+                  <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="text-xs font-semibold text-[#1C1917]">
+                        Tam kaynak bloğu · <code className="font-mono-tabular">{inspectedBlock.sourceBlockId}</code>
+                      </h4>
+                      <p className="mt-1 text-[11px] text-[#625C56]">
+                        {inspectedBlock.role}{inspectedBlock.styleName ? ` · ${inspectedBlock.styleName}` : ''} · {inspectedBlock.text.length} karakter
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInspectedSourceBlock(null)}
+                      className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#57534E] hover:bg-[#F3EFE6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                    >
+                      Kapat
+                    </button>
+                  </div>
+                  <div
+                    data-testid="selected-block-detail-scroll"
+                    role="region"
+                    aria-label={`${currentArticle.title} · ${inspectedBlock.sourceBlockId} tam blok metni`}
+                    tabIndex={0}
+                    onKeyDown={handleDetailScrollKeys}
+                    className="max-h-60 overflow-y-auto rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
+                  >
+                    <p className="whitespace-pre-wrap break-words">{inspectedBlock.text || '(Boş kaynak bloğu)'}</p>
+                  </div>
+                </section>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E2D8] bg-[#F7F4EE] px-3 py-2 text-xs">
                 <span className="font-mono-tabular text-[#57534E]">

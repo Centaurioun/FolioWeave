@@ -55,6 +55,9 @@ export interface AppServerOptions {
 
 export interface ServerRuntimeContext {
   options: AppServerOptions;
+  readOnly: boolean;
+  assertWritable: () => void;
+  wrapWriterRoute: (handler: express.RequestHandler) => express.RequestHandler;
   repository: ProjectRepository;
   storyFlowReviewService: StoryFlowReviewService;
   aiConsentGrants: AIConsentGrants;

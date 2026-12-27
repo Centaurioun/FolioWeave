@@ -30,6 +30,7 @@ import { IdempotencyConflictError } from '../native-job-store.ts';
 import { compileArticleForComposition } from '../compiled-manuscript-composition.ts';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import { buildIssueProductionOutput } from '../production-output.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import { canonicalJson, type ServerRuntimeContext } from '../services/server-context.ts';
 
 const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
@@ -68,7 +69,7 @@ const IssuePlanPatchRequestSchema = z.object({
 }).strict();
 
 export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
-  const { options, repository, artifactStore, jobStore, issueCompositionService } = ctx;
+  const { assertWritable, options, repository, artifactStore, jobStore, issueCompositionService } = ctx;
 
   app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
     try {
@@ -98,6 +99,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
       const parsed = IssueCompositionRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
       if (parsed.data.planId !== req.params.id) return res.status(409).json({ error: 'COMPOSITION_PLAN_ROUTE_MISMATCH' });
+      assertWritable();
       const record = await issueCompositionService.compose(parsed.data);
       if (!isIssueCompositionRecordComplete(record) || !record.derivativeArtifactId || !record.qcArtifactId) {
         return res.status(409).json({ error: 'COMPOSITION_NOT_DURABLY_COMPLETE' });
@@ -112,6 +114,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
         nativeLayoutVerified: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof CompositionRefusalError) {
         return res.status(422).json({ error: 'COMPOSITION_REFUSED', refusalCode: err.refusalCode, nativeLayoutVerified: false });
       }
@@ -191,6 +194,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
       repository.saveIssuePlan(newPlan);
       return res.status(201).json({ plan: newPlan, warnings });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({ error: (err as Error).message });
     }
   });
@@ -294,6 +298,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
         ...(transitionRecord ? { transitionRecord } : {}),
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const msg = (err as Error).message;
       const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
       return res.status(status).json({ error: msg });
@@ -364,7 +369,10 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
       }
       const sourceArtifacts = await artifactStore.list();
       let sourceArtifact = sourceArtifacts.find((item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === layoutFile.sha256);
-      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: layoutBytes });
+      if (!sourceArtifact) {
+        assertWritable();
+        sourceArtifact = await artifactStore.putSource({ projectId, bytes: layoutBytes });
+      }
       if (sourceArtifact.sha256 !== layoutFile.sha256) return res.status(409).json({ error: 'LAYOUT_SOURCE_ARTIFACT_IDENTITY_MISMATCH' });
 
       const requestIdentity = { projectId, planId: plan.planId, planVersion: plan.version, layoutFileId, layoutSha256: layoutFile.sha256, mode: 'issue-production-package' };
@@ -391,6 +399,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
       }
 
       const generated = await buildIssueProductionOutput({ projectId, plan, layoutFile, layoutBytes, layoutReport, articles, sourceDocxBytesByFileId });
+      assertWritable();
       let job = await jobStore.create({
         projectId,
         idempotencyKey,
@@ -428,6 +437,7 @@ export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntime
         nativeMutationEnabled: false,
       });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT' });
       return res.status(422).json({ error: (err as Error).message, nativeMutationEnabled: false });
     }

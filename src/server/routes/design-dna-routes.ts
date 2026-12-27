@@ -1,5 +1,6 @@
 import type express from 'express';
 import { z } from 'zod';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import type { ServerRuntimeContext } from '../services/server-context.ts';
 
 const DesignDnaExtractRequestSchema = z.object({
@@ -80,6 +81,7 @@ export function registerDesignDnaRoutes(app: express.Express, ctx: ServerRuntime
       const result = repository.extractDesignDna(req.params.projectId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
       return res.status(status).json({ error: message });
@@ -101,6 +103,7 @@ export function registerDesignDnaRoutes(app: express.Express, ctx: ServerRuntime
       const result = repository.reviewDesignDnaRule(req.params.projectId, req.params.ruleId, parsed.data);
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -135,6 +138,7 @@ export function registerDesignDnaRoutes(app: express.Express, ctx: ServerRuntime
       );
       return res.json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({
@@ -165,6 +169,7 @@ export function registerDesignDnaRoutes(app: express.Express, ctx: ServerRuntime
       const result = repository.recordDesignDnaOverride(req.params.projectId, parsed.data);
       return res.status(201).json(result);
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
         return res.status(409).json({

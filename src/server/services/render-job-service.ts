@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { IdempotencyConflictError } from '../native-job-store.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import { canonicalJson, type ServerRuntimeContext } from './server-context.ts';
 
 export interface RenderJobHttpResult {
@@ -38,7 +39,7 @@ export class RenderJobService {
   }
 
   async createRenderJob(body: Record<string, unknown>): Promise<RenderJobHttpResult> {
-    const { repository, artifactStore, jobStore, dryRunAdapter, indesignAdapter } = this.ctx;
+    const { assertWritable, repository, artifactStore, jobStore, dryRunAdapter, indesignAdapter } = this.ctx;
     try {
       const { adapterId, projectId, issuePlanId, sourceFileId, idempotencyKey } = body;
       const adapter = adapterId === 'adobe-indesign-uxp-bridge' ? indesignAdapter : dryRunAdapter;
@@ -74,7 +75,10 @@ export class RenderJobService {
       let sourceArtifact = (await artifactStore.list()).find(
         (item) => item.kind === 'source' && item.projectId === projectId && item.sha256 === sourceFile.sha256,
       );
-      if (!sourceArtifact) sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      if (!sourceArtifact) {
+        assertWritable();
+        sourceArtifact = await artifactStore.putSource({ projectId, bytes: sourceBytes });
+      }
       if (sourceArtifact.sha256 !== sourceFile.sha256 || sourceArtifact.sizeBytes !== sourceFile.sizeBytes) {
         return { statusCode: 409, body: { error: 'SOURCE_ARTIFACT_IDENTITY_MISMATCH', nativeMutationEnabled: false } };
       }
@@ -126,6 +130,7 @@ export class RenderJobService {
         };
       }
 
+      assertWritable();
       let job = await jobStore.create({
         projectId,
         idempotencyKey,
@@ -199,6 +204,7 @@ export class RenderJobService {
         },
       };
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return {
           statusCode: 409,

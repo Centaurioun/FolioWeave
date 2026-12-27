@@ -6,14 +6,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload } from '../src/server/backup-verifier.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
@@ -154,7 +154,9 @@ test('application backup includes durable content and restores uncertain jobs on
     assert.equal((await readFile(payloadPath)).includes(Buffer.from(ticket.credential)), false, `excluded session credential must not appear in ${item.path}`);
   }
 
-  await restoreApplicationBackup(bundle, target);
+  const restored = await restoreApplicationBackup(bundle, target, { maxDryRunBlobBytes: 0 });
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.executed, false);
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.skippedReason, 'blob-bytes-exceed-threshold');
   const externalApprovalPath = path.join(root, 'external-approvals.json');
   const externalApprovals = new LocalApprovalStore(externalApprovalPath);
   await externalApprovals.load();
@@ -1204,4 +1206,283 @@ test('createApplicationBackup and restoreApplicationBackup stream multi-chunk no
   );
   await assert.rejects(lstat(path.join(boundedBundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
   await assert.rejects(restoreApplicationBackup(boundedBundle, path.join(root, 'restore-bounded')), /manifest|incomplete|unsafe/i);
+});
+
+test('application backup and restore support unsupported INDD, rejected uploads, retained legacy blobs, issuePlanTransitions, and designDnaStates', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-contract-parity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  await repository.ingestBuffer(project.projectId, 'issue.idml', idml, false);
+  const docxIngest = await repository.ingestBuffer(project.projectId, 'article.docx', docx, false);
+  const inddBytes = Buffer.from('synthetic-app-indd-binary');
+  const inddIngest = await repository.ingestBuffer(project.projectId, 'layout.indd', inddBytes, false);
+  assert.equal(inddIngest.file.status, 'unsupported');
+
+  const malformedIdmlBytes = Buffer.from('malformed-app-idml');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.idml', malformedIdmlBytes, false));
+  const malformedDocxBytes = Buffer.from('malformed-app-docx');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.docx', malformedDocxBytes, false));
+
+  const rejectedDocx = repository.getWorkspaceSnapshot(project.projectId)!.files.find(
+    (file) => file.status === 'rejected' && file.kind === 'docx',
+  )!;
+  const rejectedIdml = repository.getWorkspaceSnapshot(project.projectId)!.files.find(
+    (file) => file.status === 'rejected' && file.kind === 'idml',
+  )!;
+
+  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const nextPlan = {
+    ...initialPlan,
+    version: initialPlan.version + 1,
+    articles: [{
+      articleId: docxIngest.article!.articleId,
+      position: 1,
+      sectionId: 'sec-app-parity',
+      sectionLabel: 'App Parity Section',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'sec-app-parity', sectionLabel: 'App Parity Section', locked: false, orderIndex: 0 }],
+  };
+  repository.saveIssuePlan(nextPlan, {
+    transitionId: 'app-trans-1',
+    planId: nextPlan.planId,
+    projectId: project.projectId,
+    priorVersion: initialPlan.version,
+    nextVersion: nextPlan.version,
+    transitionType: 'reassign-membership',
+    affectedSectionIds: ['sec-app-parity'],
+    reason: 'App backup parity check',
+    recordedAt: new Date().toISOString(),
+  });
+  assert.ok(repository.getDesignDnaSummary(project.projectId));
+
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  // Add an optional retained legacy .blob for the rejected DOCX only; leave INDD and rejected IDML blobless.
+  const retainedLegacyPath = path.join(dataRoot, 'projects-v1', 'source-bytes', `${rejectedDocx.fileId}.blob`);
+  await writeFile(retainedLegacyPath, malformedDocxBytes, { mode: 0o600 });
+
+  const backup = await createApplicationBackup(dataRoot, bundle);
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
+    files: Array<{ path: string }>;
+  };
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${inddIngest.file.fileId}.blob`), false);
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedIdml.fileId}.blob`), false);
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedDocx.fileId}.blob`), true);
+
+  await restoreApplicationBackup(bundle, restored);
+  const restoredRepo = await createLeasedTestProjectRepository(restored);
+  await restoredRepo.ensureInitialized();
+  const snapshot = restoredRepo.getWorkspaceSnapshot(project.projectId)!;
+  assert.equal(snapshot.files.find((f) => f.fileId === inddIngest.file.fileId)?.status, 'unsupported');
+  assert.equal(snapshot.files.filter((f) => f.status === 'rejected').length, 2);
+  assert.equal(restoredRepo.listIssuePlanTransitions(nextPlan.planId)[0]?.transitionId, 'app-trans-1');
+  assert.ok(restoredRepo.getDesignDnaSummary(project.projectId));
+  assert.deepEqual(
+    await readFile(path.join(restored, 'projects-v1', 'source-bytes', `${rejectedDocx.fileId}.blob`)),
+    malformedDocxBytes,
+  );
+  await releaseLeasedTestProjectRepository(restoredRepo);
+
+  // Tampering the retained legacy blob inside the bundle (even with updated application manifest) must fail restore.
+  const tamperedBundle = path.join(root, 'bundle-tampered-legacy');
+  await cp(bundle, tamperedBundle, { recursive: true });
+  await chmod(tamperedBundle, 0o700);
+  const tamperedBlobRelPath = `projects-v1/source-bytes/${rejectedDocx.fileId}.blob`;
+  const tamperedBlobBytes = Buffer.from(malformedDocxBytes);
+  tamperedBlobBytes[0] = (tamperedBlobBytes[0]! ^ 0xff) & 0xff;
+  await writeFile(path.join(tamperedBundle, 'payload', ...tamperedBlobRelPath.split('/')), tamperedBlobBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(tamperedBundle, tamperedBlobRelPath, tamperedBlobBytes);
+  const tamperedTarget = path.join(root, 'restored-tampered-legacy');
+  await assert.rejects(restoreApplicationBackup(tamperedBundle, tamperedTarget), /Persisted source integrity check failed/i);
+  await assertRestoreFailureLeavesNoResidue(root, tamperedTarget);
+
+  // Tampering the retained legacy blob in source dataRoot must fail createApplicationBackup.
+  await writeFile(retainedLegacyPath, tamperedBlobBytes, { mode: 0o600 });
+  const failedBundle = path.join(root, 'bundle-failed-legacy');
+  await assert.rejects(createApplicationBackup(dataRoot, failedBundle), /Persisted source integrity check failed/i);
+  await assert.rejects(lstat(path.join(failedBundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('application restore rejects corrupt issuePlanTransitions and designDnaStates before publication', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-corrupt-dna-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const secondProject = repository.createProject({ name: 'Second Project', publicationTitle: 'Second Journal' });
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  await repository.ingestBuffer(project.projectId, 'issue.idml', idml, false);
+  const docxIngest = await repository.ingestBuffer(project.projectId, 'article.docx', docx, false);
+  const planA = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const planB = repository.getWorkspaceSnapshot(secondProject.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan(
+    {
+      ...planA,
+      version: planA.version + 1,
+      articles: [{
+        articleId: docxIngest.article!.articleId,
+        position: 1,
+        sectionId: 'sec-dna',
+        sectionLabel: 'DNA Section',
+        archetypeCandidates: ['unassigned'],
+        estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+        bindingStatus: 'unassigned' as const,
+        locked: false,
+        reviewRequired: true,
+      }],
+      sectionConstraints: [{ sectionId: 'sec-dna', sectionLabel: 'DNA Section', locked: false, orderIndex: 0 }],
+    },
+    {
+      transitionId: 'app-corrupt-trans-1',
+      planId: planA.planId,
+      projectId: project.projectId,
+      priorVersion: planA.version,
+      nextVersion: planA.version + 1,
+      transitionType: 'reassign-membership',
+      affectedSectionIds: ['sec-dna'],
+      reason: 'Initial valid transition',
+      recordedAt: new Date().toISOString(),
+    },
+  );
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  await createApplicationBackup(dataRoot, bundle);
+
+  const cloneBundleWithMutatedWorkspace = async (
+    name: string,
+    mutate: (raw: Record<string, unknown>) => void,
+  ): Promise<string> => {
+    const dest = path.join(root, name);
+    await cp(bundle, dest, { recursive: true });
+    await chmod(dest, 0o700);
+    const workspaceRelPath = 'projects-v1/workspace-v1.json';
+    const workspacePath = path.join(dest, 'payload', ...workspaceRelPath.split('/'));
+    const raw = JSON.parse(await readFile(workspacePath, 'utf8')) as Record<string, unknown>;
+    mutate(raw);
+    const mutatedBytes = Buffer.from(JSON.stringify(raw));
+    await writeFile(workspacePath, mutatedBytes, { mode: 0o600 });
+    await updateApplicationBackupFileEntry(dest, workspaceRelPath, mutatedBytes);
+    return dest;
+  };
+
+  // 1. Cross-project issuePlanTransitions plan reference
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-bad-transition', (raw) => {
+      const transitions = raw.issuePlanTransitions as Array<{ planId: string }>;
+      transitions[0]!.planId = planB.planId;
+    });
+    const target = path.join(root, 'restore-bad-transition');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /transition reference is invalid/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 2. Duplicate Design DNA project key
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-dup-dna', (raw) => {
+      const states = raw.designDnaStates as Array<[string, unknown]>;
+      states.push(states[0]!);
+    });
+    const target = path.join(root, 'restore-dup-dna');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /duplicate project key/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 3. Design DNA publication mismatch
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-bad-dna-pub', (raw) => {
+      const states = raw.designDnaStates as Array<[string, { library: { publicationName: string } }]>;
+      states[0]![1].library.publicationName = 'Corrupt Publication';
+    });
+    const target = path.join(root, 'restore-bad-dna-pub');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+});
+
+test('application restore succeeds when all workspace files are blobless unsupported/rejected records', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-only-blobless-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const unsupported = await repository.ingestBuffer(project.projectId, 'only.indd', Buffer.from('indd-only'), false);
+  assert.equal(unsupported.file.status, 'unsupported');
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  // Strip seeded sample files and blobs to simulate a workspace whose only file record is blobless.
+  const wsPath = path.join(dataRoot, 'projects-v1', 'workspace-v1.json');
+  const ws = JSON.parse(await readFile(wsPath, 'utf8')) as {
+    projects: Array<{ projectId: string }>;
+    files: Array<{ fileId: string }>;
+    idmlReports: unknown[];
+    articles: unknown[];
+    issuePlans: unknown[];
+    designProfiles: unknown[];
+    issueCompositions: unknown[];
+    designDnaStates?: unknown[];
+  };
+  ws.projects = ws.projects.filter((p) => p.projectId === project.projectId);
+  ws.files = ws.files.filter((f) => f.fileId === unsupported.file.fileId);
+  ws.idmlReports = [];
+  ws.articles = [];
+  ws.issuePlans = [];
+  ws.designProfiles = [];
+  ws.issueCompositions = [];
+  ws.designDnaStates = [];
+  await writeFile(wsPath, JSON.stringify(ws), { mode: 0o600 });
+  const sourceDir = path.join(dataRoot, 'projects-v1', 'source-bytes');
+  await rm(sourceDir, { recursive: true });
+
+  const readOnlyVerification = await verifyProjectStore(path.join(dataRoot, 'projects-v1'), { dryRunRepositoryLoad: true });
+  assert.equal(readOnlyVerification.verifiedBlobTotalBytes, 0);
+  assert.deepEqual(readOnlyVerification.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(sourceDir), { code: 'ENOENT' });
+  await assert.rejects(
+    verifyProjectStore(path.join(dataRoot, 'projects-v1'), {
+      verifiedDigests: new Map([[`source-bytes/${unsupported.file.fileId}.blob`, {
+        sizeBytes: 9,
+        sha256: 'a'.repeat(64),
+      }]]),
+      dryRunRepositoryLoad: true,
+    }),
+    /Persisted source integrity check failed/i,
+  );
+
+  await createApplicationBackup(dataRoot, bundle);
+  const restoreResult = await restoreApplicationBackup(bundle, restored);
+  assert.equal(restoreResult.projectStoreVerification?.repositoryDryRun.executed, true);
+  assert.ok((await lstat(path.join(restored, 'projects-v1', 'source-bytes'))).isDirectory());
+  const reopened = await createLeasedTestProjectRepository(restored);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
+  await releaseLeasedTestProjectRepository(reopened);
 });

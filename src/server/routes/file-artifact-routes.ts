@@ -7,6 +7,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../../../packages/fixtures/src/index.ts';
 import { sanitizeFilename } from '../repository.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import type { ServerRuntimeContext } from '../services/server-context.ts';
 
 function expectedSourceMimeType(kind: string): string | undefined {
@@ -20,7 +21,7 @@ function expectedSourceMimeType(kind: string): string | undefined {
 }
 
 export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
-  const { repository, artifactStore, upload, isStandardLoopbackApiRequest, isSupportedDownloadRequest } = ctx;
+  const { assertWritable, repository, artifactStore, upload, isStandardLoopbackApiRequest, isSupportedDownloadRequest } = ctx;
 
   const persistCommittedSourceArtifact = async (
     projectId: string,
@@ -50,6 +51,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
           },
         };
       }
+      assertWritable();
       const artifact = await artifactStore.putSource({ projectId, bytes });
       if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
@@ -63,6 +65,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
         },
       };
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       return {
         artifact: null,
@@ -96,6 +99,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });
@@ -126,6 +130,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
     if (actualSha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes) {
       return res.status(422).json({ error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH' });
     }
+    assertWritable();
     const { artifact, artifactStorage } = await persistCommittedSourceArtifact(projectId, file, bytes);
     if (artifactStorage.status === 'failed' || !artifact) {
       return res.status(503).json({
@@ -216,6 +221,7 @@ export function registerFileArtifactRoutes(app: express.Express, ctx: ServerRunt
       );
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(422).json({
         error: (err as Error).message,
       });

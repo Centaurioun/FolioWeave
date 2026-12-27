@@ -2,6 +2,7 @@ import { gzipSync } from 'node:zlib';
 import type express from 'express';
 import { getAIProviderStatus } from '../../../packages/ai-provider/src/index.ts';
 import { StoryFlowServiceError } from '../story-flow-service.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import type { ServerRuntimeContext } from '../services/server-context.ts';
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
@@ -81,6 +82,7 @@ export function registerProjectRoutes(app: express.Express, ctx: ServerRuntimeCo
       });
       return res.status(201).json({ project: created });
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       return res.status(400).json({ error: (err as Error).message });
     }
   });

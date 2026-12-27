@@ -403,11 +403,13 @@ export class ExecutionAuthorityFacade {
   }
 
   registerRoutes(app: express.Express): void {
-    const { localPairing, options, isSameOriginLoopbackBrowserRequest } = this.ctx;
+    const { assertWritable, wrapWriterRoute, localPairing, options, isSameOriginLoopbackBrowserRequest } = this.ctx;
     registerExecutionAuthorityRoutes(app, {
       authenticate: (req) => isSameOriginLoopbackBrowserRequest(req)
         ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null
         : null,
+      wrapRoute: wrapWriterRoute,
+      assertWritable,
       resolveScope: async (value) => this.executionProjection(await this.resolveExecutionDescriptor(value)),
       openAuthority: () => this.openAuthority(),
       execute: (authority, input) => this.execute(authority, input),

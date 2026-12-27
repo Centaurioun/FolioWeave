@@ -246,6 +246,7 @@ export class NativeReadinessService {
       },
     });
 
+    this.ctx.assertWritable();
     const result = await catalog.dispatch(requestBody);
     return {
       statusCode: result.status === 'existing-job' ? 200 : 201,

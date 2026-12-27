@@ -32,6 +32,7 @@ import type { ApprovalScope } from '../approval-store.ts';
 import type { LocalPairingIdentity } from '../local-pairing.ts';
 import { IdempotencyConflictError } from '../native-job-store.ts';
 import { resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
+import { isProjectWriterAuthorityError } from '../writer-authority.ts';
 import {
   getOperationContext,
   isMutatingOperation,
@@ -85,6 +86,7 @@ export class OperationAdmissionService {
     if (existing) return existing;
     const bytes = repository.getFileBuffer(file.fileId);
     if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
+    this.ctx.assertWritable();
     const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
     if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
     return created;
@@ -295,6 +297,7 @@ export class OperationAdmissionService {
         return { statusCode: 400, body: { error: 'APPROVAL_TTL_OUT_OF_RANGE' } };
       }
       canonicalizeUtf8NfcJson(scope, { isProxy: nodeTypes.isProxy });
+      this.ctx.assertWritable();
       const approval = await approvalStore.create(
         scope,
         actorId,
@@ -313,6 +316,7 @@ export class OperationAdmissionService {
         },
       };
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       if (error instanceof CanonicalizationError) {
         return {
           statusCode: 422,
@@ -325,9 +329,11 @@ export class OperationAdmissionService {
 
   async revokeApproval(approvalId: string, actorId: string): Promise<OperationHttpResult> {
     try {
+      this.ctx.assertWritable();
       const revoked = await this.ctx.approvalStore.revoke(approvalId, actorId);
       return { statusCode: 200, body: { approval: revoked, nativeMutationEnabled: false } };
     } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return { statusCode: 422, body: { error: (error as Error).message, nativeMutationEnabled: false } };
     }
   }
@@ -501,6 +507,7 @@ export class OperationAdmissionService {
         }
       }
 
+      this.ctx.assertWritable();
       const result = await admitApprovedNativeOperation({
         claimJournal,
         approvalStore,
@@ -689,6 +696,7 @@ export class OperationAdmissionService {
         },
       };
     } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
       if (err instanceof IdempotencyConflictError) {
         return {
           statusCode: 409,
