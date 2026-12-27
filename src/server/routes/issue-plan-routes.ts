@@ -27,6 +27,7 @@ import {
   previewIssuePlanOptimization,
 } from '../issue-plan-optimizer-preview.ts';
 import { IdempotencyConflictError } from '../native-job-store.ts';
+import { compileArticleForComposition } from '../compiled-manuscript-composition.ts';
 import { CompositionRefusalError, resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import { buildIssueProductionOutput } from '../production-output.ts';
 import { canonicalJson, type ServerRuntimeContext } from '../services/server-context.ts';
@@ -68,6 +69,29 @@ const IssuePlanPatchRequestSchema = z.object({
 
 export function registerIssuePlanRoutes(app: express.Express, ctx: ServerRuntimeContext): void {
   const { options, repository, artifactStore, jobStore, issueCompositionService } = ctx;
+
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
+      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(req.params.articleId);
+      if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
+      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const compiled = await compileArticleForComposition({
+        article,
+        sourceDocxBytes: Buffer.from(sourceDocxBytes),
+      });
+      return res.json({
+        contract: compiled.contract,
+        lossReport: compiled.lossReport,
+        lossReportDigest: compiled.lossReportDigest,
+      });
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
+    }
+  });
 
   app.post('/api/issue-plans/:id/compose-idml', async (req, res) => {
     try {

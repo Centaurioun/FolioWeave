@@ -30,6 +30,15 @@ export interface ArticleRoleSummary {
   needsCharacterStyle: boolean;
 }
 
+export type BlockDirectEmphasisKey =
+  | 'bold'
+  | 'italic'
+  | 'underline'
+  | 'boldItalic'
+  | 'boldUnderline'
+  | 'italicUnderline'
+  | 'boldItalicUnderline';
+
 export interface ArticleStyleGroupSummary {
   /** Stable unique key for this (role, sourceStyleName) group within an article. */
   groupKey: string;
@@ -41,6 +50,14 @@ export interface ArticleStyleGroupSummary {
   blockCount: number;
   blockedCount: number;
   needsCharacterStyle: boolean;
+  /** Number of blocks in this group that actually carry direct whole-paragraph emphasis. */
+  characterStyleBlockCount: number;
+  /** True when this group mixes plain blocks with emphasized blocks (character style applies only to emphasized blocks). */
+  mixedCharacterStyleBlocks: boolean;
+  /** Distinct non-plain direct emphasis keys observed across blocks in this group, in first-seen order. */
+  distinctEmphasisKeys: BlockDirectEmphasisKey[];
+  /** True when multiple distinct direct emphasis kinds share this (role, sourceStyleName) group and cannot be mapped to one character style. */
+  hasAmbiguousDirectEmphasis: boolean;
 }
 
 export interface ArticleReadinessSummary {
@@ -53,6 +70,7 @@ export interface ArticleReadinessSummary {
   ready: boolean;
   blockedCount: number;
   missingRolesCount: number;
+  ambiguousEmphasisGroupsCount: number;
 }
 
 export interface BlockFilterOptions {
@@ -98,14 +116,40 @@ export function blockIsBlocked(block: ContentSegment): boolean {
   );
 }
 
+export function getBlockDirectEmphasisKey(block: ContentSegment): BlockDirectEmphasisKey | null {
+  const bold = block.inlineFormatting.hasBold || block.paragraphFormatting?.hasParagraphDefaultBold === true;
+  const italic = block.inlineFormatting.hasItalic || block.paragraphFormatting?.hasParagraphDefaultItalic === true;
+  const underline = block.inlineFormatting.hasUnderline;
+  if (bold && italic && underline) return 'boldItalicUnderline';
+  if (bold && italic) return 'boldItalic';
+  if (bold && underline) return 'boldUnderline';
+  if (italic && underline) return 'italicUnderline';
+  if (bold) return 'bold';
+  if (italic) return 'italic';
+  if (underline) return 'underline';
+  return null;
+}
+
 export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
-  return (
-    block.inlineFormatting.hasBold ||
-    block.inlineFormatting.hasItalic ||
-    block.inlineFormatting.hasUnderline ||
-    block.paragraphFormatting?.hasParagraphDefaultBold === true ||
-    block.paragraphFormatting?.hasParagraphDefaultItalic === true
-  );
+  return getBlockDirectEmphasisKey(block) !== null;
+}
+
+/**
+ * Resolves the applied paragraph and character style for a single block.
+ * Character styles apply ONLY to blocks that actually carry direct emphasis;
+ * plain sibling blocks in the same `(role, sourceStyleName)` group inherit
+ * only the paragraph style.
+ */
+export function resolveBlockStyleMapping(
+  block: ContentSegment,
+  groupMapping: RoleStyleMappingState | undefined
+): RoleStyleMappingState {
+  return {
+    paragraphStyleId: groupMapping?.paragraphStyleId ?? null,
+    characterStyleId: blockNeedsCharacterStyle(block)
+      ? groupMapping?.characterStyleId ?? null
+      : null,
+  };
 }
 
 export function getActiveEditableStories(stories: IdmlStoryRecord[]): IdmlStoryRecord[] {
@@ -204,6 +248,10 @@ export function summarizeArticleStyleGroups(sortedBlocks: ContentSegment[]): Art
         blockCount: 0,
         blockedCount: 0,
         needsCharacterStyle: false,
+        characterStyleBlockCount: 0,
+        mixedCharacterStyleBlocks: false,
+        distinctEmphasisKeys: [],
+        hasAmbiguousDirectEmphasis: false,
       };
       byKey.set(groupKey, summary);
     }
@@ -211,13 +259,21 @@ export function summarizeArticleStyleGroups(sortedBlocks: ContentSegment[]): Art
     if (blockIsBlocked(block)) {
       summary.blockedCount += 1;
     }
-    if (!summary.needsCharacterStyle && blockNeedsCharacterStyle(block)) {
+    const emphasisKey = getBlockDirectEmphasisKey(block);
+    if (emphasisKey !== null) {
       summary.needsCharacterStyle = true;
+      summary.characterStyleBlockCount += 1;
+      if (!summary.distinctEmphasisKeys.includes(emphasisKey)) {
+        summary.distinctEmphasisKeys.push(emphasisKey);
+      }
     }
   }
 
   for (const summary of byKey.values()) {
     summary.hasSiblingSourceStyles = (groupKeysByRole.get(summary.role)?.size ?? 0) > 1;
+    summary.mixedCharacterStyleBlocks =
+      summary.characterStyleBlockCount > 0 && summary.characterStyleBlockCount < summary.blockCount;
+    summary.hasAmbiguousDirectEmphasis = summary.distinctEmphasisKeys.length > 1;
   }
 
   return [...byKey.values()];
@@ -319,9 +375,13 @@ export function evaluateArticleReadiness(input: {
 
     let blockedCount = 0;
     let missingRolesCount = 0;
+    let ambiguousEmphasisGroupsCount = 0;
 
     for (const styleGroup of styleGroups) {
       blockedCount += styleGroup.blockedCount;
+      if (styleGroup.hasAmbiguousDirectEmphasis) {
+        ambiguousEmphasisGroupsCount += 1;
+      }
       const groupMapping = getMappingForStyleGroup(mapping, styleGroup);
       const hasParagraphStyle = Boolean(groupMapping?.paragraphStyleId);
       const hasCharacterStyle =
@@ -334,6 +394,7 @@ export function evaluateArticleReadiness(input: {
     const ready =
       blocks.length > 0 &&
       blockedCount === 0 &&
+      ambiguousEmphasisGroupsCount === 0 &&
       Boolean(targetStoryId) &&
       styleGroups.length > 0 &&
       missingRolesCount === 0;
@@ -348,6 +409,7 @@ export function evaluateArticleReadiness(input: {
       ready,
       blockedCount,
       missingRolesCount,
+      ambiguousEmphasisGroupsCount,
     };
   });
 }
@@ -383,9 +445,19 @@ export function buildIssueCompositionProposal(input: {
   mode: 'single' | 'issue';
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
+  lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
   idempotencyKey: string;
 }) {
-  const { projectId, sourceIdml, plan, mode, articleReadiness, articleMappings, idempotencyKey } = input;
+  const {
+    projectId,
+    sourceIdml,
+    plan,
+    mode,
+    articleReadiness,
+    articleMappings,
+    lossReportDigestsByArticleId,
+    idempotencyKey,
+  } = input;
   return {
     schemaVersion: SCHEMA_VERSION,
     projectId,
@@ -396,7 +468,13 @@ export function buildIssueCompositionProposal(input: {
     mode,
     articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
       const articleMapping = articleMappings[article.articleId];
+      const lossReportDigest = lossReportDigestsByArticleId?.get(article.articleId);
       const roleStyleMappings = styleGroups.map((styleGroup) => {
+        if (styleGroup.hasAmbiguousDirectEmphasis) {
+          throw new Error(
+            `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}:${styleGroup.role}`
+          );
+        }
         const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
         const characterStyleId = styleGroup.needsCharacterStyle ? mapped?.characterStyleId : null;
         const includeSourceStyleName =
@@ -413,6 +491,7 @@ export function buildIssueCompositionProposal(input: {
         docxFileId: article.sourceFileId,
         docxSha256: article.sourceSha256,
         targetStoryId,
+        ...(lossReportDigest ? { lossReportDigest } : {}),
         roleStyleMappings,
         blocks: blocks.map((block) => ({
           sourceBlockId: block.sourceBlockId,
@@ -433,6 +512,7 @@ export async function createSignedIssueCompositionRequest(input: {
   mode: 'single' | 'issue';
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
+  lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
   idempotencyKey?: string;
 }): Promise<{ digest: string; request: IssueCompositionRequest }> {
   const idempotencyKey =

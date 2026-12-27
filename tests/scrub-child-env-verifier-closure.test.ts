@@ -801,6 +801,13 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   // Compose IDML via API
+  const compiledRes = await fetch(
+    `${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(importedDocx.article.articleId)}/compiled-manuscript`,
+    { headers: { 'X-FolioWeave-Local-Token': localApiToken } },
+  );
+  assert.equal(compiledRes.status, 200, await compiledRes.clone().text());
+  const { lossReportDigest } = await compiledRes.json() as { lossReportDigest: string };
+
   const unsignedCompose = {
     schemaVersion: SCHEMA_VERSION,
     projectId: project.projectId,
@@ -813,6 +820,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
       articleId: importedDocx.article.articleId,
       docxFileId: importedDocx.file.fileId,
       docxSha256: importedDocx.file.sha256,
+      lossReportDigest,
       targetStoryId: targetStory.storyId,
       roleStyleMappings: [...new Set(importedDocx.article.segments.map((s) => s.role))].map((role) => ({
         role,

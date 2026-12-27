@@ -5,7 +5,12 @@ import type {
   ProjectRecord,
   UploadedFileRecord,
 } from '../../packages/contracts/src/common.ts';
-import type { IssueCompositionRecord, IssueCompositionRecordV2, IssueCompositionRequest } from '../../packages/contracts/src/composition.ts';
+import type {
+  CompiledManuscriptCompositionContract,
+  IssueCompositionRecord,
+  IssueCompositionRecordV2,
+  IssueCompositionRequest,
+} from '../../packages/contracts/src/composition.ts';
 import type {
   DesignEra,
   ProvenanceRichLayoutArchetype,
@@ -165,6 +170,47 @@ export interface StoryFlowContinuationResponse {
   result: StoryContinuationPlanningResult;
 }
 
+export interface CompiledManuscriptLossFinding {
+  sourcePath: string;
+  blockId: string | null;
+  construct: string;
+  disposition: 'supported' | 'review-required' | 'unsupported';
+  reason: string;
+  evidenceText: string | null;
+}
+
+export interface CompiledManuscriptLossSummary {
+  totalSourceBlocks: number;
+  supportedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  totalCharacters: number;
+  preservedCharacters: number;
+  reviewRequiredCharacters: number;
+  unsupportedCharacters: number;
+  totalCodePoints: number;
+  tableCount: number;
+  footnoteCount: number;
+  endnoteCount: number;
+  mediaAssetCount: number;
+  fieldReferenceCount: number;
+}
+
+export interface CompiledManuscriptLossReport {
+  format: 'folioweave-docx-loss-accounting-report';
+  version: 1;
+  sourceSha256: string;
+  overallDisposition: 'supported' | 'review-required' | 'unsupported';
+  summary: CompiledManuscriptLossSummary;
+  findings: CompiledManuscriptLossFinding[];
+}
+
+export interface CompiledManuscriptResponse {
+  contract: CompiledManuscriptCompositionContract;
+  lossReport: CompiledManuscriptLossReport;
+  lossReportDigest: string;
+}
+
 export interface StoryFlowRequestIdentity {
   planId: string;
   articleId: string;
@@ -228,6 +274,16 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getCompiledManuscript(
+    projectId: string,
+    articleId: string
+  ): Promise<CompiledManuscriptResponse> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}/compiled-manuscript`,
+      { cache: 'no-store' }
+    ).then((r) => handleJson<CompiledManuscriptResponse>(r));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
