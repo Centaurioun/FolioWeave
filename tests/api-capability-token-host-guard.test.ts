@@ -267,7 +267,7 @@ test('per-boot capability token is required on GET and POST API routes including
   assert.equal(consent.status, 201, consent.body);
 });
 
-test('API capability guard matches Express case-insensitive routes before dispatch', async (t) => {
+test('API capability guard enforces token and origin checks on mixed-case paths while case-sensitive routing rejects non-canonical dispatch', async (t) => {
   const f = await startFixture(t);
   const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects', '/API/PROJECTS/', '/API/projects?view=synthetic'];
   const apiRoot = await sendRawHttp(f.port, {
@@ -288,7 +288,8 @@ test('API capability guard matches Express case-insensitive routes before dispat
       method: 'GET', path: routePath,
       headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin', [LOCAL_API_TOKEN_HEADER]: f.token },
     });
-    assert.equal(authorized.status, 200, `${routePath} with token must retain Express route behavior`);
+    const expectedAuthorizedStatus = routePath === '/api/projects' ? 200 : 404;
+    assert.equal(authorized.status, expectedAuthorizedStatus, `${routePath} with token must respect case-sensitive routing`);
 
     const wrongHost = await sendRawHttp(f.port, {
       method: 'GET', path: routePath,
@@ -314,20 +315,33 @@ test('API capability guard matches Express case-insensitive routes before dispat
   }
   assert.equal(f.repository.listProjects().length, projectCount, 'denied route variants must not create a project');
 
-  const callback = await sendRawHttp(f.port, {
+  const canonicalCallback = await sendRawHttp(f.port, {
+    method: 'POST', path: '/api/native-channel/report',
+    headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(canonicalCallback.status, 409, 'canonical bearer callback route must reach its own credential gate');
+  assert.equal(JSON.parse(canonicalCallback.body).error, 'NATIVE_CHANNEL_REPORT_REFUSED');
+
+  const mixedCaseCallback = await sendRawHttp(f.port, {
     method: 'POST', path: '/API/native-channel/report',
     headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
     body: '{}',
   });
-  assert.equal(callback.status, 409, 'case-insensitive bearer callback route must reach its own credential gate');
-  assert.equal(JSON.parse(callback.body).error, 'NATIVE_CHANNEL_REPORT_REFUSED');
+  assert.equal(mixedCaseCallback.status, 404, 'mixed-case bearer callback route must not match under case-sensitive routing');
 
-  const discoveryPreflight = await sendRawHttp(f.port, {
+  const canonicalDiscoveryPreflight = await sendRawHttp(f.port, {
+    method: 'OPTIONS', path: '/api/native-discovery/report',
+    headers: { Host: f.host, Origin: f.origin },
+  });
+  assert.equal(canonicalDiscoveryPreflight.status, 405, 'canonical discovery OPTIONS exception must reach its own refusal handler');
+  assert.equal(JSON.parse(canonicalDiscoveryPreflight.body).error, 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED');
+
+  const mixedCaseDiscoveryPreflight = await sendRawHttp(f.port, {
     method: 'OPTIONS', path: '/API/NATIVE-DISCOVERY/REPORT',
     headers: { Host: f.host, Origin: f.origin },
   });
-  assert.equal(discoveryPreflight.status, 405, 'the exact case-insensitive discovery OPTIONS exception must reach its own refusal handler');
-  assert.equal(JSON.parse(discoveryPreflight.body).error, 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED');
+  assert.equal(mixedCaseDiscoveryPreflight.status, 404, 'mixed-case discovery OPTIONS path must not match under case-sensitive routing');
 
   const nonExceptionMethod = await sendRawHttp(f.port, {
     method: 'GET', path: '/API/native-channel/report',
@@ -668,9 +682,7 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
     method: 'GET', path: mixedCaseDownloadPath,
     headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
   });
-  assert.equal(mixedCaseWithCookie.status, 200, 'mixed-case route must preserve the existing browser-download cookie contract');
-  assert.equal(mixedCaseWithCookie.headers['content-type'], 'application/pdf');
-  assert.equal(mixedCaseWithCookie.headers['x-content-type-options'], 'nosniff');
-  assert.equal(mixedCaseWithCookie.headers['content-security-policy'], "default-src 'none'; sandbox");
-  assert.match(mixedCaseWithCookie.body, /^%PDF-/);
+  assert.equal(mixedCaseWithCookie.status, 404, 'mixed-case download route must not match under case-sensitive routing or fall through to SPA');
+  assert.equal(mixedCaseWithCookie.headers['set-cookie'], undefined, 'mixed-case API path must not re-issue boot token cookie');
+  assert.equal(mixedCaseWithCookie.body.includes('<!doctype html>'), false);
 });

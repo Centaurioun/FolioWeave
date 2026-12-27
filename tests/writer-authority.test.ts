@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createAppServer } from '../server.ts';
+import { attachSpaFrontend, createAppServer } from '../server.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from '../src/server/graceful-shutdown.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { LocalPairing } from '../src/server/local-pairing.ts';
+import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository, withProjectWriterOperation } from '../src/server/writer-authority.ts';
@@ -545,4 +547,184 @@ test('read-only app rejects every mounted mutating route before persistence', as
     assert.equal(typeof (await response.json() as { error: string }).error, 'string', `${method} ${route}`);
   }
   assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('read-only app rejects mixed-case /API/* routes and allows the four restored read-only GET routes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-case-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  const projects = writer.listProjects();
+  assert.ok(projects.length > 0);
+  const projectId = projects[0]!.projectId;
+  lease.releaseSync();
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const headers = { 'X-FolioWeave-Local-Token': app.locals.localApiToken as string, Origin: origin, 'Content-Type': 'application/json' };
+
+  const { readdir } = await import('node:fs/promises');
+  const before = await readdir(root, { recursive: true });
+
+  const mixedCaseBlocked: Array<[string, string]> = [
+    ['POST', '/API/render-jobs'],
+    ['POST', '/API/operations/approvals'],
+    ['POST', '/API/operations/admit'],
+    ['POST', '/API/projects'],
+    ['POST', '/Api/projects/project/files/file/artifact-sync'],
+    ['GET', '/API/projects'],
+    ['GET', '/API'],
+  ];
+  for (const [method, route] of mixedCaseBlocked) {
+    const response = await fetch(`${origin}${route}`, {
+      method,
+      headers,
+      ...(method === 'POST' ? { body: '{}' } : {}),
+    });
+    assert.equal(response.status, 403, `${method} ${route} must be refused by read-only route gate`);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), { error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+  }
+
+  const restoredReadRoutes = [
+    `/api/projects/${encodeURIComponent(projectId)}/design-dna`,
+    `/api/projects/${encodeURIComponent(projectId)}/design-dna/bundle`,
+    `/api/projects/${encodeURIComponent(projectId)}/articles/missing-article/compiled-manuscript`,
+    '/api/issue-plans/missing-plan/transitions',
+  ];
+  for (const route of restoredReadRoutes) {
+    const response = await fetch(`${origin}${route}`, { headers });
+    assert.ok(
+      response.status === 200 || response.status === 404,
+      `GET ${route} must pass read-only route gate (got ${response.status})`,
+    );
+  }
+
+  assert.deepEqual(await readdir(root, { recursive: true }), before);
+});
+
+test('case-sensitive routing sanitizes /API/* JSON errors and excludes /API/* from SPA token injection', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-api-case-rw-'));
+  const distDir = path.join(root, 'dist');
+  await mkdir(distDir, { recursive: true });
+  await writeFile(path.join(distDir, 'index.html'), '<!doctype html><html><head></head><body>SPA</body></html>', 'utf8');
+
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  const app = await createAppServer({ dataRoot: root, projectRepository: writer });
+  const spa = await attachSpaFrontend(app, { mode: 'static', distPath: distDir });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await spa.close();
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const token = app.locals.localApiToken as string;
+  const headers = { 'X-FolioWeave-Local-Token': token, Origin: origin };
+
+  const malformed = await fetch(`${origin}/API/projects`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: '{broken',
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await malformed.json(), { error: 'API_REQUEST_INVALID' });
+
+  const mixedCasePost = await fetch(`${origin}/API/projects`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: '{"name":"CaseBypass","publicationTitle":"CaseBypass"}',
+  });
+  assert.equal(mixedCasePost.status, 404);
+  assert.equal(writer.listProjects().some((project) => project.name === 'CaseBypass'), false);
+
+  for (const apiPath of ['/API/nonexistent', '/API']) {
+    const response = await fetch(`${origin}${apiPath}`, { headers });
+    assert.equal(response.status, 404, `GET ${apiPath} must not fall through to SPA`);
+    assert.equal(response.headers.get('set-cookie'), null, `GET ${apiPath} must not set local API token cookie`);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const body = await response.text();
+    assert.equal(body.includes(token), false, `GET ${apiPath} must not leak local API token`);
+    assert.equal(body.includes('<!doctype html>'), false, `GET ${apiPath} must not return SPA HTML`);
+  }
+});
+
+test('read-only GET /api/native-discovery/sessions/:sessionId reports expired active record without writing journal', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-read-discovery-'));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  lease.releaseSync();
+
+  let now = Date.now();
+  const journalPath = path.join(root, 'native-discovery-v1', 'journal.json');
+  const writerStore = new NativeDiscoverySessionStore(journalPath, { enabled: true, now: () => now });
+  await writerStore.load();
+  const ticket = await writerStore.activate('21.0.0', '8.0.0');
+  const journalBefore = await readFile(journalPath, 'utf8');
+  assert.ok(journalBefore.includes('"state":"active"'));
+
+  now += 60_001;
+  const pairingSecret = 'read-only-discovery-pairing-secret-1234567890';
+  const localPairing = new LocalPairing(pairingSecret, { now: () => now });
+  const paired = localPairing.pair(pairingSecret);
+  assert.ok(paired);
+
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+    now: () => now,
+    localPairing,
+    nativeDiscoveryEnabled: true,
+    nativeDiscoveryEndpointOrigin: origin,
+  });
+  server.on('request', app);
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const response = await fetch(`${origin}/api/native-discovery/sessions/${encodeURIComponent(ticket.sessionId)}`, {
+    headers: {
+      'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+      Origin: origin,
+      'Sec-Fetch-Site': 'same-origin',
+      Cookie: `folio_local_session=${paired.sessionToken}`,
+    },
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json() as { session: { sessionId: string; state: string } };
+  assert.equal(payload.session.sessionId, ticket.sessionId);
+  assert.equal(payload.session.state, 'expired');
+
+  const journalAfter = await readFile(journalPath, 'utf8');
+  assert.equal(journalAfter, journalBefore, 'read-only status read must not modify discovery journal on disk');
 });

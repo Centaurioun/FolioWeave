@@ -214,6 +214,7 @@ export interface AppServerOptions {
   claimJournal?: ApprovalClaimJournal;
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
+  localPairing?: LocalPairing;
   pairingSecret?: string;
   approvalHmacKey?: string;
   materializationWorkspace?: string;
@@ -305,6 +306,11 @@ function getOperationContext(
     approvedOperationIds,
     resolvedFieldSnapshot,
   };
+}
+
+function isApiRequestPath(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
+  return normalized === '/api' || normalized.startsWith('/api/');
 }
 
 function getCookie(req: express.Request, name: string): string | undefined {
@@ -418,7 +424,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
     assertProjectRepositoryWritable(repository);
   }
-  const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
+  const localPairing = options.localPairing ?? new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
     now: options.now,
   });
   const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
@@ -436,6 +442,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+    readOnly,
   });
   if (!readOnly) {
     await nativeDiscovery.load();
@@ -523,7 +530,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
   const resolveExpectedOrigin = (req: express.Request): string | undefined => {
     if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
-    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath.startsWith('/api/native-discovery/') || normalizedPath === '/api/local-identity/status') {
       return discoveryEndpointOrigin;
     }
     const socketPort = req.socket?.localPort;
@@ -574,6 +582,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     });
 
   const app = express();
+  app.set('case sensitive routing', true);
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
@@ -590,8 +599,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     });
   }
   app.use((req, res, next) => {
-    const normalizedPath = req.path.toLowerCase();
-    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
+    if (!isApiRequestPath(req.path)) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -613,16 +621,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (readOnly) {
     const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
       ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+      ['GET', /^\/api\/projects\/[^/]+\/design-dna$/], ['GET', /^\/api\/projects\/[^/]+\/design-dna\/bundle$/],
+      ['GET', /^\/api\/projects\/[^/]+\/articles\/[^/]+\/compiled-manuscript$/],
       ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
       ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
       ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
+      ['GET', /^\/api\/issue-plans\/[^/]+\/transitions$/],
       ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
       ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
       ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
       ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
     ];
     app.use((req, res, next) => {
-      if (!req.path.startsWith('/api/')) return next();
+      if (!isApiRequestPath(req.path)) return next();
       if (readOnlyApiRoutes.some(([method, route]) => req.method === method && route.test(req.path))) return next();
       return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
     });
@@ -2976,7 +2987,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (!isApiRequestPath(req.path)) return next(error);
     res.setHeader('Cache-Control', 'no-store');
     const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
     return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
@@ -3023,7 +3034,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      if (isApiRequestPath(req.path)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -3039,7 +3050,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    if (isApiRequestPath(req.path)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);
