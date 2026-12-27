@@ -18,6 +18,7 @@ import {
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import { runDesignDnaEraMutation } from './designDnaEraActions.ts';
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -1232,86 +1233,37 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     viewedState: viewedDesignDnaState,
   });
 
-  const handleExtractDesignDna = async (options?: {
-    eraId?: string;
-    eraLabel?: string;
-  }): Promise<boolean> => {
-    if (!selectedProjectId) return false;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignEraError(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
-      if (!op.isCurrent()) return false;
-      const nextEraId = res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = nextEraId;
-      setSelectedDesignEraId(nextEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: nextEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return false;
-      setStatusBanner({
-        type: 'success',
-        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
-      });
-      return true;
-    } catch (err) {
-      if (!op.isCurrent()) return false;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-      return false;
-    } finally {
-      op.finish();
-    }
-  };
+  const handleExtractDesignDna = (options?: { eraId?: string; eraLabel?: string }): Promise<boolean> =>
+    runDesignDnaEraMutation({
+      selectedProjectId,
+      beginOperation: () => sessionController.beginOperation({ trackBusy: true }),
+      selectedDesignEraIdRef,
+      setSelectedDesignEraId,
+      setViewedDesignDnaState,
+      setStatusBanner,
+      setDesignEraError,
+      setDesignDnaActionError,
+      refreshWorkspace,
+      runRequest: (projectId) => apiClient.extractDesignDna(projectId, options ?? {}),
+      formatSuccessMessage: (res) =>
+        `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
+    });
 
-  const handleSelectDesignEra = async (payload: {
-    eraId: string;
-    expectedStateVersion: number;
-  }) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignEraError(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.setActiveDesignEra(op.session.projectId, payload);
-      if (!op.isCurrent()) return;
-      const nextEraId = res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = nextEraId;
-      setSelectedDesignEraId(nextEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: nextEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'success',
-        text: `Aktif tasarım dönemi değiştirildi (${res.designDna.activeEraId} · ${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip).`,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-    } finally {
-      op.finish();
-    }
+  const handleSelectDesignEra = async (payload: { eraId: string; expectedStateVersion: number }) => {
+    await runDesignDnaEraMutation({
+      selectedProjectId,
+      beginOperation: () => sessionController.beginOperation({ trackBusy: true }),
+      selectedDesignEraIdRef,
+      setSelectedDesignEraId,
+      setViewedDesignDnaState,
+      setStatusBanner,
+      setDesignEraError,
+      setDesignDnaActionError,
+      refreshWorkspace,
+      runRequest: (projectId) => apiClient.setActiveDesignEra(projectId, payload),
+      formatSuccessMessage: (res) =>
+        `Aktif tasarım dönemi değiştirildi (${res.designDna.activeEraId} · ${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip).`,
+    });
   };
 
   const handleReviewDesignDnaRule = async (

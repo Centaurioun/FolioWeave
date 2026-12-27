@@ -47,6 +47,11 @@ import {
   syncDesignProfileFromLibrary,
 } from './design-dna-state.ts';
 import {
+  applyDesignDnaReviewTransition,
+  transitionActiveDesignEraState,
+  type DesignDnaReviewInput,
+} from './design-dna-active-era.ts';
+import {
   isSourceBlobRequired,
   parseAndValidatePersistedWorkspace,
   projectSourceBlobFileName,
@@ -1267,182 +1272,96 @@ export class ProjectRepository {
     };
   }
 
+  private getWritableDesignDnaContext(
+    projectId: string,
+    sampleErrorMessage: string,
+    missingProjectMessage = `PROJE_BULUNAMADI: "${projectId}"`
+  ): { state: PersistedProjectDesignDnaState; existingProfile: DesignProfile } {
+    const project = this.projects.get(projectId);
+    if (!project) throw new Error(missingProjectMessage);
+    if (project.isSampleData) throw new Error(sampleErrorMessage);
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId);
+    if (!state || !existingProfile) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    return { state, existingProfile };
+  }
+
   setActiveDesignEra(
     projectId: string,
     eraId: string,
     expectedStateVersion: number
   ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
     this.assertWritable();
-    const project = this.projects.get(projectId);
-    if (!project) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
-    }
-    if (project.isSampleData) {
-      throw new Error(
-        'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde aktif tasarım dönemi değiştirilemez.'
-      );
-    }
-    const state = this.designDnaStates.get(projectId);
-    const existingProfile = this.designProfiles.get(projectId);
-    if (!state || !existingProfile) {
-      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
-    }
-    assertDesignDnaStateVersion(state, expectedStateVersion);
-
-    const normalizedEraId = eraId.trim();
-    const hasEraMetadata = state.eras.some((era) => era.eraId === normalizedEraId);
-    const hasEraLibraryItems =
-      state.library.archetypes.some((arch) => arch.designEraId === normalizedEraId) ||
-      state.library.rules.some((rule) => rule.designEraId === normalizedEraId);
-    if (!hasEraMetadata && !hasEraLibraryItems) {
-      throw new Error(
-        `DESIGN_DNA_ERA_NOT_FOUND: "${normalizedEraId}" kimlikli tasarım dönemi bulunamadı.`
-      );
-    }
-
-    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
-      ...state,
-      stateVersion: state.stateVersion + 1,
-      activeEraId: normalizedEraId,
-    });
-    const nextProfile = syncDesignProfileFromLibrary({
+    const { state, existingProfile } = this.getWritableDesignDnaContext(
+      projectId,
+      'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde aktif tasarım dönemi değiştirilemez.',
+      `PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`
+    );
+    const { nextState, nextProfile, designDna } = transitionActiveDesignEraState({
+      state,
       existingProfile,
-      state: nextState,
+      eraId,
+      expectedStateVersion,
     });
-
     this.designDnaStates.set(projectId, nextState);
     this.designProfiles.set(projectId, nextProfile);
     this.persist();
+    return { designProfile: nextProfile, designDna };
+  }
 
+  reviewDesignDnaRule(projectId: string, ruleId: string, input: DesignDnaReviewInput) {
+    const { state, existingProfile } = this.getWritableDesignDnaContext(
+      projectId,
+      'ORNEK_PROJE_SALT_OKUNUR: Örnek proje kuralları değiştirilemez.'
+    );
+    const result = applyDesignDnaReviewTransition({
+      state,
+      existingProfile,
+      review: input,
+      applyToStore: (store, expectedEraId) =>
+        store.reviewRule(ruleId, {
+          decision: input.decision,
+          actorId: input.actorId,
+          reason: input.reason,
+          expectedEraId,
+        }),
+    });
+    this.designDnaStates.set(projectId, result.nextState);
+    this.designProfiles.set(projectId, result.nextProfile);
+    this.persist();
     return {
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState),
+      rule: result.updated,
+      designProfile: result.responseProfile,
+      designDna: result.designDna,
     };
   }
 
-  reviewDesignDnaRule(
-    projectId: string,
-    ruleId: string,
-    input: {
-      decision: 'approved' | 'rejected';
-      actorId: string;
-      reason: string;
-      expectedEraId?: string;
-      expectedStateVersion: number;
-    }
-  ) {
-    const project = this.projects.get(projectId);
-    if (!project) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
-    }
-    if (project.isSampleData) {
-      throw new Error('ORNEK_PROJE_SALT_OKUNUR: Örnek proje kuralları değiştirilemez.');
-    }
-    const state = this.designDnaStates.get(projectId);
-    const existingProfile = this.designProfiles.get(projectId);
-    if (!state || !existingProfile) {
-      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
-    }
-    assertDesignDnaStateVersion(state, input.expectedStateVersion);
-
-    const store = ArchetypeLibraryStore.fromJSON(state.library);
-    const updatedRule = store.reviewRule(ruleId, {
-      decision: input.decision,
-      actorId: input.actorId,
-      reason: input.reason,
-      expectedEraId: input.expectedEraId ?? state.activeEraId,
-    });
-    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
-      ...state,
-      stateVersion: state.stateVersion + 1,
-      library: store.toJSON(),
-    });
-    const nextProfile = syncDesignProfileFromLibrary({
+  reviewDesignDnaArchetype(projectId: string, archetypeId: string, input: DesignDnaReviewInput) {
+    const { state, existingProfile } = this.getWritableDesignDnaContext(
+      projectId,
+      'ORNEK_PROJE_SALT_OKUNUR: Örnek proje arketipleri değiştirilemez.'
+    );
+    const result = applyDesignDnaReviewTransition({
+      state,
       existingProfile,
-      state: nextState,
+      review: input,
+      applyToStore: (store, expectedEraId) =>
+        store.reviewArchetype(archetypeId, {
+          decision: input.decision,
+          actorId: input.actorId,
+          reason: input.reason,
+          expectedEraId,
+        }),
     });
-
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
+    this.designDnaStates.set(projectId, result.nextState);
+    this.designProfiles.set(projectId, result.nextProfile);
     this.persist();
-
-    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
-    const responseProfile =
-      responseEraId !== nextState.activeEraId
-        ? syncDesignProfileFromLibrary({
-            existingProfile: nextProfile,
-            state: nextState,
-            eraId: responseEraId,
-          })
-        : nextProfile;
-
     return {
-      rule: updatedRule,
-      designProfile: responseProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
-    };
-  }
-
-  reviewDesignDnaArchetype(
-    projectId: string,
-    archetypeId: string,
-    input: {
-      decision: 'approved' | 'rejected';
-      actorId: string;
-      reason: string;
-      expectedEraId?: string;
-      expectedStateVersion: number;
-    }
-  ) {
-    const project = this.projects.get(projectId);
-    if (!project) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
-    }
-    if (project.isSampleData) {
-      throw new Error('ORNEK_PROJE_SALT_OKUNUR: Örnek proje arketipleri değiştirilemez.');
-    }
-    const state = this.designDnaStates.get(projectId);
-    const existingProfile = this.designProfiles.get(projectId);
-    if (!state || !existingProfile) {
-      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
-    }
-    assertDesignDnaStateVersion(state, input.expectedStateVersion);
-
-    const store = ArchetypeLibraryStore.fromJSON(state.library);
-    const updatedArchetype = store.reviewArchetype(archetypeId, {
-      decision: input.decision,
-      actorId: input.actorId,
-      reason: input.reason,
-      expectedEraId: input.expectedEraId ?? state.activeEraId,
-    });
-    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
-      ...state,
-      stateVersion: state.stateVersion + 1,
-      library: store.toJSON(),
-    });
-    const nextProfile = syncDesignProfileFromLibrary({
-      existingProfile,
-      state: nextState,
-    });
-
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.persist();
-
-    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
-    const responseProfile =
-      responseEraId !== nextState.activeEraId
-        ? syncDesignProfileFromLibrary({
-            existingProfile: nextProfile,
-            state: nextState,
-            eraId: responseEraId,
-          })
-        : nextProfile;
-
-    return {
-      archetype: updatedArchetype,
-      designProfile: responseProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
+      archetype: result.updated,
+      designProfile: result.responseProfile,
+      designDna: result.designDna,
     };
   }
 
