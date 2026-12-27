@@ -276,9 +276,9 @@ export function extractArticleEmphasisRequirements(
       const blockNamedStyles = new Set<string>();
 
       for (const run of compiledBlock.runs) {
-        if (run.formatting.characterStyle !== null && run.formatting.characterStyle.length > 0) {
-          blockNamedStyles.add(run.formatting.characterStyle);
-          continue;
+        const namedStyle = run.formatting.characterStyle;
+        if (namedStyle !== null && namedStyle.length > 0) {
+          blockNamedStyles.add(namedStyle);
         }
         const directKey = resolveRunDirectEmphasisKey(run.formatting);
         if (directKey !== null) {
@@ -286,6 +286,7 @@ export function extractArticleEmphasisRequirements(
           continue;
         }
         if (
+          (namedStyle === null || namedStyle.length === 0) &&
           !blockHasPartialInline &&
           (segment?.paragraphFormatting?.hasParagraphDefaultBold ||
             segment?.paragraphFormatting?.hasParagraphDefaultItalic)

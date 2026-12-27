@@ -1155,7 +1155,11 @@ async function buildNamedStyleWithExplicitOffDocx(): Promise<Buffer> {
   const documentFile = zip.file('word/document.xml');
   assert.ok(documentFile);
   const documentXml = await documentFile.async('string');
-  const overrideParagraph = '<w:p><w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:b w:val="0"/></w:rPr><w:t xml:space="preserve"> vurgu kapalı </w:t></w:r></w:p>';
+  const overrideParagraph = '<w:p>' +
+    '<w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:b w:val="0"/></w:rPr><w:t xml:space="preserve"> kalın kapalı </w:t></w:r>' +
+    '<w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:i w:val="false"/></w:rPr><w:t xml:space="preserve"> italik kapalı </w:t></w:r>' +
+    '<w:r><w:rPr><w:rStyle w:val="Emphasis"/><w:u w:val="none"/></w:rPr><w:t xml:space="preserve"> altı çizili kapalı </w:t></w:r>' +
+    '</w:p>';
   assert.ok(documentXml.includes('</w:body>'));
   zip.file('word/document.xml', documentXml.replace('</w:body>', `${overrideParagraph}</w:body>`));
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
@@ -1186,7 +1190,7 @@ function makeRequestedCompositionArticle(
   };
 }
 
-test('synthetic DOCX named character style plus direct emphasis fails closed unless both resolve to one explicit composite style', async () => {
+test('synthetic DOCX named style and direct emphasis expose both Composer mappings and require one explicit composite target', async () => {
   const docxBytes = await buildCombinedNamedStyleAndDirectEmphasisDocx();
   const article = await parseDocxBuffer(docxBytes, {
     articleId: 'art-combined-style-emphasis',
@@ -1204,6 +1208,18 @@ test('synthetic DOCX named character style plus direct emphasis fails closed unl
     underline: false,
     characterStyle: 'Emphasis',
   });
+  const requirements = extractArticleEmphasisRequirements(
+    article.segments,
+    compiled.contract,
+    summarizeArticleStyleGroups(article.segments),
+  );
+  assert.ok(requirements.directEmphasis.some((item) => item.key === 'boldItalic'));
+  assert.ok(requirements.namedCharacterStyles.some((item) => item.styleName === 'Emphasis'));
+  const compositeMappings = {
+    boldItalic: 'CharacterStyle/NamedEmphasisBoldItalic',
+    characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasisBoldItalic' },
+  };
+  assert.deepEqual(sanitizeEmphasisStyleMappings(compositeMappings), compositeMappings);
 
   const requested = makeRequestedCompositionArticle(article, compiled.lossReportDigest, {
     bold: 'CharacterStyle/Bold',
@@ -1216,19 +1232,53 @@ test('synthetic DOCX named character style plus direct emphasis fails closed unl
     /COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED/
   );
 
-  const explicitlyCombined = {
-    ...requested,
-    emphasisStyleMappings: {
-      bold: 'CharacterStyle/Bold',
-      italic: 'CharacterStyle/Italic',
-      boldItalic: 'CharacterStyle/NamedEmphasisBoldItalic',
-      characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasisBoldItalic' },
+  const styleGroups = summarizeArticleStyleGroups(article.segments);
+  const articleMappings = {
+    [article.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+      emphasisStyleMappings: {
+        bold: 'CharacterStyle/Bold',
+        italic: 'CharacterStyle/Italic',
+        boldItalic: 'CharacterStyle/NamedEmphasisBoldItalic',
+        characterStyles: { Emphasis: 'CharacterStyle/NamedEmphasisBoldItalic' },
+      },
     },
   };
+  const articleReadiness = evaluateArticleReadiness({
+    selectedArticles: [article],
+    sortedBlocksByArticleId: new Map([[article.articleId, article.segments]]),
+    roleSummariesByArticleId: new Map([[article.articleId, summarizeArticleRoles(article.segments)]]),
+    styleGroupsByArticleId: new Map([[article.articleId, styleGroups]]),
+    compiledContractsByArticleId: new Map([[article.articleId, compiled.contract]]),
+    articleMappings,
+    activeEditableStoryIds: new Set(['u1a4']),
+  });
+  assert.equal(articleReadiness[0]?.ready, true);
+  assert.equal(articleReadiness[0]?.missingEmphasisCount, 0);
+  const { request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-combined-format',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan: makePlan([{ articleId: article.articleId, targetStoryId: 'u1a4' }]),
+    mode: 'single',
+    articleReadiness,
+    articleMappings,
+    lossReportDigestsByArticleId: new Map([[article.articleId, compiled.lossReportDigest]]),
+    idempotencyKey: 'combined-named-and-direct-format',
+  });
+  const signedArticle = IssueCompositionRequestSchema.parse(request).articles[0]!;
+  assert.deepEqual(signedArticle.emphasisStyleMappings?.characterStyles, {
+    Emphasis: 'CharacterStyle/NamedEmphasisBoldItalic',
+  });
+  assert.equal(signedArticle.emphasisStyleMappings?.boldItalic, 'CharacterStyle/NamedEmphasisBoldItalic');
   const resolved = await validateAndResolveCompiledArticle({
     article,
     sourceDocxBytes: docxBytes,
-    requested: explicitlyCombined,
+    requested: signedArticle,
   });
   const outputRun = resolved.paragraphs.flatMap((paragraph) => paragraph.characterRuns ?? [])
     .find((run) => run.text === ' birleşik biçim ');
@@ -1248,7 +1298,7 @@ test('synthetic DOCX explicit false formatting over a named style is refused unt
   const compiled = await compileArticleForComposition({ article, sourceDocxBytes: docxBytes });
   const overrideRun = compiled.compilation.ir.blocks
     .flatMap((block) => block.kind === 'paragraph' ? block.runs : [])
-    .find((run) => run.text === ' vurgu kapalı ');
+    .find((run) => run.text === ' kalın kapalı ');
   assert.ok(overrideRun);
   assert.deepEqual(overrideRun.formatting, {
     bold: false,
@@ -1256,7 +1306,18 @@ test('synthetic DOCX explicit false formatting over a named style is refused unt
     underline: false,
     characterStyle: 'Emphasis',
   });
-  assert.ok(compiled.lossReport.findings.some((finding) => finding.construct === 'run-formatting-explicit-off-toggle:bold'));
+  assert.deepEqual(
+    compiled.lossReport.findings
+      .map((finding) => finding.construct)
+      .filter((construct) => construct.startsWith('run-formatting-explicit-off-toggle:'))
+      .filter((construct, index, all) => all.indexOf(construct) === index)
+      .sort(),
+    [
+      'run-formatting-explicit-off-toggle:bold',
+      'run-formatting-explicit-off-toggle:italic',
+      'run-formatting-explicit-off-toggle:underline',
+    ],
+  );
   await assert.rejects(
     validateAndResolveCompiledArticle({
       article,
