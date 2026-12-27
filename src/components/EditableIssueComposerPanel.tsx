@@ -33,7 +33,6 @@ import {
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
   filterArticleBlocks,
-  formatDirectEmphasisLabel,
   formatEditorialRoleLabel,
   formatEmphasisKeyLabel,
   getActiveEditableStories,
@@ -46,6 +45,10 @@ import {
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
 } from './composerModel.ts';
+import {
+  ComposerArticleEmphasisSummaryTable,
+  ComposerStyleGroupEmphasisSelectors,
+} from './ComposerEmphasisSelectors.tsx';
 
 export interface EditableIssueComposerPanelProps {
   projectId: string;
@@ -1382,79 +1385,16 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                       {styleGroup.requiresEmphasisMappings &&
                         (styleGroup.distinctEmphasisKeys.length > 0 ||
                           styleGroup.distinctCharacterStyleNames.length > 0) && (
-                          <div className="space-y-2 border-t border-[#E7E2D8]/70 pt-2.5">
-                            <p className="text-[11px] leading-4 text-[#625C56]">
-                              Satır içi vurgu eşlemeleri bu makaledeki tüm stil grupları için ortak uygulanır.
-                            </p>
-                            {styleGroup.distinctEmphasisKeys.map((emphasisKey) => (
-                              <div key={emphasisKey}>
-                                <label
-                                  className="mb-1 block text-xs font-medium text-[#57534E]"
-                                  htmlFor={`emphasis-${currentArticle.articleId}-${controlSuffix}-${emphasisKey}`}
-                                >
-                                  Karakter stili · {formatEmphasisKeyLabel(emphasisKey)}
-                                </label>
-                                <select
-                                  id={`emphasis-${currentArticle.articleId}-${controlSuffix}-${emphasisKey}`}
-                                  data-role={styleGroup.role}
-                                  data-source-style={styleGroup.sourceStyleName ?? ''}
-                                  data-emphasis-key={emphasisKey}
-                                  className={inputClass}
-                                  value={currentArticleMapping?.emphasisStyleMappings?.[emphasisKey] ?? ''}
-                                  onChange={(event) =>
-                                    updateArticleEmphasisStyle(
-                                      currentArticle.articleId,
-                                      emphasisKey,
-                                      event.target.value
-                                    )
-                                  }
-                                >
-                                  <option value="">Stil seçilmedi</option>
-                                  {characterStyles.map((style) => (
-                                    <option key={style.styleId} value={style.styleId}>
-                                      {style.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            ))}
-                            {styleGroup.distinctCharacterStyleNames.map((docxStyleName, styleIdx) => (
-                              <div key={docxStyleName}>
-                                <label
-                                  className="mb-1 block text-xs font-medium text-[#57534E]"
-                                  htmlFor={`charstyle-${currentArticle.articleId}-${controlSuffix}-${styleIdx}`}
-                                >
-                                  DOCX karakter stili: {docxStyleName}
-                                </label>
-                                <select
-                                  id={`charstyle-${currentArticle.articleId}-${controlSuffix}-${styleIdx}`}
-                                  data-role={styleGroup.role}
-                                  data-source-style={styleGroup.sourceStyleName ?? ''}
-                                  data-docx-character-style={docxStyleName}
-                                  className={inputClass}
-                                  value={
-                                    currentArticleMapping?.emphasisStyleMappings?.characterStyles?.[
-                                      docxStyleName
-                                    ] ?? ''
-                                  }
-                                  onChange={(event) =>
-                                    updateArticleNamedCharacterStyle(
-                                      currentArticle.articleId,
-                                      docxStyleName,
-                                      event.target.value
-                                    )
-                                  }
-                                >
-                                  <option value="">Stil seçilmedi</option>
-                                  {characterStyles.map((style) => (
-                                    <option key={style.styleId} value={style.styleId}>
-                                      {style.name}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            ))}
-                          </div>
+                          <ComposerStyleGroupEmphasisSelectors
+                            articleId={currentArticle.articleId}
+                            controlSuffix={controlSuffix}
+                            styleGroup={styleGroup}
+                            emphasisStyleMappings={currentArticleMapping?.emphasisStyleMappings}
+                            characterStyles={characterStyles}
+                            inputClass={inputClass}
+                            onEmphasisStyleChange={updateArticleEmphasisStyle}
+                            onNamedCharacterStyleChange={updateArticleNamedCharacterStyle}
+                          />
                         )}
 
                       {styleGroup.blockedCount > 0 && (
@@ -1693,49 +1633,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                     </table>
 
                     {hasEmphasisSummary && (
-                      <div className="rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5">
-                        <p className="mb-1.5 text-xs font-semibold text-[#1C1917]">
-                          Makale vurgu ve karakter stili eşlemeleri
-                        </p>
-                        <table className="w-full border-collapse text-left text-xs">
-                          <thead>
-                            <tr className="border-b border-[#E7E2D8] text-[#625C56]">
-                              <th className="py-1 font-medium">Vurgu / DOCX karakter stili</th>
-                              <th className="py-1 font-medium">IDML karakter stili</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
-                            {emphasisRequirements.directEmphasis.map((item) => {
-                              const mappedId = sanitizedEmphasis?.[item.key];
-                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
-                              return (
-                                <tr key={`review-direct-${item.key}`}>
-                                  <td className="py-1 pr-2 text-[#57534E]">
-                                    {formatDirectEmphasisLabel(item.key)} ({item.blockCount} blok)
-                                  </td>
-                                  <td className="py-1 break-words">
-                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                            {emphasisRequirements.namedCharacterStyles.map((item) => {
-                              const mappedId = sanitizedEmphasis?.characterStyles?.[item.styleName];
-                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
-                              return (
-                                <tr key={`review-named-${item.styleName}`}>
-                                  <td className="py-1 pr-2 text-[#57534E]">
-                                    DOCX: {item.styleName} ({item.blockCount} blok)
-                                  </td>
-                                  <td className="py-1 break-words">
-                                    {mappedStyle?.name ?? mappedId ?? 'atanmadı'}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                      <ComposerArticleEmphasisSummaryTable
+                        emphasisRequirements={emphasisRequirements}
+                        sanitizedEmphasis={sanitizedEmphasis}
+                        stylesById={stylesById}
+                      />
                     )}
 
                     <button
