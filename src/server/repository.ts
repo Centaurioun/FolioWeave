@@ -4,9 +4,7 @@ import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
 import {
   DesignProfile,
-  DesignProfileSchema,
   IdmlInspectionReport,
-  IdmlInspectionReportSchema,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
@@ -15,18 +13,16 @@ import {
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
-  ProjectRecordSchema,
   SCHEMA_VERSION,
   StructuredArticle,
-  StructuredArticleSchema,
   UploadedFileRecord,
-  UploadedFileRecordSchema,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
-import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+import { estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
+import { ProjectWorkspaceIndex } from './workspace-index.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -50,8 +46,13 @@ import {
   buildProjectDesignDnaSummary,
   extractProjectDesignDna,
   syncDesignProfileFromLibrary,
-  validatePersistedProjectDesignDnaState,
 } from './design-dna-state.ts';
+import {
+  isSourceBlobRequired,
+  parseAndValidatePersistedWorkspace,
+  projectSourceBlobFileName,
+  type PersistedWorkspace,
+} from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
@@ -71,20 +72,6 @@ export function sanitizeFilename(rawName: string): string {
   return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
 }
 
-interface PersistedWorkspace {
-  schemaVersion: 1;
-  projects: ProjectRecord[];
-  files: UploadedFileRecord[];
-  idmlReports: Array<[string, IdmlInspectionReport]>;
-  articles: Array<[string, StructuredArticle]>;
-  issuePlans: Array<[string, VersionedIssuePlan]>;
-  designProfiles: Array<[string, DesignProfile]>;
-  issueCompositions: Array<[string, IssueCompositionRecord]>;
-  issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
-  designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
-}
-
-const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_WORKSPACE_STORED_FILES = 256;
 const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
@@ -189,15 +176,7 @@ export class ProjectRepository {
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
-  private filesByProject = new Map<string, Map<string, UploadedFileRecord>>();
-  private idmlReportsByProject = new Map<string, Map<string, IdmlInspectionReport>>();
-  private articlesByProject = new Map<string, Map<string, StructuredArticle>>();
-  private articleBySourceFileId = new Map<string, StructuredArticle>();
-  private issuePlansByProject = new Map<string, Map<string, VersionedIssuePlan>>();
-  private issueCompositionsByProject = new Map<string, Map<string, IssueCompositionRecord>>();
-  private derivedArchetypesCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
-  private projectRevisions = new Map<string, number>();
-  private committedProjectRevisions = new Map<string, number>();
+  private workspaceIndex = new ProjectWorkspaceIndex();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private activeBlobBytes = 0;
@@ -300,40 +279,14 @@ export class ProjectRepository {
     const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
     let manifestBytes: string;
     try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-    const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-    if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-        !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-      throw new Error('Invalid project workspace manifest');
-    }
-    const parsed: PersistedWorkspace = {
-      schemaVersion: 1,
-      projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-      files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-      idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-      articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-      issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-      designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-      issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      ...(raw.issuePlanTransitions !== undefined
-        ? { issuePlanTransitions: raw.issuePlanTransitions.map((value) => IssuePlanTransitionAuditRecordSchema.parse(value)) }
-        : {}),
-      designDnaStates: (raw.designDnaStates ?? []).map(([id, value]) => [id, PersistedProjectDesignDnaStateSchema.parse(value)]),
-    };
+    const validated = parseAndValidatePersistedWorkspace(manifestBytes);
     validateBlobsDirBeforeReading?.();
-    const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-    const filesById = new Map<string, UploadedFileRecord>();
-    if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
-    for (const project of parsed.projects) this.projects.set(project.projectId, project);
-    for (const file of parsed.files) {
-      if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-        throw new Error('Persisted source file identity or project reference is invalid');
-      }
-      filesById.set(file.fileId, file);
-      this.files.set(file.fileId, file);
-      if (file.status === 'rejected' || file.status === 'unsupported') {
+    const loadedBuffers = new Map<string, Buffer>();
+    for (const file of validated.workspace.files) {
+      if (!isSourceBlobRequired(file.status)) {
         continue;
       }
-      const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
+      const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
       const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
       let bytes: Buffer;
       try {
@@ -344,70 +297,24 @@ export class ProjectRepository {
       if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
         throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
       }
-      this.fileBuffers.set(file.fileId, bytes);
+      loadedBuffers.set(file.fileId, bytes);
     }
-    for (const [id, value] of parsed.idmlReports) {
-      const source = filesById.get(id);
-      if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
-      this.idmlReports.set(id, value);
-    }
-    for (const [id, value] of parsed.articles) {
-      const source = filesById.get(value.sourceFileId);
-      if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
-      this.articles.set(id, value);
-    }
-    for (const [id, value] of parsed.issuePlans) {
-      if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
-      for (const item of value.articles) {
-        const article = this.articles.get(item.articleId);
-        if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
-        if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
-      }
-      this.issuePlans.set(id, value);
-    }
-    for (const [id, value] of parsed.designProfiles) {
-      if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
-      this.designProfiles.set(id, value);
-    }
-    for (const [id, value] of parsed.issueCompositions) {
-      if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
-      this.issueCompositions.set(id, value);
-    }
-    this.issuePlanTransitions = [];
-    for (const transition of parsed.issuePlanTransitions ?? []) {
-      if (!projectIds.has(transition.projectId) || !this.issuePlans.has(transition.planId)) {
-        throw new Error('Persisted issue plan transition reference is invalid');
-      }
-      this.issuePlanTransitions.push(transition);
-    }
-    const seenDesignDnaProjectIds = new Set<string>();
-    for (const [id, value] of parsed.designDnaStates ?? []) {
-      if (seenDesignDnaProjectIds.has(id)) {
-        throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
-      }
-      const ownerProject = this.projects.get(id);
-      if (!ownerProject) {
-        throw new Error('Persisted Design DNA state project reference is invalid');
-      }
-      seenDesignDnaProjectIds.add(id);
-      const ownedIdmlReports = Array.from(this.idmlReports.values()).filter(
-        (report) => filesById.get(report.fileId)?.projectId === id
-      );
-      validatePersistedProjectDesignDnaState({
-        projectId: ownerProject.projectId,
-        publicationName: ownerProject.publicationTitle,
-        isSampleData: ownerProject.isSampleData,
-        ownedIdmlReports,
-        state: value,
-      });
-      this.designDnaStates.set(id, value);
-    }
-    return parsed;
+    for (const [id, project] of validated.projectsById) this.projects.set(id, project);
+    for (const [id, file] of validated.filesById) this.files.set(id, file);
+    for (const [id, bytes] of loadedBuffers) this.fileBuffers.set(id, bytes);
+    for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
+    for (const [id, value] of validated.articlesById) this.articles.set(id, value);
+    for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
+    for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
+    for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
+    this.issuePlanTransitions = [...validated.issuePlanTransitions];
+    for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
+    return validated.workspace;
   }
 
   private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
-    this.derivedArchetypesCache.clear();
+    this.workspaceIndex.invalidateDerivedArchetypes();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
     if (readOnly) {
@@ -428,9 +335,7 @@ export class ProjectRepository {
       const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
       this.reconcileSourceStorageDirectory();
       this.rebuildSecondaryIndexes();
-      this.derivedArchetypesCache.clear();
-      this.projectRevisions.clear();
-      for (const project of parsed.projects) this.projectRevisions.set(project.projectId, 1);
+      this.workspaceIndex.resetRevisions(parsed.projects.map((p) => p.projectId));
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
       return;
@@ -467,8 +372,8 @@ export class ProjectRepository {
       isSampleData: true,
     };
     this.projects.set(demoProjectId, demoProject);
-    this.ensureProjectIndexBuckets(demoProjectId);
-    this.bumpProjectRevision(demoProjectId);
+    this.workspaceIndex.ensureProject(demoProjectId);
+    this.workspaceIndex.bumpRevision(demoProjectId);
     this.designProfiles.set(demoProjectId, getSampleDesignProfile());
 
     // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
@@ -554,8 +459,8 @@ export class ProjectRepository {
     };
 
     this.issuePlans.set(demoPlan.planId, demoPlan);
-    this.indexIssuePlan(demoPlan);
-    this.bumpProjectRevision(demoProjectId);
+    this.workspaceIndex.indexIssuePlan(demoPlan);
+    this.workspaceIndex.bumpRevision(demoProjectId);
     this.initialized = true;
     this.persist();
   }
@@ -589,15 +494,7 @@ export class ProjectRepository {
     this.issueCompositions.clear();
     this.issuePlanTransitions = [];
     this.designDnaStates.clear();
-    this.filesByProject.clear();
-    this.idmlReportsByProject.clear();
-    this.articlesByProject.clear();
-    this.articleBySourceFileId.clear();
-    this.issuePlansByProject.clear();
-    this.issueCompositionsByProject.clear();
-    this.derivedArchetypesCache.clear();
-    this.projectRevisions.clear();
-    this.committedProjectRevisions.clear();
+    this.workspaceIndex.clear();
     this.committedWorkspace = null;
     this.committedFileBuffers.clear();
     this.activeBlobBytes = 0;
@@ -630,62 +527,30 @@ export class ProjectRepository {
     return this.projects.get(projectId);
   }
 
-  getProjectRevision(projectId: string): number | null {
-    if (!this.projects.has(projectId)) return null;
-    return this.projectRevisions.get(projectId) ?? 1;
-  }
-
-  listProjectFiles(projectId: string): UploadedFileRecord[] {
-    return [...(this.filesByProject.get(projectId)?.values() ?? [])];
-  }
-
-  listProjectArticles(projectId: string): StructuredArticle[] {
-    return [...(this.articlesByProject.get(projectId)?.values() ?? [])];
-  }
-
-  listProjectIssuePlans(projectId: string): VersionedIssuePlan[] {
-    return [...(this.issuePlansByProject.get(projectId)?.values() ?? [])];
-  }
-
+  getProjectRevision(projectId: string): number | null { return this.projects.has(projectId) ? this.workspaceIndex.getRevision(projectId) : null; }
+  listProjectFiles(projectId: string): UploadedFileRecord[] { return this.workspaceIndex.listFiles(projectId); }
+  listProjectArticles(projectId: string): StructuredArticle[] { return this.workspaceIndex.listArticles(projectId); }
+  listProjectIssuePlans(projectId: string): VersionedIssuePlan[] { return this.workspaceIndex.listIssuePlans(projectId); }
   getProjectCounts(projectId: string): { idmlReports: number; articles: number; compositions: number } | null {
-    if (!this.projects.has(projectId)) return null;
-    return {
-      idmlReports: this.idmlReportsByProject.get(projectId)?.size ?? 0,
-      articles: this.articlesByProject.get(projectId)?.size ?? 0,
-      compositions: this.issueCompositionsByProject.get(projectId)?.size ?? 0,
-    };
+    return this.projects.has(projectId) ? this.workspaceIndex.getCounts(projectId) : null;
   }
 
-  getProjectOverview(projectId: string): {
-    project: ProjectRecord;
-    files: UploadedFileRecord[];
-    issuePlans: VersionedIssuePlan[];
-    counts: { idmlReports: number; articles: number; compositions: number };
-  } | null {
+  getProjectOverview(projectId: string) {
     const project = this.projects.get(projectId);
     if (!project) return null;
     return {
       project,
-      files: this.listProjectFiles(projectId),
-      issuePlans: this.listProjectIssuePlans(projectId),
-      counts: this.getProjectCounts(projectId) ?? { idmlReports: 0, articles: 0, compositions: 0 },
+      files: this.workspaceIndex.listFiles(projectId),
+      issuePlans: this.workspaceIndex.listIssuePlans(projectId),
+      counts: this.workspaceIndex.getCounts(projectId),
     };
   }
 
   getProjectArchetypes(projectId: string): LayoutArchetype[] {
     const designProfile = this.designProfiles.get(projectId);
     if (!designProfile) return [];
-    if (this.designDnaStates.has(projectId)) {
-      return designProfile.archetypes;
-    }
-    const derivedArchetypes: LayoutArchetype[] = [];
-    const reports = this.idmlReportsByProject.get(projectId);
-    if (reports) {
-      for (const report of reports.values()) {
-        derivedArchetypes.push(...this.getDerivedArchetypesForReport(report));
-      }
-    }
-    return [...designProfile.archetypes, ...derivedArchetypes];
+    if (this.designDnaStates.has(projectId)) return designProfile.archetypes;
+    return [...designProfile.archetypes, ...this.workspaceIndex.getDerivedArchetypesForProject(projectId)];
   }
 
   getProjectWorkspaceDesignProfile(projectId: string): DesignProfile | null {
@@ -694,14 +559,9 @@ export class ProjectRepository {
     if (!designProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
     }
-    if (this.designDnaStates.has(projectId)) {
-      return designProfile;
-    }
-    const archetypes = this.getProjectArchetypes(projectId);
-    return {
-      ...designProfile,
-      archetypes,
-    };
+    return this.designDnaStates.has(projectId)
+      ? designProfile
+      : { ...designProfile, archetypes: this.getProjectArchetypes(projectId) };
   }
 
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
@@ -709,8 +569,8 @@ export class ProjectRepository {
     if (!this.initialized) return null;
     const project = this.projects.get(projectId);
     if (!project) return null;
-    const fileCount = this.filesByProject.get(projectId)?.size ?? 0;
-    const issuePlanCount = this.issuePlansByProject.get(projectId)?.size ?? 0;
+    const fileCount = this.workspaceIndex.getFileCount(projectId);
+    const issuePlanCount = this.workspaceIndex.getIssuePlanCount(projectId);
     return {
       projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
       createdAt: project.createdAt, isSampleData: project.isSampleData, fileCount, issuePlanCount,
@@ -734,7 +594,7 @@ export class ProjectRepository {
       isSampleData: false,
     };
     this.projects.set(projectId, record);
-    this.ensureProjectIndexBuckets(projectId);
+    this.workspaceIndex.ensureProject(projectId);
 
     // Initialize genuinely empty design profile for clean user projects (zero sample-data contamination)
     const emptyCleanProfile: DesignProfile = {
@@ -774,8 +634,8 @@ export class ProjectRepository {
       isSampleData: false,
     };
     this.issuePlans.set(initialPlan.planId, initialPlan);
-    this.indexIssuePlan(initialPlan);
-    this.bumpProjectRevision(projectId);
+    this.workspaceIndex.indexIssuePlan(initialPlan);
+    this.workspaceIndex.bumpRevision(projectId);
 
     this.persist();
 
@@ -787,14 +647,7 @@ export class ProjectRepository {
     if (!project) return null;
 
     const files = this.listProjectFiles(projectId);
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    const projectIdmlReports = this.idmlReportsByProject.get(projectId);
-    if (projectIdmlReports) {
-      for (const [fileId, rep] of projectIdmlReports.entries()) {
-        idmlReports[fileId] = rep;
-      }
-    }
-
+    const idmlReports = this.workspaceIndex.getIdmlReportsRecord(projectId);
     const articles = this.listProjectArticles(projectId);
     const issuePlans = this.listProjectIssuePlans(projectId);
     const issueCompositions = this.listIssueCompositions(projectId);
@@ -934,8 +787,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
-      this.indexFile(record);
-      this.bumpProjectRevision(projectId);
+      this.workspaceIndex.indexFile(record);
+      this.workspaceIndex.bumpRevision(projectId);
       this.persist();
       return { file: record };
     }
@@ -965,9 +818,9 @@ export class ProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
-        this.indexFile(record);
-        this.invalidateDerivedArchetypes(fileId);
-        this.bumpProjectRevision(projectId);
+        this.workspaceIndex.indexFile(record);
+        this.workspaceIndex.invalidateDerivedArchetypes(fileId);
+        this.workspaceIndex.bumpRevision(projectId);
         this.persist();
         throw err;
       }
@@ -992,11 +845,11 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
-      this.indexFile(record);
+      this.workspaceIndex.indexFile(record);
       this.idmlReports.set(fileId, report);
-      this.indexIdmlReport(projectId, report);
-      this.invalidateDerivedArchetypes(fileId);
-      this.bumpProjectRevision(projectId);
+      this.workspaceIndex.indexIdmlReport(projectId, report);
+      this.workspaceIndex.invalidateDerivedArchetypes(fileId);
+      this.workspaceIndex.bumpRevision(projectId);
       this.persistWithBlobCleanup(blobPath, byteLength);
       const ownerProject = this.projects.get(projectId);
       let designDnaExtraction: AutoDesignDnaExtractionStatus = { status: 'skipped' };
@@ -1050,8 +903,8 @@ export class ProjectRepository {
           isSampleData,
         };
         this.files.set(fileId, record);
-        this.indexFile(record);
-        this.bumpProjectRevision(projectId);
+        this.workspaceIndex.indexFile(record);
+        this.workspaceIndex.bumpRevision(projectId);
         this.persist();
         throw err;
       }
@@ -1077,10 +930,10 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
-      this.indexFile(record);
+      this.workspaceIndex.indexFile(record);
       this.articles.set(articleId, article);
-      this.indexArticle(projectId, article);
-      this.bumpProjectRevision(projectId);
+      this.workspaceIndex.indexArticle(projectId, article);
+      this.workspaceIndex.bumpRevision(projectId);
       this.persistWithBlobCleanup(blobPath, byteLength);
       return { file: record, article };
     }
@@ -1103,8 +956,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
-      this.indexFile(record);
-      this.bumpProjectRevision(projectId);
+      this.workspaceIndex.indexFile(record);
+      this.workspaceIndex.bumpRevision(projectId);
       this.persistWithBlobCleanup(blobPath, byteLength);
       return { file: record };
     }
@@ -1128,8 +981,8 @@ export class ProjectRepository {
         isSampleData,
       };
       this.files.set(fileId, record);
-      this.indexFile(record);
-      this.bumpProjectRevision(projectId);
+      this.workspaceIndex.indexFile(record);
+      this.workspaceIndex.bumpRevision(projectId);
       this.persistWithBlobCleanup(blobPath, byteLength);
       return { file: record };
     }
@@ -1152,7 +1005,7 @@ export class ProjectRepository {
   }
 
   getArticleByFileId(fileId: string): StructuredArticle | undefined {
-    return this.articleBySourceFileId.get(fileId);
+    return this.workspaceIndex.getArticleBySourceFileId(fileId);
   }
 
   getArticle(articleId: string): StructuredArticle | undefined {
@@ -1168,16 +1021,11 @@ export class ProjectRepository {
   }
 
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
-    return [...(this.issueCompositionsByProject.get(projectId)?.values() ?? [])];
+    return this.workspaceIndex.listCompositions(projectId);
   }
 
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined {
-    const projectCompositions = this.issueCompositionsByProject.get(projectId);
-    if (!projectCompositions) return undefined;
-    for (const record of projectCompositions.values()) {
-      if (record.requestDigest === requestDigest) return record;
-    }
-    return undefined;
+    return this.workspaceIndex.findCompositionByRequestDigest(projectId, requestDigest);
   }
 
   findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined {
@@ -1240,8 +1088,8 @@ export class ProjectRepository {
       return;
     }
     this.issueCompositions.set(parsed.compositionId, parsed);
-    this.indexIssueComposition(parsed);
-    this.bumpProjectRevision(parsed.projectId);
+    this.workspaceIndex.indexIssueComposition(parsed);
+    this.workspaceIndex.bumpRevision(parsed.projectId);
     this.persist();
   }
 
@@ -1271,11 +1119,11 @@ export class ProjectRepository {
       throw new Error('SAYI_PLANI_GECIS_KAYDI_KIMLIK_UYUSMAZLIGI');
     }
     this.issuePlans.set(parsed.planId, parsed);
-    this.indexIssuePlan(parsed);
+    this.workspaceIndex.indexIssuePlan(parsed);
     if (parsedTransition) {
       this.issuePlanTransitions.push(parsedTransition);
     }
-    this.bumpProjectRevision(parsed.projectId);
+    this.workspaceIndex.bumpRevision(parsed.projectId);
     this.persist();
   }
 
@@ -1283,13 +1131,11 @@ export class ProjectRepository {
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
     }
-    const articles = this.articlesByProject.get(projectId);
-    const archetypes = this.getProjectArchetypes(projectId) ?? [];
-    const reports = this.idmlReportsByProject.get(projectId);
+    const archetypes = this.getProjectArchetypes(projectId);
     return {
-      knownArticleIds: new Set(articles ? articles.keys() : []),
+      knownArticleIds: this.workspaceIndex.getArticleIds(projectId),
       knownArchetypeIds: new Set(archetypes.map((a) => a.archetypeId)),
-      inspectedIdmlByFileId: new Map(reports ? reports.entries() : []),
+      inspectedIdmlByFileId: this.workspaceIndex.getIdmlReportsMap(projectId),
     };
   }
 
@@ -1298,6 +1144,51 @@ export class ProjectRepository {
     const state = this.designDnaStates.get(projectId);
     if (!state) return null;
     return buildProjectDesignDnaSummary(state, eraId);
+  }
+
+  /** Returns an era projection from one captured Design DNA state. */
+  getDesignDnaProjection(projectId: string, eraId?: string): {
+    eraFound: boolean;
+    designDna: ProjectDesignDnaSummary | null;
+    designProfile: DesignProfile | null;
+  } | null {
+    if (!this.projects.has(projectId)) return null;
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId) ?? null;
+    if (!state) {
+      return { eraFound: eraId === undefined, designDna: null, designProfile: eraId ? null : existingProfile };
+    }
+
+    const library = ArchetypeLibraryStore.fromJSON(state.library);
+    const knownEraIds = new Set([
+      state.activeEraId,
+      ...state.eras.map((era) => era.eraId),
+      ...library.getAllArchetypes().map((archetype) => archetype.designEraId),
+      ...library.getAllRules().map((rule) => rule.designEraId),
+    ]);
+    const eraFound = eraId === undefined || knownEraIds.has(eraId);
+    if (!eraFound) return { eraFound: false, designDna: null, designProfile: null };
+
+    return {
+      eraFound: true,
+      designDna: buildProjectDesignDnaSummary(state, eraId),
+      designProfile: existingProfile
+        ? syncDesignProfileFromLibrary({ existingProfile, state, eraId })
+        : null,
+    };
+  }
+
+  /** Strictly read-only: projects an era-scoped DesignProfile without mutating state.activeEraId or persisted profile. */
+  getDesignProfileForEra(projectId: string, eraId?: string): DesignProfile | null {
+    if (!this.projects.has(projectId)) return null;
+    const existingProfile = this.designProfiles.get(projectId);
+    const state = this.designDnaStates.get(projectId);
+    if (!existingProfile || !state) return null;
+    return syncDesignProfileFromLibrary({
+      existingProfile,
+      state,
+      eraId,
+    });
   }
 
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
@@ -1331,7 +1222,7 @@ export class ProjectRepository {
     if (!existingProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}"`);
     }
-    const reports = Array.from(this.idmlReportsByProject.get(projectId)?.values() ?? []);
+    const reports = this.workspaceIndex.listIdmlReports(projectId);
 
     const { state, designProfile } = extractProjectDesignDna({
       projectId,
@@ -1345,7 +1236,7 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, state);
     this.designProfiles.set(projectId, designProfile);
-    this.bumpProjectRevision(projectId);
+    this.workspaceIndex.bumpRevision(projectId);
     this.persist();
 
     return {
@@ -1398,13 +1289,23 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, nextState);
     this.designProfiles.set(projectId, nextProfile);
-    this.bumpProjectRevision(projectId);
+    this.workspaceIndex.bumpRevision(projectId);
     this.persist();
+
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
 
     return {
       rule: updatedRule,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 
@@ -1452,13 +1353,23 @@ export class ProjectRepository {
 
     this.designDnaStates.set(projectId, nextState);
     this.designProfiles.set(projectId, nextProfile);
-    this.bumpProjectRevision(projectId);
+    this.workspaceIndex.bumpRevision(projectId);
     this.persist();
+
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
 
     return {
       archetype: updatedArchetype,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 
@@ -1515,7 +1426,7 @@ export class ProjectRepository {
     });
 
     this.designDnaStates.set(projectId, nextState);
-    this.bumpProjectRevision(projectId);
+    this.workspaceIndex.bumpRevision(projectId);
     this.persist();
 
     return {
@@ -1655,7 +1566,7 @@ export class ProjectRepository {
 
       const manifestRecord = this.files.get(stem);
       if (manifestRecord !== undefined) {
-        if (manifestRecord.status === 'rejected' || manifestRecord.status === 'unsupported') {
+        if (!isSourceBlobRequired(manifestRecord.status)) {
           retainedLegacyBytes += st.size;
           retainedLegacyBlobCount += 1;
           if (st.size !== manifestRecord.sizeBytes) {
@@ -1805,7 +1716,7 @@ export class ProjectRepository {
     }
     this.committedFileBuffers = nextCommittedBuffers;
     this.committedActiveBlobBytes = this.activeBlobBytes;
-    this.committedProjectRevisions = new Map(this.projectRevisions);
+    this.workspaceIndex.commitRevisions();
   }
 
   private restoreCommittedWorkspace(): void {
@@ -1825,93 +1736,18 @@ export class ProjectRepository {
     this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
     this.designDnaStates = new Map(state.designDnaStates ?? []);
     this.rebuildSecondaryIndexes();
-    this.derivedArchetypesCache.clear();
-    this.projectRevisions = new Map(this.committedProjectRevisions);
-  }
-
-  private ensureProjectIndexBuckets(projectId: string): void {
-    if (!this.filesByProject.has(projectId)) this.filesByProject.set(projectId, new Map());
-    if (!this.idmlReportsByProject.has(projectId)) this.idmlReportsByProject.set(projectId, new Map());
-    if (!this.articlesByProject.has(projectId)) this.articlesByProject.set(projectId, new Map());
-    if (!this.issuePlansByProject.has(projectId)) this.issuePlansByProject.set(projectId, new Map());
-    if (!this.issueCompositionsByProject.has(projectId)) this.issueCompositionsByProject.set(projectId, new Map());
-  }
-
-  private indexFile(file: UploadedFileRecord): void {
-    this.ensureProjectIndexBuckets(file.projectId);
-    this.filesByProject.get(file.projectId)!.set(file.fileId, file);
-  }
-
-  private indexIdmlReport(projectId: string, report: IdmlInspectionReport): void {
-    this.ensureProjectIndexBuckets(projectId);
-    this.idmlReportsByProject.get(projectId)!.set(report.fileId, report);
-  }
-
-  private indexArticle(projectId: string, article: StructuredArticle): void {
-    this.ensureProjectIndexBuckets(projectId);
-    this.articlesByProject.get(projectId)!.set(article.articleId, article);
-    this.articleBySourceFileId.set(article.sourceFileId, article);
-  }
-
-  private indexIssuePlan(plan: VersionedIssuePlan): void {
-    this.ensureProjectIndexBuckets(plan.projectId);
-    this.issuePlansByProject.get(plan.projectId)!.set(plan.planId, plan);
-  }
-
-  private indexIssueComposition(record: IssueCompositionRecord): void {
-    this.ensureProjectIndexBuckets(record.projectId);
-    this.issueCompositionsByProject.get(record.projectId)!.set(record.compositionId, record);
+    this.workspaceIndex.restoreRevisions();
   }
 
   private rebuildSecondaryIndexes(): void {
-    this.filesByProject.clear();
-    this.idmlReportsByProject.clear();
-    this.articlesByProject.clear();
-    this.articleBySourceFileId.clear();
-    this.issuePlansByProject.clear();
-    this.issueCompositionsByProject.clear();
-    for (const projectId of this.projects.keys()) {
-      this.ensureProjectIndexBuckets(projectId);
-    }
-    for (const file of this.files.values()) {
-      this.indexFile(file);
-    }
-    for (const [fileId, report] of this.idmlReports.entries()) {
-      const owner = this.files.get(fileId)?.projectId;
-      if (owner) this.indexIdmlReport(owner, report);
-    }
-    for (const article of this.articles.values()) {
-      const owner = this.files.get(article.sourceFileId)?.projectId;
-      if (owner) this.indexArticle(owner, article);
-    }
-    for (const plan of this.issuePlans.values()) {
-      this.indexIssuePlan(plan);
-    }
-    for (const composition of this.issueCompositions.values()) {
-      this.indexIssueComposition(composition);
-    }
-  }
-
-  private bumpProjectRevision(projectId: string): void {
-    this.projectRevisions.set(projectId, (this.projectRevisions.get(projectId) ?? 0) + 1);
-  }
-
-  private getDerivedArchetypesForReport(report: IdmlInspectionReport): LayoutArchetype[] {
-    const cached = this.derivedArchetypesCache.get(report.fileId);
-    if (cached && cached.sha256 === report.sha256) {
-      return cached.archetypes;
-    }
-    const archetypes = deriveArchetypesFromIdml(report);
-    this.derivedArchetypesCache.set(report.fileId, { sha256: report.sha256, archetypes });
-    return archetypes;
-  }
-
-  private invalidateDerivedArchetypes(fileId?: string): void {
-    if (fileId !== undefined) {
-      this.derivedArchetypesCache.delete(fileId);
-      return;
-    }
-    this.derivedArchetypesCache.clear();
+    this.workspaceIndex.rebuild({
+      projectIds: this.projects.keys(),
+      files: this.files,
+      idmlReports: this.idmlReports,
+      articles: this.articles.values(),
+      issuePlans: this.issuePlans.values(),
+      issueCompositions: this.issueCompositions.values(),
+    });
   }
 }
 

@@ -139,6 +139,10 @@ function normalizeSlot(value: string): string {
   return collapseStyleName(value);
 }
 
+export interface RecommendArchetypesOptions {
+  approvedOnly?: boolean;
+}
+
 /**
  * Rank existing, source-backed layout archetypes against extracted article structure.
  * Scores are deterministic relevance scores, not model confidence or measured fit.
@@ -146,7 +150,8 @@ function normalizeSlot(value: string): string {
 export function recommendArchetypes(
   article: StructuredArticle,
   archetypes: readonly LayoutArchetype[],
-  limit = 3
+  limit = 3,
+  options?: RecommendArchetypesOptions
 ): ArchetypeRecommendation[] {
   if (!Number.isInteger(limit) || limit < 1) return [];
 
@@ -157,7 +162,13 @@ export function recommendArchetypes(
   const roleEvidence = Array.from(presentRoles).sort();
 
   return archetypes
-    .filter((archetype) => archetype.status !== 'rejected')
+    .filter((archetype) => {
+      if (archetype.status === 'rejected') return false;
+      if (options?.approvedOnly) {
+        return archetype.status === 'approved';
+      }
+      return true;
+    })
     .map((archetype) => {
       const matches = archetype.expectedSlots.filter((slot) => {
         const normalized = normalizeSlot(slot);
