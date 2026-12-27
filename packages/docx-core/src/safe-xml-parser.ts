@@ -1,5 +1,5 @@
-import { XMLParser, type EntityDecoderOptions } from 'fast-xml-parser';
-import { assertXmlSafeNoEntities } from '../../idml-core/src/index.ts';
+import type { EntityDecoderOptions } from 'fast-xml-parser';
+import { DEFAULT_MAX_XML_DEPTH, parseSafeXml } from '../../idml-core/src/index.ts';
 
 export const SAFE_DOCX_XML_ENTITY_LIMITS = {
   maxTotalExpansions: 10_000,
@@ -10,6 +10,7 @@ export interface SafeDocxXmlParserOptions {
   preserveOrder?: boolean;
   maxTotalExpansions?: number;
   maxExpandedLength?: number;
+  maxDepth?: number;
 }
 
 const PREDEFINED_XML_ENTITIES: Record<string, string> = {
@@ -163,38 +164,36 @@ export function createBoundedXmlEntityDecoder(limits?: {
 }
 
 /**
- * Enforces `assertXmlSafeNoEntities` before parsing DOCX XML with bounded
- * `fast-xml-parser` entity decoding (`htmlEntities: false`).
+ * Enforces the unified XML security gate (encoding normalization, DTD/ENTITY
+ * blocking, and nesting depth cap) before parsing DOCX XML with bounded
+ * predefined/numeric entity decoding (`htmlEntities: false`).
  */
 export function parseSafeDocxXml<T = unknown>(
-  xmlText: string,
+  xmlInput: string | Buffer | Uint8Array,
   entryPath: string,
   options: SafeDocxXmlParserOptions = {},
 ): T {
-  assertXmlSafeNoEntities(xmlText, entryPath);
-
   const preserveOrder = options.preserveOrder ?? true;
   const maxTotalExpansions =
     options.maxTotalExpansions ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions;
   const maxExpandedLength =
     options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
+  const maxDepth = options.maxDepth ?? DEFAULT_MAX_XML_DEPTH;
 
-  const parser = new XMLParser({
+  return parseSafeXml<T>(xmlInput, entryPath, {
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder,
-    processEntities: {
+    maxDepth,
+    entityDecoding: {
       enabled: true,
       maxTotalExpansions,
       maxExpandedLength,
+      entityDecoder: createBoundedXmlEntityDecoder({
+        maxTotalExpansions,
+        maxExpandedLength,
+      }),
     },
-    htmlEntities: false,
-    entityDecoder: createBoundedXmlEntityDecoder({
-      maxTotalExpansions,
-      maxExpandedLength,
-    }),
     ...(preserveOrder ? { trimValues: false, parseTagValue: false } : {}),
   });
-
-  return parser.parse(xmlText) as T;
 }

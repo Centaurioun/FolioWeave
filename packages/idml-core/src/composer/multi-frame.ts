@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
+  createSafeXmlParser,
+} from '../xml-security-gate.ts';
+import {
   inspectIdmlArchiveSession,
 } from '../index.ts';
 import {
@@ -129,11 +132,10 @@ export interface ComposeMultiFrameIdmlResult {
 
 type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
-const orderedParser = new XMLParser({
+const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   preserveOrder: true,
-  processEntities: false,
   trimValues: false,
   parseTagValue: false,
   cdataPropName: '__cdata',
@@ -149,13 +151,6 @@ const orderedBuilder = new XMLBuilder({
   cdataPropName: '__cdata',
   commentPropName: '__comment',
   suppressEmptyNode: true,
-});
-
-const geometryParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  parseTagValue: false,
-  trimValues: false,
 });
 
 function sha256(value: Buffer | string): string {
@@ -373,7 +368,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
   characterRuns?: ComposeIdmlParagraph['characterRuns'];
 }> {
   assertXmlSafeNoEntities(storyXml, 'Story.xml');
-  const ast = orderedParser.parse(storyXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(storyXml, 'Story.xml');
 
   const findStory = (nodes: OrderedXmlNode[]): OrderedXmlNode | null => {
     for (const node of nodes) {
@@ -657,7 +652,7 @@ function updateSpreadXml(
   if (validation !== true) {
     throw new Error(`Source Spread XML is malformed: ${validation.err.msg}`);
   }
-  const ast = orderedParser.parse(sourceXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(sourceXml, 'Spread.xml');
   const updateMap = new Map(updates.map((u) => [u.frameId, u]));
   const appliedIds = new Set<string>();
 
@@ -742,7 +737,7 @@ function registerSpreadsInDesignMap(
   if (validation !== true) {
     throw new Error(`designmap.xml is malformed: ${validation.err.msg}`);
   }
-  const ast = orderedParser.parse(designMapXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(designMapXml, 'designmap.xml');
   const docNode = ast.find((n) => getOrderedTagName(n) === 'Document');
   if (!docNode) {
     throw new Error('Document root element missing from designmap.xml.');
@@ -797,7 +792,7 @@ function registerSpreadsInDesignMap(
     throw new Error(`Updated designmap.xml failed validation: ${builtValidation.err.msg}`);
   }
 
-  const outAst = orderedParser.parse(built) as OrderedXmlNode[];
+  const outAst = orderedParser.parse<OrderedXmlNode[]>(built, 'designmap.xml');
   const outDocNode = outAst.find((n) => getOrderedTagName(n) === 'Document');
   const outRegistered = outDocNode
     ? extractRegisteredSpreadPaths(getOrderedChildren(outDocNode, 'Document'))
