@@ -3196,38 +3196,19 @@ async function startServer() {
       throw new Error(`Invalid PORT value: ${process.env.PORT}`);
     }
     const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
-    const app = await createAppServer({
-      dataRoot,
-      projectRepository: repository,
-      port,
-      jobStore,
-      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
-    });
+    const app = await createAppServer({ dataRoot, projectRepository: repository, port, jobStore, ...(approvalKey ? { approvalHmacKey: approvalKey } : {}) });
     const localApiToken = app.locals.localApiToken as string;
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
     readIpcHost = await startHostReadIpcServer({ dataRoot, repository, jobStore });
 
-    let spa: { close: () => Promise<void> };
-    if (process.env.NODE_ENV !== 'production') {
-      const { createServer: createViteServer } = await import('vite');
-      spa = await attachSpaFrontend(app, {
-        mode: 'vite',
-        createViteServer,
-      });
-    } else {
-      spa = await attachSpaFrontend(app, {
-        mode: 'static',
-        distPath: path.resolve(process.cwd(), 'dist'),
-      });
-    }
+    const spa = process.env.NODE_ENV !== 'production'
+      ? await attachSpaFrontend(app, { mode: 'vite', createViteServer: (await import('vite')).createServer })
+      : await attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    const cleanup = () => {
-      cleanupTokenFile();
-      lease.releaseSync();
-    };
+    const cleanup = () => { cleanupTokenFile(); lease.releaseSync(); };
     let shutdownStarted = false;
     let shutdownKeepAlive: NodeJS.Timeout | undefined;
     const shutdown = (signal: NodeJS.Signals) => {
@@ -3255,10 +3236,7 @@ async function startServer() {
     const handleInterrupt = () => shutdown('SIGINT');
     process.on('SIGTERM', handleSignal);
     process.on('SIGINT', handleInterrupt);
-    listener.once('close', () => {
-      void readIpcHost?.close().catch(() => {});
-      cleanupTokenFile();
-    });
+    listener.once('close', () => { void readIpcHost?.close().catch(() => {}); cleanupTokenFile(); });
     process.once('exit', cleanup);
   } catch (error) {
     await readIpcHost?.close().catch(() => {});
