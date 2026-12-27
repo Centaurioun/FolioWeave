@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export interface ApprovalScope {
   projectId: string;
@@ -65,6 +67,7 @@ const RESOLVED_TARGET_DIGEST_KEY = 'resolvedTargetDigest';
 const NATIVE_PUBLISH_SCOPE_KEY = 'nativePublish';
 const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nativeComposedIdmlSha256', 'nativeProducerBindingSha256', 'nativeRunId', 'nativePdfExportPreset'] as const;
 const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
+const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
@@ -218,17 +221,27 @@ export class LocalApprovalStore {
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly now: () => number;
   private readonly persistenceHook?: PersistenceHook;
+  private readonly beforeRenameHook?: () => void | Promise<void>;
   private readonly afterRenameHook?: AfterRenameHook;
+  private fenceToken?: WriterFenceToken;
   private readonly lockPath: string;
   private readonly lockTimeoutMs: number;
   private readonly storagePath: string;
+
+  [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
+    if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+    assertWriterFenceToken(token);
+    if (bind) this.fenceToken = token;
+  }
 
   constructor(
     storagePath: string,
     options: {
       now?: () => number;
       persistenceHook?: PersistenceHook;
+      beforeRenameHook?: () => void | Promise<void>;
       afterRenameHook?: AfterRenameHook;
+      fenceToken?: WriterFenceToken;
       lockPath?: string;
       lockTimeoutMs?: number;
     } = {}
@@ -237,7 +250,9 @@ export class LocalApprovalStore {
     this.storagePath = storagePath;
     this.now = options.now ?? Date.now;
     this.persistenceHook = options.persistenceHook;
+    this.beforeRenameHook = options.beforeRenameHook;
     this.afterRenameHook = options.afterRenameHook;
+    this.fenceToken = options.fenceToken;
     this.lockPath = options.lockPath ? path.resolve(options.lockPath) : `${this.storagePath}.writer-lock`;
     this.lockTimeoutMs = options.lockTimeoutMs ?? 3000;
   }
@@ -376,6 +391,7 @@ export class LocalApprovalStore {
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.fenceToken);
     const lockHandle = await this.acquireWriterLock();
     try {
       this.records = await this.readStore();
@@ -525,33 +541,41 @@ export class LocalApprovalStore {
   }
 
   private async persistAtomically(records: readonly ApprovalRecord[]): Promise<void> {
+    assertWriterFenceToken(this.fenceToken);
     const directory = path.dirname(this.storagePath);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.storagePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records }, null, 2) + '\n');
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
-    let renamed = false;
     try {
-      handle = await open(temporaryPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-      await handle.writeFile(bytes);
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await rename(temporaryPath, this.storagePath);
-      renamed = true;
-      await this.afterRenameHook?.();
-      await chmod(this.storagePath, 0o600);
-      const directoryHandle = await open(directory, fsConstants.O_RDONLY);
-      try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+      await fencedAtomicReplaceFile({
+        targetPath: this.storagePath,
+        tempPath: temporaryPath,
+        content: bytes,
+        directoryPath: directory,
+        fenceToken: this.fenceToken,
+        chmodTarget: true,
+        onBeforeRename: () => this.beforeRenameHook?.(),
+        onAfterRename: () => this.afterRenameHook?.(),
+        onFailure: ({ error, renamed }) => {
+          if (renamed) {
+            const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
+            Object.assign(uncertain, { approvalStoreStateUncertain: true });
+            throw uncertain;
+          }
+        },
+      });
     } catch (error) {
-      if (handle) await handle.close().catch(() => undefined);
-      await unlink(temporaryPath).catch(() => undefined);
-      if (renamed) {
-        const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
-        Object.assign(uncertain, { approvalStoreStateUncertain: true });
-        throw uncertain;
-      }
       throw error;
     }
   }
+}
+
+export function bindApprovalStoreWriterFence(store: LocalApprovalStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalApprovalStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, true);
+}
+
+export function assertApprovalStoreWriterFenceBinding(store: LocalApprovalStore, token: WriterFenceToken): void {
+  if (!(store instanceof LocalApprovalStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
+  store[BIND_SERVER_WRITER_FENCE](token, false);
 }
