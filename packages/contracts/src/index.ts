@@ -507,6 +507,9 @@ export const StructuredArticleSchema = z.object({
       contentType: z.string().optional(),
       captionCandidate: z.string().nullable(),
       status: z.enum(['embedded-reference', 'linked-upload']),
+      external: z.boolean().optional(),
+      relationshipType: z.string().nullable().optional(),
+      ambiguous: z.boolean().optional(),
     })
   ),
   lossAccounting: DocxLossAccountingSchema,
