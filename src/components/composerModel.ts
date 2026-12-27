@@ -1,41 +1,21 @@
 import {
-  CompiledManuscriptBlock,
-  CompiledManuscriptRunFormatting,
-  CompositionEmphasisStyleMappings,
-  ContentSegment,
+  type CompiledManuscriptBlock,
+  type CompiledManuscriptCompositionContract,
+  type CompiledManuscriptRunFormatting,
+  type CompositionEmphasisStyleMappings,
+  type ContentSegment,
   digestIssueCompositionProposal,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IssueCompositionRequest,
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IssueCompositionRequest,
   IssueCompositionRequestSchema,
   SCHEMA_VERSION,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 
 export const COMPOSER_BLOCKS_PER_PAGE = 50;
-
-export interface RoleStyleMappingState {
-  paragraphStyleId: string | null;
-  characterStyleId: string | null;
-}
-
-export interface ArticleComposerMappingState {
-  targetStoryId: string;
-  seededFromPlan: boolean;
-  roleStyles: Record<string, RoleStyleMappingState>;
-  emphasisStyleMappings?: CompositionEmphasisStyleMappings;
-}
-
-export type ComposerArticleMappings = Record<string, ArticleComposerMappingState>;
-
-export interface ArticleRoleSummary {
-  role: ContentSegment['role'];
-  blockCount: number;
-  blockedCount: number;
-  needsCharacterStyle: boolean;
-}
 
 export type BlockDirectEmphasisKey =
   | 'bold'
@@ -46,7 +26,7 @@ export type BlockDirectEmphasisKey =
   | 'italicUnderline'
   | 'boldItalicUnderline';
 
-export const BLOCK_DIRECT_EMPHASIS_KEYS: readonly BlockDirectEmphasisKey[] = [
+export const DIRECT_EMPHASIS_KEYS: readonly BlockDirectEmphasisKey[] = [
   'bold',
   'italic',
   'underline',
@@ -56,18 +36,75 @@ export const BLOCK_DIRECT_EMPHASIS_KEYS: readonly BlockDirectEmphasisKey[] = [
   'boldItalicUnderline',
 ] as const;
 
-const EMPHASIS_KEY_LABELS_TR: Record<BlockDirectEmphasisKey, string> = {
-  bold: 'Kalın',
-  italic: 'İtalik',
-  underline: 'Altı çizili',
-  boldItalic: 'Kalın İtalik',
-  boldUnderline: 'Kalın Altı çizili',
-  italicUnderline: 'İtalik Altı çizili',
-  boldItalicUnderline: 'Kalın İtalik Altı çizili',
+export const BLOCK_DIRECT_EMPHASIS_KEYS: readonly BlockDirectEmphasisKey[] = DIRECT_EMPHASIS_KEYS;
+
+export const DIRECT_EMPHASIS_LABELS_TR: Record<BlockDirectEmphasisKey, string> = {
+  bold: 'Kalın (bold)',
+  italic: 'İtalik (italic)',
+  underline: 'Altı çizili (underline)',
+  boldItalic: 'Kalın + İtalik (boldItalic)',
+  boldUnderline: 'Kalın + Altı çizili (boldUnderline)',
+  italicUnderline: 'İtalik + Altı çizili (italicUnderline)',
+  boldItalicUnderline: 'Kalın + İtalik + Altı çizili (boldItalicUnderline)',
 };
 
+export function formatDirectEmphasisLabel(key: BlockDirectEmphasisKey): string {
+  return DIRECT_EMPHASIS_LABELS_TR[key];
+}
+
 export function formatEmphasisKeyLabel(key: BlockDirectEmphasisKey): string {
-  return `${EMPHASIS_KEY_LABELS_TR[key]} (${key})`;
+  return DIRECT_EMPHASIS_LABELS_TR[key];
+}
+
+export interface ArticleEmphasisStyleMappingState {
+  bold?: string | null;
+  italic?: string | null;
+  underline?: string | null;
+  boldItalic?: string | null;
+  boldUnderline?: string | null;
+  italicUnderline?: string | null;
+  boldItalicUnderline?: string | null;
+  characterStyles?: Record<string, string | null>;
+}
+
+export interface RoleStyleMappingState {
+  paragraphStyleId: string | null;
+  characterStyleId: string | null;
+}
+
+export interface ArticleComposerMappingState {
+  targetStoryId: string;
+  seededFromPlan: boolean;
+  roleStyles: Record<string, RoleStyleMappingState>;
+  emphasisStyleMappings?: ArticleEmphasisStyleMappingState;
+}
+
+export type ComposerArticleMappings = Record<string, ArticleComposerMappingState>;
+
+export interface DirectEmphasisRequirement {
+  key: BlockDirectEmphasisKey;
+  blockCount: number;
+  hasPartialInlineBlocks: boolean;
+}
+
+export interface NamedCharacterStyleRequirement {
+  styleName: string;
+  blockCount: number;
+}
+
+export interface ArticleEmphasisRequirements {
+  directEmphasis: DirectEmphasisRequirement[];
+  namedCharacterStyles: NamedCharacterStyleRequirement[];
+  hasPartialInlineFormatting: boolean;
+  /** True when article-level emphasisStyleMappings are required (partial inline runs, named character styles, or multi-emphasis groups). */
+  requiresEmphasisMappings: boolean;
+}
+
+export interface ArticleRoleSummary {
+  role: ContentSegment['role'];
+  blockCount: number;
+  blockedCount: number;
+  needsCharacterStyle: boolean;
 }
 
 export interface ArticleStyleGroupSummary {
@@ -102,6 +139,7 @@ export interface ArticleReadinessSummary {
   blocks: ContentSegment[];
   roleSummaries: ArticleRoleSummary[];
   styleGroups: ArticleStyleGroupSummary[];
+  emphasisRequirements: ArticleEmphasisRequirements;
   observedEmphasisKeys: BlockDirectEmphasisKey[];
   observedCharacterStyleNames: string[];
   targetStoryId: string;
@@ -109,6 +147,7 @@ export interface ArticleReadinessSummary {
   ready: boolean;
   blockedCount: number;
   missingRolesCount: number;
+  missingEmphasisCount: number;
   ambiguousEmphasisGroupsCount: number;
 }
 
@@ -168,6 +207,10 @@ export function resolveRunDirectEmphasisKey(
   return null;
 }
 
+function compiledRunFormattingSignature(formatting: CompiledManuscriptRunFormatting): string {
+  return `${formatting.bold ? 1 : 0}:${formatting.italic ? 1 : 0}:${formatting.underline ? 1 : 0}:${formatting.characterStyle ?? ''}`;
+}
+
 export function getBlockDirectEmphasisKey(block: ContentSegment): BlockDirectEmphasisKey | null {
   const bold = block.inlineFormatting.hasBold || block.paragraphFormatting?.hasParagraphDefaultBold === true;
   const italic = block.inlineFormatting.hasItalic || block.paragraphFormatting?.hasParagraphDefaultItalic === true;
@@ -180,6 +223,217 @@ export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
 }
 
 /**
+ * Strips null/empty values from UI emphasis mapping state so emitted payloads
+ * strictly satisfy `CompositionEmphasisStyleMappingsSchema` (`min(1)` on every key and value).
+ */
+export function sanitizeEmphasisStyleMappings(
+  raw: ArticleEmphasisStyleMappingState | CompositionEmphasisStyleMappings | undefined
+): CompositionEmphasisStyleMappings | undefined {
+  if (!raw) return undefined;
+  const next: CompositionEmphasisStyleMappings = {};
+  let hasAny = false;
+
+  for (const key of DIRECT_EMPHASIS_KEYS) {
+    const value = raw[key];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      next[key] = value;
+      hasAny = true;
+    }
+  }
+
+  if (raw.characterStyles) {
+    const cleanCharacterStyles: Record<string, string> = {};
+    const sortedStyleNames = Object.keys(raw.characterStyles).sort();
+    for (const styleName of sortedStyleNames) {
+      const value = raw.characterStyles[styleName];
+      if (styleName.length > 0 && typeof value === 'string' && value.trim().length > 0) {
+        cleanCharacterStyles[styleName] = value;
+      }
+    }
+    if (Object.keys(cleanCharacterStyles).length > 0) {
+      next.characterStyles = cleanCharacterStyles;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? next : undefined;
+}
+
+/**
+ * Extracts all required direct emphasis keys and named DOCX character styles
+ * for an article, matching `validateAndResolveCompiledArticle` on the server.
+ * When `compiledContract` is provided, inspects exact compiled runs + paragraph defaults;
+ * otherwise falls back to `ContentSegment` formatting flags and pre-summarized style groups.
+ */
+export function extractArticleEmphasisRequirements(
+  blocks: ContentSegment[],
+  compiledContract?: CompiledManuscriptCompositionContract | null,
+  styleGroups?: ArticleStyleGroupSummary[]
+): ArticleEmphasisRequirements {
+  const directBlockCounts = new Map<BlockDirectEmphasisKey, number>();
+  const partialDirectKeys = new Set<BlockDirectEmphasisKey>();
+  const namedStyleBlockCounts = new Map<string, number>();
+  let hasPartialInlineFormatting = false;
+
+  if (compiledContract) {
+    const segmentById = new Map(blocks.map((segment) => [segment.sourceBlockId, segment]));
+    for (const compiledBlock of compiledContract.blocks) {
+      if (compiledBlock.kind !== 'paragraph') continue;
+      const segment = segmentById.get(compiledBlock.sourceBlockId) ?? blocks[compiledBlock.orderIndex];
+      const distinctSignatures = new Set(
+        compiledBlock.runs.map((run) => compiledRunFormattingSignature(run.formatting))
+      );
+      const blockHasPartialInline = distinctSignatures.size > 1;
+      if (blockHasPartialInline) {
+        hasPartialInlineFormatting = true;
+      }
+
+      const blockDirectKeys = new Set<BlockDirectEmphasisKey>();
+      const blockNamedStyles = new Set<string>();
+
+      for (const run of compiledBlock.runs) {
+        const namedStyle = run.formatting.characterStyle;
+        if (namedStyle !== null && namedStyle.length > 0) {
+          blockNamedStyles.add(namedStyle);
+        }
+        const directKey = resolveRunDirectEmphasisKey(run.formatting);
+        if (directKey !== null) {
+          blockDirectKeys.add(directKey);
+          continue;
+        }
+        if (
+          (namedStyle === null || namedStyle.length === 0) &&
+          !blockHasPartialInline &&
+          (segment?.paragraphFormatting?.hasParagraphDefaultBold ||
+            segment?.paragraphFormatting?.hasParagraphDefaultItalic)
+        ) {
+          const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
+          const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
+          const pKey: BlockDirectEmphasisKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
+          blockDirectKeys.add(pKey);
+        }
+      }
+
+      if (
+        compiledBlock.runs.length === 0 &&
+        (segment?.paragraphFormatting?.hasParagraphDefaultBold ||
+          segment?.paragraphFormatting?.hasParagraphDefaultItalic)
+      ) {
+        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
+        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
+        const pKey: BlockDirectEmphasisKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
+        blockDirectKeys.add(pKey);
+      }
+
+      for (const key of blockDirectKeys) {
+        directBlockCounts.set(key, (directBlockCounts.get(key) ?? 0) + 1);
+        if (blockHasPartialInline) {
+          partialDirectKeys.add(key);
+        }
+      }
+      for (const styleName of blockNamedStyles) {
+        namedStyleBlockCounts.set(styleName, (namedStyleBlockCounts.get(styleName) ?? 0) + 1);
+      }
+    }
+  } else {
+    for (const block of blocks) {
+      const blockHasPartialInline = Boolean(block.inlineFormatting.isPartialRunFormatting);
+      if (blockHasPartialInline) {
+        hasPartialInlineFormatting = true;
+      }
+
+      const blockDirectKeys = new Set<BlockDirectEmphasisKey>();
+      if (blockHasPartialInline) {
+        if (block.inlineFormatting.hasBold || block.paragraphFormatting?.hasParagraphDefaultBold) {
+          blockDirectKeys.add('bold');
+        }
+        if (block.inlineFormatting.hasItalic || block.paragraphFormatting?.hasParagraphDefaultItalic) {
+          blockDirectKeys.add('italic');
+        }
+        if (block.inlineFormatting.hasUnderline) {
+          blockDirectKeys.add('underline');
+        }
+      } else {
+        const directKey = getBlockDirectEmphasisKey(block);
+        if (directKey !== null) {
+          blockDirectKeys.add(directKey);
+        }
+      }
+
+      for (const key of blockDirectKeys) {
+        directBlockCounts.set(key, (directBlockCounts.get(key) ?? 0) + 1);
+        if (blockHasPartialInline) {
+          partialDirectKeys.add(key);
+        }
+      }
+    }
+  }
+
+  const resolvedGroups = styleGroups ?? summarizeArticleStyleGroups(blocks, compiledContract?.blocks);
+
+  // Merge any named DOCX character styles or direct emphasis keys already collected on styleGroups
+  // (e.g., when callers pass pre-summarized styleGroups from compiledBlocks without compiledContract).
+  for (const group of resolvedGroups) {
+    if (group.hasPartialInlineFormatting) {
+      hasPartialInlineFormatting = true;
+    }
+    for (const styleName of group.distinctCharacterStyleNames) {
+      if (!namedStyleBlockCounts.has(styleName)) {
+        namedStyleBlockCounts.set(styleName, group.characterStyleBlockCount || 1);
+      }
+    }
+    for (const key of group.distinctEmphasisKeys) {
+      if (!directBlockCounts.has(key)) {
+        directBlockCounts.set(key, group.characterStyleBlockCount || 1);
+        if (group.hasPartialInlineFormatting) {
+          partialDirectKeys.add(key);
+        }
+      }
+    }
+  }
+
+  const hasAmbiguousGroup = resolvedGroups.some((group) => group.hasAmbiguousDirectEmphasis);
+
+  const directEmphasis: DirectEmphasisRequirement[] = DIRECT_EMPHASIS_KEYS
+    .filter((key) => (directBlockCounts.get(key) ?? 0) > 0)
+    .map((key) => ({
+      key,
+      blockCount: directBlockCounts.get(key)!,
+      hasPartialInlineBlocks: partialDirectKeys.has(key),
+    }));
+
+  const namedCharacterStyles: NamedCharacterStyleRequirement[] = [...namedStyleBlockCounts.entries()].map(
+    ([styleName, blockCount]) => ({
+      styleName,
+      blockCount,
+    })
+  );
+
+  const requiresEmphasisMappings =
+    hasPartialInlineFormatting || namedCharacterStyles.length > 0 || hasAmbiguousGroup;
+
+  return {
+    directEmphasis,
+    namedCharacterStyles,
+    hasPartialInlineFormatting,
+    requiresEmphasisMappings,
+  };
+}
+
+export function isStyleGroupAmbiguityCoveredByEmphasisMappings(
+  styleGroup: Pick<ArticleStyleGroupSummary, 'hasAmbiguousDirectEmphasis' | 'distinctEmphasisKeys'>,
+  emphasisRequirements: ArticleEmphasisRequirements,
+  sanitizedEmphasis: CompositionEmphasisStyleMappings | undefined
+): boolean {
+  if (!styleGroup.hasAmbiguousDirectEmphasis) return true;
+  if (!sanitizedEmphasis) return false;
+  if (emphasisRequirements.directEmphasis.length > 0) {
+    return emphasisRequirements.directEmphasis.every((item) => Boolean(sanitizedEmphasis[item.key]));
+  }
+  return styleGroup.distinctEmphasisKeys.every((key) => Boolean(sanitizedEmphasis[key]));
+}
+
+/**
  * Resolves the applied paragraph and character style for a single block.
  * Character styles apply ONLY to blocks that actually carry direct emphasis;
  * plain sibling blocks in the same `(role, sourceStyleName)` group inherit
@@ -188,15 +442,16 @@ export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
 export function resolveBlockStyleMapping(
   block: ContentSegment,
   groupMapping: RoleStyleMappingState | undefined,
-  emphasisStyleMappings?: CompositionEmphasisStyleMappings
+  emphasisStyleMappings?: ArticleEmphasisStyleMappingState | CompositionEmphasisStyleMappings
 ): RoleStyleMappingState {
   const emphasisKey = getBlockDirectEmphasisKey(block);
   const emphasisMapped = emphasisKey ? emphasisStyleMappings?.[emphasisKey] ?? null : null;
   return {
     paragraphStyleId: groupMapping?.paragraphStyleId ?? null,
-    characterStyleId: emphasisKey !== null
-      ? emphasisMapped ?? groupMapping?.characterStyleId ?? null
-      : null,
+    characterStyleId:
+      emphasisKey !== null
+        ? emphasisMapped ?? groupMapping?.characterStyleId ?? null
+        : null,
   };
 }
 
@@ -274,7 +529,8 @@ export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRo
  *
  * When `compiledBlocks` from the compiled manuscript contract is supplied, inspects
  * per-run formatting to collect exact direct emphasis keys and named DOCX
- * `characterStyle` identifiers per style group.
+ * `characterStyle` identifiers per style group (including combined runs that carry
+ * both a named character style and direct emphasis).
  */
 export function summarizeArticleStyleGroups(
   sortedBlocks: ContentSegment[],
@@ -326,10 +582,7 @@ export function summarizeArticleStyleGroups(
 
     if (compiledBlock && compiledBlock.runs.length > 0) {
       const signatures = new Set(
-        compiledBlock.runs.map(
-          (run) =>
-            `${run.formatting.bold ? 1 : 0}:${run.formatting.italic ? 1 : 0}:${run.formatting.underline ? 1 : 0}:${run.formatting.characterStyle ?? ''}`
-        )
+        compiledBlock.runs.map((run) => compiledRunFormattingSignature(run.formatting))
       );
       const blockHasPartialRuns = signatures.size > 1 || block.inlineFormatting.isPartialRunFormatting;
       if (blockHasPartialRuns) {
@@ -337,12 +590,12 @@ export function summarizeArticleStyleGroups(
       }
 
       for (const run of compiledBlock.runs) {
-        if (run.formatting.characterStyle !== null && run.formatting.characterStyle.length > 0) {
+        const namedStyle = run.formatting.characterStyle;
+        if (namedStyle !== null && namedStyle.length > 0) {
           blockHasEmphasisOrCharStyle = true;
-          if (!summary.distinctCharacterStyleNames.includes(run.formatting.characterStyle)) {
-            summary.distinctCharacterStyleNames.push(run.formatting.characterStyle);
+          if (!summary.distinctCharacterStyleNames.includes(namedStyle)) {
+            summary.distinctCharacterStyleNames.push(namedStyle);
           }
-          continue;
         }
         const runKey = resolveRunDirectEmphasisKey(run.formatting);
         if (runKey !== null) {
@@ -373,14 +626,32 @@ export function summarizeArticleStyleGroups(
         }
       }
     } else {
-      if (block.inlineFormatting.isPartialRunFormatting) {
+      const blockHasPartialInline = Boolean(block.inlineFormatting.isPartialRunFormatting);
+      if (blockHasPartialInline) {
         summary.hasPartialInlineFormatting = true;
-      }
-      const emphasisKey = getBlockDirectEmphasisKey(block);
-      if (emphasisKey !== null) {
-        blockHasEmphasisOrCharStyle = true;
-        if (!summary.distinctEmphasisKeys.includes(emphasisKey)) {
-          summary.distinctEmphasisKeys.push(emphasisKey);
+        const partialKeys: BlockDirectEmphasisKey[] = [];
+        if (block.inlineFormatting.hasBold || block.paragraphFormatting?.hasParagraphDefaultBold) {
+          partialKeys.push('bold');
+        }
+        if (block.inlineFormatting.hasItalic || block.paragraphFormatting?.hasParagraphDefaultItalic) {
+          partialKeys.push('italic');
+        }
+        if (block.inlineFormatting.hasUnderline) {
+          partialKeys.push('underline');
+        }
+        for (const emphasisKey of partialKeys) {
+          blockHasEmphasisOrCharStyle = true;
+          if (!summary.distinctEmphasisKeys.includes(emphasisKey)) {
+            summary.distinctEmphasisKeys.push(emphasisKey);
+          }
+        }
+      } else {
+        const emphasisKey = getBlockDirectEmphasisKey(block);
+        if (emphasisKey !== null) {
+          blockHasEmphasisOrCharStyle = true;
+          if (!summary.distinctEmphasisKeys.includes(emphasisKey)) {
+            summary.distinctEmphasisKeys.push(emphasisKey);
+          }
         }
       }
     }
@@ -511,13 +782,13 @@ export function suggestEmphasisStyleMappings(input: {
   observedEmphasisKeys: readonly BlockDirectEmphasisKey[];
   observedCharacterStyleNames?: readonly string[];
   characterStyles: readonly Pick<IdmlStyleRecord, 'styleId' | 'name'>[];
-  existing?: CompositionEmphasisStyleMappings;
+  existing?: ArticleEmphasisStyleMappingState | CompositionEmphasisStyleMappings;
 }): CompositionEmphasisStyleMappings {
   const { observedEmphasisKeys, observedCharacterStyleNames = [], characterStyles, existing } = input;
   const next: CompositionEmphasisStyleMappings = {};
 
   // Preserve all existing non-empty direct emphasis selections.
-  for (const key of BLOCK_DIRECT_EMPHASIS_KEYS) {
+  for (const key of DIRECT_EMPHASIS_KEYS) {
     const current = existing?.[key];
     if (typeof current === 'string' && current.length > 0) {
       next[key] = current;
@@ -687,6 +958,7 @@ export function evaluateArticleReadiness(input: {
   sortedBlocksByArticleId: ReadonlyMap<string, ContentSegment[]>;
   roleSummariesByArticleId: ReadonlyMap<string, ArticleRoleSummary[]>;
   styleGroupsByArticleId?: ReadonlyMap<string, ArticleStyleGroupSummary[]>;
+  compiledContractsByArticleId?: ReadonlyMap<string, CompiledManuscriptCompositionContract | null | undefined>;
   articleMappings: ComposerArticleMappings;
   activeEditableStoryIds: ReadonlySet<string>;
 }): ArticleReadinessSummary[] {
@@ -695,6 +967,7 @@ export function evaluateArticleReadiness(input: {
     sortedBlocksByArticleId,
     roleSummariesByArticleId,
     styleGroupsByArticleId,
+    compiledContractsByArticleId,
     articleMappings,
     activeEditableStoryIds,
   } = input;
@@ -702,17 +975,46 @@ export function evaluateArticleReadiness(input: {
   return selectedArticles.map((article) => {
     const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
     const roleSummaries = roleSummariesByArticleId.get(article.articleId) ?? [];
+    const compiledContract = compiledContractsByArticleId?.get(article.articleId) ?? null;
     const styleGroups =
-      styleGroupsByArticleId?.get(article.articleId) ?? summarizeArticleStyleGroups(blocks);
+      styleGroupsByArticleId?.get(article.articleId) ??
+      summarizeArticleStyleGroups(blocks, compiledContract?.blocks);
+    const emphasisRequirements = extractArticleEmphasisRequirements(blocks, compiledContract, styleGroups);
     const mapping = articleMappings[article.articleId];
+    const sanitizedEmphasis = sanitizeEmphasisStyleMappings(mapping?.emphasisStyleMappings);
     const rawTargetStoryId = mapping?.targetStoryId ?? '';
     const targetStoryId = activeEditableStoryIds.has(rawTargetStoryId) ? rawTargetStoryId : '';
 
     let blockedCount = 0;
     let missingRolesCount = 0;
+    let missingEmphasisCount = 0;
     let ambiguousEmphasisGroupsCount = 0;
     const observedEmphasisKeys: BlockDirectEmphasisKey[] = [];
     const observedCharacterStyleNames: string[] = [];
+
+    for (const item of emphasisRequirements.directEmphasis) {
+      if (!observedEmphasisKeys.includes(item.key)) {
+        observedEmphasisKeys.push(item.key);
+      }
+    }
+    for (const item of emphasisRequirements.namedCharacterStyles) {
+      if (!observedCharacterStyleNames.includes(item.styleName)) {
+        observedCharacterStyleNames.push(item.styleName);
+      }
+    }
+
+    if (emphasisRequirements.requiresEmphasisMappings) {
+      for (const item of emphasisRequirements.directEmphasis) {
+        if (!sanitizedEmphasis?.[item.key]) {
+          missingEmphasisCount += 1;
+        }
+      }
+      for (const item of emphasisRequirements.namedCharacterStyles) {
+        if (!sanitizedEmphasis?.characterStyles?.[item.styleName]) {
+          missingEmphasisCount += 1;
+        }
+      }
+    }
 
     for (const styleGroup of styleGroups) {
       blockedCount += styleGroup.blockedCount;
@@ -727,28 +1029,34 @@ export function evaluateArticleReadiness(input: {
         }
       }
 
-      const groupMapping = getMappingForStyleGroup(mapping, styleGroup);
-      const hasParagraphStyle = Boolean(groupMapping?.paragraphStyleId);
-
-      const hasAllNamedCharacterStyles = styleGroup.distinctCharacterStyleNames.every((name) =>
-        Boolean(mapping?.emphasisStyleMappings?.characterStyles?.[name])
+      const ambiguityCovered = isStyleGroupAmbiguityCoveredByEmphasisMappings(
+        styleGroup,
+        emphasisRequirements,
+        sanitizedEmphasis
       );
-      const hasAllDirectEmphasisKeys = styleGroup.distinctEmphasisKeys.every((key) =>
-        Boolean(mapping?.emphasisStyleMappings?.[key])
-      );
-
-      if (styleGroup.hasAmbiguousDirectEmphasis && !hasAllDirectEmphasisKeys) {
+      if (styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered) {
         ambiguousEmphasisGroupsCount += 1;
       }
+
+      const groupMapping = getMappingForStyleGroup(mapping, styleGroup);
+      const hasParagraphStyle = Boolean(groupMapping?.paragraphStyleId);
+      const hasAllNamedCharacterStyles = styleGroup.distinctCharacterStyleNames.every((name) =>
+        Boolean(sanitizedEmphasis?.characterStyles?.[name])
+      );
+      const hasAllDirectEmphasisKeys = styleGroup.distinctEmphasisKeys.every((key) =>
+        Boolean(sanitizedEmphasis?.[key])
+      );
 
       let hasCharacterStyle = true;
       if (styleGroup.requiresEmphasisMappings) {
         hasCharacterStyle = hasAllDirectEmphasisKeys && hasAllNamedCharacterStyles;
+      } else if (emphasisRequirements.requiresEmphasisMappings) {
+        hasCharacterStyle = true;
       } else if (styleGroup.needsCharacterStyle) {
         const onlyKey = styleGroup.distinctEmphasisKeys[0];
         hasCharacterStyle =
           Boolean(groupMapping?.characterStyleId) ||
-          Boolean(onlyKey && mapping?.emphasisStyleMappings?.[onlyKey]);
+          Boolean(onlyKey && sanitizedEmphasis?.[onlyKey]);
       }
 
       if (!hasParagraphStyle || !hasCharacterStyle) {
@@ -760,6 +1068,7 @@ export function evaluateArticleReadiness(input: {
       blocks.length > 0 &&
       blockedCount === 0 &&
       ambiguousEmphasisGroupsCount === 0 &&
+      missingEmphasisCount === 0 &&
       Boolean(targetStoryId) &&
       styleGroups.length > 0 &&
       missingRolesCount === 0;
@@ -769,6 +1078,7 @@ export function evaluateArticleReadiness(input: {
       blocks,
       roleSummaries,
       styleGroups,
+      emphasisRequirements,
       observedEmphasisKeys,
       observedCharacterStyleNames,
       targetStoryId,
@@ -776,6 +1086,7 @@ export function evaluateArticleReadiness(input: {
       ready,
       blockedCount,
       missingRolesCount,
+      missingEmphasisCount,
       ambiguousEmphasisGroupsCount,
     };
   });
@@ -802,6 +1113,55 @@ export function filterArticleBlocks(
       block.text.toLocaleLowerCase('tr-TR').includes(normalizedQuery) ||
       (block.styleName ?? '').toLocaleLowerCase('tr-TR').includes(normalizedQuery)
     );
+  });
+}
+
+export function buildProposalInputsKey(input: {
+  mode: 'single' | 'issue';
+  selectedArticleIds: string[];
+  sourceIdmlFileId: string;
+  sourceHash: string | undefined;
+  projectId: string;
+  planId: string;
+  planVersion: number;
+  articles: Array<{
+    article: Pick<StructuredArticle, 'articleId' | 'sourceFileId' | 'sourceSha256'>;
+    lossReportDigest: string | null;
+    blocks: Pick<ContentSegment, 'sourceBlockId'>[];
+    styleGroups: ArticleStyleGroupSummary[];
+    targetStoryId: string;
+  }>;
+  articleMappings: ComposerArticleMappings;
+}): string {
+  return JSON.stringify({
+    mode: input.mode,
+    selectedArticleIds: input.selectedArticleIds,
+    sourceIdmlFileId: input.sourceIdmlFileId,
+    sourceHash: input.sourceHash,
+    projectId: input.projectId,
+    planId: input.planId,
+    planVersion: input.planVersion,
+    articles: input.articles.map(({ article, lossReportDigest, blocks, styleGroups, targetStoryId }) => {
+      const articleMapping = input.articleMappings[article.articleId];
+      return {
+        id: article.articleId,
+        docxId: article.sourceFileId,
+        hash: article.sourceSha256,
+        lossReportDigest,
+        targetStoryId,
+        styles: styleGroups.map((styleGroup) => {
+          const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
+          return {
+            role: styleGroup.role,
+            sourceStyleName: styleGroup.hasSiblingSourceStyles ? styleGroup.sourceStyleName : null,
+            p: mapped?.paragraphStyleId ?? null,
+            c: styleGroup.needsCharacterStyle ? mapped?.characterStyleId ?? null : null,
+          };
+        }),
+        emphasisStyleMappings: sanitizeEmphasisStyleMappings(articleMapping?.emphasisStyleMappings) ?? null,
+        blocks: blocks.map((block) => block.sourceBlockId),
+      };
+    }),
   });
 }
 
@@ -833,57 +1193,15 @@ export function buildIssueCompositionProposal(input: {
     planId: plan.planId,
     planVersion: plan.version,
     mode,
-    articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
+    articles: articleReadiness.map(({ article, blocks, styleGroups, emphasisRequirements, targetStoryId }) => {
       const articleMapping = articleMappings[article.articleId];
+      const sanitizedEmphasis = sanitizeEmphasisStyleMappings(articleMapping?.emphasisStyleMappings);
       const lossReportDigest = lossReportDigestsByArticleId?.get(article.articleId);
-
-      const observedEmphasisSet = new Set<BlockDirectEmphasisKey>();
-      const observedCharStyleSet = new Set<string>();
-      for (const styleGroup of styleGroups) {
-        for (const key of styleGroup.distinctEmphasisKeys) {
-          observedEmphasisSet.add(key);
-        }
-        for (const styleName of styleGroup.distinctCharacterStyleNames) {
-          observedCharStyleSet.add(styleName);
-        }
-      }
-
-      const rawEmphasis = articleMapping?.emphasisStyleMappings;
-      const sanitizedEmphasis: CompositionEmphasisStyleMappings = {};
-      if (rawEmphasis) {
-        for (const key of BLOCK_DIRECT_EMPHASIS_KEYS) {
-          const val = rawEmphasis[key];
-          if (observedEmphasisSet.has(key) && typeof val === 'string' && val.length > 0) {
-            sanitizedEmphasis[key] = val;
-          }
-        }
-        if (rawEmphasis.characterStyles) {
-          const filteredCharStyles: Record<string, string> = {};
-          for (const [name, styleId] of Object.entries(rawEmphasis.characterStyles)) {
-            if (observedCharStyleSet.has(name) && typeof styleId === 'string' && styleId.length > 0) {
-              filteredCharStyles[name] = styleId;
-            }
-          }
-          if (Object.keys(filteredCharStyles).length > 0) {
-            sanitizedEmphasis.characterStyles = filteredCharStyles;
-          }
-        }
-      }
-      const hasSanitizedEmphasis =
-        BLOCK_DIRECT_EMPHASIS_KEYS.some((key) => Boolean(sanitizedEmphasis[key])) ||
-        Boolean(sanitizedEmphasis.characterStyles && Object.keys(sanitizedEmphasis.characterStyles).length > 0);
-
       const roleStyleMappings = styleGroups.map((styleGroup) => {
-        if (styleGroup.hasAmbiguousDirectEmphasis) {
-          const missingEmphasis = styleGroup.distinctEmphasisKeys.some((key) => !sanitizedEmphasis[key]);
-          if (missingEmphasis) {
-            throw new Error(
-              `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}:${styleGroup.role}`
-            );
-          }
-        }
         if (styleGroup.hasPartialInlineFormatting) {
-          const missingPartialEmphasis = styleGroup.distinctEmphasisKeys.some((key) => !sanitizedEmphasis[key]);
+          const missingPartialEmphasis = styleGroup.distinctEmphasisKeys.some(
+            (key) => !sanitizedEmphasis?.[key]
+          );
           if (missingPartialEmphasis) {
             throw new Error(
               `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}:${styleGroup.role}`
@@ -891,31 +1209,29 @@ export function buildIssueCompositionProposal(input: {
           }
         }
         for (const charStyleName of styleGroup.distinctCharacterStyleNames) {
-          if (!sanitizedEmphasis.characterStyles?.[charStyleName]) {
+          if (!sanitizedEmphasis?.characterStyles?.[charStyleName]) {
             throw new Error(
               `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}:${styleGroup.role}`
             );
           }
         }
-
+        const ambiguityCovered = isStyleGroupAmbiguityCoveredByEmphasisMappings(
+          styleGroup,
+          emphasisRequirements,
+          sanitizedEmphasis
+        );
+        if (styleGroup.hasAmbiguousDirectEmphasis && !ambiguityCovered) {
+          throw new Error(
+            `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}:${styleGroup.role}`
+          );
+        }
         const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
         const characterStyleId =
-          styleGroup.needsCharacterStyle && !styleGroup.requiresEmphasisMappings
-            ? mapped?.characterStyleId ?? null
-            : null;
-        if (
           styleGroup.needsCharacterStyle &&
           !styleGroup.requiresEmphasisMappings &&
-          !characterStyleId
-        ) {
-          const onlyKey = styleGroup.distinctEmphasisKeys[0];
-          if (!onlyKey || !sanitizedEmphasis[onlyKey]) {
-            throw new Error(
-              `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}:${styleGroup.role}`
-            );
-          }
-        }
-
+          !emphasisRequirements.hasPartialInlineFormatting
+            ? mapped?.characterStyleId ?? null
+            : null;
         const includeSourceStyleName =
           styleGroup.hasSiblingSourceStyles && styleGroup.sourceStyleName !== null;
         return {
@@ -925,6 +1241,19 @@ export function buildIssueCompositionProposal(input: {
           ...(characterStyleId ? { characterStyleId } : {}),
         };
       });
+
+      if (emphasisRequirements.requiresEmphasisMappings) {
+        const missingDirect = emphasisRequirements.directEmphasis.some(
+          (item) => !sanitizedEmphasis?.[item.key]
+        );
+        const missingNamed = emphasisRequirements.namedCharacterStyles.some(
+          (item) => !sanitizedEmphasis?.characterStyles?.[item.styleName]
+        );
+        if (missingDirect || missingNamed) {
+          throw new Error(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}`);
+        }
+      }
+
       return {
         articleId: article.articleId,
         docxFileId: article.sourceFileId,
@@ -932,7 +1261,7 @@ export function buildIssueCompositionProposal(input: {
         targetStoryId,
         ...(lossReportDigest ? { lossReportDigest } : {}),
         roleStyleMappings,
-        ...(hasSanitizedEmphasis ? { emphasisStyleMappings: sanitizedEmphasis } : {}),
+        ...(sanitizedEmphasis ? { emphasisStyleMappings: sanitizedEmphasis } : {}),
         blocks: blocks.map((block) => ({
           sourceBlockId: block.sourceBlockId,
           orderIndex: block.orderIndex,
