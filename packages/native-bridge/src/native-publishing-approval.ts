@@ -17,7 +17,8 @@ import type {
   IdmlToNativeIdentityMapping,
   NativeStoryTextFidelityResult,
 } from './composed-idml-verification.ts';
-import type { DurableHostLockOptions } from './durable-host-lock.ts';
+import type { DurableHostLockOptions, ReservationState } from './durable-host-lock.ts';
+import type { PlacementGuardFields } from './placement-guard-builder.ts';
 import type {
   HonestProofClassification,
   PdfExtractorTrust,
@@ -95,6 +96,25 @@ export interface NativeJobDispatchTransitionReceipt {
   readonly committedAt: string;
 }
 
+export interface PostDispatchBarrierDiagnostics {
+  readonly stage: string;
+  readonly recoveryBarrierPersisted: boolean;
+  readonly recoveryBarrierError?: string;
+  readonly unknownOutcomeNotified: boolean;
+  readonly unknownOutcomeHookError?: string;
+  readonly hostLockEscalated: boolean;
+  readonly hostLockStateAfter: ReservationState;
+  readonly hostLockEscalationError?: string;
+}
+
+export function attachBarrierDiagnostics(primaryError: unknown, diagnostics: PostDispatchBarrierDiagnostics): void {
+  if (!primaryError || typeof primaryError !== 'object') return;
+  const target = primaryError as Record<string, unknown>;
+  if (!target.barrierDiagnostics) {
+    target.barrierDiagnostics = diagnostics;
+  }
+}
+
 export interface NativeJobLifecycleHooks {
   readonly onBeforeDispatch: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<NativeJobDispatchTransitionReceipt>;
   readonly onSucceeded: (info: { jobId: string; hostLockId: string; runDir: string }) => Promise<void> | void;
@@ -169,7 +189,7 @@ export interface NativePublishingEngineOptions {
   readonly popplerSearchDirs?: readonly string[];
 }
 
-export interface NativePublishingRequest {
+export interface NativePublishingRequest extends PlacementGuardFields {
   readonly jobId: string;
   readonly docxPath: string;
   readonly targetStoryId: string;
@@ -180,6 +200,8 @@ export interface NativePublishingRequest {
   readonly templateInddPath?: string;
   readonly composedIdmlPath?: string;
   readonly overflowLayout?: OverflowLayoutResult;
+  readonly expectedOverflowPlanRevision?: number;
+  readonly expectedOverflowFrameAssignmentsHash?: string;
   readonly expectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
   readonly expectedFontFamilies?: readonly string[];
   readonly approvedOperationId?: string;

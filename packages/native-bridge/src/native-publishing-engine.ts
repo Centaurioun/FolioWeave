@@ -28,9 +28,17 @@ export {
   type NativePublishingEngineOptions,
   type NativePublishingEngineReceipt,
   type NativePublishingRequest,
+  type PostDispatchBarrierDiagnostics,
   type PrepareNativeHostLock,
   type VerifyNativePublishingApproval,
 } from './native-publishing-approval.ts';
+
+export {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+  type ExhaustivePlacementGuardFields,
+  type PlacementGuardFields,
+} from './placement-guard-builder.ts';
 
 export { ensureSafePublishingDirectory } from './native-publishing-paths.ts';
 

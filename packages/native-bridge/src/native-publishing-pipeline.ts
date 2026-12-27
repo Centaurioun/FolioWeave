@@ -44,13 +44,19 @@ import { assertHostIdleAndClean } from './preflight.ts';
 import { DurableRecoveryStore } from './recovery-engine.ts';
 import { createFirstDocumentSpawnFence } from './native-dispatch-fence.ts';
 import {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+} from './placement-guard-builder.ts';
+import {
   placeDocxIntoNativeStory,
+  validateDirectDocxOverflowPreDispatch,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
 import {
   assertApprovedPdfExportPreset,
   assertValidDispatchTransitionReceipt,
   assertValidJobLifecycleHooks,
+  attachBarrierDiagnostics,
   verifyAdmissionClaimBinding,
   verifyNativePublishingApproval,
   type CommitNativeDispatchIntent,
@@ -58,6 +64,7 @@ import {
   type NativeJobDispatchTransitionReceipt,
   type NativePublishingEngineReceipt,
   type NativePublishingRequest,
+  type PostDispatchBarrierDiagnostics,
   type PrepareNativeHostLock,
   type VerifyNativePublishingApproval,
 } from './native-publishing-approval.ts';
@@ -175,6 +182,8 @@ export async function executeNativePublishingPipelineInternal(
   // verification at pipeline entry above.
   approvedSet.add(request.approval.operationId);
 
+  const placementGuards = buildPlacementGuardFields(request);
+
   let composedPreDispatch: ComposedIdmlPreDispatchResult | null = null;
   if (composedIdmlStatBefore) {
     const composedIdmlBuffer = await readFile(composedIdmlStatBefore.canonicalPath);
@@ -188,12 +197,20 @@ export async function executeNativePublishingPipelineInternal(
     };
     composedPreDispatch = await runComposedIdmlPreDispatchGate({
       request,
+      guards: placementGuards,
       docxBuffer,
       docxStat,
       composedIdmlBuffer,
       composedIdmlStat: composedIdmlStatBefore,
       fingerprint,
       effectiveContext: preDispatchContext,
+    });
+  } else if (placementGuards.overflowLayout !== undefined) {
+    await validateDirectDocxOverflowPreDispatch({
+      docxBuffer,
+      docxSha256: docxStat.sha256,
+      targetStoryId: request.targetStoryId,
+      guards: placementGuards,
     });
   }
 
@@ -273,6 +290,85 @@ export async function executeNativePublishingPipelineInternal(
         hostLockId: lock.payload.lockId,
       });
 
+      const escalateHostLockBarrier = async (
+        reason: string,
+        stage: string,
+        extraDetails?: Record<string, unknown>,
+      ): Promise<{ escalated: boolean; error?: string }> => {
+        try {
+          const preservePreflightStep =
+            lock.payload.details?.operation === 'preflight-host' && typeof lock.payload.details?.step === 'string';
+          const transitionDetails: Record<string, unknown> = {
+            error: reason,
+            barrierStage: stage,
+            ...(preservePreflightStep ? {} : { step: stage }),
+            ...extraDetails,
+          };
+          if (lock.state === 'dispatched' || lock.state === 'response-received') {
+            await lock.transitionState('unknown-outcome', transitionDetails);
+          }
+          if (lock.state === 'unknown-outcome') {
+            await lock.transitionState('reconciliation-required', transitionDetails);
+          }
+          return { escalated: lock.state === 'reconciliation-required' };
+        } catch (escalationErr) {
+          return {
+            escalated: false,
+            error: escalationErr instanceof Error ? escalationErr.message : String(escalationErr),
+          };
+        }
+      };
+
+      const recordPostDispatchBarrier = async (params: {
+        readonly primaryError: unknown;
+        readonly reason: string;
+        readonly stage: string;
+        readonly recordMetadata?: Parameters<DurableRecoveryStore['recordTransition']>[2];
+      }): Promise<PostDispatchBarrierDiagnostics> => {
+        let recoveryBarrierPersisted = false;
+        let recoveryBarrierError: string | undefined;
+        try {
+          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', params.recordMetadata);
+          recoveryBarrierPersisted = true;
+        } catch (storeErr) {
+          recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+        }
+
+        let unknownOutcomeNotified = false;
+        let unknownOutcomeHookError: string | undefined;
+        if (jobLifecycleHooks?.onUnknownOutcome) {
+          try {
+            await jobLifecycleHooks.onUnknownOutcome({
+              jobId: request.jobId,
+              error: params.reason,
+              stage: params.stage,
+            });
+            unknownOutcomeNotified = true;
+          } catch (hookErr) {
+            unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+          }
+        }
+
+        const escalation = await escalateHostLockBarrier(params.reason, params.stage, {
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        });
+
+        const diagnostics: PostDispatchBarrierDiagnostics = {
+          stage: params.stage,
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          unknownOutcomeNotified,
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+          hostLockEscalated: escalation.escalated,
+          hostLockStateAfter: lock.state,
+          ...(escalation.error ? { hostLockEscalationError: escalation.error } : {}),
+        };
+        attachBarrierDiagnostics(params.primaryError, diagnostics);
+        return diagnostics;
+      };
+
       // A read-only host event can still outlive its caller. Keep the
       // machine-wide lease if its outcome is unknown, just as for a mutation.
       const observeHost = async (stepName: 'preflight-idle-check' | 'preflight-dispatch-check') => {
@@ -286,15 +382,26 @@ export async function executeNativePublishingPipelineInternal(
       };
       const recordObservationFailure = async (error: unknown, stage: string) => {
         if (lock.state === 'dispatched') {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+          await recordPostDispatchBarrier({
+            primaryError: error,
+            reason: String(error),
+            stage,
+            recordMetadata: {
+              details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+            },
           });
-          await jobLifecycleHooks.onUnknownOutcome({ jobId: request.jobId, error: String(error), stage });
         } else {
           await recoveryStore.recordTransition(request.jobId, 'FAILED', {
             details: { dispatchEvidence: 'no-native-document-command-dispatched', step: stage, error: String(error) },
           });
           await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage });
+          if (lock.state === 'response-received' || lock.state === 'reserved') {
+            try {
+              await lock.release('pre-dispatch-refused');
+            } catch {
+              // Preserve primary pre-dispatch refusal error; fail closed if lock release fails.
+            }
+          }
         }
       };
 
@@ -350,6 +457,13 @@ export async function executeNativePublishingPipelineInternal(
         await recoveryStore.recordTransition(request.jobId, 'FAILED', {
           details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
         });
+        if (lock.state === 'response-received' || lock.state === 'reserved') {
+          try {
+            await lock.release('pre-dispatch-refused');
+          } catch {
+            // Preserve primary pre-dispatch error; fail closed if lock release fails.
+          }
+        }
         throw error;
       }
 
@@ -459,16 +573,16 @@ export async function executeNativePublishingPipelineInternal(
       } catch (fixtureError) {
         // Dispatch may have created/opened a document before returning an
         // error or losing its response. Persist the barrier before unwinding.
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-          destinationInddPath: plannedDerivativeInddPath,
-          destinationPdfPath: plannedProofPdfPath,
-          details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: String(fixtureError),
+        await recordPostDispatchBarrier({
+          primaryError: fixtureError,
+          reason: String(fixtureError),
           stage: 'fixture-dispatch-outcome-ambiguous',
+          recordMetadata: {
+            workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+            destinationInddPath: plannedDerivativeInddPath,
+            destinationPdfPath: plannedProofPdfPath,
+            details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+          },
         });
         throw fixtureError;
       }
@@ -688,23 +802,25 @@ export async function executeNativePublishingPipelineInternal(
         } else {
           // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
           const startPlacement = performance.now();
-          placementReceipt = await placeDocxIntoNativeStory({
-            runDir,
-            docxBuffer,
-            docxSha256: docxStat.sha256,
-            targetDocument: {
-              nativeDocumentId: nativeDocId,
-              filePath: workingInddPath!,
-            },
-            targetStoryId: effectiveStoryId,
-            semanticContext: effectiveContext,
-            expectedVersion: request.expectedVersion,
-            currentPlanVersion: request.currentPlanVersion,
-            expectedDocumentFingerprint: request.expectedDocumentFingerprint,
-            operationId: request.approvedOperationId,
-            runner,
-            timeoutMs: request.options?.timeoutMs,
-          });
+          placementReceipt = await placeDocxIntoNativeStory(
+            buildDirectDocxPlacementRequest(
+              {
+                runDir,
+                docxBuffer,
+                docxSha256: docxStat.sha256,
+                targetDocument: {
+                  nativeDocumentId: nativeDocId,
+                  filePath: workingInddPath!,
+                },
+                targetStoryId: effectiveStoryId,
+                semanticContext: effectiveContext,
+                operationId: request.approvedOperationId,
+                runner,
+                timeoutMs: request.options?.timeoutMs,
+              },
+              placementGuards,
+            ),
+          );
           placementMs = Math.round((performance.now() - startPlacement) * 100) / 100;
 
           await lock.heartbeat({ step: 'saving-derivative-indd' });
@@ -756,20 +872,20 @@ export async function executeNativePublishingPipelineInternal(
       } catch (pipelineErr) {
         pipelineThrew = true;
         // Record recovery barrier on pipeline error
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-          destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
-          destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
-          details: { error: String(pipelineErr) },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: String(pipelineErr),
+        await recordPostDispatchBarrier({
+          primaryError: pipelineErr,
+          reason: String(pipelineErr),
           stage: 'publishing-pipeline',
+          recordMetadata: {
+            workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+            destinationInddPath: derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
+            destinationPdfPath: pdfReceipt?.pdfPath ?? plannedProofPdfPath,
+            details: { error: String(pipelineErr) },
+          },
         });
         throw pipelineErr;
       } finally {
-        await lock.heartbeat({ step: 'closing-host-document' });
+        await lock.heartbeat({ step: 'closing-host-document' }).catch(() => undefined);
         // Step F: Safe Target Document Close
         const startClose = performance.now();
         let closeError: unknown = null;
@@ -812,17 +928,17 @@ export async function executeNativePublishingPipelineInternal(
         }
         closeMs = Math.round((performance.now() - startClose) * 100) / 100;
         if (closeError) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-            destinationInddPath: derivativeReceipt?.derivativeInddPath,
-            destinationPdfPath: pdfReceipt?.pdfPath,
-            details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: String(closeError),
+          await recordPostDispatchBarrier({
+            primaryError: closeError,
+            reason: String(closeError),
             stage: 'target-cleanup-outcome-ambiguous',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
+            },
           });
         }
         if (closeError && !pipelineThrew) {
@@ -832,63 +948,148 @@ export async function executeNativePublishingPipelineInternal(
 
       // Verify original template / composed IDML / source DOCX bytes after close
       if (templateStatBefore && request.templateInddPath) {
-        const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+        let templateStatAfter: FileDigestAndStat;
+        try {
+          templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close template integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'template-indd',
+                beforeSha256: templateStatBefore.sha256,
+              },
+            },
+          });
+          throw verifyErr;
+        }
         if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-          throw new Error(
+          const primaryError = new Error(
             `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
           );
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Source template mutated during run.',
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: 'Source template mutated during run.',
+                step: 'source-immutability-check',
+                beforeSha256: templateStatBefore.sha256,
+                afterSha256: templateStatAfter.sha256,
+              },
+            },
+          });
+          throw primaryError;
         }
       }
 
       let docxStatAfter: FileDigestAndStat | null = null;
       let composedStatAfter: FileDigestAndStat | null = null;
       if (composedIdmlStatBefore && request.composedIdmlPath) {
-        docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
-        if (docxStatAfter.sha256 !== docxStat.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Source DOCX mutated during composed IDML run.',
+        try {
+          docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close source DOCX integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
             stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'source-docx',
+                beforeSha256: docxStat.sha256,
+              },
+            },
           });
-          throw new Error(
+          throw verifyErr;
+        }
+        if (docxStatAfter.sha256 !== docxStat.sha256) {
+          const primaryError = new Error(
             `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
           );
-        }
-        composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
-        if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
-          await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-            nativeDocId,
-            workingInddPath: plannedWorkingIdmlPath,
-            details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
-          });
-          await jobLifecycleHooks?.onUnknownOutcome?.({
-            jobId: request.jobId,
-            error: 'Composed IDML mutated during run.',
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Source DOCX mutated during composed IDML run.',
             stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
+            },
           });
-          throw new Error(
+          throw primaryError;
+        }
+        try {
+          composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
+        } catch (verifyErr) {
+          await recordPostDispatchBarrier({
+            primaryError: verifyErr,
+            reason: `Post-close composed IDML integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              destinationInddPath: derivativeReceipt?.derivativeInddPath,
+              destinationPdfPath: pdfReceipt?.pdfPath,
+              details: {
+                error: String(verifyErr),
+                step: 'source-immutability-check',
+                target: 'composed-idml',
+                beforeSha256: composedIdmlStatBefore.sha256,
+              },
+            },
+          });
+          throw verifyErr;
+        }
+        if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
+          const primaryError = new Error(
             `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
           );
+          await recordPostDispatchBarrier({
+            primaryError,
+            reason: 'Composed IDML mutated during run.',
+            stage: 'source-immutability-check',
+            recordMetadata: {
+              nativeDocId,
+              workingInddPath: plannedWorkingIdmlPath,
+              details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
+            },
+          });
+          throw primaryError;
         }
       }
 
       if (postCloseCount !== 0) {
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          nativeDocId,
-          workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-          details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: `${postCloseCount} document(s) remained open after close.`,
+        const primaryError = new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+        await recordPostDispatchBarrier({
+          primaryError,
+          reason: `${postCloseCount} document(s) remained open after close.`,
           stage: 'target-cleanup-incomplete',
+          recordMetadata: {
+            nativeDocId,
+            workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+            details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+          },
         });
-        throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+        throw primaryError;
       }
 
       const composedReady =

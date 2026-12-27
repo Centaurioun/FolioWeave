@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { verifyAndHashRegularFile } from './appleevent-runner.ts';
+import { verifyAndHashRegularFile, type FileDigestAndStat } from './appleevent-runner.ts';
 import { acquireDurableHostLock, validateHostIdentity } from './durable-host-lock.ts';
+import {
+  attachBarrierDiagnostics,
+  type PostDispatchBarrierDiagnostics,
+} from './native-publishing-approval.ts';
 import {
   runSyntheticReadinessWorker,
   type SyntheticLifecycleEvent,
@@ -301,6 +305,74 @@ export async function runSyntheticNativePublishingPilot(
     });
     await input.claimHooks?.onDispatched?.();
 
+    const recordSyntheticBarrier = async (params: {
+      readonly primaryError: unknown;
+      readonly reason: string;
+      readonly stage: string;
+      readonly extraRecordDetails?: Record<string, unknown>;
+    }): Promise<PostDispatchBarrierDiagnostics> => {
+      preserveLock = true;
+      let recoveryBarrierPersisted = false;
+      let recoveryBarrierError: string | undefined;
+      try {
+        await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+          details: {
+            error: params.reason,
+            step: params.stage,
+            ...params.extraRecordDetails,
+          },
+        });
+        recoveryBarrierPersisted = true;
+      } catch (storeErr) {
+        recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+      }
+
+      let unknownOutcomeNotified = false;
+      let unknownOutcomeHookError: string | undefined;
+      if (input.claimHooks?.onUnknownOutcome) {
+        try {
+          await input.claimHooks.onUnknownOutcome(params.reason);
+          unknownOutcomeNotified = true;
+        } catch (hookErr) {
+          unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+        }
+      }
+
+      let hostLockEscalated = false;
+      let hostLockEscalationError: string | undefined;
+      try {
+        const lockDetails: Record<string, unknown> = {
+          error: params.reason,
+          step: params.stage,
+          recoveryBarrierPersisted,
+          ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+          ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        };
+        if (lock.state === 'dispatched' || lock.state === 'response-received') {
+          await lock.transitionState('unknown-outcome', lockDetails);
+        }
+        if (lock.state === 'unknown-outcome') {
+          await lock.transitionState('reconciliation-required', lockDetails);
+        }
+        hostLockEscalated = lock.state === 'reconciliation-required';
+      } catch (escErr) {
+        hostLockEscalationError = escErr instanceof Error ? escErr.message : String(escErr);
+      }
+
+      const diagnostics: PostDispatchBarrierDiagnostics = {
+        stage: params.stage,
+        recoveryBarrierPersisted,
+        ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+        unknownOutcomeNotified,
+        ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+        hostLockEscalated,
+        hostLockStateAfter: lock.state,
+        ...(hostLockEscalationError ? { hostLockEscalationError } : {}),
+      };
+      attachBarrierDiagnostics(params.primaryError, diagnostics);
+      return diagnostics;
+    };
+
     // 7. Run isolated synthetic readiness worker (hostContacted: false).
     let workerReceipt: SyntheticReadinessReceipt;
     try {
@@ -345,64 +417,87 @@ export async function runSyntheticNativePublishingPilot(
         },
       );
     } catch (workerErr) {
-      preserveLock = true;
       const reason = workerErr instanceof Error ? workerErr.message : String(workerErr);
-      try {
-        await lock.transitionState('unknown-outcome', { error: reason });
-        await lock.transitionState('reconciliation-required', { error: reason });
-      } catch {
-        // preserve original error
-      }
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: {
-          error: reason,
-          step: 'synthetic-worker-unknown-outcome',
-          nativeCommandDispatches: 0,
-        },
+      const diagnostics = await recordSyntheticBarrier({
+        primaryError: workerErr,
+        reason,
+        stage: 'synthetic-worker-unknown-outcome',
+        extraRecordDetails: { nativeCommandDispatches: 0 },
       });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError(
+      const barrierPhrase = diagnostics.recoveryBarrierPersisted
+        ? 'lock preserved and recovery barrier recorded'
+        : 'lock preserved (recovery barrier persistence failed; see diagnostics)';
+      const pilotErr = new SyntheticPilotError(
         'ERR_SYNTHETIC_WORKER_UNKNOWN_OUTCOME',
-        `Synthetic worker failed or timed out after dispatch; lock preserved and recovery barrier recorded (no auto-retry): ${reason}`,
-        { jobId: input.jobId, runId },
+        `Synthetic worker failed or timed out after dispatch; ${barrierPhrase} (no auto-retry): ${reason}`,
+        { jobId: input.jobId, runId, barrierDiagnostics: diagnostics },
       );
+      attachBarrierDiagnostics(pilotErr, diagnostics);
+      throw pilotErr;
     }
 
-    await input.afterWorkerHook?.();
+    try {
+      await input.afterWorkerHook?.();
+    } catch (hookErr) {
+      await recordSyntheticBarrier({
+        primaryError: hookErr,
+        reason: hookErr instanceof Error ? hookErr.message : String(hookErr),
+        stage: 'post-worker-verification',
+      });
+      throw hookErr;
+    }
 
     // 8. Re-verify source/materialization byte immutability (sha256_before === sha256_after).
-    const materializationAfter = await verifyAndHashRegularFile(input.materializationPath);
-    if (materializationAfter.sha256 !== materializationBefore.sha256) {
-      preserveLock = true;
-      const reason = `Materialization byte tampering detected: before=${materializationBefore.sha256}, after=${materializationAfter.sha256}`;
-      await lock.transitionState('unknown-outcome', { error: reason });
-      await lock.transitionState('reconciliation-required', { error: reason });
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: { error: reason, step: 'source-integrity-check-failed' },
+    let materializationAfter: FileDigestAndStat;
+    try {
+      materializationAfter = await verifyAndHashRegularFile(input.materializationPath);
+    } catch (verifyErr) {
+      await recordSyntheticBarrier({
+        primaryError: verifyErr,
+        reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+        stage: 'source-integrity-check-failed',
       });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
+      throw verifyErr;
+    }
+    if (materializationAfter.sha256 !== materializationBefore.sha256) {
+      const reason = `Materialization byte tampering detected: before=${materializationBefore.sha256}, after=${materializationAfter.sha256}`;
+      const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
         sha256Before: materializationBefore.sha256,
         sha256After: materializationAfter.sha256,
       });
+      await recordSyntheticBarrier({
+        primaryError: pilotErr,
+        reason,
+        stage: 'source-integrity-check-failed',
+      });
+      throw pilotErr;
     }
 
-    const sourceDocxAfter = input.sourceDocxPath
-      ? await verifyAndHashRegularFile(input.sourceDocxPath)
-      : null;
+    let sourceDocxAfter: FileDigestAndStat | null = null;
+    if (input.sourceDocxPath) {
+      try {
+        sourceDocxAfter = await verifyAndHashRegularFile(input.sourceDocxPath);
+      } catch (verifyErr) {
+        await recordSyntheticBarrier({
+          primaryError: verifyErr,
+          reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+          stage: 'source-docx-integrity-check-failed',
+        });
+        throw verifyErr;
+      }
+    }
     if (sourceDocxBefore && sourceDocxAfter && sourceDocxAfter.sha256 !== sourceDocxBefore.sha256) {
-      preserveLock = true;
       const reason = `Source DOCX byte tampering detected: before=${sourceDocxBefore.sha256}, after=${sourceDocxAfter.sha256}`;
-      await lock.transitionState('unknown-outcome', { error: reason });
-      await lock.transitionState('reconciliation-required', { error: reason });
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: { error: reason, step: 'source-docx-integrity-check-failed' },
-      });
-      await input.claimHooks?.onUnknownOutcome?.(reason);
-      throw new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
+      const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
         sha256Before: sourceDocxBefore.sha256,
         sha256After: sourceDocxAfter.sha256,
       });
+      await recordSyntheticBarrier({
+        primaryError: pilotErr,
+        reason,
+        stage: 'source-docx-integrity-check-failed',
+      });
+      throw pilotErr;
     }
 
     // 9. Build honestly labeled, deterministic synthetic evidence.
