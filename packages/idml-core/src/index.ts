@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import {
   assertXmlSafeNoEntities,
@@ -120,6 +121,81 @@ const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
 const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single entry
 const DEFAULT_MAX_ENTRIES = 1500;
 const DEFAULT_MAX_COMPRESSION_RATIO = 120;
+const MAX_SCOPED_ARCHIVE_SESSIONS = 2;
+
+const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ValidatedArchiveSession>>();
+
+function buildArchiveSessionCacheKey(sha256: string, limits: ZipSecurityLimits): string {
+  return [
+    sha256,
+    limits.archiveLabel,
+    limits.maxCompressedBytes,
+    limits.maxUncompressedBytes,
+    limits.maxSingleEntryUncompressedBytes,
+    limits.maxEntries,
+    limits.maxCompressionRatio,
+  ].join('|');
+}
+
+function projectCachedSessionForOptions(
+  cached: ValidatedArchiveSession,
+  options: IdmlParseOptions
+): ValidatedArchiveSession {
+  const isSampleData = Boolean(options.isSampleData);
+  const report = structuredClone({
+    ...cached.report,
+    fileId: options.fileId,
+    fileName: options.fileName,
+    isSampleData,
+  });
+  const entries = new Map<string, ValidatedZipEntry>();
+  for (const [entryPath, entry] of cached.entries) {
+    entries.set(entryPath, {
+      ...entry,
+      buffer: Buffer.from(entry.buffer),
+    });
+  }
+  return Object.freeze({
+    ...cached,
+    entries,
+    report,
+    storiesById: new Map(
+      [...cached.storiesById].map(([storyId, stories]) => [storyId, structuredClone(stories)])
+    ),
+    storyIdByPath: new Map(cached.storyIdByPath),
+    paragraphStyleIds: new Set(cached.paragraphStyleIds),
+    characterStyleIds: new Set(cached.characterStyleIds),
+    objectStyleIds: new Set(cached.objectStyleIds),
+    tableStyleIds: new Set(cached.tableStyleIds),
+    spreadsById: new Map(
+      [...cached.spreadsById].map(([spreadId, spread]) => [spreadId, structuredClone(spread)])
+    ),
+    textFramesById: new Map(
+      [...cached.textFramesById].map(([frameId, frame]) => [frameId, structuredClone(frame)])
+    ),
+    pagesById: new Map(
+      [...cached.pagesById].map(([pageId, page]) => [pageId, structuredClone(page)])
+    ),
+    spreadPageTransforms: new Map(cached.spreadPageTransforms),
+    duplicateSpreadPageIds: new Set(cached.duplicateSpreadPageIds),
+  });
+}
+
+/**
+ * Runs an async operation inside an isolated, request-scoped IDML archive session cache.
+ * Validated sessions are keyed by exact buffer SHA-256 and normalized ZipSecurityLimits,
+ * capped at two distinct archives, and discarded when the scope settles (resolve or reject).
+ */
+export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Promise<T> {
+  const scopeCache = new Map<string, ValidatedArchiveSession>();
+  return idmlArchiveSessionScopeStorage.run(scopeCache, async () => {
+    try {
+      return await fn();
+    } finally {
+      scopeCache.clear();
+    }
+  });
+}
 
 function toArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
@@ -314,6 +390,14 @@ export async function inspectIdmlArchiveSession(
   };
 
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const scopeCache = idmlArchiveSessionScopeStorage.getStore();
+  const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
+  if (scopeCache && cacheKey) {
+    const cached = scopeCache.get(cacheKey);
+    if (cached) {
+      return projectCachedSessionForOptions(cached, options);
+    }
+  }
   const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
 
   const zipManifest: ZipManifestEntry[] = [];
@@ -1253,7 +1337,7 @@ export async function inspectIdmlArchiveSession(
     textFramesById.set(frame.frameId, frame);
   }
 
-  return Object.freeze({
+  const session: ValidatedArchiveSession = Object.freeze({
     sha256,
     totalUncompressedBytes,
     entries,
@@ -1270,6 +1354,15 @@ export async function inspectIdmlArchiveSession(
     spreadPageTransforms,
     duplicateSpreadPageIds,
   });
+
+  if (scopeCache && cacheKey) {
+    if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
+      scopeCache.set(cacheKey, session);
+      return projectCachedSessionForOptions(session, options);
+    }
+  }
+
+  return session;
 }
 
 export async function inspectIdmlBuffer(
