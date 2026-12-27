@@ -498,23 +498,15 @@ export async function verifyProjectStore(
     }
   }
 
-  const { workspace, projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
+  const { projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
   const blobsDir = join(root, SOURCES);
   let sourceBytesDirectoryAvailable = true;
-  if (workspace.files.length === 0) {
-    if (options.dryRunRepositoryLoad) {
-      try {
-        await requirePrivateDirectory(blobsDir, 'project source bytes directory');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        sourceBytesDirectoryAvailable = false;
-      }
-    } else {
-      await ensurePrivateDirectory(blobsDir, 'project source bytes directory');
-    }
-  } else {
+  try {
     await requirePrivateDirectory(blobsDir, 'project source bytes directory');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    sourceBytesDirectoryAvailable = false;
   }
 
   const projectBlobs = sourceBytesDirectoryAvailable ? await readdir(blobsDir) : [];

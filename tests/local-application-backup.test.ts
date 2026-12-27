@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -1379,6 +1379,7 @@ test('application restore rejects corrupt issuePlanTransitions and designDnaStat
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
   await releaseWorkspace(dataRoot);
+
   await createApplicationBackup(dataRoot, bundle);
 
   const cloneBundleWithMutatedWorkspace = async (
@@ -1430,4 +1431,73 @@ test('application restore rejects corrupt issuePlanTransitions and designDnaStat
     await assert.rejects(restoreApplicationBackup(badBundle, target), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
     await assertRestoreFailureLeavesNoResidue(root, target);
   }
+});
+
+test('application restore succeeds when all workspace files are blobless unsupported/rejected records', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-only-blobless-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const unsupported = await repository.ingestBuffer(project.projectId, 'only.indd', Buffer.from('indd-only'), false);
+  assert.equal(unsupported.file.status, 'unsupported');
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  // Strip seeded sample files and blobs to simulate a workspace whose only file record is blobless.
+  const wsPath = path.join(dataRoot, 'projects-v1', 'workspace-v1.json');
+  const ws = JSON.parse(await readFile(wsPath, 'utf8')) as {
+    projects: Array<{ projectId: string }>;
+    files: Array<{ fileId: string }>;
+    idmlReports: unknown[];
+    articles: unknown[];
+    issuePlans: unknown[];
+    designProfiles: unknown[];
+    issueCompositions: unknown[];
+    designDnaStates?: unknown[];
+  };
+  ws.projects = ws.projects.filter((p) => p.projectId === project.projectId);
+  ws.files = ws.files.filter((f) => f.fileId === unsupported.file.fileId);
+  ws.idmlReports = [];
+  ws.articles = [];
+  ws.issuePlans = [];
+  ws.designProfiles = [];
+  ws.issueCompositions = [];
+  ws.designDnaStates = [];
+  await writeFile(wsPath, JSON.stringify(ws), { mode: 0o600 });
+  const sourceDir = path.join(dataRoot, 'projects-v1', 'source-bytes');
+  await rm(sourceDir, { recursive: true });
+
+  const readOnlyVerification = await verifyProjectStore(path.join(dataRoot, 'projects-v1'), { dryRunRepositoryLoad: true });
+  assert.equal(readOnlyVerification.verifiedBlobTotalBytes, 0);
+  assert.deepEqual(readOnlyVerification.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(sourceDir), { code: 'ENOENT' });
+  await assert.rejects(
+    verifyProjectStore(path.join(dataRoot, 'projects-v1'), {
+      verifiedDigests: new Map([[`source-bytes/${unsupported.file.fileId}.blob`, {
+        sizeBytes: 9,
+        sha256: 'a'.repeat(64),
+      }]]),
+      dryRunRepositoryLoad: true,
+    }),
+    /Persisted source integrity check failed/i,
+  );
+
+  await createApplicationBackup(dataRoot, bundle);
+  const restoreResult = await restoreApplicationBackup(bundle, restored);
+  assert.equal(restoreResult.projectStoreVerification?.repositoryDryRun.executed, true);
+  assert.ok((await lstat(path.join(restored, 'projects-v1', 'source-bytes'))).isDirectory());
+  const reopened = await createLeasedTestProjectRepository(restored);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
+  await releaseLeasedTestProjectRepository(reopened);
 });
