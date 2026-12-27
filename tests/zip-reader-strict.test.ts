@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -43,7 +45,7 @@ interface SyntheticZipEntrySpec {
   cdCompressedSize?: number;
   cdUncompressedSize?: number;
   rawCompressedData?: Buffer;
-  appendDataDescriptor?: boolean;
+  appendDataDescriptor?: boolean | 'unsigned';
 }
 
 /**
@@ -104,11 +106,13 @@ function buildRawZip(
     offset += lfh.byteLength + compressedData.byteLength;
 
     if (spec.appendDataDescriptor) {
-      const dd = Buffer.alloc(16);
-      dd.writeUInt32LE(0x08074b50, 0);
-      dd.writeUInt32LE(cdCrc32 >>> 0, 4);
-      dd.writeUInt32LE(cdCompressedSize >>> 0, 8);
-      dd.writeUInt32LE(cdUncompressedSize >>> 0, 12);
+      const hasSignature = spec.appendDataDescriptor !== 'unsigned';
+      const dd = Buffer.alloc(hasSignature ? 16 : 12);
+      const valuesOffset = hasSignature ? 4 : 0;
+      if (hasSignature) dd.writeUInt32LE(0x08074b50, 0);
+      dd.writeUInt32LE(cdCrc32 >>> 0, valuesOffset);
+      dd.writeUInt32LE(cdCompressedSize >>> 0, valuesOffset + 4);
+      dd.writeUInt32LE(cdUncompressedSize >>> 0, valuesOffset + 8);
       localParts.push(dd);
       offset += dd.byteLength;
     }
@@ -229,6 +233,21 @@ test('strict ZIP reader handles standard IDML/DOCX conventions: bit 3 data descr
   assert.ok(idmlLoaded.entries.has('designmap.xml'));
   assert.ok(docxLoaded.entries.has('word/document.xml'));
 
+  // Exercise the production document parser entrypoints as well as the shared archive loader.
+  const parsedIdml = await inspectIdmlBuffer(validIdml, {
+    fileId: 'strict-zip-valid-idml',
+    fileName: 'strict-zip-valid.idml',
+    isSampleData: true,
+  });
+  assert.ok(parsedIdml.sha256);
+  const parsedDocx = await parseDocxBuffer(validDocx, {
+    articleId: 'strict-zip-valid-docx',
+    sourceFileId: 'strict-zip-valid-docx-source',
+    fileName: 'strict-zip-valid.docx',
+    isSampleData: true,
+  });
+  assert.ok(parsedDocx.segments.length > 0);
+
   // Invalid UTF-8 byte sequence when bit 11 is set must be rejected
   const invalidUtf8Archive = buildRawZip([
     {
@@ -241,7 +260,22 @@ test('strict ZIP reader handles standard IDML/DOCX conventions: bit 3 data descr
   await assert.rejects(() => loadAndValidateZipArchive(invalidUtf8Archive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
 });
 
-test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocdOffset', async () => {
+test('strict ZIP reader accepts valid unsigned data descriptors', async () => {
+  const payload = Buffer.from('<Story Self="unsigned-dd">ok</Story>', 'utf8');
+  const archive = buildRawZip([
+    {
+      name: 'Stories/Story_unsigned.xml',
+      data: payload,
+      method: 8,
+      flags: 0x0008,
+      appendDataDescriptor: 'unsigned',
+    },
+  ]);
+  const loaded = await loadAndValidateZipArchive(archive, IDML_LIMITS);
+  assert.equal(loaded.entries.get('Stories/Story_unsigned.xml')?.buffer.toString('utf8'), payload.toString('utf8'));
+});
+
+test('strict ZIP reader distinguishes aligned EOCD candidates from comment signatures and rejects cdOffset + cdSize > eocdOffset', async () => {
   // 1. Trailing bytes after EOCD (eocdOffset + 22 + commentLen !== buffer.byteLength)
   const trailingArchive = buildRawZip(
     [{ name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 }],
@@ -261,7 +295,7 @@ test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocd
   assert.throws(() => inspectRawZipCentralDirectory(decoyAlignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
   await assert.rejects(() => loadAndValidateZipArchive(decoyAlignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
 
-  // 3. Unaligned fake EOCD signature inside the real EOCD comment
+  // 3. An unaligned EOCD signature is ordinary comment data, not another EOCD candidate.
   const decoyUnalignedComment = Buffer.concat([
     Buffer.from('prefix-', 'utf8'),
     Buffer.from([0x50, 0x4b, 0x05, 0x06]),
@@ -271,7 +305,8 @@ test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocd
     [{ name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 }],
     { eocdComment: decoyUnalignedComment }
   );
-  assert.throws(() => inspectRawZipCentralDirectory(decoyUnalignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+  assert.doesNotThrow(() => inspectRawZipCentralDirectory(decoyUnalignedArchive, IDML_LIMITS));
+  await assert.doesNotReject(() => loadAndValidateZipArchive(decoyUnalignedArchive, IDML_LIMITS));
 
   // 4. cdOffset + cdSize > eocdOffset (overlapping Central Directory and EOCD)
   const baseArchive = buildRawZip([
@@ -283,6 +318,41 @@ test('strict ZIP reader rejects decoy EOCD comments and cdOffset + cdSize > eocd
   overlappingCdArchive.writeUInt32LE(cdSize + 4, eocdOffset + 12);
   assert.throws(() => inspectRawZipCentralDirectory(overlappingCdArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
   await assert.rejects(() => loadAndValidateZipArchive(overlappingCdArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+});
+
+test('strict ZIP reader rejects overlapping local record ranges', async () => {
+  const nestedName = Buffer.from('nested.bin', 'utf8');
+  const nestedData = Buffer.from('nested payload', 'utf8');
+  const nestedHeader = Buffer.alloc(30 + nestedName.byteLength);
+  nestedHeader.writeUInt32LE(0x04034b50, 0);
+  nestedHeader.writeUInt16LE(20, 4);
+  nestedHeader.writeUInt16LE(0, 6);
+  nestedHeader.writeUInt16LE(0, 8);
+  nestedHeader.writeUInt32LE(zlib.crc32(nestedData) >>> 0, 14);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 18);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 22);
+  nestedHeader.writeUInt16LE(nestedName.byteLength, 26);
+  nestedHeader.writeUInt16LE(0, 28);
+  nestedName.copy(nestedHeader, 30);
+
+  const firstData = Buffer.concat([Buffer.alloc(5, 0x41), nestedHeader, nestedData, Buffer.alloc(5, 0x42)]);
+  const archive = buildRawZip([
+    { name: 'first.bin', data: firstData, method: 0 },
+    { name: nestedName, data: nestedData, method: 0 },
+  ]);
+  let eocdOffset = -1;
+  for (let i = archive.byteLength - 22; i >= 0; i -= 1) {
+    if (archive.readUInt32LE(i) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  assert.notEqual(eocdOffset, -1);
+  const centralDirectoryOffset = archive.readUInt32LE(eocdOffset + 16);
+  const firstNameLength = archive.readUInt16LE(centralDirectoryOffset + 28);
+  const firstExtraLength = archive.readUInt16LE(centralDirectoryOffset + 30);
+  const secondEntryOffset = centralDirectoryOffset + 46 + firstNameLength + firstExtraLength;
+  const nestedLocalHeaderOffset = 30 + Buffer.byteLength('first.bin', 'utf8') + 5;
+  archive.writeUInt32LE(nestedLocalHeaderOffset, secondEntryOffset + 42);
+
+  await assert.rejects(loadAndValidateZipArchive(archive, IDML_LIMITS), /overlap|çakış|Çakış/i);
 });
 
 test('strict ZIP reader rejects LFH mismatches (filename, method, sizes, CRC-32, signature, encryption)', async () => {
@@ -324,6 +394,24 @@ test('strict ZIP reader rejects LFH mismatches (filename, method, sizes, CRC-32,
     { name: 'Stories/Story_1.xml', data: payload, method: 0, lfhFlags: 0x0001 },
   ]);
   await assert.rejects(() => loadAndValidateZipArchive(lfhEncrypted, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+
+  // 7. Data-descriptor bit must agree between LFH and central directory.
+  const lfhDescriptorFlagMismatch = buildRawZip([
+    { name: 'Stories/Story_1.xml', data: payload, method: 8, flags: 0x0008, lfhFlags: 0, appendDataDescriptor: true },
+  ]);
+  await assert.rejects(() => loadAndValidateZipArchive(lfhDescriptorFlagMismatch, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+
+  // 8. Unsupported general-purpose flags are rejected even when LFH and CD agree.
+  const unsupportedGeneralFlag = buildRawZip([
+    { name: 'Stories/Story_1.xml', data: payload, method: 0, flags: 0x0020 },
+  ]);
+  await assert.rejects(() => loadAndValidateZipArchive(unsupportedGeneralFlag, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+
+  // Deflate option bits are only meaningful for DEFLATE, not STORE.
+  const deflateOptionOnStore = buildRawZip([
+    { name: 'Stories/Story_1.xml', data: payload, method: 0, flags: 0x0002 },
+  ]);
+  await assert.rejects(() => loadAndValidateZipArchive(deflateOptionOnStore, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
 });
 
 test('strict ZIP reader rejects corrupted CRC-32 payloads, mismatched uncompressed size, encrypted entries, and unsupported compression methods', async () => {

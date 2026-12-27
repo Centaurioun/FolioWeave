@@ -38,14 +38,15 @@ export interface ParsedZipDirectory {
 }
 
 const EOCD_SIGNATURE = 0x06054b50;
-const EOCD_SIGNATURE_BYTES = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
 const CENTRAL_DIRECTORY_SIGNATURE = 0x02014b50;
 const LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
 
 const FLAG_ENCRYPTED = 0x0001;
+const FLAG_DEFLATE_OPTIONS = 0x0006;
 const FLAG_DATA_DESCRIPTOR = 0x0008;
 const FLAG_STRONG_ENCRYPTION = 0x0040;
 const FLAG_UTF8_FILENAME = 0x0800;
+const DATA_DESCRIPTOR_SIGNATURE = 0x08074b50;
 
 const COMPRESSION_METHOD_STORE = 0;
 const COMPRESSION_METHOD_DEFLATE = 8;
@@ -124,13 +125,6 @@ function locateStrictEocdOffset(buffer: Buffer, limits: ZipSecurityLimits): numb
   }
 
   const eocdOffset = alignedOffsets[0]!;
-  const commentSlice = buffer.subarray(eocdOffset + 22);
-  if (commentSlice.byteLength >= 4 && commentSlice.indexOf(EOCD_SIGNATURE_BYTES) !== -1) {
-    throw new Error(
-      `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP EOCD yorum alanında sahte EOCD imzası tespit edildi.`
-    );
-  }
-
   return eocdOffset;
 }
 
@@ -265,6 +259,14 @@ export function parseZipCentralDirectory(
       );
     }
 
+    const supportedFlags = FLAG_DATA_DESCRIPTOR | FLAG_UTF8_FILENAME |
+      (compressionMethod === COMPRESSION_METHOD_DEFLATE ? FLAG_DEFLATE_OPTIONS : 0);
+    if ((generalPurposeBitFlag & ~supportedFlags) !== 0) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: Desteklenmeyen genel amaçlı ZIP bayrağı: "${rawEntryName}".`
+      );
+    }
+
     const isDirectory =
       rawEntryName.endsWith('/') &&
       uncompressedSize === 0 &&
@@ -362,7 +364,7 @@ function verifyLocalFileHeaderAndResolveDataOffset(
   entry: ParsedCentralDirectoryEntry,
   cdOffset: number,
   limits: ZipSecurityLimits
-): number {
+): { dataOffset: number; recordEnd: number } {
   const lfhOffset = entry.localHeaderOffset;
   if (lfhOffset + 30 > cdOffset) {
     throw new Error(
@@ -388,6 +390,12 @@ function verifyLocalFileHeaderAndResolveDataOffset(
   if ((lfhFlags & FLAG_ENCRYPTED) !== 0 || (lfhFlags & FLAG_STRONG_ENCRYPTION) !== 0) {
     throw new Error(
       `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinin Yerel Dosya Başlığı (LFH) şifreleme bayrağı taşıyor.`
+    );
+  }
+
+  if (lfhFlags !== entry.generalPurposeBitFlag) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinde LFH genel amaçlı bayrakları merkezi dizinle uyuşmuyor.`
     );
   }
 
@@ -428,9 +436,40 @@ function verifyLocalFileHeaderAndResolveDataOffset(
         `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinde LFH boyut/CRC-32 değerleri merkezi dizinle uyuşmuyor.`
       );
     }
+  } else if (
+    (lfhCrc32 !== 0 && lfhCrc32 !== entry.crc32) ||
+    (lfhCompressedSize !== 0 && lfhCompressedSize !== entry.compressedSize) ||
+    (lfhUncompressedSize !== 0 && lfhUncompressedSize !== entry.uncompressedSize)
+  ) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinde LFH veri tanımlayıcısı değerleri merkezi dizinle uyuşmuyor.`
+    );
   }
 
-  return dataOffset;
+  const compressedDataEnd = dataOffset + entry.compressedSize;
+  let recordEnd = compressedDataEnd;
+  if (hasDataDescriptor) {
+    const descriptorMatches = (descriptorOffset: number, hasSignature: boolean): boolean => {
+      const valuesOffset = descriptorOffset + (hasSignature ? 4 : 0);
+      return valuesOffset + 12 <= cdOffset &&
+        buffer.readUInt32LE(valuesOffset) === entry.crc32 &&
+        buffer.readUInt32LE(valuesOffset + 4) === entry.compressedSize &&
+        buffer.readUInt32LE(valuesOffset + 8) === entry.uncompressedSize;
+    };
+    if (compressedDataEnd + 4 <= cdOffset &&
+        buffer.readUInt32LE(compressedDataEnd) === DATA_DESCRIPTOR_SIGNATURE &&
+        descriptorMatches(compressedDataEnd, true)) {
+      recordEnd = compressedDataEnd + 16;
+    } else if (descriptorMatches(compressedDataEnd, false)) {
+      recordEnd = compressedDataEnd + 12;
+    } else {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinin veri tanımlayıcısı merkezi dizinle uyuşmuyor.`
+      );
+    }
+  }
+
+  return { dataOffset, recordEnd };
 }
 
 /**
@@ -580,16 +619,27 @@ export async function readValidatedZipArchive(
 
   const directory = parseZipCentralDirectory(buffer, limits);
 
+  const localRecords = directory.entries.map((entry) => ({
+    entry,
+    ...verifyLocalFileHeaderAndResolveDataOffset(buffer, entry, directory.cdOffset, limits),
+  }));
+  const localRanges = localRecords
+    .map(({ entry, recordEnd }) => ({ start: entry.localHeaderOffset, end: recordEnd, path: entry.path }))
+    .sort((a, b) => a.start - b.start);
+  for (let index = 1; index < localRanges.length; index += 1) {
+    const previous = localRanges[index - 1]!;
+    const current = localRanges[index]!;
+    if (current.start < previous.end) {
+      throw new Error(
+        `BOZUK_${limits.archiveLabel}_ARSIVI: ZIP yerel kayıt aralıkları çakışıyor ("${previous.path}" ve "${current.path}").`
+      );
+    }
+  }
+
   const entries = new Map<string, ValidatedZipEntry>();
   let totalUncompressedBytes = 0;
 
-  for (const cdEntry of directory.entries) {
-    const dataOffset = verifyLocalFileHeaderAndResolveDataOffset(
-      buffer,
-      cdEntry,
-      directory.cdOffset,
-      limits
-    );
+  for (const { entry: cdEntry, dataOffset } of localRecords) {
 
     const rawEntryBuffer =
       cdEntry.compressionMethod === COMPRESSION_METHOD_STORE
