@@ -40,7 +40,12 @@ const tokensByBaseUrl = new Map<string, string>();
 async function request(baseUrl: string, method: 'POST' | 'PATCH' | 'GET', route: string, body?: unknown) {
   const response = await fetch(`${baseUrl}${route}`, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '' },
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      'Sec-Fetch-Site': 'same-origin',
+      'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
+    },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { response, json: await response.json() as Record<string, any> };

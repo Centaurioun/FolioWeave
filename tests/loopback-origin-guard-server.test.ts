@@ -12,9 +12,10 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { isSafeLocalLoopbackRequest } from '../src/server/request-origin.ts';
-import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
+import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
 const PAIRING_SECRET = 'loopback-guard-integration-pairing-secret-0123456789';
@@ -82,7 +83,7 @@ function sendRawHttp(port: number, rawRequest: string): Promise<{ status: number
 
 async function createTestFixture(
   t: test.TestContext,
-  options: { nativeDiscoveryEndpointOrigin?: string } = {},
+  options: { nativeDiscoveryEndpointOrigin?: string; readOnly?: boolean } = {},
 ) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-loopback-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -111,12 +112,20 @@ async function createTestFixture(
   const article = snapshot.articles[0]!;
   const plan = snapshot.issuePlans[0]!;
 
+  const appRepository = options.readOnly
+    ? new ProjectRepository(path.join(dataRoot, 'projects-v1'), undefined, { accessMode: 'read-only' })
+    : repository;
+  if (options.readOnly) {
+    await appRepository.ensureInitialized();
+  }
+
   const app = await createAppServer({
     dataRoot,
-    projectRepository: repository,
+    projectRepository: appRepository,
     artifactStore,
     pairingSecret: PAIRING_SECRET,
     nativeDiscoveryEnabled: true,
+    ...(options.readOnly ? { readOnly: true } : {}),
     ...(options.nativeDiscoveryEndpointOrigin ? { nativeDiscoveryEndpointOrigin: options.nativeDiscoveryEndpointOrigin } : {}),
     aiSuggestionProvider: async () => ({
       articleId: article.articleId,
@@ -170,8 +179,10 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
     assert.equal(crossSiteFetch.status, 403, `${route} must reject Sec-Fetch-Site: cross-site`);
 
     const validCliRead = await httpCall(f.port, 'GET', route, { Host: f.host, ...f.tokenHeader });
-    if (route === `/api/files/${f.idmlFile.fileId}/download`) {
+    const isDownloadOrExportRoute = route !== '/api/projects';
+    if (isDownloadOrExportRoute) {
       assert.equal(validCliRead.status, 403, `${route} requires same-origin Origin or Sec-Fetch-Site: same-origin`);
+      assert.equal(JSON.parse(validCliRead.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
     } else {
       assert.equal(validCliRead.status, 200, `${route} must allow origin-less local CLI request on ${f.host}`);
     }
@@ -442,4 +453,71 @@ test('pairing and execution-authority routes reject localhost/origin-less reques
     JSON.stringify({ pairingSecret: PAIRING_SECRET }),
   );
   assert.equal(validPair.status, 200);
+});
+
+test('cookie-authenticated download and export routes enforce source-download policy in standard and readOnly modes', async (t) => {
+  for (const readOnly of [false, true]) {
+    const f = await createTestFixture(t, { readOnly });
+    const cookieHeader = { Cookie: `${LOCAL_API_TOKEN_COOKIE}=${f.token}` };
+    const downloadRoutes = [
+      `/api/files/${f.idmlFile.fileId}/download`,
+      `/api/artifacts/${f.artifact.artifactId}/download`,
+      `/api/issue-plans/${f.plan.planId}/export`,
+      `/API/ARTIFACTS/${f.artifact.artifactId}/DOWNLOAD`,
+      `/API/ISSUE-PLANS/${f.plan.planId}/EXPORT`,
+    ];
+
+    for (const route of downloadRoutes) {
+      const fetchSiteNone = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+        'Sec-Fetch-Site': 'none',
+        ...cookieHeader,
+      });
+      assert.equal(fetchSiteNone.status, 403, `${route} (readOnly=${readOnly}) must reject Sec-Fetch-Site: none`);
+      assert.equal(JSON.parse(fetchSiteNone.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+      const crossSite = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+        'Sec-Fetch-Site': 'cross-site',
+        ...cookieHeader,
+      });
+      assert.equal(crossSite.status, 403, `${route} (readOnly=${readOnly}) must reject Sec-Fetch-Site: cross-site`);
+      assert.equal(JSON.parse(crossSite.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+      const headerless = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+        ...cookieHeader,
+      });
+      assert.equal(headerless.status, 403, `${route} (readOnly=${readOnly}) must reject headerless cookie request`);
+      assert.equal(JSON.parse(headerless.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+      const foreignReferer = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+        'Sec-Fetch-Site': 'same-origin',
+        Referer: 'https://attacker.example/leak',
+        ...cookieHeader,
+      });
+      assert.equal(foreignReferer.status, 403, `${route} (readOnly=${readOnly}) must reject foreign Referer`);
+      assert.equal(JSON.parse(foreignReferer.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+      const unauthenticatedHeaderless = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+      });
+      assert.equal(unauthenticatedHeaderless.status, 403, `${route} (readOnly=${readOnly}) must reject before token check`);
+      assert.equal(JSON.parse(unauthenticatedHeaderless.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+      const sameOrigin = await httpCall(f.port, 'GET', route, {
+        Host: f.host,
+        'Sec-Fetch-Site': 'same-origin',
+        ...cookieHeader,
+      });
+      // readOnly route allowlist uses case-sensitive lowercase regexes; lowercase routes must return 200 in both modes
+      if (!readOnly || route === route.toLowerCase()) {
+        assert.equal(sameOrigin.status, 200, `${route} (readOnly=${readOnly}) must allow Sec-Fetch-Site: same-origin with cookie`);
+        assert.equal(sameOrigin.headers['x-content-type-options'], 'nosniff');
+        assert.equal(sameOrigin.headers['content-security-policy'], "default-src 'none'; sandbox");
+        assert.match(String(sameOrigin.headers['content-disposition']), /^attachment;/);
+      }
+    }
+  }
 });

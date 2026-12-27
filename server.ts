@@ -593,7 +593,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     const normalizedPath = req.path.toLowerCase();
     if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
     res.setHeader('Cache-Control', 'no-store');
-    if (!isStandardLoopbackApiRequest(req)) {
+    const isDownloadRoute = isBrowserNavigableDownloadRoute(req);
+    if (isDownloadRoute) {
+      if (!isSupportedDownloadRequest(req)) {
+        return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+      }
+    } else if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
     if (!isBearerNativeCallbackRoute(req)) {
@@ -602,7 +607,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       }
       const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
       const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
-      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
+      const validDownloadCookieToken = !validHeaderToken && isDownloadRoute &&
         isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
       if (!validHeaderToken && !validDownloadCookieToken) {
         return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
@@ -1426,9 +1431,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // 9. GET /api/files/:fileId/download
   app.get('/api/files/:fileId/download', (req, res) => {
-    if (!isSupportedDownloadRequest(req)) {
-      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
-    }
     const file = repository.getFile(req.params.fileId);
     if (!file) {
       return res.status(404).json({ error: 'Dosya bulunamadı.' });

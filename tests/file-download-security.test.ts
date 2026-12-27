@@ -9,7 +9,9 @@ import test from 'node:test';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
+import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
@@ -264,4 +266,102 @@ test('source downloads block rejected files and apply safe browser headers and i
     link.click();
   }, `${target.baseUrl}/api/files/${masqueradingImage.file.fileId}/download?inline=1`);
   await activeContentDownload;
+});
+
+test('artifact downloads and issue-plan exports enforce source-download policy for cookie-authenticated requests', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-artifact-export-security-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
+  const artifactStore = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifactStore.load();
+
+  const project = repository.createProject({ name: 'Artifact Export Security', publicationTitle: 'Synthetic' });
+  const idmlBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  await repository.ingestBuffer(project.projectId, 'layout.idml', idmlBytes, false);
+  const artifact = await artifactStore.putSource({
+    projectId: project.projectId,
+    bytes: idmlBytes,
+    validationStatus: 'structural',
+  });
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore,
+    dataRoot,
+  });
+  const target = await listen(app);
+  t.after(async () => new Promise<void>((resolve, reject) =>
+    target.server.close((error) => error ? reject(error) : resolve())));
+  t.after(() => releaseLeasedTestProjectRepository(repository));
+
+  const localApiToken = app.locals.localApiToken as string;
+  const cookieHeader = { Cookie: `${LOCAL_API_TOKEN_COOKIE}=${localApiToken}` };
+  const routes = [
+    {
+      label: 'artifact download',
+      url: `${target.baseUrl}/api/artifacts/${encodeURIComponent(artifact.artifactId)}/download`,
+      filenamePattern: new RegExp(`^folio-${artifact.artifactId}\\.idml$`),
+    },
+    {
+      label: 'issue-plan export',
+      url: `${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/export`,
+      filenamePattern: /^issue-plan-[A-Za-z0-9._-]+-v\d+-[a-f0-9]{10}\.json$/,
+    },
+  ];
+
+  const rejectedCases: Array<{ name: string; headers: Record<string, string> }> = [
+    { name: 'Sec-Fetch-Site: none', headers: { 'Sec-Fetch-Site': 'none' } },
+    { name: 'Sec-Fetch-Site: cross-site', headers: { 'Sec-Fetch-Site': 'cross-site' } },
+    { name: 'headerless request', headers: {} },
+    { name: 'foreign Origin with same-origin Fetch-Site', headers: { Origin: 'https://attacker.invalid', 'Sec-Fetch-Site': 'same-origin' } },
+  ];
+
+  for (const route of routes) {
+    for (const item of rejectedCases) {
+      const response = await fetch(route.url, { headers: { ...cookieHeader, ...item.headers } });
+      assert.equal(response.status, 403, `${route.label} must reject cookie-authenticated ${item.name}`);
+      const payload = await response.json() as { error?: string };
+      assert.equal(payload.error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+    }
+
+    const allowed = await fetch(route.url, {
+      headers: { ...cookieHeader, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(allowed.status, 200, `${route.label} must allow cookie-authenticated Sec-Fetch-Site: same-origin`);
+    assert.equal(allowed.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(allowed.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+    assert.match(allowed.headers.get('content-disposition') ?? '', /^attachment; filename="[^"]+"$/);
+  }
+
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => browser.close());
+  const page = await browser.newPage();
+  await page.context().addCookies([{
+    name: LOCAL_API_TOKEN_COOKIE,
+    value: localApiToken,
+    url: `${target.baseUrl}/api`,
+    httpOnly: true,
+    sameSite: 'Strict',
+  }]);
+
+  for (const route of routes) {
+    // Direct top-level navigation sends Sec-Fetch-Site: none and must be rejected with 403
+    const directNav = await page.goto(route.url);
+    assert.equal(directNav?.status(), 403, `direct top-level navigation to ${route.label} must return 403`);
+
+    // Same-origin anchor click sends Sec-Fetch-Site: same-origin and succeeds
+    await page.goto(`${target.baseUrl}/api/health`);
+    const downloadPromise = page.waitForEvent('download');
+    await page.evaluate((url) => {
+      const link = document.createElement('a');
+      link.href = url;
+      link.click();
+    }, route.url);
+    const browserDownload = await downloadPromise;
+    assert.match(browserDownload.suggestedFilename(), route.filenamePattern);
+  }
 });
