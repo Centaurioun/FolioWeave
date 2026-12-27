@@ -17,7 +17,7 @@ import {
   buildSyntheticDocxBuffer,
   getSampleArchetypes,
 } from '../packages/fixtures/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 import { api } from '../src/lib/api.ts';
 import { createWorkspaceSessionController } from '../src/hooks/useFolioWeaveWorkbench.ts';
@@ -94,7 +94,7 @@ test('AIArticleProposalSchema enforces matchStatus and recommendedArchetypeIds i
 test('suggestArticleArchetypeWithGemini excludes rejected archetypes from prompt catalog and accepted IDs', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-rejected-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const article = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!.articles[0];
   withTempGeminiKey(t, 'synthetic-test-key');
@@ -133,7 +133,7 @@ test('suggestArticleArchetypeWithGemini excludes rejected archetypes from prompt
 test('suggestArticleArchetypeWithGemini parses markdown-fenced JSON, clamps NaN confidence, fills rationale, and deduplicates IDs', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-harden-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const article = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!.articles[0];
   withTempGeminiKey(t, 'synthetic-test-key');
@@ -187,7 +187,7 @@ test('suggestArticleArchetypeWithGemini parses markdown-fenced JSON, clamps NaN 
 test('suggestArticleArchetypeWithGemini aborts after configured timeout without retrying', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-timeout-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const article = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!.articles[0];
   withTempGeminiKey(t, 'synthetic-test-key');
@@ -260,7 +260,7 @@ test('api.suggestArticleWithAI aborts stalled fetch after timeout and workbench 
 test('POST /api/ai/consent and /api/ai/suggest-article return 503 AI_PROVIDER_UNAVAILABLE when offline and 504 on timeout', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-offline-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(path.join(root, 'runtime-offline'));
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Offline AI Gate', publicationTitle: 'Offline AI Gate' });
   const imported = await repository.ingestBuffer(
@@ -362,7 +362,7 @@ test('POST /api/ai/consent and /api/ai/suggest-article return 503 AI_PROVIDER_UN
 test('UI disables both AI suggestion buttons when offline and renders neutral no-match uncertainty with review CTA', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folio-ai-ui-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const snapshot = repository.getWorkspaceSnapshot(repository.listProjects()[0].projectId)!;
   const article = snapshot.articles[0];
