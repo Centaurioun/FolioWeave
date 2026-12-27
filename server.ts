@@ -92,6 +92,7 @@ import { NativeDiscoverySessionStore } from './src/server/native-discovery-sessi
 import { UxpRuntimeVersionSchema } from './packages/native-bridge/src/host-discovery-protocol.ts';
 import { captureRawBodyText, strictJsonPreflightMiddleware } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
+import { isAllowedReadOnlyApiRequest, isApiPath, normalizeRequestPath } from './src/server/api-request-path.ts';
 import {
   buildLocalApiTokenCookieHeader,
   countRawHeaderOccurrences,
@@ -365,15 +366,6 @@ export function resolveApprovalStorePath(dataRoot: string, configuredPath?: stri
 
 function getDefaultApprovalStorePath(dataRoot = getDefaultDataRoot()): string {
   return resolveApprovalStorePath(dataRoot, process.env.FOLIOWEAVE_APPROVAL_STORE_PATH);
-}
-
-function normalizeRequestPath(req: Pick<express.Request, 'path'>): string {
-  return req.path.toLowerCase();
-}
-
-function isApiPath(pathname: string): boolean {
-  const normalized = pathname.toLowerCase();
-  return normalized === '/api' || normalized.startsWith('/api/');
 }
 
 export async function createAppServer(options: AppServerOptions = {}) {
@@ -672,23 +664,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return next();
   });
   if (readOnly) {
-    const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
-      ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
-      ['GET', /^\/api\/projects\/[^/]+\/design-dna$/], ['GET', /^\/api\/projects\/[^/]+\/design-dna\/bundle$/],
-      ['GET', /^\/api\/projects\/[^/]+\/articles\/[^/]+\/compiled-manuscript$/],
-      ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
-      ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
-      ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
-      ['GET', /^\/api\/issue-plans\/[^/]+\/transitions$/],
-      ['GET', /^\/api\/issue-plans\/[^/]+\/export$/], ['GET', /^\/api\/render-jobs$/],
-      ['GET', /^\/api\/local-identity\/status$/], ['GET', /^\/api\/native-discovery\/operator-status$/],
-      ['GET', /^\/api\/native-discovery\/sessions$/], ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
-      ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
-    ];
     app.use((req, res, next) => {
       const normalizedPath = normalizeRequestPath(req);
       if (!isApiPath(normalizedPath)) return next();
-      if (readOnlyApiRoutes.some(([method, route]) => req.method === method && route.test(normalizedPath))) return next();
+      if (isAllowedReadOnlyApiRequest(req.method, normalizedPath)) return next();
       return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
     });
   }
