@@ -11,9 +11,11 @@ import { createAppServer } from '../server.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import {
-  acquireLocalDataLease,
   auditApplicationArtifacts,
   cleanupApplicationArtifacts,
+} from '../src/server/artifact-audit-cleanup.ts';
+import {
+  acquireLocalDataLease,
   createApplicationBackup,
 } from '../src/server/local-backup.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
