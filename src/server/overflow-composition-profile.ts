@@ -317,6 +317,18 @@ export function buildCompositionProfilesCatalogResponse() {
   };
 }
 
+export function getInvalidCompositionProfileRefError(
+  reference: CompositionProfileRef | null | undefined,
+): { error: 'INVALID_COMPOSITION_PROFILE_REF'; refusalCode: string } | null {
+  if (!reference) return null;
+  try {
+    resolveOverflowSafeProfile(reference);
+    return null;
+  } catch (error) {
+    return { error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message };
+  }
+}
+
 export function resolveOverflowSafeProfile(reference: CompositionProfileRef): OverflowSafeProfileContent {
   const key = `${reference.profileId}@${reference.profileVersion}`;
   const record = OVERFLOW_SAFE_PROFILE_BY_KEY.get(key);

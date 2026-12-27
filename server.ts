@@ -67,7 +67,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from './packages/fixtures/src/index.ts';
 import { ProjectRepository, projectRepository, sanitizeFilename } from './src/server/repository.ts';
-import { buildCompositionProfilesCatalogResponse, CompositionRefusalError, composeOverflowSafeV1, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
+import { buildCompositionProfilesCatalogResponse, CompositionRefusalError, composeOverflowSafeV1, getInvalidCompositionProfileRefError, resolveOverflowSafeProfile } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, ApprovalScope, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
 import {
   admitApprovedNativeOperation,
@@ -1683,12 +1683,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
       const payload = parsed.data;
-      if (payload.compositionProfileRef) {
-        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
-        catch (error) {
-          return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
-        }
-      }
+      const profileRefError = getInvalidCompositionProfileRefError(payload.compositionProfileRef);
+      if (profileRefError) return res.status(422).json(profileRefError);
       const projectId = payload.projectId;
       const context = repository.getValidationContextForProject(projectId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
@@ -1780,12 +1776,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const parsed = IssuePlanPatchRequestSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_PATCH', details: parsed.error.issues });
       const payload = parsed.data;
-      if (payload.compositionProfileRef) {
-        try { resolveOverflowSafeProfile(payload.compositionProfileRef); }
-        catch (error) {
-          return res.status(422).json({ error: 'INVALID_COMPOSITION_PROFILE_REF', refusalCode: (error as Error).message });
-        }
-      }
+      const profileRefError = getInvalidCompositionProfileRefError(payload.compositionProfileRef);
+      if (profileRefError) return res.status(422).json(profileRefError);
 
       const context = repository.getValidationContextForProject(existing.projectId);
       const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
