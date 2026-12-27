@@ -629,29 +629,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   };
   if (!readOnly) {
     const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
-    const wrapRouterMethods = (target: express.Express | express.Router, isApp: boolean) => {
+    for (const target of [app, readOnlyApiRouter, readWriteApiRouter]) {
       for (const method of routeMethods) {
         const original = target[method].bind(target) as (...args: unknown[]) => unknown;
         (target as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-          if (isApp && method === 'get' && args.length === 1) {
-            return original(...args);
-          }
-          if (args.length >= 2) {
-            const lastIndex = args.length - 1;
-            const last = args[lastIndex];
-            if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
-              const wrappedArgs = [...args];
-              wrappedArgs[lastIndex] = wrapWriterRoute(last as express.RequestHandler);
-              return original(...wrappedArgs);
-            }
+          if (target === app && method === 'get' && args.length === 1) return original(...args);
+          const last = args.length >= 2 ? args[args.length - 1] : undefined;
+          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
+            return original(...args.slice(0, -1), wrapWriterRoute(last as express.RequestHandler));
           }
           return original(...args);
         };
       }
-    };
-    wrapRouterMethods(app, true);
-    wrapRouterMethods(readOnlyApiRouter, false);
-    wrapRouterMethods(readWriteApiRouter, false);
+    }
   }
   app.use((req, res, next) => {
     if (!isApiRequestPath(req.path)) return next();
