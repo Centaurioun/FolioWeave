@@ -41,6 +41,15 @@ test('local backup restores validated workspace and exact source bytes with priv
 
   const restored = await restoreLocalBackup(backupPath, restoreRoot);
   assert.equal(restored.fileCount, 7);
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.executed, true);
+  const boundedRestore = await restoreLocalBackup(backupPath, path.join(root, 'restored-bounded'), { maxDryRunBlobBytes: 0 });
+  assert.ok(boundedRestore.projectStoreVerification);
+  assert.deepEqual(boundedRestore.projectStoreVerification?.repositoryDryRun, {
+    executed: false,
+    skippedReason: 'blob-bytes-exceed-threshold',
+    totalBlobBytes: boundedRestore.projectStoreVerification.verifiedBlobTotalBytes,
+    maxBlobBytes: 0,
+  });
   const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal((await lstat(restoreRoot)).mode & 0o777, 0o700);
@@ -296,6 +305,72 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for corru
   const orphanBlobDir = await cloneStore('orphan-blob');
   await writeFile(path.join(orphanBlobDir, 'source-bytes', 'file-deadbeef.blob'), Buffer.from('orphan'), { mode: 0o600 });
   await assert.rejects(verifyProjectStore(orphanBlobDir), /untracked source bytes/i);
+});
+
+test('persisted workspace retains prior acceptance of unknown top-level keys', async (t) => {
+  const root = await tempRoot('folioweave-backup-strict-manifest-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
+  const manifestPath = path.join(root, 'projects-v1', 'workspace-v1.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, unknown>;
+  await writeFile(manifestPath, JSON.stringify({ ...manifest, unrecognizedAuthority: true }), { mode: 0o600 });
+  const readOnlyRepository = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await readOnlyRepository.ensureInitialized();
+  const verified = await verifyProjectStore(path.join(root, 'projects-v1'));
+  assert.equal(verified.projectIds.size, (manifest.projects as unknown[]).length);
+});
+
+test('verifyProjectStore reports bounded read-only dry-run evidence and never creates a missing source directory', async (t) => {
+  const root = await tempRoot('folioweave-backup-read-only-dry-run-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Dry run', publicationTitle: 'Journal' });
+  await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
+  const projectRoot = path.join(root, 'projects-v1');
+  const manifestPath = path.join(projectRoot, 'workspace-v1.json');
+  const manifestBefore = await lstat(manifestPath);
+  const observed: Array<{ executed: boolean; skippedReason?: string }> = [];
+  const result = await verifyProjectStore(projectRoot, {
+    dryRunRepositoryLoad: true,
+    onRepositoryDryRun: (value) => observed.push(value),
+  });
+  const manifestAfter = await lstat(manifestPath);
+  assert.equal(result.dryRun.executed, true);
+  assert.deepEqual(observed, [{ executed: true, totalBlobBytes: result.verifiedBlobTotalBytes, maxBlobBytes: 64 * 1024 * 1024 }]);
+  assert.equal(manifestAfter.ino, manifestBefore.ino);
+  assert.equal(manifestAfter.mtimeMs, manifestBefore.mtimeMs);
+
+  const skipped = await verifyProjectStore(projectRoot, { dryRunRepositoryLoad: true, maxDryRunBlobBytes: 0 });
+  assert.deepEqual(skipped.dryRun, {
+    executed: false,
+    skippedReason: 'blob-bytes-exceed-threshold',
+    totalBlobBytes: result.verifiedBlobTotalBytes,
+    maxBlobBytes: 0,
+  });
+
+  const emptyRoot = path.join(root, 'empty-project-store');
+  await mkdir(emptyRoot, { mode: 0o700 });
+  await writeFile(path.join(emptyRoot, 'workspace-v1.json'), JSON.stringify({
+    schemaVersion: 1,
+    projects: [],
+    files: [],
+    idmlReports: [],
+    articles: [],
+    issuePlans: [],
+    designProfiles: [],
+  }), { mode: 0o600 });
+  const emptyResult = await verifyProjectStore(emptyRoot, { dryRunRepositoryLoad: true });
+  assert.deepEqual(emptyResult.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(path.join(emptyRoot, 'source-bytes')), { code: 'ENOENT' });
 });
 
 test('createLocalBackup hashes source blobs during transfer and verification and fails closed on same-size post-transfer mutation', async (t) => {
@@ -575,8 +650,8 @@ test('legacy restore detects pre-lease target creation without modifying existin
   await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
 });
 
-test('local backup and restore succeed with blobless unsupported/rejected files and verify optional retained legacy blobs', async (t) => {
-  const root = await tempRoot('folioweave-backup-rejected-unsupported-');
+test('local backup and verifyProjectStore support unsupported INDD, rejected uploads, issuePlanTransitions, and designDnaStates', async (t) => {
+  const root = await tempRoot('folioweave-backup-contract-parity-');
   t.after(async () => rm(root, { recursive: true, force: true }));
   const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
@@ -584,74 +659,87 @@ test('local backup and restore succeed with blobless unsupported/rejected files 
 
   const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Parity Uploads', publicationTitle: 'Parity Journal' });
-  const unsupportedBytes = Buffer.from('synthetic-binary-indd-header');
-  const unsupportedResult = await repository.ingestBuffer(project.projectId, 'layout.indd', unsupportedBytes, false);
-  assert.equal(unsupportedResult.file.status, 'unsupported');
+  const project = repository.createProject({ name: 'Contract Parity', publicationTitle: 'Parity Journal' });
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const idmlIngest = await repository.ingestBuffer(project.projectId, 'issue.idml', idml, false);
+  const docxIngest = await repository.ingestBuffer(project.projectId, 'article.docx', docx, false);
+  const inddBytes = Buffer.from('synthetic-binary-indd-payload');
+  const inddIngest = await repository.ingestBuffer(project.projectId, 'legacy.indd', inddBytes, false);
+  assert.equal(inddIngest.file.status, 'unsupported');
 
-  const malformedIdmlBytes = Buffer.from('not-a-valid-idml-zip');
+  const malformedIdmlBytes = Buffer.from('not-a-valid-idml-archive');
   await assert.rejects(repository.ingestBuffer(project.projectId, 'broken.idml', malformedIdmlBytes, false));
-
-  const malformedDocxBytes = Buffer.from('not-a-valid-docx-zip');
+  const malformedDocxBytes = Buffer.from('not-a-valid-docx-archive');
   await assert.rejects(repository.ingestBuffer(project.projectId, 'broken.docx', malformedDocxBytes, false));
 
-  const snapshotFiles = repository.getWorkspaceSnapshot(project.projectId)!.files;
-  const rejectedIdml = snapshotFiles.find((f) => f.originalName === 'broken.idml')!;
-  const rejectedDocx = snapshotFiles.find((f) => f.originalName === 'broken.docx')!;
-  assert.equal(rejectedIdml.status, 'rejected');
-  assert.equal(rejectedDocx.status, 'rejected');
+  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const updatedPlan = {
+    ...initialPlan,
+    version: initialPlan.version + 1,
+    articles: [{
+      articleId: docxIngest.article!.articleId,
+      position: 1,
+      sectionId: 'sec-main',
+      sectionLabel: 'Main Section',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'sec-main', sectionLabel: 'Main Section', locked: false, orderIndex: 0 }],
+  };
+  const transition = {
+    transitionId: 'trans-parity-1',
+    planId: updatedPlan.planId,
+    projectId: project.projectId,
+    priorVersion: initialPlan.version,
+    nextVersion: updatedPlan.version,
+    transitionType: 'reassign-membership' as const,
+    affectedSectionIds: ['sec-main'],
+    reason: 'Parity test transition',
+    recordedAt: new Date().toISOString(),
+  };
+  repository.saveIssuePlan(updatedPlan, transition);
+  assert.ok(repository.getDesignDnaSummary(project.projectId), 'expected Design DNA state extracted from IDML');
+  const allProjectFiles = repository.getWorkspaceSnapshot(project.projectId)!.files;
+  const rejectedFiles = allProjectFiles.filter((file) => file.status === 'rejected');
+  assert.equal(rejectedFiles.length, 2);
   await releaseLeasedTestProjectRepository(repository);
 
-  // None of the unsupported/rejected records have .blob files on disk, yet backup and restore succeed.
-  await assert.rejects(lstat(path.join(sourceRoot, 'source-bytes', `${unsupportedResult.file.fileId}.blob`)), { code: 'ENOENT' });
-  await assert.rejects(lstat(path.join(sourceRoot, 'source-bytes', `${rejectedIdml.fileId}.blob`)), { code: 'ENOENT' });
-  await assert.rejects(lstat(path.join(sourceRoot, 'source-bytes', `${rejectedDocx.fileId}.blob`)), { code: 'ENOENT' });
+  // Confirm no .blob files exist for unsupported/rejected uploads.
+  const sourceBlobs = await readdir(path.join(sourceRoot, 'source-bytes'));
+  assert.equal(sourceBlobs.includes(`${inddIngest.file.fileId}.blob`), false);
+  for (const rejected of rejectedFiles) {
+    assert.equal(sourceBlobs.includes(`${rejected.fileId}.blob`), false);
+  }
+  assert.equal(sourceBlobs.includes(`${idmlIngest.file.fileId}.blob`), true);
+  assert.equal(sourceBlobs.includes(`${docxIngest.file.fileId}.blob`), true);
 
+  await verifyProjectStore(sourceRoot);
   const backup = await createLocalBackup(sourceRoot, backupPath);
-  const backupEntries = await readdir(path.join(backupPath, 'source-bytes'));
-  assert.equal(backupEntries.includes(`${unsupportedResult.file.fileId}.blob`), false);
-  assert.equal(backupEntries.includes(`${rejectedIdml.fileId}.blob`), false);
-  assert.equal(backupEntries.includes(`${rejectedDocx.fileId}.blob`), false);
-  assert.equal(backup.fileCount, backupEntries.length + 1);
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
+    files: Array<{ path: string }>;
+  };
+  assert.equal(manifest.files.some((entry) => entry.path === `source-bytes/${inddIngest.file.fileId}.blob`), false);
+  for (const rejected of rejectedFiles) {
+    assert.equal(manifest.files.some((entry) => entry.path === `source-bytes/${rejected.fileId}.blob`), false);
+  }
 
   await restoreLocalBackup(backupPath, restoreRoot);
   const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
-  assert.equal(reopened.getFile(unsupportedResult.file.fileId)?.status, 'unsupported');
-  assert.equal(reopened.getFile(rejectedIdml.fileId)?.status, 'rejected');
-  assert.equal(reopened.getFile(rejectedDocx.fileId)?.status, 'rejected');
-
-  // Optional retained legacy .blob on a rejected/unsupported record is copied, verified, and restored when valid.
-  const legacyBlobPath = path.join(sourceRoot, 'source-bytes', `${unsupportedResult.file.fileId}.blob`);
-  await writeFile(legacyBlobPath, unsupportedBytes, { mode: 0o600 });
-  const legacyBackupPath = path.join(root, 'backup-legacy');
-  const legacyRestoreRoot = path.join(root, 'restored-legacy');
-  const legacyBackup = await createLocalBackup(sourceRoot, legacyBackupPath);
-  assert.equal(legacyBackup.fileCount, backup.fileCount + 1);
-  assert.deepEqual(
-    await readFile(path.join(legacyBackupPath, 'source-bytes', `${unsupportedResult.file.fileId}.blob`)),
-    unsupportedBytes,
-  );
-  await restoreLocalBackup(legacyBackupPath, legacyRestoreRoot);
-  assert.deepEqual(
-    await readFile(path.join(legacyRestoreRoot, 'source-bytes', `${unsupportedResult.file.fileId}.blob`)),
-    unsupportedBytes,
-  );
-
-  // Corrupted retained legacy .blob (same-size SHA-256 mismatch and size mismatch) must be rejected.
-  const tamperedHash = Buffer.from(unsupportedBytes);
-  tamperedHash[0] = (tamperedHash[0]! ^ 0xff) & 0xff;
-  await writeFile(legacyBlobPath, tamperedHash, { mode: 0o600 });
-  await assert.rejects(verifyProjectStore(sourceRoot), /Persisted source integrity check failed/i);
-  await assert.rejects(createLocalBackup(sourceRoot, path.join(root, 'backup-legacy-bad-hash')), /Source integrity check failed/i);
-
-  await writeFile(legacyBlobPath, Buffer.concat([unsupportedBytes, Buffer.from('extra')]), { mode: 0o600 });
-  await assert.rejects(verifyProjectStore(sourceRoot), /Persisted source integrity check failed/i);
-  await assert.rejects(createLocalBackup(sourceRoot, path.join(root, 'backup-legacy-bad-size')), /Source integrity check failed/i);
+  const restoredSnapshot = reopened.getWorkspaceSnapshot(project.projectId)!;
+  assert.equal(restoredSnapshot.files.find((f) => f.fileId === inddIngest.file.fileId)?.status, 'unsupported');
+  assert.equal(restoredSnapshot.files.filter((f) => f.status === 'rejected').length, 2);
+  assert.equal(reopened.listIssuePlanTransitions(updatedPlan.planId).length, 1);
+  assert.equal(reopened.listIssuePlanTransitions(updatedPlan.planId)[0]?.transitionId, 'trans-parity-1');
+  assert.ok(reopened.getDesignDnaSummary(project.projectId));
 });
 
-test('verifyProjectStore enforces ProjectRepository parity for issuePlanTransitions and designDnaStates', async (t) => {
-  const root = await tempRoot('folioweave-verifier-transitions-dna-');
+test('local backup and verifyProjectStore verify optional retained legacy blobs on rejected/unsupported records and fail closed if tampered', async (t) => {
+  const root = await tempRoot('folioweave-backup-legacy-blob-');
   t.after(async () => rm(root, { recursive: true, force: true }));
   const sourceRoot = path.join(root, 'projects-v1');
   const backupPath = path.join(root, 'backup');
@@ -659,54 +747,107 @@ test('verifyProjectStore enforces ProjectRepository parity for issuePlanTransiti
 
   const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
-  const projectA = repository.createProject({ name: 'DNA Project A', publicationTitle: 'Journal Alpha' });
-  const projectB = repository.createProject({ name: 'DNA Project B', publicationTitle: 'Journal Beta' });
-  const idmlA = await buildSyntheticIdmlBuffer('minimal-valid');
-  await repository.ingestBuffer(projectA.projectId, 'issue-a.idml', idmlA, false);
-  const docxA = await buildSyntheticDocxBuffer('simple-article');
-  const articleFileA = await repository.ingestBuffer(projectA.projectId, 'article-a.docx', docxA, false);
-  const snapshotA = repository.getWorkspaceSnapshot(projectA.projectId)!;
-  assert.ok(snapshotA.designDna, 'expected automatic Design DNA state for non-sample IDML project');
+  const project = repository.createProject({ name: 'Legacy Blob', publicationTitle: 'Legacy Journal' });
+  const inddBytes = Buffer.from('retained-legacy-indd-bytes');
+  const inddIngest = await repository.ingestBuffer(project.projectId, 'retained.indd', inddBytes, false);
+  const malformedDocxBytes = Buffer.from('retained-legacy-bad-docx');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'retained.docx', malformedDocxBytes, false));
+  const rejectedFile = repository.getWorkspaceSnapshot(project.projectId)!.files.find((f) => f.status === 'rejected')!;
+  await releaseLeasedTestProjectRepository(repository);
 
-  const planA = snapshotA.issuePlans[0]!;
+  // Plant valid retained legacy blobs for both unsupported and rejected records.
+  const inddBlobPath = path.join(sourceRoot, 'source-bytes', `${inddIngest.file.fileId}.blob`);
+  const rejectedBlobPath = path.join(sourceRoot, 'source-bytes', `${rejectedFile.fileId}.blob`);
+  await writeFile(inddBlobPath, inddBytes, { mode: 0o600 });
+  await writeFile(rejectedBlobPath, malformedDocxBytes, { mode: 0o600 });
+
+  await verifyProjectStore(sourceRoot);
+  const backup = await createLocalBackup(sourceRoot, backupPath);
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
+    fileCount: number;
+    totalBytes: number;
+    files: Array<{ path: string; sizeBytes: number; sha256: string }>;
+  };
+  assert.ok(manifest.files.some((entry) => entry.path === `source-bytes/${inddIngest.file.fileId}.blob`));
+  assert.ok(manifest.files.some((entry) => entry.path === `source-bytes/${rejectedFile.fileId}.blob`));
+
+  await restoreLocalBackup(backupPath, restoreRoot);
+  const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
+  await reopened.ensureInitialized();
+  assert.deepEqual(await readFile(path.join(restoreRoot, 'source-bytes', `${inddIngest.file.fileId}.blob`)), inddBytes);
+  assert.deepEqual(await readFile(path.join(restoreRoot, 'source-bytes', `${rejectedFile.fileId}.blob`)), malformedDocxBytes);
+
+  // Tampering a retained legacy blob inside a backup (even with rewritten backup manifest) fails restore verification.
+  const tamperedBackup = path.join(root, 'backup-tampered-legacy');
+  await cp(backupPath, tamperedBackup, { recursive: true });
+  await chmod(tamperedBackup, 0o700);
+  await chmod(path.join(tamperedBackup, 'source-bytes'), 0o700);
+  const tamperedIndd = Buffer.from(inddBytes);
+  tamperedIndd[0] = (tamperedIndd[0]! ^ 0xff) & 0xff;
+  await writeFile(path.join(tamperedBackup, 'source-bytes', `${inddIngest.file.fileId}.blob`), tamperedIndd, { mode: 0o600 });
+  const tamperedManifest = JSON.parse(await readFile(path.join(tamperedBackup, 'backup-manifest-v1.json'), 'utf8')) as {
+    files: Array<{ path: string; sizeBytes: number; sha256: string }>;
+  };
+  const inddEntry = tamperedManifest.files.find((entry) => entry.path === `source-bytes/${inddIngest.file.fileId}.blob`)!;
+  inddEntry.sha256 = crypto.createHash('sha256').update(tamperedIndd).digest('hex');
+  await writeFile(path.join(tamperedBackup, 'backup-manifest-v1.json'), JSON.stringify(tamperedManifest), { mode: 0o600 });
+  const tamperedRestore = path.join(root, 'tampered-legacy-restore');
+  await assert.rejects(restoreLocalBackup(tamperedBackup, tamperedRestore), /Persisted source integrity check failed/i);
+  await assert.rejects(lstat(tamperedRestore), { code: 'ENOENT' });
+
+  // Tampering the retained legacy blob in source store fails verifyProjectStore and createLocalBackup.
+  await writeFile(rejectedBlobPath, Buffer.alloc(malformedDocxBytes.length, 0x58), { mode: 0o600 });
+  await assert.rejects(verifyProjectStore(sourceRoot), /Persisted source integrity check failed/i);
+  const failedBackup = path.join(root, 'failed-legacy-backup');
+  await assert.rejects(createLocalBackup(sourceRoot, failedBackup), /Source integrity check failed/i);
+  await assert.rejects(lstat(path.join(failedBackup, 'backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('verifyProjectStore enforces strict parity with ProjectRepository for issuePlanTransitions and designDnaStates corruption', async (t) => {
+  const root = await tempRoot('folioweave-verifier-dna-transition-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const projectA = repository.createProject({ name: 'DNA Project A', publicationTitle: 'Journal A' });
+  const projectB = repository.createProject({ name: 'DNA Project B', publicationTitle: 'Journal B' });
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  await repository.ingestBuffer(projectA.projectId, 'issue-a.idml', idml, false);
+  const docxA = await repository.ingestBuffer(projectA.projectId, 'article-a.docx', docx, false);
+  const planA = repository.getWorkspaceSnapshot(projectA.projectId)!.issuePlans[0]!;
+  const planB = repository.getWorkspaceSnapshot(projectB.projectId)!.issuePlans[0]!;
   repository.saveIssuePlan(
     {
       ...planA,
       version: planA.version + 1,
       articles: [{
-        articleId: articleFileA.article!.articleId,
+        articleId: docxA.article!.articleId,
         position: 1,
-        sectionId: 'sec-dna',
-        sectionLabel: 'DNA Section',
+        sectionId: 'sec-a',
+        sectionLabel: 'Section A',
         archetypeCandidates: ['unassigned'],
         estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
         bindingStatus: 'unassigned' as const,
         locked: false,
         reviewRequired: true,
       }],
-      sectionConstraints: [{ sectionId: 'sec-dna', sectionLabel: 'DNA Section', locked: false, orderIndex: 0 }],
+      sectionConstraints: [{ sectionId: 'sec-a', sectionLabel: 'Section A', locked: false, orderIndex: 0 }],
     },
     {
-      transitionId: 'tr-valid-1',
+      transitionId: 'trans-a-1',
       planId: planA.planId,
       projectId: projectA.projectId,
       priorVersion: planA.version,
       nextVersion: planA.version + 1,
       transitionType: 'reassign-membership',
-      affectedSectionIds: ['sec-dna'],
-      reason: 'Synthetic transition parity check',
+      affectedSectionIds: ['sec-a'],
+      reason: 'Valid transition',
       recordedAt: new Date().toISOString(),
     },
   );
   await releaseLeasedTestProjectRepository(repository);
-
-  // Valid store with both issuePlanTransitions and designDnaStates passes verifyProjectStore and roundtrips.
-  await verifyProjectStore(sourceRoot);
-  await createLocalBackup(sourceRoot, backupPath);
-  await restoreLocalBackup(backupPath, restoreRoot);
-  const reopened = new ProjectRepository(restoreRoot, undefined, { accessMode: 'read-only' });
-  await reopened.ensureInitialized();
-  assert.ok(reopened.getWorkspaceSnapshot(projectA.projectId)?.designDna);
 
   const cloneStore = async (name: string): Promise<string> => {
     const dest = path.join(root, name);
@@ -720,75 +861,87 @@ test('verifyProjectStore enforces ProjectRepository parity for issuePlanTransiti
     return dest;
   };
 
-  // 1. Invalid issuePlanTransitions schema (missing required reason)
-  const badTransitionSchemaDir = await cloneStore('bad-transition-schema');
-  const badTransitionSchemaManifest = JSON.parse(await readFile(path.join(badTransitionSchemaDir, 'workspace-v1.json'), 'utf8')) as {
-    issuePlanTransitions: Array<Record<string, unknown>>;
-  };
-  delete badTransitionSchemaManifest.issuePlanTransitions[0]!.reason;
-  await writeFile(path.join(badTransitionSchemaDir, 'workspace-v1.json'), JSON.stringify(badTransitionSchemaManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(badTransitionSchemaDir, undefined, { accessMode: 'read-only' }).ensureInitialized());
-  await assert.rejects(verifyProjectStore(badTransitionSchemaDir));
+  // 1. Invalid issuePlanTransitions schema
+  {
+    const dir = await cloneStore('invalid-transition-schema');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      issuePlanTransitions: Array<Record<string, unknown>>;
+    };
+    raw.issuePlanTransitions[0]!.transitionType = 'not-a-valid-transition';
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized());
+    await assert.rejects(verifyProjectStore(dir));
+  }
 
   // 2. Foreign projectId on issuePlanTransitions
-  const foreignTransitionProjectDir = await cloneStore('foreign-transition-project');
-  const foreignTransitionProjectManifest = JSON.parse(await readFile(path.join(foreignTransitionProjectDir, 'workspace-v1.json'), 'utf8')) as {
-    issuePlanTransitions: Array<{ projectId: string; planId: string }>;
-  };
-  foreignTransitionProjectManifest.issuePlanTransitions[0]!.projectId = 'project-missing';
-  await writeFile(path.join(foreignTransitionProjectDir, 'workspace-v1.json'), JSON.stringify(foreignTransitionProjectManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(foreignTransitionProjectDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /transition reference is invalid/i);
-  await assert.rejects(verifyProjectStore(foreignTransitionProjectDir), /transition reference is invalid/i);
+  {
+    const dir = await cloneStore('foreign-transition-project');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      issuePlanTransitions: Array<{ projectId: string }>;
+    };
+    raw.issuePlanTransitions[0]!.projectId = 'project-missing';
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /transition reference is invalid/i);
+    await assert.rejects(verifyProjectStore(dir), /transition reference is invalid/i);
+  }
 
-  // 3. Cross-project issuePlanTransition (valid projectB owning planA)
-  const crossProjectTransitionDir = await cloneStore('cross-project-transition');
-  const crossProjectTransitionManifest = JSON.parse(await readFile(path.join(crossProjectTransitionDir, 'workspace-v1.json'), 'utf8')) as {
-    issuePlanTransitions: Array<{ projectId: string; planId: string }>;
-  };
-  crossProjectTransitionManifest.issuePlanTransitions[0]!.projectId = projectB.projectId;
-  await writeFile(path.join(crossProjectTransitionDir, 'workspace-v1.json'), JSON.stringify(crossProjectTransitionManifest), { mode: 0o600 });
-  await assert.rejects(verifyProjectStore(crossProjectTransitionDir), /transition reference is invalid/i);
+  // 3. Cross-project planId on issuePlanTransitions (projectA transition pointing to projectB plan)
+  {
+    const dir = await cloneStore('cross-project-transition-plan');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      issuePlanTransitions: Array<{ planId: string }>;
+    };
+    raw.issuePlanTransitions[0]!.planId = planB.planId;
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /transition reference is invalid/i);
+    await assert.rejects(verifyProjectStore(dir), /transition reference is invalid/i);
+  }
 
-  // 4. Missing planId on issuePlanTransitions
-  const missingTransitionPlanDir = await cloneStore('missing-transition-plan');
-  const missingTransitionPlanManifest = JSON.parse(await readFile(path.join(missingTransitionPlanDir, 'workspace-v1.json'), 'utf8')) as {
-    issuePlanTransitions: Array<{ projectId: string; planId: string }>;
-  };
-  missingTransitionPlanManifest.issuePlanTransitions[0]!.planId = 'plan-does-not-exist';
-  await writeFile(path.join(missingTransitionPlanDir, 'workspace-v1.json'), JSON.stringify(missingTransitionPlanManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(missingTransitionPlanDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /transition reference is invalid/i);
-  await assert.rejects(verifyProjectStore(missingTransitionPlanDir), /transition reference is invalid/i);
+  // 4. Duplicate Design DNA project key
+  {
+    const dir = await cloneStore('duplicate-dna-key');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      designDnaStates: Array<[string, unknown]>;
+    };
+    raw.designDnaStates.push(raw.designDnaStates[0]!);
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /duplicate project key/i);
+    await assert.rejects(verifyProjectStore(dir), /duplicate project key/i);
+  }
 
-  // 5. Duplicate Design DNA project key
-  const dupDesignDnaDir = await cloneStore('dup-design-dna');
-  const dupDesignDnaManifest = JSON.parse(await readFile(path.join(dupDesignDnaDir, 'workspace-v1.json'), 'utf8')) as {
-    designDnaStates: Array<[string, Record<string, unknown>]>;
-  };
-  dupDesignDnaManifest.designDnaStates.push([
-    dupDesignDnaManifest.designDnaStates[0]![0],
-    structuredClone(dupDesignDnaManifest.designDnaStates[0]![1]),
-  ]);
-  await writeFile(path.join(dupDesignDnaDir, 'workspace-v1.json'), JSON.stringify(dupDesignDnaManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(dupDesignDnaDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /duplicate project key/i);
-  await assert.rejects(verifyProjectStore(dupDesignDnaDir), /duplicate project key/i);
+  // 5. Foreign Design DNA project key
+  {
+    const dir = await cloneStore('foreign-dna-project');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      designDnaStates: Array<[string, unknown]>;
+    };
+    raw.designDnaStates[0]![0] = 'project-missing';
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /Design DNA state project reference is invalid/i);
+    await assert.rejects(verifyProjectStore(dir), /Design DNA state project reference is invalid/i);
+  }
 
-  // 6. Foreign Design DNA project reference
-  const foreignDesignDnaDir = await cloneStore('foreign-design-dna');
-  const foreignDesignDnaManifest = JSON.parse(await readFile(path.join(foreignDesignDnaDir, 'workspace-v1.json'), 'utf8')) as {
-    designDnaStates: Array<[string, Record<string, unknown>]>;
-  };
-  foreignDesignDnaManifest.designDnaStates[0]![0] = 'project-does-not-exist';
-  await writeFile(path.join(foreignDesignDnaDir, 'workspace-v1.json'), JSON.stringify(foreignDesignDnaManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(foreignDesignDnaDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /Design DNA state project reference is invalid/i);
-  await assert.rejects(verifyProjectStore(foreignDesignDnaDir), /Design DNA state project reference is invalid/i);
+  // 6. Invalid Design DNA provenance / publication mismatch (validatePersistedProjectDesignDnaState)
+  {
+    const dir = await cloneStore('mismatched-dna-publication');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      designDnaStates: Array<[string, { library: { publicationName: string } }]>;
+    };
+    raw.designDnaStates[0]![1].library.publicationName = 'Wrong Publication';
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
+    await assert.rejects(verifyProjectStore(dir), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
+  }
 
-  // 7. Invalid Design DNA state (validatePersistedProjectDesignDnaState publication mismatch)
-  const invalidDesignDnaDir = await cloneStore('invalid-design-dna');
-  const invalidDesignDnaManifest = JSON.parse(await readFile(path.join(invalidDesignDnaDir, 'workspace-v1.json'), 'utf8')) as {
-    designDnaStates: Array<[string, { library: { publicationName: string } }]>;
-  };
-  invalidDesignDnaManifest.designDnaStates[0]![1].library.publicationName = 'Wrong Publication';
-  await writeFile(path.join(invalidDesignDnaDir, 'workspace-v1.json'), JSON.stringify(invalidDesignDnaManifest), { mode: 0o600 });
-  await assert.rejects(new ProjectRepository(invalidDesignDnaDir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
-  await assert.rejects(verifyProjectStore(invalidDesignDnaDir), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
+  // 7. Invalid Design DNA schema
+  {
+    const dir = await cloneStore('invalid-dna-schema');
+    const raw = JSON.parse(await readFile(path.join(dir, 'workspace-v1.json'), 'utf8')) as {
+      designDnaStates: Array<[string, Record<string, unknown>]>;
+    };
+    raw.designDnaStates[0]![1].activeEraId = '';
+    await writeFile(path.join(dir, 'workspace-v1.json'), JSON.stringify(raw), { mode: 0o600 });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized());
+    await assert.rejects(verifyProjectStore(dir));
+  }
 });
