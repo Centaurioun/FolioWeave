@@ -319,8 +319,8 @@ export async function composeOverflowSafeV1(input: {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
   const outputStoryEntry = outputSession.entries.get(outStory[0]!.filePath);
-  if (!outputStoryEntry) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
-  const outputStoryXml = outputStoryEntry.buffer.toString('utf8');
+  const outputStoryXml = outputStoryEntry?.buffer.toString('utf8');
+  if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
   const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
@@ -353,7 +353,7 @@ export async function composeOverflowSafeV1(input: {
     sourceIdmlBytes,
     composed.buffer,
     [{ storyId: item.targetStoryId, paragraphs: compiled.paragraphs }],
-    { allowLayoutSpreadChanges: true },
+    { allowLayoutSpreadChanges: true, sourceSession, outputSession },
   );
   let unchangedEntryCount = 0;
   for (const [entryPath, sourceEntry] of sourceSession.entries.entries()) {

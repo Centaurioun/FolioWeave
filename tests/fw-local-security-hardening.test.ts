@@ -13,6 +13,7 @@ import {
   loadAndValidateZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
+import { parseZipCentralDirectory } from '../packages/idml-core/src/zip-reader.ts';
 import { createAppServer } from '../server.ts';
 import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
@@ -864,7 +865,7 @@ test('inspectIdmlBuffer rejects DOCTYPE/ENTITY declarations in .rels and case-va
   }
 });
 
-test('ZIP loader rejects decoy EOCD comments, trailing bytes, and Central Directory ranges overlapping or passing eocdOffset', async () => {
+test('ZIP loader distinguishes aligned EOCD candidates from comment signatures and rejects trailing bytes and Central Directory ranges overlapping or passing eocdOffset', async () => {
   const validIdml = await buildSyntheticIdmlBuffer('minimal-valid');
   const { eocdOffset, cdOffset, cdSize } = locateZipEocd(validIdml);
 
@@ -879,7 +880,7 @@ test('ZIP loader rejects decoy EOCD comments, trailing bytes, and Central Direct
     /BOZUK_IDML_ARSIVI/,
   );
 
-  // 2. Decoy EOCD signature embedded inside a ZIP archive comment (unaligned decoy)
+  // 2. Unaligned EOCD signature bytes inside a ZIP archive comment are ordinary comment data
   const unalignedDecoyComment = Buffer.concat([
     Buffer.from('comment-prefix-'),
     Buffer.from([0x50, 0x4b, 0x05, 0x06]),
@@ -887,13 +888,11 @@ test('ZIP loader rejects decoy EOCD comments, trailing bytes, and Central Direct
   ]);
   const withUnalignedDecoy = Buffer.concat([validIdml, unalignedDecoyComment]);
   withUnalignedDecoy.writeUInt16LE(unalignedDecoyComment.byteLength, eocdOffset + 20);
-  assert.throws(
+  assert.doesNotThrow(
     () => inspectRawZipCentralDirectory(withUnalignedDecoy, TEST_IDML_ZIP_LIMITS),
-    /BOZUK_IDML_ARSIVI/,
   );
-  await assert.rejects(
+  await assert.doesNotReject(
     () => loadAndValidateZipArchive(withUnalignedDecoy, TEST_IDML_ZIP_LIMITS),
-    /BOZUK_IDML_ARSIVI/,
   );
 
   // 3. Aligned forged EOCD record appended inside a ZIP archive comment (commentLen=0 on forged EOCD)
@@ -941,7 +940,7 @@ test('ZIP loader validates Local File Header parity and streaming CRC-32 for IDM
     compression: 'DEFLATE',
   });
   const baseBuffer = await zip.generateAsync({ type: 'nodebuffer' });
-  const manifest = inspectRawZipCentralDirectory(baseBuffer, TEST_IDML_ZIP_LIMITS);
+  const manifest = parseZipCentralDirectory(baseBuffer, TEST_IDML_ZIP_LIMITS).entries;
 
   // Verify typed Central Directory manifest fields
   const storedEntry = manifest.find((entry) => entry.path === 'designmap.xml');
@@ -973,18 +972,14 @@ test('ZIP loader validates Local File Header parity and streaming CRC-32 for IDM
   // 2. Corrupt LFH signature
   const badLfhSig = Buffer.from(baseBuffer);
   badLfhSig.writeUInt32LE(0xdeadbeef, storedEntry.localHeaderOffset);
-  assert.throws(
-    () => inspectRawZipCentralDirectory(badLfhSig, TEST_IDML_ZIP_LIMITS),
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badLfhSig, TEST_IDML_ZIP_LIMITS),
     /BOZUK_IDML_ARSIVI/,
   );
 
   // 3. LFH filename divergence (same length, different UTF-8 name)
   const badLfhName = Buffer.from(baseBuffer);
   badLfhName.write('designmaX.xml', storedEntry.localHeaderOffset + 30, 'utf8');
-  assert.throws(
-    () => inspectRawZipCentralDirectory(badLfhName, TEST_IDML_ZIP_LIMITS),
-    /BOZUK_IDML_ARSIVI/,
-  );
   await assert.rejects(
     () => loadAndValidateZipArchive(badLfhName, TEST_IDML_ZIP_LIMITS),
     /BOZUK_IDML_ARSIVI/,
@@ -993,24 +988,24 @@ test('ZIP loader validates Local File Header parity and streaming CRC-32 for IDM
   // 4. LFH compression method divergence
   const badLfhMethod = Buffer.from(baseBuffer);
   badLfhMethod.writeUInt16LE(8, storedEntry.localHeaderOffset + 8);
-  assert.throws(
-    () => inspectRawZipCentralDirectory(badLfhMethod, TEST_IDML_ZIP_LIMITS),
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badLfhMethod, TEST_IDML_ZIP_LIMITS),
     /BOZUK_IDML_ARSIVI/,
   );
 
   // 5. LFH CRC-32 divergence when data-descriptor bit 3 is unset
   const badLfhCrc = Buffer.from(baseBuffer);
   badLfhCrc.writeUInt32LE((storedEntry.crc32 ^ 0xffffffff) >>> 0, storedEntry.localHeaderOffset + 14);
-  assert.throws(
-    () => inspectRawZipCentralDirectory(badLfhCrc, TEST_IDML_ZIP_LIMITS),
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badLfhCrc, TEST_IDML_ZIP_LIMITS),
     /BOZUK_IDML_ARSIVI/,
   );
 
   // 6. LFH data-descriptor bit 3 mismatch against CD
   const badLfhBit3 = Buffer.from(baseBuffer);
   badLfhBit3.writeUInt16LE(storedEntry.generalPurposeBitFlag | 0x0008, storedEntry.localHeaderOffset + 6);
-  assert.throws(
-    () => inspectRawZipCentralDirectory(badLfhBit3, TEST_IDML_ZIP_LIMITS),
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badLfhBit3, TEST_IDML_ZIP_LIMITS),
     /BOZUK_IDML_ARSIVI/,
   );
 });
