@@ -624,6 +624,7 @@ export default function App() {
           {/* VIEW 07: KALİTE KONTROL */}
           {activeNav === 'kalite-kontrol' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
+              projectId={selectedProjectId}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
