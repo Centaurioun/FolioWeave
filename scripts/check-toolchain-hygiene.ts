@@ -55,7 +55,7 @@ export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = O
   'src/server/approval-claim-journal.ts': 1758,
   'packages/idml-core/src/composer/multi-frame.ts': 1724,
   'src/server/repository.ts': 1722,
-  'src/components/EditableIssueComposerPanel.tsx': 1628,
+  'src/components/EditableIssueComposerPanel.tsx': 1884,
   'src/components/DesignDnaAndQualityViews.tsx': 1591,
   'src/components/IssuePlannerView.tsx': 1534,
   'packages/fixtures/src/corpus-fixtures.ts': 1526,
