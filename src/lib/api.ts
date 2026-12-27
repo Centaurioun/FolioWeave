@@ -76,6 +76,12 @@ export interface HealthResponse {
   phase: string;
   /** Describes project and artifact storage reported by the local server. */
   storageMode: string;
+  deploymentScope?: string;
+  localPairingEnabled?: boolean;
+  nativeMutationEnabled?: boolean;
+  jobRecoveryDiagnostics?: readonly string[];
+  approvalClaimDiagnostics?: readonly string[];
+  securityNotice?: string;
   aiProvider: {
     available: boolean;
     configuredModel: string;
