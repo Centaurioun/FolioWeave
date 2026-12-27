@@ -1,9 +1,9 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface HygieneIssue {
-  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts';
+  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts' | 'module-loc-budget';
   message: string;
 }
 
@@ -40,6 +40,34 @@ export const CLI_AND_TOOLING_ALLOWLIST: ReadonlySet<string> = new Set([
 
 export const RETIRED_SCRIPT_TARGET = 'tools/native-inspector/run-native-publishing-engine.ts';
 
+export const PRODUCTION_MODULE_MAX_LOC = 1000;
+
+/**
+ * Versioned shrinking baseline ceiling for pre-existing production TS/TSX modules
+ * that exceed PRODUCTION_MODULE_MAX_LOC. Entries may only shrink or be removed;
+ * any growth above the recorded ceiling fails `bun run lint`.
+ */
+export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = Object.freeze({
+  'packages/contracts/src/index.ts': 3970,
+  'server.ts': 3266,
+  'packages/story-flow/src/overflow-layout.ts': 2374,
+  'scripts/benchmark-synthetic-issue.ts': 2365,
+  'src/server/approval-claim-journal.ts': 1758,
+  'packages/idml-core/src/composer/multi-frame.ts': 1724,
+  'src/server/repository.ts': 1722,
+  'src/components/EditableIssueComposerPanel.tsx': 1884,
+  'src/components/DesignDnaAndQualityViews.tsx': 1591,
+  'src/components/IssuePlannerView.tsx': 1534,
+  'packages/fixtures/src/corpus-fixtures.ts': 1526,
+  'packages/fixtures/src/index.ts': 1452,
+  'packages/docx-core/src/index.ts': 1426,
+  'packages/native-bridge/src/pdf-proof-service.ts': 1306,
+  'packages/idml-core/src/index.ts': 1358,
+  'packages/native-bridge/src/appleevent-runner.ts': 1265,
+  'src/hooks/useFolioWeaveWorkbench.ts': 1224,
+  'src/server/local-backup.ts': 1043,
+});
+
 const SKIPPED_DIRS = new Set([
   'node_modules',
   '.git',
@@ -55,6 +83,9 @@ const SKIPPED_DIRS = new Set([
 ]);
 
 const SOURCE_FILE_EXT = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|css)$/;
+const PRODUCTION_TS_FILE_EXT = /\.(?:ts|tsx)$/;
+const TEST_TS_FILE_EXT = /\.(?:test|spec)\.(?:ts|tsx)$/;
+const DECLARATION_TS_FILE_EXT = /\.d\.ts$/;
 const SCRIPT_PATH_EXT = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|sh)$/;
 
 const IMPORT_PATTERNS: readonly RegExp[] = [
@@ -472,6 +503,69 @@ export function checkScriptTargets(repositoryRoot: string, manifest: PackageMani
   return issues;
 }
 
+export function countSourceLines(content: string): number {
+  if (content.length === 0) return 0;
+  const lines = content.split(/\r?\n/);
+  return content.endsWith('\n') ? lines.length - 1 : lines.length;
+}
+
+function collectProductionTsFiles(repositoryRoot: string): string[] {
+  const files: string[] = [];
+
+  function walk(dir: string): void {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (SKIPPED_DIRS.has(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      const relPath = relative(repositoryRoot, fullPath).split(sep).join('/');
+      if (entry.isDirectory()) {
+        if (relPath === 'tests' || entry.name === '__tests__') continue;
+        walk(fullPath);
+      } else if (
+        entry.isFile() &&
+        PRODUCTION_TS_FILE_EXT.test(entry.name) &&
+        !TEST_TS_FILE_EXT.test(entry.name) &&
+        !DECLARATION_TS_FILE_EXT.test(entry.name)
+      ) {
+        files.push(relPath);
+      }
+    }
+  }
+
+  walk(repositoryRoot);
+  files.sort();
+  return files;
+}
+
+export function checkModuleLocBudget(
+  repositoryRoot: string,
+  baseline: Readonly<Record<string, number>> = OVERSIZED_MODULE_LOC_BASELINE,
+  maxLoc: number = PRODUCTION_MODULE_MAX_LOC,
+): HygieneIssue[] {
+  const issues: HygieneIssue[] = [];
+
+  for (const relPath of collectProductionTsFiles(repositoryRoot)) {
+    const content = readFileSync(join(repositoryRoot, relPath), 'utf8');
+    const loc = countSourceLines(content);
+    if (loc <= maxLoc) continue;
+
+    const recordedCeiling = baseline[relPath];
+    if (recordedCeiling === undefined) {
+      issues.push({
+        invariant: 'module-loc-budget',
+        message: `Production module "${relPath}" has ${loc} LOC, exceeding the ${maxLoc}-LOC budget.`,
+      });
+    } else if (loc > recordedCeiling) {
+      issues.push({
+        invariant: 'module-loc-budget',
+        message: `Allowlisted oversized module "${relPath}" grew to ${loc} LOC, exceeding its recorded baseline ceiling of ${recordedCeiling} LOC.`,
+      });
+    }
+  }
+
+  return issues;
+}
+
 export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
   const manifest = readPackageManifest(repositoryRoot);
   const issues: HygieneIssue[] = [
@@ -479,6 +573,7 @@ export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
     ...checkBunLockHygiene(repositoryRoot),
     ...checkRuntimePins(repositoryRoot, manifest),
     ...checkScriptTargets(repositoryRoot, manifest),
+    ...checkModuleLocBudget(repositoryRoot),
   ];
 
   return {
