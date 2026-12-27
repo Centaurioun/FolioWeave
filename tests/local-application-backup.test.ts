@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore } from '../src/server/backup-verifier.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -1283,7 +1283,12 @@ test('application backup and restore support unsupported INDD, rejected uploads,
   assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedIdml.fileId}.blob`), false);
   assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedDocx.fileId}.blob`), true);
 
-  await restoreApplicationBackup(bundle, restored);
+  const dryRunEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, restored, {
+    onRepositoryDryRun: (result) => dryRunEvents.push(result),
+  });
+  assert.equal(dryRunEvents.length, 1);
+  assert.equal(dryRunEvents[0]!.executed, true);
   const restoredRepo = await createLeasedTestProjectRepository(restored);
   await restoredRepo.ensureInitialized();
   const snapshot = restoredRepo.getWorkspaceSnapshot(project.projectId)!;
@@ -1296,6 +1301,16 @@ test('application backup and restore support unsupported INDD, rejected uploads,
     malformedDocxBytes,
   );
   await releaseLeasedTestProjectRepository(restoredRepo);
+
+  // Restore above maxDryRunBlobBytes skips dry-run without failing.
+  const skippedEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, path.join(root, 'restored-over-threshold'), {
+    maxDryRunBlobBytes: 1,
+    onRepositoryDryRun: (result) => skippedEvents.push(result),
+  });
+  assert.equal(skippedEvents.length, 1);
+  assert.equal(skippedEvents[0]!.executed, false);
+  assert.equal(skippedEvents[0]!.skippedReason, 'blob-bytes-exceed-threshold');
 
   // Tampering the retained legacy blob inside the bundle (even with updated application manifest) must fail restore.
   const tamperedBundle = path.join(root, 'bundle-tampered-legacy');
