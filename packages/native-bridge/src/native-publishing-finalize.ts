@@ -18,6 +18,7 @@ import type {
   NativeJobDispatchTransitionReceipt,
   NativeJobLifecycleHooks,
   NativePublishingRequest,
+  PostDispatchBarrierRecorder,
 } from './native-publishing-admission.ts';
 import type {
   AcquiredDurableHostLock,
@@ -119,11 +120,9 @@ export interface NativePublishingEngineReceipt {
 }
 
 export async function runSafeCloseCleanupStage(params: {
-  readonly request: NativePublishingRequest;
   readonly lock: AcquiredDurableHostLock;
   readonly runner: AppleEventScriptRunner;
-  readonly recoveryStore: DurableRecoveryStore;
-  readonly jobLifecycleHooks: NativeJobLifecycleHooks;
+  readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
   readonly runDir: string;
   readonly nativeDocId: number;
   readonly workingInddPath: string | null;
@@ -133,11 +132,9 @@ export async function runSafeCloseCleanupStage(params: {
   readonly pipelineThrew: boolean;
 }): Promise<{ readonly postCloseCount: number; readonly closeMs: number }> {
   const {
-    request,
     lock,
     runner,
-    recoveryStore,
-    jobLifecycleHooks,
+    recordPostDispatchBarrier,
     runDir,
     nativeDocId,
     workingInddPath,
@@ -147,7 +144,7 @@ export async function runSafeCloseCleanupStage(params: {
     pipelineThrew,
   } = params;
 
-  await lock.heartbeat({ step: 'closing-host-document' });
+  await lock.heartbeat({ step: 'closing-host-document' }).catch(() => undefined);
   // Step F: Safe Target Document Close
   const startClose = performance.now();
   let closeError: unknown = null;
@@ -191,17 +188,17 @@ export async function runSafeCloseCleanupStage(params: {
   }
   const closeMs = Math.round((performance.now() - startClose) * 100) / 100;
   if (closeError) {
-    await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-      nativeDocId,
-      workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-      destinationInddPath: state.derivativeReceipt?.derivativeInddPath,
-      destinationPdfPath: state.pdfReceipt?.pdfPath,
-      details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
-    });
-    await jobLifecycleHooks?.onUnknownOutcome?.({
-      jobId: request.jobId,
-      error: String(closeError),
+    await recordPostDispatchBarrier({
+      primaryError: closeError,
+      reason: String(closeError),
       stage: 'target-cleanup-outcome-ambiguous',
+      recordMetadata: {
+        nativeDocId,
+        workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+        destinationInddPath: state.derivativeReceipt?.derivativeInddPath,
+        destinationPdfPath: state.pdfReceipt?.pdfPath,
+        details: { error: String(closeError), step: 'target-cleanup-outcome-ambiguous' },
+      },
     });
   }
   if (closeError && !pipelineThrew) {
@@ -212,11 +209,13 @@ export async function runSafeCloseCleanupStage(params: {
 
 export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
   readonly request: NativePublishingRequest;
-  readonly recoveryStore: DurableRecoveryStore;
-  readonly jobLifecycleHooks: NativeJobLifecycleHooks;
+  readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
   readonly nativeDocId: number;
   readonly workingInddPath: string | null;
+  readonly plannedWorkingInddPath: string;
   readonly plannedWorkingIdmlPath: string;
+  readonly destinationInddPath?: string;
+  readonly destinationPdfPath?: string;
   readonly docxStat: FileDigestAndStat;
   readonly templateStatBefore: FileDigestAndStat | null;
   readonly composedIdmlStatBefore: FileDigestAndStat | null;
@@ -227,11 +226,13 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
 }> {
   const {
     request,
-    recoveryStore,
-    jobLifecycleHooks,
+    recordPostDispatchBarrier,
     nativeDocId,
     workingInddPath,
+    plannedWorkingInddPath,
     plannedWorkingIdmlPath,
+    destinationInddPath,
+    destinationPdfPath,
     docxStat,
     templateStatBefore,
     composedIdmlStatBefore,
@@ -240,63 +241,148 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
 
   // Verify original template / composed IDML / source DOCX bytes after close
   if (templateStatBefore && request.templateInddPath) {
-    const templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+    let templateStatAfter: FileDigestAndStat;
+    try {
+      templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
+    } catch (verifyErr) {
+      await recordPostDispatchBarrier({
+        primaryError: verifyErr,
+        reason: `Post-close template integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+        stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+          destinationInddPath,
+          destinationPdfPath,
+          details: {
+            error: String(verifyErr),
+            step: 'source-immutability-check',
+            target: 'template-indd',
+            beforeSha256: templateStatBefore.sha256,
+          },
+        },
+      });
+      throw verifyErr;
+    }
     if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-      throw new Error(
+      const primaryError = new Error(
         `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
       );
+      await recordPostDispatchBarrier({
+        primaryError,
+        reason: 'Source template mutated during run.',
+        stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+          destinationInddPath,
+          destinationPdfPath,
+          details: {
+            error: 'Source template mutated during run.',
+            step: 'source-immutability-check',
+            beforeSha256: templateStatBefore.sha256,
+            afterSha256: templateStatAfter.sha256,
+          },
+        },
+      });
+      throw primaryError;
     }
   }
 
   let docxStatAfter: FileDigestAndStat | null = null;
   let composedStatAfter: FileDigestAndStat | null = null;
   if (composedIdmlStatBefore && request.composedIdmlPath) {
-    docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
-    if (docxStatAfter.sha256 !== docxStat.sha256) {
-      await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        nativeDocId,
-        workingInddPath: plannedWorkingIdmlPath,
-        details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
-      });
-      await jobLifecycleHooks?.onUnknownOutcome?.({
-        jobId: request.jobId,
-        error: 'Source DOCX mutated during composed IDML run.',
+    try {
+      docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
+    } catch (verifyErr) {
+      await recordPostDispatchBarrier({
+        primaryError: verifyErr,
+        reason: `Post-close source DOCX integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
         stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: plannedWorkingIdmlPath,
+          destinationInddPath,
+          destinationPdfPath,
+          details: {
+            error: String(verifyErr),
+            step: 'source-immutability-check',
+            target: 'source-docx',
+            beforeSha256: docxStat.sha256,
+          },
+        },
       });
-      throw new Error(
+      throw verifyErr;
+    }
+    if (docxStatAfter.sha256 !== docxStat.sha256) {
+      const primaryError = new Error(
         `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
       );
-    }
-    composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
-    if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
-      await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        nativeDocId,
-        workingInddPath: plannedWorkingIdmlPath,
-        details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
-      });
-      await jobLifecycleHooks?.onUnknownOutcome?.({
-        jobId: request.jobId,
-        error: 'Composed IDML mutated during run.',
+      await recordPostDispatchBarrier({
+        primaryError,
+        reason: 'Source DOCX mutated during composed IDML run.',
         stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: plannedWorkingIdmlPath,
+          details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
+        },
       });
-      throw new Error(
+      throw primaryError;
+    }
+    try {
+      composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
+    } catch (verifyErr) {
+      await recordPostDispatchBarrier({
+        primaryError: verifyErr,
+        reason: `Post-close composed IDML integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+        stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: plannedWorkingIdmlPath,
+          destinationInddPath,
+          destinationPdfPath,
+          details: {
+            error: String(verifyErr),
+            step: 'source-immutability-check',
+            target: 'composed-idml',
+            beforeSha256: composedIdmlStatBefore.sha256,
+          },
+        },
+      });
+      throw verifyErr;
+    }
+    if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
+      const primaryError = new Error(
         `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
       );
+      await recordPostDispatchBarrier({
+        primaryError,
+        reason: 'Composed IDML mutated during run.',
+        stage: 'source-immutability-check',
+        recordMetadata: {
+          nativeDocId,
+          workingInddPath: plannedWorkingIdmlPath,
+          details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
+        },
+      });
+      throw primaryError;
     }
   }
 
   if (postCloseCount !== 0) {
-    await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-      nativeDocId,
-      workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-      details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
-    });
-    await jobLifecycleHooks?.onUnknownOutcome?.({
-      jobId: request.jobId,
-      error: `${postCloseCount} document(s) remained open after close.`,
+    const primaryError = new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+    await recordPostDispatchBarrier({
+      primaryError,
+      reason: `${postCloseCount} document(s) remained open after close.`,
       stage: 'target-cleanup-incomplete',
+      recordMetadata: {
+        nativeDocId,
+        workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+        details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
+      },
     });
-    throw new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
+    throw primaryError;
   }
 
   return { docxStatAfter, composedStatAfter };

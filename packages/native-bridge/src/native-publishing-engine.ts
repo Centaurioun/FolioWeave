@@ -7,9 +7,10 @@ import {
   resolveMachineWideLockFilePath,
   withDurableHostLock,
 } from './durable-host-lock.ts';
-import type {
-  NativePublishingRequest,
-  VerifyNativePublishingApproval,
+import {
+  createPostDispatchBarrierRecorder,
+  type NativePublishingRequest,
+  type VerifyNativePublishingApproval,
 } from './native-publishing-admission.ts';
 import {
   assembleProvenanceReceiptAndFinalize,
@@ -44,6 +45,7 @@ export {
   type NativePublishingApproval,
   type NativePublishingEngineOptions,
   type NativePublishingRequest,
+  type PostDispatchBarrierDiagnostics,
   type VerifyNativePublishingApproval,
 } from './native-publishing-admission.ts';
 export { ensureSafePublishingDirectory } from './native-publishing-confinement.ts';
@@ -165,12 +167,20 @@ async function executeNativePublishingPipelineInternal(
   return await withDurableHostLock(
     request.jobId,
     async (lock) => {
+      const recordPostDispatchBarrier = createPostDispatchBarrierRecorder({
+        jobId: request.jobId,
+        lock,
+        recoveryStore,
+        jobLifecycleHooks,
+      });
+
       const { hostInfo, jobDispatchReceipt, preflightMs } = await runHostPreflightAndCommitDispatch({
         request,
         lock,
         runner,
         recoveryStore,
         jobLifecycleHooks,
+        recordPostDispatchBarrier,
         commitDispatchIntent,
         runId,
         runDir,
@@ -186,7 +196,7 @@ async function executeNativePublishingPipelineInternal(
           request,
           runner,
           recoveryStore,
-          jobLifecycleHooks,
+          recordPostDispatchBarrier,
           runDir,
           composedIdmlStatBefore,
           templateStatBefore,
@@ -269,25 +279,23 @@ async function executeNativePublishingPipelineInternal(
         }
       } catch (pipelineErr) {
         pipelineThrew = true;
-        await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-          workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-          destinationInddPath: state.derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
-          destinationPdfPath: state.pdfReceipt?.pdfPath ?? plannedProofPdfPath,
-          details: { error: String(pipelineErr) },
-        });
-        await jobLifecycleHooks?.onUnknownOutcome?.({
-          jobId: request.jobId,
-          error: String(pipelineErr),
+        await recordPostDispatchBarrier({
+          primaryError: pipelineErr,
+          reason: String(pipelineErr),
           stage: 'publishing-pipeline',
+          recordMetadata: {
+            workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+            destinationInddPath: state.derivativeReceipt?.derivativeInddPath ?? plannedDerivativeInddPath,
+            destinationPdfPath: state.pdfReceipt?.pdfPath ?? plannedProofPdfPath,
+            details: { error: String(pipelineErr) },
+          },
         });
         throw pipelineErr;
       } finally {
         const closeResult = await runSafeCloseCleanupStage({
-          request,
           lock,
           runner,
-          recoveryStore,
-          jobLifecycleHooks,
+          recordPostDispatchBarrier,
           runDir,
           nativeDocId,
           workingInddPath,
@@ -302,11 +310,13 @@ async function executeNativePublishingPipelineInternal(
 
       const { docxStatAfter, composedStatAfter } = await verifyPostCloseSourceImmutabilityAndCleanup({
         request,
-        recoveryStore,
-        jobLifecycleHooks,
+        recordPostDispatchBarrier,
         nativeDocId,
         workingInddPath,
+        plannedWorkingInddPath,
         plannedWorkingIdmlPath,
+        destinationInddPath: state.derivativeReceipt?.derivativeInddPath,
+        destinationPdfPath: state.pdfReceipt?.pdfPath,
         docxStat,
         templateStatBefore,
         composedIdmlStatBefore,

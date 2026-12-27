@@ -43,6 +43,7 @@ import {
   type NativeJobDispatchTransitionReceipt,
   type NativeJobLifecycleHooks,
   type NativePublishingRequest,
+  type PostDispatchBarrierRecorder,
   type VerifyNativePublishingApproval,
 } from './native-publishing-admission.ts';
 import {
@@ -371,6 +372,7 @@ export async function runHostPreflightAndCommitDispatch(params: {
   readonly runner: AppleEventScriptRunner;
   readonly recoveryStore: DurableRecoveryStore;
   readonly jobLifecycleHooks: NativeJobLifecycleHooks;
+  readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
   readonly commitDispatchIntent?: CommitNativeDispatchIntent;
   readonly runId: string;
   readonly runDir: string;
@@ -386,6 +388,7 @@ export async function runHostPreflightAndCommitDispatch(params: {
     runner,
     recoveryStore,
     jobLifecycleHooks,
+    recordPostDispatchBarrier,
     commitDispatchIntent,
     runId,
     runDir,
@@ -414,15 +417,26 @@ export async function runHostPreflightAndCommitDispatch(params: {
   };
   const recordObservationFailure = async (error: unknown, stage: string) => {
     if (lock.state === 'dispatched') {
-      await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+      await recordPostDispatchBarrier({
+        primaryError: error,
+        reason: String(error),
+        stage,
+        recordMetadata: {
+          details: { dispatchEvidence: 'host-preflight-outcome-unknown', hostIdentity: lock.payload.hostIdentity, step: stage, error: String(error) },
+        },
       });
-      await jobLifecycleHooks.onUnknownOutcome({ jobId: request.jobId, error: String(error), stage });
     } else {
       await recoveryStore.recordTransition(request.jobId, 'FAILED', {
         details: { dispatchEvidence: 'no-native-document-command-dispatched', step: stage, error: String(error) },
       });
       await jobLifecycleHooks.onFailed({ jobId: request.jobId, error: String(error), stage });
+      if (lock.state === 'response-received' || lock.state === 'reserved') {
+        try {
+          await lock.release('pre-dispatch-refused');
+        } catch {
+          // Preserve primary pre-dispatch refusal error; fail closed if lock release fails.
+        }
+      }
     }
   };
 
@@ -479,6 +493,13 @@ export async function runHostPreflightAndCommitDispatch(params: {
     await recoveryStore.recordTransition(request.jobId, 'FAILED', {
       details: { dispatchEvidence: 'no-native-command-dispatched', step: 'before-dispatch-hook', error: String(error) },
     });
+    if (lock.state === 'response-received' || lock.state === 'reserved') {
+      try {
+        await lock.release('pre-dispatch-refused');
+      } catch {
+        // Preserve primary pre-dispatch error; fail closed if lock release fails.
+      }
+    }
     throw error;
   }
 
@@ -512,7 +533,7 @@ export async function prepareWorkingDocumentStage(params: {
   readonly request: NativePublishingRequest;
   readonly runner: AppleEventScriptRunner;
   readonly recoveryStore: DurableRecoveryStore;
-  readonly jobLifecycleHooks: NativeJobLifecycleHooks;
+  readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
   readonly runDir: string;
   readonly composedIdmlStatBefore: FileDigestAndStat | null;
   readonly templateStatBefore: FileDigestAndStat | null;
@@ -525,7 +546,7 @@ export async function prepareWorkingDocumentStage(params: {
     request,
     runner,
     recoveryStore,
-    jobLifecycleHooks,
+    recordPostDispatchBarrier,
     runDir,
     composedIdmlStatBefore,
     templateStatBefore,
@@ -618,16 +639,16 @@ export async function prepareWorkingDocumentStage(params: {
   } catch (fixtureError) {
     // Dispatch may have created/opened a document before returning an
     // error or losing its response. Persist the barrier before unwinding.
-    await recoveryStore.recordTransition(request.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-      workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
-      destinationInddPath: plannedDerivativeInddPath,
-      destinationPdfPath: plannedProofPdfPath,
-      details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
-    });
-    await jobLifecycleHooks?.onUnknownOutcome?.({
-      jobId: request.jobId,
-      error: String(fixtureError),
+    await recordPostDispatchBarrier({
+      primaryError: fixtureError,
+      reason: String(fixtureError),
       stage: 'fixture-dispatch-outcome-ambiguous',
+      recordMetadata: {
+        workingInddPath: composedIdmlStatBefore ? plannedWorkingIdmlPath : plannedWorkingInddPath,
+        destinationInddPath: plannedDerivativeInddPath,
+        destinationPdfPath: plannedProofPdfPath,
+        details: { error: String(fixtureError), step: 'fixture-dispatch-outcome-ambiguous' },
+      },
     });
     throw fixtureError;
   }

@@ -12,7 +12,11 @@ import {
 import type { OverflowLayoutResult } from '../../story-flow/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import type { ExpectedStyleMetric } from './composed-idml-verification.ts';
-import type { DurableHostLockOptions } from './durable-host-lock.ts';
+import type {
+  acquireDurableHostLock,
+  DurableHostLockOptions,
+  ReservationState,
+} from './durable-host-lock.ts';
 import type { PdfFileInspector } from './pdf-proof-service.ts';
 import type { DurableRecoveryStore } from './recovery-engine.ts';
 
@@ -82,6 +86,118 @@ export interface NativeJobDispatchTransitionReceipt {
   readonly transitionDigest: string;
   readonly hostLockId: string;
   readonly committedAt: string;
+}
+
+export interface PostDispatchBarrierDiagnostics {
+  readonly stage: string;
+  readonly recoveryBarrierPersisted: boolean;
+  readonly recoveryBarrierError?: string;
+  readonly unknownOutcomeNotified: boolean;
+  readonly unknownOutcomeHookError?: string;
+  readonly hostLockEscalated: boolean;
+  readonly hostLockStateAfter: ReservationState;
+  readonly hostLockEscalationError?: string;
+}
+
+export function attachBarrierDiagnostics(
+  primaryError: unknown,
+  diagnostics: PostDispatchBarrierDiagnostics,
+): void {
+  if (!primaryError || typeof primaryError !== 'object') return;
+  const target = primaryError as Record<string, unknown>;
+  if (!target.barrierDiagnostics) {
+    target.barrierDiagnostics = diagnostics;
+  }
+}
+
+export type PostDispatchBarrierRecorder = (params: {
+  readonly primaryError: unknown;
+  readonly reason: string;
+  readonly stage: string;
+  readonly recordMetadata?: Parameters<DurableRecoveryStore['recordTransition']>[2];
+}) => Promise<PostDispatchBarrierDiagnostics>;
+
+export function createPostDispatchBarrierRecorder(context: {
+  readonly jobId: string;
+  readonly lock: Awaited<ReturnType<typeof acquireDurableHostLock>>;
+  readonly recoveryStore: DurableRecoveryStore;
+  readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
+}): PostDispatchBarrierRecorder {
+  const { jobId, lock, recoveryStore, jobLifecycleHooks } = context;
+
+  const escalateHostLockBarrier = async (
+    reason: string,
+    stage: string,
+    extraDetails?: Record<string, unknown>,
+  ): Promise<{ escalated: boolean; error?: string }> => {
+    try {
+      const preservePreflightStep =
+        lock.payload.details?.operation === 'preflight-host' && typeof lock.payload.details?.step === 'string';
+      const transitionDetails: Record<string, unknown> = {
+        error: reason,
+        barrierStage: stage,
+        ...(preservePreflightStep ? {} : { step: stage }),
+        ...extraDetails,
+      };
+      if (lock.state === 'dispatched' || lock.state === 'response-received') {
+        await lock.transitionState('unknown-outcome', transitionDetails);
+      }
+      if (lock.state === 'unknown-outcome') {
+        await lock.transitionState('reconciliation-required', transitionDetails);
+      }
+      return { escalated: lock.state === 'reconciliation-required' };
+    } catch (escalationErr) {
+      return {
+        escalated: false,
+        error: escalationErr instanceof Error ? escalationErr.message : String(escalationErr),
+      };
+    }
+  };
+
+  return async (params) => {
+    let recoveryBarrierPersisted = false;
+    let recoveryBarrierError: string | undefined;
+    try {
+      await recoveryStore.recordTransition(jobId, 'UNKNOWN_RECOVERY_BARRIER', params.recordMetadata);
+      recoveryBarrierPersisted = true;
+    } catch (storeErr) {
+      recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+    }
+
+    let unknownOutcomeNotified = false;
+    let unknownOutcomeHookError: string | undefined;
+    if (jobLifecycleHooks?.onUnknownOutcome) {
+      try {
+        await jobLifecycleHooks.onUnknownOutcome({
+          jobId,
+          error: params.reason,
+          stage: params.stage,
+        });
+        unknownOutcomeNotified = true;
+      } catch (hookErr) {
+        unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+      }
+    }
+
+    const escalation = await escalateHostLockBarrier(params.reason, params.stage, {
+      recoveryBarrierPersisted,
+      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+    });
+
+    const diagnostics: PostDispatchBarrierDiagnostics = {
+      stage: params.stage,
+      recoveryBarrierPersisted,
+      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+      unknownOutcomeNotified,
+      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+      hostLockEscalated: escalation.escalated,
+      hostLockStateAfter: lock.state,
+      ...(escalation.error ? { hostLockEscalationError: escalation.error } : {}),
+    };
+    attachBarrierDiagnostics(params.primaryError, diagnostics);
+    return diagnostics;
+  };
 }
 
 export interface NativeJobLifecycleHooks {
