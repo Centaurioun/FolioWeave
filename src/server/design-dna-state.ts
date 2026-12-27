@@ -450,6 +450,26 @@ export function syncDesignProfileFromLibrary(params: {
     if (gridParts.length > 0) {
       columnGrid = gridParts.join(' · ');
     }
+  } else {
+    const activeEra = params.state.eras.find((era) => era.eraId === params.state.activeEraId);
+    if (activeEra) {
+      issueLineageCount = activeEra.issueCount;
+      pageDimensionsMm = {
+        width: activeEra.baselineGeometry.trimWidthMm,
+        height: activeEra.baselineGeometry.trimHeightMm,
+      };
+      const eraFonts = uniqueSorted([
+        activeEra.baselineTypography.primaryBodyFontFamily,
+        activeEra.baselineTypography.primaryHeadlineFontFamily,
+      ]);
+      if (eraFonts.length > 0) {
+        fontFamilies = eraFonts;
+      }
+      primaryBodySizePt = activeEra.baselineTypography.primaryBodySizePt;
+      primaryLeadingPt = activeEra.baselineTypography.primaryLeadingPt;
+      const margins = activeEra.baselineGeometry.defaultMarginsMm;
+      columnGrid = `${Math.round(activeEra.baselineGeometry.defaultColumns)} sütun · marj (üst ${margins.top} / alt ${margins.bottom} / iç ${margins.inside} / dış ${margins.outside} mm)`;
+    }
   }
 
   return DesignProfileSchema.parse({

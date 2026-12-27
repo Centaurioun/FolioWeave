@@ -536,6 +536,20 @@ export const api = {
     );
   },
 
+  setActiveDesignEra(
+    projectId: string,
+    payload: { eraId: string; expectedStateVersion: number }
+  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/active-era`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }).then((r) =>
+      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>(r)
+    );
+  },
+
   reviewDesignDnaRule(
     projectId: string,
     ruleId: string,

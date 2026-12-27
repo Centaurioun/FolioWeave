@@ -175,6 +175,11 @@ const DesignDnaExtractRequestSchema = z.object({
   eraLabel: z.string().trim().min(1).max(120).optional(),
 }).strict();
 
+const DesignDnaActiveEraRequestSchema = z.object({
+  eraId: z.string().trim().min(1).max(80),
+  expectedStateVersion: z.number().int().positive(),
+}).strict();
+
 const DesignDnaReviewRequestSchema = z.object({
   decision: z.enum(['approved', 'rejected']),
   actorId: z.string().trim().min(1).max(120),
@@ -1171,6 +1176,42 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       if (isProjectWriterAuthorityError(err)) throw err;
       const message = (err as Error).message;
       const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/projects/:projectId/design-dna/active-era', (req, res) => {
+    if (!isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = DesignDnaActiveEraRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
+      });
+    }
+    try {
+      assertWritable();
+      const result = repository.setActiveDesignEra(
+        req.params.projectId,
+        parsed.data.eraId,
+        parsed.data.expectedStateVersion
+      );
+      return res.json(result);
+    } catch (err) {
+      if (isProjectWriterAuthorityError(err)) throw err;
+      const message = (err as Error).message;
+      if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+        return res.status(409).json({
+          error: message,
+          currentStateVersion: repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
+        });
+      }
+      const status =
+        message.startsWith('PROJE_BULUNAMADI') || message.startsWith('DESIGN_DNA_ERA_NOT_FOUND')
+          ? 404
+          : 422;
       return res.status(status).json({ error: message });
     }
   });

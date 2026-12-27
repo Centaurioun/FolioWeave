@@ -1061,6 +1061,33 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   };
 
+  const handleSelectDesignEra = async (payload: {
+    eraId: string;
+    expectedStateVersion: number;
+  }) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.setActiveDesignEra(op.session.projectId, payload);
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text: `Aktif tasarım dönemi değiştirildi (${res.designDna.activeEraId} · ${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip).`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
   const handleReviewDesignDnaRule = async (
     ruleId: string,
     payload: {
@@ -1217,6 +1244,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     generateProductionOutput,
     loadJobHistory,
     handleExtractDesignDna,
+    handleSelectDesignEra,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,

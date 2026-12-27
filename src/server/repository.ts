@@ -1222,6 +1222,59 @@ export class ProjectRepository {
     };
   }
 
+  setActiveDesignEra(
+    projectId: string,
+    eraId: string,
+    expectedStateVersion: number
+  ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    this.assertWritable();
+    const project = this.projects.get(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+    if (project.isSampleData) {
+      throw new Error(
+        'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde aktif tasarım dönemi değiştirilemez.'
+      );
+    }
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId);
+    if (!state || !existingProfile) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    assertDesignDnaStateVersion(state, expectedStateVersion);
+
+    const normalizedEraId = eraId.trim();
+    const hasEraMetadata = state.eras.some((era) => era.eraId === normalizedEraId);
+    const hasEraLibraryItems =
+      state.library.archetypes.some((arch) => arch.designEraId === normalizedEraId) ||
+      state.library.rules.some((rule) => rule.designEraId === normalizedEraId);
+    if (!hasEraMetadata && !hasEraLibraryItems) {
+      throw new Error(
+        `DESIGN_DNA_ERA_NOT_FOUND: "${normalizedEraId}" kimlikli tasarım dönemi bulunamadı.`
+      );
+    }
+
+    const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
+      ...state,
+      stateVersion: state.stateVersion + 1,
+      activeEraId: normalizedEraId,
+    });
+    const nextProfile = syncDesignProfileFromLibrary({
+      existingProfile,
+      state: nextState,
+    });
+
+    this.designDnaStates.set(projectId, nextState);
+    this.designProfiles.set(projectId, nextProfile);
+    this.persist();
+
+    return {
+      designProfile: nextProfile,
+      designDna: buildProjectDesignDnaSummary(nextState),
+    };
+  }
+
   reviewDesignDnaRule(
     projectId: string,
     ruleId: string,

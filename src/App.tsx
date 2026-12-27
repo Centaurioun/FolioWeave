@@ -91,6 +91,7 @@ export default function App() {
     generateProductionOutput,
     loadJobHistory,
     handleExtractDesignDna,
+    handleSelectDesignEra,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
@@ -561,6 +562,7 @@ export default function App() {
               idmlCount={Object.keys(snapshot.idmlReports).length}
               isBusy={isBusy}
               onExtractDesignDna={handleExtractDesignDna}
+              onSelectEra={handleSelectDesignEra}
               onReviewRule={handleReviewDesignDnaRule}
               onReviewArchetype={handleReviewDesignDnaArchetype}
               onRecordOverride={handleRecordDesignDnaOverride}
