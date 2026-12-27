@@ -175,6 +175,38 @@ test('SettingsView mounts full diagnostics panel and displays accurate read-only
   assert.doesNotMatch(nullHtml, /text-\[#137A3B\]/);
 });
 
+test('SettingsView wraps long server diagnostics and storage labels inside their cards', () => {
+  const model = `model-${'x'.repeat(120)}`;
+  const mode = `mode-${'y'.repeat(120)}`;
+  const notice = `notice-${'z'.repeat(120)}`;
+  const storage = `storage-${'s'.repeat(100)}`;
+  const deploymentScope = `scope-${'d'.repeat(100)}`;
+  const html = renderToStaticMarkup(
+    React.createElement(SettingsView, {
+      health: createHealthFixture({
+        storageMode: storage,
+        deploymentScope,
+        aiProvider: {
+          available: false,
+          configuredModel: model,
+          mode,
+          notice,
+        },
+      }),
+    }),
+  );
+
+  for (const value of [model, mode, notice, storage, deploymentScope]) {
+    const textIndex = html.indexOf(value);
+    assert.notEqual(textIndex, -1, `expected SettingsView to render ${value}`);
+    const divStart = html.lastIndexOf('<div', textIndex);
+    const pStart = html.lastIndexOf('<p', textIndex);
+    const elementStart = Math.max(divStart, pStart);
+    const elementOpen = html.slice(elementStart, html.indexOf('>', elementStart) + 1);
+    assert.match(elementOpen, /break-words \[overflow-wrap:anywhere\]/);
+  }
+});
+
 test('ExportView renders compact operator panel while preserving honest InDesign unavailability label', () => {
   const health = createHealthFixture({
     approvalClaimDiagnostics: ['Pending approval claim reconciled'],
