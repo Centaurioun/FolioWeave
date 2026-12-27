@@ -23,6 +23,8 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
+  BLOCK_DIRECT_EMPHASIS_KEYS,
+  BlockDirectEmphasisKey,
   blockIsBlocked,
   COMPOSER_BLOCKS_PER_PAGE,
   ComposerArticleMappings,
@@ -31,11 +33,13 @@ import {
   evaluateArticleReadiness,
   filterArticleBlocks,
   formatEditorialRoleLabel,
+  formatEmphasisKeyLabel,
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
   resolveBlockStyleMapping,
   seedArticleMappings,
+  suggestEmphasisStyleMappings,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
 } from './composerModel.ts';
@@ -339,10 +343,12 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     const map = new Map<string, ReturnType<typeof summarizeArticleStyleGroups>>();
     for (const article of selectedArticles) {
       const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleStyleGroups(blocks));
+      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
+      const compiledBlocks = compiledReportsByKey[cacheKey]?.contract.blocks;
+      map.set(article.articleId, summarizeArticleStyleGroups(blocks, compiledBlocks));
     }
     return map;
-  }, [selectedArticles, sortedBlocksByArticleId]);
+  }, [selectedArticles, sortedBlocksByArticleId, projectId, compiledReportsByKey]);
 
   const currentBlocks = useMemo(
     () => (currentArticle ? sortedBlocksByArticleId.get(currentArticle.articleId) ?? [] : []),
@@ -358,6 +364,26 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     () => (currentArticle ? styleGroupsByArticleId.get(currentArticle.articleId) ?? [] : []),
     [currentArticle, styleGroupsByArticleId]
   );
+
+  const currentObservedEmphasisKeys = useMemo(() => {
+    const keys: BlockDirectEmphasisKey[] = [];
+    for (const group of currentStyleGroups) {
+      for (const key of group.distinctEmphasisKeys) {
+        if (!keys.includes(key)) keys.push(key);
+      }
+    }
+    return keys;
+  }, [currentStyleGroups]);
+
+  const currentObservedCharacterStyleNames = useMemo(() => {
+    const names: string[] = [];
+    for (const group of currentStyleGroups) {
+      for (const name of group.distinctCharacterStyleNames) {
+        if (!names.includes(name)) names.push(name);
+      }
+    }
+    return names;
+  }, [currentStyleGroups]);
 
   const currentBlockedCount = useMemo(
     () => currentRoleSummaries.reduce((sum, item) => sum + item.blockedCount, 0),
@@ -516,9 +542,23 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                 role: styleGroup.role,
                 sourceStyleName: styleGroup.hasSiblingSourceStyles ? styleGroup.sourceStyleName : null,
                 p: mapped?.paragraphStyleId ?? null,
-                c: styleGroup.needsCharacterStyle ? mapped?.characterStyleId ?? null : null,
+                c:
+                  styleGroup.needsCharacterStyle && !styleGroup.requiresEmphasisMappings
+                    ? mapped?.characterStyleId ?? null
+                    : null,
               };
             }),
+            emphasisStyleMappings: {
+              ...Object.fromEntries(
+                BLOCK_DIRECT_EMPHASIS_KEYS.map((key) => [
+                  key,
+                  articleMapping?.emphasisStyleMappings?.[key] ?? null,
+                ])
+              ),
+              characterStyles: Object.entries(articleMapping?.emphasisStyleMappings?.characterStyles ?? {})
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([name, styleId]) => [name, styleId]),
+            },
             blocks: blocks.map((block) => block.sourceBlockId),
           };
         }),
@@ -567,6 +607,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
           targetStoryId,
           seededFromPlan: Boolean(targetStoryId && targetStoryId === planStoryId && current?.seededFromPlan),
           roleStyles: current?.roleStyles ?? {},
+          ...(current?.emphasisStyleMappings
+            ? { emphasisStyleMappings: current.emphasisStyleMappings }
+            : {}),
         },
       };
     });
@@ -576,7 +619,8 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     articleId: string,
     role: string,
     field: 'paragraphStyleId' | 'characterStyleId',
-    value: string
+    value: string,
+    syncEmphasisKey?: BlockDirectEmphasisKey
   ) => {
     setArticleMappings((previous) => {
       const current = previous[articleId] ?? {
@@ -588,6 +632,15 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         paragraphStyleId: null,
         characterStyleId: null,
       };
+      let nextEmphasis = current.emphasisStyleMappings;
+      if (field === 'characterStyleId' && syncEmphasisKey && current.emphasisStyleMappings?.[syncEmphasisKey]) {
+        nextEmphasis = { ...current.emphasisStyleMappings };
+        if (value) {
+          nextEmphasis[syncEmphasisKey] = value;
+        } else {
+          delete nextEmphasis[syncEmphasisKey];
+        }
+      }
       return {
         ...previous,
         [articleId]: {
@@ -599,6 +652,103 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               [field]: value || null,
             },
           },
+          ...(nextEmphasis ? { emphasisStyleMappings: nextEmphasis } : {}),
+        },
+      };
+    });
+  };
+
+  const updateArticleEmphasisStyle = (
+    articleId: string,
+    emphasisKey: BlockDirectEmphasisKey,
+    value: string
+  ) => {
+    setArticleMappings((previous) => {
+      const current = previous[articleId] ?? {
+        targetStoryId: '',
+        seededFromPlan: false,
+        roleStyles: {},
+      };
+      const nextEmphasis = { ...(current.emphasisStyleMappings ?? {}) };
+      if (value) {
+        nextEmphasis[emphasisKey] = value;
+      } else {
+        delete nextEmphasis[emphasisKey];
+      }
+      return {
+        ...previous,
+        [articleId]: {
+          ...current,
+          emphasisStyleMappings: nextEmphasis,
+        },
+      };
+    });
+  };
+
+  const updateArticleNamedCharacterStyle = (
+    articleId: string,
+    docxStyleName: string,
+    value: string
+  ) => {
+    setArticleMappings((previous) => {
+      const current = previous[articleId] ?? {
+        targetStoryId: '',
+        seededFromPlan: false,
+        roleStyles: {},
+      };
+      const nextCharStyles = { ...(current.emphasisStyleMappings?.characterStyles ?? {}) };
+      if (value) {
+        nextCharStyles[docxStyleName] = value;
+      } else {
+        delete nextCharStyles[docxStyleName];
+      }
+      const nextEmphasis = { ...(current.emphasisStyleMappings ?? {}) };
+      if (Object.keys(nextCharStyles).length > 0) {
+        nextEmphasis.characterStyles = nextCharStyles;
+      } else {
+        delete nextEmphasis.characterStyles;
+      }
+      return {
+        ...previous,
+        [articleId]: {
+          ...current,
+          emphasisStyleMappings: nextEmphasis,
+        },
+      };
+    });
+  };
+
+  const applyEmphasisSuggestions = (articleId: string) => {
+    const groups = styleGroupsByArticleId.get(articleId) ?? [];
+    const observedEmphasisKeys: BlockDirectEmphasisKey[] = [];
+    const observedCharacterStyleNames: string[] = [];
+    for (const group of groups) {
+      for (const key of group.distinctEmphasisKeys) {
+        if (!observedEmphasisKeys.includes(key)) observedEmphasisKeys.push(key);
+      }
+      for (const name of group.distinctCharacterStyleNames) {
+        if (!observedCharacterStyleNames.includes(name)) observedCharacterStyleNames.push(name);
+      }
+    }
+    if (observedEmphasisKeys.length === 0 && observedCharacterStyleNames.length === 0) return;
+
+    setArticleMappings((previous) => {
+      const current = previous[articleId] ?? {
+        targetStoryId: '',
+        seededFromPlan: false,
+        roleStyles: {},
+      };
+      const suggested = suggestEmphasisStyleMappings({
+        observedEmphasisKeys,
+        observedCharacterStyleNames,
+        characterStyles,
+        existing: current.emphasisStyleMappings,
+      });
+      return {
+        ...previous,
+        [articleId]: {
+          ...current,
+          emphasisStyleMappings: suggested,
         },
       };
     });
@@ -1098,21 +1248,42 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
               </div>
 
               <div className="space-y-3">
-                <div className="flex items-center justify-between text-xs text-[#57534E]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E]">
                   <span className="font-semibold">
                     {currentStyleGroups.length === currentRoleSummaries.length
                       ? `Rol bazlı stil eşlemesi (${currentRoleSummaries.length} benzersiz rol)`
                       : `Stil ve rol bazlı eşleme (${currentStyleGroups.length} kaynak stili · ${currentRoleSummaries.length} rol)`}
                   </span>
-                  <span className="font-mono-tabular">{currentBlocks.length} blok</span>
+                  <div className="flex items-center gap-2">
+                    {(currentObservedEmphasisKeys.length > 0 ||
+                      currentObservedCharacterStyleNames.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => applyEmphasisSuggestions(currentArticle.articleId)}
+                        disabled={busy || disabled || characterStyles.length === 0}
+                        className="inline-flex items-center gap-1 rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] transition-colors hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        Stil adlarına göre öner
+                      </button>
+                    )}
+                    <span className="font-mono-tabular">{currentBlocks.length} blok</span>
+                  </div>
                 </div>
 
                 {currentStyleGroups.map((styleGroup, groupIndex) => {
                   const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const hasBlocked = styleGroup.blockedCount > 0 || styleGroup.hasAmbiguousDirectEmphasis;
+                  const hasBlocked = styleGroup.blockedCount > 0;
                   const controlSuffix = styleGroup.hasSiblingSourceStyles
                     ? `${styleGroup.role}-${groupIndex}`
                     : styleGroup.role;
+                  const onlyEmphasisKey =
+                    !styleGroup.requiresEmphasisMappings && styleGroup.distinctEmphasisKeys.length === 1
+                      ? styleGroup.distinctEmphasisKeys[0]
+                      : undefined;
+                  const singleCharacterStyleValue =
+                    groupMapping?.characterStyleId ??
+                    (onlyEmphasisKey ? currentArticleMapping?.emphasisStyleMappings?.[onlyEmphasisKey] ?? '' : '');
                   return (
                     <fieldset
                       key={styleGroup.groupKey}
@@ -1121,7 +1292,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                       className={`space-y-2.5 rounded-md border bg-white p-3.5 ${
                         hasBlocked
                           ? 'border-[#F59E0B] bg-[#FFFBEB]/40'
-                          : styleGroup.needsCharacterStyle
+                          : styleGroup.needsCharacterStyle || styleGroup.requiresEmphasisMappings
                           ? 'border-[#9A3412]/50'
                           : 'border-[#E7E2D8]'
                       }`}
@@ -1186,7 +1357,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </select>
                       </div>
 
-                      {styleGroup.needsCharacterStyle && !styleGroup.hasAmbiguousDirectEmphasis && (
+                      {styleGroup.needsCharacterStyle && !styleGroup.requiresEmphasisMappings && (
                         <div className="border-t border-[#E7E2D8]/70 pt-2">
                           <label
                             className="mb-1 block text-xs font-medium text-[#57534E]"
@@ -1201,13 +1372,14 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             data-role={styleGroup.role}
                             data-source-style={styleGroup.sourceStyleName ?? ''}
                             className={inputClass}
-                            value={groupMapping?.characterStyleId ?? ''}
+                            value={singleCharacterStyleValue}
                             onChange={(event) =>
                               updateRoleStyle(
                                 currentArticle.articleId,
                                 styleGroup.groupKey,
                                 'characterStyleId',
-                                event.target.value
+                                event.target.value,
+                                onlyEmphasisKey
                               )
                             }
                           >
@@ -1221,12 +1393,83 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                         </div>
                       )}
 
-                      {styleGroup.hasAmbiguousDirectEmphasis && (
-                        <p className="text-xs font-medium text-[#9A3412]">
-                          Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
-                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Oluşturma reddedilir.
-                        </p>
-                      )}
+                      {styleGroup.requiresEmphasisMappings &&
+                        (styleGroup.distinctEmphasisKeys.length > 0 ||
+                          styleGroup.distinctCharacterStyleNames.length > 0) && (
+                          <div className="space-y-2 border-t border-[#E7E2D8]/70 pt-2.5">
+                            <p className="text-[11px] leading-4 text-[#625C56]">
+                              Satır içi vurgu eşlemeleri bu makaledeki tüm stil grupları için ortak uygulanır.
+                            </p>
+                            {styleGroup.distinctEmphasisKeys.map((emphasisKey) => (
+                              <div key={emphasisKey}>
+                                <label
+                                  className="mb-1 block text-xs font-medium text-[#57534E]"
+                                  htmlFor={`emphasis-${currentArticle.articleId}-${controlSuffix}-${emphasisKey}`}
+                                >
+                                  Karakter stili · {formatEmphasisKeyLabel(emphasisKey)}
+                                </label>
+                                <select
+                                  id={`emphasis-${currentArticle.articleId}-${controlSuffix}-${emphasisKey}`}
+                                  data-role={styleGroup.role}
+                                  data-source-style={styleGroup.sourceStyleName ?? ''}
+                                  data-emphasis-key={emphasisKey}
+                                  className={inputClass}
+                                  value={currentArticleMapping?.emphasisStyleMappings?.[emphasisKey] ?? ''}
+                                  onChange={(event) =>
+                                    updateArticleEmphasisStyle(
+                                      currentArticle.articleId,
+                                      emphasisKey,
+                                      event.target.value
+                                    )
+                                  }
+                                >
+                                  <option value="">Stil seçilmedi</option>
+                                  {characterStyles.map((style) => (
+                                    <option key={style.styleId} value={style.styleId}>
+                                      {style.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ))}
+                            {styleGroup.distinctCharacterStyleNames.map((docxStyleName, styleIdx) => (
+                              <div key={docxStyleName}>
+                                <label
+                                  className="mb-1 block text-xs font-medium text-[#57534E]"
+                                  htmlFor={`charstyle-${currentArticle.articleId}-${controlSuffix}-${styleIdx}`}
+                                >
+                                  DOCX karakter stili: {docxStyleName}
+                                </label>
+                                <select
+                                  id={`charstyle-${currentArticle.articleId}-${controlSuffix}-${styleIdx}`}
+                                  data-role={styleGroup.role}
+                                  data-source-style={styleGroup.sourceStyleName ?? ''}
+                                  data-docx-character-style={docxStyleName}
+                                  className={inputClass}
+                                  value={
+                                    currentArticleMapping?.emphasisStyleMappings?.characterStyles?.[
+                                      docxStyleName
+                                    ] ?? ''
+                                  }
+                                  onChange={(event) =>
+                                    updateArticleNamedCharacterStyle(
+                                      currentArticle.articleId,
+                                      docxStyleName,
+                                      event.target.value
+                                    )
+                                  }
+                                >
+                                  <option value="">Stil seçilmedi</option>
+                                  {characterStyles.map((style) => (
+                                    <option key={style.styleId} value={style.styleId}>
+                                      {style.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
                       {styleGroup.blockedCount > 0 && (
                         <p className="text-xs font-medium text-[#9A3412]">
@@ -1403,16 +1646,42 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                           const paragraphStyle = mapped?.paragraphStyleId
                             ? stylesById.get(mapped.paragraphStyleId)
                             : undefined;
-                          const characterStyle = mapped?.characterStyleId
-                            ? stylesById.get(mapped.characterStyleId)
+                          const onlyEmphasisKey =
+                            !styleGroup.requiresEmphasisMappings && styleGroup.distinctEmphasisKeys.length === 1
+                              ? styleGroup.distinctEmphasisKeys[0]
+                              : undefined;
+                          const resolvedSingleCharStyleId =
+                            mapped?.characterStyleId ??
+                            (onlyEmphasisKey
+                              ? articleMapping?.emphasisStyleMappings?.[onlyEmphasisKey]
+                              : undefined);
+                          const characterStyle = resolvedSingleCharStyleId
+                            ? stylesById.get(resolvedSingleCharStyleId)
                             : undefined;
-                          const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
-                            : styleGroup.mixedCharacterStyleBlocks
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
-                            : styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
-                            : paragraphStyle?.name ?? 'atanmadı';
+                          const emphasisParts: string[] = [];
+                          if (styleGroup.requiresEmphasisMappings) {
+                            for (const emphasisKey of styleGroup.distinctEmphasisKeys) {
+                              const mappedId = articleMapping?.emphasisStyleMappings?.[emphasisKey];
+                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+                              emphasisParts.push(
+                                `${formatEmphasisKeyLabel(emphasisKey)}: ${mappedStyle?.name ?? 'atanmadı'}`
+                              );
+                            }
+                            for (const charStyleName of styleGroup.distinctCharacterStyleNames) {
+                              const mappedId =
+                                articleMapping?.emphasisStyleMappings?.characterStyles?.[charStyleName];
+                              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+                              emphasisParts.push(`${charStyleName}: ${mappedStyle?.name ?? 'atanmadı'}`);
+                            }
+                          }
+                          const styleSummary =
+                            styleGroup.requiresEmphasisMappings && emphasisParts.length > 0
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} · ${emphasisParts.join(', ')}`
+                              : styleGroup.mixedCharacterStyleBlocks
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+                              : styleGroup.needsCharacterStyle
+                              ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
+                              : paragraphStyle?.name ?? 'atanmadı';
                           const rowLabel = styleGroup.hasSiblingSourceStyles
                             ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
                             : `${styleGroup.role} (${styleGroup.blockCount})`;
@@ -1460,7 +1729,11 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
                             const mapped = blockGroup
                               ? getMappingForStyleGroup(articleMapping, blockGroup)
                               : undefined;
-                            const blockStyle = resolveBlockStyleMapping(block, mapped);
+                            const blockStyle = resolveBlockStyleMapping(
+                              block,
+                              mapped,
+                              articleMapping?.emphasisStyleMappings
+                            );
                             const paragraphStyle = blockStyle.paragraphStyleId
                               ? stylesById.get(blockStyle.paragraphStyleId)
                               : undefined;
