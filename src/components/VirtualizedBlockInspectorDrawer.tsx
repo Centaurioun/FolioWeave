@@ -198,6 +198,29 @@ export const VirtualizedBlockInspectorDrawer: React.FC<VirtualizedBlockInspector
     [onClose],
   );
 
+  // Deterministic keyboard scrolling for expanded long block text region
+  const handleExpandedTextKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const element = event.currentTarget;
+    const pageStep = Math.max(1, element.clientHeight - 24);
+    if (
+      event.key === 'PageDown' ||
+      event.key === 'PageUp' ||
+      event.key === 'Home' ||
+      event.key === 'End' ||
+      event.key === ' '
+    ) {
+      event.preventDefault();
+      if (event.key === 'Home') {
+        element.scrollTop = 0;
+      } else if (event.key === 'End') {
+        element.scrollTop = element.scrollHeight;
+      } else {
+        const direction = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) ? -1 : 1;
+        element.scrollTop += direction * pageStep;
+      }
+    }
+  }, []);
+
   const filteredBlocks = useMemo(
     () => filterInspectorBlocks(articleMeta.sortedBlocks, searchQuery, roleFilter, blockedOnly),
     [articleMeta.sortedBlocks, searchQuery, roleFilter, blockedOnly],
@@ -417,6 +440,7 @@ export const VirtualizedBlockInspectorDrawer: React.FC<VirtualizedBlockInspector
                         tabIndex={0}
                         role="region"
                         aria-label={`${block.sourceBlockId} tam blok metni`}
+                        onKeyDown={handleExpandedTextKeyDown}
                         className="min-h-0 flex-1 overflow-y-auto rounded border border-[#E7E2D8] bg-[#FBF9F5]/60 px-2 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#9A3412]"
                       >
                         <p className="whitespace-pre-wrap text-xs leading-5 text-[#1C1917] [overflow-wrap:anywhere]">

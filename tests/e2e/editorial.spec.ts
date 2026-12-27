@@ -1780,25 +1780,40 @@ test('virtualized block inspector drawer preserves fixed outer row geometry, scr
   expect(rowGeometry!.innerText).toContain('SON-İŞARETİ');
   expect(rowGeometry!.innerText.length).toBe(longFirstBlockText.length);
 
-  // Focus the inner scroll region and scroll through the full expanded text
+  // Collapse and re-expand the long block to verify exact source text re-expansion
+  await row0.getByRole('button', { name: 'Daralt' }).click();
+  await expect(row0.getByTestId('expanded-block-text')).toHaveCount(0);
+  await row0.getByRole('button', { name: 'Tamamını göster' }).click();
   const expandedTextRegion = row0.getByTestId('expanded-block-text');
+  await expect(expandedTextRegion.locator('p')).toHaveText(longFirstBlockText);
+
+  // Focus the inner scroll region via keyboard, verify focus ring, PageDown, mouse wheel, and End scrolling
   await expandedTextRegion.focus();
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
   await expect(expandedTextRegion).toBeFocused();
+  await expect(expandedTextRegion).toHaveCSS('outline-style', 'solid');
   await page.keyboard.press('PageDown');
   await expect
     .poll(() => expandedTextRegion.evaluate((el) => el.scrollTop))
     .toBeGreaterThan(0);
-  const innerScrollState = await expandedTextRegion.evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
-    return {
-      atEndScrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      scrollHeight: el.scrollHeight,
-    };
+
+  const expandedBox = await expandedTextRegion.boundingBox();
+  expect(expandedBox).not.toBeNull();
+  await expandedTextRegion.evaluate((el) => {
+    el.scrollTop = 0;
   });
-  expect(innerScrollState.atEndScrollTop + innerScrollState.clientHeight).toBeGreaterThanOrEqual(
-    innerScrollState.scrollHeight - 2,
-  );
+  await page.mouse.move(expandedBox!.x + expandedBox!.width / 2, expandedBox!.y + expandedBox!.height / 2);
+  await page.mouse.wheel(0, 420);
+  await expect
+    .poll(() => expandedTextRegion.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(0);
+
+  await expandedTextRegion.focus();
+  await page.keyboard.press('End');
+  await expect
+    .poll(() => expandedTextRegion.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 2))
+    .toBe(true);
   await expect(row0).toBeVisible();
 
   // Accessibility check with the expanded scrollable inner region mounted
@@ -1855,5 +1870,12 @@ test('virtualized block inspector drawer preserves fixed outer row geometry, scr
   expect(await viewport.evaluate((el) => el.scrollTop)).toBe(0);
   await expect(drawer.locator('[data-expanded="true"]')).toHaveCount(0);
   await expect(drawer.getByTestId('virtualized-block-row').first()).toBeVisible();
+
+  // Switching projects and returning resets the inspected drawer cleanly (project isolation)
+  const activeProject = page.getByLabel(projectSelect);
+  await activeProject.selectOption({ label: syntheticProject });
+  await activeProject.selectOption({ label: projectName });
+  await expect(composerRegion).toBeVisible();
+  await expect(drawer).toHaveCount(0);
 });
 
