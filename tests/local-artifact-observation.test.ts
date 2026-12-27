@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rm, symlink, link, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, opendir, readdir, readFile, realpath, rename, rm, symlink, link, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -125,22 +125,26 @@ test('symlink and hard-linked objects are explicit unsafe findings', async (t) =
   assert.deepEqual(result.corruptArtifactIds, [valid.artifactId]);
 });
 
-test('manifest replacement during observation is detected and not presented as a stable plan', async (t) => {
+test('concurrent manifest replacement during observation is detected and not presented as a stable plan', async (t) => {
   const root = await artifactRoot();
   t.after(() => rm(root, { recursive: true, force: true }));
   const manifestPath = path.join(root, 'artifact-manifest-v1.json');
+  const replacementPath = path.join(root, 'artifact-manifest-replacement.fixture');
+  const manifestBytes = await readFile(manifestPath);
   let changed = false;
   const calls: string[] = [];
   const fs = instrumentReadOnly(calls, async (op, target) => {
     if (!changed && op === 'open-directory' && target === path.join(root, 'objects', 'source')) {
       changed = true;
-      await writeFile(path.join(root, 'observation-injected-change.fixture'), Buffer.from('synthetic concurrent mutation'), { mode: 0o600 });
+      await writeFile(replacementPath, manifestBytes, { mode: 0o600 });
+      await rename(replacementPath, manifestPath);
     }
   });
   const result = await observeLocalArtifactRoot(root, fs);
   assert.ok(changed);
   assert.ok(await lstat(manifestPath));
   assert.notEqual(result.state, 'stable');
+  assert.equal(result.state, 'unstable');
 });
 
 test('filesystem read failure never returns a partial result as complete', async (t) => {
