@@ -81,7 +81,7 @@ import { LocalArtifactStore } from './src/server/artifact-store.ts';
 import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, isProjectRepositoryBound, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore } from './src/server/native-job-store.ts';
-import { inspectIdmlArchiveSession, inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
+import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { TrustedNativeCatalog } from './src/server/trusted-native-catalog.ts';
 import { runSyntheticReadinessWorker } from './packages/native-bridge/src/synthetic-readiness-worker.ts';
@@ -102,13 +102,15 @@ import {
 } from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
-import { compileAndMapArticleParagraphRuns } from './src/server/issue-composition-run-fidelity.ts';
+import {
+  compileArticleForComposition,
+  validateAndResolveCompiledArticle,
+} from './src/server/compiled-manuscript-composition.ts';
 import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
   type PreviewIssuePlanOptimizationOptions,
 } from './src/server/issue-plan-optimizer-preview.ts';
-import { buildDocxFidelityLedger } from './packages/docx-core/src/fidelity.ts';
 import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
 import { AIConsentGrants, AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from './src/server/ai-consent.ts';
@@ -465,7 +467,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     },
     artifacts: artifactStore,
     jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles }) => {
+    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
         if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
         const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
@@ -477,36 +479,22 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           producerBinding: result.producerBinding,
         };
       }
-      const sourceSession = await inspectIdmlArchiveSession(Buffer.from(sourceIdmlBytes), {
-        fileId: request.idmlSourceFileId,
-        fileName: 'composition-source.idml',
-      });
-      const validCharacterStyleIds = sourceSession.characterStyleIds;
-      const replacements = await Promise.all(articles.map(async ({ article, sourceDocxBytes }, index) => {
-        const requested = request.articles[index]!;
-        const mapped = await compileAndMapArticleParagraphRuns({
-          requested,
-          article,
-          sourceDocxBytes,
-          validCharacterStyleIds,
-        });
-        const paragraphs = mapped.paragraphs.map((paragraph) => ({
-          text: paragraph.text,
-          paragraphStyleId: paragraph.paragraphStyleId,
-          ...(paragraph.characterStyleId !== undefined ? { characterStyleId: paragraph.characterStyleId } : {}),
-          ...(paragraph.characterRuns !== undefined ? { characterRuns: paragraph.characterRuns } : {}),
-        }));
-        return { storyId: requested.targetStoryId, paragraphs };
+      const resolvedCompiled = compiledArticles ?? await Promise.all(
+        articles.map(({ article, sourceDocxBytes }, index) =>
+          validateAndResolveCompiledArticle({
+            article,
+            sourceDocxBytes,
+            requested: request.articles[index]!,
+            capabilities: request.capabilities,
+          }),
+        ),
+      );
+      const replacements = resolvedCompiled.map((item) => ({
+        storyId: item.targetStoryId,
+        paragraphs: item.paragraphs,
       }));
-      const { result, outputSession } = await composeIdmlStoriesWithSessions({
-        source: sourceIdmlBytes,
-        replacements,
-        sourceSession,
-      });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, {
-        sourceSession,
-        outputSession,
-      });
+      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
+      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
       return {
         bytes: result.buffer, warnings: result.warnings, overset: result.overset,
         nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
@@ -1509,6 +1497,29 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.send(bytes);
     } catch {
       return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    }
+  });
+
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
+    try {
+      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
+      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      const article = repository.getArticle(req.params.articleId);
+      if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
+      if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
+      const compiled = await compileArticleForComposition({
+        article,
+        sourceDocxBytes: Buffer.from(sourceDocxBytes),
+      });
+      return res.json({
+        contract: compiled.contract,
+        lossReport: compiled.lossReport,
+        lossReportDigest: compiled.lossReportDigest,
+      });
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message });
     }
   });
 

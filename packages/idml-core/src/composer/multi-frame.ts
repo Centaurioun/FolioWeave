@@ -16,6 +16,7 @@ import {
 } from '../../../story-flow/src/overflow-layout.ts';
 import {
   rewriteStoryXml,
+  type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
 } from './index.ts';
 import {
@@ -1282,7 +1283,7 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
   resolveBlockStyle?: (block: ReconstructedOverflowBlock) => {
     paragraphStyleId: string;
     characterStyleId?: string;
-    characterRuns?: ComposeIdmlParagraph['characterRuns'];
+    characterRuns?: ComposeIdmlCharacterRun[];
   };
 }
 

@@ -8,6 +8,7 @@ import {
   isIssueCompositionRecordComplete,
 } from '../../packages/contracts/src/index.ts';
 import type {
+  CompositionJobMetadata,
   CompositionProducerBinding,
   IssueCompositionRecord,
   IssueCompositionRequest,
@@ -21,8 +22,12 @@ import type {
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { compileAndMapArticleParagraphRuns } from './issue-composition-run-fidelity.ts';
-import { CompositionRefusalError, resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
+import {
+  CompositionRefusalError,
+  validateAndResolveCompiledArticle,
+  type ValidatedCompiledArticle,
+} from './compiled-manuscript-composition.ts';
+import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 
 type CompleteCompositionRecord = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
 
@@ -94,6 +99,7 @@ export interface IssueCompositionServiceDependencies {
     request: IssueCompositionRequest;
     sourceIdmlBytes: Buffer;
     articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>;
+    compiledArticles?: ValidatedCompiledArticle[];
   }): Promise<IssueCompositionOutput> | IssueCompositionOutput;
   fault?: (point: string) => void | Promise<void>;
   now?: () => Date;
@@ -140,7 +146,7 @@ export class IssueCompositionService {
 
     const context = this.dependencies.repository.resolve(request);
     if (!context) throw new Error('COMPOSITION_PROJECT_SOURCE_OR_PLAN_NOT_FOUND');
-    await this.validate(request, context);
+    const validated = await this.validate(request, context);
 
     const sourceArtifact = await this.ensureSourceArtifact(request, context);
     let job = existingJob;
@@ -156,13 +162,15 @@ export class IssueCompositionService {
         sourceSha256: sourceArtifact.sha256,
         issuePlanId: request.planId,
         issuePlanVersion: request.planVersion,
+        compositionMetadata: validated.compositionMetadata,
       });
       await this.dependencies.fault?.('after-job-create');
     }
     if (job.requestDigest !== digest) throw new IdempotencyConflictError();
     if (job.projectId !== request.projectId || job.mode !== 'compose-idml' ||
         job.documentId !== request.idmlSourceFileId || job.sourceArtifactId !== sourceArtifact.artifactId ||
-        job.sourceSha256 !== request.idmlSourceSha256 || job.issuePlanId !== request.planId || job.issuePlanVersion !== request.planVersion) {
+        job.sourceSha256 !== request.idmlSourceSha256 || job.issuePlanId !== request.planId || job.issuePlanVersion !== request.planVersion ||
+        (job.compositionMetadata && JSON.stringify(job.compositionMetadata) !== JSON.stringify(validated.compositionMetadata))) {
       throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
     }
 
@@ -213,7 +221,7 @@ export class IssueCompositionService {
     }
 
     if (!saved || saved.lifecycleStatus === 'queued' || saved.lifecycleStatus === 'running') {
-      await this.persistLifecycle(request, digest, job.jobId, 'running', saved);
+      await this.persistLifecycle(request, digest, job.jobId, 'running', saved, validated.compositionMetadata);
     }
     let derivative: NativeArtifactMetadata | undefined;
     let qcArtifact: NativeArtifactMetadata | undefined;
@@ -222,6 +230,7 @@ export class IssueCompositionService {
         request,
         sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
         articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
+        compiledArticles: validated.compiledArticles,
       });
       if (request.producer === 'overflow-safe-v1') {
         if (!output.producerBinding) throw new CompositionRefusalError('OVERFLOW_PRODUCER_BINDING_MISSING');
@@ -246,7 +255,7 @@ export class IssueCompositionService {
 
       derivative = await this.getOrPutArtifact('derivative', request.projectId, sourceArtifact.artifactId, job.jobId, output.bytes);
       await this.dependencies.fault?.('after-derivative');
-      const qcPayload = this.buildQc(request, digest, derivative.sha256, output);
+      const qcPayload = this.buildQc(request, digest, derivative.sha256, output, validated.compositionMetadata);
       qcArtifact = await this.getOrPutArtifact('report', request.projectId, sourceArtifact.artifactId, job.jobId, qcPayload);
       await this.dependencies.fault?.('after-qc');
 
@@ -256,6 +265,7 @@ export class IssueCompositionService {
         qcArtifactId: qcArtifact.artifactId,
         classification: output.classification,
         producerBinding: output.producerBinding,
+        compositionMetadata: validated.compositionMetadata,
         warnings: output.warnings,
       }, saved);
       await this.dependencies.fault?.('before-pending-record');
@@ -378,7 +388,10 @@ export class IssueCompositionService {
     throw new CompositionRefusalError(refusalCode);
   }
 
-  private async validate(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<void> {
+  private async validate(
+    request: IssueCompositionRequest,
+    context: ResolvedIssueComposition,
+  ): Promise<{ compiledArticles: ValidatedCompiledArticle[]; compositionMetadata: CompositionJobMetadata }> {
     const { project, sourceIdml, sourceIdmlBytes, articles, plan } = context;
     if (project.projectId !== request.projectId || project.isSampleData ||
         sourceIdml.projectId !== project.projectId || sourceIdml.fileId !== request.idmlSourceFileId ||
@@ -408,6 +421,7 @@ export class IssueCompositionService {
     const validCharacterStyleIds = new Set(
       sourceIdmlReport.styles.filter((style) => style.kind === 'character').map((style) => style.styleId),
     );
+    const compiledArticles: ValidatedCompiledArticle[] = [];
     for (const requested of request.articles) {
       const resolved = byId.get(requested.articleId);
       const binding = plan.articles.find((item) => item.articleId === requested.articleId);
@@ -425,13 +439,44 @@ export class IssueCompositionService {
         return !segment || block.orderIndex !== index || block.sourceBlockId !== segment.sourceBlockId ||
           block.role !== segment.role || block.preservationStatus !== segment.preservationStatus;
       })) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
-      await compileAndMapArticleParagraphRuns({
-        requested,
+      const emphasisMappings = requested.emphasisStyleMappings ?? requested.compiledManuscript?.emphasisStyleMappings;
+      if (emphasisMappings) {
+        for (const [key, value] of Object.entries(emphasisMappings)) {
+          if (key === 'characterStyles' && value && typeof value === 'object') {
+            for (const [name, styleId] of Object.entries(value as Record<string, string>)) {
+              if (!validCharacterStyleIds.has(styleId)) {
+                throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:characterStyle:${name}:${styleId}`);
+              }
+            }
+          } else if (typeof value === 'string' && !validCharacterStyleIds.has(value)) {
+            throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:emphasis:${key}:${value}`);
+          }
+        }
+      }
+      for (const roleMapping of requested.roleStyleMappings) {
+        if (roleMapping.characterStyleId !== undefined && !validCharacterStyleIds.has(roleMapping.characterStyleId)) {
+          throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:role:${roleMapping.role}:${roleMapping.characterStyleId}`);
+        }
+      }
+      const compiled = await validateAndResolveCompiledArticle({
         article: resolved.article,
-        sourceDocxBytes: resolved.sourceDocxBytes,
-        validCharacterStyleIds,
+        sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),
+        requested,
+        capabilities: request.capabilities,
       });
+      compiledArticles.push(compiled);
     }
+    const capabilities = compiledArticles[0]!.capabilities;
+    const compositionMetadata: CompositionJobMetadata = {
+      compiledIrSchemaVersion: SCHEMA_VERSION,
+      capabilities,
+      articleLossReportDigests: compiledArticles.map((item) => ({
+        articleId: item.articleId,
+        lossReportDigest: item.lossReportDigest,
+        irRepresentationSha256: item.compilation.ir.fingerprints.representationSha256,
+      })),
+    };
+    return { compiledArticles, compositionMetadata };
   }
 
   private async ensureSourceArtifact(request: IssueCompositionRequest, context: ResolvedIssueComposition): Promise<NativeArtifactMetadata> {
@@ -464,11 +509,21 @@ export class IssueCompositionService {
     return artifact;
   }
 
-  private buildQc(request: IssueCompositionRequest, digest: string, derivativeSha256: string, output: IssueCompositionOutput): Buffer {
+  private buildQc(
+    request: IssueCompositionRequest,
+    digest: string,
+    derivativeSha256: string,
+    output: IssueCompositionOutput,
+    compositionMetadata: CompositionJobMetadata,
+  ): Buffer {
     return Buffer.from(JSON.stringify({
       schemaVersion: '1.0.0', kind: 'editable-idml-structural-qc', classification: output.classification,
       requestDigest: digest, projectId: request.projectId, planId: request.planId, planVersion: request.planVersion,
       idmlSourceFileId: request.idmlSourceFileId, idmlSourceSha256: request.idmlSourceSha256,
+      compiledIrSchemaVersion: compositionMetadata.compiledIrSchemaVersion,
+      capabilities: compositionMetadata.capabilities,
+      articleLossReportDigests: compositionMetadata.articleLossReportDigests,
+      compositionMetadata,
       articles: request.articles, derivativeSha256, warnings: output.warnings,
       ...(output.producerBinding ? { producerBinding: output.producerBinding } : {}),
       structuralValidationReport: output.structuralValidationReport,
@@ -477,12 +532,14 @@ export class IssueCompositionService {
   }
 
   private async persistLifecycle(request: IssueCompositionRequest, digest: string, jobId: string,
-    lifecycleStatus: CompleteCompositionRecord['lifecycleStatus'], existing?: CompleteCompositionRecord): Promise<void> {
+    lifecycleStatus: CompleteCompositionRecord['lifecycleStatus'], existing?: CompleteCompositionRecord,
+    compositionMetadata?: CompositionJobMetadata): Promise<void> {
     const record = this.buildRecord(request, digest, jobId, lifecycleStatus, {
       ...(existing?.derivativeArtifactId ? { derivativeArtifactId: existing.derivativeArtifactId, derivativeSha256: existing.derivativeSha256 } : {}),
       ...(existing?.qcArtifactId ? { qcArtifactId: existing.qcArtifactId } : {}),
       ...(existing?.classification ? { classification: existing.classification } : {}),
       ...(existing?.producerBinding ? { producerBinding: existing.producerBinding } : {}),
+      ...(compositionMetadata ?? existing?.compositionMetadata ? { compositionMetadata: compositionMetadata ?? existing?.compositionMetadata } : {}),
       ...(existing?.refusalCode ? { refusalCode: existing.refusalCode } : {}),
       warnings: existing?.warnings ?? [],
     }, existing);
@@ -494,6 +551,7 @@ export class IssueCompositionService {
       derivativeArtifactId?: string; derivativeSha256?: string; qcArtifactId?: string;
       classification?: CompleteCompositionRecord['classification']; warnings: string[];
       producerBinding?: CompositionProducerBinding;
+      compositionMetadata?: CompositionJobMetadata;
       refusalCode?: string;
     }, existing?: CompleteCompositionRecord): CompleteCompositionRecord {
     const now = (this.dependencies.now?.() ?? new Date()).toISOString();
@@ -509,6 +567,7 @@ export class IssueCompositionService {
       requestDigest: digest, lifecycleStatus,
       producer: request.producer ?? 'existing-story-v1',
       ...(fields.producerBinding ? { producerBinding: fields.producerBinding } : {}),
+      ...(fields.compositionMetadata ?? existing?.compositionMetadata ? { compositionMetadata: fields.compositionMetadata ?? existing?.compositionMetadata } : {}),
       ...(fields.refusalCode ? { refusalCode: fields.refusalCode } : {}),
       ...(fields.derivativeArtifactId ? { derivativeArtifactId: fields.derivativeArtifactId } : {}),
       ...(fields.derivativeSha256 ? { derivativeSha256: fields.derivativeSha256 } : {}),
@@ -574,7 +633,9 @@ export class IssueCompositionService {
         (report as Record<string, unknown>).planVersion !== record.planVersion ||
         (report as Record<string, unknown>).idmlSourceFileId !== record.idmlSourceFileId ||
         (report as Record<string, unknown>).idmlSourceSha256 !== record.idmlSourceSha256 ||
-        JSON.stringify((report as Record<string, unknown>).producerBinding ?? null) !== JSON.stringify(record.producerBinding ?? null)) {
+        JSON.stringify((report as Record<string, unknown>).producerBinding ?? null) !== JSON.stringify(record.producerBinding ?? null) ||
+        (record.compositionMetadata !== undefined &&
+          JSON.stringify((report as Record<string, unknown>).compositionMetadata ?? null) !== JSON.stringify(record.compositionMetadata))) {
       throw new Error('COMPOSITION_QC_REPORT_IDENTITY_MISMATCH');
     }
     const qcArticles = (report as Record<string, unknown>).articles;

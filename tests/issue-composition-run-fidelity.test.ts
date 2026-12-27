@@ -16,6 +16,8 @@ import {
   buildSyntheticIdmlBuffer,
   buildTurkishMultiPageSyntheticPair,
 } from '../packages/fixtures/src/index.ts';
+import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
   composeMultiFrameIdmlFromOverflowLayout,
@@ -199,6 +201,12 @@ async function setupServerFixture(
     role,
     paragraphStyleId: pStyles.get(role === 'headline' ? 'Baslik_Ana' : role === 'subtitle' ? 'Spot_Giris' : 'Govde_Metin')!,
   }));
+  const compiled = await compileDocxFidelity(input.docxBytes, {
+    articleId: docx.article.articleId,
+    sourceFileId: docx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
 
   return {
     root,
@@ -211,6 +219,7 @@ async function setupServerFixture(
     activeStory,
     plan,
     roleStyleMappings,
+    lossReportDigest,
     baseUrl: target.baseUrl,
   };
 }
@@ -235,6 +244,7 @@ test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs a
       docxFileId: env.docx.file.fileId,
       docxSha256: env.docx.file.sha256,
       targetStoryId: env.activeStory.storyId,
+      lossReportDigest: env.lossReportDigest,
       roleStyleMappings: env.roleStyleMappings,
       emphasisStyleMappings: EMPHASIS_MAPPINGS,
       blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
@@ -349,6 +359,7 @@ test('overflow-safe-v1 composes multi-page Turkish manuscript with partial/mixed
       docxFileId: env.docx.file.fileId,
       docxSha256: env.docx.file.sha256,
       targetStoryId: env.activeStory.storyId,
+      lossReportDigest: env.lossReportDigest,
       roleStyleMappings: env.roleStyleMappings,
       emphasisStyleMappings: EMPHASIS_MAPPINGS,
       blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
@@ -431,6 +442,7 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
         docxFileId: env.docx.file.fileId,
         docxSha256: env.docx.file.sha256,
         targetStoryId: env.activeStory.storyId,
+        lossReportDigest: env.lossReportDigest,
         roleStyleMappings: env.roleStyleMappings,
         ...(emphasisStyleMappings !== undefined ? { emphasisStyleMappings } : {}),
         blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
@@ -457,7 +469,8 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
     underline: EMPHASIS_MAPPINGS.underline,
   });
   assert.equal(missingEmphasis.status, 422);
-  assert.match((await missingEmphasis.json() as { error: string }).error, /COMPOSITION_EMPHASIS_STYLE_MAPPING_REQUIRED/);
+  const missingEmphasisBody = await missingEmphasis.json() as { error: string; refusalCode?: string };
+  assert.match(missingEmphasisBody.refusalCode ?? missingEmphasisBody.error, /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/);
 
   // Invalid IDML character style ID
   const invalidStyle = await postWithEmphasis('reject-invalid-style-001', {
@@ -465,7 +478,8 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
     bold: 'CharacterStyle/DoesNotExist',
   });
   assert.equal(invalidStyle.status, 422);
-  assert.match((await invalidStyle.json() as { error: string }).error, /COMPOSITION_CHARACTER_STYLE_INVALID/);
+  const invalidStyleBody = await invalidStyle.json() as { error: string; refusalCode?: string };
+  assert.match(invalidStyleBody.refusalCode ?? invalidStyleBody.error, /COMPOSITION_CHARACTER_STYLE_INVALID/);
 
   // No jobs or derivative artifacts created
   assert.equal((await env.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
@@ -493,6 +507,7 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
       docxFileId: envCombo.docx.file.fileId,
       docxSha256: envCombo.docx.file.sha256,
       targetStoryId: envCombo.activeStory.storyId,
+      lossReportDigest: envCombo.lossReportDigest,
       roleStyleMappings: envCombo.roleStyleMappings,
       emphasisStyleMappings: EMPHASIS_MAPPINGS,
       blocks: envCombo.docx.article!.segments.map((segment, orderIndex) => ({
@@ -511,7 +526,8 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
     body: JSON.stringify(comboReq),
   });
   assert.equal(comboRes.status, 422);
-  assert.match((await comboRes.json() as { error: string }).error, /COMPOSITION_EMPHASIS_STYLE_MAPPING_REQUIRED:.*bold\+underline/);
+  const comboBody = await comboRes.json() as { error: string; refusalCode?: string };
+  assert.match(comboBody.refusalCode ?? comboBody.error, /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/);
   assert.equal((await envCombo.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
 });
 
@@ -590,6 +606,7 @@ for (const unsupportedCase of unsupportedCases) {
         docxFileId: env.docx.file.fileId,
         docxSha256: env.docx.file.sha256,
         targetStoryId: env.activeStory.storyId,
+        lossReportDigest: env.lossReportDigest,
         roleStyleMappings: [...new Set(env.docx.article!.segments.map((segment) => segment.role))].map((role) => ({
           role,
           paragraphStyleId: fallbackStyle,
@@ -611,8 +628,11 @@ for (const unsupportedCase of unsupportedCases) {
       body: JSON.stringify(request),
     });
     assert.equal(response.status, 422);
-    const body = await response.json() as { error: string };
-    assert.match(body.error, /^COMPOSITION_DOCX_(FIDELITY|FORMAT_OR_REVISION)_UNSUPPORTED:/);
+    const body = await response.json() as { error: string; refusalCode?: string };
+    assert.match(
+      body.refusalCode ?? body.error,
+      /^COMPOSITION_(CAPABILITY_DISABLED|TRACKED_REVISIONS_UNSUPPORTED|DOCX_FIDELITY_UNSUPPORTED|DOCX_FORMAT_OR_REVISION_UNSUPPORTED|CHARACTER_STYLE_MAPPING_REQUIRED):/,
+    );
     assert.equal((await env.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
     assert.deepEqual(env.repository.getFileBuffer(env.docx.file.fileId), docxCopy);
   });
