@@ -11,6 +11,7 @@ import {
   withDurableHostLock,
   releaseStoppedPreIntentHostLock,
   COORDINATED_HOST_LOCK_PATH,
+  type HostLockEscalationDiagnostics,
   type HostLockPayload,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
 
@@ -563,6 +564,203 @@ test('Durable Host Lock: withDurableHostLock preserves primary error when dispat
     assert.equal(onDisk.jobId, 'err-preserve-job');
     assert.equal(onDisk.state, 'dispatched');
   } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: response-received transitions cleanly to unknown-outcome and reconciliation-required', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-postclose-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    const handle = await acquireDurableHostLock('postclose-integrity-job', {
+      lockFilePath,
+      heartbeatIntervalMs: 0,
+    });
+
+    await handle.transitionState('dispatched');
+    await handle.transitionState('response-received');
+    assert.equal(handle.state, 'response-received');
+
+    await handle.transitionState('unknown-outcome', { step: 'source-immutability-check' });
+    assert.equal(handle.state, 'unknown-outcome');
+
+    await handle.transitionState('reconciliation-required', { step: 'source-immutability-check' });
+    assert.equal(handle.state, 'reconciliation-required');
+
+    await assert.rejects(() => handle.release(), HostLockStateError);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.state, 'reconciliation-required');
+    assert.equal(onDisk.jobId, 'postclose-integrity-job');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: withDurableHostLock retains lock in reconciliation-required on post-close barrier after response-received', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-with-postclose-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    let releaseCalls = 0;
+    await assert.rejects(
+      () => withDurableHostLock(
+        'postclose-barrier-job',
+        async (lock) => {
+          const originalRelease = lock.release.bind(lock);
+          lock.release = async (reason?: string) => {
+            releaseCalls += 1;
+            return originalRelease(reason);
+          };
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          await lock.transitionState('unknown-outcome', { step: 'source-immutability-check' });
+          throw new Error('POST_CLOSE_INTEGRITY_FAILURE');
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      /POST_CLOSE_INTEGRITY_FAILURE/,
+    );
+
+    assert.equal(releaseCalls, 0);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'postclose-barrier-job');
+    assert.equal(onDisk.state, 'reconciliation-required');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: error after response-received before verification completes escalates lock, skips release, and blocks restart', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-resp-err-'));
+  const lockFilePath = path.join(tempDir, 'host.lock');
+  try {
+    let releaseCalls = 0;
+    const primaryError = new Error('POST_RESPONSE_VERIFICATION_INCOMPLETE');
+    await assert.rejects(
+      () => withDurableHostLock(
+        'post-response-err-job',
+        async (lock) => {
+          const originalRelease = lock.release.bind(lock);
+          lock.release = async (reason?: string) => {
+            releaseCalls += 1;
+            return originalRelease(reason);
+          };
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          throw primaryError;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, primaryError);
+        return true;
+      },
+    );
+
+    assert.equal(releaseCalls, 0);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'post-response-err-job');
+    assert.equal(onDisk.state, 'reconciliation-required');
+
+    // Simulate process restart (dead PID + stale heartbeat) and attempt re-acquisition even with reconciler callback.
+    await writeFile(lockFilePath, JSON.stringify({
+      ...onDisk,
+      pid: 99999999,
+      heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(),
+    }));
+    let callbackInvoked = false;
+    await assert.rejects(
+      () => acquireDurableHostLock('restarted-job', {
+        lockFilePath,
+        heartbeatIntervalMs: 0,
+        reconcileStaleLock: async () => {
+          callbackInvoked = true;
+          return true;
+        },
+      }),
+      (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert.equal(err.reason, 'dispatched-recovery-barrier');
+        assert.equal(err.existingLock.state, 'reconciliation-required');
+        return true;
+      },
+    );
+    assert.equal(callbackInvoked, false);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Durable Host Lock: escalation failure after response-received preserves primary error, retains last valid lock on disk, records secondary diagnostics, and blocks restart', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-esc-fail-'));
+  const lockDir = path.join(tempDir, 'locks');
+  await mkdir(lockDir, { mode: 0o700 });
+  const lockFilePath = path.join(lockDir, 'host.lock');
+  try {
+    let releaseCalls = 0;
+    const primaryError = new Error('PRIMARY_VERIFICATION_ERROR_AFTER_RESPONSE');
+    await assert.rejects(
+      () => withDurableHostLock(
+        'escalation-failure-job',
+        async (lock) => {
+          const originalRelease = lock.release.bind(lock);
+          lock.release = async (reason?: string) => {
+            releaseCalls += 1;
+            return originalRelease(reason);
+          };
+          await lock.transitionState('dispatched');
+          await lock.transitionState('response-received');
+          // Make the lock directory read-only so real disk escalation fails cleanly.
+          await chmod(lockDir, 0o500);
+          throw primaryError;
+        },
+        { lockFilePath, heartbeatIntervalMs: 0 },
+      ),
+      (err: unknown) => {
+        assert.equal(err, primaryError);
+        const diag = (err as { hostLockEscalationDiagnostics?: HostLockEscalationDiagnostics }).hostLockEscalationDiagnostics;
+        assert(diag, 'expected hostLockEscalationDiagnostics on primary error');
+        assert.equal(diag.attempted, true);
+        assert.equal(diag.escalated, false);
+        assert.equal(diag.previousState, 'response-received');
+        assert.equal(diag.finalState, 'response-received');
+        assert.match(diag.error ?? '', /EACCES|permission/i);
+        return true;
+      },
+    );
+
+    assert.equal(releaseCalls, 0);
+    await chmod(lockDir, 0o700);
+    const onDisk = JSON.parse(await readFile(lockFilePath, 'utf8')) as HostLockPayload;
+    assert.equal(onDisk.jobId, 'escalation-failure-job');
+    assert.equal(onDisk.state, 'response-received');
+
+    // Simulate process restart (dead PID + stale heartbeat): a response-received lock left on disk
+    // after escalation failure must still block re-acquisition even when reconcileStaleLock returns true.
+    await writeFile(lockFilePath, JSON.stringify({
+      ...onDisk,
+      pid: 99999999,
+      heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(),
+    }));
+    let callbackInvoked = false;
+    await assert.rejects(
+      () => acquireDurableHostLock('restarted-after-esc-fail', {
+        lockFilePath,
+        heartbeatIntervalMs: 0,
+        reconcileStaleLock: async () => {
+          callbackInvoked = true;
+          return true;
+        },
+      }),
+      (err: unknown) => {
+        assert(err instanceof HostLockConflictError);
+        assert.equal(err.reason, 'dispatched-recovery-barrier');
+        assert.equal(err.existingLock.state, 'response-received');
+        return true;
+      },
+    );
+    assert.equal(callbackInvoked, false);
+  } finally {
+    await chmod(lockDir, 0o700).catch(() => undefined);
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });

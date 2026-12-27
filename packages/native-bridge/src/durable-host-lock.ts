@@ -107,6 +107,14 @@ export class HostLockConflictError extends Error {
   }
 }
 
+export interface HostLockEscalationDiagnostics {
+  readonly attempted: boolean;
+  readonly escalated: boolean;
+  readonly previousState: ReservationState;
+  readonly finalState: ReservationState;
+  readonly error?: string;
+}
+
 export class HostLockStateError extends Error {
   constructor(message: string) {
     super(message);
@@ -150,7 +158,7 @@ const VALID_TRANSITIONS: Record<ReservationState, readonly ReservationState[]> =
   unreserved: ['reserved'],
   reserved: ['dispatched', 'released'],
   dispatched: ['response-received', 'unknown-outcome'],
-  'response-received': ['dispatched', 'released'],
+  'response-received': ['dispatched', 'unknown-outcome', 'released'],
   'unknown-outcome': ['reconciliation-required'],
   'reconciliation-required': ['reconciled'],
   reconciled: ['released'],
@@ -379,25 +387,27 @@ export class DurableHostLockHandle {
     }
 
     const now = new Date().toISOString();
-    this._payload = {
+    const nextPayload: HostLockPayload = {
       ...this._payload,
       state: nextState,
       heartbeatAt: now,
       details: details ? { ...this._payload.details, ...details } : this._payload.details,
     };
 
-    await this._writeLockFile();
+    await this._writeLockFile(nextPayload);
+    this._payload = nextPayload;
   }
 
   async heartbeat(details?: Record<string, unknown>): Promise<void> {
     if (this._isReleased) return;
     const now = new Date().toISOString();
-    this._payload = {
+    const nextPayload: HostLockPayload = {
       ...this._payload,
       heartbeatAt: now,
       details: details ? { ...this._payload.details, ...details } : this._payload.details,
     };
-    await this._writeLockFile();
+    await this._writeLockFile(nextPayload);
+    this._payload = nextPayload;
   }
 
   async release(reason?: string): Promise<void> {
@@ -452,10 +462,10 @@ export class DurableHostLockHandle {
     }
   }
 
-  private async _writeLockFile(): Promise<void> {
+  private async _writeLockFile(payload: HostLockPayload): Promise<void> {
     if (this._writeFailed) throw new HostLockStateError('HOST_LOCK_UPDATE_FAILED_RECONCILIATION_REQUIRED');
     try {
-      await withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded());
+      await withCoordinatedHostLockMutation(this._lockFilePath, () => this._writeLockFileGuarded(payload));
     } catch (error) {
       // The durable state may differ from memory after a failed sync or rename.
       // Never allow this handle to release the lease on that assumption.
@@ -464,8 +474,8 @@ export class DurableHostLockHandle {
     }
   }
 
-  private async _writeLockFileGuarded(): Promise<void> {
-    const verified = await verifyLockFileIdentityAndLockId(this._lockFilePath, this._fileIdentity, this._payload.lockId);
+  private async _writeLockFileGuarded(payload: HostLockPayload): Promise<void> {
+    const verified = await verifyLockFileIdentityAndLockId(this._lockFilePath, this._fileIdentity, payload.lockId);
     if (verified !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
     const before = await lstat(this._lockFilePath).catch(() => null);
     if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
@@ -473,7 +483,7 @@ export class DurableHostLockHandle {
         `Refusing to update lock file at ${this._lockFilePath}: file is missing, symlinked, or multi-linked`,
       );
     }
-    const serialized = `${JSON.stringify(this._payload, null, 2)}\n`;
+    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
     // Publish a fully synced replacement. A crash before rename leaves the
     // previous lock intact. A crash after rename leaves a complete new lock.
     // An interrupted writer can leave an .update-* file and the mutation guard.
@@ -495,7 +505,7 @@ export class DurableHostLockHandle {
       // Cooperating writers hold the guard. Recheck immediately before
       // replacement to reject external changes during preparation.
       const current = await verifyLockFileIdentityAndLockId(
-        this._lockFilePath, { dev: before.dev, ino: before.ino }, this._payload.lockId);
+        this._lockFilePath, { dev: before.dev, ino: before.ino }, payload.lockId);
       if (current !== 'match') throw new HostLockStateError('HOST_LOCK_UPDATE_IDENTITY_MISMATCH');
       await rename(temporaryPath, this._lockFilePath);
       published = true;
@@ -827,8 +837,8 @@ async function acquireDurableHostLockInternal(
     // A callback returning true is not proof that the durable job record was
     // independently reconciled. Never let it erase a dispatched/ambiguous
     // reservation; recovery barriers require separate verified reconciliation.
-    if (existingPayload.state === 'dispatched' || existingPayload.state === 'unknown-outcome' ||
-        existingPayload.state === 'reconciliation-required') {
+    if (existingPayload.state === 'dispatched' || existingPayload.state === 'response-received' ||
+        existingPayload.state === 'unknown-outcome' || existingPayload.state === 'reconciliation-required') {
       throw new HostLockConflictError(
         `Stale host lock retained by durable recovery barrier (job: ${existingPayload.jobId}, state: ${existingPayload.state}, pidState: ${probe}); caller callbacks cannot clear uncertain outcomes, explicit reconciliation is required.`,
         existingPayload,
@@ -872,27 +882,47 @@ export async function withDurableHostLock<T>(
 ): Promise<T> {
   const lock = await acquireDurableHostLock(jobId, options, reservedLockId);
   let hasPrimaryError = false;
+  let retainLockOnError = false;
   try {
     return await fn(lock);
   } catch (err) {
     hasPrimaryError = true;
-    if (lock.state === 'dispatched') {
+    const previousState = lock.state;
+    if (
+      previousState === 'dispatched' ||
+      previousState === 'response-received' ||
+      previousState === 'unknown-outcome'
+    ) {
+      retainLockOnError = true;
       try {
-        await lock.transitionState('unknown-outcome', { error: String(err) });
-        await lock.transitionState('reconciliation-required');
-      } catch (_transErr) {
-        // preserve original error
+        if (lock.state === 'dispatched' || lock.state === 'response-received') {
+          await lock.transitionState('unknown-outcome', { error: String(err) });
+        }
+        if (lock.state === 'unknown-outcome') {
+          await lock.transitionState('reconciliation-required', { error: String(err) });
+        }
+      } catch (transErr) {
+        // Preserve original error and retain escalation failure as secondary diagnostics.
+        if (err && typeof err === 'object') {
+          const target = err as Record<string, unknown>;
+          if (!target.hostLockEscalationDiagnostics) {
+            target.hostLockEscalationDiagnostics = {
+              attempted: true,
+              escalated: false,
+              previousState,
+              finalState: lock.state,
+              error: transErr instanceof Error ? transErr.message : String(transErr),
+            } satisfies HostLockEscalationDiagnostics;
+          }
+        }
       }
-    } else if (lock.state === 'unknown-outcome') {
-      try {
-        await lock.transitionState('reconciliation-required', { error: String(err) });
-      } catch (_transErr) {
-        // preserve original error
-      }
+    } else if (previousState === 'reconciliation-required') {
+      retainLockOnError = true;
     }
     throw err;
   } finally {
     if (
+      !retainLockOnError &&
       lock.state !== 'dispatched' &&
       lock.state !== 'unknown-outcome' &&
       lock.state !== 'reconciliation-required'

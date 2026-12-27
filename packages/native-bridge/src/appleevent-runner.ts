@@ -615,6 +615,9 @@ function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunne
         throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before dispatch.');
       }
 
+      let dispatched = false;
+      let unknownOutcomeEmitted = false;
+
       try {
         const durableLock = options.durableLock;
         const recoveryBinding = options.recoveryBinding;
@@ -740,7 +743,6 @@ function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunne
         }
 
         let child: ChildProcess | undefined;
-        let dispatched = false;
         let stdoutBytes = Buffer.alloc(0);
         let stderrBytes = Buffer.alloc(0);
         let outputLimitError: RunnerSandboxError | undefined;
@@ -882,15 +884,45 @@ function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunne
 
           await chmod(resultPath, 0o600).catch(() => undefined);
           await chmod(heartbeatPath, 0o600).catch(() => undefined);
-          const resultStat = await verifyAndHashRegularFile(resultPath);
+          let resultStat: FileDigestAndStat;
+          try {
+            resultStat = await verifyAndHashRegularFile(resultPath);
+          } catch (error) {
+            throw new RunnerSandboxError(
+              'RUNNER_PROCESS_FAILED',
+              `Failed to verify IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              {
+                resultPath,
+                ...(error instanceof RunnerSandboxError ? { causeCode: error.code } : {}),
+              },
+            );
+          }
           if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
             throw new RunnerSandboxError(
               'RUNNER_OUTPUT_LIMIT_EXCEEDED',
               `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
             );
           }
-          const resultJson = await readFile(resultPath, 'utf8');
-          const parsedResult = JSON.parse(resultJson) as Record<string, any>;
+          let resultJson: string;
+          try {
+            resultJson = await readFile(resultPath, 'utf8');
+          } catch (error) {
+            throw new RunnerSandboxError(
+              'RUNNER_PROCESS_FAILED',
+              `Failed to read IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              { resultPath },
+            );
+          }
+          let parsedResult: Record<string, any>;
+          try {
+            parsedResult = JSON.parse(resultJson) as Record<string, any>;
+          } catch (error) {
+            throw new RunnerSandboxError(
+              'RUNNER_PROCESS_FAILED',
+              `Malformed JSON in IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
+              { resultPath },
+            );
+          }
           if (!parsedResult || typeof parsedResult !== 'object' || Array.isArray(parsedResult)) {
             throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'IPC result file did not contain a JSON object.');
           }
@@ -959,6 +991,7 @@ function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunne
                 terminationAcknowledged: observedExit !== undefined,
               }).catch(() => undefined);
             }
+            unknownOutcomeEmitted = true;
             try {
               await emit('unknown-outcome', {
                 pid: child?.pid,
@@ -973,9 +1006,13 @@ function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunne
           throw error;
         }
       } catch (outerError) {
-        if (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
+        if (
+          !dispatched &&
+          !unknownOutcomeEmitted &&
+          (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
             outerError.code === 'RUNNER_INVALID_PATH' || outerError.code === 'RUNNER_INVALID_BINARY' ||
-            outerError.code === 'RUNNER_INVALID_TIMEOUT') {
+            outerError.code === 'RUNNER_INVALID_TIMEOUT')
+        ) {
           await emit('refused', {
             reason: outerError instanceof Error ? outerError.message : String(outerError),
           }).catch(() => undefined);
@@ -1128,7 +1165,17 @@ export async function executeGoalATask02NativeExperiment(
         params: { operation: 'preflight-host' },
         timeoutMs: 10_000,
       });
+  const releasePreflightRefusalLock = async (): Promise<void> => {
+    if (lock.state === 'response-received' || lock.state === 'reserved') {
+      try {
+        await lock.release('pre-dispatch-refused');
+      } catch {
+        // Preserve primary pre-dispatch refusal error; fail closed if lock release fails.
+      }
+    }
+  };
   if (!preflightDispatch.parsedResult.ok) {
+    await releasePreflightRefusalLock();
     throw new Error(`Host preflight failed: ${String(preflightDispatch.parsedResult.error ?? 'unknown')}`);
   }
   const hostInfo = preflightDispatch.parsedResult.host as {
@@ -1138,9 +1185,11 @@ export async function executeGoalATask02NativeExperiment(
     documentCount: number;
   };
   if (validateModalObservation(preflightDispatch.parsedResult).state !== 'clear') {
+    await releasePreflightRefusalLock();
     throw new Error('Refusing experiment: a fresh explicit clear InDesign modal state observation is required.');
   }
   if (hostInfo.documentCount !== 0) {
+    await releasePreflightRefusalLock();
     throw new Error(
       `Refusing experiment: Adobe InDesign has ${hostInfo.documentCount} open document(s); zero open documents required to protect user work.`,
     );
