@@ -9,7 +9,7 @@ import {
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import {
-  inspectIdmlBuffer,
+  inspectIdmlArchiveSession,
   resolveCanonicalIdmlStyleId,
 } from '../../packages/idml-core/src/index.ts';
 import {
@@ -31,7 +31,6 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
-import JSZip from 'jszip';
 
 export { CompositionRefusalError };
 
@@ -241,7 +240,8 @@ export async function composeOverflowSafeV1(input: {
   assertCompiledBlocksMatchProjection(compiled, projection);
   const blocks = projection.flowBlocks;
 
-  const report = await inspectIdmlBuffer(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
+  const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
+  const report = sourceSession.report;
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
   const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
@@ -327,15 +327,16 @@ export async function composeOverflowSafeV1(input: {
       };
     },
   });
-  const outputReport = await inspectIdmlBuffer(composed.buffer, { fileId: 'composition-output', fileName: 'composition-output.idml' });
+  const outputSession = await inspectIdmlArchiveSession(composed.buffer, { fileId: 'composition-output', fileName: 'composition-output.idml' });
+  const outputReport = outputSession.report;
   const outStory = outputReport.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const outputFlow = analyzeStoryFlows(outputReport).find((entry) => entry.storyId === item.targetStoryId);
   if (outStory.length !== 1 || !outputFlow || outputFlow.status !== 'verified-structural-chain' ||
       outputFlow.orderedFrameIds.length !== layout.totalFramesUsed || outputFlow.pageIds.length !== layout.totalPagesUsed) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
-  const [sourceZip, outputZip] = await Promise.all([JSZip.loadAsync(sourceIdmlBytes), JSZip.loadAsync(composed.buffer)]);
-  const outputStoryXml = await outputZip.file(outStory[0]!.filePath)?.async('string');
+  const outputStoryEntry = outputSession.entries.get(outStory[0]!.filePath);
+  const outputStoryXml = outputStoryEntry?.buffer.toString('utf8');
   if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
   const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
   const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
@@ -369,15 +370,13 @@ export async function composeOverflowSafeV1(input: {
     sourceIdmlBytes,
     composed.buffer,
     [{ storyId: item.targetStoryId, paragraphs: canonicalCompiledParagraphs }],
-    { allowLayoutSpreadChanges: true },
+    { allowLayoutSpreadChanges: true, sourceSession, outputSession },
   );
   let unchangedEntryCount = 0;
-  for (const [entryPath, sourceFile] of Object.entries(sourceZip.files)) {
-    if (sourceFile.dir) continue;
-    const outputFile = outputZip.file(entryPath);
-    if (!outputFile) throw new CompositionRefusalError(`OVERFLOW_OUTPUT_SOURCE_ENTRY_MISSING:${entryPath}`);
-    const [sourceBytes, outputBytes] = await Promise.all([sourceFile.async('nodebuffer'), outputFile.async('nodebuffer')]);
-    if (sourceBytes.equals(outputBytes)) unchangedEntryCount += 1;
+  for (const [entryPath, sourceEntry] of sourceSession.entries.entries()) {
+    const outputEntry = outputSession.entries.get(entryPath);
+    if (!outputEntry) throw new CompositionRefusalError(`OVERFLOW_OUTPUT_SOURCE_ENTRY_MISSING:${entryPath}`);
+    if (sourceEntry.buffer.equals(outputEntry.buffer)) unchangedEntryCount += 1;
   }
   const overflowLayoutSha256 = sha256(JSON.stringify(layout));
   const paragraphCount = paragraphs.length;
