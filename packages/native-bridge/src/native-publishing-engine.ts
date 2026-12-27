@@ -67,6 +67,14 @@ export {
   type SyntheticPilotClaimHooks,
   type SyntheticPilotErrorCode,
 } from './native-publishing-synthetic-pilot.ts';
+export type {
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+export {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+} from './placement-guard-builder.ts';
 
 // Direct callers have no authority to dispatch a native operation.
 export async function executeNativePublishingPipeline(
@@ -152,6 +160,7 @@ async function executeNativePublishingPipelineInternal(
     templateStatBefore,
     composedIdmlStatBefore,
     composedPreDispatch,
+    placementGuards,
     approvedSet,
     plannedWorkingInddPath,
     plannedWorkingIdmlPath,
@@ -269,6 +278,7 @@ async function executeNativePublishingPipelineInternal(
             workingInddPath: workingInddPath!,
             effectiveStoryId,
             effectiveContext,
+            placementGuards,
             hostInfo,
             approvedPdfExportPreset,
             verifyReopen,

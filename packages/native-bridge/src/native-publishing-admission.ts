@@ -18,6 +18,7 @@ import type {
   ReservationState,
 } from './durable-host-lock.ts';
 import type { PdfFileInspector } from './pdf-proof-service.ts';
+import type { PlacementGuardFields } from './placement-guard-builder.ts';
 import type { DurableRecoveryStore } from './recovery-engine.ts';
 
 export interface AdmissionClaimBinding {
@@ -274,7 +275,7 @@ export interface NativePublishingEngineOptions {
   readonly popplerSearchDirs?: readonly string[];
 }
 
-export interface NativePublishingRequest {
+export interface NativePublishingRequest extends PlacementGuardFields {
   readonly jobId: string;
   readonly docxPath: string;
   readonly targetStoryId: string;
@@ -285,6 +286,8 @@ export interface NativePublishingRequest {
   readonly templateInddPath?: string;
   readonly composedIdmlPath?: string;
   readonly overflowLayout?: OverflowLayoutResult;
+  readonly expectedOverflowPlanRevision?: number;
+  readonly expectedOverflowFrameAssignmentsHash?: string;
   readonly expectedStyleMetrics?: Readonly<Record<string, ExpectedStyleMetric>>;
   readonly expectedFontFamilies?: readonly string[];
   readonly approvedOperationId?: string;

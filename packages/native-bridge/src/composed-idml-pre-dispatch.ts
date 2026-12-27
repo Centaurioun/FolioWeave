@@ -26,6 +26,7 @@ import {
 import type { FileDigestAndStat } from './appleevent-runner.ts';
 import type { ExpectedStyleMetric } from './composed-idml-verification.ts';
 import type { NativePublishingRequest } from './native-publishing-admission.ts';
+import type { ExhaustivePlacementGuardFields } from './placement-guard-builder.ts';
 import { DocxPlacementError } from './story-placement-service.ts';
 
 export interface ComposedIdmlPreDispatchResult {
@@ -110,7 +111,8 @@ function validateComposedIdmlOverflowLayout(input: {
   readonly ledgerParagraphBlocks: DocxContentLedger['blocks'];
   readonly composedReport: IdmlInspectionReport;
   readonly targetStoryId: string;
-  readonly currentPlanVersion: number;
+  readonly expectedPlanRevision: number;
+  readonly expectedFrameAssignmentsHash?: string;
   readonly orderedFrameIds: readonly string[];
 }): void {
   const {
@@ -118,7 +120,8 @@ function validateComposedIdmlOverflowLayout(input: {
     ledgerParagraphBlocks,
     composedReport,
     targetStoryId,
-    currentPlanVersion,
+    expectedPlanRevision,
+    expectedFrameAssignmentsHash,
     orderedFrameIds,
   } = input;
 
@@ -132,7 +135,10 @@ function validateComposedIdmlOverflowLayout(input: {
   const validated = validateOverflowLayoutBinding(overflowLayout, {
     expectedStoryId: targetStoryId,
     expectedSourceTextHash,
-    expectedPlanRevision: currentPlanVersion,
+    expectedPlanRevision,
+    ...(expectedFrameAssignmentsHash !== undefined
+      ? { expectedFrameAssignmentsHash }
+      : {}),
   });
   const assignments = validated.layout.frameAssignments;
   if (
@@ -285,6 +291,7 @@ function resolveAndValidateExpectedStyleMetrics(input: {
 
 export async function runComposedIdmlPreDispatchGate(input: {
   readonly request: NativePublishingRequest;
+  readonly guards: ExhaustivePlacementGuardFields;
   readonly docxBuffer: Buffer;
   readonly docxStat: FileDigestAndStat;
   readonly composedIdmlBuffer: Buffer;
@@ -292,19 +299,20 @@ export async function runComposedIdmlPreDispatchGate(input: {
   readonly fingerprint: string;
   readonly effectiveContext: SemanticDocumentContext;
 }): Promise<ComposedIdmlPreDispatchResult> {
-  const { request, docxBuffer, docxStat, composedIdmlBuffer, composedIdmlStat, fingerprint, effectiveContext } = input;
+  const { request, guards, docxBuffer, docxStat, composedIdmlBuffer, composedIdmlStat, fingerprint, effectiveContext } = input;
 
-  if (request.expectedVersion !== request.currentPlanVersion) {
+  if (guards.expectedVersion !== guards.currentPlanVersion) {
     throw new DocxPlacementError(
       'SURUM_CAKISMASI',
-      `Plan version conflict (expected: v${request.expectedVersion}, current: v${request.currentPlanVersion})`,
+      `Plan version conflict (expected: v${guards.expectedVersion}, current: v${guards.currentPlanVersion})`,
     );
   }
 
+  const effectiveFingerprint = guards.expectedDocumentFingerprint ?? fingerprint;
   const op: EditOperation = {
     schemaVersion: SCHEMA_VERSION,
     operationId: request.approvedOperationId ?? request.approval!.operationId,
-    documentFingerprint: fingerprint,
+    documentFingerprint: effectiveFingerprint,
     operation: 'replace_story_content',
     target: { storyId: request.targetStoryId },
     bindingState: 'confirmed',
@@ -350,13 +358,14 @@ export async function runComposedIdmlPreDispatchGate(input: {
     );
   }
 
-  if (request.overflowLayout !== undefined) {
+  if (guards.overflowLayout !== undefined) {
     validateComposedIdmlOverflowLayout({
-      overflowLayout: request.overflowLayout,
+      overflowLayout: guards.overflowLayout,
       ledgerParagraphBlocks,
       composedReport,
       targetStoryId: request.targetStoryId,
-      currentPlanVersion: request.currentPlanVersion,
+      expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.currentPlanVersion,
+      expectedFrameAssignmentsHash: guards.expectedOverflowFrameAssignmentsHash,
       orderedFrameIds: targetFlow.orderedFrameIds,
     });
   }

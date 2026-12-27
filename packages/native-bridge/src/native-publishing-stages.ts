@@ -57,10 +57,16 @@ import {
   PdfProofExportError,
   type NativePdfProofReceipt,
 } from './pdf-proof-service.ts';
+import {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+  type ExhaustivePlacementGuardFields,
+} from './placement-guard-builder.ts';
 import { assertHostIdleAndClean } from './preflight.ts';
 import { DurableRecoveryStore } from './recovery-engine.ts';
 import {
   placeDocxIntoNativeStory,
+  validateDirectDocxOverflowPreDispatch,
   type NativeDocxPlacementReceipt,
 } from './story-placement-service.ts';
 
@@ -86,6 +92,7 @@ export interface PreparedNativePublishingInvocation {
   readonly templateStatBefore: FileDigestAndStat | null;
   readonly composedIdmlStatBefore: FileDigestAndStat | null;
   readonly composedPreDispatch: ComposedIdmlPreDispatchResult | null;
+  readonly placementGuards: ExhaustivePlacementGuardFields;
   readonly approvedSet: ReadonlySet<string>;
   readonly plannedWorkingInddPath: string;
   readonly plannedWorkingIdmlPath: string;
@@ -205,6 +212,8 @@ export async function prepareNativePublishingInvocation(params: {
   // verification at pipeline entry above.
   approvedSet.add(approval.operationId);
 
+  const placementGuards = buildPlacementGuardFields(request);
+
   let composedPreDispatch: ComposedIdmlPreDispatchResult | null = null;
   if (composedIdmlStatBefore) {
     const composedIdmlBuffer = await readFile(composedIdmlStatBefore.canonicalPath);
@@ -214,12 +223,20 @@ export async function prepareNativePublishingInvocation(params: {
     }
     composedPreDispatch = await runComposedIdmlPreDispatchGate({
       request,
+      guards: placementGuards,
       docxBuffer,
       docxStat,
       composedIdmlBuffer,
       composedIdmlStat: composedIdmlStatBefore,
       fingerprint,
       effectiveContext: { ...request.semanticContext, approvedOperationIds: approvedSet },
+    });
+  } else if (placementGuards.overflowLayout !== undefined) {
+    await validateDirectDocxOverflowPreDispatch({
+      docxBuffer,
+      docxSha256: docxStat.sha256,
+      targetStoryId: request.targetStoryId,
+      guards: placementGuards,
     });
   }
 
@@ -299,6 +316,7 @@ export async function prepareNativePublishingInvocation(params: {
     templateStatBefore,
     composedIdmlStatBefore,
     composedPreDispatch,
+    placementGuards,
     approvedSet,
     plannedWorkingInddPath,
     plannedWorkingIdmlPath,
@@ -873,6 +891,7 @@ export async function runDocxPlacementPublishingStage(params: {
   readonly workingInddPath: string;
   readonly effectiveStoryId: string;
   readonly effectiveContext: SemanticDocumentContext;
+  readonly placementGuards: ExhaustivePlacementGuardFields;
   readonly hostInfo: HostPreflightSummary;
   readonly approvedPdfExportPreset: string;
   readonly verifyReopen: boolean;
@@ -892,6 +911,7 @@ export async function runDocxPlacementPublishingStage(params: {
     workingInddPath,
     effectiveStoryId,
     effectiveContext,
+    placementGuards,
     hostInfo,
     approvedPdfExportPreset,
     verifyReopen,
@@ -902,23 +922,25 @@ export async function runDocxPlacementPublishingStage(params: {
 
   // Step C: Roadmap Task #06 — Native DOCX placement into authorized Story
   const startPlacement = performance.now();
-  state.placementReceipt = await placeDocxIntoNativeStory({
-    runDir,
-    docxBuffer,
-    docxSha256: docxStat.sha256,
-    targetDocument: {
-      nativeDocumentId: nativeDocId,
-      filePath: workingInddPath,
-    },
-    targetStoryId: effectiveStoryId,
-    semanticContext: effectiveContext,
-    expectedVersion: request.expectedVersion,
-    currentPlanVersion: request.currentPlanVersion,
-    expectedDocumentFingerprint: request.expectedDocumentFingerprint,
-    operationId: request.approvedOperationId,
-    runner,
-    timeoutMs: request.options?.timeoutMs,
-  });
+  state.placementReceipt = await placeDocxIntoNativeStory(
+    buildDirectDocxPlacementRequest(
+      {
+        runDir,
+        docxBuffer,
+        docxSha256: docxStat.sha256,
+        targetDocument: {
+          nativeDocumentId: nativeDocId,
+          filePath: workingInddPath,
+        },
+        targetStoryId: effectiveStoryId,
+        semanticContext: effectiveContext,
+        operationId: request.approvedOperationId,
+        runner,
+        timeoutMs: request.options?.timeoutMs,
+      },
+      placementGuards,
+    ),
+  );
   state.placementMs = Math.round((performance.now() - startPlacement) * 100) / 100;
 
   await lock.heartbeat({ step: 'saving-derivative-indd' });
