@@ -1473,6 +1473,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   app.get('/api/artifacts/:artifactId/download', async (req, res) => {
+    if (!isSupportedDownloadRequest(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     try {
       const metadata = await artifactStore.get(req.params.artifactId);
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });
@@ -1728,6 +1731,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   // 13. GET /api/issue-plans/:id/export
   app.get('/api/issue-plans/:id/export', (req, res) => {
+    if (!isSupportedDownloadRequest(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) {
       return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });

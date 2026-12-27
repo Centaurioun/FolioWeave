@@ -205,7 +205,9 @@ test('clears saved optional numeric section constraints without losing other sec
   expect((await clearSave).status()).toBe(200);
   const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, {
+    headers: { ...apiHeaders, 'Sec-Fetch-Site': 'same-origin' },
+  });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
