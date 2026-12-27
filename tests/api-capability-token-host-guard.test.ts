@@ -3,14 +3,17 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders, type Se
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import test from 'node:test';
 import { attachSpaFrontend, createAppServer } from '../server.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { activateSyntheticPilot, PILOT_ACTIVATION_CONFIRMATION } from '../tools/native-inspector/activate-synthetic-pilot.ts';
+import { prepareSyntheticPilot } from '../tools/native-inspector/prepare-synthetic-pilot.ts';
+import { postCoordinatorRequest } from '../tools/native-inspector/execution-coordinator-client.ts';
 
 interface RawResponse {
   status: number;
@@ -97,9 +100,9 @@ async function startFixture(t: test.TestContext, options: {
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fw-api-cap-token-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
-  await repository.ensureInitialized();
   const dataRoot = path.join(root, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
   const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
   const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   await Promise.all([artifacts.load(), jobs.load()]);
@@ -139,8 +142,65 @@ async function startFixture(t: test.TestContext, options: {
 
   const token = app.locals.localApiToken as string;
   assert.ok(typeof token === 'string' && token.length >= 32);
-  return { root, repository, artifacts, jobs, app, server, port, host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, token };
+  return { root, repository, artifacts, jobs, app, server, port, host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, token, dataRoot };
 }
+
+test('synthetic pilot preparation and activation read the active token and complete through real guarded middleware', async (t) => {
+  const f = await startFixture(t, { port: 3000, pairingSecret: 'capability-token-test-pairing-secret-0123456789' });
+  await writeFile(path.join(f.dataRoot, 'local-api-token'), `${f.token}\n`, { mode: 0o600, flag: 'wx' });
+  const outputDir = path.join(f.root, '.local', 'artifacts', 'g1-live-pilot', 'run-one');
+
+  const result = await prepareSyntheticPilot({
+    baseUrl: 'http://127.0.0.1:3000',
+    pairingSecret: 'capability-token-test-pairing-secret-0123456789',
+    outputDir,
+    workspaceRoot: f.root,
+    dataRoot: f.dataRoot,
+  });
+
+  assert.equal(result.classification, 'synthetic-structural-idml-not-native-validated');
+  assert.match(result.readinessJobId, /^[A-Za-z0-9._:-]+$/);
+  const manifest = JSON.parse(await readFile(result.manifestPath, 'utf8')) as Record<string, any>;
+  assert.equal(manifest.readinessJobId, result.readinessJobId);
+  assert.equal(manifest.worker?.hostContacted, false);
+  const ticketPath = path.join(f.root, '.local', 'artifacts', 'g1-live-pilot', 'run-one', 'ticket.json');
+  const activation = await activateSyntheticPilot({
+    baseUrl: 'http://127.0.0.1:3000',
+    evidencePath: result.manifestPath,
+    ticketPath,
+    expectedHostVersion: '21.6.0.57',
+    expectedUxpVersion: '8.0.0',
+    confirmation: PILOT_ACTIVATION_CONFIRMATION,
+    pairingSecret: 'capability-token-test-pairing-secret-0123456789',
+    workspaceRoot: f.root,
+    dataRoot: f.dataRoot,
+  });
+  assert.equal(activation.jobId, result.readinessJobId);
+  assert.equal(activation.classification, 'owner-issued-one-use-channel-ticket');
+  assert.equal(JSON.stringify(activation).includes(f.token), false);
+  assert.equal(JSON.stringify(result).includes(f.token), false);
+  assert.equal(JSON.stringify(manifest).includes(f.token), false);
+});
+
+test('coordinator transport reads the active token and passes the real guarded authenticated route', async (t) => {
+  const secret = 'coordinator-token-test-pairing-secret-0123456789';
+  const f = await startFixture(t, { pairingSecret: secret });
+  await writeFile(path.join(f.dataRoot, 'local-api-token'), `${f.token}\n`, { mode: 0o600, flag: 'wx' });
+  const pairing = await fetch(`${f.origin}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: { Origin: f.origin, 'Content-Type': 'application/json', [LOCAL_API_TOKEN_HEADER]: f.token },
+    body: JSON.stringify({ pairingSecret: secret }),
+  });
+  assert.equal(pairing.status, 200);
+  const cookie = pairing.headers.get('set-cookie')?.split(';', 1)[0];
+  assert.ok(cookie?.startsWith('folio_local_session='));
+
+  await assert.rejects(
+    () => postCoordinatorRequest(f.origin, 'status', cookie!, { runId: 'synthetic-run' }, f.dataRoot),
+    /HTTP 503/,
+    'a 503 from the unprovisioned authority handler proves token and paired-session checks passed',
+  );
+});
 
 test('per-boot capability token is required on GET and POST API routes including AI consent and suggestion', async (t) => {
   const f = await startFixture(t);
@@ -149,6 +209,8 @@ test('per-boot capability token is required on GET and POST API routes including
   const articleId = ingested.article!.articleId;
 
   const wrongToken = 'wrong-token-value-that-has-plenty-of-length-123456';
+  const staleToken = 'b'.repeat(64);
+  assert.notEqual(staleToken, f.token);
   const cases: Array<{ method: string; path: string; body?: string }> = [
     { method: 'GET', path: '/api/projects' },
     { method: 'POST', path: '/api/projects', body: JSON.stringify({ name: 'No Token', publicationTitle: 'Pub' }) },
@@ -173,6 +235,13 @@ test('per-boot capability token is required on GET and POST API routes including
     });
     assert.equal(wrong.status, 403, `${item.method} ${item.path} with wrong token must be 403`);
     assert.equal(JSON.parse(wrong.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+    const stale = await sendRawHttp(f.port, {
+      ...item,
+      headers: { ...baseHeaders, [LOCAL_API_TOKEN_HEADER]: staleToken },
+    });
+    assert.equal(stale.status, 403, `${item.method} ${item.path} with a stale-shaped token must be 403`);
+    assert.equal(JSON.parse(stale.body).error, 'LOCAL_API_TOKEN_REQUIRED');
   }
 
   // Positive verification with valid token
@@ -196,6 +265,83 @@ test('per-boot capability token is required on GET and POST API routes including
     body: JSON.stringify({ projectId: project.projectId, articleId, disclosureVersion: 'gemini-minimized-v1', confirmed: true }),
   });
   assert.equal(consent.status, 201, consent.body);
+});
+
+test('API capability guard matches Express case-insensitive routes before dispatch', async (t) => {
+  const f = await startFixture(t);
+  const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects', '/API/PROJECTS/', '/API/projects?view=synthetic'];
+  const apiRoot = await sendRawHttp(f.port, {
+    method: 'GET', path: '/API', headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(apiRoot.status, 403, 'case-insensitive bare API root must remain guarded');
+  assert.equal(JSON.parse(apiRoot.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  for (const routePath of routeCases) {
+    const missing = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(missing.status, 403, `${routePath} without token must be rejected before route dispatch`);
+    assert.equal(JSON.parse(missing.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+    const authorized = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin', [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(authorized.status, 200, `${routePath} with token must retain Express route behavior`);
+
+    const wrongHost = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: 'attacker.example:3000', Origin: f.origin, [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(wrongHost.status, 403, `${routePath} must retain Host validation`);
+
+    const crossOrigin = await sendRawHttp(f.port, {
+      method: 'GET', path: routePath,
+      headers: { Host: f.host, Origin: 'https://attacker.example', [LOCAL_API_TOKEN_HEADER]: f.token },
+    });
+    assert.equal(crossOrigin.status, 403, `${routePath} must retain Origin validation`);
+  }
+
+  const projectCount = f.repository.listProjects().length;
+  for (const routePath of routeCases) {
+    const denied = await sendRawHttp(f.port, {
+      method: 'POST', path: routePath,
+      headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Synthetic unauthorized route test', publicationTitle: 'Synthetic' }),
+    });
+    assert.equal(denied.status, 403, `${routePath} mutation without token must be denied`);
+  }
+  assert.equal(f.repository.listProjects().length, projectCount, 'denied route variants must not create a project');
+
+  const callback = await sendRawHttp(f.port, {
+    method: 'POST', path: '/API/native-channel/report',
+    headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(callback.status, 409, 'case-insensitive bearer callback route must reach its own credential gate');
+  assert.equal(JSON.parse(callback.body).error, 'NATIVE_CHANNEL_REPORT_REFUSED');
+
+  const discoveryPreflight = await sendRawHttp(f.port, {
+    method: 'OPTIONS', path: '/API/NATIVE-DISCOVERY/REPORT',
+    headers: { Host: f.host, Origin: f.origin },
+  });
+  assert.equal(discoveryPreflight.status, 405, 'the exact case-insensitive discovery OPTIONS exception must reach its own refusal handler');
+  assert.equal(JSON.parse(discoveryPreflight.body).error, 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED');
+
+  const nonExceptionMethod = await sendRawHttp(f.port, {
+    method: 'GET', path: '/API/native-channel/report',
+    headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(nonExceptionMethod.status, 403, 'methods outside the bearer callback exception still require the API token');
+  assert.equal(JSON.parse(nonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  const discoveryNonExceptionMethod = await sendRawHttp(f.port, {
+    method: 'GET', path: '/API/NATIVE-DISCOVERY/REPORT',
+    headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(discoveryNonExceptionMethod.status, 403, 'discovery methods outside POST/OPTIONS still require the API token');
+  assert.equal(JSON.parse(discoveryNonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
 });
 
 test('host, cross-site Referer, cross-site Origin, and duplicate headers are rejected with 403 even with a valid token', async (t) => {
@@ -511,4 +657,20 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
   assert.equal(cookieInlineRes.status, 200);
   assert.equal(cookieInlineRes.headers['x-content-type-options'], 'nosniff');
   assert.equal(cookieInlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
+
+  const mixedCaseDownloadPath = `/API/FILES/${encodeURIComponent(ingested.file.fileId)}/DOWNLOAD?inline=1`;
+  const mixedCaseWithoutCookie = await sendRawHttp(f.port, {
+    method: 'GET', path: mixedCaseDownloadPath,
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin' },
+  });
+  assert.equal(mixedCaseWithoutCookie.status, 403, 'mixed-case download route must still require its download capability');
+  const mixedCaseWithCookie = await sendRawHttp(f.port, {
+    method: 'GET', path: mixedCaseDownloadPath,
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
+  });
+  assert.equal(mixedCaseWithCookie.status, 200, 'mixed-case route must preserve the existing browser-download cookie contract');
+  assert.equal(mixedCaseWithCookie.headers['content-type'], 'application/pdf');
+  assert.equal(mixedCaseWithCookie.headers['x-content-type-options'], 'nosniff');
+  assert.equal(mixedCaseWithCookie.headers['content-security-policy'], "default-src 'none'; sandbox");
+  assert.match(mixedCaseWithCookie.body, /^%PDF-/);
 });
