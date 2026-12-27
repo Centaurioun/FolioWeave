@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
-import { XMLParser, XMLBuilder } from 'fast-xml-parser';
+import { XMLBuilder } from 'fast-xml-parser';
 import {
-  assertXmlSafeNoEntities,
   loadAndValidateZipArchive,
+  scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
-import { buildDocxContentLedger, DocxContentLedger } from '../content-ledger.ts';
+import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
+import { parseSafeDocxXml } from '../safe-xml-parser.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -83,42 +84,34 @@ export async function compileDocxFidelity(
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
 
-  for (const [name, entry] of entries) {
-    if (name.endsWith('.xml') || name.endsWith('.rels')) {
-      assertXmlSafeNoEntities(entry.buffer.toString('utf8'), name);
-    }
-  }
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
 
-  // 2. Build base content ledger (PR #20 + PR #39)
-  const ledger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
-    articleId: options.articleId,
-    sourceFileId: options.sourceFileId,
-    fileName: options.fileName,
-    maxCompressedBytes: options.maxCompressedBytes,
-    maxUncompressedBytes: options.maxUncompressedBytes,
-    maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes,
-    maxEntries: options.maxEntries,
-    maxCompressionRatio: options.maxCompressionRatio,
-  });
-
-  // 3. Parse XML AST to extract table XML nodes in exact body child order
-  const docXml = entries.get('word/document.xml')!.buffer.toString('utf8');
-  const xmlParser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    preserveOrder: true,
-    processEntities: false,
-    trimValues: false,
-    parseTagValue: false,
-  });
+  // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
+  const docXml = decodedXmlEntries.get('word/document.xml')!;
+  const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml');
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder: true,
-    processEntities: false,
+    processEntities: true,
   });
 
-  const parsedDoc = xmlParser.parse(docXml) as XmlNode[];
+  // 3. Build base content ledger (PR #20 + PR #39) from pre-validated entries and AST
+  const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
+    {
+      entries,
+      sourceBytesSha256: initialHash,
+      byteLength: docxBuffer.length,
+      parsedDocumentXml: parsedDoc,
+    },
+    {
+      articleId: options.articleId,
+      sourceFileId: options.sourceFileId,
+      fileName: options.fileName,
+    },
+  );
+
+  // Extract table XML nodes in exact body child order from the same parsed AST
   let bodyNode: XmlNode | undefined;
   for (const root of parsedDoc) {
     for (const child of children(root)) {

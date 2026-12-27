@@ -12,6 +12,8 @@ import {
   type NativeJobLifecycleHooks,
   type NativePublishingEngineReceipt,
   type NativePublishingApproval,
+  type VerifyNativePublishingApproval,
+  verifyNativePublishingApprovalWithKey,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { OverflowLayoutResult } from '../../packages/story-flow/src/index.ts';
 import { ApprovalClaimJournal } from '../../src/server/approval-claim-journal.ts';
@@ -272,7 +274,24 @@ export async function runSyntheticNativePublishingCli(
     return { runDir: '', receipt: null as any, manifestPath: '' };
   }
   const configuredApprovalKey = await loadNativeApprovalKey({ dataRoot: args.dataRoot });
-  if (configuredApprovalKey) process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = configuredApprovalKey;
+  const verifyApproval: VerifyNativePublishingApproval = (
+    candidateApproval,
+    request,
+    sourceDocxSha256,
+    templateInddSha256,
+    outputScope,
+    approvedPdfExportPreset,
+    composedIdmlSha256,
+  ) => verifyNativePublishingApprovalWithKey(
+    candidateApproval,
+    request,
+    sourceDocxSha256,
+    templateInddSha256,
+    outputScope,
+    approvedPdfExportPreset,
+    composedIdmlSha256,
+    configuredApprovalKey,
+  );
 
   // Validate approval, admission claim, source DOCX, and semantic context BEFORE creating any directory.
   const approval = options?.approval ?? (args.approvalPath
@@ -391,7 +410,7 @@ export async function runSyntheticNativePublishingCli(
         ...(options?.lockFilePath ? { lockFilePath: options.lockFilePath } : {}),
       },
     },
-  });
+  }, verifyApproval);
 
   const runDir = receipt.runDir;
   const manifestPath = path.join(runDir, 'manifest.json');

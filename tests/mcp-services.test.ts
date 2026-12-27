@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MCP_OUTPUT_LIMITS } from '../src/server/mcp/server.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function connected(repo: ProjectRepository) {
   const server = createFolioWeaveMcpServer(repo);
@@ -19,7 +20,17 @@ async function connected(repo: ProjectRepository) {
 
 async function withRepository(run: (repo: ProjectRepository) => Promise<void>) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'folioweave-mcp-test-'));
-  try { await run(new ProjectRepository(root)); } finally { rmSync(root, { recursive: true, force: true }); }
+  let repo: ProjectRepository | undefined;
+  try {
+    repo = await createLeasedTestProjectRepository(root);
+    await run(repo);
+  } finally {
+    try {
+      if (repo) await releaseLeasedTestProjectRepository(repo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 test('MCP exposes only the bounded read-only project tools', async () => withRepository(async (repo) => {
@@ -61,12 +72,12 @@ test('project and overview arrays succeed at their caps and fail closed above th
 
 test('overview file and plan arrays succeed at caps and fail closed above them', async () => withRepository(async (repo) => {
   const project = repo.createProject({ name: 'Overview', publicationTitle: 'Synthetic' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
-  const original = repo.getWorkspaceSnapshot.bind(repo);
+  const base = repo.getProjectOverview(project.projectId)!;
+  const original = repo.getProjectOverview.bind(repo);
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
   const fakePlan = base.issuePlans[0];
   const setCounts = (files: number, plans: number) => {
-    repo.getWorkspaceSnapshot = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getWorkspaceSnapshot;
+    repo.getProjectOverview = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getProjectOverview;
   };
   const { client } = await connected(repo);
   setCounts(MCP_OUTPUT_LIMITS.filesPerProject, MCP_OUTPUT_LIMITS.plansPerProject);
@@ -75,7 +86,7 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   setCounts(0, MCP_OUTPUT_LIMITS.plansPerProject + 1);
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
-  repo.getWorkspaceSnapshot = original;
+  repo.getProjectOverview = original;
 }));
 
 test('oversized and invalid repository output records fail closed', async () => withRepository(async (repo) => {
@@ -85,9 +96,9 @@ test('oversized and invalid repository output records fail closed', async () => 
   assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
-  const base = repo.getWorkspaceSnapshot(project.projectId)!;
+  const base = repo.getProjectOverview(project.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
-  repo.getWorkspaceSnapshot = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getWorkspaceSnapshot;
+  repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
   repo.listProjects = original;
 }));

@@ -5,10 +5,16 @@ import type {
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
+  ReviewedSectionTransition,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { api, type HealthResponse, type WorkspaceSnapshot } from '../lib/api.ts';
+import {
+  api,
+  type HealthResponse,
+  type IssuePlanOptimizePreviewPayload,
+  type WorkspaceSnapshot,
+} from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 
 export type NavSectionId =
@@ -482,6 +488,13 @@ function readStoredProjectId(): string {
   }
 }
 
+export function workspaceSnapshotForProject(
+  snapshot: WorkspaceSnapshot | null,
+  projectId: string
+): WorkspaceSnapshot | null {
+  return snapshot?.project.projectId === projectId ? snapshot : null;
+}
+
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
   const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
@@ -489,7 +502,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const activeSnapshot = snapshot?.project.projectId === selectedProjectId ? snapshot : null;
+  const activeSnapshot = workspaceSnapshotForProject(snapshot, selectedProjectId);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
@@ -501,6 +514,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
+  const snapshotRequestRef = useRef<AbortController | null>(null);
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
@@ -569,10 +583,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const activateProjectSession = useCallback(
     (nextProjectId: string) => {
+      snapshotRequestRef.current?.abort();
+      snapshotRequestRef.current = null;
       sessionController.activateProject(nextProjectId);
+      setSnapshot(null);
+      setAiProposals({});
+      resetProjectSelectionState();
       setSelectedProjectId(nextProjectId);
     },
-    [sessionController]
+    [resetProjectSelectionState, sessionController]
   );
 
   const selectProject = useCallback(
@@ -626,11 +645,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       if (!refresh) return false;
 
+      snapshotRequestRef.current?.abort();
+      const requestController = new AbortController();
+      snapshotRequestRef.current = requestController;
+
       if (!projectId) {
         try {
           const [healthData, projList] = await Promise.all([
-            apiClient.getHealth(),
-            apiClient.listProjects(),
+            apiClient.getHealth(requestController.signal),
+            apiClient.listProjects(requestController.signal),
           ]);
           if (!refresh.isCurrent()) return false;
           setHealth(healthData);
@@ -653,18 +676,19 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           }
           return true;
         } catch (err) {
-          if (!refresh.isCurrent()) return false;
+          if (!refresh.isCurrent() || requestController.signal.aborted) return false;
           setStatusBanner({ type: 'error', text: (err as Error).message });
           return false;
         } finally {
+          if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
           refresh.finish();
         }
       }
 
       try {
         const [healthData, projList] = await Promise.all([
-          apiClient.getHealth(),
-          apiClient.listProjects(),
+          apiClient.getHealth(requestController.signal),
+          apiClient.listProjects(requestController.signal),
         ]);
         if (!refresh.isCurrent()) return false;
         setHealth(healthData);
@@ -675,7 +699,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           activateProjectSession(projList.projects[0]?.projectId ?? '');
           return false;
         }
-        const snap = await apiClient.getProjectSnapshot(projectId);
+        const snap = await apiClient.getProjectSnapshot(projectId, requestController.signal);
         if (!refresh.isCurrent()) return false;
         setSnapshot(snap);
         setSelectedFileId((current) =>
@@ -709,13 +733,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         );
         return true;
       } catch (err) {
-        if (!refresh.isCurrent()) return false;
+        if (!refresh.isCurrent() || requestController.signal.aborted) return false;
         setStatusBanner({
           type: 'error',
           text: (err as Error).message,
         });
         return false;
       } finally {
+        if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
         refresh.finish();
       }
     },
@@ -856,6 +881,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       status: VersionedIssuePlan['status'];
       articles: IssuePlanArticleItem[];
       sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
+      reviewedTransition?: ReviewedSectionTransition;
     }
   ) => {
     const op = sessionController.beginOperation({ trackBusy: false });
@@ -865,11 +891,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setStatusBanner(null);
         await refreshWorkspace(op.session.projectId, op.session);
       }
-      return { warnings: res.warnings, plan: res.plan };
+      return { warnings: res.warnings, plan: res.plan, transitionRecord: res.transitionRecord };
     } finally {
       op.finish();
     }
   };
+
+  const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
+    apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     const op = sessionController.beginOperation({ trackBusy: false });
@@ -1008,6 +1037,138 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const loadJobHistory = async (projectId: string) =>
     (await apiClient.listRenderJobs(projectId)).jobs;
 
+  const handleExtractDesignDna = async (options?: { eraId?: string; eraLabel?: string }) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleReviewDesignDnaRule = async (
+    ruleId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Tasarım kuralı (${ruleId}) onaylandı.`
+            : `Tasarım kuralı (${ruleId}) reddedildi.`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleReviewDesignDnaArchetype = async (
+    archetypeId: string,
+    payload: {
+      decision: 'approved' | 'rejected';
+      actorId: string;
+      reason: string;
+      expectedEraId?: string;
+      expectedStateVersion: number;
+    }
+  ) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
+      if (!op.isCurrent()) return;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'success',
+        text:
+          payload.decision === 'approved'
+            ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
+            : `Mizanpaj arketipi (${archetypeId}) reddedildi.`,
+      });
+    } catch (err) {
+      if (!op.isCurrent()) return;
+      setStatusBanner({
+        type: 'error',
+        text: (err as Error).message,
+      });
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleRecordDesignDnaOverride = async (payload: {
+    articleId?: string;
+    targetDesignEraId: string;
+    selectedDesignEraId: string;
+    selectedArchetypeId: string;
+    actorId: string;
+    reason: string;
+    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+    expectedStateVersion: number;
+  }) => {
+    if (!selectedProjectId) return;
+    const op = sessionController.beginOperation({ trackBusy: true });
+    setStatusBanner(null);
+    try {
+      const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
+      if (!op.isCurrent()) return res;
+      await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return res;
+      setStatusBanner({
+        type: 'success',
+        text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
+      });
+      return res;
+    } catch (err) {
+      if (op.isCurrent()) {
+        setStatusBanner({
+          type: 'error',
+          text: (err as Error).message,
+        });
+      }
+      throw err;
+    } finally {
+      op.finish();
+    }
+  };
+
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -1047,6 +1208,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
@@ -1054,5 +1216,9 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   };
 }

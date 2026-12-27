@@ -1,7 +1,7 @@
 import type { Readable, Writable } from 'node:stream';
 import { JSONRPCMessageSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
-  READ_IPC_MAX_FRAME,
+  READ_IPC_MAX_FRAME, READ_IPC_REQUEST_MS,
   ReadIpcClientConfigSchema, type ReadIpcClientConfig, type ReadIpcFrameChannel,
 } from './read-ipc-contract.ts';
 import { createReadIpcRequestWindow, readIpcCancellationId } from './read-ipc-frames.ts';
@@ -25,6 +25,24 @@ function writeLine(output: Writable, bytes: Buffer): Promise<void> {
   });
 }
 
+// A response can retire its request timer before the downstream write drains.
+// Bound each write independently, including notifications without a request ID.
+async function boundedWrite(write: Promise<void>, signal: AbortSignal): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
+  try {
+    await Promise.race([write, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Write timed out')), READ_IPC_REQUEST_MS);
+      abort = () => reject(new Error('Bridge closed'));
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    })]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (abort) signal.removeEventListener('abort', abort);
+  }
+}
+
 // One reader per stream and one receiver per channel. A half-closed input may
 // still receive its outstanding replies before the channel is closed.
 export async function forwardReadIpcStdio(
@@ -32,6 +50,7 @@ export async function forwardReadIpcStdio(
 ): Promise<void> {
   let drained: (() => void) | undefined;
   let writesPending = 0;
+  const lifetime = new AbortController();
   let fail: ((error: Error) => void) | undefined;
   const failure = new Promise<never>((_, reject) => { fail = reject; });
   const onOutputError = (error: Error) => fail?.(error);
@@ -51,7 +70,7 @@ export async function forwardReadIpcStdio(
       if (message.id === undefined || !incoming.complete(message.id)) return;
       notifyDrained();
     }
-    await channel.send(message);
+    await boundedWrite(channel.send(message), lifetime.signal);
   };
   const readInput = async () => {
     let parts: Buffer[] = [];
@@ -90,7 +109,8 @@ export async function forwardReadIpcStdio(
       const line = Buffer.from(JSON.stringify(message) + '\n', 'utf8');
       if (line.length - 1 > READ_IPC_MAX_FRAME) throw new Error('Output frame too large');
       writesPending++;
-      try { await writeLine(output, line); }
+      try { await boundedWrite(writeLine(output, line), lifetime.signal); }
+      catch (error) { output.destroy(); throw error; }
       finally { writesPending--; }
       notifyDrained();
     }
@@ -98,6 +118,7 @@ export async function forwardReadIpcStdio(
   try {
     await Promise.race([readInput(), readChannel(), failure]);
   } finally {
+    lifetime.abort();
     outgoing.clear();
     incoming.clear();
     channel.close();

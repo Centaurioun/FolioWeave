@@ -6,7 +6,6 @@
  */
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { z } from 'zod';
@@ -16,9 +15,11 @@ import { createOsascriptAppleEventRunner } from '../../packages/native-bridge/sr
 import { loadNativeApprovalKey } from '../../src/server/native-approval-key.js';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
+import { NativeJobStore } from '../../src/server/native-job-store.js';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, preIntentBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { postCoordinatorRequest, readCoordinatorCookie, validateCoordinatorOrigin } from './execution-coordinator-client.js';
-import { reconcileCoordinatedExecution } from './reconcile-coordinated-execution.js';
+import { projectIdFromRecoveryScope, reconcileCoordinatedExecution, synchronizeVerifiedNativeJob } from './reconcile-coordinated-execution.js';
+import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.js';
 
 const bindingSchema = z.strictObject({
   generation: z.string().min(1), runId: z.string().min(1), actorId: z.string().min(1),
@@ -71,11 +72,11 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
   if (!key) throw new Error('Existing approval key is required.');
   const preIntent = args[8] === '--confirm-pre-intent-retirement' || args[8] === '--complete-pre-intent-recovery';
   const fetchBinding = async (): Promise<RecoveryBinding> => bindingSchema.parse(
-    await postCoordinatorRequest(origin!, 'recovery-binding', cookie, { runId: runId!, reservationId: reservationId! }),
+    await postCoordinatorRequest(origin!, 'recovery-binding', cookie, { runId: runId!, reservationId: reservationId! }, dataRoot),
   );
   // The authenticated route fences dispatch before returning a pre-intent binding.
   const preBinding = preIntent ? preIntentSchema.parse(await postCoordinatorRequest(
-    origin!, 'pre-intent-recovery', cookie, { runId: runId!, reservationId: reservationId! },
+    origin!, 'pre-intent-recovery', cookie, { runId: runId!, reservationId: reservationId! }, dataRoot,
   )) : undefined;
   const binding = preBinding ?? await fetchBinding();
   const receipts = createCoordinatedRecoveryReceipts({ directory: path.join(root, 'recovery-receipts'), key: Buffer.from(key, 'utf8') });
@@ -98,12 +99,30 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
     if (args[8] === '--complete-authenticated-recovery') {
       // No native runner or new evidence is created in this path. The store
       // verifies signed prepared/released receipts and the fixed lock absence.
-      return await authority.completeRecovery({ runId: binding.runId, actorId: binding.actorId, reservationId: binding.reservationId });
+      const completed = await authority.completeRecovery({ runId: binding.runId, actorId: binding.actorId, reservationId: binding.reservationId });
+      const run = authority.getRun(binding.runId, binding.actorId);
+      const admission = authority.getAdmission(binding.runId, binding.actorId, binding.admissionId);
+      const projectId = projectIdFromRecoveryScope(run.scope);
+      if (!projectId || run.scopeDigest !== binding.scopeDigest || admission.jobId !== binding.jobId ||
+          run.state !== completed.outcome || admission.state !== completed.outcome) {
+        throw new Error('COORDINATED_RECOVERY_AUTHORITY_MISMATCH');
+      }
+      try {
+        const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+        await jobStore.load();
+        await synchronizeVerifiedNativeJob(jobStore, binding, projectId, completed.outcome);
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('COORDINATED_RECOVERY_JOB_')) throw error;
+        throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: error });
+      }
+      return { ...completed, nativeJobSynchronized: true };
     }
     const operatorQuiescence = args[9] === '--quiescence-file'
       ? await readQuiescenceAttestation(args[10]!, binding) : undefined;
+    const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+    await jobStore.load();
     return await reconcileCoordinatedExecution({
-      binding, authority, receipts, operatorQuiescence, recoveryStore: new DurableRecoveryStore(root),
+      binding, authority, receipts, operatorQuiescence, recoveryStore: new DurableRecoveryStore(root), jobStore,
       runner: createOsascriptAppleEventRunner(),
       authorizeOperator: async expected => {
         const current = await fetchBinding();
@@ -114,12 +133,16 @@ export async function runCoordinatedRecovery(args: string[]): Promise<unknown> {
   } finally { authority.close(); }
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   try {
     const result = await runCoordinatedRecovery(process.argv.slice(2));
     process.stdout.write(JSON.stringify(result) + '\n');
-  } catch {
-    process.stderr.write('Coordinated recovery refused or remains uncertain. Inspect durable evidence before any further action.\n');
+  } catch (error) {
+    if (error instanceof Error && error.message === 'COORDINATED_RECOVERY_JOB_SYNC_FAILED') {
+      process.stderr.write('Verified recovery remains durable, but the native job record could not be synchronized. Repair or reopen the job store and rerun reconciliation; do not repeat native execution.\n');
+    } else {
+      process.stderr.write('Coordinated recovery refused or remains uncertain. Inspect durable evidence before any further action.\n');
+    }
     process.exitCode = 1;
   }
 }
