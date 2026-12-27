@@ -2565,11 +2565,10 @@ export const IssueCompositionRequestSchema = z.object({
   proposalDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   idempotencyKey: z.string().min(1),
 }).superRefine((request, ctx) => {
-  const isOverflowProducer = request.producer === 'overflow-safe-v1' || request.producer === 'overflow-safe-v2';
-  if (isOverflowProducer && !request.profileRef) {
+  if ((request.producer === 'overflow-safe-v1' || request.producer === 'overflow-safe-v2') && !request.profileRef) {
     ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'OVERFLOW_PROFILE_REFERENCE_REQUIRED' });
   }
-  if (!isOverflowProducer && request.profileRef) {
+  if (request.producer !== 'overflow-safe-v1' && request.producer !== 'overflow-safe-v2' && request.profileRef) {
     ctx.addIssue({ code: 'custom', path: ['profileRef'], message: 'PROFILE_REFERENCE_REQUIRES_OVERFLOW_PRODUCER' });
   }
   const unique = (values: string[], label: string) => {
@@ -2677,8 +2676,7 @@ export const IssueCompositionRecordV2Schema = z.object({
       (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId || record.classification !== 'structurally-composed')) {
     ctx.addIssue({ code: 'custom', path: ['lifecycleStatus'], message: 'Completed records require verified derivative/QC identities and structural QC.' });
   }
-  const isOverflowProducer = record.producer === 'overflow-safe-v1' || record.producer === 'overflow-safe-v2';
-  if (record.lifecycleStatus === 'completed' && isOverflowProducer && !record.producerBinding) {
+  if (record.lifecycleStatus === 'completed' && (record.producer === 'overflow-safe-v1' || record.producer === 'overflow-safe-v2') && !record.producerBinding) {
     ctx.addIssue({ code: 'custom', path: ['producerBinding'], message: 'Overflow-safe completion requires immutable producer and layout provenance.' });
   }
   if (record.producerBinding && record.producerBinding.producer !== record.producer) {

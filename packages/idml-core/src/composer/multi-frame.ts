@@ -1279,11 +1279,7 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
     characterStyleId?: string;
     characterRuns?: ComposeIdmlCharacterRun[];
   };
-  /**
-   * When true, existing (non-generated) frames omit `geometricBounds` and
-   * `itemTransform` so their source XML `ItemTransform` and `PathGeometry` are
-   * preserved verbatim while threading links are updated.
-   */
+  /** When true, existing non-generated frames preserve source XML ItemTransform and PathGeometry verbatim. */
   preserveExistingFrameGeometry?: boolean;
 }
 
@@ -1636,13 +1632,10 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
           `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs[${idx}] (${callerSpec.frameId}/${callerSpec.spreadId}/${callerSpec.pageId}) conflicts with solver assignment (${assignment.frameId}/${assignment.spreadId}/${assignment.pageId}).`
         );
       }
-      if (geomBounds && callerSpec.geometricBounds) {
-        const same = geomBounds.every((v, i) => v === callerSpec.geometricBounds![i]);
-        if (!same) {
-          throw new Error(
-            `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs[${idx}].geometricBounds [${callerSpec.geometricBounds.join(', ')}] conflicts with solver boundsPt [${geomBounds.join(', ')}].`
-          );
-        }
+      if (geomBounds && callerSpec.geometricBounds && !geomBounds.every((v, i) => v === callerSpec.geometricBounds![i])) {
+        throw new Error(
+          `OVERFLOW_BINDING_MISMATCH: Caller targetFrameSpecs[${idx}].geometricBounds [${callerSpec.geometricBounds.join(', ')}] conflicts with solver boundsPt [${geomBounds.join(', ')}].`
+        );
       }
     }
 

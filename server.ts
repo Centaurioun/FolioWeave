@@ -2011,13 +2011,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
     let nativeProducerBindingSha256: string | undefined;
     if (isOverflowSafeProducer(nativeProducer)) {
-      if (!candidate.producerBinding || !plan.compositionProfileRef ||
-          candidate.producerBinding.producer !== nativeProducer ||
-          JSON.stringify(candidate.producerBinding.profileRef) !== JSON.stringify(plan.compositionProfileRef)) {
-        throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISSING_OR_STALE');
-      }
-      const resolvedProfile = resolveOverflowSafeProfile(candidate.producerBinding.profileRef);
-      if (resolvedProfile.profileId !== nativeProducer) {
+      if (!candidate.producerBinding || !plan.compositionProfileRef || candidate.producerBinding.producer !== nativeProducer ||
+          JSON.stringify(candidate.producerBinding.profileRef) !== JSON.stringify(plan.compositionProfileRef) ||
+          resolveOverflowSafeProfile(candidate.producerBinding.profileRef).profileId !== nativeProducer) {
         throw new Error('NATIVE_PUBLISH_PRODUCER_BINDING_MISSING_OR_STALE');
       }
       nativeProducerBindingSha256 = crypto.createHash('sha256')
