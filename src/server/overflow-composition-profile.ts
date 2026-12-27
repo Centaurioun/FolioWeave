@@ -302,6 +302,21 @@ export function listOverflowSafeProfiles(): readonly OverflowSafeProfileCatalogE
   return OVERFLOW_SAFE_PROFILE_CATALOG;
 }
 
+export function buildCompositionProfilesCatalogResponse() {
+  return {
+    producer: 'overflow-safe-v1' as const,
+    nativeLayoutVerified: false as const,
+    overset: 'not-measured' as const,
+    outputClassification: 'approximate-structural-idml' as const,
+    constraints: {
+      singleArticleOnly: true as const,
+      singleActiveSourceFrameOnly: true as const,
+      paragraphOnlyDocx: true as const,
+    },
+    profiles: listOverflowSafeProfiles(),
+  };
+}
+
 export function resolveOverflowSafeProfile(reference: CompositionProfileRef): OverflowSafeProfileContent {
   const key = `${reference.profileId}@${reference.profileVersion}`;
   const record = OVERFLOW_SAFE_PROFILE_BY_KEY.get(key);

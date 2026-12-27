@@ -1,22 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Download,
   FileText,
   Layers,
-  Loader2,
   Search,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import {
-  api,
-  type CompiledManuscriptResponse,
-  type CompositionProfileCatalogItem,
-} from '../lib/api.ts';
+import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
   type CompiledManuscriptCompositionContract,
   type CompositionProfileRef,
@@ -35,18 +29,15 @@ import {
   buildProposalInputsKey,
   COMPOSER_BLOCKS_PER_PAGE,
   type ComposerArticleMappings,
-  type ComposerProducer,
   computeOtherArticleStoryIds,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
-  evaluateOverflowSafeEligibility,
   filterArticleBlocks,
   formatDirectEmphasisLabel,
   formatEditorialRoleLabel,
   getActiveEditableStories,
   getMappingForStyleGroup,
   getStyleGroupKey,
-  isSameCompositionProfileRef,
   isStyleGroupAmbiguityCoveredByEmphasisMappings,
   resolveBlockStyleMapping,
   sanitizeEmphasisStyleMappings,
@@ -54,12 +45,15 @@ import {
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
 } from './composerModel.ts';
+import { ComposerModeFieldset, ComposerPlannedArticlesFieldset } from './ComposerScopeControls.tsx';
+import { ComposerSubmissionControls } from './ComposerSubmissionControls.tsx';
+import { OverflowSafeComposerSection } from './OverflowSafeComposerSection.tsx';
+import {
+  type OverflowComposerHandoff,
+  useOverflowSafeComposerState,
+} from './useOverflowSafeComposerState.ts';
 
-export interface OverflowComposerHandoff {
-  articleId: string;
-  storyId: string;
-  nonce: number;
-}
+export type { OverflowComposerHandoff };
 
 export interface EditableIssueComposerPanelProps {
   projectId: string;
@@ -168,15 +162,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const [mode, setMode] = useState<'single' | 'issue'>('issue');
-  const [producer, setProducer] = useState<ComposerProducer>('existing-story-v1');
-  const [profileCatalog, setProfileCatalog] = useState<CompositionProfileCatalogItem[]>([]);
-  const [profileCatalogLoading, setProfileCatalogLoading] = useState(false);
-  const [profileCatalogError, setProfileCatalogError] = useState<string | null>(null);
-  const [selectedProfileId, setSelectedProfileId] = useState<string>(
-    () => plan.compositionProfileRef?.profileId ?? ''
-  );
-  const [bindingProfile, setBindingProfile] = useState(false);
-  const [bindingProfileError, setBindingProfileError] = useState<string | null>(null);
   const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
     getInitialSelectedArticleIds(articles, plan)
   );
@@ -219,63 +204,19 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   const confirmedRef = useRef(confirmed);
   confirmedRef.current = confirmed;
   const previousContextKeyRef = useRef(`${projectId}::${sourceIdmlFileId}`);
-  const lastHandledHandoffNonceRef = useRef<number>(0);
 
-  // Fetch immutable server-owned overflow presets once on mount.
-  useEffect(() => {
-    const controller = new AbortController();
-    setProfileCatalogLoading(true);
-    setProfileCatalogError(null);
-    void api
-      .listCompositionProfiles(controller.signal)
-      .then((response) => {
-        if (controller.signal.aborted) return;
-        setProfileCatalog(response.profiles);
-        setSelectedProfileId((current) => {
-          if (current && response.profiles.some((entry) => entry.profileRef.profileId === current)) {
-            return current;
-          }
-          const planProfileId = plan.compositionProfileRef?.profileId;
-          if (planProfileId && response.profiles.some((entry) => entry.profileRef.profileId === planProfileId)) {
-            return planProfileId;
-          }
-          const preferred =
-            response.profiles.find((entry) => !entry.isLegacyDefault && entry.geometry.columnGutterPt > 0) ??
-            response.profiles[0];
-          return preferred?.profileRef.profileId ?? '';
-        });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        setProfileCatalogError(
-          error instanceof Error ? error.message : 'Sunucu tipografi ön ayarları alınamadı.'
-        );
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setProfileCatalogLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [plan.compositionProfileRef?.profileId]);
-
-  // Apply StoryFlowReviewPanel handoff into single-article overflow-safe mode.
-  useEffect(() => {
-    if (!overflowHandoff || overflowHandoff.nonce === lastHandledHandoffNonceRef.current) return;
-    lastHandledHandoffNonceRef.current = overflowHandoff.nonce;
+  const handleApplyHandoffSelection = useCallback((articleId: string, storyId: string | null) => {
     setMode('single');
-    setProducer('overflow-safe-v1');
-    setBindingProfileError(null);
-    if (plannedArticleIds.has(overflowHandoff.articleId)) {
-      setSelectedArticleIds([overflowHandoff.articleId]);
-      setViewArticleId(overflowHandoff.articleId);
-      if (activeEditableStoryIds.has(overflowHandoff.storyId)) {
+    if (articleId) {
+      setSelectedArticleIds([articleId]);
+      setViewArticleId(articleId);
+      if (storyId) {
         setArticleMappings((previous) => {
-          const current = previous[overflowHandoff.articleId];
+          const current = previous[articleId];
           return {
             ...previous,
-            [overflowHandoff.articleId]: {
-              targetStoryId: overflowHandoff.storyId,
+            [articleId]: {
+              targetStoryId: storyId,
               seededFromPlan: current?.seededFromPlan ?? true,
               roleStyles: current?.roleStyles ?? {},
             },
@@ -283,7 +224,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
         });
       }
     }
-  }, [overflowHandoff, plannedArticleIds, activeEditableStoryIds]);
+  }, []);
 
   // Cleanly reset local mapping state on (projectId, sourceIdmlFileId) changes and re-seed from plan.articles.
   useEffect(() => {
@@ -599,44 +540,37 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
   );
 
   const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
-  const selectedProfileEntry = useMemo(
-    () =>
-      profileCatalog.find((entry) => entry.profileRef.profileId === selectedProfileId) ??
-      profileCatalog[0] ??
-      null,
-    [profileCatalog, selectedProfileId]
-  );
-  const selectedProfileRef = selectedProfileEntry?.profileRef ?? null;
-  const isProfileBoundToPlan = useMemo(
-    () => isSameCompositionProfileRef(plan.compositionProfileRef, selectedProfileRef),
-    [plan.compositionProfileRef, selectedProfileRef]
-  );
-  const primarySingleArticle = selectedArticles.length === 1 ? selectedArticles[0] : null;
-  const primarySingleTargetStoryId = primarySingleArticle
-    ? articleMappings[primarySingleArticle.articleId]?.targetStoryId ?? ''
-    : '';
-  const primarySingleTargetStory = primarySingleTargetStoryId
-    ? storiesById.get(primarySingleTargetStoryId) ?? null
-    : null;
-  const primarySingleCompiledEntry = primarySingleArticle
-    ? compiledReportsByKey[
-        `${projectId}:${primarySingleArticle.articleId}:${primarySingleArticle.sourceSha256}`
-      ] ?? null
-    : null;
-  const overflowEligibility = useMemo(
-    () =>
-      evaluateOverflowSafeEligibility({
-        mode,
-        selectedArticles,
-        targetStory: primarySingleTargetStory,
-        textFrames,
-        lossReport: primarySingleCompiledEntry?.lossReport ?? null,
-      }),
-    [mode, selectedArticles, primarySingleTargetStory, textFrames, primarySingleCompiledEntry]
-  );
-  const overflowProducerReady =
-    producer !== 'overflow-safe-v1' ||
-    (overflowEligibility.eligible && Boolean(selectedProfileRef) && isProfileBoundToPlan);
+  const {
+    producer,
+    setProducer,
+    profileCatalog,
+    profileCatalogLoading,
+    profileCatalogError,
+    selectedProfileEntry,
+    selectedProfileRef,
+    setSelectedProfileId,
+    isProfileBoundToPlan,
+    bindingProfile,
+    bindingProfileError,
+    setBindingProfileError,
+    overflowEligibility,
+    overflowProducerReady,
+    handleBindSelectedProfile,
+  } = useOverflowSafeComposerState({
+    projectId,
+    plan,
+    mode,
+    selectedArticles,
+    articleMappings,
+    storiesById,
+    textFrames,
+    compiledReportsByKey,
+    plannedArticleIds,
+    activeEditableStoryIds,
+    overflowHandoff,
+    onBindCompositionProfile,
+    onApplyHandoffSelection: handleApplyHandoffSelection,
+  });
   const allLossReportsLoaded =
     articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
   const allReady =
@@ -705,23 +639,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       !busy &&
       !disabled
   );
-
-  const handleBindSelectedProfile = async () => {
-    if (!onBindCompositionProfile || !selectedProfileRef || !overflowEligibility.eligible || bindingProfile) {
-      return;
-    }
-    setBindingProfile(true);
-    setBindingProfileError(null);
-    try {
-      await onBindCompositionProfile(plan.planId, plan.version, selectedProfileRef);
-    } catch (error) {
-      setBindingProfileError(
-        error instanceof Error ? error.message : 'Tipografi profili sayı planına bağlanamadı.'
-      );
-    } finally {
-      setBindingProfile(false);
-    }
-  };
 
   const updateArticleStory = (articleId: string, targetStoryId: string) => {
     const planStoryId = planByArticleId.get(articleId)?.targetStoryId ?? '';
@@ -982,329 +899,54 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             </p>
           </div>
 
-          <fieldset className="space-y-2" disabled={busy || disabled}>
-            <legend className="mb-1.5 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label
-                className={`flex cursor-pointer items-center gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  mode === 'single' ? 'border-[#9A3412] bg-white font-semibold' : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-mode"
-                  checked={mode === 'single'}
-                  onChange={() => {
-                    setMode('single');
-                    setSelectedArticleIds((ids) => ids.slice(0, 1));
-                  }}
-                  className="accent-[#9A3412]"
-                />
-                Tek makale
-              </label>
-              <label
-                className={`flex cursor-pointer items-center gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  mode === 'issue' ? 'border-[#9A3412] bg-white font-semibold' : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-mode"
-                  checked={mode === 'issue'}
-                  onChange={() => setMode('issue')}
-                  className="accent-[#9A3412]"
-                />
-                Sayı oluşturma (en az iki makale)
-              </label>
-            </div>
-          </fieldset>
+          <ComposerModeFieldset
+            mode={mode}
+            onModeChange={(nextMode) => {
+              setMode(nextMode);
+              if (nextMode === 'single') {
+                setSelectedArticleIds((ids) => ids.slice(0, 1));
+              }
+            }}
+            busy={busy}
+            disabled={disabled}
+          />
 
-          <fieldset
-            className="space-y-2.5 rounded border border-[#E7E2D8] bg-white p-3"
-            disabled={busy || disabled}
-          >
-            <legend className="px-1 text-xs font-semibold text-[#57534E]">
-              Üretici ve taşma profili
-            </legend>
-            <div className="grid grid-cols-1 gap-2">
-              <label
-                className={`flex cursor-pointer items-start gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  producer === 'existing-story-v1'
-                    ? 'border-[#9A3412] bg-[#FBF9F5] font-semibold'
-                    : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-producer"
-                  checked={producer === 'existing-story-v1'}
-                  onChange={() => {
-                    setProducer('existing-story-v1');
-                    setBindingProfileError(null);
-                  }}
-                  className="mt-0.5 accent-[#9A3412]"
-                />
-                <span>
-                  Mevcut Story akışı (<code className="font-mono-tabular">existing-story-v1</code>)
-                  <span className="mt-0.5 block font-normal text-[#57534E]">
-                    Tek veya çoklu makale; kaynak çerçeveleri değiştirmez.
-                  </span>
-                </span>
-              </label>
-              <label
-                className={`flex cursor-pointer items-start gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  producer === 'overflow-safe-v1'
-                    ? 'border-[#9A3412] bg-[#FBF9F5] font-semibold'
-                    : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-producer"
-                  checked={producer === 'overflow-safe-v1'}
-                  onChange={() => {
-                    setProducer('overflow-safe-v1');
-                    setBindingProfileError(null);
-                  }}
-                  className="mt-0.5 accent-[#9A3412]"
-                />
-                <span>
-                  Taşma korumalı çoklu çerçeve (
-                  <code className="font-mono-tabular">overflow-safe-v1</code>)
-                  <span className="mt-0.5 block font-normal text-[#57534E]">
-                    Sunucu tipografi ön ayarları ile devam sayfaları oluşturur.
-                  </span>
-                </span>
-              </label>
-            </div>
+          <OverflowSafeComposerSection
+            producer={producer}
+            onProducerChange={(nextProducer) => {
+              setProducer(nextProducer);
+              setBindingProfileError(null);
+            }}
+            profileCatalog={profileCatalog}
+            profileCatalogLoading={profileCatalogLoading}
+            profileCatalogError={profileCatalogError}
+            selectedProfileEntry={selectedProfileEntry}
+            selectedProfileRef={selectedProfileRef}
+            onSelectProfileId={(profileId) => {
+              setSelectedProfileId(profileId);
+              setBindingProfileError(null);
+            }}
+            isProfileBoundToPlan={isProfileBoundToPlan}
+            planVersion={plan.version}
+            bindingProfile={bindingProfile}
+            bindingProfileError={bindingProfileError}
+            canBindProfile={Boolean(onBindCompositionProfile)}
+            onBindSelectedProfile={() => void handleBindSelectedProfile()}
+            overflowEligibility={overflowEligibility}
+            busy={busy}
+            disabled={disabled}
+            inputClass={inputClass}
+          />
 
-            {producer === 'overflow-safe-v1' && (
-              <div
-                className="space-y-2.5 border-t border-[#E7E2D8] pt-2.5"
-                data-testid="overflow-safe-controls"
-              >
-                <div
-                  className="flex flex-wrap gap-1.5"
-                  role="list"
-                  aria-label="Taşma korumalı ön kontrol uygunluğu"
-                >
-                  {overflowEligibility.badges.map((badge) => (
-                    <span
-                      key={badge.id}
-                      role="listitem"
-                      data-eligibility-badge={badge.id}
-                      data-eligibility-status={badge.status}
-                      title={badge.detail}
-                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold ${
-                        badge.status === 'pass'
-                          ? 'border-[#86EFAC] bg-[#DCFCE7] text-[#15803D]'
-                          : badge.status === 'fail'
-                          ? 'border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B]'
-                          : 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]'
-                      }`}
-                    >
-                      {badge.status === 'pass' ? (
-                        <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      ) : (
-                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      )}
-                      {badge.label}
-                    </span>
-                  ))}
-                </div>
-
-                {!overflowEligibility.eligible && (
-                  <div
-                    role="alert"
-                    className="space-y-1.5 rounded border border-[#FCA5A5] bg-[#FEF2F2] p-2.5 text-xs text-[#991B1B]"
-                  >
-                    <p className="font-semibold">
-                      Taşma korumalı ön ayar bu seçim için devre dışı:
-                    </p>
-                    <ul className="list-disc space-y-1 pl-4">
-                      {overflowEligibility.blockingReasons.map((reason) => (
-                        <li key={reason}>{reason}</li>
-                      ))}
-                    </ul>
-                    <button
-                      type="button"
-                      onClick={() => setProducer('existing-story-v1')}
-                      className="mt-1 rounded border border-[#991B1B] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#991B1B] hover:bg-[#FEE2E2]"
-                    >
-                      existing-story-v1 üreticisine geç
-                    </button>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="composer-overflow-profile"
-                    className="block text-xs font-semibold text-[#57534E]"
-                  >
-                    Sunucu tipografi ön ayarı
-                  </label>
-                  {profileCatalogError ? (
-                    <p role="alert" className="text-xs text-[#991B1B]">
-                      Ön ayar kataloğu yüklenemedi: {profileCatalogError}
-                    </p>
-                  ) : (
-                    <select
-                      id="composer-overflow-profile"
-                      className={inputClass}
-                      value={selectedProfileEntry?.profileRef.profileId ?? ''}
-                      onChange={(event) => {
-                        setSelectedProfileId(event.target.value);
-                        setBindingProfileError(null);
-                      }}
-                      disabled={
-                        busy ||
-                        disabled ||
-                        profileCatalogLoading ||
-                        profileCatalog.length === 0 ||
-                        !overflowEligibility.eligible
-                      }
-                    >
-                      {profileCatalog.length === 0 ? (
-                        <option value="">
-                          {profileCatalogLoading
-                            ? 'Sunucu profilleri yükleniyor…'
-                            : 'Kullanılabilir sunucu profili yok'}
-                        </option>
-                      ) : (
-                        profileCatalog.map((entry) => (
-                          <option
-                            key={entry.profileRef.profileId}
-                            value={entry.profileRef.profileId}
-                          >
-                            {entry.label}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  )}
-
-                  {selectedProfileEntry && (
-                    <div className="space-y-1 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5 text-[11px] text-[#57534E]">
-                      <p className="text-[#1C1917]">{selectedProfileEntry.description}</p>
-                      <p className="font-mono-tabular">
-                        Tipografi: {selectedProfileEntry.typography.fontSizePt}pt /{' '}
-                        {selectedProfileEntry.typography.leadingPt}pt · paragraf sonrası{' '}
-                        {selectedProfileEntry.typography.paragraphSpaceAfterPt}pt · kenar{' '}
-                        {selectedProfileEntry.typography.marginsPt.top}pt
-                      </p>
-                      <p className="font-mono-tabular">
-                        Geometri: sütun boşluğu {selectedProfileEntry.geometry.columnGutterPt}pt ·
-                        en fazla {selectedProfileEntry.geometry.maxContinuationPages} devam sayfası
-                        (bütçe {selectedProfileEntry.geometry.targetPageBudget} sayfa)
-                      </p>
-                      <p className="break-all font-mono-tabular">
-                        Profil SHA-256:{' '}
-                        <code className="text-[#1C1917]">
-                          {selectedProfileEntry.profileRef.profileContentSha256.slice(0, 16)}…
-                        </code>
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                {selectedProfileRef && (
-                  <div
-                    className={`space-y-2 rounded border p-2.5 text-xs ${
-                      isProfileBoundToPlan
-                        ? 'border-[#86EFAC] bg-[#DCFCE7] text-[#15803D]'
-                        : 'border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]'
-                    }`}
-                  >
-                    {isProfileBoundToPlan ? (
-                      <p className="flex items-center gap-1.5 font-semibold">
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span>
-                          Profil sayı planına bağlı (v{plan.version} ·{' '}
-                          <code className="font-mono-tabular">
-                            {selectedProfileRef.profileId}
-                          </code>
-                          ).
-                        </span>
-                      </p>
-                    ) : (
-                      <>
-                        <p className="font-medium">
-                          Onaydan önce seçili sunucu profilini sayı planına (v{plan.version})
-                          bağlayın.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => void handleBindSelectedProfile()}
-                          disabled={
-                            !onBindCompositionProfile ||
-                            !overflowEligibility.eligible ||
-                            bindingProfile ||
-                            busy ||
-                            disabled
-                          }
-                          className="rounded bg-[#9A3412] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#7C2D12] disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {bindingProfile
-                            ? 'Plan profili bağlanıyor…'
-                            : 'Seçili profili plana bağla'}
-                        </button>
-                      </>
-                    )}
-                    {bindingProfileError && (
-                      <p role="alert" className="text-[#991B1B]">
-                        Bağlama hatası: {bindingProfileError}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                <p className="rounded border border-[#F59E0B] bg-[#FFFBEB] px-2.5 py-1.5 font-mono-tabular text-[11px] text-[#92400E]">
-                  approximate-structural-idml · nativeLayoutVerified: false · overset: not-measured
-                </p>
-              </div>
-            )}
-          </fieldset>
-
-          <fieldset
-            className="space-y-1.5 rounded border border-[#E7E2D8] bg-white p-3"
-            disabled={busy || disabled}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <legend className="px-1 text-xs font-semibold text-[#57534E]">Sayı planındaki makaleler</legend>
-              <span className="font-mono-tabular text-xs font-medium text-[#9A3412]">
-                {selectedArticleIds.length} / {plannedNonSampleArticles.length} seçili
-              </span>
-            </div>
-            <div className="max-h-48 space-y-1 overflow-y-auto divide-y divide-[#E7E2D8]/60">
-              {plannedNonSampleArticles.map((article) => {
-                const assignedStoryId = articleMappings[article.articleId]?.targetStoryId;
-                const plannedStoryId = planByArticleId.get(article.articleId)?.targetStoryId;
-                const storyHint = assignedStoryId || plannedStoryId || 'Story atanmadı';
-                return (
-                  <label
-                    key={article.articleId}
-                    className="flex cursor-pointer items-start gap-2 py-1.5 text-sm text-[#1C1917]"
-                  >
-                    <input
-                      type="checkbox"
-                      className="mt-1 accent-[#9A3412]"
-                      checked={selectedArticleIds.includes(article.articleId)}
-                      onChange={(event) => toggleArticle(article.articleId, event.target.checked)}
-                    />
-                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                      <span className="block font-medium text-[#1C1917]">{article.title}</span>
-                      <span className="block font-mono-tabular text-xs text-[#625C56]">
-                        {storyHint} · {article.segments.length} blok
-                      </span>
-                    </span>
-                  </label>
-                );
-              })}
-              {plannedNonSampleArticles.length === 0 && (
-                <p className="py-1 text-sm text-[#625C56]">Sayı planında gerçek makale yok.</p>
-              )}
-            </div>
-          </fieldset>
+          <ComposerPlannedArticlesFieldset
+            plannedNonSampleArticles={plannedNonSampleArticles}
+            selectedArticleIds={selectedArticleIds}
+            articleMappings={articleMappings}
+            planByArticleId={planByArticleId}
+            onToggleArticle={toggleArticle}
+            busy={busy}
+            disabled={disabled}
+          />
 
           {!modeCountValid && (
             <p className="text-sm font-medium text-[#9A3412]">
@@ -2200,113 +1842,31 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
             </p>
           )}
 
-          <label className="flex cursor-pointer items-start gap-2 rounded border border-[#E7E2D8] bg-white p-3 text-sm text-[#1C1917]">
-            <input
-              type="checkbox"
-              className="mt-0.5 h-4 w-4 accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-              checked={confirmed}
-              onChange={(event) => void handleConfirm(event.target.checked)}
-              disabled={
-                !allReady ||
-                !modeCountValid ||
-                !overflowProducerReady ||
-                !sourceIdml ||
-                disabled ||
-                busy ||
-                digestPending
-              }
-            />
-            <span>
-              {digestPending
-                ? 'Teklif özeti hazırlanıyor…'
-                : 'Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını ve SHA-256 özetlerini, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}
-            </span>
-          </label>
-
-          {proposalDigest && confirmed && (
-            <p className="break-all rounded border border-[#E7E2D8] bg-white px-3 py-2 text-xs text-[#57534E]">
-              Onaylanan teklif SHA-256: <code className="font-mono-tabular">{proposalDigest}</code>
-            </p>
-          )}
-
-          <button
-            type="button"
-            onClick={() => void buildProposal()}
-            disabled={!canCompose}
-            className="flex w-full items-center justify-center gap-2 rounded bg-[#1C1917] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#292524] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Layers className="h-4 w-4" aria-hidden="true" />
-            )}
-            {busy
-              ? 'Tek yapısal çıktı hazırlanıyor…'
-              : mode === 'single'
-              ? 'Tek makale taslağı oluştur'
-              : 'Tek sayı çıktısı oluştur'}
-          </button>
-
-          <div role="status" aria-live="polite" aria-busy={busy} className="min-h-6 text-sm [overflow-wrap:anywhere]">
-            {status === 'loading' && (
-              <span className="text-[#57534E]">Tek işlem ve tek yapısal çıktı hazırlanıyor.</span>
-            )}
-            {status === 'refused' && (
-              <span className="flex gap-2 text-[#9A3412]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                İşlem reddedildi{statusMessage ? `: ${statusMessage}` : '.'}
-              </span>
-            )}
-            {status === 'error' && (
-              <span className="flex gap-2 text-[#9A3412]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                Oluşturma başarısız{statusMessage ? `: ${statusMessage}` : '.'}
-              </span>
-            )}
-            {statusIsSuccess && (
-              <span className="flex gap-2 text-[#15803D]">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                {mode === 'single' ? 'Tek makale yapısal taslağı' : 'Sayı düzeyinde yapısal taslak'} ve QC
-                tamamlandı{statusMessage ? `: ${statusMessage}` : '.'} Native InDesign durumu: doğrulanmadı.
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {statusIsSuccess && structuralDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={structuralDownloadUrl}
-                download
-              >
-                <Download className="h-4 w-4" />
-                Tek IDML çıktısını indir
-              </a>
-            )}
-            {statusIsSuccess && qcDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={qcDownloadUrl}
-                download
-              >
-                Tek QC raporunu indir
-              </a>
-            )}
-            {statusIsSuccess && nativeDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={nativeDownloadUrl}
-                download
-              >
-                Native çıktı indir
-              </a>
-            )}
-          </div>
-          {statusIsSuccess && !nativeDownloadUrl && (
-            <p className="text-xs text-[#625C56]">
-              Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.
-            </p>
-          )}
+          <ComposerSubmissionControls
+            mode={mode}
+            confirmed={confirmed}
+            onConfirmChange={(checked) => void handleConfirm(checked)}
+            confirmDisabled={
+              !allReady ||
+              !modeCountValid ||
+              !overflowProducerReady ||
+              !sourceIdml ||
+              disabled ||
+              busy ||
+              digestPending
+            }
+            digestPending={digestPending}
+            proposalDigest={proposalDigest}
+            canCompose={canCompose}
+            onComposeClick={() => void buildProposal()}
+            busy={busy}
+            status={status}
+            statusMessage={statusMessage}
+            statusIsSuccess={statusIsSuccess}
+            structuralDownloadUrl={structuralDownloadUrl}
+            qcDownloadUrl={qcDownloadUrl}
+            nativeDownloadUrl={nativeDownloadUrl}
+          />
         </section>
       </div>
     </section>
