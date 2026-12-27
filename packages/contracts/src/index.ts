@@ -154,6 +154,16 @@ const IdmlGeometryBoundsSchema = z.object({
   top: z.number(), left: z.number(), bottom: z.number(), right: z.number(),
 });
 
+export const IdmlMarginPreferenceSchema = z.object({
+  top: z.number().finite().nonnegative(),
+  right: z.number().finite().nonnegative(),
+  bottom: z.number().finite().nonnegative(),
+  left: z.number().finite().nonnegative(),
+  source: z.enum(['page', 'preferences']).optional(),
+});
+
+export type IdmlMarginPreference = z.infer<typeof IdmlMarginPreferenceSchema>;
+
 /** Additive geometry evidence. Optional so stored schema 1.0.0 reports remain readable. */
 const IdmlGeometryEvidenceSchema = z.object({
   version: z.literal('1.0.0'),
@@ -194,6 +204,7 @@ export const IdmlTextFrameRecordSchema = z.object({
     .nullable(),
   rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
   worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+  itemTransform: z.string().optional(),
   geometry: IdmlGeometryEvidenceSchema.optional(),
   columnCount: z.number().int().positive().optional(),
   layerId: z.string().optional(),
@@ -250,6 +261,8 @@ export const IdmlSpreadRecordSchema = z.object({
         .nullable(),
       rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
       worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
+      itemTransform: z.string().optional(),
+      marginPreference: IdmlMarginPreferenceSchema.nullable().optional(),
       coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
       polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
     })
@@ -334,6 +347,7 @@ export const IdmlInspectionReportSchema = z.object({
   styles: z.array(IdmlStyleRecordSchema),
   swatches: z.array(z.string()),
   fonts: z.array(IdmlStyleRecordSchema.shape.name),
+  documentMarginPreference: IdmlMarginPreferenceSchema.nullable().optional(),
   findings: z.array(IdmlValidationFindingSchema),
   isSampleData: z.boolean(),
 });

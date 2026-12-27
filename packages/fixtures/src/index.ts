@@ -184,6 +184,7 @@ export async function buildSyntheticIdmlBuffer(
 <idPkg:Preferences xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
   <ViewPreference HorizontalMeasurementUnits="Points" VerticalMeasurementUnits="Points"/>
   <DocumentPreference PageWidth="595.28" PageHeight="841.89" FacingPages="false"/>
+  <MarginPreference ColumnCount="1" ColumnGutter="12" Top="56" Bottom="56" Left="56" Right="56"/>
 </idPkg:Preferences>`
     );
 

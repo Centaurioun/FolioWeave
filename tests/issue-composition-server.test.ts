@@ -22,7 +22,12 @@ import {
   projectDocxLedgerParagraphs,
 } from '../packages/docx-core/src/index.ts';
 import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
-import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
+import {
+  buildOverflowSolverInitialFrame,
+  OVERFLOW_SAFE_V1_PROFILE_CONTENT,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+  resolveOverflowSafeInitialGeometry,
+} from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
@@ -79,28 +84,27 @@ async function syntheticOverflowLayout(input: {
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
-  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new Error('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-  const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
-  const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
-  if (!page?.rawBounds) throw new Error('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
-  const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
-  const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
-  const typography = { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography, marginsPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt }, insetPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt } };
+  const resolvedGeometry = resolveOverflowSafeInitialGeometry(report, initialFrame);
+  const solverGeometry = buildOverflowSolverInitialFrame({
+    frameId: initialFrame.frameId,
+    pageId: initialFrame.pageId!,
+    spreadId: initialFrame.spreadId,
+    columnCount: initialFrame.columnCount ?? 1,
+    columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt,
+    frameBounds: resolvedGeometry.frameBounds,
+    pageBounds: resolvedGeometry.pageBounds,
+  });
+  const { marginPolicy: _marginPolicy, ...profileTypography } = OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography;
+  const typography = { ...profileTypography, marginsPt: { ...resolvedGeometry.marginsPt }, insetPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt } };
   const layout = solveOverflowLayout({
     storyId: storyId, blocks,
-    initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
-      widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: initialFrame.columnCount ?? 1,
-      columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
-      pageBoundsPt: page.rawBounds }],
-    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+    initialFrames: [solverGeometry.initialFrame],
+    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: solverGeometry.pageBoundsPt,
     planRevision: planVersion, sourceDocumentSha256: sourceSha256,
     policy: { allowFrameExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowFrameExpansion, allowPageExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowPageExpansion,
       maxContinuationFrames: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationFrames, maxContinuationPages: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationPages,
       targetPageBudget: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.targetPageBudget,
-      templatePageGeometry: { pageWidthPt, pageHeightPt, frameWidthPt, frameHeightPt,
-        columnCount: initialFrame.columnCount ?? 1, columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt } },
+      templatePageGeometry: solverGeometry.templatePageGeometry },
   });
   return JSON.stringify(layout);
 }
@@ -390,7 +394,7 @@ test('three-article Composer API writes one derivative, reopens after restart, a
 test('Ruling 24 overflow-safe composition runs through the application route with frozen provenance', async (t) => {
   const pair = await buildTurkishMultiPageSyntheticPair({ planRevision: 2 });
   assert.equal(pair.docxSha256, '0cc1355819a7a5dbe8ab78da7258bd67f5004f9d3e3b0ba928161ff98eab4bb7');
-  assert.equal(pair.baseIdmlSha256, '23e11de1f2212a8ef3106e354b6508c710fd2197ad7b9200158bdc0826a01351');
+  assert.equal(pair.baseIdmlSha256, '4fe1c1e6d85817bd2ed3c27474133cd0fa638b6345ba8cf98d9e2959aa34920e');
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r24-overflow-route-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
@@ -529,17 +533,20 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     composition: { compositionId: string; derivativeSha256: string; producerBinding: { profileRef: typeof OVERFLOW_SAFE_V1_PROFILE_REF; sourceTextHash: string; frameAssignmentsHash: string; typographyHash: string; overflowLayoutSha256: string; totalPagesUsed: number; totalFramesUsed: number; paragraphCount: number; characterCount: number } };
     idmlDownloadUrl: string;
   };
-  assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
+  assert.equal(body.composition.derivativeSha256, '39d13491d76145507147cbab1c1500feecee8858f4ef5b7a1844d5b621774c40');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
-  assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
+  assert.equal(body.composition.producerBinding.overflowLayoutSha256, 'd7633c5e34b2cc25c854a824dd2583ef46752ebaba567b5597f813f799a455cf');
   assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
   assert.equal(body.composition.producerBinding.frameAssignmentsHash, 'c9363129794a665ec4ff93dc3a796b937ceec10d417f996e69af84e01e117faa');
   assert.equal(body.composition.producerBinding.typographyHash, '4a234c7fe4963c70532902cf21eeeb4dc97a74b8abb938958e09d8e2c6afdd67');
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT));
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography));
-  assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt));
+  assert.equal(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginPolicy, 'template-margin-preference-required-v1');
+  assert.equal('marginsPt' in OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography, false);
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt));
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry));
+  assert.equal(OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.coordinateSpace, 'page-local-via-invert-transform-v1');
+  assert.equal(OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.existingFramePolicy, 'link-only-preserve-transform-v1');
   assert.equal(await sha256Utf8NfcJson(OVERFLOW_SAFE_V1_PROFILE_CONTENT), OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256);
   assert.equal(body.composition.producerBinding.totalPagesUsed, 3);
   assert.equal(body.composition.producerBinding.totalFramesUsed, 3);

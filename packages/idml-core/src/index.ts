@@ -5,6 +5,7 @@ import {
   IdmlImageFrameRecord,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
+  IdmlMarginPreference,
   IdmlSpreadRecord,
   IdmlStoryRecord,
   IdmlStyleRecord,
@@ -504,6 +505,64 @@ function parseBoundsAttribute(rawBounds: unknown): {
   return null;
 }
 
+interface PartialMarginSides {
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+function parseMarginSideValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseMarginPreferenceNode(rawNode: unknown): PartialMarginSides | null {
+  const candidates = toArray(rawNode as any);
+  const node = candidates.find((entry) => entry && typeof entry === 'object');
+  if (!node || typeof node !== 'object') return null;
+  const top = parseMarginSideValue((node as Record<string, unknown>)['@_Top']);
+  const right = parseMarginSideValue((node as Record<string, unknown>)['@_Right']);
+  const bottom = parseMarginSideValue((node as Record<string, unknown>)['@_Bottom']);
+  const left = parseMarginSideValue((node as Record<string, unknown>)['@_Left']);
+  if (top === undefined && right === undefined && bottom === undefined && left === undefined) {
+    return null;
+  }
+  return { top, right, bottom, left };
+}
+
+function resolveMarginPreference(
+  pageMargins: PartialMarginSides | null,
+  documentMargins: PartialMarginSides | null
+): IdmlMarginPreference | null {
+  const top = pageMargins?.top ?? documentMargins?.top;
+  const right = pageMargins?.right ?? documentMargins?.right;
+  const bottom = pageMargins?.bottom ?? documentMargins?.bottom;
+  const left = pageMargins?.left ?? documentMargins?.left;
+  if (top === undefined || right === undefined || bottom === undefined || left === undefined) {
+    return null;
+  }
+  const hasPageOverride =
+    pageMargins !== null &&
+    (pageMargins.top !== undefined ||
+      pageMargins.right !== undefined ||
+      pageMargins.bottom !== undefined ||
+      pageMargins.left !== undefined);
+  return {
+    top,
+    right,
+    bottom,
+    left,
+    source: hasPageOverride ? 'page' : 'preferences',
+  };
+}
+
 function extractBoundsFromGeometry(node: Record<string, any>): {
   top: number;
   left: number;
@@ -543,7 +602,12 @@ function extractBoundsFromGeometry(node: Record<string, any>): {
 function resolveNodeBoundsInSpread(
   node: Record<string, any>,
   parentTransformChain: TransformResolution[]
-): { rawBounds: { top: number; left: number; bottom: number; right: number }; worldBounds: { top: number; left: number; bottom: number; right: number } | null; polygon: Point2D[] } | null {
+): {
+  rawBounds: { top: number; left: number; bottom: number; right: number };
+  worldBounds: { top: number; left: number; bottom: number; right: number } | null;
+  polygon: Point2D[];
+  composedTransform?: string;
+} | null {
   const localBounds = extractBoundsFromGeometry(node);
   if (!localBounds) return null;
   const resolution = composeTransformResolutions([
@@ -551,9 +615,16 @@ function resolveNodeBoundsInSpread(
     ...parentTransformChain.slice().reverse(),
   ]);
   if (resolution.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: [] };
+  const t = resolution.transform;
+  const composedTransform = `${t.a} ${t.b} ${t.c} ${t.d} ${t.e} ${t.f}`;
   try {
     const polygon = transformPolygon(resolution.transform, boundsToPolygon(localBounds));
-    return { rawBounds: localBounds, worldBounds: transformBounds(resolution.transform, localBounds), polygon };
+    return {
+      rawBounds: localBounds,
+      worldBounds: transformBounds(resolution.transform, localBounds),
+      polygon,
+      composedTransform,
+    };
   } catch {
     return null;
   }
@@ -730,6 +801,7 @@ export async function inspectIdmlArchiveSession(
   const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const declaredPreferencesRefs = toArray(docNode['idPkg:Preferences']).map((n: any) => n?.['@_src']).filter(Boolean);
   const layerVisibility = new Map<string, boolean>();
   for (const layer of toArray(docNode.Layer)) {
     const layerId = typeof layer?.['@_Self'] === 'string' ? layer['@_Self'] : undefined;
@@ -763,6 +835,28 @@ export async function inspectIdmlArchiveSession(
       if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
     }
   }
+
+  let documentMarginSides: PartialMarginSides | null = null;
+  const preferencesCandidates = Array.from(
+    new Set<string>([...declaredPreferencesRefs, 'Resources/Preferences.xml'])
+  );
+  for (const prefRef of preferencesCandidates) {
+    const prefXml = rawFiles.get(prefRef);
+    if (!prefXml) continue;
+    let parsedPref: any;
+    try {
+      parsedPref = xmlParser.parse(prefXml);
+    } catch (err) {
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${prefRef}" ayrıştırılamadı (${(err as Error).message}).`);
+    }
+    const prefRoot = parsedPref?.['idPkg:Preferences'] ?? parsedPref?.Preferences ?? parsedPref;
+    const parsedMargins = parseMarginPreferenceNode(prefRoot?.MarginPreference);
+    if (parsedMargins) {
+      documentMarginSides = parsedMargins;
+      break;
+    }
+  }
+  const documentMarginPreference = resolveMarginPreference(null, documentMarginSides);
 
   // Parse Spreads & MasterSpreads, separating document-spread bindings from master-spread bindings
   const spreads: IdmlSpreadRecord[] = [];
@@ -830,19 +924,26 @@ export async function inspectIdmlArchiveSession(
         return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
-    const pages = pageNodes.map((p: any, idx: number) => ({
-      pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
-      name: String(p['@_Name'] || `${idx + 1}`),
-      appliedMaster:
-        p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      // Preserve the established raw IDML attribute semantics. World coordinates
-      // are exposed separately for the structural preview and geometry consumers.
-      geometricBounds: pageGeometries[idx]!.rawBounds,
-      rawBounds: pageGeometries[idx]!.rawBounds,
-      worldBounds: pageGeometries[idx]!.worldBounds,
-      coordinateFrame: 'raw-object' as const,
-      polygon: pageGeometries[idx]!.polygon,
-    }));
+    const pages = pageNodes.map((p: any, idx: number) => {
+      const pageMarginSides = parseMarginPreferenceNode(p?.MarginPreference);
+      const marginPreference = resolveMarginPreference(pageMarginSides, documentMarginSides);
+      const itemTransform = typeof p?.['@_ItemTransform'] === 'string' ? p['@_ItemTransform'] : undefined;
+      return {
+        pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
+        name: String(p['@_Name'] || `${idx + 1}`),
+        appliedMaster:
+          p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
+        // Preserve the established raw IDML attribute semantics. World coordinates
+        // are exposed separately for the structural preview and geometry consumers.
+        geometricBounds: pageGeometries[idx]!.rawBounds,
+        rawBounds: pageGeometries[idx]!.rawBounds,
+        worldBounds: pageGeometries[idx]!.worldBounds,
+        ...(itemTransform !== undefined ? { itemTransform } : {}),
+        marginPreference,
+        coordinateFrame: 'raw-object' as const,
+        polygon: pageGeometries[idx]!.polygon,
+      };
+    });
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
     const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
@@ -964,6 +1065,18 @@ export async function inspectIdmlArchiveSession(
           bounds,
           rawBounds: bounds,
           worldBounds,
+          ...((item.nestingDepth > 0 && resolvedGeometry?.composedTransform
+            ? resolvedGeometry.composedTransform
+            : typeof tf['@_ItemTransform'] === 'string'
+              ? tf['@_ItemTransform']
+              : undefined) !== undefined
+            ? {
+                itemTransform:
+                  item.nestingDepth > 0 && resolvedGeometry?.composedTransform
+                    ? resolvedGeometry.composedTransform
+                    : String(tf['@_ItemTransform']),
+              }
+            : {}),
           geometry: {
             version: '1.0.0',
             coordinateFrame: 'raw-object',
@@ -1540,6 +1653,7 @@ export async function inspectIdmlArchiveSession(
     styles,
     swatches,
     fonts,
+    documentMarginPreference,
     findings,
     isSampleData: Boolean(options.isSampleData),
   };

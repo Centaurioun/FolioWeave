@@ -101,6 +101,11 @@ export interface ComposeMultiFrameIdmlRequest {
   characterStyleId?: string;
   /** Ordered chain of frames (existing and/or new) for `storyId`. */
   frames: MultiFrameSlotSpec[];
+  /**
+   * Explicit opt-in required to rewrite geometricBounds/PathGeometry/ItemTransform
+   * on an existing TextFrame. Defaults to false (existing frames are link-only).
+   */
+  allowExistingFrameGeometryRewrite?: boolean;
 }
 
 export interface ComposeMultiFrameIdmlResult {
@@ -958,18 +963,24 @@ export async function composeMultiFrameIdmlPackage(
           `Existing TextFrame "${slot.frameId}" belongs to spread "${existingFrame.spreadId}", not "${slot.spreadId}".`
         );
       }
-      if (existingFrame.nestingDepth > 0) {
+      const wantsGeometryRewrite = slot.geometricBounds !== undefined;
+      if (wantsGeometryRewrite && request.allowExistingFrameGeometryRewrite !== true) {
+        throw new Error(
+          `EXISTING_FRAME_GEOMETRY_REWRITE_FORBIDDEN: Refusing to rewrite geometry on existing TextFrame "${slot.frameId}" without allowExistingFrameGeometryRewrite: true.`
+        );
+      }
+      if (wantsGeometryRewrite && existingFrame.nestingDepth > 0) {
         throw new Error(`TextFrame "${slot.frameId}" is nested; page-local geometry rewrite is unsupported for grouped frames.`);
       }
       const pageTransform = pageTransformsById.get(slot.pageId);
-      if (slot.geometricBounds && !pageTransform) {
+      if (wantsGeometryRewrite && !pageTransform) {
         throw new Error(`Existing Page "${slot.pageId}" is missing a source ItemTransform.`);
       }
       mut.updates.push({
         frameId: slot.frameId,
         prevFrameId,
         nextFrameId,
-        geometry: slot.geometricBounds ? buildNativeFrameGeometry(slot, pageTransform) : null,
+        geometry: wantsGeometryRewrite ? buildNativeFrameGeometry(slot, pageTransform) : null,
       });
     } else {
       if (!slot.geometricBounds) {
@@ -1284,6 +1295,11 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
     characterStyleId?: string;
     characterRuns?: ComposeIdmlCharacterRun[];
   };
+  /**
+   * Explicit opt-in required to rewrite geometry on existing (non-generated) frames.
+   * Defaults to false so existing frames receive link-only updates (PreviousTextFrame/NextTextFrame).
+   */
+  allowExistingFrameGeometryRewrite?: boolean;
 }
 
 export interface ComposeMultiFrameFromOverflowLayoutResult extends ComposeMultiFrameIdmlResult {
@@ -1598,6 +1614,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
   }
 
   const generatedPagesById = new Map(layout.generatedPages.map((p) => [p.pageId, p]));
+  const allowExistingFrameGeometryRewrite = options.allowExistingFrameGeometryRewrite === true;
   const frameSpecs: MultiFrameSlotSpec[] = layout.frameAssignments.map((assignment, idx) => {
     const geomBounds: GeometricBoundsTuple | undefined = assignment.boundsPt
       ? [
@@ -1645,14 +1662,15 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
       }
     }
 
+    const includeGeometry = assignment.isGenerated || allowExistingFrameGeometryRewrite;
     return {
       frameId: assignment.frameId,
       spreadId: assignment.spreadId,
       pageId: assignment.pageId,
       pageName: String(assignment.pageIndex + 1),
-      ...(geomBounds ? { geometricBounds: geomBounds } : {}),
+      ...(includeGeometry && geomBounds ? { geometricBounds: geomBounds } : {}),
       ...(pageBounds ? { pageBounds } : {}),
-      itemTransform: '1 0 0 1 0 0',
+      ...(includeGeometry ? { itemTransform: '1 0 0 1 0 0' } : {}),
       columnCount: assignment.capacity.columnCount,
       name: assignment.isGenerated ? `FW Continuation Frame ${idx + 1}` : assignment.frameId,
     };
@@ -1720,6 +1738,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
     paragraphStyleId: options.paragraphStyleId,
     characterStyleId: options.characterStyleId,
     frames: frameSpecs,
+    ...(allowExistingFrameGeometryRewrite ? { allowExistingFrameGeometryRewrite: true } : {}),
   });
 
   return {

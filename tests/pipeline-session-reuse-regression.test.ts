@@ -140,6 +140,7 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
     const composed = await composeMultiFrameIdmlPackage({
       source,
       storyId: targetStory.storyId,
+      allowExistingFrameGeometryRewrite: true,
       paragraphs: [
         { text: 'Çoklu çerçeve başlık: Çağdaş Tipografi', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
         { text: 'İkinci çerçeveye akan gövde metni: şğüöçı İ.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },

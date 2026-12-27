@@ -47,6 +47,39 @@ export type TransformResolution =
   | { status: 'unsupported'; reason: 'malformed-transform' | 'singular-transform' | 'non-finite-transform' };
 
 export type CoordinateSpace = 'item' | 'group' | 'page' | 'spread' | 'document';
+export type GeometryBoundsCoordinateSpace = 'raw-object' | 'page-local' | 'spread-world';
+
+export interface TaggedBounds2D<TSpace extends GeometryBoundsCoordinateSpace = GeometryBoundsCoordinateSpace> {
+  readonly coordinateSpace: TSpace;
+  readonly bounds: Bounds2D;
+}
+
+export type RawObjectBounds = TaggedBounds2D<'raw-object'>;
+export type SpreadWorldBounds = TaggedBounds2D<'spread-world'>;
+export type PageLocalBounds = TaggedBounds2D<'page-local'>;
+
+export type PageLocalBoundsRejectionReason =
+  | 'invalid-coordinate-space'
+  | 'non-finite-bounds'
+  | 'missing-page-transform'
+  | 'malformed-page-transform'
+  | 'singular-page-transform'
+  | 'non-finite-page-transform'
+  | 'non-axis-aligned-page-transform'
+  | 'missing-frame-transform'
+  | 'malformed-frame-transform'
+  | 'singular-frame-transform'
+  | 'non-finite-frame-transform'
+  | 'non-axis-aligned-frame-transform';
+
+export type PageLocalBoundsResolution =
+  | { status: 'resolved'; bounds: PageLocalBounds }
+  | {
+      status: 'unsupported';
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM' | 'INVALID_COORDINATE_SPACE' | 'INVALID_BOUNDS';
+      reason: PageLocalBoundsRejectionReason;
+    };
+
 export type InvertTransformResolution =
   | { status: 'resolved'; transform: AffineTransform }
   | { status: 'unsupported'; reason: 'singular-transform' | 'non-finite-transform' };
@@ -153,6 +186,166 @@ export function invertTransform(transform: AffineTransform): InvertTransformReso
     status: 'resolved',
     transform: affineTransform(a, b, c, d, e, f),
   };
+}
+
+const AXIS_ALIGNED_EPSILON = 1e-9;
+
+/** Returns true iff the transform is finite, non-singular, and has zero rotation/skew (axis-aligned). */
+export function isAxisAlignedTransform(transform: AffineTransform): boolean {
+  if (!finite(transform.a, transform.b, transform.c, transform.d, transform.e, transform.f)) {
+    return false;
+  }
+  if (isSingular(transform.a, transform.b, transform.c, transform.d)) {
+    return false;
+  }
+  const scale = Math.max(1, Math.abs(transform.a), Math.abs(transform.d));
+  return (
+    Math.abs(transform.b) <= AXIS_ALIGNED_EPSILON * scale &&
+    Math.abs(transform.c) <= AXIS_ALIGNED_EPSILON * scale &&
+    Math.abs(transform.a) > AXIS_ALIGNED_EPSILON &&
+    Math.abs(transform.d) > AXIS_ALIGNED_EPSILON
+  );
+}
+
+/** Wrap raw numeric bounds with an explicit coordinate-space tag. */
+export function tagBounds<TSpace extends GeometryBoundsCoordinateSpace>(
+  coordinateSpace: TSpace,
+  bounds: Bounds2D
+): TaggedBounds2D<TSpace> {
+  if (
+    coordinateSpace !== 'raw-object' &&
+    coordinateSpace !== 'page-local' &&
+    coordinateSpace !== 'spread-world'
+  ) {
+    throw new RangeError(`Unsupported coordinateSpace tag: "${String(coordinateSpace)}"`);
+  }
+  if (!bounds || !finite(bounds.top, bounds.left, bounds.bottom, bounds.right)) {
+    throw new RangeError('Bounds values must be finite');
+  }
+  return Object.freeze({
+    coordinateSpace,
+    bounds: Object.freeze({
+      top: bounds.top,
+      left: bounds.left,
+      bottom: bounds.bottom,
+      right: bounds.right,
+    }),
+  });
+}
+
+/** Runtime and compile-time guard requiring explicit `page-local` tagged bounds. */
+export function assertPageLocalBounds(tagged: PageLocalBounds): PageLocalBounds {
+  const candidate = tagged as unknown as Partial<TaggedBounds2D> | null | undefined;
+  if (!candidate || candidate.coordinateSpace !== 'page-local') {
+    throw new RangeError(
+      `Expected page-local coordinateSpace bounds, received "${String(candidate?.coordinateSpace ?? 'unknown')}".`
+    );
+  }
+  if (
+    !candidate.bounds ||
+    !finite(candidate.bounds.top, candidate.bounds.left, candidate.bounds.bottom, candidate.bounds.right)
+  ) {
+    throw new RangeError('Page-local bounds values must be finite');
+  }
+  return tagged;
+}
+
+/**
+ * Convert frame bounds in `spread-world` coordinates into `page-local` bounds via
+ * `invertTransform(pageTransform)`. Rejects non-axis-aligned, singular, malformed,
+ * or missing page/frame transforms fail-closed.
+ */
+export function adaptSpreadBoundsToPageLocal(input: {
+  frameSpreadBounds: SpreadWorldBounds;
+  pageTransform: unknown;
+  frameTransform: unknown;
+}): PageLocalBoundsResolution {
+  const spreadTagged = input?.frameSpreadBounds as unknown as Partial<TaggedBounds2D> | null | undefined;
+  if (!spreadTagged || spreadTagged.coordinateSpace !== 'spread-world') {
+    return {
+      status: 'unsupported',
+      code: 'INVALID_COORDINATE_SPACE',
+      reason: 'invalid-coordinate-space',
+    };
+  }
+  const sb = spreadTagged.bounds;
+  if (!sb || !finite(sb.top, sb.left, sb.bottom, sb.right)) {
+    return {
+      status: 'unsupported',
+      code: 'INVALID_BOUNDS',
+      reason: 'non-finite-bounds',
+    };
+  }
+
+  const pageResolution = parseAffineTransform(input.pageTransform);
+  if (pageResolution.status !== 'resolved') {
+    const reason: PageLocalBoundsRejectionReason =
+      pageResolution.status === 'ambiguous'
+        ? 'missing-page-transform'
+        : pageResolution.reason === 'singular-transform'
+          ? 'singular-page-transform'
+          : pageResolution.reason === 'non-finite-transform'
+            ? 'non-finite-page-transform'
+            : 'malformed-page-transform';
+    return { status: 'unsupported', code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM', reason };
+  }
+  if (!isAxisAlignedTransform(pageResolution.transform)) {
+    return {
+      status: 'unsupported',
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM',
+      reason: 'non-axis-aligned-page-transform',
+    };
+  }
+
+  const frameResolution = parseAffineTransform(input.frameTransform);
+  if (frameResolution.status !== 'resolved') {
+    const reason: PageLocalBoundsRejectionReason =
+      frameResolution.status === 'ambiguous'
+        ? 'missing-frame-transform'
+        : frameResolution.reason === 'singular-transform'
+          ? 'singular-frame-transform'
+          : frameResolution.reason === 'non-finite-transform'
+            ? 'non-finite-frame-transform'
+            : 'malformed-frame-transform';
+    return { status: 'unsupported', code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM', reason };
+  }
+  if (!isAxisAlignedTransform(frameResolution.transform)) {
+    return {
+      status: 'unsupported',
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM',
+      reason: 'non-axis-aligned-frame-transform',
+    };
+  }
+
+  const invertedPage = invertTransform(pageResolution.transform);
+  if (invertedPage.status !== 'resolved') {
+    return {
+      status: 'unsupported',
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM',
+      reason: invertedPage.reason === 'singular-transform' ? 'singular-page-transform' : 'non-finite-page-transform',
+    };
+  }
+  if (!isAxisAlignedTransform(invertedPage.transform)) {
+    return {
+      status: 'unsupported',
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM',
+      reason: 'non-axis-aligned-page-transform',
+    };
+  }
+
+  try {
+    const pageLocalRaw = transformBounds(invertedPage.transform, sb);
+    return {
+      status: 'resolved',
+      bounds: tagBounds('page-local', pageLocalRaw),
+    };
+  } catch {
+    return {
+      status: 'unsupported',
+      code: 'OVERFLOW_UNSUPPORTED_FRAME_TRANSFORM',
+      reason: 'non-finite-page-transform',
+    };
+  }
 }
 
 /** Convert a point between named spaces using each space's world transform. */
