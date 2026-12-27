@@ -8,9 +8,9 @@ import test from 'node:test';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { projectRepository } from '../src/server/repository.ts';
 import { createAppServer } from '../server.ts';
 import { PilotStaticUXPReportSchema } from '../packages/native-bridge/src/pilot-protocol.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const SECRET = 'g1-host-channel-test-secret-0123456789';
 const tokensByBaseUrl = new Map<string, string>();
@@ -27,20 +27,23 @@ async function stop(server: Server) { await new Promise<void>((resolve, reject) 
 
 async function fixture(options: { now?: () => number; fault?: (point: string) => void } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'folioweave-host-channel-'));
+  const dataRoot = path.join(directory, 'data');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   const artifacts = new LocalArtifactStore(path.join(directory, 'artifacts'));
   await artifacts.load();
   const jobs = new NativeJobStore(path.join(directory, 'jobs'), { ...(options.now ? { now: options.now } : {}), ...(options.fault ? { fault: options.fault } : {}) });
-  const project = projectRepository.createProject({ name: 'G1 host channel synthetic', publicationTitle: 'Synthetic only' });
+  const project = repository.createProject({ name: 'G1 host channel synthetic', publicationTitle: 'Synthetic only' });
   const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
-  const file = await projectRepository.ingestBuffer(project.projectId, 'channel-synthetic.idml', bytes, false);
+  const file = await repository.ingestBuffer(project.projectId, 'channel-synthetic.idml', bytes, false);
   const source = await artifacts.putSource({ projectId: project.projectId, bytes, validationStatus: 'structural' });
-  const plan = projectRepository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
   const app = await createAppServer({
     artifactStore: artifacts,
     jobStore: jobs,
     pairingSecret: SECRET,
     materializationWorkspace: path.join(directory, 'materialized'),
-    dataRoot: path.join(directory, 'data'),
+    dataRoot,
+    projectRepository: repository,
     now: options.now,
   });
   const target = await listen(app);

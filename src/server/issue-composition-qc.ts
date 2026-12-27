@@ -32,6 +32,8 @@ export interface IssueCompositionQcReport {
 export interface ValidateIssueCompositionOptions {
   sourceSession?: ValidatedArchiveSession;
   outputSession?: ValidatedArchiveSession;
+  /** Allow multi-frame overflow producers to update Spreads/* and designmap.xml while still enforcing full Story XML & per-run QC. */
+  allowLayoutSpreadChanges?: boolean;
 }
 
 const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_', textNodeName: '#text', parseTagValue: false, trimValues: false });
@@ -156,7 +158,7 @@ export async function validateIssueCompositionOutput(
   sourceBytes: Buffer,
   outputBytes: Buffer,
   replacements: ExpectedStoryReplacement[],
-  options?: ValidateIssueCompositionOptions
+  options: ValidateIssueCompositionOptions = {},
 ): Promise<IssueCompositionQcReport> {
   if (!replacements.length || new Set(replacements.map((item) => item.storyId)).size !== replacements.length) {
     throw new Error('QC_TARGET_STORY_IDS_INVALID');
@@ -208,7 +210,12 @@ export async function validateIssueCompositionOutput(
     if (outputStories.length !== 1 || !outputStories[0]!.isActive) throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${item.storyId}`);
     const beforeFrames = [...sourceStory[0]!.referencedByFrameIds].sort();
     const afterFrames = [...outputStories[0]!.referencedByFrameIds].sort();
-    if (JSON.stringify(beforeFrames) !== JSON.stringify(afterFrames)) throw new Error(`QC_TARGET_FRAME_IDENTITY_CHANGED:${item.storyId}`);
+    if (!options.allowLayoutSpreadChanges && JSON.stringify(beforeFrames) !== JSON.stringify(afterFrames)) {
+      throw new Error(`QC_TARGET_FRAME_IDENTITY_CHANGED:${item.storyId}`);
+    }
+    if (options.allowLayoutSpreadChanges && beforeFrames.some((frameId) => !afterFrames.includes(frameId))) {
+      throw new Error(`QC_TARGET_FRAME_IDENTITY_CHANGED:${item.storyId}`);
+    }
   }
 
   for (const [path, expected] of mapTargets) {
@@ -277,16 +284,28 @@ export async function validateIssueCompositionOutput(
       throw new Error(`QC_OUTPUT_STORY_NOT_ACTIVE_OR_SAFE:${expected.storyId}`);
     }
   }
+  const isAllowedLayoutEntry = (entryPath: string): boolean =>
+    Boolean(options.allowLayoutSpreadChanges) &&
+    (entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.endsWith('.xml')));
+  let unchangedEntryCount = 0;
   for (const [path, oldEntry] of sourceSession.entries) {
     const newEntry = outputSession.entries.get(path);
     if (!newEntry) throw new Error(`QC_PACKAGE_ENTRY_REMOVED:${path}`);
-    if (!mapTargets.has(path) && !oldEntry.buffer.equals(newEntry.buffer)) throw new Error(`QC_UNEXPECTED_ENTRY_CHANGE:${path}`);
+    if (oldEntry.buffer.equals(newEntry.buffer)) {
+      unchangedEntryCount += 1;
+    } else if (!mapTargets.has(path) && !isAllowedLayoutEntry(path)) {
+      throw new Error(`QC_UNEXPECTED_ENTRY_CHANGE:${path}`);
+    }
   }
-  for (const path of outputSession.entries.keys()) if (!sourceSession.entries.has(path)) throw new Error(`QC_PACKAGE_ENTRY_ADDED:${path}`);
+  for (const path of outputSession.entries.keys()) {
+    if (!sourceSession.entries.has(path) && !isAllowedLayoutEntry(path)) {
+      throw new Error(`QC_PACKAGE_ENTRY_ADDED:${path}`);
+    }
+  }
   return {
     status: 'passed', sourceSha256: sourceSession.sha256, outputSha256: outputSession.sha256,
     sourceBytesPreserved: true, verifiedStories: replacements.map((item) => item.storyId),
-    unchangedEntryCount: sourceSession.entries.size - mapTargets.size, nativeLayoutVerified: false,
+    unchangedEntryCount, nativeLayoutVerified: false,
   };
 }
 
