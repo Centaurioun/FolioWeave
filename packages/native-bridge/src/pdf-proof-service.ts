@@ -596,30 +596,29 @@ export function normalizePdfExtractionText(text: string): string {
     .trim();
 }
 
+function isWhitespaceCodeUnit(code: number): boolean {
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 function hasNonWhitespaceInRange(text: string, start: number, end: number): boolean {
-  for (let i = start; i < end; i += 1) {
-    if (text.charCodeAt(i) !== 32) {
+  for (let idx = start; idx < end; idx += 1) {
+    if (!isWhitespaceCodeUnit(text.charCodeAt(idx))) {
       return true;
     }
   }
   return false;
-}
-
-function findFirstOverlappingPageStreamIndex(
-  pageStreams: ReadonlyArray<{ readonly startOffset: number; readonly endOffset: number }>,
-  matchStart: number,
-): number {
-  let lo = 0;
-  let hi = pageStreams.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (pageStreams[mid]!.endOffset <= matchStart) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
 }
 
 export function verifyOrderedPdfTextCoverage(
@@ -672,6 +671,7 @@ export function verifyOrderedPdfTextCoverage(
 
   const matchedSpans: Array<{ readonly paragraphIndex: number; readonly start: number; readonly end: number }> = [];
   let cursor = 0;
+  let pageCursor = 0;
   let matchedParagraphCount = 0;
 
   for (let i = 0; i < normalizedExpected.length; i += 1) {
@@ -710,11 +710,8 @@ export function verifyOrderedPdfTextCoverage(
 
     const matchEnd = matchStart + expectedPara.length;
 
-    const lastMatchedSpan = matchedSpans[matchedSpans.length - 1];
-    const overlapsPrevious =
-      lastMatchedSpan !== undefined &&
-      matchStart < lastMatchedSpan.end &&
-      matchEnd > lastMatchedSpan.start;
+    const lastSpan = matchedSpans[matchedSpans.length - 1];
+    const overlapsPrevious = lastSpan !== undefined && matchStart < lastSpan.end;
     if (overlapsPrevious) {
       ambiguousMatches.push({
         paragraphIndex: i,
@@ -739,13 +736,19 @@ export function verifyOrderedPdfTextCoverage(
     matchedParagraphCount += 1;
     cursor = matchEnd;
 
+    while (pageCursor < pageStreams.length && pageStreams[pageCursor]!.endOffset <= matchStart) {
+      pageCursor += 1;
+    }
     const touchedPages: number[] = [];
-    const firstPageIdx = findFirstOverlappingPageStreamIndex(pageStreams, matchStart);
-    for (let p = firstPageIdx; p < pageStreams.length; p += 1) {
+    for (let p = pageCursor; p < pageStreams.length; p += 1) {
       const ps = pageStreams[p]!;
-      if (ps.startOffset >= matchEnd) break;
-      touchedPages.push(ps.pageIndex);
-      perPageBlockIndicesRaw[ps.pageIndex]!.push(i);
+      if (ps.startOffset >= matchEnd) {
+        break;
+      }
+      if (ps.endOffset > matchStart) {
+        touchedPages.push(ps.pageIndex);
+        perPageBlockIndicesRaw[ps.pageIndex]!.push(i);
+      }
     }
     perBlockPageIndices[i] = touchedPages;
   }
