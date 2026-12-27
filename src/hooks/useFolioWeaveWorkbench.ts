@@ -2,18 +2,23 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import type {
   AIArticleProposal,
   EditOperation,
+  IdmlInspectionReport,
   IssueCompositionRequest,
   IssuePlanArticleItem,
   ProjectRecord,
   ReviewedSectionTransition,
+  StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
   api,
   type HealthResponse,
+  type IdmlInspectionReportSummary,
   type IssuePlanOptimizePreviewPayload,
+  type StructuredArticleSummary,
   type WorkspaceSnapshot,
+  type WorkspaceSummarySnapshot,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 
@@ -495,6 +500,362 @@ export function workspaceSnapshotForProject(
   return snapshot?.project.projectId === projectId ? snapshot : null;
 }
 
+export function materializeSummaryIdmlReport(
+  summary: IdmlInspectionReportSummary
+): IdmlInspectionReport {
+  return {
+    schemaVersion: summary.schemaVersion,
+    fileId: summary.fileId,
+    fileName: summary.fileName,
+    sha256: summary.sha256,
+    documentFingerprint: summary.documentFingerprint,
+    inspectedAt: summary.inspectedAt,
+    idmlVersion: summary.idmlVersion,
+    status: summary.status,
+    previewMode: summary.previewMode,
+    counts: summary.counts,
+    zipManifest: [],
+    spreads: [],
+    stories: [],
+    textFrames: [],
+    imageFrames: [],
+    styles: [],
+    swatches: [],
+    fonts: [],
+    findings: [],
+    isSampleData: summary.isSampleData,
+  };
+}
+
+export function materializeSummaryArticle(
+  summary: StructuredArticleSummary
+): StructuredArticle {
+  return {
+    schemaVersion: summary.schemaVersion,
+    articleId: summary.articleId,
+    sourceFileId: summary.sourceFileId,
+    sourceFileName: summary.sourceFileName,
+    sourceSha256: summary.sourceSha256,
+    importedAt: summary.importedAt,
+    editorialType: summary.editorialType,
+    title: summary.title,
+    bylineCandidate: summary.bylineCandidate,
+    subtitleCandidate: summary.subtitleCandidate,
+    segments: [],
+    images: [],
+    lossAccounting: summary.lossAccounting,
+    classificationMethod: summary.classificationMethod,
+    classificationReviewRequired: summary.classificationReviewRequired,
+    isSampleData: summary.isSampleData,
+  };
+}
+
+export function mergeSummaryWithHydratedDetails(
+  summary: WorkspaceSummarySnapshot,
+  hydrated: {
+    articles: ReadonlyMap<string, StructuredArticle>;
+    idmlReports: ReadonlyMap<string, IdmlInspectionReport>;
+  }
+): WorkspaceSnapshot {
+  const idmlReports: Record<string, IdmlInspectionReport> = {};
+  for (const [fileId, repSummary] of Object.entries(summary.idmlReports)) {
+    const cached = hydrated.idmlReports.get(fileId);
+    idmlReports[fileId] =
+      cached && cached.sha256 === repSummary.sha256
+        ? cached
+        : materializeSummaryIdmlReport(repSummary);
+  }
+  const articles = summary.articles.map((artSummary) => {
+    const cached = hydrated.articles.get(artSummary.articleId);
+    return cached && cached.sourceSha256 === artSummary.sourceSha256
+      ? cached
+      : materializeSummaryArticle(artSummary);
+  });
+  return {
+    project: summary.project,
+    files: summary.files,
+    idmlReports,
+    articles,
+    issuePlans: summary.issuePlans,
+    issueCompositions: summary.issueCompositions,
+    designProfile: summary.designProfile,
+    archetypes: summary.designProfile.archetypes,
+    ...(summary.designDna ? { designDna: summary.designDna } : {}),
+  };
+}
+
+export function resolveWorkbenchHydrationTargets(input: {
+  activeNav: NavSectionId;
+  snapshot: WorkspaceSnapshot | null;
+  selectedFileId: string | null;
+  selectedIdmlFileId: string;
+  selectedArticleId: string | null;
+  designerSelection: DesignerWorkspaceSelection | null;
+  activeIssuePlan: VersionedIssuePlan | null;
+  hydratedArticles: ReadonlyMap<string, StructuredArticle>;
+  hydratedIdmlReports: ReadonlyMap<string, IdmlInspectionReport>;
+}): { articleIds: string[]; idmlFileIds: string[] } {
+  const { snapshot, activeNav } = input;
+  if (!snapshot) return { articleIds: [], idmlFileIds: [] };
+
+  const neededArticleIds = new Set<string>();
+  const neededIdmlIds = new Set<string>();
+
+  const hasIdmlReport = (fileId: string | null | undefined): fileId is string =>
+    Boolean(fileId && Object.prototype.hasOwnProperty.call(snapshot.idmlReports, fileId));
+  const hasArticle = (articleId: string | null | undefined): articleId is string =>
+    Boolean(articleId && snapshot.articles.some((a) => a.articleId === articleId));
+
+  if (activeNav === 'dergi-arsivi') {
+    if (hasIdmlReport(input.selectedFileId)) neededIdmlIds.add(input.selectedFileId);
+    if (hasIdmlReport(input.selectedIdmlFileId)) neededIdmlIds.add(input.selectedIdmlFileId);
+  } else if (activeNav === 'icerik-kutuphanesi') {
+    const targetArticleId = hasArticle(input.selectedArticleId)
+      ? input.selectedArticleId
+      : snapshot.articles[0]?.articleId;
+    if (targetArticleId) neededArticleIds.add(targetArticleId);
+  } else if (activeNav === 'sayi-planlayici') {
+    for (const fileId of Object.keys(snapshot.idmlReports)) {
+      neededIdmlIds.add(fileId);
+    }
+  } else if (activeNav === 'mizanpaj-calisma-alani') {
+    if (hasIdmlReport(input.selectedIdmlFileId)) {
+      neededIdmlIds.add(input.selectedIdmlFileId);
+    } else {
+      const firstIdml = Object.keys(snapshot.idmlReports)[0];
+      if (firstIdml) neededIdmlIds.add(firstIdml);
+    }
+    if (hasIdmlReport(input.designerSelection?.fileId)) {
+      neededIdmlIds.add(input.designerSelection!.fileId);
+    }
+    if (hasArticle(input.selectedArticleId)) neededArticleIds.add(input.selectedArticleId);
+    if (hasArticle(input.designerSelection?.articleId)) {
+      neededArticleIds.add(input.designerSelection!.articleId);
+    }
+    for (const planned of input.activeIssuePlan?.articles ?? []) {
+      if (hasArticle(planned.articleId)) neededArticleIds.add(planned.articleId);
+    }
+    for (const art of snapshot.articles) {
+      neededArticleIds.add(art.articleId);
+    }
+  } else if (activeNav === 'kalite-kontrol') {
+    for (const fileId of Object.keys(snapshot.idmlReports)) {
+      neededIdmlIds.add(fileId);
+    }
+  }
+
+  const articleIds = [...neededArticleIds].filter((articleId) => {
+    const summaryArt = snapshot.articles.find((a) => a.articleId === articleId);
+    if (!summaryArt) return false;
+    const cached = input.hydratedArticles.get(articleId);
+    return !cached || cached.sourceSha256 !== summaryArt.sourceSha256;
+  });
+
+  const idmlFileIds = [...neededIdmlIds].filter((fileId) => {
+    const summaryRep = snapshot.idmlReports[fileId];
+    if (!summaryRep) return false;
+    const cached = input.hydratedIdmlReports.get(fileId);
+    return !cached || cached.sha256 !== summaryRep.sha256;
+  });
+
+  return { articleIds, idmlFileIds };
+}
+
+export interface WorkspaceSnapshotCache {
+  fetchProjectSnapshot: (
+    projectId: string,
+    apiClient: Pick<typeof api, 'getProjectSnapshot'> & Partial<Pick<typeof api, 'getProjectSummarySnapshot'>>,
+    signal?: AbortSignal
+  ) => Promise<{ snapshot: WorkspaceSnapshot; reusedFrom304: boolean }>;
+  hydrateArticle: (
+    projectId: string,
+    articleId: string,
+    apiClient: Partial<Pick<typeof api, 'getProjectArticle'>>,
+    signal?: AbortSignal
+  ) => Promise<{ snapshot: WorkspaceSnapshot | null; reusedFrom304: boolean }>;
+  hydrateIdmlReport: (
+    projectId: string,
+    fileId: string,
+    apiClient: Partial<Pick<typeof api, 'getProjectIdmlReport'>>,
+    signal?: AbortSignal
+  ) => Promise<{ snapshot: WorkspaceSnapshot | null; reusedFrom304: boolean }>;
+  seedArticle: (projectId: string, article: StructuredArticle) => void;
+  seedIdmlReport: (projectId: string, report: IdmlInspectionReport) => void;
+  getHydratedMaps: (projectId: string) => {
+    articles: ReadonlyMap<string, StructuredArticle>;
+    idmlReports: ReadonlyMap<string, IdmlInspectionReport>;
+  };
+  getMergedSnapshot: (projectId: string) => WorkspaceSnapshot | null;
+}
+
+interface ProjectCacheBucket {
+  summaryEtag: string | null;
+  summary: WorkspaceSummarySnapshot | null;
+  articles: Map<string, StructuredArticle>;
+  articleEtags: Map<string, string | null>;
+  idmlReports: Map<string, IdmlInspectionReport>;
+  idmlReportEtags: Map<string, string | null>;
+}
+
+export function createWorkspaceSnapshotCache(): WorkspaceSnapshotCache {
+  const buckets = new Map<string, ProjectCacheBucket>();
+
+  const getBucket = (projectId: string): ProjectCacheBucket => {
+    let bucket = buckets.get(projectId);
+    if (!bucket) {
+      bucket = {
+        summaryEtag: null,
+        summary: null,
+        articles: new Map(),
+        articleEtags: new Map(),
+        idmlReports: new Map(),
+        idmlReportEtags: new Map(),
+      };
+      buckets.set(projectId, bucket);
+    }
+    return bucket;
+  };
+
+  const getMergedSnapshot = (projectId: string): WorkspaceSnapshot | null => {
+    const bucket = buckets.get(projectId);
+    if (!bucket?.summary) return null;
+    return mergeSummaryWithHydratedDetails(bucket.summary, {
+      articles: bucket.articles,
+      idmlReports: bucket.idmlReports,
+    });
+  };
+
+  return {
+    async fetchProjectSnapshot(projectId, apiClient, signal) {
+      const bucket = getBucket(projectId);
+      if (typeof apiClient.getProjectSummarySnapshot !== 'function') {
+        const full = await apiClient.getProjectSnapshot(projectId, signal);
+        for (const article of full.articles) {
+          bucket.articles.set(article.articleId, article);
+        }
+        for (const [fileId, report] of Object.entries(full.idmlReports)) {
+          bucket.idmlReports.set(fileId, report);
+        }
+        return { snapshot: full, reusedFrom304: false };
+      }
+
+      const result = await apiClient.getProjectSummarySnapshot(projectId, {
+        ifNoneMatch: bucket.summary ? bucket.summaryEtag : null,
+        signal,
+      });
+
+      if (result.notModified && bucket.summary) {
+        bucket.summaryEtag = result.etag ?? bucket.summaryEtag;
+        return {
+          snapshot: mergeSummaryWithHydratedDetails(bucket.summary, {
+            articles: bucket.articles,
+            idmlReports: bucket.idmlReports,
+          }),
+          reusedFrom304: true,
+        };
+      }
+
+      if (result.notModified) {
+        // Defensive fallback if 304 arrived without a local summary entry
+        const retry = await apiClient.getProjectSummarySnapshot(projectId, { signal });
+        if (retry.notModified) {
+          throw new Error('Çalışma alanı özeti önbellekte bulunamadı.');
+        }
+        bucket.summary = retry.data;
+        bucket.summaryEtag = retry.etag;
+      } else {
+        bucket.summary = result.data;
+        bucket.summaryEtag = result.etag;
+      }
+
+      // Prune stale hydrated records no longer present in the summary
+      const activeArticleIds = new Set(bucket.summary.articles.map((a) => a.articleId));
+      for (const articleId of bucket.articles.keys()) {
+        if (!activeArticleIds.has(articleId)) {
+          bucket.articles.delete(articleId);
+          bucket.articleEtags.delete(articleId);
+        }
+      }
+      for (const fileId of bucket.idmlReports.keys()) {
+        if (!Object.prototype.hasOwnProperty.call(bucket.summary.idmlReports, fileId)) {
+          bucket.idmlReports.delete(fileId);
+          bucket.idmlReportEtags.delete(fileId);
+        }
+      }
+
+      return {
+        snapshot: mergeSummaryWithHydratedDetails(bucket.summary, {
+          articles: bucket.articles,
+          idmlReports: bucket.idmlReports,
+        }),
+        reusedFrom304: false,
+      };
+    },
+
+    async hydrateArticle(projectId, articleId, apiClient, signal) {
+      if (typeof apiClient.getProjectArticle !== 'function') {
+        return { snapshot: getMergedSnapshot(projectId), reusedFrom304: false };
+      }
+      const bucket = getBucket(projectId);
+      const cachedArticle = bucket.articles.get(articleId);
+      const result = await apiClient.getProjectArticle(projectId, articleId, {
+        ifNoneMatch: cachedArticle ? bucket.articleEtags.get(articleId) ?? null : null,
+        signal,
+      });
+      if (result.notModified && cachedArticle) {
+        bucket.articleEtags.set(articleId, result.etag ?? bucket.articleEtags.get(articleId) ?? null);
+        return { snapshot: getMergedSnapshot(projectId), reusedFrom304: true };
+      }
+      if (!result.notModified) {
+        bucket.articles.set(articleId, result.data);
+        bucket.articleEtags.set(articleId, result.etag);
+      }
+      return { snapshot: getMergedSnapshot(projectId), reusedFrom304: false };
+    },
+
+    async hydrateIdmlReport(projectId, fileId, apiClient, signal) {
+      if (typeof apiClient.getProjectIdmlReport !== 'function') {
+        return { snapshot: getMergedSnapshot(projectId), reusedFrom304: false };
+      }
+      const bucket = getBucket(projectId);
+      const cachedReport = bucket.idmlReports.get(fileId);
+      const result = await apiClient.getProjectIdmlReport(projectId, fileId, {
+        ifNoneMatch: cachedReport ? bucket.idmlReportEtags.get(fileId) ?? null : null,
+        signal,
+      });
+      if (result.notModified && cachedReport) {
+        bucket.idmlReportEtags.set(fileId, result.etag ?? bucket.idmlReportEtags.get(fileId) ?? null);
+        return { snapshot: getMergedSnapshot(projectId), reusedFrom304: true };
+      }
+      if (!result.notModified) {
+        bucket.idmlReports.set(fileId, result.data);
+        bucket.idmlReportEtags.set(fileId, result.etag);
+      }
+      return { snapshot: getMergedSnapshot(projectId), reusedFrom304: false };
+    },
+
+    seedArticle(projectId, article) {
+      const bucket = getBucket(projectId);
+      bucket.articles.set(article.articleId, article);
+    },
+
+    seedIdmlReport(projectId, report) {
+      const bucket = getBucket(projectId);
+      bucket.idmlReports.set(report.fileId, report);
+    },
+
+    getHydratedMaps(projectId) {
+      const bucket = getBucket(projectId);
+      return {
+        articles: bucket.articles,
+        idmlReports: bucket.idmlReports,
+      };
+    },
+
+    getMergedSnapshot,
+  };
+}
+
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
   const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
@@ -515,10 +876,16 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
   const snapshotRequestRef = useRef<AbortController | null>(null);
+  const detailHydrationRequestRef = useRef<AbortController | null>(null);
+  const snapshotCacheRef = useRef<WorkspaceSnapshotCache | null>(null);
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
+  if (snapshotCacheRef.current === null) {
+    snapshotCacheRef.current = createWorkspaceSnapshotCache();
+  }
   const sessionController = sessionControllerRef.current;
+  const snapshotCache = snapshotCacheRef.current;
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -585,6 +952,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     (nextProjectId: string) => {
       snapshotRequestRef.current?.abort();
       snapshotRequestRef.current = null;
+      detailHydrationRequestRef.current?.abort();
+      detailHydrationRequestRef.current = null;
       sessionController.activateProject(nextProjectId);
       setSnapshot(null);
       setAiProposals({});
@@ -699,7 +1068,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           activateProjectSession(projList.projects[0]?.projectId ?? '');
           return false;
         }
-        const snap = await apiClient.getProjectSnapshot(projectId, requestController.signal);
+        const { snapshot: snap } = await snapshotCache.fetchProjectSnapshot(
+          projectId,
+          apiClient,
+          requestController.signal
+        );
         if (!refresh.isCurrent()) return false;
         setSnapshot(snap);
         setSelectedFileId((current) =>
@@ -744,12 +1117,77 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         refresh.finish();
       }
     },
-    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController]
+    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController, snapshotCache]
   );
 
   useEffect(() => {
     void refreshWorkspace(selectedProjectId);
   }, [refreshWorkspace, selectedProjectId]);
+
+  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
+
+  useEffect(() => {
+    if (!activeSnapshot || !selectedProjectId) return;
+    const { articles: hydratedArticles, idmlReports: hydratedIdmlReports } =
+      snapshotCache.getHydratedMaps(selectedProjectId);
+    const { articleIds, idmlFileIds } = resolveWorkbenchHydrationTargets({
+      activeNav,
+      snapshot: activeSnapshot,
+      selectedFileId,
+      selectedIdmlFileId,
+      selectedArticleId,
+      designerSelection,
+      activeIssuePlan,
+      hydratedArticles,
+      hydratedIdmlReports,
+    });
+    if (articleIds.length === 0 && idmlFileIds.length === 0) return;
+
+    detailHydrationRequestRef.current?.abort();
+    const controller = new AbortController();
+    detailHydrationRequestRef.current = controller;
+    const session = sessionController.getCurrentSession();
+
+    void Promise.all([
+      ...articleIds.map((articleId) =>
+        snapshotCache.hydrateArticle(selectedProjectId, articleId, apiClient, controller.signal)
+      ),
+      ...idmlFileIds.map((fileId) =>
+        snapshotCache.hydrateIdmlReport(selectedProjectId, fileId, apiClient, controller.signal)
+      ),
+    ])
+      .then(() => {
+        if (controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
+        const merged = snapshotCache.getMergedSnapshot(selectedProjectId);
+        if (merged) {
+          setSnapshot(merged);
+        }
+      })
+      .catch(() => {
+        // Ignore aborted or transient detail hydration failures; view remains safely rendered with summary metadata.
+      })
+      .finally(() => {
+        if (detailHydrationRequestRef.current === controller) {
+          detailHydrationRequestRef.current = null;
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeIssuePlan,
+    activeNav,
+    activeSnapshot,
+    apiClient,
+    designerSelection,
+    selectedArticleId,
+    selectedFileId,
+    selectedIdmlFileId,
+    selectedProjectId,
+    sessionController,
+    snapshotCache,
+  ]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -763,10 +1201,20 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const applyIngestedFileResult = useCallback(
     async (
       op: WorkspaceOperationHandle,
-      res: { file: UploadedFileRecord; article?: { articleId: string } },
+      res: {
+        file: UploadedFileRecord;
+        article?: StructuredArticle;
+        idmlReport?: IdmlInspectionReport;
+      },
       banner: StatusBannerState
     ) => {
       if (!op.isCurrent()) return;
+      if (res.article) {
+        snapshotCache.seedArticle(op.session.projectId, res.article);
+      }
+      if (res.idmlReport) {
+        snapshotCache.seedIdmlReport(op.session.projectId, res.idmlReport);
+      }
       const refreshed = await refreshWorkspace(op.session.projectId, op.session);
       if (!op.isCurrent() || !refreshed) return;
       setSelectedFileId(res.file.fileId);
@@ -780,7 +1228,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       }
       setStatusBanner(banner);
     },
-    [refreshWorkspace]
+    [refreshWorkspace, snapshotCache]
   );
 
   const handleIngestedFileFailure = useCallback(
@@ -868,8 +1316,6 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       op.finish();
     }
   };
-
-  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
 
   const handleSaveIssuePlan = async (
     planId: string,

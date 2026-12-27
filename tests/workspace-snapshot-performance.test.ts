@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -19,7 +19,8 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { createAppServer } from '../server.ts';
-import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
@@ -490,6 +491,384 @@ test('narrow server routes and MCP get_project_overview succeed without calling 
     assert.equal(overviewJson.project.projectId, project.projectId);
     assert.equal(overviewJson.counts.idmlReports, 1);
     assert.equal(overviewJson.counts.articles, 1);
+
+    // 7. GET /api/projects/:projectId/design-dna
+    const dnaRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna`, {
+      headers: authHeaders,
+    });
+    assert.equal(dnaRes.status, 200);
+    const dnaBody = await dnaRes.json();
+    assert.equal(dnaBody.designProfile.profileId, `profile-${project.projectId}`);
+
+    // 8. GET /api/projects/:projectId/articles/:articleId/compiled-manuscript
+    const compiledRes = await fetch(
+      `${baseUrl}/api/projects/${project.projectId}/articles/${docxIngest.article!.articleId}/compiled-manuscript`,
+      { headers: authHeaders },
+    );
+    assert.equal(compiledRes.status, 200);
+    const compiledBody = await compiledRes.json();
+    assert.equal(compiledBody.contract.articleId, docxIngest.article!.articleId);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('ProjectRepository secondary indexes and projectRevision stay consistent across mutations, rollback faults, and reloads', async () => {
+  const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-index-test-'));
+  let injectFault = false;
+  try {
+    const repo = await createLeasedTestProjectRepository(dataRoot, {
+      fault: (stage) => {
+        if (injectFault && stage === 'manifest-write') {
+          throw new Error('SIMULATED_INDEX_ROLLBACK_FAULT');
+        }
+      },
+    });
+    await repo.ensureInitialized();
+
+    const projA = repo.createProject({ name: 'Index Proj A', publicationTitle: 'Pub A' });
+    const projB = repo.createProject({ name: 'Index Proj B', publicationTitle: 'Pub B' });
+    const revA1 = repo.getProjectRevision(projA.projectId);
+    const revB1 = repo.getProjectRevision(projB.projectId);
+    assert.equal(revA1, 1);
+    assert.equal(revB1, 1);
+    assert.equal(repo.getProjectRevision('missing-project'), null);
+
+    // Ingest IDML and DOCX into Project A, and a separate DOCX into Project B
+    const idmlA = await repo.ingestBuffer(
+      projA.projectId,
+      'a-layout.idml',
+      await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+      false,
+    );
+    const docxA = await repo.ingestBuffer(
+      projA.projectId,
+      'a-article.docx',
+      await buildSyntheticDocxBuffer('simple-article'),
+      false,
+    );
+    const docxB = await repo.ingestBuffer(
+      projB.projectId,
+      'b-article.docx',
+      await buildSyntheticDocxBuffer('complex-article'),
+      false,
+    );
+
+    const revA2 = repo.getProjectRevision(projA.projectId)!;
+    const revB2 = repo.getProjectRevision(projB.projectId)!;
+    assert.ok(revA2 > revA1!);
+    assert.ok(revB2 > revB1!);
+
+    // Verify per-project isolation via indexed getters
+    assert.equal(repo.getProjectFiles(projA.projectId).length, 2);
+    assert.equal(repo.getProjectFiles(projB.projectId).length, 1);
+    assert.equal(repo.getProjectArticles(projA.projectId).length, 1);
+    assert.equal(repo.getProjectArticles(projB.projectId).length, 1);
+    assert.equal(repo.getProjectArticle(projA.projectId, docxA.article!.articleId)?.articleId, docxA.article!.articleId);
+    assert.equal(repo.getProjectArticle(projA.projectId, docxB.article!.articleId), undefined);
+    assert.equal(repo.getProjectIdmlReport(projA.projectId, idmlA.file.fileId)?.fileId, idmlA.file.fileId);
+    assert.equal(repo.getProjectIdmlReport(projB.projectId, idmlA.file.fileId), undefined);
+
+    // Update issue plan on Project A and verify revision increments only for Project A
+    const planA = repo.getProjectIssuePlans(projA.projectId)[0]!;
+    repo.saveIssuePlan({
+      ...planA,
+      version: planA.version + 1,
+      issueTitle: 'Updated Plan A',
+    });
+    const revA3 = repo.getProjectRevision(projA.projectId)!;
+    assert.equal(revA3, revA2 + 1);
+    assert.equal(repo.getProjectRevision(projB.projectId), revB2);
+
+    // Save an issue composition on Project A and verify listIssueCompositions index
+    repo.saveIssueComposition({
+      schemaVersion: SCHEMA_VERSION,
+      compositionId: 'comp-idx-01',
+      jobId: 'job-idx-01',
+      projectId: projA.projectId,
+      planId: planA.planId,
+      planVersion: planA.version + 1,
+      idmlSourceFileId: idmlA.file.fileId,
+      idmlSourceSha256: idmlA.file.sha256,
+      articles: [
+        {
+          articleId: docxA.article!.articleId,
+          docxFileId: docxA.file.fileId,
+          docxSha256: docxA.file.sha256,
+          targetStoryId: 'u320',
+          blocks: docxA.article!.segments.map((segment, orderIndex) => ({
+            sourceBlockId: segment.sourceBlockId,
+            orderIndex,
+            role: segment.role,
+            preservationStatus: segment.preservationStatus,
+          })),
+        },
+      ],
+      requestDigest: 'a'.repeat(64),
+      lifecycleStatus: 'queued',
+      warnings: [],
+      overset: 'not-measured',
+      nativeLayoutVerified: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const revA4 = repo.getProjectRevision(projA.projectId)!;
+    assert.equal(revA4, revA3 + 1);
+    assert.equal(repo.listIssueCompositions(projA.projectId).length, 1);
+    assert.equal(repo.listIssueCompositions(projB.projectId).length, 0);
+
+    // Inject persistence rollback fault on issue plan update and file ingestion
+    injectFault = true;
+    assert.throws(() => {
+      repo.saveIssuePlan({
+        ...planA,
+        version: planA.version + 2,
+        issueTitle: 'Should Roll Back',
+      });
+    }, /SIMULATED_INDEX_ROLLBACK_FAULT/);
+    await assert.rejects(
+      repo.ingestBuffer(projA.projectId, 'rollback-file.docx', await buildSyntheticDocxBuffer('simple-article'), false),
+      /SIMULATED_INDEX_ROLLBACK_FAULT/,
+    );
+    injectFault = false;
+
+    // Committed revision, files, articles, plans, and compositions remain intact after rollback
+    assert.equal(repo.getProjectRevision(projA.projectId), revA4);
+    assert.equal(repo.getProjectFiles(projA.projectId).length, 2);
+    assert.equal(repo.getProjectArticles(projA.projectId).length, 1);
+    assert.equal(repo.getProjectIssuePlans(projA.projectId)[0]!.issueTitle, 'Updated Plan A');
+    assert.equal(repo.listIssueCompositions(projA.projectId).length, 1);
+
+    // Fresh repository instance reloading from disk rebuilds all secondary indexes
+    await releaseLeasedTestProjectRepository(repo);
+    const reloaded = await createLeasedTestProjectRepository(dataRoot);
+    await reloaded.ensureInitialized();
+    assert.equal(reloaded.getProjectFiles(projA.projectId).length, 2);
+    assert.equal(reloaded.getProjectArticles(projA.projectId).length, 1);
+    assert.equal(reloaded.listIssueCompositions(projA.projectId).length, 1);
+    assert.equal(reloaded.getProjectFiles(projB.projectId).length, 1);
+    assert.equal(reloaded.getProjectRevision(projA.projectId), 1);
+    await releaseLeasedTestProjectRepository(reloaded);
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/projects/:projectId supports ETag/304 without serialization, async gzip without gzipSync, ?view=summary, and project-scoped detail endpoints', async () => {
+  // Confirm server.ts does not use synchronous gzipSync
+  const serverSource = readFileSync(path.resolve('server.ts'), 'utf8');
+  assert.equal(serverSource.includes('gzipSync'), false);
+
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-etag-summary-'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
+  await repository.ensureInitialized();
+  const projectA = repository.createProject({ name: 'Project A', publicationTitle: 'Pub A' });
+  const projectB = repository.createProject({ name: 'Project B', publicationTitle: 'Pub B' });
+
+  const idmlA = await repository.ingestBuffer(
+    projectA.projectId,
+    'issue-a.idml',
+    await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+    false,
+  );
+  const docxA = await repository.ingestBuffer(
+    projectA.projectId,
+    'article-a.docx',
+    await buildSyntheticDocxBuffer('complex-article'),
+    false,
+  );
+  const idmlB = await repository.ingestBuffer(
+    projectB.projectId,
+    'issue-b.idml',
+    await buildSyntheticIdmlBuffer('threaded-story'),
+    false,
+  );
+  const docxB = await repository.ingestBuffer(
+    projectB.projectId,
+    'article-b.docx',
+    await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+
+  const app = await createAppServer({ dataRoot: tempRoot, projectRepository: repository });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const tokenHeader = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+
+  try {
+    // 1. Default full GET /api/projects/:projectId emits strong ETag, Vary, Cache-Control, and full legacy JSON shape
+    const fullRes = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}`, {
+      headers: { ...tokenHeader, 'Accept-Encoding': 'gzip' },
+    });
+    assert.equal(fullRes.statusCode, 200);
+    assert.equal(fullRes.headers['content-encoding'], 'gzip');
+    assert.equal(fullRes.headers['vary'], 'Accept-Encoding');
+    assert.equal(fullRes.headers['cache-control'], 'no-store');
+    const fullEtag = String(fullRes.headers['etag'] ?? '');
+    assert.match(fullEtag, /^"proj-/);
+    const fullBody = JSON.parse(gunzipSync(fullRes.body).toString('utf8'));
+    assert.ok(Array.isArray(fullBody.archetypes));
+    assert.ok(fullBody.articles[0].segments.length > 0);
+    assert.ok(fullBody.idmlReports[idmlA.file.fileId].spreads.length > 0);
+
+    // 2. Conditional 304 Not Modified returns immediately without calling getWorkspaceSnapshot
+    const originalGetSnapshot = repository.getWorkspaceSnapshot.bind(repository);
+    let snapshotCallsDuring304 = 0;
+    repository.getWorkspaceSnapshot = (projectId: string) => {
+      snapshotCallsDuring304 += 1;
+      return originalGetSnapshot(projectId);
+    };
+    try {
+      const notModifiedRes = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}`, {
+        headers: { ...tokenHeader, 'Accept-Encoding': 'gzip', 'If-None-Match': fullEtag },
+      });
+      assert.equal(notModifiedRes.statusCode, 304);
+      assert.equal(notModifiedRes.body.byteLength, 0);
+      assert.equal(notModifiedRes.headers['etag'], fullEtag);
+      assert.equal(notModifiedRes.headers['vary'], 'Accept-Encoding');
+      assert.equal(snapshotCallsDuring304, 0);
+    } finally {
+      repository.getWorkspaceSnapshot = originalGetSnapshot;
+    }
+
+    // 3. ?view=summary omits duplicate top-level archetypes, article segments, and IDML spread/frame/story arrays
+    const summaryRes = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}?view=summary`, {
+      headers: { ...tokenHeader, 'Accept-Encoding': 'identity' },
+    });
+    assert.equal(summaryRes.statusCode, 200);
+    assert.equal(summaryRes.headers['vary'], 'Accept-Encoding');
+    const summaryEtag = String(summaryRes.headers['etag'] ?? '');
+    assert.ok(summaryEtag.length > 0);
+    assert.notEqual(summaryEtag, fullEtag);
+    const summaryBody = JSON.parse(summaryRes.body.toString('utf8'));
+    assert.equal('archetypes' in summaryBody, false);
+    assert.ok(Array.isArray(summaryBody.designProfile.archetypes));
+    assert.equal(summaryBody.articles.length, 1);
+    assert.equal('segments' in summaryBody.articles[0], false);
+    assert.equal('images' in summaryBody.articles[0], false);
+    assert.equal(summaryBody.articles[0].segmentCount, fullBody.articles[0].segments.length);
+    assert.equal(summaryBody.articles[0].summaryOnly, true);
+
+    const summaryIdml = summaryBody.idmlReports[idmlA.file.fileId];
+    assert.ok(summaryIdml);
+    assert.equal('spreads' in summaryIdml, false);
+    assert.equal('textFrames' in summaryIdml, false);
+    assert.equal('imageFrames' in summaryIdml, false);
+    assert.equal('stories' in summaryIdml, false);
+    assert.equal('findings' in summaryIdml, false);
+    assert.equal(summaryIdml.summaryOnly, true);
+    assert.equal(summaryIdml.counts.spreads, fullBody.idmlReports[idmlA.file.fileId].counts.spreads);
+    assert.ok(summaryRes.body.byteLength < Buffer.byteLength(JSON.stringify(fullBody), 'utf8'));
+
+    // Summary 304 Not Modified
+    const summary304 = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}?view=summary`, {
+      headers: { ...tokenHeader, 'If-None-Match': summaryEtag },
+    });
+    assert.equal(summary304.statusCode, 304);
+    assert.equal(summary304.body.byteLength, 0);
+
+    // Invalid ?view parameter returns 400
+    const badViewRes = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}?view=unknown`, {
+      headers: tokenHeader,
+    });
+    assert.equal(badViewRes.statusCode, 400);
+
+    // 4. Detail endpoints return full article and IDML records with ETag, 304, async gzip, and 404 on cross-project access
+    const articleRes = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/articles/${docxA.article!.articleId}`,
+      { headers: { ...tokenHeader, 'Accept-Encoding': 'gzip' } },
+    );
+    assert.equal(articleRes.statusCode, 200);
+    assert.equal(articleRes.headers['content-encoding'], 'gzip');
+    assert.equal(articleRes.headers['vary'], 'Accept-Encoding');
+    assert.equal(articleRes.headers['cache-control'], 'no-store');
+    const articleEtag = String(articleRes.headers['etag'] ?? '');
+    assert.ok(articleEtag.length > 0);
+    const articleDetail = JSON.parse(gunzipSync(articleRes.body).toString('utf8'));
+    assert.deepEqual(articleDetail, fullBody.articles[0]);
+
+    const article304 = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/articles/${docxA.article!.articleId}`,
+      { headers: { ...tokenHeader, 'If-None-Match': articleEtag } },
+    );
+    assert.equal(article304.statusCode, 304);
+
+    const idmlRes = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/idml-reports/${idmlA.file.fileId}`,
+      { headers: { ...tokenHeader, 'Accept-Encoding': 'gzip' } },
+    );
+    assert.equal(idmlRes.statusCode, 200);
+    assert.equal(idmlRes.headers['content-encoding'], 'gzip');
+    assert.equal(idmlRes.headers['vary'], 'Accept-Encoding');
+    const idmlEtag = String(idmlRes.headers['etag'] ?? '');
+    assert.ok(idmlEtag.length > 0);
+    const idmlDetail = JSON.parse(gunzipSync(idmlRes.body).toString('utf8'));
+    assert.deepEqual(idmlDetail, fullBody.idmlReports[idmlA.file.fileId]);
+
+    const idml304 = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/idml-reports/${idmlA.file.fileId}`,
+      { headers: { ...tokenHeader, 'If-None-Match': idmlEtag } },
+    );
+    assert.equal(idml304.statusCode, 304);
+
+    // Cross-project access returns 404
+    const crossArticle = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/articles/${docxB.article!.articleId}`,
+      { headers: tokenHeader },
+    );
+    assert.equal(crossArticle.statusCode, 404);
+
+    const crossIdml = await rawHttpRequest(
+      baseUrl,
+      `/api/projects/${projectA.projectId}/idml-reports/${idmlB.file.fileId}`,
+      { headers: tokenHeader },
+    );
+    assert.equal(crossIdml.statusCode, 404);
+
+    // Mutation bumps projectRevision and produces a fresh ETag (no stale 304)
+    const planA = repository.getProjectIssuePlans(projectA.projectId)[0]!;
+    repository.saveIssuePlan({ ...planA, version: planA.version + 1, issueTitle: 'Mutated Plan' });
+    const afterMutateRes = await rawHttpRequest(baseUrl, `/api/projects/${projectA.projectId}?view=summary`, {
+      headers: { ...tokenHeader, 'If-None-Match': summaryEtag },
+    });
+    assert.equal(afterMutateRes.statusCode, 200);
+    assert.notEqual(afterMutateRes.headers['etag'], summaryEtag);
+
+    // 5. Read-only server mode also permits the new read-only detail endpoints
+    const roRepository = new ProjectRepository(path.join(tempRoot, 'projects-v1'), undefined, { accessMode: 'read-only' });
+    await roRepository.ensureInitialized();
+    const roApp = await createAppServer({ dataRoot: tempRoot, projectRepository: roRepository, readOnly: true });
+    const roServer = roApp.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => roServer.once('listening', resolve));
+    const roAddress = roServer.address();
+    assert.ok(roAddress && typeof roAddress === 'object');
+    const roBaseUrl = `http://127.0.0.1:${roAddress.port}`;
+    const roToken = { 'X-FolioWeave-Local-Token': String(roApp.locals.localApiToken) };
+    try {
+      const roArt = await rawHttpRequest(
+        roBaseUrl,
+        `/api/projects/${projectA.projectId}/articles/${docxA.article!.articleId}`,
+        { headers: roToken },
+      );
+      assert.equal(roArt.statusCode, 200);
+      const roIdml = await rawHttpRequest(
+        roBaseUrl,
+        `/api/projects/${projectA.projectId}/idml-reports/${idmlA.file.fileId}`,
+        { headers: roToken },
+      );
+      assert.equal(roIdml.statusCode, 200);
+    } finally {
+      await new Promise<void>((resolve) => roServer.close(() => resolve()));
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tempRoot, { recursive: true, force: true });

@@ -101,6 +101,35 @@ export interface WorkspaceSnapshot {
   designDna?: ProjectDesignDnaSummaryDto;
 }
 
+export type IdmlInspectionReportSummary = Omit<
+  IdmlInspectionReport,
+  'zipManifest' | 'spreads' | 'stories' | 'textFrames' | 'imageFrames' | 'styles' | 'swatches' | 'fonts' | 'findings'
+> & {
+  findingsCount: number;
+  summaryOnly: true;
+};
+
+export type StructuredArticleSummary = Omit<StructuredArticle, 'segments' | 'images'> & {
+  segmentCount: number;
+  imageCount: number;
+  summaryOnly: true;
+};
+
+export interface WorkspaceSummarySnapshot {
+  project: ProjectRecord;
+  files: UploadedFileRecord[];
+  idmlReports: Record<string, IdmlInspectionReportSummary>;
+  articles: StructuredArticleSummary[];
+  issuePlans: VersionedIssuePlan[];
+  issueCompositions: IssueCompositionRecord[];
+  designProfile: DesignProfile;
+  designDna?: ProjectDesignDnaSummaryDto;
+}
+
+export type ConditionalFetchResult<T> =
+  | { notModified: true; etag: string | null }
+  | { notModified: false; etag: string | null; data: T };
+
 export interface GeneratedArtifactRecord {
   kind: string;
   fileId: string;
@@ -244,6 +273,23 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+async function handleConditionalJson<T>(
+  res: Response,
+  fallbackEtag?: string | null
+): Promise<ConditionalFetchResult<T>> {
+  const etag = res.headers.get('etag') ?? fallbackEtag ?? null;
+  if (res.status === 304) {
+    return { notModified: true, etag };
+  }
+  const data = await handleJson<T>(res);
+  return { notModified: false, etag, data };
+}
+
+function buildConditionalHeaders(ifNoneMatch?: string | null): Record<string, string> | undefined {
+  if (!ifNoneMatch) return undefined;
+  return { 'If-None-Match': ifNoneMatch };
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
@@ -269,6 +315,44 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getProjectSummarySnapshot(
+    projectId: string,
+    options?: { ifNoneMatch?: string | null; signal?: AbortSignal }
+  ): Promise<ConditionalFetchResult<WorkspaceSummarySnapshot>> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}?view=summary`, {
+      headers: buildConditionalHeaders(options?.ifNoneMatch),
+      signal: options?.signal,
+    }).then((r) => handleConditionalJson<WorkspaceSummarySnapshot>(r, options?.ifNoneMatch));
+  },
+
+  getProjectArticle(
+    projectId: string,
+    articleId: string,
+    options?: { ifNoneMatch?: string | null; signal?: AbortSignal }
+  ): Promise<ConditionalFetchResult<StructuredArticle>> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}`,
+      {
+        headers: buildConditionalHeaders(options?.ifNoneMatch),
+        signal: options?.signal,
+      }
+    ).then((r) => handleConditionalJson<StructuredArticle>(r, options?.ifNoneMatch));
+  },
+
+  getProjectIdmlReport(
+    projectId: string,
+    fileId: string,
+    options?: { ifNoneMatch?: string | null; signal?: AbortSignal }
+  ): Promise<ConditionalFetchResult<IdmlInspectionReport>> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/idml-reports/${encodeURIComponent(fileId)}`,
+      {
+        headers: buildConditionalHeaders(options?.ifNoneMatch),
+        signal: options?.signal,
+      }
+    ).then((r) => handleConditionalJson<IdmlInspectionReport>(r, options?.ifNoneMatch));
   },
 
   getCompiledManuscript(

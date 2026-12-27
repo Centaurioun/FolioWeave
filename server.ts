@@ -2,8 +2,8 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { gzipSync } from 'node:zlib';
-import { types as nodeTypes } from 'node:util';
+import { gzip } from 'node:zlib';
+import { promisify, types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
@@ -193,6 +193,32 @@ const DesignDnaOverrideRequestSchema = z.object({
   overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
   expectedStateVersion: z.number().int().positive(),
 }).strict();
+
+const gzipAsync = promisify(gzip);
+
+const MAX_RESPONSE_CACHE_ENTRIES = 64;
+
+interface CachedJsonResponseEntry {
+  jsonBuffer: Buffer;
+  gzipBuffer?: Buffer;
+  gzipPromise?: Promise<Buffer>;
+}
+
+function normalizeEtagValue(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') || trimmed.startsWith('w/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function ifNoneMatchMatches(ifNoneMatchHeader: string | undefined, etag: string): boolean {
+  if (!ifNoneMatchHeader) return false;
+  const trimmed = ifNoneMatchHeader.trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+  const target = normalizeEtagValue(etag);
+  return trimmed
+    .split(',')
+    .some((candidate) => normalizeEtagValue(candidate) === target);
+}
 
 function acceptsGzip(acceptEncoding: string | undefined): boolean {
   if (!acceptEncoding) return false;
@@ -574,6 +600,76 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     });
 
   const app = express();
+  const responseCache = new Map<string, CachedJsonResponseEntry>();
+  const getOrBuildCachedEntry = (
+    cacheKey: string,
+    buildPayload: () => unknown,
+  ): CachedJsonResponseEntry | null => {
+    const existing = responseCache.get(cacheKey);
+    if (existing) {
+      responseCache.delete(cacheKey);
+      responseCache.set(cacheKey, existing);
+      return existing;
+    }
+    const payload = buildPayload();
+    if (payload === null || payload === undefined) return null;
+    const entry: CachedJsonResponseEntry = {
+      jsonBuffer: Buffer.from(JSON.stringify(payload), 'utf8'),
+    };
+    responseCache.set(cacheKey, entry);
+    while (responseCache.size > MAX_RESPONSE_CACHE_ENTRIES) {
+      const oldestKey = responseCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      responseCache.delete(oldestKey);
+    }
+    return entry;
+  };
+  const sendConditionalJsonResponse = async (
+    req: express.Request,
+    res: express.Response,
+    options: {
+      etag: string;
+      cacheKey: string;
+      buildPayload: () => unknown;
+      notFoundError: string;
+    },
+  ) => {
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('ETag', options.etag);
+    if (ifNoneMatchMatches(req.header('if-none-match'), options.etag)) {
+      return res.status(304).end();
+    }
+    const entry = getOrBuildCachedEntry(options.cacheKey, options.buildPayload);
+    if (!entry) {
+      return res.status(404).json({ error: options.notFoundError });
+    }
+    if (acceptsGzip(req.header('accept-encoding'))) {
+      let compressed = entry.gzipBuffer;
+      if (!compressed) {
+        if (!entry.gzipPromise) {
+          entry.gzipPromise = gzipAsync(entry.jsonBuffer).then(
+            (buf) => {
+              entry.gzipBuffer = buf;
+              entry.gzipPromise = undefined;
+              return buf;
+            },
+            (err) => {
+              entry.gzipPromise = undefined;
+              throw err;
+            },
+          );
+        }
+        compressed = await entry.gzipPromise;
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Length', String(compressed.byteLength));
+      return res.status(200).end(compressed);
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Length', String(entry.jsonBuffer.byteLength));
+    return res.status(200).end(entry.jsonBuffer);
+  };
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
@@ -613,6 +709,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (readOnly) {
     const readOnlyApiRoutes: ReadonlyArray<[string, RegExp]> = [
       ['GET', /^\/api\/health$/], ['GET', /^\/api\/projects$/], ['GET', /^\/api\/projects\/[^/]+$/],
+      ['GET', /^\/api\/projects\/[^/]+\/articles\/[^/]+$/], ['GET', /^\/api\/projects\/[^/]+\/idml-reports\/[^/]+$/],
       ['GET', /^\/api\/files\/[^/]+\/inspection$/], ['GET', /^\/api\/files\/[^/]+\/articles$/],
       ['GET', /^\/api\/files\/[^/]+\/download$/], ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
       ['GET', /^\/api\/compositions\/[^/]+$/], ['GET', /^\/api\/issue-plans\/[^/]+$/],
@@ -1004,21 +1101,83 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  // 4. GET /api/projects/:projectId
-  app.get('/api/projects/:projectId', (req, res) => {
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+  // 4. GET /api/projects/:projectId (supports optional ?view=summary, ETag/304, and async gzip)
+  app.get('/api/projects/:projectId', async (req, res) => {
+    const rawView = req.query.view;
+    if (rawView !== undefined && rawView !== 'full' && rawView !== 'summary') {
+      return res.status(400).json({ error: 'INVALID_VIEW_MODE' });
+    }
+    const view: 'full' | 'summary' = rawView === 'summary' ? 'summary' : 'full';
+    const projectId = req.params.projectId;
+    const revision = repository.getProjectRevision(projectId);
+    if (revision === null) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    res.setHeader('Vary', 'Accept-Encoding');
-    if (acceptsGzip(req.header('accept-encoding'))) {
-      const compressed = gzipSync(Buffer.from(JSON.stringify(snap), 'utf8'));
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Length', String(compressed.byteLength));
-      return res.status(200).end(compressed);
+    const etag = `"proj-${projectId}-r${revision}-${view}"`;
+    const cacheKey = `project:${projectId}:r${revision}:${view}`;
+    try {
+      return await sendConditionalJsonResponse(req, res, {
+        etag,
+        cacheKey,
+        buildPayload: () =>
+          view === 'summary'
+            ? repository.getWorkspaceSummarySnapshot(projectId)
+            : repository.getWorkspaceSnapshot(projectId),
+        notFoundError: 'Proje bulunamadı.',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
     }
-    return res.json(snap);
+  });
+
+  // 4b. GET /api/projects/:projectId/articles/:articleId (read-only detail with ETag/304 + async gzip)
+  app.get('/api/projects/:projectId/articles/:articleId', async (req, res) => {
+    const { projectId, articleId } = req.params;
+    const revision = repository.getProjectRevision(projectId);
+    if (revision === null) {
+      return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+    }
+    const article = repository.getProjectArticle(projectId, articleId);
+    if (!article) {
+      return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
+    }
+    const etag = `"art-${projectId}-${articleId}-r${revision}-${article.sourceSha256.slice(0, 16)}"`;
+    const cacheKey = `article:${projectId}:${articleId}:r${revision}`;
+    try {
+      return await sendConditionalJsonResponse(req, res, {
+        etag,
+        cacheKey,
+        buildPayload: () => article,
+        notFoundError: 'ARTICLE_NOT_FOUND',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // 4c. GET /api/projects/:projectId/idml-reports/:fileId (read-only detail with ETag/304 + async gzip)
+  app.get('/api/projects/:projectId/idml-reports/:fileId', async (req, res) => {
+    const { projectId, fileId } = req.params;
+    const revision = repository.getProjectRevision(projectId);
+    if (revision === null) {
+      return res.status(404).json({ error: 'IDML_REPORT_NOT_FOUND' });
+    }
+    const report = repository.getProjectIdmlReport(projectId, fileId);
+    if (!report) {
+      return res.status(404).json({ error: 'IDML_REPORT_NOT_FOUND' });
+    }
+    const etag = `"idml-${projectId}-${fileId}-r${revision}-${report.sha256.slice(0, 16)}"`;
+    const cacheKey = `idml:${projectId}:${fileId}:r${revision}`;
+    try {
+      return await sendConditionalJsonResponse(req, res, {
+        etag,
+        cacheKey,
+        buildPayload: () => report,
+        notFoundError: 'IDML_REPORT_NOT_FOUND',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
@@ -1056,8 +1215,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const designProfile = repository.getProjectDesignProfile(req.params.projectId);
+    if (!designProfile) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
     const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
@@ -1065,7 +1224,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       : undefined;
     const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
+      designProfile,
       designDna,
     });
   });
@@ -1502,11 +1661,13 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', async (req, res) => {
     try {
-      const snapshot = repository.getWorkspaceSnapshot(req.params.projectId);
-      if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
+      if (!repository.hasProject(req.params.projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
       const article = repository.getArticle(req.params.articleId);
       if (!article) return res.status(404).json({ error: 'ARTICLE_NOT_FOUND' });
-      const sourceFile = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+      const candidateFile = repository.getFile(article.sourceFileId);
+      const sourceFile = candidateFile && candidateFile.projectId === req.params.projectId && candidateFile.kind === 'docx'
+        ? candidateFile
+        : undefined;
       const sourceDocxBytes = sourceFile ? repository.getFileBuffer(sourceFile.fileId) : undefined;
       if (!sourceFile || !sourceDocxBytes) return res.status(404).json({ error: 'ARTICLE_SOURCE_DOCX_NOT_FOUND' });
       const compiled = await compileArticleForComposition({
@@ -2171,7 +2332,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           const assertFresh = createExecutionDispatchFence(() => {
             const composition = repository.getIssueComposition(descriptor.compositionId);
             const complete = isIssueCompositionRecordComplete(composition) ? composition : undefined;
-            const workspace = composition && repository.getWorkspaceSnapshot(composition.projectId);
+            const project = composition ? (repository.getProject(composition.projectId) ?? null) : null;
+            const designProfile = composition ? repository.getProjectDesignProfile(composition.projectId) : null;
             const fileIds = [...new Set([
               descriptor.fileId,
               ...(complete ? [complete.idmlSourceFileId, ...complete.articles.map(a => a.docxFileId)] : []),
@@ -2190,8 +2352,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
               files: fileIds.map(id => ({ id, record: repository.getFile(id) ?? null,
                 bytesSha256: hashBytes(repository.getFileBuffer(id)) })),
               articles: articleIds.map(id => ({ id, record: repository.getArticle(id) ?? null })),
-              project: workspace?.project ?? null,
-              designProfile: workspace?.designProfile ?? null,
+              project,
+              designProfile,
             };
           });
           const resolved = await resolveExecutionDescriptor(descriptor);

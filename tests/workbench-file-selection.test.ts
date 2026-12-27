@@ -5,13 +5,17 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   createEmptyWorkspaceFileSelection,
   createWorkspaceSessionController,
+  createWorkspaceSnapshotCache,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
   reconcileWorkspaceFileSelection,
   resolveArchiveFileSelection,
+  resolveWorkbenchHydrationTargets,
   workspaceSnapshotForProject,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
 import { LayoutWorkspaceView } from '../src/components/LayoutWorkspaceView.tsx';
-import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
-import type { WorkspaceSnapshot } from '../src/lib/api.ts';
+import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord } from '../packages/contracts/src/index.ts';
+import type { WorkspaceSnapshot, WorkspaceSummarySnapshot } from '../src/lib/api.ts';
 import { api } from '../src/lib/api.ts';
 
 function makeFile(
@@ -320,4 +324,243 @@ test('snapshot and project-list reads forward the owning session AbortSignal', a
     globalThis.fetch = originalFetch;
   }
   assert.deepEqual(receivedSignals, [controller.signal, controller.signal, controller.signal]);
+});
+
+test('createWorkspaceSnapshotCache sends If-None-Match, reuses state on 304, and hydrates article/IDML details on demand', async () => {
+  const fullReport = makeReport('idml-1', 'spread-1', 'story-1');
+  const fullArticle: StructuredArticle = {
+    schemaVersion: '1.0.0',
+    articleId: 'art-1',
+    sourceFileId: 'docx-1',
+    sourceFileName: 'essay.docx',
+    sourceSha256: 'c'.repeat(64),
+    importedAt: '2026-10-25T00:00:00Z',
+    editorialType: 'essay',
+    title: 'Anadolu Mimarisi',
+    bylineCandidate: 'Yazar',
+    subtitleCandidate: null,
+    segments: [
+      {
+        sourceBlockId: 'block-1',
+        orderIndex: 0,
+        role: 'body',
+        styleName: 'Normal',
+        headingLevel: null,
+        text: 'Tam paragraf metni',
+        charCount: 18,
+        wordCount: 3,
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+        unsupportedFormattingFlags: [],
+        revisions: [],
+        referencedFootnoteIds: [],
+        preservationStatus: 'preserved',
+        notes: [],
+      },
+    ],
+    images: [],
+    lossAccounting: {
+      totalSourceBlocks: 1,
+      preservedBlocks: 1,
+      reviewRequiredBlocks: 0,
+      unsupportedBlocks: 0,
+      totalCharactersExtracted: 18,
+      totalWordsExtracted: 3,
+      footnotesDetected: 0,
+      unlinkedFootnotesCount: 0,
+      trackedInsertionsCount: 0,
+      trackedDeletionsCount: 0,
+      tablesDetected: 0,
+      embeddedMediaCount: 0,
+      warnings: [],
+    },
+    classificationMethod: 'deterministic-heuristic',
+    classificationReviewRequired: false,
+    isSampleData: false,
+  };
+
+  const summary: WorkspaceSummarySnapshot = {
+    project: {
+      projectId: 'proj-a',
+      name: 'Proj A',
+      publicationTitle: 'Pub A',
+      createdAt: '2026-10-25T00:00:00Z',
+      isSampleData: false,
+    },
+    files: [makeFile('idml-1', 'idml', 'issue.idml', 'proj-a'), makeFile('docx-1', 'docx', 'essay.docx', 'proj-a')],
+    idmlReports: {
+      'idml-1': {
+        schemaVersion: '1.0.0',
+        fileId: fullReport.fileId,
+        fileName: fullReport.fileName,
+        sha256: fullReport.sha256,
+        documentFingerprint: fullReport.documentFingerprint,
+        inspectedAt: fullReport.inspectedAt,
+        idmlVersion: fullReport.idmlVersion,
+        status: fullReport.status,
+        previewMode: fullReport.previewMode,
+        counts: fullReport.counts,
+        findingsCount: 0,
+        isSampleData: false,
+        summaryOnly: true,
+      },
+    },
+    articles: [
+      {
+        schemaVersion: '1.0.0',
+        articleId: fullArticle.articleId,
+        sourceFileId: fullArticle.sourceFileId,
+        sourceFileName: fullArticle.sourceFileName,
+        sourceSha256: fullArticle.sourceSha256,
+        importedAt: fullArticle.importedAt,
+        editorialType: fullArticle.editorialType,
+        title: fullArticle.title,
+        bylineCandidate: fullArticle.bylineCandidate,
+        subtitleCandidate: fullArticle.subtitleCandidate,
+        lossAccounting: fullArticle.lossAccounting,
+        classificationMethod: fullArticle.classificationMethod,
+        classificationReviewRequired: fullArticle.classificationReviewRequired,
+        isSampleData: fullArticle.isSampleData,
+        segmentCount: 1,
+        imageCount: 0,
+        summaryOnly: true,
+      },
+    ],
+    issuePlans: [],
+    issueCompositions: [],
+    designProfile: {
+      schemaVersion: '1.0.0',
+      profileId: 'profile-proj-a',
+      version: '1.0.0',
+      publicationName: 'Pub A',
+      issueLineageCount: 1,
+      pageDimensionsMm: null,
+      globalTokens: {
+        fontFamilies: [],
+        primaryBodySizePt: null,
+        primaryLeadingPt: null,
+        swatches: [],
+        columnGrid: '2 cols',
+      },
+      rules: [],
+      archetypes: [],
+      isSampleData: false,
+    },
+  };
+
+  const sentSummaryEtags: Array<string | null | undefined> = [];
+  const mockApi = {
+    getProjectSnapshot: async () => {
+      throw new Error('Should use getProjectSummarySnapshot');
+    },
+    getProjectSummarySnapshot: async (
+      _projectId: string,
+      options?: { ifNoneMatch?: string | null; signal?: AbortSignal }
+    ) => {
+      sentSummaryEtags.push(options?.ifNoneMatch);
+      if (options?.ifNoneMatch === '"proj-proj-a-r1-summary"') {
+        return { notModified: true as const, etag: '"proj-proj-a-r1-summary"' };
+      }
+      return { notModified: false as const, etag: '"proj-proj-a-r1-summary"', data: summary };
+    },
+    getProjectArticle: async () => ({
+      notModified: false as const,
+      etag: '"art-proj-a-art-1-r1"',
+      data: fullArticle,
+    }),
+    getProjectIdmlReport: async () => ({
+      notModified: false as const,
+      etag: '"idml-proj-a-idml-1-r1"',
+      data: fullReport,
+    }),
+  };
+
+  const cache = createWorkspaceSnapshotCache();
+
+  // First load fetches summary without If-None-Match; detail arrays start empty
+  const first = await cache.fetchProjectSnapshot('proj-a', mockApi);
+  assert.equal(first.reusedFrom304, false);
+  assert.equal(first.snapshot.articles[0]!.segments.length, 0);
+  assert.equal(first.snapshot.idmlReports['idml-1']!.spreads.length, 0);
+  assert.deepEqual(first.snapshot.archetypes, summary.designProfile.archetypes);
+
+  // Overview view requires zero detail fetches
+  const overviewTargets = resolveWorkbenchHydrationTargets({
+    activeNav: 'kontrol-merkezi',
+    snapshot: first.snapshot,
+    selectedFileId: 'idml-1',
+    selectedIdmlFileId: 'idml-1',
+    selectedArticleId: 'art-1',
+    designerSelection: null,
+    activeIssuePlan: null,
+    hydratedArticles: cache.getHydratedMaps('proj-a').articles,
+    hydratedIdmlReports: cache.getHydratedMaps('proj-a').idmlReports,
+  });
+  assert.deepEqual(overviewTargets, { articleIds: [], idmlFileIds: [] });
+
+  // Navigating to icerik-kutuphanesi requests only the selected article
+  const articleTargets = resolveWorkbenchHydrationTargets({
+    activeNav: 'icerik-kutuphanesi',
+    snapshot: first.snapshot,
+    selectedFileId: 'idml-1',
+    selectedIdmlFileId: 'idml-1',
+    selectedArticleId: 'art-1',
+    designerSelection: null,
+    activeIssuePlan: null,
+    hydratedArticles: cache.getHydratedMaps('proj-a').articles,
+    hydratedIdmlReports: cache.getHydratedMaps('proj-a').idmlReports,
+  });
+  assert.deepEqual(articleTargets, { articleIds: ['art-1'], idmlFileIds: [] });
+
+  const afterArticle = await cache.hydrateArticle('proj-a', 'art-1', mockApi);
+  assert.equal(afterArticle.snapshot!.articles[0]!.segments.length, 1);
+  assert.equal(afterArticle.snapshot!.articles[0]!.segments[0]!.text, 'Tam paragraf metni');
+
+  // Navigating to dergi-arsivi requests only the selected IDML report
+  const idmlTargets = resolveWorkbenchHydrationTargets({
+    activeNav: 'dergi-arsivi',
+    snapshot: afterArticle.snapshot,
+    selectedFileId: 'idml-1',
+    selectedIdmlFileId: 'idml-1',
+    selectedArticleId: 'art-1',
+    designerSelection: null,
+    activeIssuePlan: null,
+    hydratedArticles: cache.getHydratedMaps('proj-a').articles,
+    hydratedIdmlReports: cache.getHydratedMaps('proj-a').idmlReports,
+  });
+  assert.deepEqual(idmlTargets, { articleIds: [], idmlFileIds: ['idml-1'] });
+
+  const afterIdml = await cache.hydrateIdmlReport('proj-a', 'idml-1', mockApi);
+  assert.equal(afterIdml.snapshot!.idmlReports['idml-1']!.spreads.length, 1);
+
+  // Repeat refresh sends If-None-Match, gets 304, and preserves hydrated article + IDML details
+  const second = await cache.fetchProjectSnapshot('proj-a', mockApi);
+  assert.equal(second.reusedFrom304, true);
+  assert.deepEqual(sentSummaryEtags, [null, '"proj-proj-a-r1-summary"']);
+  assert.equal(second.snapshot.articles[0]!.segments.length, 1);
+  assert.equal(second.snapshot.idmlReports['idml-1']!.spreads.length, 1);
+
+  // Dirty-plan navigation and project-switch guards remain intact
+  assert.equal(
+    evaluateNavigationRequest({
+      activeNav: 'sayi-planlayici',
+      destination: 'icerik-kutuphanesi',
+      hasUnsavedIssuePlanChanges: true,
+    }).allowed,
+    false
+  );
+  assert.equal(
+    evaluateProjectSwitch({
+      activeNav: 'sayi-planlayici',
+      nextProjectId: 'proj-b',
+      hasUnsavedIssuePlanChanges: true,
+    }).allowed,
+    false
+  );
 });
