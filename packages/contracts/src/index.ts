@@ -3179,8 +3179,16 @@ export type StoryContinuationPlanningResult = z.infer<typeof StoryContinuationPl
 //     (FW-1.1.2 AC-NATIVE-01..05 & FW-1.3.1 C:FW-0.4.2>FW-1.3.1)
 // ---------------------------------------------------------------------------
 
-export const APPROVAL_CONSUMPTION_CONTRACT_ID = 'C:FW-0.4.2>FW-1.3.1' as const;
-export const APPROVAL_CONSUMPTION_CONTRACT_VERSION = '1.2.0' as const;
+import {
+  APPROVAL_CONSUMPTION_CONTRACT_ID,
+  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+  APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR,
+} from './approval-consumption-descriptor.ts';
+export {
+  APPROVAL_CONSUMPTION_CONTRACT_ID,
+  APPROVAL_CONSUMPTION_CONTRACT_VERSION,
+  APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR,
+};
 export const APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT =
   '465e535683487244efcc1ef0a6950f1520ffec7d6b326723bc92be30c6a62575' as const;
 
@@ -3817,169 +3825,10 @@ export function buildAdmissionBindingDigestPayload(input: {
   };
 }
 
-export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
-  contractId: APPROVAL_CONSUMPTION_CONTRACT_ID,
-  contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
-  edgeKind: 'contract',
-  canonicalization: 'FW-CANON-JSON-v1',
-  digestAlgorithm: 'SHA-256',
-  architectureSelection: 'OPTION_B_RECOVERABLE_CLAIM_JOURNAL',
-  lockOrder: ['claims.writer-lock', 'approval.writer-lock', 'jobs.writer-lock'],
-  envelopeFields: {
-    contractRef: {
-      required: ['contractId', 'contractVersion', 'schemaFingerprint', 'bindingDigest'],
-      strict: true,
-    },
-    approvalBinding: {
-      required: ['approvalId', 'actorId', 'createdAt', 'expiresAt', 'revokedAt', 'consumedAt', 'scope'],
-      optional: [],
-      strict: true,
-    },
-    approvalScope: {
-      required: ['projectId', 'documentId', 'sourceSha256', 'documentFingerprint', 'operationDigest', 'planId', 'planVersion', 'capabilities'],
-      optional: [
-        'idmlInddLineageScopeDigest',
-        'sourceArtifactId',
-        'resolvedTargetDigest',
-        'nativePublish',
-        'nativeCompositionId',
-        'nativeSourceDocxSha256',
-        'nativeComposedIdmlSha256',
-        'nativeProducerBindingSha256',
-        'nativeRunId',
-        'nativePdfExportPreset',
-      ],
-      strict: true,
-      nativePublishRule: 'true-requires-all-native-bindings; false-or-absent-forbids-native-bindings',
-      nativePublishCapabilityRule: 'native-publish-capability-present-if-and-only-if-nativePublish-is-true',
-    },
-    admissionTarget: {
-      required: [
-        'sourceArtifactId',
-        'sourceSha256',
-        'documentFingerprint',
-        'planId',
-        'planVersion',
-        'operationDigest',
-        'resolvedTargetDigest',
-      ],
-      strict: true,
-    },
-    jobAdmission: {
-      required: [
-        'projectId',
-        'idempotencyKey',
-        'requestDigest',
-        'mode',
-        'documentId',
-        'issuePlanId',
-        'issuePlanVersion',
-      ],
-      strict: true,
-    },
-    claimLifecyclePolicy: {
-      required: ['claimId', 'claimState', 'singleUseRequired', 'unknownOutcomeHaltRequired'],
-      strict: true,
-    },
-  },
-  resolvedTargetDigestInputOrder: [
-    'projectId',
-    'documentId',
-    'documentFingerprint',
-    'sourceArtifactId',
-    'sourceSha256',
-    'planId',
-    'planVersion',
-    'operationDigest',
-    'operation',
-    'target',
-    'sourceArticleId',
-    'bindingState',
-    'targetSafetyFacts',
-  ],
-  requestDigestInputOrder: [
-    'contractId',
-    'projectId',
-    'mode',
-    'documentId',
-    'sourceArtifactId',
-    'sourceSha256',
-    'issuePlanId',
-    'issuePlanVersion',
-    'operationDigest',
-    'resolvedTargetDigest',
-    'approvalId',
-  ],
-  bindingDigestInputOrder: [
-    'contractId',
-    'contractVersion',
-    'schemaFingerprint',
-    'approvalId',
-    'actorId',
-    'projectId',
-    'documentId',
-    'sourceArtifactId',
-    'sourceSha256',
-    'documentFingerprint',
-    'planId',
-    'planVersion',
-    'capabilities',
-    'operationDigest',
-    'resolvedTargetDigest',
-    'idempotencyKey',
-    'requestDigest',
-    'expiresAt',
-  ],
-  claimStates: [
-    'claim_pending',
-    'approval_consumed',
-    'job_admitted',
-    'dispatched',
-    'unknown_outcome',
-    'reconciliation_required',
-    'reconciled_completed',
-    'reconciled_aborted',
-    'rejected_before_consume',
-  ],
-  claimTransitions: {
-    claim_pending: ['approval_consumed', 'rejected_before_consume'],
-    approval_consumed: ['job_admitted', 'reconciled_aborted'],
-    job_admitted: ['dispatched', 'reconciled_aborted'],
-    dispatched: ['reconciled_completed', 'reconciled_aborted', 'unknown_outcome'],
-    unknown_outcome: ['reconciliation_required'],
-    reconciliation_required: ['reconciled_completed', 'reconciled_aborted'],
-    reconciled_completed: [],
-    reconciled_aborted: [],
-    rejected_before_consume: [],
-  },
-  jobStates: ['queued', 'running', 'succeeded', 'failed', 'unknown-outcome', 'reconciliation-required'],
-  negativeCaseIds: [
-    'AC-CONSUME-01',
-    'AC-CONSUME-02',
-    'AC-CONSUME-03',
-    'AC-CONSUME-04',
-    'AC-CONSUME-05',
-    'AC-CONSUME-06',
-    'AC-CONSUME-07',
-    'AC-CONSUME-08',
-    'AC-CONSUME-09',
-    'AC-CONSUME-10',
-    'AC-CONSUME-11',
-    'AC-CONSUME-12',
-  ],
-} as const;
-
-// ---------------------------------------------------------------------------
-// WORKSPACE SUMMARY CONTRACTS (Additive — preserves schema 1.0.0 compatibility)
-// ---------------------------------------------------------------------------
-
-export const ArticleSummarySchema = StructuredArticleSchema.omit({
-  segments: true,
-}).extend({
+export const ArticleSummarySchema = StructuredArticleSchema.omit({ segments: true }).extend({
   segmentCount: z.number().int().nonnegative(),
   segmentRoles: z.array(ContentSegmentRoleSchema),
 });
-
 export type ArticleSummary = z.infer<typeof ArticleSummarySchema>;
 
 export const IdmlInspectionReportSummarySchema = IdmlInspectionReportSchema.omit({
@@ -3989,7 +3838,6 @@ export const IdmlInspectionReportSummarySchema = IdmlInspectionReportSchema.omit
   textFrames: true,
   imageFrames: true,
 });
-
 export type IdmlInspectionReportSummary = z.infer<typeof IdmlInspectionReportSummarySchema>;
 
 export const PaginationMetaSchema = z.object({
@@ -4001,7 +3849,6 @@ export const PaginationMetaSchema = z.object({
   maxBytes: z.number().int().positive(),
   totals: z.record(z.string(), z.number().int().nonnegative()),
 });
-
 export type PaginationMeta = z.infer<typeof PaginationMetaSchema>;
 
 export const WorkspaceSummarySchema = z.object({
@@ -4014,18 +3861,15 @@ export const WorkspaceSummarySchema = z.object({
   designProfile: DesignProfileSchema,
   pagination: PaginationMetaSchema.optional(),
 });
-
 export type WorkspaceSummary = z.infer<typeof WorkspaceSummarySchema>;
 
 export const PaginatedArticleDetailSchema = StructuredArticleSchema.extend({
   pagination: PaginationMetaSchema,
 });
-
 export type PaginatedArticleDetail = z.infer<typeof PaginatedArticleDetailSchema>;
 
 export const PaginatedIdmlInspectionReportSchema = IdmlInspectionReportSchema.extend({
   pagination: PaginationMetaSchema,
 });
-
 export type PaginatedIdmlInspectionReport = z.infer<typeof PaginatedIdmlInspectionReportSchema>;
 

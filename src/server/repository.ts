@@ -3,10 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
 import {
-  ArticleSummary,
   DesignProfile,
   IdmlInspectionReport,
-  IdmlInspectionReportSummary,
   IssueCompositionRecord,
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
@@ -14,11 +12,8 @@ import {
   IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
-  NormalizedUploadedFileRecord,
-  normalizeUploadedFileProofKind,
   PaginatedArticleDetail,
   PaginatedIdmlInspectionReport,
-  PaginationMeta,
   ProjectRecord,
   SCHEMA_VERSION,
   StructuredArticle,
@@ -27,28 +22,25 @@ import {
   VersionedIssuePlanSchema,
   WorkspaceSummary,
 } from '../../packages/contracts/src/index.ts';
+import { SNAPSHOT_MAX_RESPONSE_BYTES } from './pagination.ts';
 import {
-  ARTICLE_DETAIL_MAX_RECORDS,
-  DETAIL_MAX_BYTES,
-  IDML_DETAIL_MAX_RECORDS,
-  PaginationError,
-  SNAPSHOT_MAX_RESPONSE_BYTES,
-  SUMMARY_MAX_BYTES,
-  SUMMARY_MAX_RECORDS,
-  decodeAndValidatePaginationCursor,
-  encodePaginationCursor,
-  resolvePaginationBounds,
-} from './pagination.ts';
+  ProjectIndexRegistry,
+  buildBoundedWorkspaceSnapshot,
+  buildProjectArticlePage,
+  buildProjectIdmlReportPage,
+  buildProjectOverview,
+  buildWorkspaceSnapshot,
+  buildWorkspaceSummaryPage,
+  summarizeIdmlInspectionReport,
+  summarizeStructuredArticle,
+  type RepositoryReadContext,
+} from './repository-summary.ts';
+export { summarizeIdmlInspectionReport, summarizeStructuredArticle };
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
-import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
-import {
-  buildSampleSourceProofPdfBuffer,
-  buildSyntheticDocxBuffer,
-  buildSyntheticIdmlBuffer,
-  getSampleArchetypes,
-  getSampleDesignProfile,
-} from '../../packages/fixtures/src/index.ts';
+import { deriveArchetypesFromIdml } from '../../packages/issue-planner/src/index.ts';
+import { getSampleDesignProfile } from '../../packages/fixtures/src/index.ts';
+import { seedDemoWorkspaceProject } from './repository-demo-seed.ts';
 import {
   ArchetypeLibraryStore,
   EditorialOverrideTrace,
@@ -84,23 +76,6 @@ export interface ProjectWorkspaceSnapshot {
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
   designDna?: ProjectDesignDnaSummary;
-}
-
-export function summarizeStructuredArticle(article: StructuredArticle): ArticleSummary {
-  const { segments, ...rest } = article;
-  const roles = new Set(segments.map((segment) => segment.role));
-  return {
-    ...rest,
-    segmentCount: segments.length,
-    segmentRoles: [...roles].sort(),
-  };
-}
-
-export function summarizeIdmlInspectionReport(
-  report: IdmlInspectionReport
-): IdmlInspectionReportSummary {
-  const { zipManifest: _zip, spreads: _spreads, stories: _stories, textFrames: _tf, imageFrames: _if, ...summary } = report;
-  return summary;
 }
 
 export function sanitizeFilename(rawName: string): string {
@@ -210,12 +185,7 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
-  private projectFileIds = new Map<string, string[]>();
-  private projectIdmlFileIds = new Map<string, string[]>();
-  private projectArticleIds = new Map<string, string[]>();
-  private projectIssuePlanIds = new Map<string, string[]>();
-  private projectIssueCompositionIds = new Map<string, string[]>();
-  private projectRevisions = new Map<string, number>();
+  private projectIndexes = new ProjectIndexRegistry();
   private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
   private derivedArchetypesCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
@@ -401,190 +371,64 @@ export class ProjectRepository {
 
     this.reconcileSourceStorageDirectory();
 
-    const demoProjectId = 'project-demo-mizan';
-    const now = new Date().toISOString();
-
-    const demoProject: ProjectRecord = {
-      projectId: demoProjectId,
-      name: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)',
-      publicationTitle: 'Mizan & Bellek Mimarlık ve Kültür Dergisi',
-      issnOrCode: 'ISSN 2791-402X (DEMO)',
-      createdAt: now,
-      isSampleData: true,
-    };
-    this.projects.set(demoProjectId, demoProject);
-    this.designProfiles.set(demoProjectId, getSampleDesignProfile());
-    this.ensureProjectIndex(demoProjectId);
-
-    // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
-    const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    await this.ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
-
-    // 2. Seed real parsed synthetic IDML #2 (threaded-story)
-    const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-    await this.ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
-
-    // 3. Seed real parsed synthetic DOCX #1 (simple-article)
-    const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBufferInternal(
-      demoProjectId,
-       'makale01_anadolu_brutalizm.docx',
-      docxBuf1,
-      true
-    );
-
-    // 4. Seed real parsed synthetic DOCX #2 (complex-article)
-    const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBufferInternal(
-      demoProjectId,
-      'makale02_kursun_hurufat_soylesi.docx',
-      docxBuf2,
-      true
-    );
-
-    // 5. Seed real sample source proof PDF
-    const pdfBuf = buildSampleSourceProofPdfBuffer();
-    await this.ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
-
-    // 6. Seed initial sample Issue Plan
-    const archetypes = getSampleArchetypes();
-    const art1 = resDocx1.article!;
-    const art2 = resDocx2.article!;
-    const idmlFile1 = Array.from(this.files.values()).find(
-      (f) => f.projectId === demoProjectId && f.originalName.includes('yetim_oykulu')
-    );
-
-    const demoPlan: VersionedIssuePlan = {
-      schemaVersion: SCHEMA_VERSION,
-      planId: 'plan-demo-01',
-      projectId: demoProjectId,
-      publicationId: 'pub-demo-mizan',
-      issueTitle: 'Sayı 49 — Kıyı, Beton ve Tipografik Bellek (ÖRNEK VERİ)',
-      issueNumber: '49',
-      version: 1,
-      updatedAt: now,
-      status: 'proposed',
-      targetPageBudget: 64,
-      articles: [
-        {
-          articleId: art1.articleId,
-          position: 1,
-          sectionLabel: 'Mimari Dosya',
-          archetypeCandidates: ['sample-essay-two-col'],
-          estimatedPages: estimateHeuristicPageRange(art1, archetypes[1]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
-          targetStoryId: 'u320',
-          bindingStatus: 'inferred',
-          locked: false,
-          reviewRequired: true,
-          notes: 'Örnek veri — u320 aktif gövde öyküsüne aday eşleştirme.',
-        },
-        {
-          articleId: art2.articleId,
-          position: 2,
-          sectionLabel: 'Matbaa Tarihi Söyleşisi',
-          archetypeCandidates: ['sample-interview-opener', 'sample-dossier-table-spread'],
-          estimatedPages: estimateHeuristicPageRange(art2, archetypes[0]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
-          targetStoryId: 'u310',
-          bindingStatus: 'inferred',
-          locked: false,
-          reviewRequired: true,
-          notes: 'Tablo ve dipnot içerdiği için tasarımcı incelemesi zorunludur.',
-        },
-      ],
-      createdBy: 'sample-seed',
-      nativeLayoutVerified: false,
-      isSampleData: true,
-    };
-
-    this.issuePlans.set(demoPlan.planId, demoPlan);
-    this.indexIssuePlan(demoProjectId, demoPlan.planId);
+    await seedDemoWorkspaceProject({
+      registerDemoProject: (project, designProfile) => {
+        this.projects.set(project.projectId, project);
+        this.designProfiles.set(project.projectId, designProfile);
+        this.ensureProjectIndex(project.projectId);
+      },
+      ingestDemoBuffer: (projectId, fileName, buffer, isSampleData) =>
+        this.ingestBufferInternal(projectId, fileName, buffer, isSampleData),
+      findFile: (predicate) => Array.from(this.files.values()).find(predicate),
+      registerDemoPlan: (projectId, plan) => {
+        this.issuePlans.set(plan.planId, plan);
+        this.indexIssuePlan(projectId, plan.planId);
+      },
+    });
     this.initialized = true;
     this.persist();
   }
 
-  private ensureProjectIndex(projectId: string): void {
-    if (!this.projectFileIds.has(projectId)) this.projectFileIds.set(projectId, []);
-    if (!this.projectIdmlFileIds.has(projectId)) this.projectIdmlFileIds.set(projectId, []);
-    if (!this.projectArticleIds.has(projectId)) this.projectArticleIds.set(projectId, []);
-    if (!this.projectIssuePlanIds.has(projectId)) this.projectIssuePlanIds.set(projectId, []);
-    if (!this.projectIssueCompositionIds.has(projectId)) this.projectIssueCompositionIds.set(projectId, []);
-    if (!this.projectRevisions.has(projectId)) this.projectRevisions.set(projectId, 1);
-  }
-
-  private bumpProjectRevision(projectId: string): void {
-    this.projectRevisions.set(projectId, (this.projectRevisions.get(projectId) ?? 0) + 1);
-  }
-
-  private indexFile(projectId: string, fileId: string): void {
-    this.ensureProjectIndex(projectId);
-    const list = this.projectFileIds.get(projectId)!;
-    if (!list.includes(fileId)) list.push(fileId);
-  }
-
-  private indexIdmlFile(projectId: string, fileId: string): void {
-    this.ensureProjectIndex(projectId);
-    const list = this.projectIdmlFileIds.get(projectId)!;
-    if (!list.includes(fileId)) list.push(fileId);
-  }
-
-  private indexArticle(projectId: string, articleId: string): void {
-    this.ensureProjectIndex(projectId);
-    const list = this.projectArticleIds.get(projectId)!;
-    if (!list.includes(articleId)) list.push(articleId);
-  }
-
-  private indexIssuePlan(projectId: string, planId: string): void {
-    this.ensureProjectIndex(projectId);
-    const list = this.projectIssuePlanIds.get(projectId)!;
-    if (!list.includes(planId)) list.push(planId);
-  }
-
-  private indexIssueComposition(projectId: string, compositionId: string): void {
-    this.ensureProjectIndex(projectId);
-    const list = this.projectIssueCompositionIds.get(projectId)!;
-    if (!list.includes(compositionId)) list.push(compositionId);
-  }
+  private ensureProjectIndex(projectId: string): void { this.projectIndexes.ensureProject(projectId); }
+  private bumpProjectRevision(projectId: string): void { this.projectIndexes.bumpRevision(projectId); }
+  private indexFile(projectId: string, fileId: string): void { this.projectIndexes.indexFile(projectId, fileId); }
+  private indexIdmlFile(projectId: string, fileId: string): void { this.projectIndexes.indexIdmlFile(projectId, fileId); }
+  private indexArticle(projectId: string, articleId: string): void { this.projectIndexes.indexArticle(projectId, articleId); }
+  private indexIssuePlan(projectId: string, planId: string): void { this.projectIndexes.indexIssuePlan(projectId, planId); }
+  private indexIssueComposition(projectId: string, compositionId: string): void { this.projectIndexes.indexIssueComposition(projectId, compositionId); }
 
   private rebuildProjectIndexes(bumpExistingRevisions = false): void {
-    const previousRevisions = new Map(this.projectRevisions);
-    this.projectFileIds.clear();
-    this.projectIdmlFileIds.clear();
-    this.projectArticleIds.clear();
-    this.projectIssuePlanIds.clear();
-    this.projectIssueCompositionIds.clear();
-    this.projectRevisions.clear();
-
-    for (const projectId of this.projects.keys()) {
-      this.ensureProjectIndex(projectId);
-      const prev = previousRevisions.get(projectId) ?? 0;
-      this.projectRevisions.set(projectId, bumpExistingRevisions ? prev + 1 : Math.max(1, prev));
-    }
-    for (const file of this.files.values()) {
-      this.indexFile(file.projectId, file.fileId);
-      if (this.idmlReports.has(file.fileId)) {
-        this.indexIdmlFile(file.projectId, file.fileId);
-      }
-    }
-    for (const article of this.articles.values()) {
-      const sourceFile = this.files.get(article.sourceFileId);
-      if (sourceFile) {
-        this.indexArticle(sourceFile.projectId, article.articleId);
-      }
-    }
-    for (const plan of this.issuePlans.values()) {
-      this.indexIssuePlan(plan.projectId, plan.planId);
-    }
-    for (const composition of this.issueCompositions.values()) {
-      this.indexIssueComposition(composition.projectId, composition.compositionId);
-    }
+    this.projectIndexes.rebuild(
+      {
+        projects: this.projects,
+        files: this.files,
+        idmlReports: this.idmlReports,
+        articles: this.articles,
+        issuePlans: this.issuePlans,
+        issueCompositions: this.issueCompositions,
+      },
+      bumpExistingRevisions
+    );
   }
 
   getProjectRevision(projectId: string): string | null {
-    if (!this.projects.has(projectId)) return null;
-    const rev = this.projectRevisions.get(projectId) ?? 1;
-    return `rev-${rev}`;
+    return this.projects.has(projectId) ? this.projectIndexes.getRevision(projectId) : null;
+  }
+
+  private createReadContext(): RepositoryReadContext {
+    return {
+      projects: this.projects,
+      files: this.files,
+      idmlReports: this.idmlReports,
+      articles: this.articles,
+      issuePlans: this.issuePlans,
+      issueCompositions: this.issueCompositions,
+      designProfiles: this.designProfiles,
+      designDnaStates: this.designDnaStates,
+      indexes: this.projectIndexes,
+      getDerivedArchetypes: (report) => this.getDerivedArchetypes(report),
+      listIssueCompositions: (projectId) => this.listIssueCompositions(projectId),
+    };
   }
 
   private requireExistingPrivateDirectory(directory: string, label: string): void {
@@ -614,12 +458,7 @@ export class ProjectRepository {
     this.issuePlans.clear();
     this.designProfiles.clear();
     this.issueCompositions.clear();
-    this.projectFileIds.clear();
-    this.projectIdmlFileIds.clear();
-    this.projectArticleIds.clear();
-    this.projectIssuePlanIds.clear();
-    this.projectIssueCompositionIds.clear();
-    this.projectRevisions.clear();
+    this.projectIndexes.clear();
     this.issuePlanTransitions = [];
     this.designDnaStates.clear();
     this.derivedArchetypesCache.clear();
@@ -672,7 +511,7 @@ export class ProjectRepository {
       return designProfile.archetypes;
     }
     const derived: LayoutArchetype[] = [];
-    const idmlFileIds = this.projectIdmlFileIds.get(projectId) ?? [];
+    const idmlFileIds = this.projectIndexes.idmlFileIds.get(projectId) ?? [];
     for (const fileId of idmlFileIds) {
       const report = this.idmlReports.get(fileId);
       if (report) {
@@ -682,34 +521,8 @@ export class ProjectRepository {
     return [...designProfile.archetypes, ...derived];
   }
 
-  getProjectOverview(projectId: string): {
-    project: ProjectRecord;
-    files: UploadedFileRecord[];
-    issuePlans: VersionedIssuePlan[];
-    counts: { idmlReports: number; articles: number; compositions: number };
-  } | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-    const files: UploadedFileRecord[] = [];
-    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
-      const file = this.files.get(fileId);
-      if (file) files.push(file);
-    }
-    const issuePlans: VersionedIssuePlan[] = [];
-    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
-      const plan = this.issuePlans.get(planId);
-      if (plan) issuePlans.push(plan);
-    }
-    return {
-      project,
-      files,
-      issuePlans,
-      counts: {
-        idmlReports: (this.projectIdmlFileIds.get(projectId) ?? []).length,
-        articles: (this.projectArticleIds.get(projectId) ?? []).length,
-        compositions: (this.projectIssueCompositionIds.get(projectId) ?? []).length,
-      },
-    };
+  getProjectOverview(projectId: string) {
+    return buildProjectOverview(this.createReadContext(), projectId);
   }
 
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
@@ -720,8 +533,8 @@ export class ProjectRepository {
     return {
       projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
       createdAt: project.createdAt, isSampleData: project.isSampleData,
-      fileCount: (this.projectFileIds.get(projectId) ?? []).length,
-      issuePlanCount: (this.projectIssuePlanIds.get(projectId) ?? []).length,
+      fileCount: (this.projectIndexes.fileIds.get(projectId) ?? []).length,
+      issuePlanCount: (this.projectIndexes.issuePlanIds.get(projectId) ?? []).length,
     };
   }
 
@@ -790,199 +603,14 @@ export class ProjectRepository {
   }
 
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-
-    const files: UploadedFileRecord[] = [];
-    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
-      const file = this.files.get(fileId);
-      if (file) files.push(file);
-    }
-
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    for (const fileId of this.projectIdmlFileIds.get(projectId) ?? []) {
-      const rep = this.idmlReports.get(fileId);
-      if (rep) idmlReports[fileId] = rep;
-    }
-
-    const articles: StructuredArticle[] = [];
-    for (const articleId of this.projectArticleIds.get(projectId) ?? []) {
-      const article = this.articles.get(articleId);
-      if (article) articles.push(article);
-    }
-
-    const issuePlans: VersionedIssuePlan[] = [];
-    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
-      const plan = this.issuePlans.get(planId);
-      if (plan) issuePlans.push(plan);
-    }
-
-    const issueCompositions = this.listIssueCompositions(projectId);
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
-      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
-    }
-
-    const persistedDesignDna = this.designDnaStates.get(projectId);
-    const workspaceDesignProfile: DesignProfile = persistedDesignDna
-      ? designProfile
-      : {
-          ...designProfile,
-          archetypes: [
-            ...designProfile.archetypes,
-            ...Object.values(idmlReports).flatMap((report) =>
-              this.getDerivedArchetypes(report)
-            ),
-          ],
-        };
-
-    return {
-      project,
-      files,
-      idmlReports,
-      articles,
-      issuePlans,
-      issueCompositions,
-      designProfile: workspaceDesignProfile,
-      archetypes: workspaceDesignProfile.archetypes,
-      ...(persistedDesignDna
-        ? { designDna: buildProjectDesignDnaSummary(persistedDesignDna) }
-        : {}),
-    };
+    return buildWorkspaceSnapshot(this.createReadContext(), projectId);
   }
 
-  /**
-   * Bounded legacy snapshot builder that enforces an aggregate UTF-8 byte cap
-   * before full serialization so unbounded projects fail fast with HTTP 413.
-   */
   getWorkspaceSnapshotBounded(
     projectId: string,
     maxBytes = SNAPSHOT_MAX_RESPONSE_BYTES
   ): { snapshot: ProjectWorkspaceSnapshot; json: string; byteLength: number } | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
-      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
-    }
-
-    const emptyShell: ProjectWorkspaceSnapshot = {
-      project,
-      files: [],
-      idmlReports: {},
-      articles: [],
-      issuePlans: [],
-      issueCompositions: [],
-      designProfile: { ...designProfile, archetypes: [] },
-      archetypes: [],
-    };
-    let estimatedBytes = Buffer.byteLength(JSON.stringify(emptyShell), 'utf8');
-    const assertWithinCap = (delta: number) => {
-      estimatedBytes += delta;
-      if (estimatedBytes > maxBytes) {
-        throw new PaginationError(
-          'SNAPSHOT_RESPONSE_LIMIT_EXCEEDED',
-          413,
-          `Tam çalışma alanı anlık görüntüsü ${maxBytes} bayt sınırını aşıyor; sayfalı /summary ve detay uç noktalarını kullanın.`,
-          { maxBytes }
-        );
-      }
-    };
-
-    const files: UploadedFileRecord[] = [];
-    for (const fileId of this.projectFileIds.get(projectId) ?? []) {
-      const file = this.files.get(fileId);
-      if (!file) continue;
-      assertWithinCap(Buffer.byteLength(JSON.stringify(file), 'utf8') + (files.length > 0 ? 1 : 0));
-      files.push(file);
-    }
-
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    let idmlEntryCount = 0;
-    const derivedArchetypes: LayoutArchetype[] = [];
-    for (const fileId of this.projectIdmlFileIds.get(projectId) ?? []) {
-      const rep = this.idmlReports.get(fileId);
-      if (!rep) continue;
-      const entryBytes =
-        Buffer.byteLength(JSON.stringify(fileId), 'utf8') +
-        1 +
-        Buffer.byteLength(JSON.stringify(rep), 'utf8') +
-        (idmlEntryCount > 0 ? 1 : 0);
-      assertWithinCap(entryBytes);
-      idmlReports[fileId] = rep;
-      idmlEntryCount++;
-      derivedArchetypes.push(...this.getDerivedArchetypes(rep));
-    }
-
-    const articles: StructuredArticle[] = [];
-    for (const articleId of this.projectArticleIds.get(projectId) ?? []) {
-      const article = this.articles.get(articleId);
-      if (!article) continue;
-      assertWithinCap(Buffer.byteLength(JSON.stringify(article), 'utf8') + (articles.length > 0 ? 1 : 0));
-      articles.push(article);
-    }
-
-    const issuePlans: VersionedIssuePlan[] = [];
-    for (const planId of this.projectIssuePlanIds.get(projectId) ?? []) {
-      const plan = this.issuePlans.get(planId);
-      if (!plan) continue;
-      assertWithinCap(Buffer.byteLength(JSON.stringify(plan), 'utf8') + (issuePlans.length > 0 ? 1 : 0));
-      issuePlans.push(plan);
-    }
-
-    const issueCompositions: IssueCompositionRecord[] = [];
-    for (const compositionId of this.projectIssueCompositionIds.get(projectId) ?? []) {
-      const record = this.issueCompositions.get(compositionId);
-      if (!record) continue;
-      assertWithinCap(Buffer.byteLength(JSON.stringify(record), 'utf8') + (issueCompositions.length > 0 ? 1 : 0));
-      issueCompositions.push(record);
-    }
-
-    const persistedDesignDna = this.designDnaStates.get(projectId);
-    const allArchetypes = persistedDesignDna
-      ? [...designProfile.archetypes]
-      : [...designProfile.archetypes, ...derivedArchetypes];
-    for (let i = 0; i < allArchetypes.length; i++) {
-      // Archetypes appear twice in legacy snapshot (designProfile.archetypes + top-level archetypes)
-      assertWithinCap((Buffer.byteLength(JSON.stringify(allArchetypes[i]), 'utf8') + (i > 0 ? 1 : 0)) * 2);
-    }
-
-    const designDna = persistedDesignDna ? buildProjectDesignDnaSummary(persistedDesignDna) : undefined;
-    if (designDna) {
-      assertWithinCap(Buffer.byteLength(JSON.stringify({ designDna }), 'utf8'));
-    }
-
-    const workspaceDesignProfile: DesignProfile = persistedDesignDna
-      ? designProfile
-      : {
-          ...designProfile,
-          archetypes: allArchetypes,
-        };
-
-    const snapshot: ProjectWorkspaceSnapshot = {
-      project,
-      files,
-      idmlReports,
-      articles,
-      issuePlans,
-      issueCompositions,
-      designProfile: workspaceDesignProfile,
-      archetypes: allArchetypes,
-      ...(designDna ? { designDna } : {}),
-    };
-
-    const json = JSON.stringify(snapshot);
-    const byteLength = Buffer.byteLength(json, 'utf8');
-    if (byteLength > maxBytes) {
-      throw new PaginationError(
-        'SNAPSHOT_RESPONSE_LIMIT_EXCEEDED',
-        413,
-        `Tam çalışma alanı anlık görüntüsü ${maxBytes} bayt sınırını aşıyor; sayfalı /summary ve detay uç noktalarını kullanın.`,
-        { maxBytes, byteLength }
-      );
-    }
-    return { snapshot, json, byteLength };
+    return buildBoundedWorkspaceSnapshot(this.createReadContext(), projectId, maxBytes);
   }
 
   getWorkspaceSummary(
@@ -996,253 +624,7 @@ export class ProjectRepository {
     projectId: string,
     options: { cursor?: string; limit?: string | number; maxBytes?: string | number } = {}
   ): (WorkspaceSummary & { designDna?: ProjectDesignDnaSummary }) | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
-      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
-    }
-
-    const revision = this.getProjectRevision(projectId)!;
-    const bounds = resolvePaginationBounds(options, SUMMARY_MAX_RECORDS, SUMMARY_MAX_BYTES);
-    const summaryKeys = [
-      'files',
-      'idmlReports',
-      'articles',
-      'issuePlans',
-      'issueCompositions',
-      'archetypes',
-    ] as const;
-
-    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
-      projectId,
-      currentRevision: revision,
-      resource: 'summary',
-      allowedKeys: summaryKeys,
-    });
-
-    const fileIdList = this.projectFileIds.get(projectId) ?? [];
-    const idmlFileIdList = this.projectIdmlFileIds.get(projectId) ?? [];
-    const articleIdList = this.projectArticleIds.get(projectId) ?? [];
-    const issuePlanIdList = this.projectIssuePlanIds.get(projectId) ?? [];
-    const issueCompositionIdList = this.projectIssueCompositionIds.get(projectId) ?? [];
-
-    const persistedDesignDna = this.designDnaStates.get(projectId);
-    const designDna = !options.cursor && persistedDesignDna
-      ? buildProjectDesignDnaSummary(persistedDesignDna)
-      : undefined;
-
-    const allArchetypes: LayoutArchetype[] = [...designProfile.archetypes];
-    if (!persistedDesignDna) {
-      for (const fileId of idmlFileIdList) {
-        const rep = this.idmlReports.get(fileId);
-        if (rep) {
-          allArchetypes.push(...this.getDerivedArchetypes(rep));
-        }
-      }
-    }
-
-    const totals = {
-      files: fileIdList.length,
-      idmlReports: idmlFileIdList.length,
-      articles: articleIdList.length,
-      issuePlans: issuePlanIdList.length,
-      issueCompositions: issueCompositionIdList.length,
-      archetypes: allArchetypes.length,
-    };
-
-    const worstCaseCursor = encodePaginationCursor({
-      v: 1,
-      projectId,
-      revision,
-      resource: 'summary',
-      offsets: totals,
-    });
-    const baseEnvelope: WorkspaceSummary & { designDna?: ProjectDesignDnaSummary } = {
-      project,
-      files: [],
-      idmlReports: {},
-      articles: [],
-      issuePlans: [],
-      issueCompositions: [],
-      designProfile: {
-        ...designProfile,
-        archetypes: [],
-      },
-      ...(designDna ? { designDna } : {}),
-      pagination: {
-        projectRevision: revision,
-        hasMore: true,
-        nextCursor: worstCaseCursor,
-        returnedRecords: bounds.maxRecords,
-        maxRecords: bounds.maxRecords,
-        maxBytes: bounds.maxBytes,
-        totals,
-      },
-    };
-
-    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
-    let returnedRecords = 0;
-    let stopped = false;
-
-    const nextOffsets: Record<string, number> = { ...offsets };
-    const files: NormalizedUploadedFileRecord[] = [];
-    const idmlReports: Record<string, IdmlInspectionReportSummary> = {};
-    const articles: ArticleSummary[] = [];
-    const issuePlans: VersionedIssuePlan[] = [];
-    const issueCompositions: IssueCompositionRecord[] = [];
-    const archetypes: LayoutArchetype[] = [];
-
-    const tryAcceptBytes = (deltaBytes: number, collection: string): boolean => {
-      if (returnedRecords + 1 > bounds.maxRecords) {
-        stopped = true;
-        return false;
-      }
-      if (usedBytes + deltaBytes > bounds.maxBytes) {
-        if (returnedRecords === 0) {
-          throw new PaginationError(
-            'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
-            413,
-            `Tek bir ${collection} kaydı belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
-            { collection, requiredBytes: usedBytes + deltaBytes, maxBytes: bounds.maxBytes }
-          );
-        }
-        stopped = true;
-        return false;
-      }
-      usedBytes += deltaBytes;
-      returnedRecords++;
-      return true;
-    };
-
-    // 1. files
-    for (let i = nextOffsets.files; !stopped && i < fileIdList.length; i++) {
-      const file = this.files.get(fileIdList[i]!);
-      if (!file) {
-        nextOffsets.files = i + 1;
-        continue;
-      }
-      const normalizedFile: NormalizedUploadedFileRecord = {
-        ...file,
-        proofKind: normalizeUploadedFileProofKind(file.proofKind),
-      };
-      const delta = Buffer.byteLength(JSON.stringify(normalizedFile), 'utf8') + (files.length > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'files')) break;
-      files.push(normalizedFile);
-      nextOffsets.files = i + 1;
-    }
-
-    // 2. idmlReports (summarized lazily per item)
-    let idmlAddedCount = 0;
-    for (let i = nextOffsets.idmlReports; !stopped && i < idmlFileIdList.length; i++) {
-      const fileId = idmlFileIdList[i]!;
-      const rep = this.idmlReports.get(fileId);
-      if (!rep) {
-        nextOffsets.idmlReports = i + 1;
-        continue;
-      }
-      const summarized = summarizeIdmlInspectionReport(rep);
-      const delta =
-        Buffer.byteLength(JSON.stringify(fileId), 'utf8') +
-        1 +
-        Buffer.byteLength(JSON.stringify(summarized), 'utf8') +
-        (idmlAddedCount > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'idmlReports')) break;
-      idmlReports[fileId] = summarized;
-      idmlAddedCount++;
-      nextOffsets.idmlReports = i + 1;
-    }
-
-    // 3. articles (summarized lazily per item)
-    for (let i = nextOffsets.articles; !stopped && i < articleIdList.length; i++) {
-      const article = this.articles.get(articleIdList[i]!);
-      if (!article) {
-        nextOffsets.articles = i + 1;
-        continue;
-      }
-      const summarized = summarizeStructuredArticle(article);
-      const delta = Buffer.byteLength(JSON.stringify(summarized), 'utf8') + (articles.length > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'articles')) break;
-      articles.push(summarized);
-      nextOffsets.articles = i + 1;
-    }
-
-    // 4. issuePlans
-    for (let i = nextOffsets.issuePlans; !stopped && i < issuePlanIdList.length; i++) {
-      const plan = this.issuePlans.get(issuePlanIdList[i]!);
-      if (!plan) {
-        nextOffsets.issuePlans = i + 1;
-        continue;
-      }
-      const delta = Buffer.byteLength(JSON.stringify(plan), 'utf8') + (issuePlans.length > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'issuePlans')) break;
-      issuePlans.push(plan);
-      nextOffsets.issuePlans = i + 1;
-    }
-
-    // 5. issueCompositions
-    for (let i = nextOffsets.issueCompositions; !stopped && i < issueCompositionIdList.length; i++) {
-      const comp = this.issueCompositions.get(issueCompositionIdList[i]!);
-      if (!comp) {
-        nextOffsets.issueCompositions = i + 1;
-        continue;
-      }
-      const delta = Buffer.byteLength(JSON.stringify(comp), 'utf8') + (issueCompositions.length > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'issueCompositions')) break;
-      issueCompositions.push(comp);
-      nextOffsets.issueCompositions = i + 1;
-    }
-
-    // 6. archetypes
-    for (let i = nextOffsets.archetypes; !stopped && i < allArchetypes.length; i++) {
-      const archetype = allArchetypes[i]!;
-      const delta = Buffer.byteLength(JSON.stringify(archetype), 'utf8') + (archetypes.length > 0 ? 1 : 0);
-      if (!tryAcceptBytes(delta, 'archetypes')) break;
-      archetypes.push(archetype);
-      nextOffsets.archetypes = i + 1;
-    }
-
-    const hasMore =
-      nextOffsets.files < totals.files ||
-      nextOffsets.idmlReports < totals.idmlReports ||
-      nextOffsets.articles < totals.articles ||
-      nextOffsets.issuePlans < totals.issuePlans ||
-      nextOffsets.issueCompositions < totals.issueCompositions ||
-      nextOffsets.archetypes < totals.archetypes;
-
-    const pagination: PaginationMeta = {
-      projectRevision: revision,
-      hasMore,
-      nextCursor: hasMore
-        ? encodePaginationCursor({
-            v: 1,
-            projectId,
-            revision,
-            resource: 'summary',
-            offsets: nextOffsets,
-          })
-        : null,
-      returnedRecords,
-      maxRecords: bounds.maxRecords,
-      maxBytes: bounds.maxBytes,
-      totals,
-    };
-
-    return {
-      project,
-      files,
-      idmlReports,
-      articles,
-      issuePlans,
-      issueCompositions,
-      designProfile: {
-        ...designProfile,
-        archetypes,
-      },
-      ...(designDna ? { designDna } : {}),
-      pagination,
-    };
+    return buildWorkspaceSummaryPage(this.createReadContext(), projectId, options);
   }
 
   /**
@@ -1591,88 +973,7 @@ export class ProjectRepository {
   ): PaginatedArticleDetail | null {
     const article = this.getProjectArticle(projectId, articleId);
     if (!article) return null;
-
-    const revision = this.getProjectRevision(projectId)!;
-    const bounds = resolvePaginationBounds(options, ARTICLE_DETAIL_MAX_RECORDS, DETAIL_MAX_BYTES);
-    const resource = `article:${articleId}`;
-    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
-      projectId,
-      currentRevision: revision,
-      resource,
-      allowedKeys: ['segments'],
-    });
-
-    const totals = { segments: article.segments.length };
-    const worstCaseCursor = encodePaginationCursor({
-      v: 1,
-      projectId,
-      revision,
-      resource,
-      offsets: totals,
-    });
-
-    const baseEnvelope: PaginatedArticleDetail = {
-      ...article,
-      segments: [],
-      pagination: {
-        projectRevision: revision,
-        hasMore: true,
-        nextCursor: worstCaseCursor,
-        returnedRecords: bounds.maxRecords,
-        maxRecords: bounds.maxRecords,
-        maxBytes: bounds.maxBytes,
-        totals,
-      },
-    };
-
-    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
-    let returnedRecords = 0;
-    const segments: StructuredArticle['segments'] = [];
-    let nextOffset = offsets.segments;
-
-    for (let i = offsets.segments; i < article.segments.length; i++) {
-      if (returnedRecords + 1 > bounds.maxRecords) break;
-      const seg = article.segments[i]!;
-      const delta = Buffer.byteLength(JSON.stringify(seg), 'utf8') + (segments.length > 0 ? 1 : 0);
-      if (usedBytes + delta > bounds.maxBytes) {
-        if (returnedRecords === 0) {
-          throw new PaginationError(
-            'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
-            413,
-            `Tek bir makale bloğu (${seg.sourceBlockId}) belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
-            { sourceBlockId: seg.sourceBlockId, requiredBytes: usedBytes + delta, maxBytes: bounds.maxBytes }
-          );
-        }
-        break;
-      }
-      usedBytes += delta;
-      returnedRecords++;
-      segments.push(seg);
-      nextOffset = i + 1;
-    }
-
-    const hasMore = nextOffset < totals.segments;
-    return {
-      ...article,
-      segments,
-      pagination: {
-        projectRevision: revision,
-        hasMore,
-        nextCursor: hasMore
-          ? encodePaginationCursor({
-              v: 1,
-              projectId,
-              revision,
-              resource,
-              offsets: { segments: nextOffset },
-            })
-          : null,
-        returnedRecords,
-        maxRecords: bounds.maxRecords,
-        maxBytes: bounds.maxBytes,
-        totals,
-      },
-    };
+    return buildProjectArticlePage(article, projectId, this.getProjectRevision(projectId)!, options);
   }
 
   getProjectIdmlReport(projectId: string, fileId: string): IdmlInspectionReport | null {
@@ -1689,132 +990,7 @@ export class ProjectRepository {
   ): PaginatedIdmlInspectionReport | null {
     const report = this.getProjectIdmlReport(projectId, fileId);
     if (!report) return null;
-
-    const revision = this.getProjectRevision(projectId)!;
-    const bounds = resolvePaginationBounds(options, IDML_DETAIL_MAX_RECORDS, DETAIL_MAX_BYTES);
-    const resource = `idml:${fileId}`;
-    const detailKeys = ['spreads', 'stories', 'textFrames', 'imageFrames', 'zipManifest'] as const;
-    const offsets = decodeAndValidatePaginationCursor(options.cursor, {
-      projectId,
-      currentRevision: revision,
-      resource,
-      allowedKeys: detailKeys,
-    });
-
-    const totals = {
-      spreads: report.spreads.length,
-      stories: report.stories.length,
-      textFrames: report.textFrames.length,
-      imageFrames: report.imageFrames.length,
-      zipManifest: report.zipManifest.length,
-    };
-
-    const worstCaseCursor = encodePaginationCursor({
-      v: 1,
-      projectId,
-      revision,
-      resource,
-      offsets: totals,
-    });
-
-    const baseEnvelope: PaginatedIdmlInspectionReport = {
-      ...report,
-      spreads: [],
-      stories: [],
-      textFrames: [],
-      imageFrames: [],
-      zipManifest: [],
-      pagination: {
-        projectRevision: revision,
-        hasMore: true,
-        nextCursor: worstCaseCursor,
-        returnedRecords: bounds.maxRecords,
-        maxRecords: bounds.maxRecords,
-        maxBytes: bounds.maxBytes,
-        totals,
-      },
-    };
-
-    let usedBytes = Buffer.byteLength(JSON.stringify(baseEnvelope), 'utf8');
-    let returnedRecords = 0;
-    let stopped = false;
-    const nextOffsets: Record<string, number> = { ...offsets };
-
-    const spreads: IdmlInspectionReport['spreads'] = [];
-    const stories: IdmlInspectionReport['stories'] = [];
-    const textFrames: IdmlInspectionReport['textFrames'] = [];
-    const imageFrames: IdmlInspectionReport['imageFrames'] = [];
-    const zipManifest: IdmlInspectionReport['zipManifest'] = [];
-
-    const appendFrom = <T>(
-      collectionKey: (typeof detailKeys)[number],
-      source: readonly T[],
-      target: T[]
-    ) => {
-      for (let i = nextOffsets[collectionKey]!; !stopped && i < source.length; i++) {
-        if (returnedRecords + 1 > bounds.maxRecords) {
-          stopped = true;
-          break;
-        }
-        const item = source[i]!;
-        const delta = Buffer.byteLength(JSON.stringify(item), 'utf8') + (target.length > 0 ? 1 : 0);
-        if (usedBytes + delta > bounds.maxBytes) {
-          if (returnedRecords === 0) {
-            throw new PaginationError(
-              'SINGLE_RECORD_EXCEEDS_BYTE_CEILING',
-              413,
-              `Tek bir IDML ${collectionKey} kaydı belirtilen ${bounds.maxBytes} bayt sınırını aşıyor.`,
-              { collection: collectionKey, requiredBytes: usedBytes + delta, maxBytes: bounds.maxBytes }
-            );
-          }
-          stopped = true;
-          break;
-        }
-        usedBytes += delta;
-        returnedRecords++;
-        target.push(item);
-        nextOffsets[collectionKey] = i + 1;
-      }
-    };
-
-    appendFrom('spreads', report.spreads, spreads);
-    appendFrom('stories', report.stories, stories);
-    appendFrom('textFrames', report.textFrames, textFrames);
-    appendFrom('imageFrames', report.imageFrames, imageFrames);
-    appendFrom('zipManifest', report.zipManifest, zipManifest);
-
-    const hasMore =
-      nextOffsets.spreads! < totals.spreads ||
-      nextOffsets.stories! < totals.stories ||
-      nextOffsets.textFrames! < totals.textFrames ||
-      nextOffsets.imageFrames! < totals.imageFrames ||
-      nextOffsets.zipManifest! < totals.zipManifest;
-
-    return {
-      ...report,
-      spreads,
-      stories,
-      textFrames,
-      imageFrames,
-      zipManifest,
-      pagination: {
-        projectRevision: revision,
-        hasMore,
-        nextCursor: hasMore
-          ? encodePaginationCursor({
-              v: 1,
-              projectId,
-              revision,
-              resource,
-              offsets: nextOffsets,
-            })
-          : null,
-        returnedRecords,
-        maxRecords: bounds.maxRecords,
-        maxBytes: bounds.maxBytes,
-        totals,
-      },
-    };
+    return buildProjectIdmlReportPage(report, projectId, this.getProjectRevision(projectId)!, options);
   }
 
   getFile(fileId: string): UploadedFileRecord | undefined {
@@ -1847,7 +1023,7 @@ export class ProjectRepository {
 
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
     const result: IssueCompositionRecord[] = [];
-    for (const compositionId of this.projectIssueCompositionIds.get(projectId) ?? []) {
+    for (const compositionId of this.projectIndexes.issueCompositionIds.get(projectId) ?? []) {
       const record = this.issueCompositions.get(compositionId);
       if (record) result.push(record);
     }
@@ -1976,6 +1152,51 @@ export class ProjectRepository {
     return buildProjectDesignDnaSummary(state, eraId);
   }
 
+  /** Returns an era projection from one captured Design DNA state. */
+  getDesignDnaProjection(projectId: string, eraId?: string): {
+    eraFound: boolean;
+    designDna: ProjectDesignDnaSummary | null;
+    designProfile: DesignProfile | null;
+  } | null {
+    if (!this.projects.has(projectId)) return null;
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId) ?? null;
+    if (!state) {
+      return { eraFound: eraId === undefined, designDna: null, designProfile: eraId ? null : existingProfile };
+    }
+
+    const library = ArchetypeLibraryStore.fromJSON(state.library);
+    const knownEraIds = new Set([
+      state.activeEraId,
+      ...state.eras.map((era) => era.eraId),
+      ...library.getAllArchetypes().map((archetype) => archetype.designEraId),
+      ...library.getAllRules().map((rule) => rule.designEraId),
+    ]);
+    const eraFound = eraId === undefined || knownEraIds.has(eraId);
+    if (!eraFound) return { eraFound: false, designDna: null, designProfile: null };
+
+    return {
+      eraFound: true,
+      designDna: buildProjectDesignDnaSummary(state, eraId),
+      designProfile: existingProfile
+        ? syncDesignProfileFromLibrary({ existingProfile, state, eraId })
+        : null,
+    };
+  }
+
+  /** Strictly read-only: projects an era-scoped DesignProfile without mutating state.activeEraId or persisted profile. */
+  getDesignProfileForEra(projectId: string, eraId?: string): DesignProfile | null {
+    if (!this.projects.has(projectId)) return null;
+    const existingProfile = this.designProfiles.get(projectId);
+    const state = this.designDnaStates.get(projectId);
+    if (!existingProfile || !state) return null;
+    return syncDesignProfileFromLibrary({
+      existingProfile,
+      state,
+      eraId,
+    });
+  }
+
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
   buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
     const project = this.projects.get(projectId);
@@ -2084,10 +1305,20 @@ export class ProjectRepository {
     this.bumpProjectRevision(projectId);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       rule: updatedRule,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 
@@ -2138,10 +1369,20 @@ export class ProjectRepository {
     this.bumpProjectRevision(projectId);
     this.persist();
 
+    const responseEraId = input.expectedEraId?.trim() || nextState.activeEraId;
+    const responseProfile =
+      responseEraId !== nextState.activeEraId
+        ? syncDesignProfileFromLibrary({
+            existingProfile: nextProfile,
+            state: nextState,
+            eraId: responseEraId,
+          })
+        : nextProfile;
+
     return {
       archetype: updatedArchetype,
-      designProfile: nextProfile,
-      designDna: buildProjectDesignDnaSummary(nextState, input.expectedEraId ?? nextState.activeEraId),
+      designProfile: responseProfile,
+      designDna: buildProjectDesignDnaSummary(nextState, responseEraId),
     };
   }
 

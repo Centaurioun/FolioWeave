@@ -2,8 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { gzip } from 'node:zlib';
-import { promisify, types as nodeTypes } from 'node:util';
+import { types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
@@ -59,11 +58,7 @@ import {
   type AdmissionClaimBinding,
   type VerifyNativePublishingApproval,
 } from './packages/native-bridge/src/native-publishing-engine.ts';
-import {
-  PaginationError,
-  SNAPSHOT_MAX_RESPONSE_BYTES,
-  negotiateAcceptEncoding,
-} from './src/server/pagination.ts';
+import { registerWorkspaceSummaryRoutes } from './src/server/workspace-summary-routes.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import {
   buildNonIdmlZipBuffer,
@@ -177,7 +172,6 @@ const IssuePlanPatchRequestSchema = z.object({
   reviewedTransition: ReviewedSectionTransitionSchema.optional(),
 }).strict();
 
-const gzipAsync = promisify(gzip);
 
 const DesignDnaExtractRequestSchema = z.object({
   eraId: z.string().trim().min(1).max(80).optional(),
@@ -1081,119 +1075,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  const effectiveSnapshotMaxBytes =
-    typeof options.snapshotMaxResponseBytes === 'number' &&
-    Number.isInteger(options.snapshotMaxResponseBytes) &&
-    options.snapshotMaxResponseBytes > 0
-      ? Math.min(options.snapshotMaxResponseBytes, SNAPSHOT_MAX_RESPONSE_BYTES)
-      : SNAPSHOT_MAX_RESPONSE_BYTES;
-
-  const extractPaginationQuery = (req: express.Request) => ({
-    cursor: typeof req.query.cursor === 'string' ? req.query.cursor : undefined,
-    limit: typeof req.query.limit === 'string' ? req.query.limit : undefined,
-    maxBytes: typeof req.query.maxBytes === 'string' ? req.query.maxBytes : undefined,
-  });
-
-  const handlePaginationError = (res: express.Response, err: unknown) => {
-    if (err instanceof PaginationError) {
-      return res.status(err.statusCode).json({
-        error: err.code,
-        message: err.message,
-        ...(err.details ?? {}),
-      });
-    }
-    throw err;
-  };
-
-  const sendJsonWithOptionalGzip = async (
-    req: express.Request,
-    res: express.Response,
-    payload: unknown,
-    preSerialized = false
-  ) => {
-    res.setHeader('Vary', 'Accept-Encoding');
-    const negotiated = negotiateAcceptEncoding(req.header('accept-encoding'));
-    if (negotiated.notAcceptable) {
-      return res.status(406).json({
-        error: 'NOT_ACCEPTABLE_ENCODING',
-        message: 'Desteklenen içerik kodlamaları yalnızca gzip ve identity değerleridir.',
-      });
-    }
-    const json = preSerialized ? (payload as string) : JSON.stringify(payload);
-    if (negotiated.encoding === 'gzip') {
-      const compressed = await gzipAsync(Buffer.from(json, 'utf8'));
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Content-Length', String(compressed.byteLength));
-      return res.status(200).end(compressed);
-    }
-    return res.type('application/json; charset=utf-8').status(200).send(json);
-  };
-
-  // 4. GET /api/projects/:projectId (full snapshot — preserved for backward compatibility with aggregate response cap)
-  app.get('/api/projects/:projectId', async (req, res) => {
-    try {
-      const bounded = repository.getWorkspaceSnapshotBounded(
-        req.params.projectId,
-        effectiveSnapshotMaxBytes
-      );
-      if (!bounded) {
-        return res.status(404).json({ error: 'Proje bulunamadı.' });
-      }
-      return await sendJsonWithOptionalGzip(req, res, bounded.json, true);
-    } catch (err) {
-      return handlePaginationError(res, err);
-    }
-  });
-
-  // 4a. GET /api/projects/:projectId/summary (paginated workspace summary with revision-bound cursor and optional async gzip)
-  app.get('/api/projects/:projectId/summary', async (req, res) => {
-    try {
-      const summary = repository.getWorkspaceSummaryPage(
-        req.params.projectId,
-        extractPaginationQuery(req)
-      );
-      if (!summary) {
-        return res.status(404).json({ error: 'Proje bulunamadı.' });
-      }
-      return await sendJsonWithOptionalGzip(req, res, summary);
-    } catch (err) {
-      return handlePaginationError(res, err);
-    }
-  });
-
-  // 4b. GET /api/projects/:projectId/articles/:articleId (paginated on-demand full article detail)
-  app.get('/api/projects/:projectId/articles/:articleId', async (req, res) => {
-    try {
-      const article = repository.getProjectArticlePage(
-        req.params.projectId,
-        req.params.articleId,
-        extractPaginationQuery(req)
-      );
-      if (!article) {
-        return res.status(404).json({ error: 'Makale bulunamadı.' });
-      }
-      return await sendJsonWithOptionalGzip(req, res, article);
-    } catch (err) {
-      return handlePaginationError(res, err);
-    }
-  });
-
-  // 4c. GET /api/projects/:projectId/idml-reports/:fileId (paginated on-demand full IDML inspection report)
-  app.get('/api/projects/:projectId/idml-reports/:fileId', async (req, res) => {
-    try {
-      const report = repository.getProjectIdmlReportPage(
-        req.params.projectId,
-        req.params.fileId,
-        extractPaginationQuery(req)
-      );
-      if (!report) {
-        return res.status(404).json({ error: 'IDML inceleme raporu bulunamadı.' });
-      }
-      return await sendJsonWithOptionalGzip(req, res, report);
-    } catch (err) {
-      return handlePaginationError(res, err);
-    }
+  registerWorkspaceSummaryRoutes({
+    app,
+    repository,
+    snapshotMaxResponseBytes: options.snapshotMaxResponseBytes,
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
@@ -1231,17 +1116,21 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
   app.get('/api/projects/:projectId/design-dna', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const snap = repository.getWorkspaceSnapshot(req.params.projectId);
-    if (!snap) {
+    const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
+    const parsedEraId = hasEraId
+      ? z.string().trim().min(1).max(80).safeParse(req.query.eraId)
+      : null;
+    if (parsedEraId && !parsedEraId.success) {
+      return res.status(422).json({ error: 'Dönem kimliği geçersiz.' });
+    }
+    const eraId = parsedEraId?.success ? parsedEraId.data : undefined;
+    const projection = repository.getDesignDnaProjection(req.params.projectId, eraId);
+    if (!projection || (eraId && !projection.eraFound)) {
       return res.status(404).json({ error: 'Proje bulunamadı.' });
     }
-    const eraId = typeof req.query.eraId === 'string' && req.query.eraId.trim().length > 0
-      ? req.query.eraId.trim()
-      : undefined;
-    const designDna = repository.getDesignDnaSummary(req.params.projectId, eraId);
     return res.json({
-      designProfile: snap.designProfile,
-      designDna,
+      designProfile: projection.designProfile,
+      designDna: projection.designDna,
     });
   });
 

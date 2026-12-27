@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import type {
   AIArticleProposal,
   ArticleSummary,
+  DesignProfile,
   EditOperation,
   IdmlInspectionReport,
   IdmlInspectionReportSummary,
@@ -17,10 +18,35 @@ import {
   api,
   type HealthResponse,
   type IssuePlanOptimizePreviewPayload,
+  type ProjectDesignDnaSummaryDto,
   type WorkspaceSnapshot,
   type WorkspaceSummary,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import { useWorkspaceDetailCache } from './useWorkspaceDetailCache.ts';
+import {
+  createWorkspaceSessionController,
+  type WorkspaceOperationHandle,
+  type WorkspaceRefreshHandle,
+  type WorkspaceSessionController,
+  type WorkspaceSessionToken,
+} from './workspace-session-controller.ts';
+export {
+  createWorkspaceSessionController,
+  type WorkspaceOperationHandle,
+  type WorkspaceRefreshHandle,
+  type WorkspaceSessionController,
+  type WorkspaceSessionToken,
+};
+export {
+  MAX_CACHED_ARTICLE_DETAILS,
+  MAX_CACHED_IDML_REPORT_DETAILS,
+  makeDetailCacheKey,
+  pruneDetailCacheForProject,
+  upsertBoundedDetailCache,
+  loadSessionSafeIdmlReportDetail,
+  resolveRequiredDetailTargets,
+} from './useWorkspaceDetailCache.ts';
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -253,176 +279,6 @@ export function resolvePreferredProjectId(
   return projects[0]?.projectId ?? '';
 }
 
-export const MAX_CACHED_ARTICLE_DETAILS = 6;
-export const MAX_CACHED_IDML_REPORT_DETAILS = 4;
-
-export function makeDetailCacheKey(projectId: string, id: string, sha256: string): string {
-  return `${projectId}:${id}:${sha256}`;
-}
-
-export function pruneDetailCacheForProject<T>(
-  cache: Record<string, T>,
-  activeProjectId: string,
-  maxEntries: number,
-  allowedKeys?: ReadonlySet<string>
-): Record<string, T> {
-  if (!activeProjectId || maxEntries <= 0) return {};
-  const prefix = `${activeProjectId}:`;
-  const matchingEntries = Object.entries(cache).filter(
-    ([key]) => key.startsWith(prefix) && (!allowedKeys || allowedKeys.has(key))
-  );
-  const bounded =
-    matchingEntries.length > maxEntries
-      ? matchingEntries.slice(matchingEntries.length - maxEntries)
-      : matchingEntries;
-  return Object.fromEntries(bounded);
-}
-
-export function upsertBoundedDetailCache<T>(
-  cache: Record<string, T>,
-  key: string,
-  value: T,
-  activeProjectId: string,
-  maxEntries: number
-): Record<string, T> {
-  if (!activeProjectId || maxEntries <= 0) return {};
-  const prefix = `${activeProjectId}:`;
-  if (!key.startsWith(prefix)) {
-    return pruneDetailCacheForProject(cache, activeProjectId, maxEntries);
-  }
-  const entries = Object.entries(cache).filter(
-    ([existingKey]) => existingKey.startsWith(prefix) && existingKey !== key
-  );
-  entries.push([key, value]);
-  const bounded = entries.length > maxEntries ? entries.slice(entries.length - maxEntries) : entries;
-  return Object.fromEntries(bounded);
-}
-
-export async function loadSessionSafeIdmlReportDetail(input: {
-  projectId: string;
-  fileId: string;
-  sha256: string;
-  sessionController: WorkspaceSessionController;
-  signal?: AbortSignal;
-  getCached: (key: string) => IdmlInspectionReport | undefined;
-  fetchReport: (
-    projectId: string,
-    fileId: string,
-    signal?: AbortSignal
-  ) => Promise<IdmlInspectionReport>;
-  onLoaded: (key: string, report: IdmlInspectionReport) => void;
-}): Promise<IdmlInspectionReport | null> {
-  const session = input.sessionController.getCurrentSession();
-  if (session.projectId !== input.projectId || input.signal?.aborted) {
-    return null;
-  }
-  const cacheKey = makeDetailCacheKey(input.projectId, input.fileId, input.sha256);
-  const cached = input.getCached(cacheKey);
-  if (cached) {
-    return cached;
-  }
-  try {
-    const full = await input.fetchReport(input.projectId, input.fileId, input.signal);
-    if (input.signal?.aborted || !input.sessionController.isSessionCurrent(session)) {
-      return null;
-    }
-    const resolvedKey = makeDetailCacheKey(input.projectId, full.fileId, full.sha256);
-    input.onLoaded(resolvedKey, full);
-    return full;
-  } catch (err) {
-    if (
-      input.signal?.aborted ||
-      !input.sessionController.isSessionCurrent(session) ||
-      (err instanceof Error && err.name === 'AbortError')
-    ) {
-      return null;
-    }
-    throw err;
-  }
-}
-
-export function resolveRequiredDetailTargets(input: {
-  activeNav: NavSectionId;
-  summary: WorkspaceSummary | null;
-  selectedFileId: string | null;
-  selectedIdmlFileId: string;
-  selectedArticleId: string | null;
-  designerSelection: DesignerWorkspaceSelection | null;
-}): { articleIds: string[]; idmlFileIds: string[] } {
-  const { activeNav, summary, selectedFileId, selectedIdmlFileId, selectedArticleId, designerSelection } = input;
-  if (!summary) return { articleIds: [], idmlFileIds: [] };
-
-  const idmlReportIds = Object.keys(summary.idmlReports);
-  const articleIdSet = new Set(summary.articles.map((article) => article.articleId));
-  const idmlSet = new Set(idmlReportIds);
-  const activePlan = summary.issuePlans[0] ?? null;
-
-  const uniqueValid = (candidates: Array<string | null | undefined>, allowed: ReadonlySet<string>): string[] => {
-    const result: string[] = [];
-    const seen = new Set<string>();
-    for (const id of candidates) {
-      if (!id || seen.has(id) || !allowed.has(id)) continue;
-      seen.add(id);
-      result.push(id);
-    }
-    return result;
-  };
-
-  switch (activeNav) {
-    case 'dergi-arsivi': {
-      const targetIdmlId =
-        (selectedFileId && idmlSet.has(selectedFileId) ? selectedFileId : null) ??
-        (selectedIdmlFileId && idmlSet.has(selectedIdmlFileId) ? selectedIdmlFileId : null) ??
-        idmlReportIds[0] ??
-        null;
-      return {
-        articleIds: [],
-        idmlFileIds: targetIdmlId ? [targetIdmlId] : [],
-      };
-    }
-    case 'icerik-kutuphanesi': {
-      const targetArticleId =
-        (selectedArticleId && articleIdSet.has(selectedArticleId) ? selectedArticleId : null) ??
-        summary.articles[0]?.articleId ??
-        null;
-      return {
-        articleIds: targetArticleId ? [targetArticleId] : [],
-        idmlFileIds: [],
-      };
-    }
-    case 'sayi-planlayici': {
-      const planIdmlIds = (activePlan?.articles ?? []).map((item) => item.targetIssueFileId);
-      return {
-        articleIds: [],
-        idmlFileIds: uniqueValid([...planIdmlIds, selectedIdmlFileId], idmlSet),
-      };
-    }
-    case 'mizanpaj-calisma-alani': {
-      const targetIdmlId =
-        (designerSelection?.fileId && idmlSet.has(designerSelection.fileId) ? designerSelection.fileId : null) ??
-        (selectedIdmlFileId && idmlSet.has(selectedIdmlFileId) ? selectedIdmlFileId : null) ??
-        idmlReportIds[0] ??
-        null;
-      const planArticleIds = (activePlan?.articles ?? []).map((item) => item.articleId);
-      return {
-        articleIds: uniqueValid([designerSelection?.articleId, selectedArticleId, ...planArticleIds], articleIdSet),
-        idmlFileIds: targetIdmlId ? [targetIdmlId] : [],
-      };
-    }
-    case 'kalite-kontrol': {
-      const reportsWithFindings = idmlReportIds.filter(
-        (fileId) => (summary.idmlReports[fileId]?.findings.length ?? 0) > 0
-      );
-      return {
-        articleIds: [],
-        idmlFileIds: reportsWithFindings,
-      };
-    }
-    default:
-      return { articleIds: [], idmlFileIds: [] };
-  }
-}
-
 export function resolveSafeDesignerSelection(
   snapshot:
     | WorkspaceSnapshot
@@ -517,151 +373,6 @@ export function buildProductionSteps(
   ];
 }
 
-export interface WorkspaceSessionToken {
-  readonly sessionId: number;
-  readonly projectId: string;
-}
-
-export interface WorkspaceOperationHandle {
-  readonly operationId: number;
-  readonly session: WorkspaceSessionToken;
-  readonly isCurrent: () => boolean;
-  readonly finish: () => void;
-}
-
-export interface WorkspaceRefreshHandle {
-  readonly refreshId: number;
-  readonly session: WorkspaceSessionToken;
-  readonly isCurrent: () => boolean;
-  readonly finish: () => void;
-}
-
-export interface WorkspaceSessionController {
-  readonly getCurrentSession: () => WorkspaceSessionToken;
-  readonly isSessionCurrent: (session: WorkspaceSessionToken) => boolean;
-  readonly isBusy: () => boolean;
-  readonly activateProject: (projectId: string) => WorkspaceSessionToken;
-  readonly beginOperation: (options?: {
-    trackBusy?: boolean;
-    session?: WorkspaceSessionToken;
-  }) => WorkspaceOperationHandle;
-  readonly beginSnapshotRefresh: (
-    projectId: string,
-    options?: {
-      trackBusy?: boolean;
-      boundSession?: WorkspaceSessionToken;
-    }
-  ) => WorkspaceRefreshHandle | null;
-}
-
-export function createWorkspaceSessionController(
-  initialProjectId = '',
-  onBusyChange?: (isBusy: boolean) => void
-): WorkspaceSessionController {
-  let currentSession: WorkspaceSessionToken = {
-    sessionId: 1,
-    projectId: initialProjectId,
-  };
-  let nextOperationId = 0;
-  let latestRefreshId = 0;
-  const activeBusyOps = new Set<number>();
-
-  const notifyBusy = () => {
-    onBusyChange?.(activeBusyOps.size > 0);
-  };
-
-  const isSessionCurrent = (session: WorkspaceSessionToken): boolean =>
-    session.sessionId === currentSession.sessionId &&
-    session.projectId === currentSession.projectId;
-
-  const activateProject = (projectId: string): WorkspaceSessionToken => {
-    const wasBusy = activeBusyOps.size > 0;
-    currentSession = {
-      sessionId: currentSession.sessionId + 1,
-      projectId,
-    };
-    activeBusyOps.clear();
-    if (wasBusy) {
-      notifyBusy();
-    }
-    return currentSession;
-  };
-
-  const beginOperation = (options?: {
-    trackBusy?: boolean;
-    session?: WorkspaceSessionToken;
-  }): WorkspaceOperationHandle => {
-    const session = options?.session ?? currentSession;
-    const trackBusy = options?.trackBusy ?? false;
-    const operationId = ++nextOperationId;
-    let finished = false;
-
-    if (trackBusy && isSessionCurrent(session)) {
-      activeBusyOps.add(operationId);
-      notifyBusy();
-    }
-
-    return {
-      operationId,
-      session,
-      isCurrent: () => isSessionCurrent(session),
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        if (!trackBusy) return;
-        if (activeBusyOps.delete(operationId) && isSessionCurrent(session)) {
-          notifyBusy();
-        }
-      },
-    };
-  };
-
-  const beginSnapshotRefresh = (
-    projectId: string,
-    options?: {
-      trackBusy?: boolean;
-      boundSession?: WorkspaceSessionToken;
-    }
-  ): WorkspaceRefreshHandle | null => {
-    const session = options?.boundSession ?? currentSession;
-    if (!isSessionCurrent(session) || session.projectId !== projectId) {
-      return null;
-    }
-    const refreshId = ++nextOperationId;
-    latestRefreshId = refreshId;
-    const trackBusy = options?.trackBusy ?? Boolean(projectId);
-    let finished = false;
-
-    if (trackBusy) {
-      activeBusyOps.add(refreshId);
-      notifyBusy();
-    }
-
-    return {
-      refreshId,
-      session,
-      isCurrent: () => isSessionCurrent(session) && latestRefreshId === refreshId,
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        if (!trackBusy) return;
-        if (activeBusyOps.delete(refreshId) && isSessionCurrent(session)) {
-          notifyBusy();
-        }
-      },
-    };
-  };
-
-  return {
-    getCurrentSession: () => currentSession,
-    isSessionCurrent,
-    isBusy: () => activeBusyOps.size > 0,
-    activateProject,
-    beginOperation,
-    beginSnapshotRefresh,
-  };
-}
-
 function readStoredProjectId(): string {
   try {
     return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) ?? '';
@@ -676,6 +387,80 @@ export function workspaceSnapshotForProject<
   return snapshot?.project.projectId === projectId ? snapshot : null;
 }
 
+export interface ViewedDesignDnaState {
+  projectId: string;
+  eraId: string;
+  designProfile: DesignProfile;
+  designDna: ProjectDesignDnaSummaryDto | null;
+}
+
+export function resolveViewedDesignDna(params: {
+  snapshot: WorkspaceSnapshot | WorkspaceSummary | null;
+  selectedProjectId: string;
+  selectedDesignEraId: string;
+  viewedState: ViewedDesignDnaState | null;
+}): {
+  effectiveEraId: string;
+  designProfile: DesignProfile | null;
+  designDna: ProjectDesignDnaSummaryDto | undefined;
+  matchesSelectedEra: boolean;
+} {
+  const { snapshot } = params;
+  if (!snapshot) {
+    return {
+      effectiveEraId: params.selectedDesignEraId.trim() || 'era-2026-default',
+      designProfile: null,
+      designDna: undefined,
+      matchesSelectedEra: false,
+    };
+  }
+  const snapshotEraId = snapshot.designDna?.activeEraId ?? 'era-2026-default';
+  const effectiveEraId = params.selectedDesignEraId.trim() || snapshotEraId;
+  if (
+    params.viewedState &&
+    params.viewedState.projectId === params.selectedProjectId &&
+    params.viewedState.eraId === effectiveEraId
+  ) {
+    return {
+      effectiveEraId,
+      designProfile: params.viewedState.designProfile,
+      designDna: params.viewedState.designDna ?? snapshot.designDna,
+      matchesSelectedEra:
+        !params.viewedState.designDna ||
+        params.viewedState.designDna.activeEraId === effectiveEraId,
+    };
+  }
+  return {
+    effectiveEraId,
+    designProfile: snapshot.designProfile,
+    designDna: snapshot.designDna,
+    matchesSelectedEra: !snapshot.designDna || snapshot.designDna.activeEraId === effectiveEraId,
+  };
+}
+
+export function validateNewDesignEraInput(input: {
+  eraId: string;
+  eraLabel: string;
+}):
+  | { valid: true; eraId: string; eraLabel: string }
+  | { valid: false; error: string } {
+  const eraId = input.eraId.trim();
+  const eraLabel = input.eraLabel.trim();
+  if (!eraId) {
+    return { valid: false, error: 'Lütfen geçerli bir dönem kimliği (eraId) girin.' };
+  }
+  if (eraId.length > 80) {
+    return { valid: false, error: 'Dönem kimliği en fazla 80 karakter olabilir.' };
+  }
+  if (!eraLabel) {
+    return { valid: false, error: 'Lütfen dönem için açıklayıcı bir etiket girin.' };
+  }
+  if (eraLabel.length > 120) {
+    return { valid: false, error: 'Dönem etiketi en fazla 120 karakter olabilir.' };
+  }
+  return { valid: true, eraId, eraLabel };
+}
+
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
   const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
@@ -684,95 +469,54 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
   const [summary, setSummary] = useState<WorkspaceSummary | null>(null);
   const activeSummary = workspaceSnapshotForProject(summary, selectedProjectId);
-  const [articleDetailCache, setArticleDetailCache] = useState<Record<string, StructuredArticle>>({});
-  const [idmlReportDetailCache, setIdmlReportDetailCache] = useState<Record<string, IdmlInspectionReport>>({});
-  const idmlReportDetailCacheRef = useRef<Record<string, IdmlInspectionReport>>(idmlReportDetailCache);
-  idmlReportDetailCacheRef.current = idmlReportDetailCache;
-  const [isArticleDetailLoading, setIsArticleDetailLoading] = useState<boolean>(false);
-  const [isIdmlDetailLoading, setIsIdmlDetailLoading] = useState<boolean>(false);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [selectedDesignEraId, setSelectedDesignEraId] = useState<string>('');
+  const [viewedDesignDnaState, setViewedDesignDnaState] = useState<ViewedDesignDnaState | null>(null);
+  const [isLoadingDesignEra, setIsLoadingDesignEra] = useState<boolean>(false);
+  const [designEraError, setDesignEraError] = useState<string | null>(null);
+  const [designDnaActionError, setDesignDnaActionError] = useState<string | null>(null);
 
   // UI states
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
   const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
   const snapshotRequestRef = useRef<AbortController | null>(null);
+  const designDnaRequestRef = useRef<AbortController | null>(null);
+  const designDnaRequestSeqRef = useRef<number>(0);
+  const selectedDesignEraIdRef = useRef<string>('');
   if (sessionControllerRef.current === null) {
     sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
   }
   const sessionController = sessionControllerRef.current;
-  const projectAbortControllerRef = useRef<AbortController>(new AbortController());
-
-  useEffect(() => {
-    return () => {
-      projectAbortControllerRef.current.abort();
-    };
-  }, []);
-
-  const loadedIdmlReports = useMemo(() => {
-    if (!activeSummary) return {} as Record<string, IdmlInspectionReport>;
-    const result: Record<string, IdmlInspectionReport> = {};
-    for (const [fileId, reportSummary] of Object.entries(activeSummary.idmlReports)) {
-      const key = makeDetailCacheKey(activeSummary.project.projectId, fileId, reportSummary.sha256);
-      const cached = idmlReportDetailCache[key];
-      if (cached) result[fileId] = cached;
-    }
-    return result;
-  }, [activeSummary, idmlReportDetailCache]);
-
-  const loadedArticles = useMemo(() => {
-    if (!activeSummary) return [] as StructuredArticle[];
-    const result: StructuredArticle[] = [];
-    for (const articleSummary of activeSummary.articles) {
-      const key = makeDetailCacheKey(
-        activeSummary.project.projectId,
-        articleSummary.articleId,
-        articleSummary.sourceSha256
-      );
-      const cached = articleDetailCache[key];
-      if (cached) result.push(cached);
-    }
-    return result;
-  }, [activeSummary, articleDetailCache]);
-
-  const hydratedIdmlReports = useMemo(() => {
-    if (!activeSummary) return {} as Record<string, IdmlInspectionReport | IdmlInspectionReportSummary>;
-    return {
-      ...activeSummary.idmlReports,
-      ...loadedIdmlReports,
-    };
-  }, [activeSummary, loadedIdmlReports]);
-
-  const hydratedArticles = useMemo(() => {
-    if (!activeSummary) return [] as Array<StructuredArticle | ArticleSummary>;
-    return activeSummary.articles.map((articleSummary) => {
-      const key = makeDetailCacheKey(
-        activeSummary.project.projectId,
-        articleSummary.articleId,
-        articleSummary.sourceSha256
-      );
-      return articleDetailCache[key] ?? articleSummary;
-    });
-  }, [activeSummary, articleDetailCache]);
-
-  const selectedArticleDetail = useMemo(() => {
-    if (!activeSummary) return null;
-    const targetId = selectedArticleId ?? activeSummary.articles[0]?.articleId ?? null;
-    if (!targetId) return null;
-    const articleSummary = activeSummary.articles.find((article) => article.articleId === targetId);
-    if (!articleSummary) return null;
-    const key = makeDetailCacheKey(
-      activeSummary.project.projectId,
-      articleSummary.articleId,
-      articleSummary.sourceSha256
-    );
-    return articleDetailCache[key] ?? null;
-  }, [activeSummary, articleDetailCache, selectedArticleId]);
+  const {
+    loadedIdmlReports,
+    loadedArticles,
+    hydratedIdmlReports,
+    hydratedArticles,
+    selectedArticleDetail,
+    isArticleDetailLoading,
+    isIdmlDetailLoading,
+    resetForProjectSwitch,
+    pruneForSummary,
+    seedIngestedDetails,
+    getCachedIdmlReport,
+    ensureIdmlReportDetail,
+  } = useWorkspaceDetailCache({
+    apiClient,
+    activeNav,
+    activeSummary,
+    selectedFileId,
+    selectedIdmlFileId,
+    selectedArticleId,
+    designerSelection,
+    sessionController,
+    setStatusBanner,
+  });
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -805,6 +549,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setSelectedPdfFileId(empty.selectedPdfFileId);
     setSelectedArticleId(null);
     setDesignerSelection(null);
+    designDnaRequestRef.current?.abort();
+    designDnaRequestRef.current = null;
+    designDnaRequestSeqRef.current += 1;
+    selectedDesignEraIdRef.current = '';
+    setSelectedDesignEraId('');
+    setViewedDesignDnaState(null);
+    setIsLoadingDesignEra(false);
+    setDesignEraError(null);
+    setDesignDnaActionError(null);
   }, []);
 
   const selectArchiveFile = useCallback(
@@ -839,18 +592,14 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     (nextProjectId: string) => {
       snapshotRequestRef.current?.abort();
       snapshotRequestRef.current = null;
-      projectAbortControllerRef.current.abort();
-      projectAbortControllerRef.current = new AbortController();
+      resetForProjectSwitch();
       sessionController.activateProject(nextProjectId);
       setSummary(null);
       setAiProposals({});
-      idmlReportDetailCacheRef.current = {};
-      setArticleDetailCache({});
-      setIdmlReportDetailCache({});
       resetProjectSelectionState();
       setSelectedProjectId(nextProjectId);
     },
-    [resetProjectSelectionState, sessionController]
+    [resetForProjectSwitch, resetProjectSelectionState, sessionController]
   );
 
   const selectProject = useCallback(
@@ -960,34 +709,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         }
         const nextSummary = await apiClient.getProjectSummary(projectId, requestController.signal);
         if (!refresh.isCurrent()) return false;
-        const allowedArticleKeys = new Set(
-          nextSummary.articles.map((article) =>
-            makeDetailCacheKey(nextSummary.project.projectId, article.articleId, article.sourceSha256)
-          )
-        );
-        const allowedIdmlKeys = new Set(
-          Object.values(nextSummary.idmlReports).map((report) =>
-            makeDetailCacheKey(nextSummary.project.projectId, report.fileId, report.sha256)
-          )
-        );
-        setArticleDetailCache((prev) =>
-          pruneDetailCacheForProject(
-            prev,
-            nextSummary.project.projectId,
-            MAX_CACHED_ARTICLE_DETAILS,
-            allowedArticleKeys
-          )
-        );
-        setIdmlReportDetailCache((prev) => {
-          const pruned = pruneDetailCacheForProject(
-            prev,
-            nextSummary.project.projectId,
-            MAX_CACHED_IDML_REPORT_DETAILS,
-            allowedIdmlKeys
-          );
-          idmlReportDetailCacheRef.current = pruned;
-          return pruned;
-        });
+        pruneForSummary(nextSummary);
         setSummary(nextSummary);
         setSelectedFileId((current) =>
           reconcileWorkspaceFileSelection(nextSummary.files, {
@@ -1023,10 +745,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
           if (!fileExists) return null;
           const reportSummary = nextSummary.idmlReports[current.fileId];
           if (!reportSummary) return null;
-          const cachedReport =
-            idmlReportDetailCacheRef.current[
-              makeDetailCacheKey(nextSummary.project.projectId, current.fileId, reportSummary.sha256)
-            ];
+          const cachedReport = getCachedIdmlReport(
+            nextSummary.project.projectId,
+            current.fileId,
+            reportSummary.sha256
+          );
           if (cachedReport) {
             return resolveSafeDesignerSelection(
               {
@@ -1060,167 +783,12 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         refresh.finish();
       }
     },
-    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController]
+    [activateProjectSession, apiClient, getCachedIdmlReport, pruneForSummary, resetProjectSelectionState, sessionController]
   );
 
   useEffect(() => {
     void refreshWorkspace(selectedProjectId);
   }, [refreshWorkspace, selectedProjectId]);
-
-  // Lazy-load full article and IDML inspection details on demand with (projectId, id, sha256) cache reuse
-  useEffect(() => {
-    if (!activeSummary) {
-      setIsArticleDetailLoading(false);
-      setIsIdmlDetailLoading(false);
-      return;
-    }
-
-    const projectId = activeSummary.project.projectId;
-    const session = sessionController.getCurrentSession();
-    const targets = resolveRequiredDetailTargets({
-      activeNav,
-      summary: activeSummary,
-      selectedFileId,
-      selectedIdmlFileId,
-      selectedArticleId,
-      designerSelection,
-    });
-
-    const missingArticles = targets.articleIds
-      .map((articleId) => activeSummary.articles.find((article) => article.articleId === articleId))
-      .filter((article): article is ArticleSummary => {
-        if (!article) return false;
-        const key = makeDetailCacheKey(projectId, article.articleId, article.sourceSha256);
-        return !articleDetailCache[key];
-      });
-
-    const missingIdmlReports = targets.idmlFileIds
-      .map((fileId) => activeSummary.idmlReports[fileId])
-      .filter((report): report is IdmlInspectionReportSummary => {
-        if (!report) return false;
-        const key = makeDetailCacheKey(projectId, report.fileId, report.sha256);
-        return !idmlReportDetailCache[key];
-      });
-
-    if (missingArticles.length === 0 && missingIdmlReports.length === 0) {
-      setIsArticleDetailLoading(false);
-      setIsIdmlDetailLoading(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    let cancelled = false;
-
-    const isAbortError = (err: unknown): boolean =>
-      cancelled ||
-      controller.signal.aborted ||
-      (err instanceof Error && err.name === 'AbortError');
-
-    if (missingArticles.length > 0) {
-      setIsArticleDetailLoading(true);
-      void Promise.all(
-        missingArticles.map(async (articleSummary) => {
-          const full = await apiClient.getProjectArticle(
-            projectId,
-            articleSummary.articleId,
-            controller.signal
-          );
-          return {
-            key: makeDetailCacheKey(projectId, full.articleId, full.sourceSha256),
-            article: full,
-          };
-        })
-      )
-        .then((fetched) => {
-          if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
-          setArticleDetailCache((prev) => {
-            let next = prev;
-            for (const entry of fetched) {
-              next = upsertBoundedDetailCache(
-                next,
-                entry.key,
-                entry.article,
-                projectId,
-                MAX_CACHED_ARTICLE_DETAILS
-              );
-            }
-            return next;
-          });
-        })
-        .catch((err) => {
-          if (isAbortError(err) || !sessionController.isSessionCurrent(session)) return;
-          setStatusBanner({ type: 'error', text: (err as Error).message });
-        })
-        .finally(() => {
-          if (!cancelled && sessionController.isSessionCurrent(session)) {
-            setIsArticleDetailLoading(false);
-          }
-        });
-    } else {
-      setIsArticleDetailLoading(false);
-    }
-
-    if (missingIdmlReports.length > 0) {
-      setIsIdmlDetailLoading(true);
-      void Promise.all(
-        missingIdmlReports.map(async (reportSummary) => {
-          const full = await apiClient.getProjectIdmlReport(
-            projectId,
-            reportSummary.fileId,
-            controller.signal
-          );
-          return {
-            key: makeDetailCacheKey(projectId, full.fileId, full.sha256),
-            report: full,
-          };
-        })
-      )
-        .then((fetched) => {
-          if (cancelled || controller.signal.aborted || !sessionController.isSessionCurrent(session)) return;
-          setIdmlReportDetailCache((prev) => {
-            let next = prev;
-            for (const entry of fetched) {
-              next = upsertBoundedDetailCache(
-                next,
-                entry.key,
-                entry.report,
-                projectId,
-                MAX_CACHED_IDML_REPORT_DETAILS
-              );
-            }
-            idmlReportDetailCacheRef.current = next;
-            return next;
-          });
-        })
-        .catch((err) => {
-          if (isAbortError(err) || !sessionController.isSessionCurrent(session)) return;
-          setStatusBanner({ type: 'error', text: (err as Error).message });
-        })
-        .finally(() => {
-          if (!cancelled && sessionController.isSessionCurrent(session)) {
-            setIsIdmlDetailLoading(false);
-          }
-        });
-    } else {
-      setIsIdmlDetailLoading(false);
-    }
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [
-    activeNav,
-    activeSummary,
-    apiClient,
-    articleDetailCache,
-    designerSelection,
-    idmlReportDetailCache,
-    selectedArticleId,
-    selectedFileId,
-    selectedIdmlFileId,
-    sessionController,
-  ]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -1242,42 +810,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       banner: StatusBannerState
     ) => {
       if (!op.isCurrent()) return;
-      if (res.article) {
-        const key = makeDetailCacheKey(
-          op.session.projectId,
-          res.article.articleId,
-          res.article.sourceSha256
-        );
-        const article = res.article;
-        setArticleDetailCache((prev) =>
-          upsertBoundedDetailCache(
-            prev,
-            key,
-            article,
-            op.session.projectId,
-            MAX_CACHED_ARTICLE_DETAILS
-          )
-        );
-      }
-      if (res.idmlReport) {
-        const key = makeDetailCacheKey(
-          op.session.projectId,
-          res.idmlReport.fileId,
-          res.idmlReport.sha256
-        );
-        const report = res.idmlReport;
-        setIdmlReportDetailCache((prev) => {
-          const next = upsertBoundedDetailCache(
-            prev,
-            key,
-            report,
-            op.session.projectId,
-            MAX_CACHED_IDML_REPORT_DETAILS
-          );
-          idmlReportDetailCacheRef.current = next;
-          return next;
-        });
-      }
+      seedIngestedDetails(op.session.projectId, res.article, res.idmlReport);
       const refreshed = await refreshWorkspace(op.session.projectId, op.session);
       if (!op.isCurrent() || !refreshed) return;
       setSelectedFileId(res.file.fileId);
@@ -1291,7 +824,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       }
       setStatusBanner(banner);
     },
-    [refreshWorkspace]
+    [refreshWorkspace, seedIngestedDetails]
   );
 
   const handleIngestedFileFailure = useCallback(
@@ -1381,38 +914,6 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   };
 
   const activeIssuePlan = activeSummary?.issuePlans[0] ?? null;
-
-  const ensureIdmlReportDetail = useCallback(
-    async (fileId: string): Promise<IdmlInspectionReport | null> => {
-      if (!activeSummary) return null;
-      const projectId = activeSummary.project.projectId;
-      const reportSummary = activeSummary.idmlReports[fileId];
-      if (!reportSummary) return null;
-      return loadSessionSafeIdmlReportDetail({
-        projectId,
-        fileId,
-        sha256: reportSummary.sha256,
-        sessionController,
-        signal: projectAbortControllerRef.current.signal,
-        getCached: (key) => idmlReportDetailCacheRef.current[key],
-        fetchReport: (pid, fid, sig) => apiClient.getProjectIdmlReport(pid, fid, sig),
-        onLoaded: (key, full) => {
-          setIdmlReportDetailCache((prev) => {
-            const next = upsertBoundedDetailCache(
-              prev,
-              key,
-              full,
-              projectId,
-              MAX_CACHED_IDML_REPORT_DETAILS
-            );
-            idmlReportDetailCacheRef.current = next;
-            return next;
-          });
-        },
-      });
-    },
-    [activeSummary, apiClient, sessionController]
-  );
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -1589,25 +1090,145 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const loadJobHistory = async (projectId: string) =>
     (await apiClient.listRenderJobs(projectId)).jobs;
 
-  const handleExtractDesignDna = async (options?: { eraId?: string; eraLabel?: string }) => {
+  const loadDesignDnaEra = useCallback(
+    async (
+      projectId: string,
+      eraId: string,
+      boundSession?: WorkspaceSessionToken
+    ): Promise<boolean> => {
+      const trimmedEraId = eraId.trim();
+      if (!projectId || !trimmedEraId) return false;
+      const session = boundSession ?? sessionController.getCurrentSession();
+      if (!sessionController.isSessionCurrent(session) || session.projectId !== projectId) {
+        return false;
+      }
+
+      designDnaRequestRef.current?.abort();
+      const controller = new AbortController();
+      designDnaRequestRef.current = controller;
+      const requestSeq = ++designDnaRequestSeqRef.current;
+
+      setIsLoadingDesignEra(true);
+      setDesignEraError(null);
+      try {
+        const res = await apiClient.getDesignDna(projectId, trimmedEraId, controller.signal);
+        if (
+          requestSeq !== designDnaRequestSeqRef.current ||
+          controller.signal.aborted ||
+          !sessionController.isSessionCurrent(session)
+        ) {
+          return false;
+        }
+        setViewedDesignDnaState({
+          projectId,
+          eraId: trimmedEraId,
+          designProfile: res.designProfile,
+          designDna: res.designDna,
+        });
+        setDesignEraError(null);
+        return true;
+      } catch (err) {
+        if (
+          requestSeq !== designDnaRequestSeqRef.current ||
+          controller.signal.aborted ||
+          !sessionController.isSessionCurrent(session)
+        ) {
+          return false;
+        }
+        setDesignEraError((err as Error).message);
+        return false;
+      } finally {
+        if (designDnaRequestRef.current === controller) {
+          designDnaRequestRef.current = null;
+        }
+        if (requestSeq === designDnaRequestSeqRef.current) {
+          setIsLoadingDesignEra(false);
+        }
+      }
+    },
+    [apiClient, sessionController]
+  );
+
+  useEffect(() => {
+    return () => {
+      designDnaRequestRef.current?.abort();
+      designDnaRequestRef.current = null;
+    };
+  }, []);
+
+  const selectDesignEra = useCallback(
+    (eraId: string) => {
+      const trimmedEraId = eraId.trim();
+      if (!selectedProjectId || !trimmedEraId) return;
+      selectedDesignEraIdRef.current = trimmedEraId;
+      setSelectedDesignEraId(trimmedEraId);
+      setDesignEraError(null);
+      setDesignDnaActionError(null);
+      if (activeSummary?.designProfile.isSampleData) {
+        designDnaRequestRef.current?.abort();
+        designDnaRequestRef.current = null;
+        setViewedDesignDnaState(null);
+        setIsLoadingDesignEra(false);
+        return;
+      }
+      void loadDesignDnaEra(selectedProjectId, trimmedEraId);
+    },
+    [activeSummary?.designProfile.isSampleData, loadDesignDnaEra, selectedProjectId]
+  );
+
+  const retryDesignEraLoad = useCallback(() => {
     if (!selectedProjectId) return;
+    const targetEraId =
+      selectedDesignEraIdRef.current.trim() ||
+      activeSummary?.designDna?.activeEraId ||
+      'era-2026-default';
+    void loadDesignDnaEra(selectedProjectId, targetEraId);
+  }, [activeSummary?.designDna?.activeEraId, loadDesignDnaEra, selectedProjectId]);
+
+  const resolvedDesignDna = resolveViewedDesignDna({
+    snapshot: activeSummary,
+    selectedProjectId,
+    selectedDesignEraId,
+    viewedState: viewedDesignDnaState,
+  });
+
+  const handleExtractDesignDna = async (options?: {
+    eraId?: string;
+    eraLabel?: string;
+  }): Promise<boolean> => {
+    if (!selectedProjectId) return false;
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
+    setDesignEraError(null);
+    setDesignDnaActionError(null);
     try {
       const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
-      if (!op.isCurrent()) return;
+      if (!op.isCurrent()) return false;
+      const nextEraId = res.designDna.activeEraId;
+      selectedDesignEraIdRef.current = nextEraId;
+      setSelectedDesignEraId(nextEraId);
+      setViewedDesignDnaState({
+        projectId: op.session.projectId,
+        eraId: nextEraId,
+        designProfile: res.designProfile,
+        designDna: res.designDna,
+      });
       await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
+      if (!op.isCurrent()) return false;
       setStatusBanner({
         type: 'success',
         text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
       });
+      return true;
     } catch (err) {
-      if (!op.isCurrent()) return;
+      if (!op.isCurrent()) return false;
+      const message = (err as Error).message;
+      setDesignDnaActionError(message);
       setStatusBanner({
         type: 'error',
-        text: (err as Error).message,
+        text: message,
       });
+      return false;
     } finally {
       op.finish();
     }
@@ -1626,10 +1247,25 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     if (!selectedProjectId) return;
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
+    setDesignDnaActionError(null);
     try {
-      await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
+      const res = await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
       if (!op.isCurrent()) return;
+      const targetEraId =
+        payload.expectedEraId?.trim() ||
+        selectedDesignEraIdRef.current.trim() ||
+        res.designDna.activeEraId;
+      selectedDesignEraIdRef.current = targetEraId;
+      setSelectedDesignEraId(targetEraId);
+      setViewedDesignDnaState({
+        projectId: op.session.projectId,
+        eraId: targetEraId,
+        designProfile: res.designProfile,
+        designDna: res.designDna,
+      });
       await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'success',
@@ -1640,9 +1276,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
     } catch (err) {
       if (!op.isCurrent()) return;
+      const message = (err as Error).message;
+      setDesignDnaActionError(message);
       setStatusBanner({
         type: 'error',
-        text: (err as Error).message,
+        text: message,
       });
     } finally {
       op.finish();
@@ -1662,10 +1300,25 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     if (!selectedProjectId) return;
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
+    setDesignDnaActionError(null);
     try {
-      await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
+      const res = await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
       if (!op.isCurrent()) return;
+      const targetEraId =
+        payload.expectedEraId?.trim() ||
+        selectedDesignEraIdRef.current.trim() ||
+        res.designDna.activeEraId;
+      selectedDesignEraIdRef.current = targetEraId;
+      setSelectedDesignEraId(targetEraId);
+      setViewedDesignDnaState({
+        projectId: op.session.projectId,
+        eraId: targetEraId,
+        designProfile: res.designProfile,
+        designDna: res.designDna,
+      });
       await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return;
+      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
       if (!op.isCurrent()) return;
       setStatusBanner({
         type: 'success',
@@ -1676,9 +1329,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
     } catch (err) {
       if (!op.isCurrent()) return;
+      const message = (err as Error).message;
+      setDesignDnaActionError(message);
       setStatusBanner({
         type: 'error',
-        text: (err as Error).message,
+        text: message,
       });
     } finally {
       op.finish();
@@ -1698,10 +1353,19 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     if (!selectedProjectId) return;
     const op = sessionController.beginOperation({ trackBusy: true });
     setStatusBanner(null);
+    setDesignDnaActionError(null);
     try {
       const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
       if (!op.isCurrent()) return res;
+      const targetEraId =
+        payload.targetDesignEraId.trim() ||
+        selectedDesignEraIdRef.current.trim() ||
+        res.designDna.activeEraId;
+      selectedDesignEraIdRef.current = targetEraId;
+      setSelectedDesignEraId(targetEraId);
       await refreshWorkspace(op.session.projectId, op.session);
+      if (!op.isCurrent()) return res;
+      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
       if (!op.isCurrent()) return res;
       setStatusBanner({
         type: 'success',
@@ -1710,9 +1374,11 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       return res;
     } catch (err) {
       if (op.isCurrent()) {
+        const message = (err as Error).message;
+        setDesignDnaActionError(message);
         setStatusBanner({
           type: 'error',
-          text: (err as Error).message,
+          text: message,
         });
       }
       throw err;
@@ -1777,6 +1443,16 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    selectedDesignEraId: resolvedDesignDna.effectiveEraId,
+    viewedDesignProfile: resolvedDesignDna.designProfile,
+    viewedDesignDna: resolvedDesignDna.designDna,
+    isViewedDesignEraSynced: resolvedDesignDna.matchesSelectedEra,
+    isLoadingDesignEra,
+    designEraError,
+    designDnaActionError,
+    selectDesignEra,
+    retryDesignEraLoad,
+    clearDesignDnaActionError: () => setDesignDnaActionError(null),
     handleExtractDesignDna,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,

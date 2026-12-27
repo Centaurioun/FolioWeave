@@ -219,10 +219,16 @@ test('useFolioWeaveWorkbench refreshes via getProjectSummary instead of monolith
     path.resolve('src/hooks/useFolioWeaveWorkbench.ts'),
     'utf8'
   );
+  const detailCacheSource = readFileSync(
+    path.resolve('src/hooks/useWorkspaceDetailCache.ts'),
+    'utf8'
+  );
   assert.match(hookSource, /apiClient\.getProjectSummary\(projectId,\s*requestController\.signal\)/);
   assert.doesNotMatch(hookSource, /apiClient\.getProjectSnapshot\(/);
-  assert.match(hookSource, /apiClient\.getProjectArticle\(/);
-  assert.match(hookSource, /apiClient\.getProjectIdmlReport\(/);
+  assert.doesNotMatch(detailCacheSource, /apiClient\.getProjectSnapshot\(/);
+  assert.match(hookSource, /useWorkspaceDetailCache\(/);
+  assert.match(detailCacheSource, /apiClient\.getProjectArticle\(/);
+  assert.match(detailCacheSource, /apiClient\.getProjectIdmlReport\(/);
   assert.match(hookSource, /new AbortController\(\)/);
 });
 

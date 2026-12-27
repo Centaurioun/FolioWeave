@@ -1207,25 +1207,18 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                             className="w-full max-w-[230px] px-2.5 py-1.5 text-xs font-mono bg-[#FBF9F5] border border-[#D6CEBE] rounded text-[#1C1917]"
                           >
                             <option value="">— Bağlantı atanmadı —</option>
-                            {idmlReportList.map((rep) =>
-                              'stories' in rep
-                                ? rep.stories.map((st) => (
-                                    <option
-                                      key={`${rep.fileId}::${st.storyId}`}
-                                      value={`${rep.fileId}::${st.storyId}`}
-                                    >
-                                      {rep.fileName.slice(0, 16)} · Story {st.storyId}{' '}
-                                      {st.storyContext === 'master-spread-only'
-                                        ? '(KALIP SAYFA / Master - Reddedilir!)'
-                                        : !st.isActive
-                                        ? '(YETİM - Reddedilir!)'
-                                        : st.editSafety === 'unsupported-read-only'
-                                        ? '(SALT-OKUNUR - Reddedilir!)'
-                                        : '(Aktif · Güvenli)'}
-                                    </option>
-                                  ))
-                                : null
-                            )}
+                            {idmlReportList.map((rep) => ('stories' in rep ? rep.stories : []).map((st) => (
+                              <option key={`${rep.fileId}::${st.storyId}`} value={`${rep.fileId}::${st.storyId}`}>
+                                {rep.fileName.slice(0, 16)} · Story {st.storyId}{' '}
+                                {st.storyContext === 'master-spread-only'
+                                  ? '(KALIP SAYFA / Master - Reddedilir!)'
+                                  : !st.isActive
+                                  ? '(YETİM - Reddedilir!)'
+                                  : st.editSafety === 'unsupported-read-only'
+                                  ? '(SALT-OKUNUR - Reddedilir!)'
+                                  : '(Aktif · Güvenli)'}
+                              </option>
+                            )))}
                           </select>
                           {item.targetIssueFileId && item.targetStoryId && (() => {
                             const rawReport = idmlReports[item.targetIssueFileId];
