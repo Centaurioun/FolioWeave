@@ -931,7 +931,7 @@ Production `ArtifactObservationFileSystem` has exactly `lstat`, `openDirectory`,
 
 Candidate `b217fcd79ad61248cb3a1820189286533e0f607a`, tree `ff72259dcf09a52e4b8e5dc3e6337c8efbfd3699`, targets exact main `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. The current-main merge preview was clean. `bun run lint`, `bun test tests/toolchain-hygiene.test.ts` (9/9), and `bun run build` passed. Full Node 22 suite was 1632/1633; the sole R65 macOS sandbox preflight error is reproduced in unchanged main (19/20 on same Bun test file in both trees). Independent static reviewer found the public pipeline surface and dispatch authority path intact. Five LOC baselines were raised exactly to target-main counts (1358, 1306, 3266, 1591, 1758); new modules remain capped at 1000 LOC. Native execution was not performed. Exact-head hosted CI passed.
 
-### #339 — integration receipt, post-merge gate pending
+### #339 — integration receipt, post-merge gate passed
 
 After all R100/R102 gates and exact head/target revalidation passed, PR #339 was marked ready and merged. Merge commit `62e2fa06a09991712c4429db5a67359066146d98` has parents `[7f247958cf7be62c13d5d9c4a8a7badcc3c582df, c0fa11aaec58facc541a4280fc9296324d5bffa1]` and tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`, equal to the conflict-free expected tree. Automatic post-merge CI `52107349148` passed. Disposition: `INTEGRATED_VERIFIED`.
 
