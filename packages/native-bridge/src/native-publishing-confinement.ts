@@ -1,14 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   COORDINATED_HOST_LOCK_PATH,
   resolveMachineWideLockFilePath,
 } from './durable-host-lock.ts';
-import { SAFE_RUN_ID_REGEX } from './native-publishing-approval.ts';
 
-function assertValidRunId(runId: string): void {
+const SAFE_RUN_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function assertValidRunId(runId: string): void {
   if (
     typeof runId !== 'string' ||
     !SAFE_RUN_ID_REGEX.test(runId) ||
@@ -20,7 +21,7 @@ function assertValidRunId(runId: string): void {
   }
 }
 
-async function assertPrivateNonSymlinkDirectory(dirPath: string, errorCode: string): Promise<void> {
+export async function assertPrivateNonSymlinkDirectory(dirPath: string, errorCode: string): Promise<void> {
   const st = await lstat(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`${errorCode}: directory must exist, be a real directory, and not be a symlink (${dirPath})`);
@@ -46,7 +47,7 @@ async function isAllowedSystemDirSymlink(candidatePath: string, uid: number): Pr
   return resolved === expectedTarget;
 }
 
-async function assertNoSymlinkAncestors(dirPath: string, errorCode: string): Promise<void> {
+export async function assertNoSymlinkAncestors(dirPath: string, errorCode: string): Promise<void> {
   const resolved = path.resolve(dirPath);
   const { root } = path.parse(resolved);
   const relative = path.relative(root, resolved);
@@ -139,7 +140,12 @@ async function rollbackCreatedClaims(
   }
 }
 
-export async function claimDurableNativeInvocation(jobId: string, operationId: string, requestDigest: string, coordinated = false): Promise<void> {
+export async function claimDurableNativeInvocation(
+  jobId: string,
+  operationId: string,
+  requestDigest: string,
+  coordinated = false,
+): Promise<void> {
   const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath());
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
@@ -155,8 +161,11 @@ export async function claimDurableNativeInvocation(jobId: string, operationId: s
       const claimPath = path.join(claimsDirectoryPath, `${claimType}-${createHash('sha256').update(claimValue).digest('hex')}.json`);
       let handle: Awaited<ReturnType<typeof open>>;
       try {
-        handle = await open(claimPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+        handle = await open(
+          claimPath,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
           throw new Error(`NATIVE_JOB_REPLAY_REFUSED: durable ${claimType} claim already exists`);

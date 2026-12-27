@@ -4,28 +4,21 @@ import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
-  canonicalizeUtf8NfcJson,
   isValidNativeProducerAuthority,
   isValidNativeProducerAuthorityPair,
+  canonicalizeUtf8NfcJson,
   type SemanticDocumentContext,
 } from '../../contracts/src/index.ts';
 import type { OverflowLayoutResult } from '../../story-flow/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
+import type { ExpectedStyleMetric } from './composed-idml-verification.ts';
 import type {
-  ComposedNativeTypographyVerificationResult,
-  ExpectedStyleMetric,
-  IdmlToNativeIdentityMapping,
-  NativeStoryTextFidelityResult,
-} from './composed-idml-verification.ts';
-import type { DurableHostLockOptions, ReservationState } from './durable-host-lock.ts';
+  acquireDurableHostLock,
+  DurableHostLockOptions,
+  ReservationState,
+} from './durable-host-lock.ts';
+import type { PdfFileInspector } from './pdf-proof-service.ts';
 import type { PlacementGuardFields } from './placement-guard-builder.ts';
-import type {
-  HonestProofClassification,
-  PdfExtractorTrust,
-  PdfFileInspector,
-  PdfInspectionSummary,
-  PdfTextStatus,
-} from './pdf-proof-service.ts';
 import type { DurableRecoveryStore } from './recovery-engine.ts';
 
 export interface AdmissionClaimBinding {
@@ -107,12 +100,105 @@ export interface PostDispatchBarrierDiagnostics {
   readonly hostLockEscalationError?: string;
 }
 
-export function attachBarrierDiagnostics(primaryError: unknown, diagnostics: PostDispatchBarrierDiagnostics): void {
+export function attachBarrierDiagnostics(
+  primaryError: unknown,
+  diagnostics: PostDispatchBarrierDiagnostics,
+): void {
   if (!primaryError || typeof primaryError !== 'object') return;
   const target = primaryError as Record<string, unknown>;
   if (!target.barrierDiagnostics) {
     target.barrierDiagnostics = diagnostics;
   }
+}
+
+export type PostDispatchBarrierRecorder = (params: {
+  readonly primaryError: unknown;
+  readonly reason: string;
+  readonly stage: string;
+  readonly recordMetadata?: Parameters<DurableRecoveryStore['recordTransition']>[2];
+}) => Promise<PostDispatchBarrierDiagnostics>;
+
+export function createPostDispatchBarrierRecorder(context: {
+  readonly jobId: string;
+  readonly lock: Awaited<ReturnType<typeof acquireDurableHostLock>>;
+  readonly recoveryStore: DurableRecoveryStore;
+  readonly jobLifecycleHooks?: NativeJobLifecycleHooks;
+}): PostDispatchBarrierRecorder {
+  const { jobId, lock, recoveryStore, jobLifecycleHooks } = context;
+
+  const escalateHostLockBarrier = async (
+    reason: string,
+    stage: string,
+    extraDetails?: Record<string, unknown>,
+  ): Promise<{ escalated: boolean; error?: string }> => {
+    try {
+      const preservePreflightStep =
+        lock.payload.details?.operation === 'preflight-host' && typeof lock.payload.details?.step === 'string';
+      const transitionDetails: Record<string, unknown> = {
+        error: reason,
+        barrierStage: stage,
+        ...(preservePreflightStep ? {} : { step: stage }),
+        ...extraDetails,
+      };
+      if (lock.state === 'dispatched' || lock.state === 'response-received') {
+        await lock.transitionState('unknown-outcome', transitionDetails);
+      }
+      if (lock.state === 'unknown-outcome') {
+        await lock.transitionState('reconciliation-required', transitionDetails);
+      }
+      return { escalated: lock.state === 'reconciliation-required' };
+    } catch (escalationErr) {
+      return {
+        escalated: false,
+        error: escalationErr instanceof Error ? escalationErr.message : String(escalationErr),
+      };
+    }
+  };
+
+  return async (params) => {
+    let recoveryBarrierPersisted = false;
+    let recoveryBarrierError: string | undefined;
+    try {
+      await recoveryStore.recordTransition(jobId, 'UNKNOWN_RECOVERY_BARRIER', params.recordMetadata);
+      recoveryBarrierPersisted = true;
+    } catch (storeErr) {
+      recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+    }
+
+    let unknownOutcomeNotified = false;
+    let unknownOutcomeHookError: string | undefined;
+    if (jobLifecycleHooks?.onUnknownOutcome) {
+      try {
+        await jobLifecycleHooks.onUnknownOutcome({
+          jobId,
+          error: params.reason,
+          stage: params.stage,
+        });
+        unknownOutcomeNotified = true;
+      } catch (hookErr) {
+        unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+      }
+    }
+
+    const escalation = await escalateHostLockBarrier(params.reason, params.stage, {
+      recoveryBarrierPersisted,
+      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+    });
+
+    const diagnostics: PostDispatchBarrierDiagnostics = {
+      stage: params.stage,
+      recoveryBarrierPersisted,
+      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+      unknownOutcomeNotified,
+      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+      hostLockEscalated: escalation.escalated,
+      hostLockStateAfter: lock.state,
+      ...(escalation.error ? { hostLockEscalationError: escalation.error } : {}),
+    };
+    attachBarrierDiagnostics(params.primaryError, diagnostics);
+    return diagnostics;
+  };
 }
 
 export interface NativeJobLifecycleHooks {
@@ -229,8 +315,6 @@ export function assertApprovedPdfExportPreset(preset: string | undefined): strin
   }
   return effective;
 }
-
-export const SAFE_RUN_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export interface NativePublishingApproval {
   readonly jobId: string;
@@ -480,97 +564,3 @@ export async function verifyAdmissionClaimBinding(
   }
   await verifier(binding, context);
 }
-
-export interface ComposedIdmlQualificationSummary {
-  readonly qualificationEvidenceMode: 'live-poppler-verified' | 'synthetic-harness-non-qualification';
-  readonly liveQualificationAccepted: boolean;
-  readonly composedIdmlPath: string;
-  readonly composedIdmlSha256Before: string;
-  readonly composedIdmlSha256After: string;
-  readonly sourceDocxSha256Before: string;
-  readonly sourceDocxSha256After: string;
-  readonly workingCopyPath: string;
-  readonly workingCopySha256: string;
-  readonly storyOverwriteBypassed: true;
-  readonly preSaveMapping: IdmlToNativeIdentityMapping;
-  readonly postReopenMapping: IdmlToNativeIdentityMapping;
-  readonly preSaveTextFidelity: NativeStoryTextFidelityResult;
-  readonly postReopenTextFidelity: NativeStoryTextFidelityResult;
-  readonly preSaveTypography: ComposedNativeTypographyVerificationResult;
-  readonly postReopenTypography: ComposedNativeTypographyVerificationResult;
-  readonly pdfPageCount: number;
-  readonly pdfTextStatus?: PdfTextStatus;
-  readonly extractorTrust?: PdfExtractorTrust;
-  readonly pdfInspection?: PdfInspectionSummary;
-}
-
-export interface NativePublishingEngineReceipt {
-  readonly ok: true;
-  readonly jobId: string;
-  readonly runId: string;
-  readonly runDir: string;
-  readonly host: {
-    readonly name: string;
-    readonly version: string;
-    readonly preflightDocumentCount: number;
-    readonly postCloseDocumentCount: number;
-  };
-  readonly sourceDocx: {
-    readonly path: string;
-    readonly sha256: string;
-    readonly sizeBytes: number;
-  };
-  readonly placement: {
-    readonly targetStoryId: string;
-    readonly placedBlockCount: number;
-    readonly placedCharacterCount: number;
-    readonly placedParagraphCount: number;
-    readonly textMatchVerified: boolean;
-    readonly overflows: boolean;
-  };
-  readonly derivativeIndd: {
-    readonly path: string;
-    readonly sha256: string;
-    readonly sizeBytes: number;
-    readonly saved: boolean;
-    readonly reopenVerified: boolean;
-  };
-  readonly pdfProof: {
-    readonly path: string;
-    readonly sha256: string;
-    readonly sizeBytes: number;
-    readonly classification: HonestProofClassification;
-    readonly exportPreset: string;
-    readonly pageCount?: number;
-    readonly pdfTextStatus?: PdfTextStatus;
-    readonly extractorTrust?: PdfExtractorTrust;
-    readonly pdfInspection?: PdfInspectionSummary;
-    readonly preflightSummary: {
-      readonly hasOverset: boolean;
-      readonly oversetStoryIds: readonly string[];
-      readonly hasMissingFonts: boolean;
-      readonly missingFonts: readonly string[];
-    };
-  };
-  readonly composedIdmlQualification?: ComposedIdmlQualificationSummary;
-  readonly provenanceDigest: string;
-  readonly jobDispatchReceipt?: NativeJobDispatchTransitionReceipt;
-  readonly timingsMs: {
-    readonly preflightMs: number;
-    readonly fixtureMs: number;
-    readonly placementMs: number;
-    readonly derivativeSaveMs: number;
-    readonly pdfExportMs: number;
-    readonly closeMs: number;
-    readonly totalMs: number;
-  };
-  readonly capturedAt: string;
-}
-
-export type CommitNativeDispatchIntent = (info: {
-  jobId: string; hostLockId: string; runDir: string;
-}) => NativeJobDispatchTransitionReceipt;
-
-export type PrepareNativeHostLock = (info: {
-  jobId: string; hostLockId: string; runDir: string;
-}) => void;
