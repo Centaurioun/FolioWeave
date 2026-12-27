@@ -8,7 +8,10 @@ import {
   composeMultiFrameIdmlFromOverflowLayout,
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
-import { inspectIdmlArchiveSession } from '../../packages/idml-core/src/index.ts';
+import {
+  inspectIdmlArchiveSession,
+  withIdmlArchiveSessionScope,
+} from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
@@ -154,6 +157,7 @@ export async function composeOverflowSafeV1(input: {
   article: StructuredArticle;
   sourceDocxBytes: Buffer;
 }): Promise<OverflowSafeCompositionResult> {
+  return withIdmlArchiveSessionScope(async () => {
   const { request, sourceIdmlBytes, article, sourceDocxBytes } = input;
   const reference = request.profileRef;
   if (request.producer !== 'overflow-safe-v1' || !reference) throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
@@ -354,7 +358,7 @@ export async function composeOverflowSafeV1(input: {
     [{ storyId: item.targetStoryId, paragraphs: compiled.paragraphs }],
     { sourceSession, outputSession, allowLayoutSpreadChanges: true },
   );
-  const { unchangedEntryCount } = qcReport;
+  const unchangedEntryCount = qcReport.unchangedEntryCount;
   const overflowLayoutSha256 = sha256(JSON.stringify(layout));
   const paragraphCount = paragraphs.length;
   const characterCount = actualText.length;
@@ -375,4 +379,5 @@ export async function composeOverflowSafeV1(input: {
       sourceBytesPreserved: true, verifiedStories: [item.targetStoryId], unchangedEntryCount,
       nativeLayoutVerified: false },
   };
+  });
 }
