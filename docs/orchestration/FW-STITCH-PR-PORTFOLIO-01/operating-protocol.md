@@ -253,3 +253,13 @@ The earlier instruction in this document to keep #335 unmerged is superseded by 
 For DOCX runs carrying both a named character style and direct emphasis, a single placement style ID cannot silently represent two different target styles. Accept only an explicit shared composite target mapping; otherwise refuse composition. Explicit OOXML off toggles must retain override meaning or force review/refusal, since Boolean false cannot distinguish absent from explicitly disabled. Verify this with synthetic DOCX inputs, the mapping/confirmation path, and actual placement-command construction. Do not claim effective native rendering without InDesign evidence.
 
 For #339, distinguish concurrent replacement detection from writer exclusion. Map each R100 matrix item to a test or source/instrumentation receipt. A simulated concurrent writer demonstrates unstable-state reporting only; it does not establish a consistent offline snapshot. Publish the exact signed SHA/tree and hosted check identity.
+
+### FW-STITCH-R102 — composite mapping, eager shell, and final observer gate
+
+For #340, the one-style-ID placement contract accepts a composite source only when the operator explicitly maps the direct-format requirement and named source style to the same target. The complete mapping is part of confirmation identity; changed or partial mappings invalidate it. Conflicts and unsupported explicit-off overrides fail closed before placement. Keep target-style semantics operator-declared and native rendering unverified.
+
+Keep the root workbench App and its skip link plus meaningful focus target eager. Lazy-load independent child views and dedicated routes. Qualify with a deterministic delayed child chunk, failure recovery and keyboard navigation. Compare exact main, #307 and the corrected successor using production requests/bytes and repeated cold/warm observations; do not claim improvement from chunk movement alone.
+
+For #339, the source and test port expose only `lstat`, streamed `openDirectory` and `openRead`. Instrumented calls contain only those operations; the test asserts no unsupported port keys and unchanged tree bytes. This establishes that the observed application path issued no write through its injected filesystem interface. The synthetic callback mutation is not a live writer or exclusion test.
+
+Native decomposition candidates must preserve the direct-dispatch refusal, coordinator-bound route, durable host lock, post-dispatch barrier, safe close, source-integrity check and receipt finalization. New 1000-LOC module limits may be calibrated once against exact adoption target counts only when the checker is newly introduced; record those exact counts and keep the ceiling fixed thereafter. No native execution is implied.
