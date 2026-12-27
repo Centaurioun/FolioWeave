@@ -2,8 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { gzip } from 'node:zlib';
-import { promisify, types as nodeTypes } from 'node:util';
+import { types as nodeTypes } from 'node:util';
 import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
 import express from 'express';
@@ -104,6 +103,7 @@ import {
 } from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
+import { registerWorkspaceSnapshotRoute } from './src/server/workspace-snapshot-response.ts';
 import {
   compileArticleForComposition,
   validateAndResolveCompiledArticle,
@@ -195,132 +195,6 @@ const DesignDnaOverrideRequestSchema = z.object({
   overrideKind: z.enum(['re-rank-selection', 'manual-replacement', 'reject-recommendation']).optional(),
   expectedStateVersion: z.number().int().positive(),
 }).strict();
-
-const gzipAsync = promisify(gzip);
-
-const WORKSPACE_SNAPSHOT_CACHE_MAX_ENTRIES = 32;
-const WORKSPACE_SNAPSHOT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-
-interface CachedWorkspaceSnapshotEntry {
-  jsonBuffer: Buffer;
-  gzipBuffer: Buffer | null;
-  gzipPromise: Promise<Buffer> | null;
-  byteLength: number;
-}
-
-class WorkspaceSnapshotResponseCache {
-  private readonly maxEntries: number;
-  private readonly maxTotalBytes: number;
-  private readonly entries = new Map<string, CachedWorkspaceSnapshotEntry>();
-  private totalBytes = 0;
-
-  constructor(
-    maxEntries = WORKSPACE_SNAPSHOT_CACHE_MAX_ENTRIES,
-    maxTotalBytes = WORKSPACE_SNAPSHOT_CACHE_MAX_BYTES,
-  ) {
-    this.maxEntries = maxEntries;
-    this.maxTotalBytes = maxTotalBytes;
-  }
-
-  getOrCreate(
-    projectId: string,
-    revision: number,
-    buildJsonBuffer: () => Buffer | null,
-  ): { key: string; entry: CachedWorkspaceSnapshotEntry } | null {
-    const key = `${projectId}\u0000${revision}`;
-    const existing = this.entries.get(key);
-    if (existing) {
-      this.entries.delete(key);
-      this.entries.set(key, existing);
-      return { key, entry: existing };
-    }
-    const jsonBuffer = buildJsonBuffer();
-    if (!jsonBuffer) return null;
-    const entry: CachedWorkspaceSnapshotEntry = {
-      jsonBuffer,
-      gzipBuffer: null,
-      gzipPromise: null,
-      byteLength: jsonBuffer.byteLength,
-    };
-    if (entry.byteLength <= this.maxTotalBytes) {
-      this.entries.set(key, entry);
-      this.totalBytes += entry.byteLength;
-      this.evictIfNeeded(key);
-    }
-    return { key, entry };
-  }
-
-  getGzip(key: string, entry: CachedWorkspaceSnapshotEntry): Promise<Buffer> {
-    if (entry.gzipBuffer) {
-      return Promise.resolve(entry.gzipBuffer);
-    }
-    if (!entry.gzipPromise) {
-      entry.gzipPromise = gzipAsync(entry.jsonBuffer)
-        .then((compressed) => {
-          entry.gzipBuffer = compressed;
-          if (this.entries.get(key) === entry) {
-            this.totalBytes += compressed.byteLength;
-            entry.byteLength += compressed.byteLength;
-            if (entry.byteLength > this.maxTotalBytes) {
-              this.entries.delete(key);
-              this.totalBytes -= entry.byteLength;
-            } else {
-              this.evictIfNeeded(key);
-            }
-          }
-          return compressed;
-        })
-        .catch((err) => {
-          entry.gzipPromise = null;
-          throw err;
-        });
-    }
-    return entry.gzipPromise;
-  }
-
-  private evictIfNeeded(protectedKey: string): void {
-    for (const [candidateKey, candidate] of this.entries.entries()) {
-      if (this.entries.size <= this.maxEntries && this.totalBytes <= this.maxTotalBytes) {
-        break;
-      }
-      if (candidateKey === protectedKey) continue;
-      this.entries.delete(candidateKey);
-      this.totalBytes -= candidate.byteLength;
-    }
-  }
-}
-
-function buildWorkspaceSnapshotEtag(projectId: string, revision: number): string {
-  return `"snapshot-${encodeURIComponent(projectId)}-r${revision}"`;
-}
-
-function stripWeakEtagPrefix(tag: string): string {
-  const trimmed = tag.trim();
-  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
-}
-
-function matchesIfNoneMatch(ifNoneMatchHeader: string | undefined, etag: string): boolean {
-  if (!ifNoneMatchHeader) return false;
-  const trimmed = ifNoneMatchHeader.trim();
-  if (trimmed === '*') return true;
-  const target = stripWeakEtagPrefix(etag);
-  return trimmed.split(',').some((candidate) => stripWeakEtagPrefix(candidate) === target);
-}
-
-function acceptsGzip(acceptEncoding: string | undefined): boolean {
-  if (!acceptEncoding) return false;
-  for (const part of acceptEncoding.split(',')) {
-    const [encoding, ...params] = part.trim().toLowerCase().split(';');
-    if (encoding?.trim() !== 'gzip') continue;
-    const qParam = params.find((param) => param.trim().startsWith('q='));
-    if (qParam) {
-      const q = Number.parseFloat(qParam.trim().slice(2));
-      if (Number.isNaN(q) || q <= 0) return false;
-    }
-    return true;
-  }
-  return false;
-}
 
 export interface AppServerOptions {
   approvalStore?: LocalApprovalStore;
@@ -1198,47 +1072,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     }
   });
 
-  const snapshotResponseCache = new WorkspaceSnapshotResponseCache();
-
   // 4. GET /api/projects/:projectId
-  app.get('/api/projects/:projectId', async (req, res, next) => {
-    try {
-      const projectId = req.params.projectId;
-      const revision = repository.getProjectRevision(projectId);
-      if (revision === undefined) {
-        return res.status(404).json({ error: 'Proje bulunamadı.' });
-      }
-      const etag = buildWorkspaceSnapshotEtag(projectId, revision);
-      res.setHeader('ETag', etag);
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Cache-Control', 'no-cache');
-      if (matchesIfNoneMatch(req.header('if-none-match'), etag)) {
-        return res.status(304).end();
-      }
-
-      const cached = snapshotResponseCache.getOrCreate(projectId, revision, () => {
-        const snap = repository.getWorkspaceSnapshot(projectId);
-        if (!snap) return null;
-        return Buffer.from(JSON.stringify(snap), 'utf8');
-      });
-      if (!cached) {
-        return res.status(404).json({ error: 'Proje bulunamadı.' });
-      }
-
-      if (acceptsGzip(req.header('accept-encoding'))) {
-        const compressed = await snapshotResponseCache.getGzip(cached.key, cached.entry);
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Length', String(compressed.byteLength));
-        return res.status(200).end(compressed);
-      }
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Length', String(cached.entry.jsonBuffer.byteLength));
-      return res.status(200).end(cached.entry.jsonBuffer);
-    } catch (err) {
-      return next(err);
-    }
-  });
+  registerWorkspaceSnapshotRoute(app, repository);
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
   app.post('/api/projects/:projectId/story-flow/analysis', async (req, res) => {

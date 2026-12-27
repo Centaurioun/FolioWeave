@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -715,7 +716,7 @@ test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, upda
     assert.equal(res1.headers['content-encoding'], 'gzip');
     assert.equal(res1.headers['vary'], 'Accept-Encoding');
     const etag1 = String(res1.headers['etag'] ?? '');
-    assert.ok(etag1.startsWith('"') && etag1.endsWith('"'));
+    assert.ok(etag1.startsWith('W/"') && etag1.endsWith('"'));
     assert.equal(snapshotCalls, 1);
 
     // 2. Second request for same revision (plain JSON) hits LRU cache without re-running getWorkspaceSnapshot
@@ -747,11 +748,30 @@ test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, upda
     // Weak ETag and comma-separated If-None-Match also match
     const res304Weak = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
       headers: {
-        'If-None-Match': `"other-etag", W/${etag1}`,
+        'If-None-Match': `"other-etag", ${etag1}`,
         'X-FolioWeave-Local-Token': localApiToken,
       },
     });
     assert.equal(res304Weak.statusCode, 304);
+
+    const res304CrossEncoding = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: {
+        'Accept-Encoding': 'identity',
+        'If-None-Match': etag1,
+        'X-FolioWeave-Local-Token': localApiToken,
+      },
+    });
+    assert.equal(res304CrossEncoding.statusCode, 304);
+
+    const res304Wildcard = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'If-None-Match': '*', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(res304Wildcard.statusCode, 304);
+
+    const res200Nonmatching = await rawHttpRequest(baseUrl, `/api/projects/${project.projectId}`, {
+      headers: { 'If-None-Match': '"different-snapshot"', 'X-FolioWeave-Local-Token': localApiToken },
+    });
+    assert.equal(res200Nonmatching.statusCode, 200);
 
     // 4. Non-existent project returns 404 even with If-None-Match: *
     const res404 = await rawHttpRequest(baseUrl, '/api/projects/no-such-project', {
@@ -799,6 +819,74 @@ test('GET /api/projects/:projectId returns ETag, handles If-None-Match 304, upda
   }
 });
 
+test('workspace snapshot validator changes across a real process restart before a revision tag can repeat', () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-etag-restart-'));
+  const runStage = (mode: 'seed' | 'restart', projectId?: string, etag?: string) => {
+    const childSource = `
+      import path from 'node:path';
+      import { ProjectRepository } from './src/server/repository.ts';
+      import { acquireProjectWriterLease, bindProjectRepository } from './src/server/writer-authority.ts';
+      import { buildSyntheticDocxBuffer } from './packages/fixtures/src/index.ts';
+      import { createAppServer } from './server.ts';
+      const [stage, root, existingProjectId, previousEtag] = process.argv.slice(1);
+      const lease = await acquireProjectWriterLease(root, { createRoot: true, adjustRootPermissions: false });
+      const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+      bindProjectRepository(lease, repository);
+      await repository.ensureInitialized();
+      let selectedProjectId = existingProjectId;
+      if (stage === 'seed') {
+        const project = repository.createProject({ name: 'Restart validator fixture', publicationTitle: 'Synthetic' });
+        selectedProjectId = project.projectId;
+        await repository.ingestBuffer(project.projectId, 'before-restart.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+      } else {
+        if (!selectedProjectId || !previousEtag) throw new Error('RESTART_FIXTURE_INPUT_MISSING');
+        await repository.ingestBuffer(selectedProjectId, 'after-restart.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+      }
+      const app = await createAppServer({ dataRoot: root, projectRepository: repository });
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise(resolve => server.once('listening', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('SERVER_ADDRESS_MISSING');
+      try {
+        const response = await fetch('http://127.0.0.1:' + address.port + '/api/projects/' + selectedProjectId, {
+          headers: {
+            'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+            ...(previousEtag ? { 'If-None-Match': previousEtag } : {}),
+          },
+        });
+        const body = response.status === 200 ? await response.json() : null;
+        process.stdout.write(JSON.stringify({ projectId: selectedProjectId, etag: response.headers.get('etag'), status: response.status, articleCount: body?.articles?.length ?? null }));
+      } finally {
+        await new Promise(resolve => server.close(resolve));
+        await lease.release();
+      }
+    `;
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', childSource, mode, tempRoot, projectId ?? '', etag ?? ''], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: process.env,
+    });
+    assert.equal(child.status, 0, child.stderr || child.error?.message);
+    return JSON.parse(child.stdout) as { projectId: string; etag: string; status: number; articleCount: number | null };
+  };
+
+  try {
+    const beforeRestart = runStage('seed');
+    assert.equal(beforeRestart.status, 200);
+    assert.equal(beforeRestart.articleCount, 1);
+
+    // A distinct OS process reopens the persisted project, resets its in-memory revision,
+    // mutates it to the old revision number, then receives the old conditional validator.
+    const afterRestart = runStage('restart', beforeRestart.projectId, beforeRestart.etag);
+    assert.equal(afterRestart.status, 200);
+    assert.equal(afterRestart.articleCount, 2);
+    assert.notEqual(afterRestart.etag, beforeRestart.etag);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('api.getProjectSnapshot sends If-None-Match, reuses cached snapshot on 304, and replaces on 200', async () => {
   const originalFetch = globalThis.fetch;
   clearProjectSnapshotCache();
@@ -815,19 +903,19 @@ test('api.getProjectSnapshot sends If-None-Match, reuses cached snapshot on 304,
     if (callIndex === 1) {
       return new Response(JSON.stringify(snapshotV1), {
         status: 200,
-        headers: { 'Content-Type': 'application/json', ETag: '"snapshot-proj-client-etag-r1"' },
+        headers: { 'Content-Type': 'application/json', ETag: 'W/"snapshot-proj-client-etag-generation-r1"' },
       });
     }
     if (callIndex === 2) {
       return new Response(null, {
         status: 304,
-        headers: { ETag: '"snapshot-proj-client-etag-r1"' },
+        headers: { ETag: 'W/"snapshot-proj-client-etag-generation-r1"' },
       });
     }
     if (callIndex === 3) {
       return new Response(JSON.stringify(snapshotV2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json', ETag: '"snapshot-proj-client-etag-r2"' },
+        headers: { 'Content-Type': 'application/json', ETag: 'W/"snapshot-proj-client-etag-generation-r2"' },
       });
     }
     return new Response(JSON.stringify({ error: 'Proje bulunamadı.' }), {
@@ -851,9 +939,9 @@ test('api.getProjectSnapshot sends If-None-Match, reuses cached snapshot on 304,
 
     assert.deepEqual(observedIfNoneMatch, [
       null,
-      '"snapshot-proj-client-etag-r1"',
-      '"snapshot-proj-client-etag-r1"',
-      '"snapshot-proj-client-etag-r2"',
+      'W/"snapshot-proj-client-etag-generation-r1"',
+      'W/"snapshot-proj-client-etag-generation-r1"',
+      'W/"snapshot-proj-client-etag-generation-r2"',
     ]);
   } finally {
     clearProjectSnapshotCache();
