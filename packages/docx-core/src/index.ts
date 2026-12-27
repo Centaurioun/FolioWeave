@@ -43,9 +43,8 @@ import {
 export {
   parseSafeDocxXml,
   createBoundedXmlEntityDecoder,
-  SAFE_DOCX_XML_ENTITY_LIMITS,
+  SAFE_DOCX_XML_ENTITY_LIMITS, type SafeDocxXmlParserOptions,
 } from './safe-xml-parser.ts';
-export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 
 export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';

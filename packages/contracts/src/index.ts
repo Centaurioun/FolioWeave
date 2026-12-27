@@ -9,4 +9,5 @@ export * from './design-dna.ts';
 export * from './composition.ts';
 export * from './issue-plan.ts';
 export * from './native-authority.ts';
+export * from './native-inspection.ts';
 export * from './approval.ts';

@@ -38,6 +38,7 @@ import type { IssueCompositionService } from '../issue-composition-service.ts';
 import type { LocalPairing } from '../local-pairing.ts';
 import { resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import type { ProjectRepository } from '../repository.ts';
+import type { WriterFenceToken } from '../writer-authority.ts';
 import {
   getCookie,
   getOperationContext,
@@ -55,6 +56,7 @@ export interface ExecutionAuthorityWiringDependencies {
   executionAuthorityRoot: string;
   guards: LoopbackRequestGuards;
   writerControls: WriterRouteControls;
+  writerFenceToken?: WriterFenceToken;
   now?: () => number;
 }
 
@@ -350,6 +352,7 @@ export function registerExecutionAuthorityWiring(
       return openExecutionAuthority({ dataRoot: executionAuthorityRoot,
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(deps.now ? { now: deps.now } : {}),
+        ...(deps.writerFenceToken ? { fenceToken: deps.writerFenceToken } : {}),
       });
     },
     execute: async (authority, input) => {
