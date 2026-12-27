@@ -1,5 +1,23 @@
 import crypto from 'node:crypto';
-import { XMLParser } from 'fast-xml-parser';
+import {
+  assertXmlSafeNoEntities,
+  assertXmlTraversalDepth,
+  createSafeXmlParser,
+  DEFAULT_MAX_XML_DEPTH,
+  MAX_SUPPORTED_XML_DEPTH,
+  decodeAndValidateXmlBuffer,
+  detectAndDecodeXmlBuffer,
+  parseSafeXml,
+  resolveXmlDepthLimit,
+  scanArchiveXmlEntries,
+  validateXmlSecurity,
+  type DecodedXmlBuffer,
+  type SafeXmlEntityDecodingConfig,
+  type SafeXmlParser,
+  type SafeXmlParserConfig,
+  type SupportedXmlEncoding,
+  type XmlSecurityValidationOptions,
+} from './xml-security-gate.ts';
 import {
   IdmlImageFrameRecord,
   IdmlInspectionReport,
@@ -40,6 +58,26 @@ export {
   type ValidatedZipEntry,
   type ZipSecurityLimits,
 } from './zip-reader.ts';
+export {
+  assertXmlSafeNoEntities,
+  assertXmlTraversalDepth,
+  createSafeXmlParser,
+  DEFAULT_MAX_XML_DEPTH,
+  MAX_SUPPORTED_XML_DEPTH,
+  decodeAndValidateXmlBuffer,
+  detectAndDecodeXmlBuffer,
+  isXmlOrRelsPath,
+  parseSafeXml,
+  resolveXmlDepthLimit,
+  scanArchiveXmlEntries,
+  validateXmlSecurity,
+  type DecodedXmlBuffer,
+  type SafeXmlEntityDecodingConfig,
+  type SafeXmlParser,
+  type SafeXmlParserConfig,
+  type SupportedXmlEncoding,
+  type XmlSecurityValidationOptions,
+} from './xml-security-gate.ts';
 
 export interface IdmlParseOptions {
   fileId: string;
@@ -89,172 +127,10 @@ function toArray<T>(val: T | T[] | undefined | null): T[] {
 }
 
 /**
- * Scans the entire XML text (not just the first 8KB) for DTD, DOCTYPE, or ENTITY declarations.
- */
-export function assertXmlSafeNoEntities(xmlText: string, entryPath: string): void {
-  if (/<!\s*(DOCTYPE|ENTITY|ELEMENT|ATTLIST)\b/i.test(xmlText)) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`
-    );
-  }
-}
-
-const SUPPORTED_XML_ENCODINGS = new Set([
-  'utf-8',
-  'utf8',
-  'utf-16',
-  'utf-16le',
-  'utf-16be',
-  'us-ascii',
-  'ascii',
-]);
-
-function isAsciiXmlWhitespaceByte(byte: number): boolean {
-  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
-}
-
-function detectXmlBufferEncoding(
-  buffer: Buffer,
-  entryPath: string
-): 'utf-8' | 'utf-16le' | 'utf-16be' {
-  const len = buffer.byteLength;
-  if (len === 0) return 'utf-8';
-
-  // Reject UTF-32 BOMs and BOM-less UTF-32 XML headers before 2-byte UTF-16 BOM checks
-  if (len >= 4) {
-    const b0 = buffer[0]!;
-    const b1 = buffer[1]!;
-    const b2 = buffer[2]!;
-    const b3 = buffer[3]!;
-    if (
-      (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00) ||
-      (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff) ||
-      (b0 === 0x00 && b1 === 0x00 && b2 === 0x00 && b3 === 0x3c) ||
-      (b0 === 0x3c && b1 === 0x00 && b2 === 0x00 && b3 === 0x00)
-    ) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`
-      );
-    }
-    if (b0 === 0x4c && b1 === 0x6f && b2 === 0xa7 && b3 === 0x94) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen EBCDIC XML kodlaması içeriyor.`
-      );
-    }
-  }
-
-  // UTF-8 BOM
-  if (len >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
-    return 'utf-8';
-  }
-
-  // UTF-16LE BOM
-  if (len >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
-    if (len % 2 !== 0) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16LE XML verisi içeriyor.`
-      );
-    }
-    return 'utf-16le';
-  }
-
-  // UTF-16BE BOM
-  if (len >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
-    if (len % 2 !== 0) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16BE XML verisi içeriyor.`
-      );
-    }
-    return 'utf-16be';
-  }
-
-  // BOM-less UTF-16BE and UTF-16LE XML header detection (skipping leading UTF-16 ASCII whitespace)
-  if (len >= 4) {
-    let offset = 0;
-    while (offset + 1 < len && buffer[offset] === 0x00 && isAsciiXmlWhitespaceByte(buffer[offset + 1]!)) {
-      offset += 2;
-    }
-    if (
-      offset + 3 < len &&
-      buffer[offset] === 0x00 &&
-      buffer[offset + 1] === 0x3c &&
-      buffer[offset + 2] === 0x00 &&
-      buffer[offset + 3] !== 0x00
-    ) {
-      if (len % 2 !== 0) {
-        throw new Error(
-          `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16BE XML verisi içeriyor.`
-        );
-      }
-      return 'utf-16be';
-    }
-
-    offset = 0;
-    while (offset + 1 < len && isAsciiXmlWhitespaceByte(buffer[offset]!) && buffer[offset + 1] === 0x00) {
-      offset += 2;
-    }
-    if (
-      offset + 3 < len &&
-      buffer[offset] === 0x3c &&
-      buffer[offset + 1] === 0x00 &&
-      buffer[offset + 2] !== 0x00 &&
-      buffer[offset + 3] === 0x00
-    ) {
-      if (len % 2 !== 0) {
-        throw new Error(
-          `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz tek bayt uzunluklu UTF-16LE XML verisi içeriyor.`
-        );
-      }
-      return 'utf-16le';
-    }
-  }
-
-  return 'utf-8';
-}
-
-/**
- * Decodes an XML buffer synchronously using Node's built-in TextDecoder (UTF-8, UTF-16LE, UTF-16BE).
- * Rejects unsupported encodings, invalid byte sequences, and illegal XML 1.0 NUL bytes.
+ * Decodes an XML buffer synchronously (UTF-8, UTF-16LE, UTF-16BE) via the unified XML security gate.
  */
 export function decodeXmlBuffer(buffer: Buffer, entryPath: string): string {
-  const encoding = detectXmlBufferEncoding(buffer, entryPath);
-  let text: string;
-  try {
-    const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: false });
-    text = decoder.decode(buffer);
-  } catch (err) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz ${encoding.toUpperCase()} bayt dizisi içeriyor (${(err as Error).message}).`
-    );
-  }
-
-  if (text.includes('\0')) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" yasaklanmış NUL (0x00) baytı içeriyor.`
-    );
-  }
-
-  const xmlDeclMatch = /^\s*<\?xml\b[^>]*\bencoding\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(text);
-  if (xmlDeclMatch) {
-    const declared = (xmlDeclMatch[1] ?? xmlDeclMatch[2] ?? '').trim().toLowerCase();
-    if (declared && !SUPPORTED_XML_ENCODINGS.has(declared)) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlama bildirimi içeriyor (${declared}).`
-      );
-    }
-  }
-
-  return text;
-}
-
-/**
- * Decodes an XML/RELS buffer (UTF-8, UTF-16LE, UTF-16BE) and enforces `assertXmlSafeNoEntities`
- * on the decoded text so UTF-16 or obfuscated DOCTYPE/ENTITY/ELEMENT/ATTLIST payloads fail closed.
- */
-export function decodeAndValidateXmlBuffer(buffer: Buffer, entryPath: string): string {
-  const xmlText = decodeXmlBuffer(buffer, entryPath);
-  assertXmlSafeNoEntities(xmlText, entryPath);
-  return xmlText;
+  return detectAndDecodeXmlBuffer(buffer, entryPath).text;
 }
 
 function classifyZipEntry(path: string): ZipManifestEntry['category'] {
@@ -360,7 +236,7 @@ function isVisibleAttribute(value: unknown): boolean {
 
 /**
  * Recursively collects TextFrames and Graphic/Image frames (Rectangle, Oval, Polygon)
- * across Spread, Page, and arbitrarily nested Group containers.
+ * across Spread, Page, and bounded Group containers.
  */
 function collectFramesRecursively(
   container: Record<string, any>,
@@ -371,6 +247,9 @@ function collectFramesRecursively(
   parentTransformChain: TransformResolution[] = []
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
+  if (nestingDepth > DEFAULT_MAX_XML_DEPTH) {
+    throw new Error(`GUVENLIK_IHLALI_XML_DEPTH: IDML Group traversal exceeded ${DEFAULT_MAX_XML_DEPTH} levels.`);
+  }
 
   for (const tf of toArray(container.TextFrame)) {
     if (tf && typeof tf === 'object') {
@@ -439,6 +318,8 @@ export async function inspectIdmlArchiveSession(
   const zipManifest: ZipManifestEntry[] = [];
   const rawFiles = new Map<string, string>();
 
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+
   for (const [name, entry] of entries.entries()) {
     zipManifest.push({
       path: name,
@@ -448,13 +329,9 @@ export async function inspectIdmlArchiveSession(
       category: classifyZipEntry(name),
     });
 
-    const lowerName = name.toLowerCase();
-    const isXmlOrRels = lowerName.endsWith('.xml') || lowerName.endsWith('.rels');
-    if (isXmlOrRels) {
-      const text = decodeAndValidateXmlBuffer(entry.buffer, name);
-      if (name.endsWith('.xml')) {
-        rawFiles.set(name, text);
-      }
+    if (name.toLowerCase().endsWith('.xml')) {
+      const text = decodedXmlEntries.get(name);
+      if (text !== undefined) rawFiles.set(name, text);
     } else if (name === 'mimetype') {
       rawFiles.set(name, entry.buffer.toString('utf8'));
     }
@@ -467,10 +344,9 @@ export async function inspectIdmlArchiveSession(
     );
   }
 
-  const xmlParser = new XMLParser({
+  const xmlParser = createSafeXmlParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
-    processEntities: false,
     parseTagValue: false,
     trimValues: false,
   });
@@ -496,7 +372,7 @@ export async function inspectIdmlArchiveSession(
 
   let designMapDoc: any;
   try {
-    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!);
+    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!, 'designmap.xml');
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -535,7 +411,7 @@ export async function inspectIdmlArchiveSession(
     if (!xmlText) continue;
     let parsedLayer: any;
     try {
-      parsedLayer = xmlParser.parse(xmlText);
+      parsedLayer = xmlParser.parse(xmlText, ref);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -570,7 +446,7 @@ export async function inspectIdmlArchiveSession(
 
     let parsed: any;
     try {
-      parsed = xmlParser.parse(xmlText);
+      parsed = xmlParser.parse(xmlText, entry.path);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -586,7 +462,7 @@ export async function inspectIdmlArchiveSession(
     const pageNodes = toArray(spreadNode.Page);
     if (
       spreadType === 'document-spread' &&
-      entry.path.endsWith('.xml') &&
+      entry.path.toLowerCase().endsWith('.xml') &&
       parsed['idPkg:Spread']?.Spread
     ) {
       for (const p of pageNodes) {
@@ -1167,7 +1043,7 @@ export async function inspectIdmlArchiveSession(
   const styles: IdmlStyleRecord[] = [];
   if (rawFiles.has('Resources/Styles.xml')) {
     try {
-      const stylesDoc = xmlParser.parse(rawFiles.get('Resources/Styles.xml')!);
+      const stylesDoc = xmlParser.parse<any>(rawFiles.get('Resources/Styles.xml')!, 'Resources/Styles.xml');
       const root = stylesDoc['idPkg:Styles'] || stylesDoc;
 
       const collectStyles = (
@@ -1232,7 +1108,7 @@ export async function inspectIdmlArchiveSession(
   const swatches: string[] = [];
   if (rawFiles.has('Resources/Graphic.xml')) {
     try {
-      const graphicDoc = xmlParser.parse(rawFiles.get('Resources/Graphic.xml')!);
+      const graphicDoc = xmlParser.parse<any>(rawFiles.get('Resources/Graphic.xml')!, 'Resources/Graphic.xml');
       const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
       for (const c of toArray(root.Color)) {
         if (c['@_Self'] || c['@_Name']) {
@@ -1248,7 +1124,7 @@ export async function inspectIdmlArchiveSession(
   const fonts: string[] = [];
   if (rawFiles.has('Resources/Fonts.xml')) {
     try {
-      const fontsDoc = xmlParser.parse(rawFiles.get('Resources/Fonts.xml')!);
+      const fontsDoc = xmlParser.parse<any>(rawFiles.get('Resources/Fonts.xml')!, 'Resources/Fonts.xml');
       const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
       for (const ff of toArray(root.FontFamily)) {
         if (ff['@_Name']) {

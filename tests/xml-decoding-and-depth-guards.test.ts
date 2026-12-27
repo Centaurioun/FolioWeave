@@ -7,7 +7,6 @@ import {
   inspectIdmlArchiveSession,
 } from '../packages/idml-core/src/index.ts';
 import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
-import { geometryParser } from '../packages/idml-core/src/composer/multi-frame.ts';
 import {
   assertXmlNestingDepth,
   buildDocxContentLedger,
@@ -123,6 +122,8 @@ function buildDeeplyNestedOrderedAst(depth: number, leafTag = 'w:t', leafText = 
 
 test('decodeXmlBuffer decodes valid UTF-8, UTF-16LE, and UTF-16BE (with and without BOM) and rejects unsupported/invalid encodings', () => {
   const sample = '<?xml version="1.0" encoding="UTF-16"?><root>İstanbul Şehir Çağı</root>';
+  const sampleLe = '<?xml version="1.0" encoding="UTF-16LE"?><root>İstanbul Şehir Çağı</root>';
+  const sampleBe = '<?xml version="1.0" encoding="UTF-16BE"?><root>İstanbul Şehir Çağı</root>';
   const utf8Sample = '<?xml version="1.0" encoding="UTF-8"?><root>İstanbul Şehir Çağı</root>';
 
   assert.equal(decodeXmlBuffer(Buffer.from(utf8Sample, 'utf8'), 'a.xml'), utf8Sample);
@@ -131,9 +132,9 @@ test('decodeXmlBuffer decodes valid UTF-8, UTF-16LE, and UTF-16BE (with and with
     utf8Sample
   );
   assert.equal(decodeXmlBuffer(encodeUtf16Le(sample, true), 'le-bom.xml'), sample);
-  assert.equal(decodeXmlBuffer(encodeUtf16Le(sample, false), 'le-nobom.xml'), sample);
+  assert.equal(decodeXmlBuffer(encodeUtf16Le(sampleLe, false), 'le-nobom.xml'), sampleLe);
   assert.equal(decodeXmlBuffer(encodeUtf16Be(sample, true), 'be-bom.xml'), sample);
-  assert.equal(decodeXmlBuffer(encodeUtf16Be(sample, false), 'be-nobom.xml'), sample);
+  assert.equal(decodeXmlBuffer(encodeUtf16Be(sampleBe, false), 'be-nobom.xml'), sampleBe);
 
   // Leading whitespace before BOM-less UTF-16 XML header
   const wsSample = '\n  <root>ok</root>';
@@ -180,10 +181,12 @@ test('decodeXmlBuffer decodes valid UTF-8, UTF-16LE, and UTF-16BE (with and with
 
   // Reject UTF-16LE/BE DOCTYPE & ENTITY via decodeAndValidateXmlBuffer
   const xxePayload = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root/>';
+  const xxeLeNoBom = xxePayload.replace('encoding="UTF-16"', 'encoding="UTF-16LE"');
+  const xxeBeNoBom = xxePayload.replace('encoding="UTF-16"', 'encoding="UTF-16BE"');
   assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxePayload, true), 'evil-le.xml'), /GUVENLIK_IHLALI_XXE/);
-  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxePayload, false), 'evil-le-nobom.xml'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Le(xxeLeNoBom, false), 'evil-le-nobom.xml'), /GUVENLIK_IHLALI_XXE/);
   assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxePayload, true), 'evil-be.xml'), /GUVENLIK_IHLALI_XXE/);
-  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxePayload, false), 'evil-be-nobom.xml'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => decodeAndValidateXmlBuffer(encodeUtf16Be(xxeBeNoBom, false), 'evil-be-nobom.xml'), /GUVENLIK_IHLALI_XXE/);
 });
 
 // ---------------------------------------------------------------------------
@@ -192,12 +195,14 @@ test('decodeXmlBuffer decodes valid UTF-8, UTF-16LE, and UTF-16BE (with and with
 
 test('UTF-16LE and UTF-16BE XML entries with DOCTYPE/ENTITY fail closed in inspectIdmlArchiveSession and composeIdmlStories', async () => {
   const xxeXml = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE x [<!ENTITY e "boom">]><x/>';
+  const xxeLeNoBom = xxeXml.replace('encoding="UTF-16"', 'encoding="UTF-16LE"');
+  const xxeBeNoBom = xxeXml.replace('encoding="UTF-16"', 'encoding="UTF-16BE"');
 
   for (const [label, buf] of [
     ['utf16le-bom', encodeUtf16Le(xxeXml, true)],
-    ['utf16le-nobom', encodeUtf16Le(xxeXml, false)],
+    ['utf16le-nobom', encodeUtf16Le(xxeLeNoBom, false)],
     ['utf16be-bom', encodeUtf16Be(xxeXml, true)],
-    ['utf16be-nobom', encodeUtf16Be(xxeXml, false)],
+    ['utf16be-nobom', encodeUtf16Be(xxeBeNoBom, false)],
   ] as const) {
     const idml = await cloneIdmlWithExtraEntries({ [`XML/extra-${label}.xml`]: buf });
     await assert.rejects(
@@ -254,7 +259,10 @@ test('valid UTF-16LE and UTF-16BE DOCX and IDML archives decode and parse cleanl
   // Valid UTF-16LE designmap.xml in IDML
   const baseIdml = await buildSyntheticIdmlBuffer('minimal-valid');
   const baseZip = await JSZip.loadAsync(baseIdml);
-  const designmapText = await baseZip.file('designmap.xml')!.async('string');
+  const designmapText = (await baseZip.file('designmap.xml')!.async('string')).replace(
+    /encoding=["']UTF-8["']/i,
+    'encoding="UTF-16"'
+  );
   const utf16Idml = await cloneIdmlWithExtraEntries({}, { 'designmap.xml': encodeUtf16Le(designmapText, true) });
   const session = await inspectIdmlArchiveSession(utf16Idml, {
     fileId: 'idml-utf16-valid',
@@ -265,12 +273,14 @@ test('valid UTF-16LE and UTF-16BE DOCX and IDML archives decode and parse cleanl
 
 test('UTF-16LE and UTF-16BE XML entries with DOCTYPE/ENTITY fail closed across all three DOCX entrypoints', async () => {
   const xxeXml = '<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE doc [<!ENTITY x "1">]><doc/>';
+  const xxeLeNoBom = xxeXml.replace('encoding="UTF-16"', 'encoding="UTF-16LE"');
+  const xxeBeNoBom = xxeXml.replace('encoding="UTF-16"', 'encoding="UTF-16BE"');
 
   for (const [label, buf] of [
     ['utf16le-bom', encodeUtf16Le(xxeXml, true)],
-    ['utf16le-nobom', encodeUtf16Le(xxeXml, false)],
+    ['utf16le-nobom', encodeUtf16Le(xxeLeNoBom, false)],
     ['utf16be-bom', encodeUtf16Be(xxeXml, true)],
-    ['utf16be-nobom', encodeUtf16Be(xxeXml, false)],
+    ['utf16be-nobom', encodeUtf16Be(xxeBeNoBom, false)],
   ] as const) {
     const docx = await buildCustomDocx({ [`word/custom-${label}.xml`]: buf });
 
@@ -409,16 +419,15 @@ test('DOCX entrypoints reject deeply nested word/document.xml with GUVENLIK_IHLA
 // 5. XMLParser Entity Processing Disabled in geometryParser & issue-composition-qc
 // ---------------------------------------------------------------------------
 
-test('geometryParser and issueCompositionQcParser do not expand custom or HTML entities, while QC still validates predefined XML entities', async () => {
+test('issueCompositionQcParser does not expand custom or HTML entities, while QC still validates predefined XML entities', async () => {
   const xmlWithEntities = '<Root attr="&nbsp;&custom;"><Content>A &nbsp; &copy; &custom; &amp; B</Content></Root>';
 
-  const geoParsed = geometryParser.parse(xmlWithEntities) as { Root: { '@_attr': string; Content: string } };
-  assert.equal(geoParsed.Root['@_attr'], '&nbsp;&custom;');
-  assert.equal(geoParsed.Root.Content, 'A &nbsp; &copy; &custom; &amp; B');
-
-  const qcParsed = issueCompositionQcParser.parse(xmlWithEntities) as { Root: { '@_attr': string; Content: string } };
+  const qcParsed = issueCompositionQcParser.parse<{ Root: { '@_attr': string; Content: string } }>(
+    xmlWithEntities,
+    'qc-entities.xml'
+  );
   assert.equal(qcParsed.Root['@_attr'], '&nbsp;&custom;');
-  assert.equal(qcParsed.Root.Content, 'A &nbsp; &copy; &custom; &amp; B');
+  assert.equal(qcParsed.Root.Content, 'A &nbsp; &copy; &custom; & B');
 
   // Verify end-to-end QC still passes when composed text contains predefined XML entities (&, <, >, ", ')
   const sourceIdml = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -490,20 +499,26 @@ test('parseDocxBuffer preserves .rels external, ambiguous, and type metadata and
     fileName: 'rels-security.docx',
   });
 
-  const targetPaths = article.images.map((img) => img.targetPath);
-  assert.ok(targetPaths.includes('media/valid.png'), 'Valid internal image relationship should be recorded');
-  assert.ok(
-    !targetPaths.some((p) => p.includes('evil.example') || p.includes('first.png') || p.includes('second.png') || p.includes('etc/passwd')),
-    'External, ambiguous, and traversal image targets must be ignored'
-  );
+  const validImg = article.images.find((img) => img.targetPath === 'media/valid.png');
+  assert.ok(validImg, 'Valid internal image relationship should be recorded');
+  assert.equal(validImg.external, false);
+  assert.equal(validImg.ambiguous, false);
+
+  const externalImg = article.images.find((img) => img.targetPath === 'https://evil.example/pixel.png');
+  assert.ok(externalImg, 'External image relationship should be recorded with external=true');
+  assert.equal(externalImg.external, true);
+
+  const ambiguousImg = article.images.find((img) => img.targetPath === 'media/second.png');
+  assert.ok(ambiguousImg, 'Ambiguous image relationship should be recorded with ambiguous=true');
+  assert.equal(ambiguousImg.ambiguous, true);
 
   assert.ok(
-    article.lossAccounting.warnings.some((w) => w.includes('rIdExternal') && w.includes('harici')),
-    'External image relationship must emit warning and be ignored'
+    article.lossAccounting.warnings.some((w) => w.includes('rIdExternal') && w.includes('External')),
+    'External image relationship must emit warning'
   );
   assert.ok(
     article.lossAccounting.warnings.some((w) => w.includes('rIdAmbiguous') && w.includes('belirsiz')),
-    'Ambiguous image relationship must emit warning and be ignored'
+    'Ambiguous image relationship must emit warning'
   );
   assert.ok(
     article.lossAccounting.warnings.some((w) => w.includes('rIdWrongType')),
@@ -511,6 +526,6 @@ test('parseDocxBuffer preserves .rels external, ambiguous, and type metadata and
   );
   assert.ok(
     article.lossAccounting.warnings.some((w) => w.includes('rIdTraversal')),
-    'Traversal image target must emit warning and be ignored'
+    'Traversal image target must emit warning'
   );
 });

@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { XMLParser } from 'fast-xml-parser';
 import {
+  createSafeXmlParser,
   decodeAndValidateXmlBuffer,
   inspectIdmlArchiveSession,
   STORY_METADATA_LOCAL_TAGS,
   type ValidatedArchiveSession,
 } from '../../packages/idml-core/src/index.ts';
+import {
+  createBoundedXmlEntityDecoder,
+  SAFE_DOCX_XML_ENTITY_LIMITS,
+} from '../../packages/docx-core/src/index.ts';
 
 export interface ExpectedStoryParagraph {
   text: string;
@@ -37,20 +41,24 @@ export interface ValidateIssueCompositionOptions {
   allowLayoutSpreadChanges?: boolean;
 }
 
-const parser = new XMLParser({
+const parser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   textNodeName: '#text',
-  processEntities: false,
   parseTagValue: false,
   trimValues: false,
+  entityDecoding: {
+    enabled: true,
+    maxTotalExpansions: SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions,
+    maxExpandedLength: SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength,
+    entityDecoder: createBoundedXmlEntityDecoder(),
+  },
 });
 export const issueCompositionQcParser = parser;
-const orderedParser = new XMLParser({
+const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   preserveOrder: true,
-  processEntities: false,
   trimValues: false,
   parseTagValue: false,
   cdataPropName: '__cdata',
@@ -61,37 +69,7 @@ type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> 
 const PARAGRAPH_BLOCK_SENTINEL = Symbol('PARAGRAPH_BLOCK');
 const list = <T>(value: T | T[] | undefined): T[] => value === undefined ? [] : Array.isArray(value) ? value : [value];
 const sha = (value: Buffer) => crypto.createHash('sha256').update(value).digest('hex');
-function unescapePredefinedXmlEntities(value: string): string {
-  if (!value.includes('&')) return value;
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
-    (match, entity: string) => {
-      if (entity === 'lt') return '<';
-      if (entity === 'gt') return '>';
-      if (entity === 'quot') return '"';
-      if (entity === 'apos') return "'";
-      if (entity === 'amp') return '&';
-      const isHex = entity.startsWith('#x');
-      const cp = Number.parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
-      if (
-        Number.isInteger(cp) &&
-        (cp === 0x9 ||
-          cp === 0xa ||
-          cp === 0xd ||
-          (cp >= 0x20 && cp <= 0xd7ff) ||
-          (cp >= 0xe000 && cp <= 0xfffd) ||
-          (cp >= 0x10000 && cp <= 0x10ffff))
-      ) {
-        return String.fromCodePoint(cp);
-      }
-      return match;
-    }
-  );
-}
-const attr = (node: any, name: string) => {
-  const raw = node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
-  return typeof raw === 'string' ? unescapePredefinedXmlEntities(raw) : raw;
-};
+const attr = (node: any, name: string) => node?.[`@_${name}`] ?? node?.[`@_idPkg:${name}`];
 const getLocalName = (tagName: string): string => {
   const colonIdx = tagName.indexOf(':');
   return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
@@ -115,7 +93,7 @@ function isOrderedTriviaNode(node: OrderedXmlNode): boolean {
   return tagName !== null && tagName.startsWith('?');
 }
 function extractStoryMetadataSkeleton(xmlText: string, storyId: string): Array<OrderedXmlNode | typeof PARAGRAPH_BLOCK_SENTINEL> {
-  const ast = orderedParser.parse(xmlText) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(xmlText, `Story:${storyId}`);
   const rootElements = ast.filter((node) => !isOrderedTriviaNode(node));
   if (rootElements.length !== 1) throw new Error(`QC_STORY_METADATA_CHANGED:${storyId}`);
   const rootNode = rootElements[0]!;
@@ -178,7 +156,7 @@ function assertSupportedChildren(
 }
 const decodeContents = (value: unknown): string => {
   if (value === undefined || value === null) return '';
-  if (typeof value === 'string') return unescapePredefinedXmlEntities(value);
+  if (typeof value === 'string') return value;
   if (typeof value === 'number') return String(value);
   if (Array.isArray(value)) return value.map(decodeContents).join('');
   if (typeof value === 'object') return decodeContents((value as any)['#text']);
@@ -255,7 +233,7 @@ export async function validateIssueCompositionOutput(
     if (!entry) throw new Error(`QC_OUTPUT_STORY_MISSING:${expected.storyId}`);
     const sourceXml = decodeAndValidateXmlBuffer(sourceSession.entries.get(path)!.buffer, path);
     const outputXml = decodeAndValidateXmlBuffer(entry.buffer, path);
-    const root = parser.parse(outputXml);
+    const root = parser.parse<any>(outputXml, path);
     const story = root.Story ?? root['idPkg:Story']?.Story;
     if (attr(story, 'Self') !== expected.storyId) throw new Error(`QC_OUTPUT_STORY_ID_MISMATCH:${expected.storyId}`);
     assertSupportedChildren(story, ['ParagraphStyleRange', ...STORY_METADATA_LOCAL_TAGS], expected.storyId, false, undefined, true);
@@ -318,7 +296,7 @@ export async function validateIssueCompositionOutput(
   }
   const isAllowedLayoutEntry = (entryPath: string): boolean =>
     Boolean(options.allowLayoutSpreadChanges) &&
-    (entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.endsWith('.xml')));
+    (entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.toLowerCase().endsWith('.xml')));
   let unchangedEntryCount = 0;
   for (const [path, oldEntry] of sourceSession.entries) {
     const newEntry = outputSession.entries.get(path);

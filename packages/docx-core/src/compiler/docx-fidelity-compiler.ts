@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import { XMLBuilder } from 'fast-xml-parser';
 import {
-  decodeAndValidateXmlBuffer,
   loadAndValidateZipArchive,
+  scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
@@ -84,23 +84,12 @@ export async function compileDocxFidelity(
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
 
-  let docXml: string | undefined;
-  for (const [name, entry] of entries) {
-    const lowerName = name.toLowerCase();
-    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
-      const decoded = decodeAndValidateXmlBuffer(entry.buffer, name);
-      if (name === 'word/document.xml') {
-        docXml = decoded;
-      }
-    }
-  }
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
+  const decodedXmlEntries = scanArchiveXmlEntries(entries, xmlOptions);
 
   // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(
-    docXml ?? decodeAndValidateXmlBuffer(entries.get('word/document.xml')!.buffer, 'word/document.xml'),
-    'word/document.xml',
-    options.maxXmlDepth !== undefined ? { maxNestingDepth: options.maxXmlDepth } : undefined,
-  );
+  const docXml = decodedXmlEntries.get('word/document.xml')!;
+  const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml', xmlOptions);
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',

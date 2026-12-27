@@ -9,8 +9,10 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
-  decodeAndValidateXmlBuffer,
+  assertXmlTraversalDepth,
+  DEFAULT_MAX_XML_DEPTH,
   loadAndValidateZipArchive,
+  scanArchiveXmlEntries,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import {
@@ -38,6 +40,7 @@ import {
   selectAlternateContentBranch,
   traverseTableNode,
   type OrderedXmlNode,
+  type RelationshipEntry,
   type RelationshipMap,
   type TraversedTable,
 } from './ooxml-traversal.ts';
@@ -265,13 +268,9 @@ function walkRunNode(
   acc: ParagraphExtraction,
   ctx: WalkContext,
   depth = 0,
-  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML paragraf yürütücü derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML run traversal');
   let runBold = false;
   let runItalic = false;
   let runUnderline = false;
@@ -401,13 +400,9 @@ export function walkParagraphChildren(
   acc: ParagraphExtraction,
   ctx: WalkContext = { inDeletion: false, inInsertion: false, revisionBuffer: null },
   depth = 0,
-  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML paragraf yürütücü derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML paragraph traversal');
   for (const node of nodes) {
     if ('#text' in node) {
       continue;
@@ -736,27 +731,19 @@ export async function parseDocxBuffer(
     );
   }
 
-  const maxXmlDepth = options.maxXmlDepth ?? DEFAULT_MAX_XML_NESTING_DEPTH;
+  const maxXmlDepth = options.maxXmlDepth ?? DEFAULT_MAX_XML_DEPTH;
+  const decodedXmlEntries = scanArchiveXmlEntries(entries, { maxDepth: maxXmlDepth });
 
   let embeddedMediaCount = 0;
-  let docXmlText: string | undefined;
-  for (const [name, entry] of entries.entries()) {
+  for (const name of entries.keys()) {
     if (name.startsWith('word/media/')) {
       embeddedMediaCount++;
     }
-    const lowerName = name.toLowerCase();
-    if (lowerName.endsWith('.xml') || lowerName.endsWith('.rels')) {
-      const xmlStr = decodeAndValidateXmlBuffer(entry.buffer, name);
-      if (name === 'word/document.xml') {
-        docXmlText = xmlStr;
-      }
-    }
   }
 
-  const resolvedDocXmlText =
-    docXmlText ?? decodeAndValidateXmlBuffer(entries.get('word/document.xml')!.buffer, 'word/document.xml');
+  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
 
-  // Retain full RelationshipEntry metadata (`external`, `type`, `ambiguous`) for safe image resolution
+  // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml', maxXmlDepth);
 
   interface ExtractedNoteData {
@@ -822,8 +809,8 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap('word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap('word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(resolvedDocXmlText, 'word/document.xml', {
-    maxNestingDepth: maxXmlDepth,
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml', {
+    maxDepth: maxXmlDepth,
   });
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
@@ -852,48 +839,36 @@ export async function parseDocxBuffer(
   const pendingEndnoteRefs: Array<{ parentBlockId: string; endnoteId: string }> = [];
   const recordedImageTargets = new Set<string>();
 
-  const resolveSafeEmbeddedImageTarget = (
-    rId: string,
-    sourcePart: string,
-    primaryRels: RelationshipMap,
-    fallbackRels?: RelationshipMap
-  ): string | null => {
-    const rel = primaryRels.get(rId) ?? fallbackRels?.get(rId);
-    if (!rel) {
-      return `word/media/${rId}`;
-    }
-    if (rel.external || rel.ambiguous) {
-      warnings.push(
-        `Güvenlik/bütünlük nedeniyle "${rId}" görsel ilişkisi (${rel.external ? 'harici hedef' : 'çakışan/belirsiz ilişki'}) gömülü görsel olarak yoksayıldı.`
-      );
-      return null;
-    }
-    if (!resolvePartTarget(sourcePart, rel.target)) {
-      warnings.push(
-        `Güvenlik/bütünlük nedeniyle "${rId}" görsel hedefi ("${rel.target}") geçersiz paket yolu olduğundan yoksayıldı.`
-      );
-      return null;
-    }
-    if (rel.type && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
-      warnings.push(
-        `"${rId}" ilişkisi görsel türünde olmadığı için (${rel.type}) inceleme gerektiriyor.`
-      );
-    }
-    return rel.target;
-  };
-
   const recordEmbeddedImage = (
-    targetPath: string,
+    rId: string,
+    rel: RelationshipEntry | undefined,
     captionCandidate: string | null,
-    deduplicateExisting = false
+    deduplicateExisting = false,
+    sourcePart = 'word/document.xml'
   ): void => {
+    const targetPath = rel?.target ?? `word/media/${rId}`;
     if (deduplicateExisting && recordedImageTargets.has(targetPath)) return;
     recordedImageTargets.add(targetPath);
+    if (rel?.ambiguous) {
+      warnings.push(`Görsel ilişkisi belirsiz (yinelenen ilişki kimliği): ${rId} -> ${targetPath}`);
+    }
+    if (rel?.external) {
+      warnings.push(`Harici görsel ilişkisi tespit edildi (TargetMode="External"): ${rId} -> ${targetPath}`);
+    }
+    if (rel && !rel.external && !resolvePartTarget(sourcePart, rel.target)) {
+      warnings.push(`Güvenlik/bütünlük nedeniyle "${rId}" görsel hedefi ("${rel.target}") geçersiz paket yolu içeriyor.`);
+    }
+    if (rel && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
+      warnings.push(`Beklenmeyen görsel ilişki türü (${rel.type ?? 'null'}): ${rId} -> ${targetPath}`);
+    }
     images.push({
       imageId: `img-${images.length + 1}`,
       targetPath,
       captionCandidate,
       status: 'embedded-reference',
+      external: rel?.external ?? false,
+      relationshipType: rel?.type ?? null,
+      ambiguous: Boolean(rel?.ambiguous),
     });
   };
 
@@ -916,10 +891,8 @@ export async function parseDocxBuffer(
         trackedInsertionsCount += fnData.revisions.filter((r) => r.type === 'insertion').length;
         trackedDeletionsCount += fnData.revisions.filter((r) => r.type === 'deletion').length;
         for (const rId of fnData.embedRelIds) {
-          const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/footnotes.xml', fnData.rels, relEntries);
-          if (targetPath) {
-            recordEmbeddedImage(targetPath, fnData.text.trim() || null);
-          }
+          const rel = fnData.rels.get(rId) ?? relEntries.get(rId);
+          recordEmbeddedImage(rId, rel, fnData.text.trim() || null, false, 'word/footnotes.xml');
         }
 
         segments.push({
@@ -1026,10 +999,8 @@ export async function parseDocxBuffer(
         const msg = `${sourceBlockId}: Paragraf içi gömülü görsel/çizim referansı tespit edildi.`;
         notes.push(msg);
         for (const rId of acc.embedRelIds) {
-          const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/document.xml', relEntries);
-          if (targetPath) {
-            recordEmbeddedImage(targetPath, rawText.trim() || null);
-          }
+          const rel = relEntries.get(rId);
+          recordEmbeddedImage(rId, rel, rawText.trim() || null);
         }
       }
       if (acc.hasFootnoteRefs) {
@@ -1133,10 +1104,8 @@ export async function parseDocxBuffer(
       tableNotes.push(warnMsg);
 
       for (const rId of tblSummary.embedRelIds) {
-        const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/document.xml', relEntries);
-        if (targetPath) {
-          recordEmbeddedImage(targetPath, tblSummary.text.trim() || null, true);
-        }
+        const rel = relEntries.get(rId);
+        recordEmbeddedImage(rId, rel, tblSummary.text.trim() || null, true);
       }
       if (tblSummary.hasMath) {
         const mathMsg = `${sourceBlockId}: Tablo hücresinde Word matematiksel denklem (oMath) öğesi tespit edildi; manuel kontrol gerekir.`;
@@ -1300,10 +1269,8 @@ export async function parseDocxBuffer(
       trackedInsertionsCount += enData.revisions.filter((r) => r.type === 'insertion').length;
       trackedDeletionsCount += enData.revisions.filter((r) => r.type === 'deletion').length;
       for (const rId of enData.embedRelIds) {
-        const targetPath = resolveSafeEmbeddedImageTarget(rId, 'word/endnotes.xml', enData.rels, relEntries);
-        if (targetPath) {
-          recordEmbeddedImage(targetPath, enData.text.trim() || null);
-        }
+        const rel = enData.rels.get(rId) ?? relEntries.get(rId);
+        recordEmbeddedImage(rId, rel, enData.text.trim() || null, false, 'word/endnotes.xml');
       }
 
       segments.push({

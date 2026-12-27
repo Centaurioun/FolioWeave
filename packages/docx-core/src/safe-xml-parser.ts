@@ -1,107 +1,34 @@
-import { XMLParser, type EntityDecoderOptions } from 'fast-xml-parser';
-import { assertXmlSafeNoEntities } from '../../idml-core/src/index.ts';
+import type { EntityDecoderOptions } from 'fast-xml-parser';
+import {
+  DEFAULT_MAX_XML_DEPTH,
+  parseSafeXml,
+  validateXmlSecurity,
+} from '../../idml-core/src/xml-security-gate.ts';
 
 export const SAFE_DOCX_XML_ENTITY_LIMITS = {
   maxTotalExpansions: 10_000,
   maxExpandedLength: 100_000,
 } as const;
 
-export const DEFAULT_MAX_XML_NESTING_DEPTH = 128;
+export const DEFAULT_MAX_XML_NESTING_DEPTH = DEFAULT_MAX_XML_DEPTH;
 
 export interface SafeDocxXmlParserOptions {
   preserveOrder?: boolean;
   maxTotalExpansions?: number;
   maxExpandedLength?: number;
+  maxDepth?: number;
   maxNestingDepth?: number;
 }
 
 /**
- * Linear-time XML element nesting depth guard executed before `fast-xml-parser`.
- * Skips comments, CDATA sections, processing instructions, and quoted attribute values.
+ * Linear-time XML element nesting depth guard delegating to the unified XML security gate.
  */
 export function assertXmlNestingDepth(
   xmlText: string,
   entryPath: string,
   maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH,
 ): void {
-  const limit = Math.max(1, Math.floor(maxDepth));
-  let depth = 0;
-  let i = 0;
-  const len = xmlText.length;
-
-  while (i < len) {
-    const lt = xmlText.indexOf('<', i);
-    if (lt === -1) break;
-
-    if (xmlText.startsWith('<!--', lt)) {
-      const end = xmlText.indexOf('-->', lt + 4);
-      if (end === -1) break;
-      i = end + 3;
-      continue;
-    }
-
-    if (xmlText.startsWith('<![CDATA[', lt)) {
-      const end = xmlText.indexOf(']]>', lt + 9);
-      if (end === -1) break;
-      i = end + 3;
-      continue;
-    }
-
-    if (xmlText.startsWith('<?', lt)) {
-      const end = xmlText.indexOf('?>', lt + 2);
-      if (end === -1) break;
-      i = end + 2;
-      continue;
-    }
-
-    if (xmlText.startsWith('<!', lt)) {
-      const end = xmlText.indexOf('>', lt + 2);
-      if (end === -1) break;
-      i = end + 1;
-      continue;
-    }
-
-    if (lt + 1 >= len) break;
-    const nextChar = xmlText.charCodeAt(lt + 1);
-    const isClosingTag = nextChar === 0x2f; // '/'
-
-    let j = lt + (isClosingTag ? 2 : 1);
-    let quote = 0;
-    let lastNonWs = 0;
-    while (j < len) {
-      const ch = xmlText.charCodeAt(j);
-      if (quote !== 0) {
-        if (ch === quote) quote = 0;
-      } else if (ch === 0x22 || ch === 0x27) {
-        quote = ch;
-        lastNonWs = ch;
-      } else if (ch === 0x3e) {
-        break;
-      } else if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0a && ch !== 0x0d) {
-        lastNonWs = ch;
-      }
-      j += 1;
-    }
-
-    if (j >= len) break;
-
-    if (isClosingTag) {
-      depth = Math.max(0, depth - 1);
-    } else {
-      const isSelfClosing = lastNonWs === 0x2f;
-      depth += 1;
-      if (depth > limit) {
-        throw new Error(
-          `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği güvenlik sınırını aştı (${depth} > ${limit}).`,
-        );
-      }
-      if (isSelfClosing) {
-        depth -= 1;
-      }
-    }
-
-    i = j + 1;
-  }
+  validateXmlSecurity(xmlText, entryPath, { maxDepth });
 }
 
 const PREDEFINED_XML_ENTITIES: Record<string, string> = {
@@ -255,40 +182,36 @@ export function createBoundedXmlEntityDecoder(limits?: {
 }
 
 /**
- * Enforces `assertXmlSafeNoEntities` before parsing DOCX XML with bounded
- * `fast-xml-parser` entity decoding (`htmlEntities: false`).
+ * Enforces the unified XML security gate (encoding normalization, DTD/ENTITY
+ * blocking, and nesting depth cap) before parsing DOCX XML with bounded
+ * predefined/numeric entity decoding (`htmlEntities: false`).
  */
 export function parseSafeDocxXml<T = unknown>(
-  xmlText: string,
+  xmlInput: string | Buffer | Uint8Array,
   entryPath: string,
   options: SafeDocxXmlParserOptions = {},
 ): T {
-  assertXmlSafeNoEntities(xmlText, entryPath);
-  const maxNestingDepth = options.maxNestingDepth ?? DEFAULT_MAX_XML_NESTING_DEPTH;
-  assertXmlNestingDepth(xmlText, entryPath, maxNestingDepth);
-
   const preserveOrder = options.preserveOrder ?? true;
   const maxTotalExpansions =
     options.maxTotalExpansions ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions;
   const maxExpandedLength =
     options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
+  const maxDepth = options.maxDepth ?? options.maxNestingDepth ?? DEFAULT_MAX_XML_DEPTH;
 
-  const parser = new XMLParser({
+  return parseSafeXml<T>(xmlInput, entryPath, {
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder,
-    processEntities: {
+    maxDepth,
+    entityDecoding: {
       enabled: true,
       maxTotalExpansions,
       maxExpandedLength,
+      entityDecoder: createBoundedXmlEntityDecoder({
+        maxTotalExpansions,
+        maxExpandedLength,
+      }),
     },
-    htmlEntities: false,
-    entityDecoder: createBoundedXmlEntityDecoder({
-      maxTotalExpansions,
-      maxExpandedLength,
-    }),
     ...(preserveOrder ? { trimValues: false, parseTagValue: false } : {}),
   });
-
-  return parser.parse(xmlText) as T;
 }

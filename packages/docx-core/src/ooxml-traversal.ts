@@ -1,5 +1,5 @@
-import { decodeAndValidateXmlBuffer } from '../../idml-core/src/index.ts';
-import { DEFAULT_MAX_XML_NESTING_DEPTH, parseSafeDocxXml } from './safe-xml-parser.ts';
+import { assertXmlTraversalDepth, DEFAULT_MAX_XML_DEPTH } from '../../idml-core/src/xml-security-gate.ts';
+import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export interface OrderedXmlNode {
   [tagName: string]: any;
@@ -77,13 +77,9 @@ export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
 export function collectAllText(
   nodes: OrderedXmlNode[],
   depth = 0,
-  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML metin tarama derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML text traversal');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 't') || isTag(node, 'delText')) {
@@ -106,13 +102,9 @@ export function collectAllText(
 export function collectAcceptedText(
   nodes: OrderedXmlNode[],
   depth = 0,
-  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML kabul edilen metin tarama derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML accepted text traversal');
   let text = '';
   for (const node of nodes) {
     if (isTag(node, 'del') || isTag(node, 'moveFrom') || isTag(node, 'delText')) continue;
@@ -139,29 +131,45 @@ export function parseRelationships(
   maxNestingDepth?: number
 ): RelationshipMap {
   const slash = partPath.lastIndexOf('/');
-  const relPath = `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`;
-  const entry = entries.get(relPath);
-  if (!entry) return new Map();
-  const relXml = decodeAndValidateXmlBuffer(entry.buffer, relPath);
-  const tree = parseSafeDocxXml<OrderedXmlNode[]>(
-    relXml,
-    relPath,
-    maxNestingDepth !== undefined ? { maxNestingDepth } : undefined
-  );
+  const relPath =
+    slash >= 0
+      ? `${partPath.slice(0, slash)}/_rels/${partPath.slice(slash + 1)}.rels`
+      : `_rels/${partPath}.rels`;
+  const targetLower = relPath.toLowerCase();
+
+  const matchedEntries: Array<[string, { buffer: Buffer }]> = [];
+  for (const [entryPath, entry] of entries.entries()) {
+    if (entryPath.toLowerCase() === targetLower) {
+      matchedEntries.push([entryPath, entry]);
+    }
+  }
+  if (matchedEntries.length === 0) return new Map();
+
+  // Deterministic ordering: exact-case path first, then lexicographical
+  matchedEntries.sort(([a], [b]) => (a === relPath ? -1 : b === relPath ? 1 : a.localeCompare(b)));
+
   const output: RelationshipMap = new Map();
-  for (const root of tree) {
-    for (const relationship of getChildren(root)) {
-      if (!isTag(relationship, 'Relationship')) continue;
-      const id = getAttr(relationship, 'Id');
-      const target = getAttr(relationship, 'Target');
-      if (id && target) {
-        const previous = output.get(id);
-        output.set(id, {
-          target,
-          external: getAttr(relationship, 'TargetMode') === 'External',
-          type: getAttr(relationship, 'Type'),
-          ...(previous ? { ambiguous: true } : {}),
-        });
+  for (const [matchedPath, entry] of matchedEntries) {
+    const tree = parseSafeDocxXml<OrderedXmlNode[]>(
+      entry.buffer,
+      matchedPath,
+      maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
+    );
+    for (const root of tree) {
+      for (const relationship of getChildren(root)) {
+        if (!isTag(relationship, 'Relationship')) continue;
+        const id = getAttr(relationship, 'Id');
+        const target = getAttr(relationship, 'Target');
+        if (id && target) {
+          const previous = output.get(id);
+          const targetMode = getAttr(relationship, 'TargetMode');
+          output.set(id, {
+            target,
+            external: targetMode?.toLowerCase() === 'external',
+            type: getAttr(relationship, 'Type'),
+            ...(previous ? { ambiguous: true } : {}),
+          });
+        }
       }
     }
   }
@@ -315,11 +323,10 @@ export function extractRawNotes(
   const entry = entries.get(partPath);
   if (!entry) return [];
   const rels = parseRelationships(entries, partPath, maxNestingDepth);
-  const noteXml = decodeAndValidateXmlBuffer(entry.buffer, partPath);
   const tree = parseSafeDocxXml<OrderedXmlNode[]>(
-    noteXml,
+    entry.buffer,
     partPath,
-    maxNestingDepth !== undefined ? { maxNestingDepth } : undefined
+    maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
   );
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
@@ -389,13 +396,9 @@ export function traverseTableNode<TParagraph>(
   prefix: string,
   callbacks: TraverseTableCallbacks<TParagraph>,
   depth = 0,
-  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): TraversedTable<TParagraph> {
-  if (depth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: OOXML tablo tarama derinliği güvenlik sınırını aştı (${depth} > ${maxDepth}).`
-    );
-  }
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML table traversal');
   const rows: TraversedTable<TParagraph>['rows'] = [];
   const localUnsupported: string[] = [];
   let hasUnsupportedConstruct = false;

@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
+  createSafeXmlParser,
   decodeAndValidateXmlBuffer,
+} from '../xml-security-gate.ts';
+import {
   inspectIdmlArchiveSession,
   type ValidatedArchiveSession,
 } from '../index.ts';
@@ -120,11 +123,10 @@ function toIdmlText(value: string): string {
   return value.replace(/\r\n?|\n/g, '\u2028');
 }
 
-const storyXmlParser = new XMLParser({
+const storyXmlParser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   preserveOrder: true,
-  processEntities: false,
   trimValues: false,
   parseTagValue: false,
   cdataPropName: '__cdata',
@@ -476,7 +478,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     throw new Error(`Target Story XML is malformed: ${validation.err.msg}`);
   }
 
-  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, 'Story.xml');
   const { storyNode, storyTagName } = locateSingleStoryNode(ast);
   const storyChildren = getOrderedChildren(storyNode, storyTagName);
 
@@ -603,10 +605,7 @@ export async function composeIdmlStoriesWithSessions(
     const entry = sourceEntries.get(target.filePath);
     if (!entry) throw new Error(`Target Story package entry is missing: ${replacement.storyId}`);
     if (targetXml.has(target.filePath)) throw new Error(`Multiple target identities resolve to one Story entry: ${target.filePath}`);
-    targetXml.set(
-      target.filePath,
-      Buffer.from(rewriteStoryXml(decodeAndValidateXmlBuffer(entry.buffer, target.filePath), paragraphs), 'utf8')
-    );
+    targetXml.set(target.filePath, Buffer.from(rewriteStoryXml(decodeAndValidateXmlBuffer(entry.buffer, target.filePath), paragraphs), 'utf8'));
   }
 
   const zip = new JSZip();
@@ -672,7 +671,7 @@ export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectG
     throw new Error(`Target Story XML is malformed: ${validation.err.msg}`);
   }
 
-  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, 'Story.xml');
   const { storyNode, storyTagName } = locateSingleStoryNode(ast);
   const unsupportedEntries: IdmlRichObjectGuardEntry[] = [];
 
@@ -746,7 +745,7 @@ function extractCdataText(cdataValue: unknown): string {
 export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
   assertXmlSafeNoEntities(sourceXml, entryPath);
 
-  const ast = storyXmlParser.parse(sourceXml) as OrderedXmlNode[];
+  const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
   const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
   for (const node of ast) {
     if (isTriviaNode(node)) continue;
