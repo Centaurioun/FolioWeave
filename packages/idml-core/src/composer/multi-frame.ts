@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import JSZip from 'jszip';
-import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
+import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
 import {
   assertXmlSafeNoEntities,
-  inspectIdmlBuffer,
-  loadAndValidateZipArchive,
-  type ZipSecurityLimits,
+  createSafeXmlParser,
+} from '../xml-security-gate.ts';
+import {
+  inspectIdmlArchiveSession,
 } from '../index.ts';
 import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import {
@@ -18,6 +19,7 @@ import {
 } from '../../../story-flow/src/overflow-layout.ts';
 import {
   rewriteStoryXml,
+  type ComposeIdmlCharacterRun,
   type ComposeIdmlParagraph,
 } from './index.ts';
 import {
@@ -42,15 +44,6 @@ import {
  * All outputs remain honestly classified as `approximate-structural-idml`
  * (`nativeLayoutVerified: false`, `overset: 'not-measured'`).
  */
-
-const zipLimits: ZipSecurityLimits = {
-  archiveLabel: 'IDML',
-  maxCompressedBytes: 25 * 1024 * 1024,
-  maxUncompressedBytes: 80 * 1024 * 1024,
-  maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
-  maxEntries: 1500,
-  maxCompressionRatio: 120,
-};
 
 const deterministicZipDate = new Date('2000-01-01T00:00:00.000Z');
 
@@ -139,11 +132,10 @@ export interface ComposeMultiFrameIdmlResult {
 
 type OrderedXmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
 
-const orderedParser = new XMLParser({
+const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
   preserveOrder: true,
-  processEntities: false,
   trimValues: false,
   parseTagValue: false,
   cdataPropName: '__cdata',
@@ -159,13 +151,6 @@ const orderedBuilder = new XMLBuilder({
   cdataPropName: '__cdata',
   commentPropName: '__comment',
   suppressEmptyNode: true,
-});
-
-const geometryParser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  parseTagValue: false,
-  trimValues: false,
 });
 
 function sha256(value: Buffer | string): string {
@@ -383,7 +368,7 @@ export function extractStoryParagraphsFromXml(storyXml: string): Array<{
   characterRuns?: ComposeIdmlParagraph['characterRuns'];
 }> {
   assertXmlSafeNoEntities(storyXml, 'Story.xml');
-  const ast = orderedParser.parse(storyXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(storyXml, 'Story.xml');
 
   const findStory = (nodes: OrderedXmlNode[]): OrderedXmlNode | null => {
     for (const node of nodes) {
@@ -667,7 +652,7 @@ function updateSpreadXml(
   if (validation !== true) {
     throw new Error(`Source Spread XML is malformed: ${validation.err.msg}`);
   }
-  const ast = orderedParser.parse(sourceXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(sourceXml, 'Spread.xml');
   const updateMap = new Map(updates.map((u) => [u.frameId, u]));
   const appliedIds = new Set<string>();
 
@@ -752,7 +737,7 @@ function registerSpreadsInDesignMap(
   if (validation !== true) {
     throw new Error(`designmap.xml is malformed: ${validation.err.msg}`);
   }
-  const ast = orderedParser.parse(designMapXml) as OrderedXmlNode[];
+  const ast = orderedParser.parse<OrderedXmlNode[]>(designMapXml, 'designmap.xml');
   const docNode = ast.find((n) => getOrderedTagName(n) === 'Document');
   if (!docNode) {
     throw new Error('Document root element missing from designmap.xml.');
@@ -807,7 +792,7 @@ function registerSpreadsInDesignMap(
     throw new Error(`Updated designmap.xml failed validation: ${builtValidation.err.msg}`);
   }
 
-  const outAst = orderedParser.parse(built) as OrderedXmlNode[];
+  const outAst = orderedParser.parse<OrderedXmlNode[]>(built, 'designmap.xml');
   const outDocNode = outAst.find((n) => getOrderedTagName(n) === 'Document');
   const outRegistered = outDocNode
     ? extractRegisteredSpreadPaths(getOrderedChildren(outDocNode, 'Document'))
@@ -860,13 +845,13 @@ export async function composeMultiFrameIdmlPackage(
     seenFrameIds.add(frame.frameId);
   }
 
-  const report = await inspectIdmlBuffer(request.source, {
+  const sourceSession = await inspectIdmlArchiveSession(request.source, {
     fileId: 'multiframe-source',
     fileName: 'source.idml',
   });
-  const sourceEntries = (await loadAndValidateZipArchive(request.source, zipLimits)).entries;
+  const sourceEntries = sourceSession.entries;
 
-  const storyMatches = report.stories.filter((s) => s.storyId === request.storyId);
+  const storyMatches = sourceSession.storiesById.get(request.storyId) ?? [];
   if (storyMatches.length !== 1) {
     throw new Error(`Target Story is missing or ambiguous: ${request.storyId}`);
   }
@@ -887,42 +872,30 @@ export async function composeMultiFrameIdmlPackage(
     request.characterStyleId
   );
   for (const paragraph of paragraphs) {
-    if (!report.styles.some((s) => s.styleId === paragraph.paragraphStyleId && s.kind === 'paragraph')) {
+    if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) {
       throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
     }
     if (
       paragraph.characterStyleId &&
-      !report.styles.some((s) => s.styleId === paragraph.characterStyleId && s.kind === 'character')
+      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
     ) {
       throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
     }
     for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !report.styles.some((s) => s.styleId === run.characterStyleId && s.kind === 'character')) {
+      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
         throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
       }
     }
   }
 
-  const existingFramesById = new Map(report.textFrames.map((f) => [f.frameId, f]));
-  const existingSpreadsById = new Map(report.spreads.map((s) => [s.spreadId, s]));
-  const existingPagesById = new Map(
-    report.spreads.flatMap((s) => s.pages.map((p) => [p.pageId, { page: p, spreadId: s.spreadId }]))
-  );
-  const pageTransformsById = new Map<string, string>();
-  for (const [entryPath, entry] of sourceEntries) {
-    if (!entryPath.startsWith('Spreads/') || !entryPath.endsWith('.xml')) continue;
-    const parsed = geometryParser.parse(entry.buffer.toString('utf8')) as Record<string, any>;
-    const spreadNode = parsed['idPkg:Spread']?.Spread;
-    const pageNodes = Array.isArray(spreadNode?.Page) ? spreadNode.Page : spreadNode?.Page ? [spreadNode.Page] : [];
-    for (const child of pageNodes) {
-      const pageId = child?.['@_Self'];
-      const pageTransform = child?.['@_ItemTransform'];
-      if (typeof pageId === 'string' && typeof pageTransform === 'string') {
-        if (pageTransformsById.has(pageId)) throw new Error(`Duplicate Page ID in source IDML: ${pageId}`);
-        pageTransformsById.set(pageId, pageTransform);
-      }
-    }
+  const existingFramesById = sourceSession.textFramesById;
+  const existingSpreadsById = sourceSession.spreadsById;
+  const existingPagesById = sourceSession.pagesById;
+  if (sourceSession.duplicateSpreadPageIds.size > 0) {
+    const duplicatePageId = sourceSession.duplicateSpreadPageIds.values().next().value!;
+    throw new Error(`Duplicate Page ID in source IDML: ${duplicatePageId}`);
   }
+  const pageTransformsById = sourceSession.spreadPageTransforms;
 
   // Every currently linked frame for targetStory must remain explicitly accounted for.
   for (const existingRefId of targetStory.referencedByFrameIds) {
@@ -1169,13 +1142,16 @@ export async function composeMultiFrameIdmlPackage(
     compressionOptions: { level: 6 },
   });
 
-  // Strict allowlist verification on rebuilt package.
-  const afterArchive = await loadAndValidateZipArchive(output, zipLimits);
+  // Strict allowlist verification + independent structural re-inspection in a single decompression pass.
+  const outputSession = await inspectIdmlArchiveSession(output, {
+    fileId: 'multiframe-output',
+    fileName: 'composed-multiframe.idml',
+  });
   const addedSpreadSet = new Set(addedSpreadPaths);
   const modifiedPaths: string[] = [];
 
   for (const [entryPath, entry] of sourceEntries) {
-    const outEntry = afterArchive.entries.get(entryPath);
+    const outEntry = outputSession.entries.get(entryPath);
     if (!outEntry) {
       throw new Error(`Output package entry was removed: ${entryPath}`);
     }
@@ -1189,30 +1165,25 @@ export async function composeMultiFrameIdmlPackage(
       modifiedPaths.push(entryPath);
     }
   }
-  for (const entryPath of afterArchive.entries.keys()) {
+  for (const entryPath of outputSession.entries.keys()) {
     if (!sourceEntries.has(entryPath)) {
       if (!addedSpreadSet.has(entryPath)) {
         throw new Error(`Disallowed output package entry was added: ${entryPath}`);
       }
-      if (!afterArchive.entries.get(entryPath)!.buffer.equals(replacementEntries.get(entryPath)!)) {
+      if (!outputSession.entries.get(entryPath)!.buffer.equals(replacementEntries.get(entryPath)!)) {
         throw new Error(`Added spread entry failed byte-level verification: ${entryPath}`);
       }
     }
   }
   if (sourceEntries.has('Resources/Styles.xml')) {
     const beforeStyles = sourceEntries.get('Resources/Styles.xml')!.buffer;
-    const afterStyles = afterArchive.entries.get('Resources/Styles.xml')!.buffer;
+    const afterStyles = outputSession.entries.get('Resources/Styles.xml')!.buffer;
     if (!beforeStyles.equals(afterStyles)) {
       throw new Error('TYPOGRAPHY_MUTATION_FORBIDDEN: Resources/Styles.xml was modified.');
     }
   }
 
-  // Independent structural re-inspection of the emitted IDML archive.
-  const outReport = await inspectIdmlBuffer(output, {
-    fileId: 'multiframe-output',
-    fileName: 'composed-multiframe.idml',
-  });
-  const afterStoryMatches = outReport.stories.filter((s) => s.storyId === request.storyId);
+  const afterStoryMatches = outputSession.storiesById.get(request.storyId) ?? [];
   if (
     afterStoryMatches.length !== 1 ||
     !afterStoryMatches[0]!.isActive ||
@@ -1223,7 +1194,7 @@ export async function composeMultiFrameIdmlPackage(
   }
 
   const expectedOrderedIds = request.frames.map((f) => f.frameId);
-  const outFrameById = new Map(outReport.textFrames.map((f) => [f.frameId, f]));
+  const outFrameById = outputSession.textFramesById;
   const pageIdSet = new Set<string>();
   const spreadIdSet = new Set<string>();
 
@@ -1255,8 +1226,8 @@ export async function composeMultiFrameIdmlPackage(
 
   return {
     buffer: output,
-    sourceSha256: sha256(request.source),
-    outputSha256: sha256(output),
+    sourceSha256: sourceSession.sha256,
+    outputSha256: outputSession.sha256,
     changedStoryId: request.storyId,
     orderedFrameIds: expectedOrderedIds,
     pageIds: [...pageIdSet],
@@ -1306,6 +1277,7 @@ export interface ComposeFromOverflowLayoutOptions extends OverflowLayoutExpected
   resolveBlockStyle?: (block: ReconstructedOverflowBlock) => {
     paragraphStyleId: string;
     characterStyleId?: string;
+    characterRuns?: ComposeIdmlCharacterRun[];
   };
 }
 
@@ -1715,6 +1687,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: expectedBlock.text,
         paragraphStyleId: item.paragraphStyleId,
         characterStyleId: item.characterStyleId ?? options.characterStyleId,
+        ...(item.characterRuns ? { characterRuns: item.characterRuns } : {}),
       };
     });
   } else {
@@ -1730,6 +1703,7 @@ export async function composeMultiFrameIdmlFromOverflowLayout(
         text: block.text,
         paragraphStyleId,
         characterStyleId: resolved?.characterStyleId ?? options.characterStyleId,
+        ...(resolved?.characterRuns ? { characterRuns: resolved.characterRuns } : {}),
       };
     });
   }

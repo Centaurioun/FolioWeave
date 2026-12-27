@@ -9,7 +9,7 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -23,7 +23,7 @@ async function listen(app: Express) {
 async function makeContext(t: test.TestContext) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-story-flow-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const repository = await createLeasedTestProjectRepository(root);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Story Flow', publicationTitle: 'Synthetic Review' });
   const importedIdml = await repository.ingestBuffer(
@@ -74,6 +74,7 @@ async function makeContext(t: test.TestContext) {
   t.after(async () => new Promise<void>((resolve, reject) => server.server.close((error) => error ? reject(error) : resolve())));
   return {
     ...server,
+    localToken: String(app.locals.localApiToken),
     repository,
     project,
     idml: importedIdml.file,
@@ -101,7 +102,7 @@ async function postContinuation(context: Awaited<ReturnType<typeof makeContext>>
   const body = { ...continuationRequest(context), expectedPlanDigest: await digestIssueCompositionProposal(context.plan), ...overrides };
   return fetch(`${context.baseUrl}/api/projects/${encodeURIComponent(context.project.projectId)}/story-flow/continuation`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl },
+    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl, 'X-FolioWeave-Local-Token': context.localToken },
     body: JSON.stringify(body),
   });
 }
@@ -109,7 +110,7 @@ async function postContinuation(context: Awaited<ReturnType<typeof makeContext>>
 async function postAnalysis(context: Awaited<ReturnType<typeof makeContext>>, overrides: Record<string, unknown> = {}, projectId = context.project.projectId) {
   return fetch(`${context.baseUrl}/api/projects/${encodeURIComponent(projectId)}/story-flow/analysis`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl },
+    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl, 'X-FolioWeave-Local-Token': context.localToken },
     body: JSON.stringify({ ...continuationRequest(context), planId: context.plan.planId, ...overrides }),
   });
 }
@@ -135,7 +136,7 @@ test('Story Flow endpoints reject file and plan identifiers mixed across project
   assert.equal(graph.status, 404);
 
   const continuation = await fetch(`${context.baseUrl}/api/projects/${encodeURIComponent(otherProject.projectId)}/story-flow/continuation`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: context.baseUrl },
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: context.baseUrl, 'X-FolioWeave-Local-Token': context.localToken },
     body: JSON.stringify({ ...continuationRequest(context), expectedPlanDigest: await digestIssueCompositionProposal(context.plan) }),
   });
   assert.equal(continuation.status, 404);

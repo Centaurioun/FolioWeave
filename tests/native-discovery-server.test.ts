@@ -6,27 +6,36 @@ import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { createAppServer } from '../server.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const SECRET = 'stage-zero-discovery-local-pairing-secret-123456';
+const tokensByOrigin = new Map<string, string>();
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const a = server.address(); assert.ok(a && typeof a !== 'string'); return { server, base: `http://127.0.0.1:${a.port}` };
+  const a = server.address(); assert.ok(a && typeof a !== 'string');
+  const base = `http://127.0.0.1:${a.port}`;
+  tokensByOrigin.set(base, String(app.locals.localApiToken));
+  return { server, base };
 }
 async function request(url: string, method: string, headers: Record<string,string> = {}, body?: string) {
-  const u = new URL(url); return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: string }>((resolve, reject) => {
-    const req = httpRequest({ hostname: u.hostname, port: Number(u.port), path: u.pathname, method, headers: { ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}), ...headers } }, (res) => {
+  const u = new URL(url);
+  const token = u.pathname === '/api/native-discovery/report' ? undefined : tokensByOrigin.get(u.origin);
+  return new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: string }>((resolve, reject) => {
+    const req = httpRequest({ hostname: u.hostname, port: Number(u.port), path: u.pathname, method, headers: { ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}), ...(token ? { 'X-FolioWeave-Local-Token': token } : {}), ...headers } }, (res) => {
       const chunks: Buffer[] = []; res.on('data', (chunk: Buffer) => chunks.push(chunk)); res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
     }); req.on('error', reject); if (body) req.write(body); req.end();
   });
 }
 async function fixture(t: import('node:test').TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-http-')); t.after(() => rm(dir, { recursive: true, force: true }));
-  const app = await createAppServer({ dataRoot: path.join(dir, 'data'), pairingSecret: SECRET, nativeDiscoveryEnabled: true });
-  const f = await listen(app); t.after(() => new Promise<void>((resolve) => f.server.close(() => resolve()))); return f;
+  const dataRoot = path.join(dir, 'data');
+  const projectRepository = await createLeasedTestProjectRepository(dataRoot);
+  const app = await createAppServer({ dataRoot, projectRepository, pairingSecret: SECRET, nativeDiscoveryEnabled: true });
+  const f = await listen(app); t.after(() => { tokensByOrigin.delete(f.base); return new Promise<void>((resolve) => f.server.close(() => resolve())); }); return f;
 }
 async function ownerCookie(f: Awaited<ReturnType<typeof fixture>>) {
-  const pair = await fetch(`${f.base}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.base, 'Content-Type': 'application/json' }, body: JSON.stringify({ pairingSecret: SECRET }) });
+  const pair = await fetch(`${f.base}/api/local-identity/pair`, { method: 'POST', headers: { Origin: f.base, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': tokensByOrigin.get(f.base) ?? '' }, body: JSON.stringify({ pairingSecret: SECRET }) });
   assert.equal(pair.status, 200); const cookie = pair.headers.get('set-cookie')!.split(';')[0]!;
   return cookie;
 }
