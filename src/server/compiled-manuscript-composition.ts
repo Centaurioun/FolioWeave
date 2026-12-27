@@ -375,29 +375,11 @@ export async function validateAndResolveCompiledArticle(input: {
         );
       }
 
-      // Plain run: check paragraph-level default bold/italic if uniform
-      if (
-        !hasPartialInlineFormatting &&
-        (segment.paragraphFormatting?.hasParagraphDefaultBold ||
-          segment.paragraphFormatting?.hasParagraphDefaultItalic)
-      ) {
-        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
-        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
-        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        const mapped =
-          emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
-        if (!mapped) {
-          throw new CompositionRefusalError(
-            `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-          );
-        }
-        return { text: run.text, characterStyleId: mapped };
-      }
-
-      // Plain runs inherit the paragraph style cleanly; never apply roleMapping.characterStyleId
-      // to an unemphasized block just because a sibling block in the same (role, sourceStyleName)
-      // group carries direct whole-paragraph emphasis.
+      // Plain runs already incorporate <w:pPr><w:rPr> paragraph defaults and any
+      // explicit <w:r><w:rPr> toggle-off overrides from the content ledger.
+      // Never apply roleMapping.characterStyleId to an unemphasized run just
+      // because a sibling block in the same (role, sourceStyleName) group
+      // carries direct whole-paragraph emphasis.
       return { text: run.text };
     });
 

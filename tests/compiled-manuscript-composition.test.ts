@@ -760,3 +760,375 @@ test('R66: same-role same-source-style blocks differing in direct whole-paragrap
   assert.equal(biResolved.paragraphs[1]!.characterStyleId, 'CharacterStyle/Konusmaci_Kalin');
   assert.equal(biResolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
 });
+
+test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inheritance compose cleanly through existing-story-v1 and overflow-safe-v1 while unsupported properties fail closed with HTTP 422', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-benign-ooxml-compose-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Benign OOXML Compose', publicationTitle: 'Dergi' });
+  const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
+  const multipageIdml = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+
+  const wordStyleDocx = await buildCustomDocx(`
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Title"/>
+        <w:jc w:val="left"/>
+        <w:spacing w:before="120" w:after="240" w:line="276" w:lineRule="auto"/>
+        <w:ind w:firstLine="360"/>
+        <w:keepNext/>
+        <w:widowControl/>
+        <w:rPr>
+          <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>
+          <w:sz w:val="32"/>
+          <w:szCs w:val="32"/>
+          <w:lang w:val="tr-TR"/>
+        </w:rPr>
+      </w:pPr>
+      <w:r>
+        <w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="32"/><w:lang w:val="tr-TR"/></w:rPr>
+        <w:t>İstanbul ve Iğdır: Gerçek Word Belgesi</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:jc w:val="both"/>
+        <w:spacing w:after="160"/>
+        <w:rPr>
+          <w:i/>
+          <w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/>
+          <w:sz w:val="22"/>
+          <w:lang w:val="tr-TR"/>
+        </w:rPr>
+      </w:pPr>
+      <w:r><w:t xml:space="preserve">Paragraf varsayılanı italik, </w:t></w:r>
+      <w:r><w:rPr><w:b/><w:lang w:val="tr-TR"/></w:rPr><w:t xml:space="preserve">kalın ve italik, </w:t></w:r>
+      <w:r><w:rPr><w:i w:val="0"/><w:sz w:val="22"/></w:rPr><w:t>açıkça düz metin.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:rPr><w:i/></w:rPr>
+      </w:pPr>
+      <w:r><w:t>Tamamen paragraf varsayılanı italik.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr>
+        <w:pStyle w:val="Normal"/>
+        <w:rPr><w:i/></w:rPr>
+      </w:pPr>
+      <w:r><w:rPr><w:i w:val="0"/></w:rPr><w:t>Tek run italik kapatıldı.</w:t></w:r>
+    </w:p>
+  `);
+
+  const idml = await repository.ingestBuffer(project.projectId, 'issue.idml', sourceIdml, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'word-real.docx', wordStyleDocx, false);
+  assert.ok(idml.idmlReport);
+  assert.ok(docx.article);
+  assert.equal(docx.article.lossAccounting.reviewRequiredBlocks, 0);
+  assert.equal(docx.article.lossAccounting.unsupportedBlocks, 0);
+
+  const targetStoryId = idml.idmlReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!.storyId;
+  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const plan = {
+    ...initialPlan,
+    version: initialPlan.version + 1,
+    updatedAt: new Date().toISOString(),
+    articles: [{
+      articleId: docx.article.articleId,
+      position: 1,
+      sectionLabel: 'Kültür',
+      archetypeCandidates: ['synthetic'],
+      estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: idml.file.fileId,
+      targetStoryId,
+      bindingStatus: 'confirmed' as const,
+      locked: false,
+      reviewRequired: false,
+    }],
+  };
+  repository.saveIssuePlan(plan);
+
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts'));
+  const jobStore = new NativeJobStore(path.join(root, 'jobs'));
+  const approvalStore = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
+  const claimJournal = new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
+    approvalStorePath: approvalStore.getStoragePath(),
+  });
+  const app = await createAppServer({
+    projectRepository: repository,
+    artifactStore,
+    jobStore,
+    approvalStore,
+    claimJournal,
+    dataRoot,
+    executionAuthorityRoot: path.join(root, 'authority'),
+    pairingSecret: PAIRING_SECRET,
+    approvalHmacKey: APPROVAL_KEY,
+  });
+  const target = await listen(app);
+  t.after(async () => new Promise<void>((resolve, reject) => target.server.close((err) => err ? reject(err) : resolve())));
+
+  // 1. Compile endpoint reports supported with 0 findings
+  const compileRes = await fetch(
+    `${target.baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(docx.article.articleId)}/compiled-manuscript`,
+    { headers: { Origin: target.baseUrl, 'X-FolioWeave-Local-Token': target.localApiToken } },
+  );
+  assert.equal(compileRes.status, 200, await compileRes.clone().text());
+  const compileBody = await compileRes.json() as {
+    contract: unknown;
+    lossReport: { overallDisposition: string; findings: unknown[] };
+    lossReportDigest: string;
+  };
+  assert.equal(compileBody.lossReport.overallDisposition, 'supported');
+  assert.equal(compileBody.lossReport.findings.length, 0);
+
+  const emphasisStyleMappings = {
+    bold: 'CharacterStyle/Konusmaci_Kalin',
+    italic: 'CharacterStyle/Vurgu_Italik',
+    boldItalic: 'CharacterStyle/Konusmaci_Kalin',
+  };
+  const roleStyleMappings = [...new Set(docx.article.segments.map((segment) => segment.role))].map((role) => ({
+    role,
+    paragraphStyleId: role === 'headline' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+  }));
+  const blocks = docx.article.segments.map((segment, orderIndex) => ({
+    sourceBlockId: segment.sourceBlockId,
+    orderIndex,
+    role: segment.role,
+    preservationStatus: segment.preservationStatus,
+  }));
+
+  // 2. Direct validateAndResolveCompiledArticle verifies exact mixed-run and toggle-off characterRuns
+  const resolved = await validateAndResolveCompiledArticle({
+    article: docx.article,
+    sourceDocxBytes: wordStyleDocx,
+    requested: {
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId,
+      lossReportDigest: compileBody.lossReportDigest,
+      roleStyleMappings,
+      emphasisStyleMappings,
+      blocks,
+    },
+  });
+  assert.equal(resolved.paragraphs.length, 4);
+  assert.deepEqual(resolved.paragraphs[1]!.characterRuns, [
+    { text: 'Paragraf varsayılanı italik, ', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
+    { text: 'kalın ve italik, ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+    { text: 'açıkça düz metin.' },
+  ]);
+  assert.equal(resolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
+  assert.equal(resolved.paragraphs[3]!.characterStyleId, undefined);
+  assert.deepEqual(resolved.paragraphs[3]!.characterRuns, [
+    { text: 'Tek run italik kapatıldı.' },
+  ]);
+
+  // 3. Compose through existing-story-v1 HTTP API
+  const unsignedExisting = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    planId: plan.planId,
+    planVersion: plan.version,
+    mode: 'single' as const,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId,
+      lossReportDigest: compileBody.lossReportDigest,
+      roleStyleMappings,
+      emphasisStyleMappings,
+      blocks,
+    }],
+    idempotencyKey: 'benign-ooxml-existing-001',
+  };
+  const composeRes = await fetch(
+    `${target.baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/compose-idml`,
+    {
+      method: 'POST',
+      headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': target.localApiToken },
+      body: JSON.stringify({
+        ...unsignedExisting,
+        proposalDigest: await digestIssueCompositionProposal(unsignedExisting),
+      }),
+    },
+  );
+  assert.equal(composeRes.status, 201, await composeRes.clone().text());
+
+  // 4. Compose through overflow-safe-v1
+  const mpIdml = await repository.ingestBuffer(project.projectId, 'mp-base.idml', multipageIdml, false);
+  assert.ok(mpIdml.idmlReport);
+  const mpStory = mpIdml.idmlReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+  const unsignedOverflow = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: mpIdml.file.fileId,
+    idmlSourceSha256: mpIdml.file.sha256,
+    planId: 'plan-benign-overflow',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      articleId: docx.article.articleId,
+      docxFileId: docx.file.fileId,
+      docxSha256: docx.file.sha256,
+      targetStoryId: mpStory.storyId,
+      lossReportDigest: compileBody.lossReportDigest,
+      roleStyleMappings,
+      emphasisStyleMappings,
+      blocks,
+    }],
+    idempotencyKey: 'benign-ooxml-overflow-001',
+  };
+  const overflowResult = await composeOverflowSafeV1({
+    request: {
+      ...unsignedOverflow,
+      proposalDigest: await digestIssueCompositionProposal(unsignedOverflow),
+    } as IssueCompositionRequest,
+    sourceIdmlBytes: multipageIdml,
+    article: docx.article,
+    sourceDocxBytes: wordStyleDocx,
+  });
+  assert.equal(overflowResult.structuralValidationReport.status, 'passed');
+
+  // 5. Unsupported Word properties still fail closed with HTTP 422 COMPOSITION_DOCX_FIDELITY_UNSUPPORTED
+  const unsupportedFixtures: Array<{ name: string; bodyXml: string }> = [
+    {
+      name: 'numPr',
+      bodyXml: `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Madde 1</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'strike',
+      bodyXml: `<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Üstü çizili</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'shd',
+      bodyXml: `<w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="FFEE00"/></w:rPr><w:t>Gölgeli</w:t></w:r></w:p>`,
+    },
+    {
+      name: 'unknownTag',
+      bodyXml: `<w:p><w:pPr><w:unknownExtProp w:val="1"/></w:pPr><w:r><w:t>Bilinmeyen</w:t></w:r></w:p>`,
+    },
+  ];
+
+  for (const fixture of unsupportedFixtures) {
+    const badBytes = await buildCustomDocx(fixture.bodyXml);
+    const badDocx = await repository.ingestBuffer(project.projectId, `${fixture.name}.docx`, badBytes, false);
+    assert.ok(badDocx.article);
+    const badCompiled = await compileDocxFidelity(badBytes, {
+      articleId: badDocx.article.articleId,
+      sourceFileId: badDocx.file.fileId,
+      fileName: 'composition-source.docx',
+    });
+    assert.equal(badCompiled.lossReport.overallDisposition, 'review-required');
+    const badDigest = computeDocxLossReportDigest(badCompiled.lossReport);
+
+    await assert.rejects(
+      validateAndResolveCompiledArticle({
+        article: badDocx.article,
+        sourceDocxBytes: badBytes,
+        requested: {
+          articleId: badDocx.article.articleId,
+          docxFileId: badDocx.file.fileId,
+          docxSha256: badDocx.file.sha256,
+          targetStoryId,
+          lossReportDigest: badDigest,
+          roleStyleMappings: [...new Set(badDocx.article.segments.map((s) => s.role))].map((role) => ({
+            role,
+            paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+          })),
+          blocks: badDocx.article.segments.map((s, orderIndex) => ({
+            sourceBlockId: s.sourceBlockId,
+            orderIndex,
+            role: s.role,
+            preservationStatus: s.preservationStatus,
+          })),
+        },
+      }),
+      /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
+    );
+  }
+
+  // Verify HTTP 422 status code end-to-end on compose-idml for a blocking Word property (w:strike)
+  const strikeBytes = await buildCustomDocx(`<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Üstü çizili metin</w:t></w:r></w:p>`);
+  const strikeDocx = await repository.ingestBuffer(project.projectId, 'strike-http.docx', strikeBytes, false);
+  assert.ok(strikeDocx.article);
+  const strikePlan = {
+    ...plan,
+    version: plan.version + 1,
+    updatedAt: new Date().toISOString(),
+    articles: [{
+      articleId: strikeDocx.article.articleId,
+      position: 1,
+      sectionLabel: 'Kültür',
+      archetypeCandidates: ['synthetic'],
+      estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' as const },
+      targetIssueFileId: idml.file.fileId,
+      targetStoryId,
+      bindingStatus: 'confirmed' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+  };
+  repository.saveIssuePlan(strikePlan);
+  const strikeCompiled = await compileDocxFidelity(strikeBytes, {
+    articleId: strikeDocx.article.articleId,
+    sourceFileId: strikeDocx.file.fileId,
+    fileName: 'composition-source.docx',
+  });
+  const unsignedStrike = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId,
+    idmlSourceSha256: idml.file.sha256,
+    planId: strikePlan.planId,
+    planVersion: strikePlan.version,
+    mode: 'single' as const,
+    capabilities: DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
+    articles: [{
+      articleId: strikeDocx.article.articleId,
+      docxFileId: strikeDocx.file.fileId,
+      docxSha256: strikeDocx.file.sha256,
+      targetStoryId,
+      lossReportDigest: computeDocxLossReportDigest(strikeCompiled.lossReport),
+      roleStyleMappings: [...new Set(strikeDocx.article.segments.map((s) => s.role))].map((role) => ({
+        role,
+        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+      })),
+      blocks: strikeDocx.article.segments.map((s, orderIndex) => ({
+        sourceBlockId: s.sourceBlockId,
+        orderIndex,
+        role: s.role,
+        preservationStatus: s.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'blocking-strike-http-422',
+  };
+  const strikeRes = await fetch(
+    `${target.baseUrl}/api/issue-plans/${encodeURIComponent(strikePlan.planId)}/compose-idml`,
+    {
+      method: 'POST',
+      headers: { Origin: target.baseUrl, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': target.localApiToken },
+      body: JSON.stringify({
+        ...unsignedStrike,
+        proposalDigest: await digestIssueCompositionProposal(unsignedStrike),
+      }),
+    },
+  );
+  assert.equal(strikeRes.status, 422);
+  const strikeErrText = await strikeRes.text();
+  assert.match(strikeErrText, /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/);
+});
+

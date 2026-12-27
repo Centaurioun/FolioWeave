@@ -26,6 +26,7 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  isTogglePropertyOn,
   isUnsupportedConstructFlag,
   matchesTag,
   parseRelationships,
@@ -35,6 +36,21 @@ import {
   type RelationshipMap,
   type TraversedTable,
 } from './ooxml-traversal.ts';
+import {
+  classifyParagraphProperty,
+  classifyRunProperty,
+} from './ooxml-property-policy.ts';
+
+export {
+  BENIGN_PARAGRAPH_PROPERTY_LOCAL_NAMES,
+  BENIGN_RUN_PROPERTY_LOCAL_NAMES,
+  classifyParagraphProperty,
+  classifyRunProperty,
+} from './ooxml-property-policy.ts';
+export type {
+  ParagraphPropertyDecision,
+  RunPropertyDecision,
+} from './ooxml-property-policy.ts';
 
 export {
   parseSafeDocxXml,
@@ -212,35 +228,39 @@ function createEmptyParagraphExtraction(): ParagraphExtraction {
 
 function inspectParagraphProperties(pPrChildren: OrderedXmlNode[], acc: ParagraphExtraction): void {
   for (const child of pPrChildren) {
-    const tag = getTagName(child);
-    if (matchesTag(tag, 'pStyle')) {
+    if ('#text' in child) continue;
+    const decision = classifyParagraphProperty(child);
+    if (decision.kind === 'paragraph-style') {
       const val = getAttr(child, 'val');
       if (val) acc.styleVal = val;
-    } else if (matchesTag(tag, 'jc')) {
+    } else if (decision.kind === 'alignment') {
       const val = getAttr(child, 'val');
       if (val) acc.alignment = val;
-    } else if (matchesTag(tag, 'rPr')) {
+    } else if (decision.kind === 'default-run-properties') {
       // Paragraph-level default run properties (<w:pPr><w:rPr>) — NOT inline run formatting!
       for (const rPrChild of getChildren(child)) {
-        const rTag = getTagName(rPrChild);
-        if (matchesTag(rTag, 'b')) {
-          const val = getAttr(rPrChild, 'val');
-          if (val !== '0' && val !== 'false') acc.hasParagraphDefaultBold = true;
-        } else if (matchesTag(rTag, 'i')) {
-          const val = getAttr(rPrChild, 'val');
-          if (val !== '0' && val !== 'false') acc.hasParagraphDefaultItalic = true;
-        } else if (matchesTag(rTag, 'rPrChange')) {
-          acc.hasTrackedChanges = true;
-          acc.unsupportedFlags.add('pPr:rPrChange');
+        if ('#text' in rPrChild) continue;
+        const rDecision = classifyRunProperty(rPrChild, 'paragraph-default');
+        if (rDecision.kind === 'bold') {
+          acc.hasParagraphDefaultBold = isTogglePropertyOn(rPrChild);
+        } else if (rDecision.kind === 'italic') {
+          acc.hasParagraphDefaultItalic = isTogglePropertyOn(rPrChild);
+        } else if (rDecision.kind === 'underline' || rDecision.kind === 'character-style' || rDecision.kind === 'benign') {
+          continue;
+        } else {
+          if (rDecision.isTrackedChange) {
+            acc.hasTrackedChanges = true;
+          }
+          acc.unsupportedFlags.add(rDecision.parserFlag);
         }
       }
-    } else if (matchesTag(tag, 'pPrChange')) {
-      acc.hasTrackedChanges = true;
-      acc.unsupportedFlags.add('pPrChange');
-    } else if (matchesTag(tag, 'numPr')) {
-      acc.unsupportedFlags.add('listNumbering(w:numPr)');
-    } else if (matchesTag(tag, 'framePr')) {
-      acc.unsupportedFlags.add('textFrameProperties(w:framePr)');
+    } else if (decision.kind === 'benign') {
+      continue;
+    } else {
+      if (decision.isTrackedChange) {
+        acc.hasTrackedChanges = true;
+      }
+      acc.unsupportedFlags.add(decision.parserFlag);
     }
   }
 }
@@ -263,26 +283,21 @@ function walkRunNode(runChildren: OrderedXmlNode[], acc: ParagraphExtraction, ct
 
     if (matchesTag(tag, 'rPr')) {
       for (const prop of grandChildren) {
-        const pTag = getTagName(prop);
-        if (matchesTag(pTag, 'b')) {
-          const val = getAttr(prop, 'val');
-          if (val !== '0' && val !== 'false') runBold = true;
-        } else if (matchesTag(pTag, 'i')) {
-          const val = getAttr(prop, 'val');
-          if (val !== '0' && val !== 'false') runItalic = true;
-        } else if (matchesTag(pTag, 'u')) {
-          const val = getAttr(prop, 'val');
-          if (val !== 'none' && val !== '0' && val !== 'false') runUnderline = true;
-        } else if (matchesTag(pTag, 'strike') || matchesTag(pTag, 'dstrike')) {
-          acc.unsupportedFlags.add('strikethrough');
-        } else if (matchesTag(pTag, 'vertAlign')) {
-          const val = getAttr(prop, 'val');
-          if (val && val !== 'baseline') acc.unsupportedFlags.add(`vertAlign:${val}`);
-        } else if (matchesTag(pTag, 'highlight') || matchesTag(pTag, 'shd')) {
-          acc.unsupportedFlags.add('runShadingOrHighlight');
-        } else if (matchesTag(pTag, 'rPrChange')) {
-          acc.hasTrackedChanges = true;
-          acc.unsupportedFlags.add('rPrChange');
+        if ('#text' in prop) continue;
+        const rDecision = classifyRunProperty(prop, 'run');
+        if (rDecision.kind === 'bold') {
+          runBold = isTogglePropertyOn(prop);
+        } else if (rDecision.kind === 'italic') {
+          runItalic = isTogglePropertyOn(prop);
+        } else if (rDecision.kind === 'underline') {
+          runUnderline = isTogglePropertyOn(prop);
+        } else if (rDecision.kind === 'character-style' || rDecision.kind === 'benign') {
+          continue;
+        } else {
+          if (rDecision.isTrackedChange) {
+            acc.hasTrackedChanges = true;
+          }
+          acc.unsupportedFlags.add(rDecision.parserFlag);
         }
       }
     } else if (matchesTag(tag, 't')) {

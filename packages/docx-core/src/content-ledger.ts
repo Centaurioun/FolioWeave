@@ -5,6 +5,7 @@ import {
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { hasLedgerBlockContent } from './paragraph-projection.ts';
+import { classifyParagraphProperty, classifyRunProperty } from './ooxml-property-policy.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   collectAcceptedText,
@@ -184,27 +185,42 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
     const endCodePoint = codePointCursor;
     out.runs.push({ id: '', sourceOrder: -1, text: value, startUtf16, endUtf16, startCodePoint, endCodePoint, formatting: { ...style }, revision, hyperlinkTarget });
   };
+  const applyRunProperties = (
+    rPrNode: XmlNode,
+    targetStyle: InlineStyle,
+    context: 'run' | 'paragraph-default',
+  ): void => {
+    for (const prop of children(rPrNode)) {
+      if ('#text' in prop) continue;
+      const decision = classifyRunProperty(prop, context);
+      if (decision.kind === 'bold') targetStyle.bold = isOn(prop);
+      else if (decision.kind === 'italic') targetStyle.italic = isOn(prop);
+      else if (decision.kind === 'underline') targetStyle.underline = isOn(prop);
+      else if (decision.kind === 'character-style') targetStyle.characterStyle = attr(prop, 'val');
+      else if (decision.kind === 'benign') continue;
+      else mark(sourcePath, decision.ledgerConstruct, 'review-required', unsupportedAll, out.unsupported);
+    }
+  };
+  const applyParagraphProperties = (pPrNode: XmlNode, targetDefaultStyle: InlineStyle): void => {
+    for (const prop of children(pPrNode)) {
+      if ('#text' in prop) continue;
+      const decision = classifyParagraphProperty(prop);
+      if (decision.kind === 'paragraph-style') out.styleName = attr(prop, 'val');
+      else if (decision.kind === 'alignment' || decision.kind === 'benign') continue;
+      else if (decision.kind === 'default-run-properties') applyRunProperties(prop, targetDefaultStyle, 'paragraph-default');
+      else mark(sourcePath, decision.ledgerConstruct, 'review-required', unsupportedAll, out.unsupported);
+    }
+  };
   const walk = (nodes: XmlNode[], style: InlineStyle, revision: ContentLedgerRun['revision'], hyperlinkTarget: string | null): void => {
     for (const child of nodes) {
       if ('#text' in child) continue;
       if (is(child, 'pPr')) {
-        for (const prop of children(child)) {
-          if ('#text' in prop) continue;
-          if (is(prop, 'pStyle')) out.styleName = attr(prop, 'val');
-          else mark(sourcePath, `paragraph-property:${tag(prop) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
-        }
+        applyParagraphProperties(child, style);
       } else if (is(child, 'rPr')) {
         // Formatting is read inside a run, never as visible text.
       } else if (is(child, 'r')) {
         const runStyle: InlineStyle = { ...style };
-        for (const item of children(child)) if (is(item, 'rPr')) for (const prop of children(item)) {
-          if ('#text' in prop) continue;
-          if (is(prop, 'b')) runStyle.bold = isOn(prop);
-          else if (is(prop, 'i')) runStyle.italic = isOn(prop);
-          else if (is(prop, 'u')) runStyle.underline = isOn(prop);
-          else if (is(prop, 'rStyle')) runStyle.characterStyle = attr(prop, 'val');
-          else mark(sourcePath, `run-property:${tag(prop) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
-        }
+        for (const item of children(child)) if (is(item, 'rPr')) applyRunProperties(item, runStyle, 'run');
         const segmentStart = out.runs.length;
         walk(children(child), runStyle, revision, hyperlinkTarget);
         const segments = out.runs.splice(segmentStart);
@@ -292,7 +308,16 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
       }
     }
   };
-  walk(children(node), { bold: false, italic: false, underline: false, characterStyle: null }, null, null);
+  const paragraphDefaultStyle: InlineStyle = { bold: false, italic: false, underline: false, characterStyle: null };
+  const bodyNodes: XmlNode[] = [];
+  for (const child of children(node)) {
+    if (!('#text' in child) && is(child, 'pPr')) {
+      applyParagraphProperties(child, paragraphDefaultStyle);
+    } else {
+      bodyNodes.push(child);
+    }
+  }
+  walk(bodyNodes, paragraphDefaultStyle, null, null);
   out.runs = out.runs.map((run, index) => ({ ...run, sourceOrder: index, id: `${blockId}:run-${index}:${digest(run.text).slice(0, 12)}` }));
   return out;
 }
