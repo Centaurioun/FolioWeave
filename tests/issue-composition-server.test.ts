@@ -15,7 +15,12 @@ import {
 } from '@folioweave/contracts';
 import { analyzeStoryFlows, solveOverflowLayout } from '@folioweave/story-flow';
 import { extractStoryParagraphsFromXml, inspectIdmlBuffer } from '@folioweave/idml-core';
-import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '@folioweave/docx-core';
+import {
+  buildDocxContentLedger,
+  compileDocxFidelity,
+  projectDocxLedgerParagraphs,
+} from '@folioweave/docx-core';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
@@ -194,11 +199,18 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   };
   repository.saveIssuePlan(plan);
 
+  const lossDigests = await Promise.all(imported.map(async (item, i) => {
+    const compiled = await compileDocxFidelity(sourceDocxBytes[i]!, {
+      articleId: item.article!.articleId, sourceFileId: item.file.fileId, fileName: 'composition-source.docx',
+    });
+    return computeDocxLossReportDigest(compiled.lossReport);
+  }));
   const articles = imported.map((item, i) => ({
     articleId: item.article!.articleId,
     docxFileId: item.file.fileId,
     docxSha256: item.file.sha256,
     targetStoryId: stories[i]!.storyId,
+    lossReportDigest: lossDigests[i]!,
     roleStyleMappings: [...new Set(item.article!.segments.map((segment) => segment.role))].map((role) => ({
       role,
       paragraphStyleId: paragraphStyles.get(({ headline: 'Baslik_Ana', subtitle: 'Spot_Giris', pullQuote: 'Soru_Etiketi' } as Record<string, string>)[role] ?? 'Govde_Metin')!,
@@ -419,6 +431,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   const roles = [...new Set(docx.article.segments.map((segment) => segment.role))];
   const roleStyleMappings = roles.map((role) => ({ role, paragraphStyleId: styleForRole(role) }));
   for (const mapping of roleStyleMappings) assert.ok(paragraphStyles.has(mapping.paragraphStyleId), `style ${mapping.paragraphStyleId} must resolve`);
+  const compiledOverflow = await compileDocxFidelity(pair.docxBuffer, {
+    articleId: docx.article.articleId, sourceFileId: docx.file.fileId, fileName: 'composition-source.docx',
+  });
   const unsigned = {
     schemaVersion: SCHEMA_VERSION,
     projectId: project.projectId,
@@ -434,6 +449,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
       docxFileId: docx.file.fileId,
       docxSha256: docx.file.sha256,
       targetStoryId: pair.targetStoryId,
+      lossReportDigest: computeDocxLossReportDigest(compiledOverflow.lossReport),
       roleStyleMappings,
       blocks: docx.article.segments.map((segment, orderIndex) => ({
         sourceBlockId: segment.sourceBlockId,

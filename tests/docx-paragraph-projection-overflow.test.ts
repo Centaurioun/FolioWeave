@@ -4,10 +4,16 @@ import test from 'node:test';
 import JSZip from 'jszip';
 import {
   buildDocxContentLedger,
+  compileDocxFidelity,
   parseDocxBuffer,
   projectDocxLedgerParagraphs,
 } from '@folioweave/docx-core';
 import {
+  computeDocxLossReportDigest,
+  validateAndResolveCompiledArticle,
+} from '../src/server/compiled-manuscript-composition.ts';
+import {
+  DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
   digestIssueCompositionProposal,
   SCHEMA_VERSION,
   type IssueCompositionRequest,
@@ -15,7 +21,9 @@ import {
 } from '@folioweave/contracts';
 import { buildSyntheticIdmlBuffer } from '@folioweave/fixtures';
 import { extractStoryParagraphsFromXml, inspectIdmlBuffer } from '@folioweave/idml-core';
+import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 import {
+  assertCompiledBlocksMatchProjection,
   composeOverflowSafeV1,
   CompositionRefusalError,
   OVERFLOW_SAFE_V1_PROFILE_REF,
@@ -89,8 +97,14 @@ function styleForRole(role: string): string {
 async function buildOverflowRequestForArticle(
   article: StructuredArticle,
   sourceIdmlBytes: Buffer,
+  sourceDocxBytes: Buffer,
   targetStoryId = 'u201'
 ): Promise<IssueCompositionRequest> {
+  const compiled = await compileDocxFidelity(sourceDocxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
   const roles = [...new Set(article.segments.map((segment) => segment.role))];
   const unsigned = {
     schemaVersion: SCHEMA_VERSION,
@@ -108,6 +122,7 @@ async function buildOverflowRequestForArticle(
         docxFileId: article.sourceFileId,
         docxSha256: article.sourceSha256,
         targetStoryId,
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
         roleStyleMappings: roles.map((role) => ({
           role,
           paragraphStyleId: styleForRole(role),
@@ -177,7 +192,7 @@ test('paired ingest and overflow-safe-v1 succeed on Word draft with blank spacer
 
   // Paired overflow-safe-v1 composition succeeds end-to-end
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
-  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
   const result = await composeOverflowSafeV1({
     request,
     sourceIdmlBytes,
@@ -242,7 +257,7 @@ test('paired ingest and overflow-safe-v1 succeed on unstyled opening title, shor
   );
 
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
-  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
   const result = await composeOverflowSafeV1({
     request,
     sourceIdmlBytes,
@@ -305,7 +320,7 @@ test('paired ingest and overflow-safe-v1 agree across all supported paragraph ro
   assert.equal(ledger.fingerprints.representationSha256, expectedRepresentationSha256);
 
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
-  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
   const result = await composeOverflowSafeV1({
     request,
     sourceIdmlBytes,
@@ -329,7 +344,7 @@ test('composeOverflowSafeV1 still refuses tampered block count, sourceBlockId, o
     fileName: 'tamper.docx',
   });
   const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
-  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
 
   const cases: Array<{ label: string; mutate: (req: IssueCompositionRequest) => IssueCompositionRequest }> = [
     {
@@ -413,7 +428,7 @@ test('composeOverflowSafeV1 still refuses DOCX containing oMath or table with OV
     sourceFileId: 'file-docx-math',
     fileName: 'math.docx',
   });
-  const mathRequest = await buildOverflowRequestForArticle(mathArticle, sourceIdmlBytes);
+  const mathRequest = await buildOverflowRequestForArticle(mathArticle, sourceIdmlBytes, mathDocx);
   await assert.rejects(
     () =>
       composeOverflowSafeV1({
@@ -436,7 +451,7 @@ test('composeOverflowSafeV1 still refuses DOCX containing oMath or table with OV
     sourceFileId: 'file-docx-table',
     fileName: 'table.docx',
   });
-  const tableRequest = await buildOverflowRequestForArticle(tableArticle, sourceIdmlBytes);
+  const tableRequest = await buildOverflowRequestForArticle(tableArticle, sourceIdmlBytes, tableDocx);
   await assert.rejects(
     () =>
       composeOverflowSafeV1({
@@ -469,7 +484,7 @@ test('composeOverflowSafeV1 refuses altered sourceDocxBytes or mismatched reques
     sourceFileId: 'file-docx-altered',
     fileName: 'altered-bytes.docx',
   });
-  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, originalDocxBytes);
 
   await assert.rejects(
     () =>
@@ -522,8 +537,7 @@ test('composeOverflowSafeV1 refuses mismatched persisted article.segments text, 
     sourceFileId: 'file-docx-persisted-mismatch',
     fileName: 'persisted-mismatch.docx',
   });
-  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
-
+  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
   const cases: Array<{ label: string; mutateArticle: (art: StructuredArticle) => StructuredArticle }> = [
     {
       label: 'altered persisted segment text',
@@ -620,7 +634,7 @@ test('composeOverflowSafeV1 preserves distinct source identities for repeated id
     ]
   );
 
-  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes);
+  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
   const validResult = await composeOverflowSafeV1({
     request: baseRequest,
     sourceIdmlBytes,
@@ -721,7 +735,7 @@ test('composeOverflowSafeV1 fails closed with OVERFLOW_UNSUPPORTED_DOCX_CONTENT:
     )
   );
 
-  const linkedRequest = await buildOverflowRequestForArticle(linkedArticle, sourceIdmlBytes);
+  const linkedRequest = await buildOverflowRequestForArticle(linkedArticle, sourceIdmlBytes, linkedEndnoteDocx);
   await assert.rejects(
     () =>
       composeOverflowSafeV1({
@@ -752,7 +766,7 @@ test('composeOverflowSafeV1 fails closed with OVERFLOW_UNSUPPORTED_DOCX_CONTENT:
   assert.equal(unlinkedArticle.lossAccounting.endnotesDetected, 1);
   assert.equal(unlinkedArticle.lossAccounting.unlinkedEndnotesCount, 1);
 
-  const unlinkedRequest = await buildOverflowRequestForArticle(unlinkedArticle, sourceIdmlBytes);
+  const unlinkedRequest = await buildOverflowRequestForArticle(unlinkedArticle, sourceIdmlBytes, unlinkedEndnoteDocx);
   await assert.rejects(
     () =>
       composeOverflowSafeV1({
@@ -764,5 +778,268 @@ test('composeOverflowSafeV1 fails closed with OVERFLOW_UNSUPPORTED_DOCX_CONTENT:
     (error: unknown) =>
       error instanceof CompositionRefusalError &&
       error.refusalCode === 'OVERFLOW_UNSUPPORTED_DOCX_CONTENT:endnote'
+  );
+});
+
+test('composeOverflowSafeV1 fails closed on missing/stale lossReportDigest and formatting or capability refusals', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const emphasizedDocx = await buildWordDocxFromBodyXml([
+    p('Vurgulu Başlık', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">Editöryal gövde paragrafı içinde açıkça işaretlenmiş </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">kalın vurgu</w:t></w:r><w:r><w:t xml:space="preserve"> eksiksiz olarak yer alır.</w:t></w:r></w:p>',
+  ].join('\n'));
+
+  const article = await parseDocxBuffer(emphasizedDocx, {
+    articleId: 'art-overflow-digest-capability',
+    sourceFileId: 'file-docx-digest-capability',
+    fileName: 'digest-capability.docx',
+  });
+  const baseRequest = await buildOverflowRequestForArticle(article, sourceIdmlBytes, emphasizedDocx);
+
+  // 1. Missing lossReportDigest
+  const missingDigestRequest: IssueCompositionRequest = {
+    ...baseRequest,
+    articles: [{ ...baseRequest.articles[0]!, lossReportDigest: undefined }],
+  };
+  await assert.rejects(
+    () => composeOverflowSafeV1({ request: missingDigestRequest, sourceIdmlBytes, article, sourceDocxBytes: emphasizedDocx }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === `COMPOSITION_LOSS_REPORT_DIGEST_REQUIRED:${article.articleId}`,
+  );
+
+  // 2. Stale/mismatched lossReportDigest
+  const staleDigestRequest: IssueCompositionRequest = {
+    ...baseRequest,
+    articles: [{ ...baseRequest.articles[0]!, lossReportDigest: '0'.repeat(64) }],
+  };
+  await assert.rejects(
+    () => composeOverflowSafeV1({ request: staleDigestRequest, sourceIdmlBytes, article, sourceDocxBytes: emphasizedDocx }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === `COMPOSITION_LOSS_REPORT_DIGEST_MISMATCH:${article.articleId}`,
+  );
+
+  // 3. Missing emphasis character style mapping on partial inline bold run
+  await assert.rejects(
+    () => composeOverflowSafeV1({ request: baseRequest, sourceIdmlBytes, article, sourceDocxBytes: emphasizedDocx }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}:body`,
+  );
+
+  // 4. Disabled inlineRuns capability on partial inline formatting
+  const disabledInlineRunsRequest: IssueCompositionRequest = {
+    ...baseRequest,
+    capabilities: { ...DEFAULT_COMPOSITION_CAPABILITY_FLAGS, inlineRuns: false },
+  };
+  await assert.rejects(
+    () => composeOverflowSafeV1({ request: disabledInlineRunsRequest, sourceIdmlBytes, article, sourceDocxBytes: emphasizedDocx }),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === `COMPOSITION_CAPABILITY_DISABLED:inlineRuns:${article.articleId}`,
+  );
+
+  // 5. Unimplemented staged capability flag requested
+  for (const flag of ['tables', 'notes', 'media', 'hyperlinks'] as const) {
+    const unsupportedCapabilityRequest: IssueCompositionRequest = {
+      ...baseRequest,
+      capabilities: { ...DEFAULT_COMPOSITION_CAPABILITY_FLAGS, [flag]: true },
+    };
+    await assert.rejects(
+      () => composeOverflowSafeV1({ request: unsupportedCapabilityRequest, sourceIdmlBytes, article, sourceDocxBytes: emphasizedDocx }),
+      (error: unknown) =>
+        error instanceof CompositionRefusalError &&
+        error.refusalCode === `COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:${flag}`,
+    );
+  }
+});
+
+test('assertCompiledBlocksMatchProjection fails closed when compiled IR, contract, or paragraphs diverge from validated source ledger projection', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Başlık Satırı', 'Heading1'),
+    '<w:p/>',
+    p('Birinci gövde paragrafı.', 'Normal'),
+    p('İkinci gövde paragrafı.', 'Normal'),
+  ].join('\n'));
+
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-compiled-projection-parity',
+    sourceFileId: 'file-docx-compiled-projection',
+    fileName: 'compiled-projection.docx',
+  });
+  const ledger = await buildDocxContentLedger(docxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: article.sourceFileName,
+  });
+  const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
+  const compiled = await validateAndResolveCompiledArticle({
+    article,
+    sourceDocxBytes: docxBytes,
+    requested: request.articles[0]!,
+    capabilities: request.capabilities,
+  });
+
+  // Untampered compiled article matches validated projection cleanly
+  assert.doesNotThrow(() => assertCompiledBlocksMatchProjection(compiled, projection));
+
+  // Mutated compiled IR block text
+  assert.throws(
+    () =>
+      assertCompiledBlocksMatchProjection(
+        {
+          ...compiled,
+          compilation: {
+            ...compiled.compilation,
+            ir: {
+              ...compiled.compilation.ir,
+              blocks: compiled.compilation.ir.blocks.map((block, index) =>
+                index === 0 ? { ...block, text: 'Değiştirilmiş başlık' } : block,
+              ),
+            },
+          },
+        },
+        projection,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_COMPILED_PROJECTION_MISMATCH',
+  );
+
+  // Mutated compiled IR block id
+  assert.throws(
+    () =>
+      assertCompiledBlocksMatchProjection(
+        {
+          ...compiled,
+          compilation: {
+            ...compiled.compilation,
+            ir: {
+              ...compiled.compilation.ir,
+              blocks: compiled.compilation.ir.blocks.map((block, index) =>
+                index === 0 ? { ...block, id: 'docx:block:tampered' } : block,
+              ),
+            },
+          },
+        },
+        projection,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_COMPILED_PROJECTION_MISMATCH',
+  );
+
+  // Mutated contract block role
+  assert.throws(
+    () =>
+      assertCompiledBlocksMatchProjection(
+        {
+          ...compiled,
+          contract: {
+            ...compiled.contract,
+            blocks: compiled.contract.blocks.map((block, index) =>
+              index === 1 ? { ...block, role: 'caption' } : block,
+            ),
+          },
+        },
+        projection,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_COMPILED_PROJECTION_MISMATCH',
+  );
+
+  // Mutated resolved paragraph text
+  assert.throws(
+    () =>
+      assertCompiledBlocksMatchProjection(
+        {
+          ...compiled,
+          paragraphs: compiled.paragraphs.map((paragraph, index) =>
+            index === 2 ? { ...paragraph, text: 'Sessizce değiştirilmiş paragraf.' } : paragraph,
+          ),
+        },
+        projection,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_COMPILED_PROJECTION_MISMATCH',
+  );
+
+  // Truncated resolved paragraphs
+  assert.throws(
+    () =>
+      assertCompiledBlocksMatchProjection(
+        {
+          ...compiled,
+          paragraphs: compiled.paragraphs.slice(0, 2),
+        },
+        projection,
+      ),
+    (error: unknown) =>
+      error instanceof CompositionRefusalError &&
+      error.refusalCode === 'OVERFLOW_COMPILED_PROJECTION_MISMATCH',
+  );
+});
+
+test('composeOverflowSafeV1 preserves #153 Story metadata children and rejects Story metadata tampering under output QC', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  const storyPath = 'Stories/Story_u201.xml';
+  const baseStoryXml = await sourceZip.file(storyPath)!.async('string');
+  const storyWithMetadataXml = baseStoryXml.replace(
+    /<Story([^>]*)>/,
+    '<Story$1>\n    <StoryPreference OpticalMarginAlignment="false"/>\n    <InCopyExportOption IncludeGraphicProxies="true"/>',
+  );
+  assert.notEqual(storyWithMetadataXml, baseStoryXml);
+  sourceZip.file(storyPath, storyWithMetadataXml);
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Metadata Koruma Başlığı', 'Heading1'),
+    p('Öykü üst verisi korunurken paragraf metni güvenle yerleşir.', 'Normal'),
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-story-metadata-qc',
+    sourceFileId: 'file-docx-story-metadata-qc',
+    fileName: 'story-metadata-qc.docx',
+  });
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
+  const result = await composeOverflowSafeV1({
+    request,
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBytes,
+  });
+  assert.equal(result.structuralValidationReport.status, 'passed');
+
+  const outZip = await JSZip.loadAsync(result.buffer);
+  const originalStoryXml = await outZip.file(storyPath)!.async('string');
+  assert.match(originalStoryXml, /<StoryPreference\b/);
+  assert.match(originalStoryXml, /<InCopyExportOption\b/);
+
+  // Tamper with StoryPreference metadata in the composed output and verify #153 QC fails closed
+  const tamperedStoryXml = originalStoryXml.replace(/<StoryPreference\b[^>]*\/>/, '');
+  assert.notEqual(tamperedStoryXml, originalStoryXml);
+  outZip.file(storyPath, tamperedStoryXml);
+  const tamperedIdml = await outZip.generateAsync({ type: 'nodebuffer' });
+
+  const compiled = await validateAndResolveCompiledArticle({
+    article,
+    sourceDocxBytes: docxBytes,
+    requested: request.articles[0]!,
+    capabilities: request.capabilities,
+  });
+  await assert.rejects(
+    () =>
+      validateIssueCompositionOutput(
+        sourceIdmlBytes,
+        tamperedIdml,
+        [{ storyId: 'u201', paragraphs: compiled.paragraphs }],
+        { allowLayoutSpreadChanges: true },
+      ),
+    /QC_STORY_METADATA_CHANGED:u201/,
   );
 });
