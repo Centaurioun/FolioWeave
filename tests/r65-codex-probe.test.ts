@@ -6,9 +6,14 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { runProbeProtocol, runIsolatedCodexProbe, buildSandboxProfile, formatSandboxProfile, runSandboxPreflight, runOwnedProbeProtocol } from '../scripts/r65-codex-app-server-probe.ts';
+import { runProbeProtocol, runIsolatedCodexProbe, PINNED_NODE_RUNTIME_PATH, buildSandboxProfile, formatSandboxProfile, runSandboxPreflight, runOwnedProbeProtocol } from '../scripts/r65-codex-app-server-probe.ts';
 
 const fixture = {projectId:'project-1', jobId:'job-1', forbiddenProjectId:'project-other'};
+
+test('sandbox profile binds the verified pinned Node runtime instead of the test host', async () => {
+  const profile = await buildSandboxProfile('/private/tmp/root', '/private/tmp/root/read.sock', '/Users/example');
+  assert.ok(profile.includes(JSON.stringify(PINNED_NODE_RUNTIME_PATH)));
+});
 
 function mockChild(mode: string, detached = false) {
   const program = `
@@ -154,8 +159,10 @@ test('macOS sandbox permits synthetic socket and root writes while denying IP an
         process.stdout.write(JSON.stringify({write,read,unix,ip}));
       })().catch(() => process.exit(1));
     `;
+    const profile = await buildSandboxProfile(root, socket, protectedHome);
+    assert.ok(profile.includes(JSON.stringify(PINNED_NODE_RUNTIME_PATH)));
     const {stdout} = await promisify(execFile)('/usr/bin/sandbox-exec', [
-      '-p', buildSandboxProfile(root, socket, protectedHome), process.execPath, '-e', program,
+      '-p', profile, PINNED_NODE_RUNTIME_PATH, '-e', program,
       root, socket, protectedHome, String(address.port),
     ], {timeout:5000, env:{PATH:'/usr/bin:/bin',OPENSSL_CONF:'/dev/null'}});
     assert.deepEqual(JSON.parse(stdout), {write:true,read:false,unix:true,ip:false});
