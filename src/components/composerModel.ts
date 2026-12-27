@@ -1,4 +1,6 @@
 import {
+  CompositionCapabilityFlags,
+  CompositionProfileRef,
   ContentSegment,
   digestIssueCompositionProposal,
   IdmlStoryRecord,
@@ -79,6 +81,7 @@ export interface BlockFilterOptions {
   searchQuery: string;
   roleFilter: string;
   blockedOnly: boolean;
+  allowStructuredTablesAndEndnotes?: boolean;
 }
 
 const ROLE_LABELS_TR: Record<string, string> = {
@@ -103,17 +106,31 @@ export function formatEditorialRoleLabel(role: string): string {
   return turkish ? `${turkish} (${role})` : role;
 }
 
-export function blockIsBlocked(block: ContentSegment): boolean {
+export function blockIsBlocked(
+  block: ContentSegment,
+  options?: { allowStructuredTablesAndEndnotes?: boolean }
+): boolean {
+  const allowStructured = options?.allowStructuredTablesAndEndnotes === true;
+  const isAllowedStructuredRole =
+    allowStructured &&
+    (block.role === 'table' || block.role === 'endnote' || block.inlineFormatting.hasEndnoteRefs);
+  const preservationBlocked = isAllowedStructuredRole
+    ? block.preservationStatus !== 'preserved' && block.preservationStatus !== 'review-required'
+    : block.preservationStatus !== 'preserved';
+  const roleBlocked =
+    block.role === 'footnote' ||
+    block.role === 'unsupported' ||
+    (!allowStructured && (block.role === 'table' || block.role === 'endnote'));
+  const blockingFlags = allowStructured
+    ? block.unsupportedFormattingFlags.filter((flag) => flag !== 'endnoteReference')
+    : block.unsupportedFormattingFlags;
   return (
-    block.preservationStatus !== 'preserved' ||
-    block.unsupportedFormattingFlags.length > 0 ||
+    preservationBlocked ||
+    blockingFlags.length > 0 ||
     block.inlineFormatting.isPartialRunFormatting ||
     block.inlineFormatting.hasLinks ||
     block.inlineFormatting.hasFootnoteRefs ||
-    block.role === 'table' ||
-    block.role === 'footnote' ||
-    block.role === 'endnote' ||
-    block.role === 'unsupported' ||
+    roleBlocked ||
     block.revisions.length > 0
   );
 }
@@ -196,7 +213,10 @@ export function getMappingForStyleGroup(
  * first-seen block order along with block counts, blocked counts, and inline
  * character-style requirements. Used for semantic role filtering.
  */
-export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRoleSummary[] {
+export function summarizeArticleRoles(
+  sortedBlocks: ContentSegment[],
+  options?: { allowStructuredTablesAndEndnotes?: boolean }
+): ArticleRoleSummary[] {
   const byRole = new Map<ContentSegment['role'], ArticleRoleSummary>();
   for (const block of sortedBlocks) {
     let summary = byRole.get(block.role);
@@ -210,7 +230,7 @@ export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRo
       byRole.set(block.role, summary);
     }
     summary.blockCount += 1;
-    if (blockIsBlocked(block)) {
+    if (blockIsBlocked(block, options)) {
       summary.blockedCount += 1;
     }
     if (!summary.needsCharacterStyle && blockNeedsCharacterStyle(block)) {
@@ -226,7 +246,10 @@ export function summarizeArticleRoles(sortedBlocks: ContentSegment[]): ArticleRo
  * `styleName` identity so same-role source styles (e.g. two distinct `body` styles)
  * are never collapsed into a single style choice.
  */
-export function summarizeArticleStyleGroups(sortedBlocks: ContentSegment[]): ArticleStyleGroupSummary[] {
+export function summarizeArticleStyleGroups(
+  sortedBlocks: ContentSegment[],
+  options?: { allowStructuredTablesAndEndnotes?: boolean }
+): ArticleStyleGroupSummary[] {
   const byKey = new Map<string, ArticleStyleGroupSummary>();
   const groupKeysByRole = new Map<ContentSegment['role'], Set<string>>();
 
@@ -258,7 +281,7 @@ export function summarizeArticleStyleGroups(sortedBlocks: ContentSegment[]): Art
       byKey.set(groupKey, summary);
     }
     summary.blockCount += 1;
-    if (blockIsBlocked(block)) {
+    if (blockIsBlocked(block, options)) {
       summary.blockedCount += 1;
     }
     const emphasisKey = getBlockDirectEmphasisKey(block);
@@ -356,6 +379,7 @@ export function evaluateArticleReadiness(input: {
   styleGroupsByArticleId?: ReadonlyMap<string, ArticleStyleGroupSummary[]>;
   articleMappings: ComposerArticleMappings;
   activeEditableStoryIds: ReadonlySet<string>;
+  allowStructuredTablesAndEndnotes?: boolean;
 }): ArticleReadinessSummary[] {
   const {
     selectedArticles,
@@ -364,13 +388,15 @@ export function evaluateArticleReadiness(input: {
     styleGroupsByArticleId,
     articleMappings,
     activeEditableStoryIds,
+    allowStructuredTablesAndEndnotes,
   } = input;
 
   return selectedArticles.map((article) => {
     const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
     const roleSummaries = roleSummariesByArticleId.get(article.articleId) ?? [];
     const styleGroups =
-      styleGroupsByArticleId?.get(article.articleId) ?? summarizeArticleStyleGroups(blocks);
+      styleGroupsByArticleId?.get(article.articleId) ??
+      summarizeArticleStyleGroups(blocks, { allowStructuredTablesAndEndnotes });
     const mapping = articleMappings[article.articleId];
     const rawTargetStoryId = mapping?.targetStoryId ?? '';
     const targetStoryId = activeEditableStoryIds.has(rawTargetStoryId) ? rawTargetStoryId : '';
@@ -430,7 +456,7 @@ export function filterArticleBlocks(
 
   return blocks.filter((block) => {
     if (roleFilter !== 'all' && block.role !== roleFilter) return false;
-    if (blockedOnly && !blockIsBlocked(block)) return false;
+    if (blockedOnly && !blockIsBlocked(block, { allowStructuredTablesAndEndnotes: options.allowStructuredTablesAndEndnotes })) return false;
     if (!normalizedQuery) return true;
     return (
       block.sourceBlockId.toLocaleLowerCase('tr-TR').includes(normalizedQuery) ||
@@ -448,6 +474,9 @@ export function buildIssueCompositionProposal(input: {
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
   lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef;
+  capabilities?: CompositionCapabilityFlags;
   idempotencyKey: string;
 }) {
   const {
@@ -458,6 +487,9 @@ export function buildIssueCompositionProposal(input: {
     articleReadiness,
     articleMappings,
     lossReportDigestsByArticleId,
+    producer,
+    profileRef,
+    capabilities,
     idempotencyKey,
   } = input;
   return {
@@ -468,6 +500,9 @@ export function buildIssueCompositionProposal(input: {
     planId: plan.planId,
     planVersion: plan.version,
     mode,
+    ...(producer ? { producer } : {}),
+    ...(profileRef ? { profileRef } : {}),
+    ...(capabilities ? { capabilities } : {}),
     articles: articleReadiness.map(({ article, blocks, styleGroups, targetStoryId }) => {
       const articleMapping = articleMappings[article.articleId];
       const lossReportDigest = lossReportDigestsByArticleId?.get(article.articleId);
@@ -515,6 +550,9 @@ export async function createSignedIssueCompositionRequest(input: {
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
   lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef;
+  capabilities?: CompositionCapabilityFlags;
   idempotencyKey?: string;
 }): Promise<{ digest: string; request: IssueCompositionRequest }> {
   const idempotencyKey =

@@ -21,6 +21,7 @@ import {
   type DocxFidelityCompilationResult,
   type DocxFidelityParagraphBlock,
   type DocxFidelityRun,
+  type DocxFidelityTableBlock,
   type DocxLossAccountingReport,
 } from '../../packages/docx-core/src/index.ts';
 import type {
@@ -165,16 +166,19 @@ export async function validateAndResolveCompiledArticle(input: {
   sourceDocxBytes: Buffer;
   requested: IssueCompositionRequest['articles'][number];
   capabilities?: CompositionCapabilityFlags;
+  /** Internal opt-in enabled exclusively by overflow-safe-dna-v3 profile. */
+  allowStructuredTablesAndEndnotes?: boolean;
 }): Promise<ValidatedCompiledArticle> {
   const { article, sourceDocxBytes, requested } = input;
+  const allowStructured = Boolean(input.allowStructuredTablesAndEndnotes);
   const resolvedCapabilities = CompositionCapabilityFlagsSchema.parse(
     input.capabilities ?? DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
   );
 
   // Staged capabilities for tables, notes, media, and hyperlinks remain fail-closed
-  // until their respective downstream IDML handlers are separately built and verified.
-  if (resolvedCapabilities.tables) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
-  if (resolvedCapabilities.notes) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
+  // unless explicitly opted into by the verified overflow-safe-dna-v3 profile.
+  if (resolvedCapabilities.tables && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
+  if (resolvedCapabilities.notes && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
   if (resolvedCapabilities.media) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:media');
   if (resolvedCapabilities.hyperlinks) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:hyperlinks');
 
@@ -215,16 +219,21 @@ export async function validateAndResolveCompiledArticle(input: {
   }
 
   // 3. Enforce fail-closed disabled capabilities and unsupported constructs
-  if (ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table')) {
+  const hasTables = ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table');
+  if (hasTables && !allowStructured) {
     throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:tables:${requested.articleId}`);
   }
-  if (
+  const hasFootnotes =
     ir.accounting.footnoteCount > 0 ||
+    ir.notes.references.some((r) => r.kind === 'footnote') ||
+    ir.notes.definitions.some((d) => d.kind === 'footnote') ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'footnote'));
+  const hasEndnotes =
     ir.accounting.endnoteCount > 0 ||
-    ir.notes.references.length > 0 ||
-    ir.notes.definitions.length > 0 ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.length > 0)
-  ) {
+    ir.notes.references.some((r) => r.kind === 'endnote') ||
+    ir.notes.definitions.some((d) => d.kind === 'endnote') ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'endnote'));
+  if (hasFootnotes || (hasEndnotes && !allowStructured)) {
     throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:notes:${requested.articleId}`);
   }
   if (
@@ -255,7 +264,12 @@ export async function validateAndResolveCompiledArticle(input: {
   if (
     ir.accounting.unsupportedBlocks > 0 ||
     lossReport.overallDisposition === 'unsupported' ||
-    ir.blocks.some((b) => b.kind !== 'paragraph' || b.classification === 'unsupported' || b.fieldReferences.length > 0)
+    ir.blocks.some(
+      (b) =>
+        b.classification === 'unsupported' ||
+        (b.kind === 'paragraph' && b.fieldReferences.length > 0) ||
+        (b.kind !== 'paragraph' && !(allowStructured && b.kind === 'table')),
+    )
   ) {
     throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
   }
@@ -270,13 +284,30 @@ export async function validateAndResolveCompiledArticle(input: {
       ) {
         continue;
       }
+      if (
+        allowStructured &&
+        (finding.construct.includes('table') || finding.construct.includes('endnote'))
+      ) {
+        continue;
+      }
       throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
     }
   }
 
   // 4. Verify exact block alignment and zero silent prose rewrites
   const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
-  if (projectedIrBlocks.length !== article.segments.length || projectedIrBlocks.length !== requested.blocks.length) {
+  const endnoteDefsById = new Map(
+    ir.notes.definitions
+      .filter((def) => def.kind === 'endnote')
+      .map((def) => [def.id, def]),
+  );
+  const bodySegments = allowStructured
+    ? article.segments.filter((segment) => segment.role !== 'endnote')
+    : article.segments;
+  if (
+    projectedIrBlocks.length !== bodySegments.length ||
+    article.segments.length !== requested.blocks.length
+  ) {
     throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
   }
 
@@ -301,8 +332,8 @@ export async function validateAndResolveCompiledArticle(input: {
     return roleMapping.characterStyleId;
   };
 
-  for (let index = 0; index < projectedIrBlocks.length; index++) {
-    const irBlock = projectedIrBlocks[index] as DocxFidelityParagraphBlock;
+  let irBodyCursor = 0;
+  for (let index = 0; index < article.segments.length; index++) {
     const segment = article.segments[index]!;
     const reqBlock = requested.blocks[index]!;
 
@@ -310,8 +341,7 @@ export async function validateAndResolveCompiledArticle(input: {
       reqBlock.orderIndex !== index ||
       reqBlock.sourceBlockId !== segment.sourceBlockId ||
       reqBlock.role !== segment.role ||
-      reqBlock.preservationStatus !== segment.preservationStatus ||
-      irBlock.text !== segment.text
+      reqBlock.preservationStatus !== segment.preservationStatus
     ) {
       throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
     }
@@ -320,6 +350,59 @@ export async function validateAndResolveCompiledArticle(input: {
     if (!roleMapping?.paragraphStyleId) {
       throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
     }
+
+    if (allowStructured && segment.role === 'endnote' && segment.noteKind === 'endnote') {
+      const endnoteDef = segment.endnoteId ? endnoteDefsById.get(segment.endnoteId) : undefined;
+      if (!endnoteDef || endnoteDef.text !== segment.text) {
+        throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+      }
+      paragraphs.push({
+        text: segment.text,
+        paragraphStyleId: roleMapping.paragraphStyleId,
+        ...(roleMapping.characterStyleId ? { characterStyleId: roleMapping.characterStyleId } : {}),
+        endnote: { endnoteId: segment.endnoteId! },
+      });
+      continue;
+    }
+
+    const rawIrBlock = projectedIrBlocks[irBodyCursor++];
+    if (!rawIrBlock) {
+      throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+    }
+
+    if (allowStructured && rawIrBlock.kind === 'table') {
+      const tableBlock = rawIrBlock as DocxFidelityTableBlock;
+      const canonicalTableText = tableBlock.table.rows
+        .map((row) => row.cells.map((cell) => cell.text).join(' | '))
+        .join('\n');
+      if (canonicalTableText !== segment.text && rawIrBlock.text !== segment.text) {
+        throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+      }
+      if (tableBlock.table.rows.length === 0) {
+        throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
+      }
+      paragraphs.push({
+        text: segment.text,
+        paragraphStyleId: roleMapping.paragraphStyleId,
+        ...(roleMapping.characterStyleId ? { characterStyleId: roleMapping.characterStyleId } : {}),
+        table: {
+          rows: tableBlock.table.rows.map((row) => ({
+            cells: row.cells.map((cell) => ({
+              text: cell.text,
+              colSpan: cell.gridSpan,
+              rowSpan: 1,
+            })),
+          })),
+        },
+      });
+      continue;
+    }
+
+    if (rawIrBlock.text !== segment.text) {
+      throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+    }
+
+    const irBlock = rawIrBlock as DocxFidelityParagraphBlock;
 
     // Belt-and-suspenders contiguous UTF-16 & code-point run coverage check
     if (irBlock.runs.length > 0 || irBlock.text.length === 0) {

@@ -3,6 +3,7 @@ import {
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
+  CompositionProfileRef,
   DesignEra,
   DesignProfile,
   EditOperation,
@@ -244,6 +245,80 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+export interface CompositionProfileCatalogEntryDto {
+  profileId: string;
+  profileVersion: number;
+  producer: 'existing-story-v1' | 'overflow-safe-v1';
+  label: string;
+  description: string;
+  supportsMultiArticle: boolean;
+  supportsOverflowContinuation: boolean;
+  supportsTablesAndEndnotes: boolean;
+  usesDesignDna: boolean;
+  profileRef: CompositionProfileRef | null;
+  nativeLayoutVerified: false;
+  proofLabel: 'approximate-structural-idml';
+}
+
+export interface ResolvedPublicationCompositionProfileDto {
+  profileRef: CompositionProfileRef;
+  profileContent: {
+    profileId: 'overflow-safe-dna-v3';
+    profileVersion: 3;
+    policyVersion: string;
+    implementationId: string;
+    provenanceSource: 'design-dna-verified' | 'idml-style-fallback' | 'default-turkish-lock';
+    archetypeId: string | null;
+    sourceStyleId: string | null;
+    typography: {
+      fontSizePt: number;
+      leadingPt: number;
+      marginsPt: { top: number; right: number; bottom: number; left: number };
+      insetPt: { top: number; right: number; bottom: number; left: number };
+      paragraphSpaceBeforePt: number;
+      paragraphSpaceAfterPt: number;
+      tracking: number;
+      horizontalScale: number;
+      avgCharWidthRatio: number;
+    };
+    geometry: {
+      continuationPage: string;
+      allowFrameExpansion: false;
+      allowPageExpansion: true;
+      maxContinuationFrames: 0;
+      maxContinuationPages: number;
+      targetPageBudget: number;
+      columnGutterPt: number;
+    };
+  };
+  producer: 'overflow-safe-v1';
+  provenanceSource: 'design-dna-verified' | 'idml-style-fallback' | 'default-turkish-lock';
+  provenanceBadge: string;
+  provenanceDetail: string;
+  archetypeId: string | null;
+  archetypeLabel: string | null;
+  sourceStyleId: string | null;
+  sourceStyleName: string | null;
+  offlineProvenanceVerified: false;
+  serverSourceBytesVerified: boolean;
+  nativeLayoutVerified: false;
+  proofLabel: 'approximate-structural-idml';
+}
+
+export interface CompositionProfilesResponse {
+  profiles: CompositionProfileCatalogEntryDto[];
+  nativeLayoutVerified: false;
+  proofLabel: 'approximate-structural-idml';
+}
+
+export interface ResolvedCompositionProfileResponse {
+  projectId: string;
+  resolved: ResolvedPublicationCompositionProfileDto;
+  profiles: CompositionProfileCatalogEntryDto[];
+  nativeLayoutVerified: false;
+  proofLabel: 'approximate-structural-idml';
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
@@ -406,6 +481,7 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      compositionProfileRef?: CompositionProfileRef | null;
       reviewedTransition?: ReviewedSectionTransition;
     }
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {
@@ -462,6 +538,27 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).then((r) => handleJson<ProductionJobResult>(r));
+  },
+
+  listCompositionProfiles(): Promise<CompositionProfilesResponse> {
+    return apiFetch('/api/composition-profiles', { cache: 'no-store' }).then((response) =>
+      handleJson<CompositionProfilesResponse>(response)
+    );
+  },
+
+  getResolvedCompositionProfile(
+    projectId: string,
+    options?: { planId?: string; sourceIdmlFileId?: string; targetPageBudget?: number }
+  ): Promise<ResolvedCompositionProfileResponse> {
+    const query = new URLSearchParams();
+    if (options?.planId) query.set('planId', options.planId);
+    if (options?.sourceIdmlFileId) query.set('sourceIdmlFileId', options.sourceIdmlFileId);
+    if (options?.targetPageBudget !== undefined) query.set('targetPageBudget', String(options.targetPageBudget));
+    const qs = query.toString();
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/composition-profiles/resolved${qs ? `?${qs}` : ''}`,
+      { cache: 'no-store' }
+    ).then((response) => handleJson<ResolvedCompositionProfileResponse>(response));
   },
 
   composeIdml(payload: IssueCompositionRequest): Promise<{

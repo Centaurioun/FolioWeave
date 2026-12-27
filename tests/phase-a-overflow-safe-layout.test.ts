@@ -1047,10 +1047,10 @@ test('C10: fail-closed diagnostics for locked frame, disallowed expansion, budge
           storyId: 'u201',
           blocks: [
             {
-              sourceBlockId: 'b-table',
+              sourceBlockId: 'b-unsupported',
               orderIndex: 0,
-              role: 'table',
-              text: 'Sütun 1 | Sütun 2',
+              role: 'unsupported',
+              text: 'Desteklenmeyen blok',
               styleName: null,
               headingLevel: null,
             },

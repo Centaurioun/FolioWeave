@@ -41,6 +41,7 @@ export const EditorialFlowBlockRoleSchema = z.enum([
   'pullQuote',
   'caption',
   'footnote',
+  'endnote',
   'table',
   'unsupported',
 ]);
@@ -56,6 +57,19 @@ export const EditorialFlowBlockSchema = z.object({
   headingLevel: z.number().int().min(1).nullable(),
   keepWithNext: z.boolean().optional(),
   pageBreakBefore: z.boolean().optional(),
+  tableMetrics: z
+    .object({
+      rowCount: z.number().int().min(1),
+      columnCount: z.number().int().min(1),
+      cellTexts: z.array(z.array(z.string())).optional(),
+    })
+    .optional(),
+  endnoteMetrics: z
+    .object({
+      endnoteId: z.string().min(1).optional(),
+      referencedCount: z.number().int().min(0).optional(),
+    })
+    .optional(),
 });
 
 export type EditorialFlowBlock = z.infer<typeof EditorialFlowBlockSchema>;
@@ -297,6 +311,8 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
+  /** Optional prefix for generated continuation IDs (default `'cont'`). */
+  readonly generatedIdPrefix?: string;
 }
 
 export const DEFAULT_TURKISH_TYPOGRAPHY_LOCK: TypographyLockSpec = Object.freeze({
@@ -328,7 +344,7 @@ const KEEP_WITH_NEXT_DEFAULT_ROLES = new Set<EditorialFlowBlockRole>([
   'byline',
 ]);
 
-const UNSUPPORTED_ROLES = new Set<EditorialFlowBlockRole>(['table', 'unsupported']);
+const UNSUPPORTED_ROLES = new Set<EditorialFlowBlockRole>(['unsupported']);
 
 const COMBINING_MARK_RE = /^\p{M}$/u;
 
@@ -793,6 +809,54 @@ function paragraphSpacingLines(typography: TypographyLockSpec): number {
   const totalSpacingPt = typography.paragraphSpaceBeforePt + typography.paragraphSpaceAfterPt;
   if (totalSpacingPt <= 0) return 0;
   return Math.ceil(totalSpacingPt / typography.leadingPt);
+}
+
+/**
+ * Compute deterministic bounded line budgets for editorial blocks including
+ * compiled DOCX tables and endnotes while preserving exact wrapped characters.
+ */
+export function estimateStructuredBlockLines(
+  block: EditorialFlowBlock,
+  charsPerLine: number,
+  typography: TypographyLockSpec
+): { lines: WrappedLine[]; totalLines: number } {
+  const lines = wrapTextPreservingExactCharacters(block.text, charsPerLine);
+  const spacingLines = paragraphSpacingLines(typography);
+
+  if (block.role === 'table') {
+    const metrics = block.tableMetrics;
+    if (metrics) {
+      const colCount = Math.max(1, metrics.columnCount);
+      const charsPerCellLine = Math.max(4, Math.floor((charsPerLine - (colCount - 1) * 2) / colCount));
+      let rowLines = 0;
+      if (metrics.cellTexts && metrics.cellTexts.length > 0) {
+        for (const row of metrics.cellTexts) {
+          let maxCellLines = 1;
+          for (const cellText of row) {
+            const cellWrapped = wrapTextPreservingExactCharacters(cellText, charsPerCellLine);
+            if (cellWrapped.length > maxCellLines) {
+              maxCellLines = cellWrapped.length;
+            }
+          }
+          // Account for cell text lines plus bounded row padding/rule height (1 line)
+          rowLines += maxCellLines + 1;
+        }
+      } else {
+        rowLines = metrics.rowCount * 2;
+      }
+      // Top/bottom table border budget (+1 line) plus paragraph spacing
+      return { lines, totalLines: Math.max(lines.length, rowLines) + 1 + spacingLines };
+    }
+    const inferredRows = Math.max(1, block.text.split(/\r\n?|\n/).length);
+    return { lines, totalLines: lines.length + inferredRows + 1 + spacingLines };
+  }
+
+  if (block.role === 'endnote') {
+    // Endnote block adds 1 line for endnote divider/index spacing on top of wrapped text
+    return { lines, totalLines: lines.length + 1 + spacingLines };
+  }
+
+  return { lines, totalLines: lines.length + spacingLines };
 }
 
 function isKeepWithNext(block: EditorialFlowBlock): boolean {
@@ -1686,7 +1750,8 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     }
 
     generatedFrameCounter += 1;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const idPrefix = input.generatedIdPrefix ?? 'cont';
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
     const newGeom: LayoutFrameGeometry = {
       frameId,
       pageIndex,
@@ -1771,9 +1836,10 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     generatedFrameCounter += 1;
     const pageIndex = candidatePageIndex;
     totalPagesAvailable += 1;
-    const pageId = `cont-page-${generatedPageCounter}`;
-    const spreadId = `cont-spread-${generatedPageCounter}`;
-    const frameId = `cont-frame-${generatedFrameCounter}`;
+    const idPrefix = input.generatedIdPrefix ?? 'cont';
+    const pageId = `${idPrefix}-page-${generatedPageCounter}`;
+    const spreadId = `${idPrefix}-spread-${generatedPageCounter}`;
+    const frameId = `${idPrefix}-frame-${generatedFrameCounter}`;
 
     const newGeom: LayoutFrameGeometry = {
       frameId,
@@ -1952,8 +2018,7 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
     block: EditorialFlowBlock,
     charsPerLine: number
   ): { lines: WrappedLine[]; totalLines: number } => {
-    const lines = wrapTextPreservingExactCharacters(block.text, charsPerLine);
-    return { lines, totalLines: lines.length + spacingLines };
+    return estimateStructuredBlockLines(block, charsPerLine, snapshot);
   };
 
   /**

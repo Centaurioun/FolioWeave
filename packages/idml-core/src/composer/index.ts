@@ -17,12 +17,37 @@ export interface ComposeIdmlCharacterRun {
   characterStyleId?: string;
 }
 
+export interface ComposeIdmlTableCell {
+  text: string;
+  colSpan?: number;
+  rowSpan?: number;
+}
+
+export interface ComposeIdmlTableRow {
+  cells: ComposeIdmlTableCell[];
+}
+
+export interface ComposeIdmlTable {
+  rows: ComposeIdmlTableRow[];
+  tableStyleId?: string;
+  cellStyleId?: string;
+}
+
+export interface ComposeIdmlEndnote {
+  endnoteId: string;
+  markerText?: string;
+}
+
 export interface ComposeIdmlParagraph {
   text: string;
   paragraphStyleId: string;
   characterStyleId?: string;
   /** Optional ordered, plain-text character-style runs; inline objects remain unsupported. */
   characterRuns?: ComposeIdmlCharacterRun[];
+  /** Optional compiled DOCX table structure emitted as valid IDML <Table> XML. */
+  table?: ComposeIdmlTable;
+  /** Optional compiled DOCX endnote metadata emitted as valid IDML Story XML. */
+  endnote?: ComposeIdmlEndnote;
 }
 
 export interface ComposeIdmlStoryRequest {
@@ -422,9 +447,20 @@ function normalizeParagraphs(request: Pick<ComposeIdmlStoryRequest, 'text' | 'pa
       paragraphStyleId: item.paragraphStyleId,
       characterStyleId: item.characterStyleId ?? request.characterStyleId,
       ...(characterRuns ? { characterRuns } : {}),
+      ...(item.table ? { table: item.table } : {}),
+      ...(item.endnote ? { endnote: item.endnote } : {}),
     };
   });
-  if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) throw new Error('Text contains XML-invalid control characters.');
+  const invalidControlChar = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+  if (
+    paragraphs.some(
+      ({ text, table }) =>
+        invalidControlChar.test(text) ||
+        Boolean(table?.rows.some((row) => row.cells.some((cell) => invalidControlChar.test(cell.text))))
+    )
+  ) {
+    throw new Error('Text contains XML-invalid control characters.');
+  }
   return paragraphs;
 }
 
@@ -520,6 +556,95 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
   }
 
   const replacementNodes: OrderedXmlNode[] = paragraphs.map((paragraph, index) => {
+    const pStyleAttr = normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId);
+    if (paragraph.table && paragraph.table.rows.length > 0) {
+      const table = paragraph.table;
+      const bodyRowCount = table.rows.length;
+      const columnCount = Math.max(
+        1,
+        ...table.rows.map((row) =>
+          row.cells.reduce((sum, cell) => sum + Math.max(1, cell.colSpan ?? 1), 0)
+        )
+      );
+      const tableSelf = `fw_tbl_${index}`;
+      const tableChildren: OrderedXmlNode[] = [];
+      for (let r = 0; r < bodyRowCount; r++) {
+        tableChildren.push({
+          Row: [],
+          ':@': { '@_Self': `${tableSelf}_r${r}`, '@_Name': String(r) },
+        });
+      }
+      for (let c = 0; c < columnCount; c++) {
+        tableChildren.push({
+          Column: [],
+          ':@': { '@_Self': `${tableSelf}_c${c}`, '@_Name': String(c) },
+        });
+      }
+      for (let r = 0; r < bodyRowCount; r++) {
+        const row = table.rows[r]!;
+        let colIdx = 0;
+        for (const cell of row.cells) {
+          const colSpan = Math.max(1, cell.colSpan ?? 1);
+          const rowSpan = Math.max(1, cell.rowSpan ?? 1);
+          const cellAttrs: Record<string, string> = {
+            '@_Self': `${tableSelf}_c${colIdx}_r${r}`,
+            '@_Name': `${colIdx}:${r}`,
+            '@_RowSpan': String(rowSpan),
+            '@_ColumnSpan': String(colSpan),
+          };
+          if (table.cellStyleId) {
+            cellAttrs['@_AppliedCellStyle'] = normalizeStyleIdForXmlAttribute(table.cellStyleId);
+          }
+          const cellCharAttrs: Record<string, string> = {};
+          if (paragraph.characterStyleId) {
+            cellCharAttrs['@_AppliedCharacterStyle'] = normalizeStyleIdForXmlAttribute(paragraph.characterStyleId);
+          }
+          tableChildren.push({
+            Cell: [
+              {
+                ParagraphStyleRange: [
+                  {
+                    CharacterStyleRange: [{ Content: [{ '#text': escapeXml(toIdmlText(cell.text)) }] }],
+                    ...(Object.keys(cellCharAttrs).length > 0 ? { ':@': cellCharAttrs } : {}),
+                  },
+                ],
+                ':@': { '@_AppliedParagraphStyle': pStyleAttr },
+              },
+            ],
+            ':@': cellAttrs,
+          });
+          colIdx += colSpan;
+        }
+      }
+      const tableAttrs: Record<string, string> = {
+        '@_Self': tableSelf,
+        '@_HeaderRowCount': '0',
+        '@_FooterRowCount': '0',
+        '@_BodyRowCount': String(bodyRowCount),
+        '@_ColumnCount': String(columnCount),
+      };
+      if (table.tableStyleId) {
+        tableAttrs['@_AppliedTableStyle'] = normalizeStyleIdForXmlAttribute(table.tableStyleId);
+      }
+      const charChildren: OrderedXmlNode[] = [{ Table: tableChildren, ':@': tableAttrs }];
+      if (index < paragraphs.length - 1) {
+        charChildren.push({ Br: [] });
+      }
+      const charAttrs: Record<string, string> = {};
+      if (paragraph.characterStyleId) {
+        charAttrs['@_AppliedCharacterStyle'] = normalizeStyleIdForXmlAttribute(paragraph.characterStyleId);
+      }
+      return {
+        ParagraphStyleRange: [
+          {
+            CharacterStyleRange: charChildren,
+            ...(Object.keys(charAttrs).length > 0 ? { ':@': charAttrs } : {}),
+          },
+        ],
+        ':@': { '@_AppliedParagraphStyle': pStyleAttr },
+      };
+    }
+
     const runs = paragraph.characterRuns?.length
       ? paragraph.characterRuns
       : [{ text: paragraph.text, characterStyleId: paragraph.characterStyleId }];
@@ -540,7 +665,7 @@ export function rewriteStoryXml(sourceXml: string, paragraphs: ComposeIdmlParagr
     return {
       ParagraphStyleRange: charNodes,
       ':@': {
-        '@_AppliedParagraphStyle': normalizeStyleIdForXmlAttribute(paragraph.paragraphStyleId),
+        '@_AppliedParagraphStyle': pStyleAttr,
       },
     };
   });
