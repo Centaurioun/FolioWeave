@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
-import { verifyProjectStore } from '../src/server/backup-verifier.ts';
+import { verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
 async function tempRoot(prefix: string) {
@@ -1056,7 +1056,19 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for issue
     await assert.rejects(verifyProjectStore(dir), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
   }
 
-  // 7. Invalid Design DNA schema
+  // 7. Invalid Design DNA libraryId project mismatch (validatePersistedProjectDesignDnaState)
+  {
+    const dir = await cloneStoreAndMutateDb('corrupt-dna-lib', (db) => {
+      const row = db.prepare('SELECT project_id, state_json FROM design_dna_states LIMIT 1').get() as { project_id: string; state_json: string };
+      const parsed = JSON.parse(row.state_json) as { library: { libraryId: string } };
+      parsed.library.libraryId = 'lib-wrong-project';
+      db.prepare('UPDATE design_dna_states SET state_json = ? WHERE project_id = ?').run(JSON.stringify(parsed), row.project_id);
+    });
+    await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized(), /PERSISTED_DESIGN_DNA_PROJECT_MISMATCH/i);
+    await assert.rejects(verifyProjectStore(dir), /PERSISTED_DESIGN_DNA_PROJECT_MISMATCH/i);
+  }
+
+  // 8. Invalid Design DNA schema
   {
     const dir = await cloneStoreAndMutateDb('invalid-dna-schema', (db) => {
       const row = db.prepare('SELECT project_id, state_json FROM design_dna_states LIMIT 1').get() as { project_id: string; state_json: string };
@@ -1067,4 +1079,33 @@ test('verifyProjectStore enforces strict parity with ProjectRepository for issue
     await assert.rejects(new ProjectRepository(dir, undefined, { accessMode: 'read-only' }).ensureInitialized());
     await assert.rejects(verifyProjectStore(dir));
   }
+});
+
+test('bounded read-only ProjectRepository dry-run runs after streaming verification and never fires when a source blob is corrupt', async (t) => {
+  const root = await tempRoot('folioweave-dry-run-order-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Dry Run Order', publicationTitle: 'Order Journal' });
+  const uploaded = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const artifactId = repository.getFileArtifactId(uploaded.file.fileId);
+  assert.ok(artifactId);
+  await releaseLeasedTestProjectRepository(repository);
+
+  const corruptDryRunEvents: RepositoryDryRunResult[] = [];
+  await writeFile(
+    path.join(sourceRoot, 'artifacts-v1', 'objects', 'source', `${artifactId}.blob`),
+    Buffer.alloc(uploaded.file.sizeBytes, 0x22),
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyProjectStore(sourceRoot, {
+      dryRunRepositoryLoad: true,
+      onRepositoryDryRun: (result) => corruptDryRunEvents.push(result),
+    }),
+    /Persisted source integrity check failed/i,
+  );
+  assert.equal(corruptDryRunEvents.length, 0);
 });
