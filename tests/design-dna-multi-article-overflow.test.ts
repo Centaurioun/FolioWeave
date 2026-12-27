@@ -12,6 +12,7 @@ import {
 import {
   digestIssueCompositionProposal,
   SCHEMA_VERSION,
+  type IssuePlanArticleItem,
   type IdmlStyleRecord,
   type IssueCompositionRequest,
   type ProvenanceRichLayoutArchetype,
@@ -567,7 +568,9 @@ test('T4 & T5: HTTP profile discovery, Design DNA resolution, and multi-article 
       }),
     });
     assert.equal(planRes.status, 201, `Expected 201, got ${planRes.status}: ${await planRes.clone().text()}`);
-    const { plan } = (await planRes.json()) as { plan: { planId: string; version: number } };
+    const { plan } = (await planRes.json()) as {
+      plan: { planId: string; version: number; articles: IssuePlanArticleItem[] };
+    };
 
     // 9) Compute loss report digests for both articles
     const comp1 = await compileDocxFidelity(article1Docx, {
@@ -734,6 +737,30 @@ test('T4 & T5: HTTP profile discovery, Design DNA resolution, and multi-article 
     const extracted2 = extractStoryParagraphsFromXml(story2XmlOut);
     assert.equal(extracted2.length, article2.segments.length);
     assert.ok(extracted2[0]!.text.includes('İkinci Makale: Çoklu Makale Tek Geçişli Dizgi'));
+
+    const lockedPlanUpdateRes = await fetch(`${baseUrl}/api/issue-plans/${plan.planId}`, {
+      method: 'PATCH',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedVersion: plan.version,
+        articles: plan.articles.map((article, index) => index === 0 ? { ...article, locked: true } : article),
+      }),
+    });
+    assert.equal(lockedPlanUpdateRes.status, 200, await lockedPlanUpdateRes.clone().text());
+    const { plan: lockedPlan } = (await lockedPlanUpdateRes.json()) as { plan: { planId: string; version: number } };
+    const lockedProposal = {
+      ...proposal,
+      planVersion: lockedPlan.version,
+      idempotencyKey: 'multi-article-dna-v3-locked-refusal',
+    };
+    const lockedDigest = await digestIssueCompositionProposal(lockedProposal);
+    const lockedComposeRes = await fetch(`${baseUrl}/api/issue-plans/${lockedPlan.planId}/compose-idml`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...lockedProposal, proposalDigest: lockedDigest }),
+    });
+    assert.equal(lockedComposeRes.status, 422);
+    assert.match(await lockedComposeRes.text(), /OVERFLOW_PROFILE_LOCKED_ARTICLE_UNSUPPORTED/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await releaseLeasedTestProjectRepository(repository);
