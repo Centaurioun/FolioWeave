@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import JSZip from 'jszip';
 import {
+  type CompiledManuscriptCompositionContract,
   ContentSegment,
   digestIssueCompositionProposal,
   IdmlStoryRecord,
@@ -14,20 +16,29 @@ import {
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../packages/contracts/src/index.ts';
+import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import {
+  blockIsBlocked,
+  buildProposalInputsKey,
   COMPOSER_BLOCKS_PER_PAGE,
   computeOtherArticleStoryIds,
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
+  extractArticleEmphasisRequirements,
   filterArticleBlocks,
   getActiveEditableStories,
   getStyleGroupKey,
   resolveBlockStyleMapping,
+  sanitizeEmphasisStyleMappings,
   seedArticleMappings,
   summarizeArticleRoles,
   summarizeArticleStyleGroups,
 } from '../src/components/composerModel.ts';
 import { EditableIssueComposerPanel } from '../src/components/EditableIssueComposerPanel.tsx';
+import {
+  compileArticleForComposition,
+  validateAndResolveCompiledArticle,
+} from '../src/server/compiled-manuscript-composition.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -1005,4 +1016,523 @@ test('R66: same-role same-source-style blocks differing in direct whole-paragrap
   );
   assert.match(ambiguousHtml, /birden fazla farklı doğrudan vurgu/);
   assert.match(ambiguousHtml, /desteklenmeyen karışık vurgu/);
+});
+
+test('blockIsBlocked unblocks isPartialRunFormatting while keeping tables, notes, links, revisions, and unsupported flags blocked', () => {
+  const partialInlineBlock = makeBlock(0, {
+    role: 'body',
+    text: 'Satır içi kalın ve italik metin.',
+    inlineFormatting: {
+      hasBold: true,
+      hasItalic: true,
+      hasUnderline: false,
+      hasLinks: false,
+      hasFootnoteRefs: false,
+      isPartialRunFormatting: true,
+    },
+  });
+  assert.equal(blockIsBlocked(partialInlineBlock), false);
+
+  assert.equal(blockIsBlocked(makeBlock(1, { role: 'table' })), true);
+  assert.equal(blockIsBlocked(makeBlock(2, { role: 'footnote' })), true);
+  assert.equal(blockIsBlocked(makeBlock(3, { role: 'endnote' })), true);
+  assert.equal(blockIsBlocked(makeBlock(4, { role: 'unsupported' })), true);
+  assert.equal(
+    blockIsBlocked(
+      makeBlock(5, {
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: true,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: true,
+        },
+      })
+    ),
+    true
+  );
+  assert.equal(
+    blockIsBlocked(
+      makeBlock(6, {
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: true,
+          isPartialRunFormatting: true,
+        },
+      })
+    ),
+    true
+  );
+  assert.equal(
+    blockIsBlocked(
+      makeBlock(7, {
+        unsupportedFormattingFlags: ['nested-table'],
+      })
+    ),
+    true
+  );
+  assert.equal(
+    blockIsBlocked(
+      makeBlock(8, {
+        revisions: [
+          {
+            type: 'insertion',
+            author: 'Editör',
+            date: null,
+            text: 'eklenen',
+          },
+        ],
+      })
+    ),
+    true
+  );
+});
+
+async function buildInlineEmphasisAndNamedStyleDocx(): Promise<Buffer> {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+      <w:r><w:t>İstanbul Tipografi Dosyası</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Gövde metninde </w:t></w:r>
+      <w:r><w:rPr><w:b/></w:rPr><w:t>kalın terim</w:t></w:r>
+      <w:r><w:t xml:space="preserve"> ve </w:t></w:r>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>italik kitap adı</w:t></w:r>
+      <w:r><w:t> birlikte yer alır.</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">Adlandırılmış stil: </w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="Emphasis"/></w:rPr><w:t>özel vurgu</w:t></w:r>
+      <w:r><w:t>.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`
+  );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
+test('partial inline runs and named DOCX character styles map through composerModel and pass server validateAndResolveCompiledArticle', async () => {
+  const docxBytes = await buildInlineEmphasisAndNamedStyleDocx();
+  const parsedArticle = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-inline-emphasis',
+    sourceFileId: 'file-inline-emphasis',
+    fileName: 'inline-emphasis.docx',
+  });
+
+  const compiled = await compileArticleForComposition({
+    article: parsedArticle,
+    sourceDocxBytes: docxBytes,
+  });
+
+  const styleGroups = summarizeArticleStyleGroups(parsedArticle.segments);
+  const requirements = extractArticleEmphasisRequirements(
+    parsedArticle.segments,
+    compiled.contract,
+    styleGroups
+  );
+
+  assert.equal(requirements.hasPartialInlineFormatting, true);
+  assert.equal(requirements.requiresEmphasisMappings, true);
+  assert.deepEqual(
+    requirements.directEmphasis.map((item) => ({ key: item.key, blockCount: item.blockCount })),
+    [
+      { key: 'bold', blockCount: 1 },
+      { key: 'italic', blockCount: 1 },
+    ]
+  );
+  assert.deepEqual(requirements.namedCharacterStyles, [{ styleName: 'Emphasis', blockCount: 1 }]);
+
+  const sortedBlocksByArticleId = new Map([[parsedArticle.articleId, parsedArticle.segments]]);
+  const roleSummariesByArticleId = new Map([
+    [parsedArticle.articleId, summarizeArticleRoles(parsedArticle.segments)],
+  ]);
+  const styleGroupsByArticleId = new Map([[parsedArticle.articleId, styleGroups]]);
+  const compiledContractsByArticleId = new Map<string, CompiledManuscriptCompositionContract>([
+    [parsedArticle.articleId, compiled.contract],
+  ]);
+  const activeEditableStoryIds = new Set(['u1a4']);
+
+  // Missing named character style and empty direct emphasis string => unready and fail-closed
+  const partialMappings = {
+    [parsedArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+      emphasisStyleMappings: {
+        bold: 'CharacterStyle/Bold',
+        italic: '',
+        characterStyles: { Emphasis: '' },
+      },
+    },
+  };
+  assert.deepEqual(sanitizeEmphasisStyleMappings(partialMappings[parsedArticle.articleId]!.emphasisStyleMappings), {
+    bold: 'CharacterStyle/Bold',
+  });
+
+  const unready = evaluateArticleReadiness({
+    selectedArticles: [parsedArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    compiledContractsByArticleId,
+    articleMappings: partialMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(unready[0]?.blockedCount, 0);
+  assert.equal(unready[0]?.missingEmphasisCount, 2);
+  assert.equal(unready[0]?.ready, false);
+
+  await assert.rejects(
+    createSignedIssueCompositionRequest({
+      projectId: 'proj-1',
+      sourceIdml: IDML_SOURCES[0]!,
+      plan: makePlan([{ articleId: parsedArticle.articleId, targetStoryId: 'u1a4' }]),
+      mode: 'single',
+      articleReadiness: unready,
+      articleMappings: partialMappings,
+      lossReportDigestsByArticleId: new Map([[parsedArticle.articleId, compiled.lossReportDigest]]),
+      idempotencyKey: 'missing-emphasis-key',
+    }),
+    /COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED/
+  );
+
+  // Complete all direct emphasis keys and named character styles => ready & accepted by server
+  const completeMappings = {
+    [parsedArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        headline: { paragraphStyleId: 'ParagraphStyle/H1', characterStyleId: null },
+        body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      },
+      emphasisStyleMappings: {
+        bold: 'CharacterStyle/Bold',
+        italic: 'CharacterStyle/Italic',
+        underline: null,
+        characterStyles: {
+          Emphasis: 'CharacterStyle/NamedEmphasis',
+        },
+      },
+    },
+  };
+
+  const ready = evaluateArticleReadiness({
+    selectedArticles: [parsedArticle],
+    sortedBlocksByArticleId,
+    roleSummariesByArticleId,
+    styleGroupsByArticleId,
+    compiledContractsByArticleId,
+    articleMappings: completeMappings,
+    activeEditableStoryIds,
+  });
+  assert.equal(ready[0]?.blockedCount, 0);
+  assert.equal(ready[0]?.missingRolesCount, 0);
+  assert.equal(ready[0]?.missingEmphasisCount, 0);
+  assert.equal(ready[0]?.ambiguousEmphasisGroupsCount, 0);
+  assert.equal(ready[0]?.ready, true);
+
+  const { digest, request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan: makePlan([{ articleId: parsedArticle.articleId, targetStoryId: 'u1a4' }]),
+    mode: 'single',
+    articleReadiness: ready,
+    articleMappings: completeMappings,
+    lossReportDigestsByArticleId: new Map([[parsedArticle.articleId, compiled.lossReportDigest]]),
+    idempotencyKey: 'complete-emphasis-key',
+  });
+
+  const parsedRequest = IssueCompositionRequestSchema.parse(request);
+  assert.deepEqual(parsedRequest.articles[0]?.emphasisStyleMappings, {
+    bold: 'CharacterStyle/Bold',
+    italic: 'CharacterStyle/Italic',
+    characterStyles: {
+      Emphasis: 'CharacterStyle/NamedEmphasis',
+    },
+  });
+  const { proposalDigest: _, ...proposalWithoutDigest } = parsedRequest;
+  assert.equal(digest, await digestIssueCompositionProposal(proposalWithoutDigest));
+
+  // Verify exact backend parity with validateAndResolveCompiledArticle
+  const validated = await validateAndResolveCompiledArticle({
+    article: parsedArticle,
+    sourceDocxBytes: docxBytes,
+    requested: parsedRequest.articles[0]!,
+  });
+  assert.equal(validated.paragraphs.length, 3);
+  assert.deepEqual(validated.paragraphs[1]?.characterRuns, [
+    { text: 'Gövde metninde ' },
+    { text: 'kalın terim', characterStyleId: 'CharacterStyle/Bold' },
+    { text: ' ve ' },
+    { text: 'italik kitap adı', characterStyleId: 'CharacterStyle/Italic' },
+    { text: ' birlikte yer alır.' },
+  ]);
+  assert.deepEqual(validated.paragraphs[2]?.characterRuns, [
+    { text: 'Adlandırılmış stil: ' },
+    { text: 'özel vurgu', characterStyleId: 'CharacterStyle/NamedEmphasis' },
+    { text: '.' },
+  ]);
+});
+
+test('mixed bold and italic blocks in one style group succeed when article emphasisStyleMappings covers all observed keys', async () => {
+  const mixedGroupArticle = makeArticle(
+    'art-mixed-group-resolved',
+    'Karışık Vurgu Çözümlendi',
+    [
+      makeBlock(0, {
+        sourceBlockId: 'block-bold-1',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'Kalın paragraf',
+        inlineFormatting: {
+          hasBold: true,
+          hasItalic: false,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+      makeBlock(1, {
+        sourceBlockId: 'block-italic-2',
+        role: 'body',
+        styleName: 'Normal',
+        text: 'İtalik paragraf',
+        inlineFormatting: {
+          hasBold: false,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: false,
+        },
+      }),
+    ],
+    SHA_B
+  );
+
+  const styleGroups = summarizeArticleStyleGroups(mixedGroupArticle.segments);
+  const mappings = {
+    [mixedGroupArticle.articleId]: {
+      targetStoryId: 'u1a4',
+      seededFromPlan: true,
+      roleStyles: {
+        [getStyleGroupKey('body', 'Normal')]: {
+          paragraphStyleId: 'ParagraphStyle/Body',
+          characterStyleId: null,
+        },
+      },
+      emphasisStyleMappings: {
+        bold: 'CharacterStyle/Bold',
+        italic: 'CharacterStyle/Italic',
+      },
+    },
+  };
+
+  const readiness = evaluateArticleReadiness({
+    selectedArticles: [mixedGroupArticle],
+    sortedBlocksByArticleId: new Map([[mixedGroupArticle.articleId, mixedGroupArticle.segments]]),
+    roleSummariesByArticleId: new Map([
+      [mixedGroupArticle.articleId, summarizeArticleRoles(mixedGroupArticle.segments)],
+    ]),
+    styleGroupsByArticleId: new Map([[mixedGroupArticle.articleId, styleGroups]]),
+    articleMappings: mappings,
+    activeEditableStoryIds: new Set(['u1a4']),
+  });
+
+  assert.equal(readiness[0]?.ready, true);
+  assert.equal(readiness[0]?.ambiguousEmphasisGroupsCount, 0);
+  assert.equal(readiness[0]?.missingEmphasisCount, 0);
+
+  const { request } = await createSignedIssueCompositionRequest({
+    projectId: 'proj-1',
+    sourceIdml: IDML_SOURCES[0]!,
+    plan: makePlan([{ articleId: mixedGroupArticle.articleId, targetStoryId: 'u1a4' }]),
+    mode: 'single',
+    articleReadiness: readiness,
+    articleMappings: mappings,
+    idempotencyKey: 'mixed-group-resolved-key',
+  });
+  const parsed = IssueCompositionRequestSchema.parse(request);
+  assert.deepEqual(parsed.articles[0]?.emphasisStyleMappings, {
+    bold: 'CharacterStyle/Bold',
+    italic: 'CharacterStyle/Italic',
+  });
+  assert.deepEqual(parsed.articles[0]?.roleStyleMappings, [
+    { role: 'body', paragraphStyleId: 'ParagraphStyle/Body' },
+  ]);
+});
+
+test('buildProposalInputsKey invalidates confirmation whenever direct emphasis or named character style mappings change', () => {
+  const article = makeArticle(
+    'art-key-invalidation',
+    'Onay Geçersizleştirme Testi',
+    [
+      makeBlock(0, {
+        role: 'body',
+        text: 'Vurgulu metin',
+        inlineFormatting: {
+          hasBold: true,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: true,
+        },
+      }),
+    ],
+    SHA_A
+  );
+  const styleGroups = summarizeArticleStyleGroups(article.segments);
+  const baseInput = {
+    mode: 'single' as const,
+    selectedArticleIds: [article.articleId],
+    sourceIdmlFileId: 'idml-1',
+    sourceHash: SHA_IDML,
+    projectId: 'proj-1',
+    planId: 'plan-1',
+    planVersion: 3,
+    articles: [
+      {
+        article,
+        lossReportDigest: SHA_B,
+        blocks: article.segments,
+        styleGroups,
+        targetStoryId: 'u1a4',
+      },
+    ],
+  };
+
+  const keyInitial = buildProposalInputsKey({
+    ...baseInput,
+    articleMappings: {
+      [article.articleId]: {
+        targetStoryId: 'u1a4',
+        seededFromPlan: true,
+        roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
+        emphasisStyleMappings: {
+          bold: 'CharacterStyle/Bold',
+          italic: 'CharacterStyle/Italic',
+          characterStyles: { Emphasis: 'CharacterStyle/EmphasisA' },
+        },
+      },
+    },
+  });
+
+  const keyChangedDirect = buildProposalInputsKey({
+    ...baseInput,
+    articleMappings: {
+      [article.articleId]: {
+        targetStoryId: 'u1a4',
+        seededFromPlan: true,
+        roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
+        emphasisStyleMappings: {
+          bold: 'CharacterStyle/Italic',
+          italic: 'CharacterStyle/Italic',
+          characterStyles: { Emphasis: 'CharacterStyle/EmphasisA' },
+        },
+      },
+    },
+  });
+
+  const keyChangedNamed = buildProposalInputsKey({
+    ...baseInput,
+    articleMappings: {
+      [article.articleId]: {
+        targetStoryId: 'u1a4',
+        seededFromPlan: true,
+        roleStyles: { body: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null } },
+        emphasisStyleMappings: {
+          bold: 'CharacterStyle/Bold',
+          italic: 'CharacterStyle/Italic',
+          characterStyles: { Emphasis: 'CharacterStyle/EmphasisB' },
+        },
+      },
+    },
+  });
+
+  assert.notEqual(keyInitial, keyChangedDirect);
+  assert.notEqual(keyInitial, keyChangedNamed);
+  assert.notEqual(keyChangedDirect, keyChangedNamed);
+});
+
+test('EditableIssueComposerPanel SSR renders emphasis mapping card and Column 3 summary for partial inline runs without false block badge', () => {
+  const article = makeArticle(
+    'art-partial-ssr',
+    'Satır İçi Vurgu Makalesi',
+    [
+      makeBlock(0, { role: 'headline', styleName: 'Title', text: 'Başlık' }),
+      makeBlock(1, {
+        role: 'body',
+        styleName: 'Normal',
+        text: 'Düz metin içinde kalın ve italik ifadeler.',
+        inlineFormatting: {
+          hasBold: true,
+          hasItalic: true,
+          hasUnderline: false,
+          hasLinks: false,
+          hasFootnoteRefs: false,
+          isPartialRunFormatting: true,
+        },
+      }),
+    ],
+    SHA_A
+  );
+  const plan = makePlan([{ articleId: article.articleId, targetStoryId: 'u1a4' }]);
+  const html = renderToStaticMarkup(
+    React.createElement(EditableIssueComposerPanel, {
+      projectId: 'proj-1',
+      plan,
+      idmlSources: IDML_SOURCES,
+      sourceIdmlFileId: 'idml-1',
+      onSourceIdmlFileIdChange: () => {},
+      articles: [article],
+      activeStories: [makeStory('u1a4')],
+      styles: STYLES,
+      confirmed: false,
+      onConfirmationChange: () => {},
+      onCompose: () => {},
+    })
+  );
+
+  // Column 1 shows 0 blocked blocks for partial inline runs
+  assert.match(html, /0 engelli blok/);
+  // Column 2 renders the article-level emphasis mapping card with Turkish labels and selectors
+  assert.match(html, /data-testid="article-emphasis-mapping-card"/);
+  assert.match(html, /Makale düzeyi satır içi vurgu ve karakter stilleri/);
+  assert.match(html, /Kalın \(bold\)/);
+  assert.match(html, /İtalik \(italic\)/);
+  assert.match(html, /id="emphasis-art-partial-ssr-bold"/);
+  assert.match(html, /id="emphasis-art-partial-ssr-italic"/);
+  // Column 3 renders the emphasis review summary
+  assert.match(html, /Makale vurgu ve karakter stili eşlemeleri/);
 });
