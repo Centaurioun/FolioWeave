@@ -1,17 +1,24 @@
 import {
   AIArticleProposal,
+  AlternativeIssuePlanProposal,
+  BudgetValidationAndOptimizationReport,
+  CompiledManuscriptCompositionContract,
   DesignEra,
   DesignProfile,
   EditOperation,
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssuePlanTransitionAuditRecord,
   IssueSectionConstraint,
   IssueCompositionRecord,
   IssueCompositionRecordV2,
   IssueCompositionRequest,
   LayoutArchetype,
+  PlannedArticlePlacement,
+  PlannedSectionSummary,
   ProjectRecord,
   ProvenanceRichLayoutArchetype,
+  ReviewedSectionTransition,
   StoryContinuationPlanningResult,
   StoryFlowAnalysis,
   StructuredArticle,
@@ -175,6 +182,47 @@ export interface StoryFlowContinuationResponse {
   result: StoryContinuationPlanningResult;
 }
 
+export interface CompiledManuscriptLossFinding {
+  sourcePath: string;
+  blockId: string | null;
+  construct: string;
+  disposition: 'supported' | 'review-required' | 'unsupported';
+  reason: string;
+  evidenceText: string | null;
+}
+
+export interface CompiledManuscriptLossSummary {
+  totalSourceBlocks: number;
+  supportedBlocks: number;
+  reviewRequiredBlocks: number;
+  unsupportedBlocks: number;
+  totalCharacters: number;
+  preservedCharacters: number;
+  reviewRequiredCharacters: number;
+  unsupportedCharacters: number;
+  totalCodePoints: number;
+  tableCount: number;
+  footnoteCount: number;
+  endnoteCount: number;
+  mediaAssetCount: number;
+  fieldReferenceCount: number;
+}
+
+export interface CompiledManuscriptLossReport {
+  format: 'folioweave-docx-loss-accounting-report';
+  version: 1;
+  sourceSha256: string;
+  overallDisposition: 'supported' | 'review-required' | 'unsupported';
+  summary: CompiledManuscriptLossSummary;
+  findings: CompiledManuscriptLossFinding[];
+}
+
+export interface CompiledManuscriptResponse {
+  contract: CompiledManuscriptCompositionContract;
+  lossReport: CompiledManuscriptLossReport;
+  lossReportDigest: string;
+}
+
 export interface StoryFlowRequestIdentity {
   planId: string;
   articleId: string;
@@ -183,6 +231,26 @@ export interface StoryFlowRequestIdentity {
   expectedPlanVersion: number;
   expectedIdmlSha256: string;
   expectedArticleSha256: string;
+}
+
+export interface IssuePlanOptimizePreviewPayload {
+  planId?: string;
+  expectedVersion?: number;
+  issueTitle: string;
+  issueNumber: string;
+  targetPageBudget: number;
+  articles: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+}
+
+export interface IssuePlanOptimizePreviewResponse {
+  dryRun: true;
+  evidenceClassification: 'heuristic-unmeasured';
+  nativeLayoutVerified: false;
+  placements: PlannedArticlePlacement[];
+  sections: PlannedSectionSummary[];
+  budgetReport: BudgetValidationAndOptimizationReport;
+  candidatePlans: AlternativeIssuePlanProposal[];
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -224,6 +292,16 @@ export const api = {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { signal }).then((r) =>
       handleJson<WorkspaceSnapshot>(r)
     );
+  },
+
+  getCompiledManuscript(
+    projectId: string,
+    articleId: string
+  ): Promise<CompiledManuscriptResponse> {
+    return apiFetch(
+      `/api/projects/${encodeURIComponent(projectId)}/articles/${encodeURIComponent(articleId)}/compiled-manuscript`,
+      { cache: 'no-store' }
+    ).then((r) => handleJson<CompiledManuscriptResponse>(r));
   },
 
   analyzeStoryFlow(projectId: string, payload: StoryFlowRequestIdentity, signal?: AbortSignal): Promise<StoryFlowAnalysisResponse> {
@@ -329,6 +407,18 @@ export const api = {
     );
   },
 
+  previewIssuePlanOptimization(
+    projectId: string,
+    payload: IssuePlanOptimizePreviewPayload
+  ): Promise<IssuePlanOptimizePreviewResponse> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/issue-plans/optimize-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+    }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+  },
+
   updateIssuePlan(
     planId: string,
     payload: {
@@ -339,13 +429,16 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      reviewedTransition?: ReviewedSectionTransition;
     }
-  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {
     return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+    }).then((r) =>
+      handleJson<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }>(r)
+    );
   },
 
   validateEditOperation(payload: {
