@@ -204,13 +204,29 @@ function parseParagraph(node: XmlNode, blockId: string, sourcePath: string, rels
         // Formatting is read inside a run, never as visible text.
       } else if (is(child, 'r')) {
         const runStyle: InlineStyle = { ...style };
+        const explicitOffToggles: string[] = [];
         for (const item of children(child)) if (is(item, 'rPr')) for (const prop of children(item)) {
           if ('#text' in prop) continue;
-          if (is(prop, 'b')) runStyle.bold = isOn(prop);
-          else if (is(prop, 'i')) runStyle.italic = isOn(prop);
-          else if (is(prop, 'u')) runStyle.underline = isOn(prop);
-          else if (is(prop, 'rStyle')) runStyle.characterStyle = attr(prop, 'val');
+          if (is(prop, 'b')) {
+            runStyle.bold = isOn(prop);
+            if (!runStyle.bold) explicitOffToggles.push('bold');
+          } else if (is(prop, 'i')) {
+            runStyle.italic = isOn(prop);
+            if (!runStyle.italic) explicitOffToggles.push('italic');
+          } else if (is(prop, 'u')) {
+            runStyle.underline = isOn(prop);
+            if (!runStyle.underline) explicitOffToggles.push('underline');
+          } else if (is(prop, 'rStyle')) runStyle.characterStyle = attr(prop, 'val');
           else mark(sourcePath, `run-property:${tag(prop) ?? 'unknown'}`, 'review-required', unsupportedAll, out.unsupported);
+        }
+        if (explicitOffToggles.length > 0) {
+          mark(
+            sourcePath,
+            `run-formatting-explicit-off-toggle:${[...new Set(explicitOffToggles)].sort().join(',')}`,
+            'review-required',
+            unsupportedAll,
+            out.unsupported,
+          );
         }
         const segmentStart = out.runs.length;
         walk(children(child), runStyle, revision, hyperlinkTarget, depth + 1);
