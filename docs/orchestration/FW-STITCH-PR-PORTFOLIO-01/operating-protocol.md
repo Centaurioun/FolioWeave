@@ -231,3 +231,25 @@ For new backup/artifact candidates, compare by problem family and current exact 
 Keep #335 unmerged until the Co-Owner supplies the final controller integration acceptance requested in Exchange 0179. Exact-current-target local and hosted qualification passes, and the orphan limitation was not materially worsened, but technical acceptance does not replace this explicit gate.
 
 The #132/#147/#124/#139 review found no integration-ready candidate. #147 has a v1 manifest compatibility blocker; #132 publishes before authority rebinding; #139's orphan unlink lacks a source identity recheck and overlaps #336. #124 has the strongest narrow mechanics, but its 96-commit target gap requires fresh exact-main qualification. Any successor must use synthetic adversarial filesystem fixtures; no live-user restore or cleanup.
+
+
+### FW-STITCH-R100 — read-only observation and current-target execution
+
+Artifact observation and artifact remediation are separate authority layers. The observation path is lease-free and must have no application-initiated filesystem writes, including transient lock files. It must use only read-only filesystem operations and report missing, corrupt, orphaned, unsafe, unstable, and unestablished-consistency states without presenting incomplete results as complete. A stable result means only that the implemented checks found no change during that pass; it does not imply linearizability or authorize recovery. Do not use store-loading APIs that create directories, repair journals, write manifests, or change modes.
+
+Offline backup and restore retain their existing exclusive-lease contract. Any future quarantine, replacement, repair, or deletion requires a separate remediation design, fresh exclusive authority and identity checks, explicit final controller acceptance, and truthful completed/refused/failed/uncertain outcome reporting. No automatic rollback is assumed safe.
+
+Before publication, inspect the canonical backup and artifact callers. Qualify no-write behavior through the read-only filesystem port, source call-graph inspection, instrumentation, and before/after synthetic fixture checks. Exercise missing roots/manifests, invalid manifests, unterminated journals, symlinks, hard links, replacements, unexpected entries, concurrent changes, read failures, deterministic repeated observations, and inspection limits. Do not claim snapshot isolation where only identity rechecks are available.
+
+#335 is now integrated and verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #324 is selected as the Composer foundation but still requires exact-current-main qualification after #335, unique contribution reconciliation against #317/#322, cumulative six-cycle refinement evidence, independent final review, and hosted gates before routine integration. The full live portfolio must be refreshed before reporting totals.
+
+
+### R100 execution follow-up — Exchange 0183
+
+The earlier instruction in this document to keep #335 unmerged is superseded by the R100 integration receipt: #335 is integrated and post-merge verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #339 is an open draft for a lease-free read-only artifact observer; do not infer that this observation authorizes recovery. #324 has passed exact-current-target local gates, but a combined named-character-style and direct-emphasis case remains unqualified. Do not publish or integrate #324 until this fidelity point is tested and dispositioned. Keep historical entries intact; this dated amendment is authoritative for current status.
+
+### FW-STITCH-R101 — combined formatting and observer qualification
+
+For DOCX runs carrying both a named character style and direct emphasis, a single placement style ID cannot silently represent two different target styles. Accept only an explicit shared composite target mapping; otherwise refuse composition. Explicit OOXML off toggles must retain override meaning or force review/refusal, since Boolean false cannot distinguish absent from explicitly disabled. Verify this with synthetic DOCX inputs, the mapping/confirmation path, and actual placement-command construction. Do not claim effective native rendering without InDesign evidence.
+
+For #339, distinguish concurrent replacement detection from writer exclusion. Map each R100 matrix item to a test or source/instrumentation receipt. A simulated concurrent writer demonstrates unstable-state reporting only; it does not establish a consistent offline snapshot. Publish the exact signed SHA/tree and hosted check identity.

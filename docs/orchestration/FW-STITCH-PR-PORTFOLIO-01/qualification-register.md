@@ -866,3 +866,53 @@ Evidence type: independent static source review; no tests, restore, cleanup, nat
 - **#335 / #280:** exact candidate `4ae08d47d7d0db44eaa623c75686c398aa21f251` remains technically qualified against current main `ca474b748df3cacef42bf436f6f297cf4a46675f`, with target tree `29ef77877015c00c4724e431ee38069a144bf75f`, local suite 1630/1630, lint/build/diff checks passing, independent final review without blocker and hosted CI `52094083347` successful. Main then advanced by #337 to `d9f52cc382454f60f508c3de7d2cb39af0116aeb`; perform impact-based target revalidation before integration. Keep `FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING` until an explicit ruling.
 - **Portfolio:** latest complete all-state query: 336 total, 152 open, 158 merged, 26 closed-unmerged, 29 open drafts, 117 open `stitch/` and 35 other open.
 - **Backup/artifact:** no integration acceptance. #124 is a candidate basis only; exact current-target work and independent adversarial qualification remain prerequisites. #132 restore publication ordering and #147 v1 schema compatibility are blockers. #139 is deferred as-is. No real user data was restored, quarantined or deleted.
+
+
+## FW-STITCH-R100 qualification amendment — 2026-12-27T11:10Z
+
+### #335 — writer authority integration receipt
+
+Exact candidate `80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb` was qualified on predecessor main `d9f52cc382454f60f508c3de7d2cb39af0116aeb`, expected tree `d2894f999ac159c505ee673052dda6993fb1ed21`. Local full suite 1631/1631, lint, build and diff check passed. Exact-head CI `52097492451` passed. Independent exact-tree source review found no material blocker; it did not rerun tests. Guarded standard merge `7f247958cf7be62c13d5d9c4a8a7badcc3c582df` has exact parents `[d9f52cc382454f60f508c3de7d2cb39af0116aeb, 80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb]` and expected tree `d2894f999ac159c505ee673052dda6993fb1ed21`. Canonical ancestry was confirmed, and post-merge CI `52098330883` passed. Disposition: `INTEGRATED_VERIFIED`.
+
+GitHub PR metadata temporarily reported prior base `ca474b748...` and 14 files, including two #337 UI files. Exact candidate comparison against current main, local signed merge tree, and `refs/pull/335/merge` agreed on 12 files and tree `d2894f9...`; the actual merge commit contains no #337 UI files. Record only as stale connector metadata. Retain `FW-WRITER-RESIDUAL-ARTIFACT-001` as open debt; no cleanup or native/production operation was performed.
+
+### #124 — lease-free artifact observation
+
+R100 authorizes Layer 1 read-only observation with no lease, application-initiated filesystem writes, store initialization/repair, quarantine, deletion, or permission changes. Layer 2 consistent offline planning requires separate exclusion or consistency evidence; any plan remains provisional and non-executable. Layer 3 remediation is outside this successor’s authority.
+
+A separate current-main worktree at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df` contains an uncommitted read-only observer, CLI, docs, and focused tests. Initial independent review found and led to correction of two issues: early entry/byte budgets now include orphan objects, and the top-level `objects/` inventory is checked. Current focused evidence is 9/9 passing. Full suite, lint, build, exact-head publication, independent final review after those corrections, and hosted gates remain outstanding at this observation. No implementation is committed or published yet.
+
+Accepted limitation: device/inode and repeated-directory checks can detect supported replacement and interval changes, but `stable` is not linearizable snapshot isolation. Unexpected root/object entries, symlinks, hardlinks, invalid manifests, missing roots, read errors, and exceeded observation budgets fail closed or mark the observation inconsistent. No real user data was inspected.
+
+Register `FW-ARTIFACT-FINDING-RECOVERY-003 — PARTIAL_QUARANTINE_OUTCOME_NOT_REPORTED` as valid and deferred. The original sequential quarantine may move earlier files and then fail without complete returned IDs. Any future remediation must report completed, refused, failed, and uncertain outcomes and may not assume automatic rollback.
+
+### #324 — Composer foundation
+
+Current-main staged tree `587872fbc5b477d471bcc0b95f7564d2b8993bcb` on predecessor `d9f52cc...`: focused test 15/15, full suite 1624/1624, lint/build/diff-check passed; independent exact-tree review found no blocking source issue and did not rerun tests. Client confirmation binds source hashes, plan/version and style mappings; server reparses bound DOCX bytes, verifies ordered block identity and exact text, and resolves character styles. This is local technical acceptance only. R100 selects #324 as foundation and requires exact-target requalification on main containing #335, unique contribution reconciliation with #317/#322, and no silent collapse of ambiguous styles before publication or integration.
+
+
+## FW-STITCH-R100 execution follow-up — Exchange 0183
+
+### #124 / #339 — read-only artifact observation successor
+
+The implementation is now at signed head `f1ca788b` on exact base `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`, published as draft PR #339. Focused tests pass 9/9; the full suite passed 1640/1640, lint/toolchain hygiene and production build passed, and `git diff --check` passed. A missing-root CLI smoke returned `consistency-not-established` with exit 2 and created no path. The filesystem boundary uses read-only `lstat`, streamed directory enumeration and read-only opens; entry and byte budgets include orphan objects and are checked before reads. Independent final review found no material blocker after the streaming cap correction. Hosted PR gates remain pending. This is Layer 1 observation only; it carries no remediation authority. No private data or live store was inspected.
+
+### #324 — exact current-target requalification and independent review
+
+Requalified exact PR #324 head `454f79e11ade65a313e44bf8e8e71a9dbb2fae95` on base `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`; staged expected tree `16d2dbf360a09e5145ed97a410c8f9ee0bb163ca`, exactly three composer files. Full suite passed 1636/1636, lint/toolchain hygiene and production build passed, and diff check passed. Independent review found no changed-code blocker and confirmed server source reparse, ordered block identity and exact-text checks, plus project/article/plan keyed confirmation. Review identified a remaining fidelity qualification gap: when one DOCX run combines a named character style and direct emphasis flags, the server named-style branch returns before checking direct bold/italic/underline; current fixtures qualify those cases separately. Do not claim combined formatting fidelity until this is tested and dispositioned. #317's opt-in non-overwriting suggestions have separate usability value; #322's palette/override reuse is optional and must preserve per-article resolved mappings and confirmation invalidation. No PR publication or integration occurred for #324 in this checkpoint.
+
+## FW-STITCH-R101 execution amendment — 2026-12-27
+
+### #339 — read-only observer final candidate and matrix reconciliation
+
+After R101 highlighted that the original “manifest replacement” test actually added a root entry, the test now performs a synthetic atomic manifest replacement during a read-only observation and asserts `unstable`. Signed final source at the time of this amendment is `c0fa11aaec58facc541a4280fc9296324d5bffa1`, tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`; hosted CI run `52101816849` passed on this exact head. PR #339 remains draft. Focused tests pass 9/9. Its prior full suite 1640/1640 was on the parent candidate; R101 CI is the hosted qualification for the replacement-test correction.
+
+Matrix mapping: missing root and missing manifest are exercised in test 2; invalid manifest and unterminated journal-like content without repair in test 3 (the fixture is not an active journal); symlink and hard link in test 4; concurrent manifest replacement detected as unstable in test 5; injected directory read failure refused in test 6; read-only interface and repeated deterministic tree comparison/instrumented call names in tests 1 and 7; unexpected managed-directory entry in test 8; pre-open entry and byte limits in test 9. Source inspection confirms the production port exposes only `lstat`, streamed directory enumeration and read-only opens. CLI missing-root smoke produced exit 2 without creating a path. The synthetic mutation callback represents a concurrent writer; no live application/server writer was started. These checks do not establish offline exclusion or linearizable snapshot semantics. No real data or remediation was used.
+
+### #324 — combined DOCX character formatting investigation
+
+R101 authorizes the bounded combined-format correction. A real synthetic DOCX fixture reproduces one run with `w:rStyle=Emphasis`, `w:b`, and `w:i`. RED evidence showed the server accepted different target mappings but emitted only the named-style target. The single-run placement contract carries one target character style ID. Green correction requires named-style and direct-emphasis mappings to resolve to the same explicitly selected composite target style; mismatched or missing targets fail closed with `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED`.
+
+A second synthetic DOCX fixture with `w:b w:val="0"` demonstrates that the current boolean run model otherwise collapses explicit-off and absent. The ledger now records explicit-off toggles as review-required, and composition refuses them as unsupported until override semantics are represented. Existing synthetic separate named/direct cases remain passing. The bounded DOCX/Composer set passes 57/57; lint and build passed. Full-suite results and independent final review are pending. Exact candidate head `3ac5f519f1b6e1e419c2dd6009b6258bb26aaccf`, tree `a639ee998ea705cb7caf9cff1e95abe6f6a450d9`; signed isolated branch retains the #324 foundation plus the targeted parser/server correction. No PR published yet.
+
+Six-cycle cumulative review: (1) define the semantic boundary as one placement style per run; (2) add actual DOCX mixed-style fixture and observe RED; (3) trace source through parser, mapping schema, server and single-style placement type; (4) prove different targets were silently collapsed and equal explicit composite mapping remains representable; (5) add explicit-off override fixture and fail-closed ledger disposition; (6) run 57 adjacent DOCX/Composer tests, lint/build and independent final review before publication. Do not claim native rendering or effective InDesign output verification.

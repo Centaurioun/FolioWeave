@@ -572,3 +572,28 @@ All four reviews were static and read-only. No restore, native, production, test
 - **#315:** closed after selective contribution reconciliation. Its duplicate sidebar recovery CTA and security notice were excluded; the 110-character fixture was already present at its base. The Settings wrapping contribution is represented by #337.
 - **#335 / #280:** remains an open draft and unmerged. Current-main exact-head CI `52094083347` succeeded and local/independent evidence is recorded above. Disposition remains `TECHNICALLY_QUALIFIED — FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING`; do not infer integration authority from mergeability.
 - **Backup/artifact family:** no candidate is accepted for integration. #124 is the strongest narrow successor basis pending an isolated current-main correction/requalification and high-risk adversarial review. #132 has a publish-before-authority-rebind failure path; #147 has an unversioned v1 compatibility break; #139 is broader, overlaps merged UI, and has weaker source identity checks. No restore or cleanup against user data was performed.
+
+
+## FW-STITCH-R100 — current portfolio amendment (2026-12-27T11:10Z)
+
+**Canonical main:** `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. The preceding R98 inventory is historical; no new complete count was collected in this amendment.
+
+**#335 / #280 writer authority:** `INTEGRATED_VERIFIED`. Guarded standard merge `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`, parents `[d9f52cc382454f60f508c3de7d2cb39af0116aeb, 80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb]`, tree `d2894f999ac159c505ee673052dda6993fb1ed21`. Candidate CI `52097492451` and post-merge CI `52098330883` both passed. Exact target evidence showed the 12-file writer-authority change; stale PR file-list metadata is recorded as an evidence-source observation, not a repository-integrity defect. The supported HTTP auxiliary writer-authority violation is resolved. Reconcile #280/#279’s individual contributions and preserve #249 → #309 as the separately completed handler-lifetime correction. `FW-WRITER-RESIDUAL-ARTIFACT-001` remains open technical debt.
+
+**#124 artifact observation successor:** R100 authorizes a lease-free read-only observation layer and routine R68 integration after full qualification, independent review, and hosted gates. It does not authorize recovery execution. The selected implementation and current qualification are recorded in the qualification register. Register valid finding `FW-ARTIFACT-FINDING-RECOVERY-003 — PARTIAL_QUARANTINE_OUTCOME_NOT_REPORTED`; defer its remediation design. #132 and #147 remain rejected for their recorded restore ordering and v1 compatibility defects; #139 remains deferred.
+
+**Composer family:** #324 selected as the foundation after local technical qualification; exact current-main qualification against #335 and contribution reconciliation with #317/#322 remain pending. No Composer integration is claimed.
+
+**Governance:** PR #338 remains open as a draft. This amendment records current state only; it does not merge the documentation PR. Preserve previous dated observations and supersession history.
+
+
+## FW-STITCH-R100 execution follow-up — Exchange 0183
+
+- **#335 / #280:** integrated and verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`; post-merge CI `52098330883` passed. Earlier “unmerged/pending” entries above are historical and superseded by the dated R100 receipt.
+- **#339 / #124 successor:** signed head `f1ca788b`, base `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`, open draft. Layer 1 lease-free artifact observation only. Focused 9/9, full suite 1640/1640, lint, build and diff check passed; independent final review found no material blocker after streamed enumeration and early bounds. Hosted gates pending; no integration or remediation claimed.
+- **#324 Composer:** exact head `454f79e11ade65a313e44bf8e8e71a9dbb2fae95` staged on current main at expected tree `16d2dbf360a09e5145ed97a410c8f9ee0bb163ca`; local qualification 1636/1636, lint, build and diff check passed. Independent review found a named-style-plus-direct-emphasis coverage/semantics gap; keep publication and integration on hold until a fixture establishes actual behavior and the controller dispositions it. #317 suggestions and #322 palette/overrides remain optional contributions, not assumed mutually exclusive.
+
+## FW-STITCH-R101 portfolio amendment — 2026-12-27
+
+- **#339:** corrected synthetic concurrent manifest-replacement test is signed at `c0fa11aaec58facc541a4280fc9296324d5bffa1`, tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`. Exact-head hosted CI `52101816849` passed. Draft remains open. Nine focused cases map to the R100 matrix as recorded in the qualification register; the active-writer scenario is simulated, and no offline-exclusion claim is made.
+- **#324:** source-level short circuit is now reproduced with actual synthetic DOCX. Different named-style and direct-emphasis targets are refused; an explicit shared composite target is accepted at the command representation. Explicit `w:b val=0` is preserved as review-required and refused because the current boolean model cannot encode override semantics. Current signed candidate `3ac5f519f1b6e1e419c2dd6009b6258bb26aaccf`, tree `a639ee998ea705cb7caf9cff1e95abe6f6a450d9`, includes the #324 foundation and bounded parser/server correction. Focused DOCX/Composer set passes 57/57, lint/build pass; full suite and independent review pending. Keep draft publication pending those gates.

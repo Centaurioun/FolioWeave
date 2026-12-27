@@ -335,3 +335,21 @@ R98 read-only review is complete: #147 has a schema-v1 compatibility blocker; #1
 Main advanced to `d9f52cc382454f60f508c3de7d2cb39af0116aeb` through #337. The complete inventory is 336 PRs: 152 open (29 drafts), 158 merged, 26 closed-unmerged, 117 open `stitch/` and 35 other open. #337 exact-head CI passed and it was merged after expected-tree checks and independent review; post-merge main CI `52095511328` remains in progress, so post-merge verification is pending. #315 is closed as superseded after selecting its non-duplicative Settings wrapping contribution. #335 remains draft and unmerged pending final controller integration acceptance.
 
 The backup family screen is complete. #147 has a v1 manifest compatibility blocker; #132 can report restore failure after destination publication if authority rebinding fails; #124 is the strongest narrow successor basis after current-target requalification; #139 overlaps #336 and lacks a pre-unlink source identity recheck. No backup candidate is integration-ready and no restore or cleanup ran against user data.
+
+
+## FW-STITCH-R100 current checkpoint — 2026-12-27T11:10Z
+
+Canonical main is `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #335 is `INTEGRATED_VERIFIED`: its exact-head CI passed, the standard guarded merge produced exact parents `[d9f52cc382454f60f508c3de7d2cb39af0116aeb, 80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb]` and tree `d2894f999ac159c505ee673052dda6993fb1ed21`, and post-merge CI `52098330883` passed. The PR metadata’s stale changed-file projection was resolved against the immutable merge commit and generated merge ref; no #337 UI files entered the merge. Keep `FW-WRITER-RESIDUAL-ARTIFACT-001` open as technical debt.
+
+R100 authorizes a separate, lease-free, strictly read-only artifact observation layer. It must not initialize or repair a store, create even temporary coordination files, quarantine, delete, or change permissions. A stable observation is not linearizable snapshot isolation, and findings are provisional; any future remediation must independently acquire authority and revalidate exact identity and manifest membership. The original #124 quarantine partial-outcome defect is recorded as `FW-ARTIFACT-FINDING-RECOVERY-003`; remediation implementation is not authorized.
+
+#324 is the selected Composer foundation after local qualification. Its exact tree has not yet been requalified against current main containing #335, and #317/#322 unique contributions remain under review. #338 remains a documentation-only draft pending review; this amendment updates its state without merging it. Full portfolio counts have not been refreshed after #335.
+
+
+## FW-STITCH-R100 execution follow-up — Exchange 0183
+
+#335 is integrated and verified at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. #339 is an open draft with signed head `f1ca788b`; its lease-free Layer 1 observer passed 9 focused tests, 1640 full tests, lint, build, diff check and final independent review. Hosted gates remain pending. #324 was requalified on this main (expected tree `16d2dbf360a09e5145ed97a410c8f9ee0bb163ca`, 1636 tests plus lint/build/diff check), but independent review found a named-style plus direct-emphasis fidelity gap. Keep #324 publication/integration held pending an explicit fixture and disposition. Campaign remains active; portfolio-wide counts need a fresh paginated reconciliation.
+
+## FW-STITCH-R101 execution follow-up — 2026-12-27
+
+#339’s corrected candidate is signed at `c0fa11aaec58facc541a4280fc9296324d5bffa1` (tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`); exact-head hosted CI 52101816849 passed. It remains a draft pending final scope review. #324 now has a synthetic DOCX counterexample and bounded fail-closed correction: mismatched named/direct style targets refuse; explicit OOXML off toggles become review-required. The six-file focused DOCX/Composer set passed 57/57; lint/build passed. Exact candidate is `3ac5f519f1b6e1e419c2dd6009b6258bb26aaccf` (tree `a639ee998ea705cb7caf9cff1e95abe6f6a450d9`); full-suite and independent final review remain pending. See R101 dated qualifications for the six-cycle evidence and limitations.
