@@ -28,7 +28,7 @@ export function partitionDesignEras(
   if (pubs.some((p) => !Number.isInteger(chronology[p.issueId]) || chronology[p.issueId] <= 0)) return [];
   const ordered = [...pubs].sort((a, b) => chronology[a.issueId] - chronology[b.issueId]);
   if (new Set(ordered.map((p) => chronology[p.issueId])).size !== ordered.length) return [];
-  const complete = ordered.every((p) => Number.isFinite(p.aggregateBaselineGeometry.trimWidthMm) && Number.isFinite(p.aggregateBaselineGeometry.trimHeightMm) && Number.isFinite(p.aggregateBaselineGeometry.defaultColumns) && p.aggregateBaselineGeometry.defaultMarginsMm !== null && p.aggregateBaselineTypography.primaryBodyFontFamily !== null && Number.isFinite(p.aggregateBaselineTypography.primaryBodySizePt) && Number.isFinite(p.aggregateBaselineTypography.primaryLeadingPt) && p.aggregateBaselineTypography.primaryHeadlineFontFamily !== null);
+  const complete = ordered.every((p) => Number.isFinite(p.aggregateBaselineGeometry.trimWidthMm) && Number.isFinite(p.aggregateBaselineGeometry.trimHeightMm) && Number.isFinite(p.aggregateBaselineGeometry.defaultColumns) && p.aggregateBaselineTypography.primaryBodyFontFamily !== null && Number.isFinite(p.aggregateBaselineTypography.primaryBodySizePt) && Number.isFinite(p.aggregateBaselineTypography.primaryLeadingPt) && p.aggregateBaselineTypography.primaryHeadlineFontFamily !== null);
   if (!complete) return [];
 
   // Group issues into eras by explicit chronology.
@@ -92,7 +92,14 @@ function buildEraFromIssues(
   const eraId = `era-${publicationName.toLowerCase().replace(/[^a-z0-9]/g, '-')}-regime-${eraIndex}`;
   const contributingIssueHashes = issues.map((p) => p.sha256);
 
-  const baselineGeometry = first.aggregateBaselineGeometry;
+  const measuredMarginsMm =
+    first.aggregateBaselineGeometry.defaultMarginsMm ??
+    issues.find((p) => p.aggregateBaselineGeometry.defaultMarginsMm !== null)?.aggregateBaselineGeometry.defaultMarginsMm ??
+    null;
+  const baselineGeometry = {
+    ...first.aggregateBaselineGeometry,
+    defaultMarginsMm: measuredMarginsMm,
+  };
   const baselineTypography = first.aggregateBaselineTypography;
 
   const archetypeIds = issues.flatMap((p) =>

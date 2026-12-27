@@ -230,6 +230,17 @@ export const IdmlImageFrameRecordSchema = z.object({
 
 export type IdmlImageFrameRecord = z.infer<typeof IdmlImageFrameRecordSchema>;
 
+export const IdmlMarginPreferenceSchema = z.object({
+  top: z.number().nonnegative(),
+  bottom: z.number().nonnegative(),
+  left: z.number().nonnegative(),
+  right: z.number().nonnegative(),
+  columnCount: z.number().int().positive().optional(),
+  columnGutter: z.number().nonnegative().optional(),
+});
+
+export type IdmlMarginPreference = z.infer<typeof IdmlMarginPreferenceSchema>;
+
 export const IdmlSpreadRecordSchema = z.object({
   spreadId: z.string().min(1),
   filePath: z.string().min(1),
@@ -252,6 +263,7 @@ export const IdmlSpreadRecordSchema = z.object({
       worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
       coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
       polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
+      marginPreference: IdmlMarginPreferenceSchema.nullable().optional(),
     })
   ),
   textFrameIds: z.array(z.string()),
@@ -2395,7 +2407,7 @@ export const DesignEraSchema = z.object({
       bottom: z.number().nonnegative(),
       inside: z.number().nonnegative(),
       outside: z.number().nonnegative(),
-    }),
+    }).nullable(),
   }),
   baselineTypography: z.object({
     primaryBodyFontFamily: z.string().min(1),

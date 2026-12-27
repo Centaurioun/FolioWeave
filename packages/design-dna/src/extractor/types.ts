@@ -29,6 +29,7 @@ export interface ExtractedPageGeometry {
   } | null;
   liveAreaPt2: number | null;
   totalAreaPt2: number | null;
+  columnGutterPt?: number | null;
 }
 
 export interface ExtractedGridStructure {
@@ -122,6 +123,11 @@ export interface ExtractedSpreadFeatures {
   occupancy: ExtractedImageOccupancy;
   titleZone: ExtractedTitlePlacementZones;
   threads: ExtractedStoryThreading[];
+  structuralSignals?: {
+    hasTables: boolean;
+    hasFootnotes: boolean;
+    hasInterviewSignals: boolean;
+  };
 }
 
 export interface ExtractedPublicationFeatures {

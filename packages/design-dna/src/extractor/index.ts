@@ -1,4 +1,4 @@
-import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import { IdmlInspectionReport, collapseStyleName, normalizeStyleName } from '../../../contracts/src/index.ts';
 import { extractPageGeometries } from './geometry.ts';
 import { extractGridStructure } from './grids.ts';
 import { extractWhitespaceMetrics } from './whitespace.ts';
@@ -39,7 +39,31 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames);
+    const threads = extractStoryThreading(report.stories, textFrames, typography);
+
+    const activeSpreadStoryIds = new Set(threads.map((t) => t.storyId));
+    const activeSpreadStories = report.stories.filter((s) => activeSpreadStoryIds.has(s.storyId));
+    const spreadStyleNames = [
+      ...typography.appliedParagraphStyles,
+      ...typography.appliedCharacterStyles,
+    ];
+    const hasTables =
+      activeSpreadStories.some((s) => s.unsupportedConstructs.some((c) => /table/i.test(c))) ||
+      spreadStyleNames.some((s) => /tablo|table/.test(collapseStyleName(s)));
+    const hasFootnotes =
+      activeSpreadStories.some((s) => s.unsupportedConstructs.some((c) => /footnote|endnote/i.test(c))) ||
+      typography.detectedRoles.some((r) => r.role === 'footnote');
+    const hasInterviewSignals =
+      spreadStyleNames.some((s) =>
+        /(?:interview|soylesi|roportaj|soru|cevap|question|answer)/.test(collapseStyleName(s)) ||
+        /\bq&?a\b/.test(normalizeStyleName(s))
+      ) ||
+      activeSpreadStories.some((s) => {
+        const text = `${s.storyTitle ?? ''} ${s.sampleExcerpt ?? ''}`;
+        const normalized = normalizeStyleName(text);
+        return /\b(?:interview|soylesi|roportaj)\b/.test(normalized) ||
+          /(?:^|\n)\s*(?:soru|cevap|q|a)\s*:/i.test(text);
+      });
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,
@@ -53,6 +77,11 @@ export function extractPublicationLayoutFeatures(
       occupancy,
       titleZone,
       threads,
+      structuralSignals: {
+        hasTables,
+        hasFootnotes,
+        hasInterviewSignals,
+      },
     });
   }
 

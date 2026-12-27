@@ -57,29 +57,73 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
     .map((spread, pageIndex) => {
       const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
       const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
-      const storyIds = new Set<string>();
-      for (const frame of textFrames) {
-        if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
-      }
       const expectedSlots = new Set<string>();
-      for (const storyId of storyIds) {
-        const stories = activeStoriesById.get(storyId);
-        if (!stories) continue;
+      const seenStories = new Map<string, IdmlInspectionReport['stories'][number]>();
+      const normalizedStyles: string[] = [];
+      let hasUnclassifiedTextFrame = false;
+
+      for (const frame of textFrames) {
+        if (!frame.parentStoryId) {
+          hasUnclassifiedTextFrame = true;
+          continue;
+        }
+        const stories = activeStoriesById.get(frame.parentStoryId);
+        if (!stories || stories.length === 0) {
+          hasUnclassifiedTextFrame = true;
+          continue;
+        }
         for (const story of stories) {
+          seenStories.set(story.storyId, story);
+          if (story.appliedParagraphStyles.length === 0) {
+            hasUnclassifiedTextFrame = true;
+          }
+          if (story.unsupportedConstructs.some((c) => /table/i.test(c))) {
+            expectedSlots.add('table');
+          }
+          if (story.unsupportedConstructs.some((c) => /footnote|endnote/i.test(c))) {
+            expectedSlots.add('footnote');
+          }
           for (const styleName of story.appliedParagraphStyles) {
             const normalized = normalizeSlot(styleName);
+            normalizedStyles.push(normalized);
             if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) expectedSlots.add('caption');
+            else if (/dipnot|footnote/.test(normalized)) expectedSlots.add('footnote');
+            else if (/tablo|table/.test(normalized)) expectedSlots.add('table');
             else if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) expectedSlots.add('subtitle');
             else if (/heading|arabaslik/.test(normalized)) expectedSlots.add('heading');
             else if (/headline|title|baslik/.test(normalized)) expectedSlots.add('headline');
             else if (/byline|author|yazar|imza/.test(normalized)) expectedSlots.add('byline');
             else if (/quote|alinti/.test(normalized)) expectedSlots.add('pullQuote');
+            else if (/body|govde|metin|normal|paragraf|text/.test(normalized)) expectedSlots.add('body');
+            else hasUnclassifiedTextFrame = true;
           }
         }
       }
-      if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+      if (hasUnclassifiedTextFrame) expectedSlots.add('body');
       if (imageFrames.length > 0) expectedSlots.add('image');
       if (expectedSlots.size === 0) expectedSlots.add('body');
+
+      const totalWords = [...seenStories.values()].reduce((sum, story) => sum + story.wordCount, 0);
+      const hasStyleSignal = (pattern: RegExp) => normalizedStyles.some((style) => pattern.test(style));
+      const contentRole: LayoutArchetype['contentRole'] =
+        hasStyleSignal(/interview|soylesi|roportaj|soru|cevap|question|answer/)
+          ? 'interview'
+          : hasStyleSignal(/siir|poetry|poem|verse|dize/)
+          ? 'poetry'
+          : hasStyleSignal(/elestiri|review|kitap|sinema|kritik/)
+          ? 'review'
+          : hasStyleSignal(/dosya|dossier|special/)
+          ? 'dossier'
+          : imageFrames.length > 0 && (textFrames.length === 0 || (imageFrames.length >= 2 && imageFrames.length >= textFrames.length && totalWords < 300))
+          ? 'photo-essay'
+          : spread.pageCount === 1 && textFrames.length > 0
+          ? 'column'
+          : totalWords > 1500
+          ? 'dossier'
+          : textFrames.length > 0
+          ? 'essay'
+          : 'other';
+
       const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
       const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
@@ -89,7 +133,7 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-        contentRole: 'other' as const,
+        contentRole,
         expectedSlots: [...expectedSlots].sort(),
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],

@@ -565,19 +565,52 @@ export async function inspectIdmlArchiveSession(
         return { rawBounds: localBounds, worldBounds: null, polygon: null };
       }
     });
-    const pages = pageNodes.map((p: any, idx: number) => ({
-      pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
-      name: String(p['@_Name'] || `${idx + 1}`),
-      appliedMaster:
-        p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      // Preserve the established raw IDML attribute semantics. World coordinates
-      // are exposed separately for the structural preview and geometry consumers.
-      geometricBounds: pageGeometries[idx]!.rawBounds,
-      rawBounds: pageGeometries[idx]!.rawBounds,
-      worldBounds: pageGeometries[idx]!.worldBounds,
-      coordinateFrame: 'raw-object' as const,
-      polygon: pageGeometries[idx]!.polygon,
-    }));
+    const parseNonNegativeNumber = (value: unknown): number | null => {
+      if (value === undefined || value === null) return null;
+      const text = String(value).trim();
+      if (text === '') return null;
+      const num = Number(text);
+      return Number.isFinite(num) && num >= 0 ? num : null;
+    };
+    const parseMarginPreference = (pageNode: any) => {
+      const mpNode = Array.isArray(pageNode?.MarginPreference)
+        ? pageNode.MarginPreference[0]
+        : pageNode?.MarginPreference;
+      if (!mpNode || typeof mpNode !== 'object') return undefined;
+      const top = parseNonNegativeNumber(mpNode['@_Top']);
+      const bottom = parseNonNegativeNumber(mpNode['@_Bottom']);
+      const left = parseNonNegativeNumber(mpNode['@_Left']);
+      const right = parseNonNegativeNumber(mpNode['@_Right']);
+      if (top === null || bottom === null || left === null || right === null) return undefined;
+      const rawColCount = parseNonNegativeNumber(mpNode['@_ColumnCount']);
+      const columnCount = rawColCount !== null && Number.isInteger(rawColCount) && rawColCount > 0 ? rawColCount : undefined;
+      const columnGutter = parseNonNegativeNumber(mpNode['@_ColumnGutter']) ?? undefined;
+      return {
+        top,
+        bottom,
+        left,
+        right,
+        ...(columnCount !== undefined ? { columnCount } : {}),
+        ...(columnGutter !== undefined ? { columnGutter } : {}),
+      };
+    };
+    const pages = pageNodes.map((p: any, idx: number) => {
+      const marginPreference = parseMarginPreference(p);
+      return {
+        pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
+        name: String(p['@_Name'] || `${idx + 1}`),
+        appliedMaster:
+          p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
+        // Preserve the established raw IDML attribute semantics. World coordinates
+        // are exposed separately for the structural preview and geometry consumers.
+        geometricBounds: pageGeometries[idx]!.rawBounds,
+        rawBounds: pageGeometries[idx]!.rawBounds,
+        worldBounds: pageGeometries[idx]!.worldBounds,
+        coordinateFrame: 'raw-object' as const,
+        polygon: pageGeometries[idx]!.polygon,
+        ...(marginPreference ? { marginPreference } : {}),
+      };
+    });
 
     // Collect frames at spread level, inside nested groups, and inside page nodes if any
     const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);

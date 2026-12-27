@@ -1,9 +1,11 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import { ExtractedStoryThreading, ExtractedTypographyHierarchy } from './types.ts';
+import { usableFrameBounds } from './geometry-evidence.ts';
 
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
-  textFrames: IdmlTextFrameRecord[]
+  textFrames: IdmlTextFrameRecord[],
+  typography?: Pick<ExtractedTypographyHierarchy, 'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'>
 ): ExtractedStoryThreading[] {
   const frameMap = new Map<string, IdmlTextFrameRecord>();
   for (const f of textFrames) {
@@ -81,18 +83,32 @@ export function extractStoryThreading(
       continuationType = 'intra-spread';
     }
 
-    // Compute estimated word and character capacity from frame geometry
+    // Compute estimated word and character capacity from validated frame geometry
     let totalAreaPt2 = 0;
     for (const f of orderedFrames) {
-      if (f.bounds) {
-        const w = Math.max(0, f.bounds.right - f.bounds.left);
-        const h = Math.max(0, f.bounds.bottom - f.bounds.top);
-        totalAreaPt2 += w * h;
+      if (!f.isVisible) continue;
+      const bounds = usableFrameBounds(f);
+      if (bounds) {
+        const w = bounds.right - bounds.left;
+        const h = bounds.bottom - bounds.top;
+        if (w > 0 && h > 0) {
+          totalAreaPt2 += w * h;
+        }
       }
     }
 
-    // Heuristic capacity: ~0.0042 words per pt^2 for 10pt text on 14pt leading
-    const estimatedWordCapacity = Math.max(50, Math.round(totalAreaPt2 * 0.0042));
+    // Heuristic capacity: ~0.0042 words per pt^2 at 10pt text on 14pt leading, scaled when body typography is known
+    let wordsPerPt2 = 0.0042;
+    const bodySize = typography?.primaryBodyPointSizePt;
+    const bodyLeading = typography?.primaryBodyLeadingPt;
+    if (typeof bodySize === 'number' && Number.isFinite(bodySize) && bodySize > 0) {
+      const effectiveLeading =
+        typeof bodyLeading === 'number' && Number.isFinite(bodyLeading) && bodyLeading > 0
+          ? bodyLeading
+          : bodySize * 1.4;
+      wordsPerPt2 = 0.0042 * ((10 * 14) / (bodySize * effectiveLeading));
+    }
+    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
     const estimatedCharacterCapacity = estimatedWordCapacity * 6;
 
     results.push({
