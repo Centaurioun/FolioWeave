@@ -14,6 +14,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  AlternativeIssuePlanProposal,
   IdmlInspectionReport,
   IssuePlanArticleItem,
   IssuePlanTransitionAuditRecord,
@@ -31,7 +32,17 @@ import type {
   IssuePlanOptimizePreviewPayload,
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
+import { serializeOptimizePreviewInputs } from '../lib/issue-plan-candidate-staging.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { IssuePlanCandidateReviewDrawer } from './IssuePlanCandidateReviewDrawer.tsx';
+
+type StagedCandidateNotice = {
+  candidateId: string;
+  label: string;
+  strategy: AlternativeIssuePlanProposal['strategy'];
+  deferredCount: number;
+  keptCount: number;
+};
 
 type PendingReviewedTransition =
   | {
@@ -101,13 +112,30 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [optimizationPreview, setOptimizationPreview] = useState<IssuePlanOptimizePreviewResponse | null>(null);
+  const [previewInputKey, setPreviewInputKey] = useState<string | null>(null);
+  const [isCandidateDrawerOpen, setIsCandidateDrawerOpen] = useState(false);
+  const [stagedCandidateNotice, setStagedCandidateNotice] = useState<StagedCandidateNotice | null>(null);
+  const candidateDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [pendingTransition, setPendingTransition] = useState<PendingReviewedTransition | null>(null);
   const [transitionReason, setTransitionReason] = useState('');
   const [transitionConfirmed, setTransitionConfirmed] = useState(false);
   const [transitionDialogError, setTransitionDialogError] = useState<string | null>(null);
   const baselineRef = useRef<VersionedIssuePlan | null>(plan);
 
+  const currentPreviewInputKey = useMemo(
+    () =>
+      serializeOptimizePreviewInputs({
+        issueTitle,
+        issueNumber,
+        targetPageBudget,
+        articles: items,
+        sectionConstraints,
+      }),
+    [issueTitle, issueNumber, targetPageBudget, items, sectionConstraints]
+  );
+
   const hasUnsavedPlanChanges = Boolean(baselineRef.current && (
+    stagedCandidateNotice !== null ||
     issueTitle !== baselineRef.current.issueTitle ||
     issueNumber !== baselineRef.current.issueNumber ||
     targetPageBudget !== baselineRef.current.targetPageBudget ||
@@ -137,6 +165,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     baselineRef.current = plan;
     setExternalPlanChanged(false);
     setSaveError(null);
+    setStagedCandidateNotice(null);
+    setIsCandidateDrawerOpen(false);
   }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
@@ -456,6 +486,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       setSectionConstraintsTouched(false);
       setExternalPlanChanged(false);
       setPlanWarnings(res.warnings);
+      setStagedCandidateNotice(null);
+      setIsCandidateDrawerOpen(false);
       setSaveMessage(`Sayı planı doğrulandı ve v${savedPlan.version} olarak kaydedildi.`);
     } catch (err) {
       setSaveError((err as Error).message);
@@ -468,6 +500,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     if (!plan || !onPreviewOptimization) return;
     setPreviewError(null);
     setIsPreviewing(true);
+    const snapshotInputKey = serializeOptimizePreviewInputs({
+      issueTitle,
+      issueNumber,
+      targetPageBudget,
+      articles: items,
+      sectionConstraints,
+    });
     try {
       const result = await onPreviewOptimization({
         planId: plan.planId,
@@ -479,12 +518,37 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
       });
       setOptimizationPreview(result);
+      setPreviewInputKey(snapshotInputKey);
     } catch (err) {
       setPreviewError((err as Error).message);
       setOptimizationPreview(null);
+      setPreviewInputKey(null);
+      setIsCandidateDrawerOpen(false);
     } finally {
       setIsPreviewing(false);
     }
+  };
+
+  const handleStageCandidate = (
+    candidate: AlternativeIssuePlanProposal,
+    stagedItems: IssuePlanArticleItem[]
+  ) => {
+    setItems(stagedItems);
+    setStagedCandidateNotice({
+      candidateId: candidate.candidateId,
+      label: candidate.label,
+      strategy: candidate.strategy,
+      deferredCount: candidate.deferredArticleIds.length,
+      keptCount: stagedItems.length,
+    });
+    setIsCandidateDrawerOpen(false);
+    setSaveMessage(null);
+    setSaveError(null);
+  };
+
+  const handleCloseCandidateDrawer = () => {
+    setIsCandidateDrawerOpen(false);
+    candidateDrawerTriggerRef.current?.focus();
   };
 
   const computePendingTransitionPreview = () => {
@@ -637,6 +701,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       setExternalPlanChanged(false);
       setPlanWarnings(res.warnings);
       setOptimizationPreview(null);
+      setPreviewInputKey(null);
+      setStagedCandidateNotice(null);
+      setIsCandidateDrawerOpen(false);
       closeTransitionDialog();
       setSaveMessage(
         `İncelemeli bölüm geçişi kaydedildi (v${savedPlan.version}${res.transitionRecord ? ` · kayıt: ${res.transitionRecord.transitionId}` : ''}).`
@@ -661,6 +728,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     setSaveError(null);
     setPreviewError(null);
     setOptimizationPreview(null);
+    setPreviewInputKey(null);
+    setStagedCandidateNotice(null);
+    setIsCandidateDrawerOpen(false);
     closeTransitionDialog();
   };
 
@@ -748,6 +818,39 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           <span>{saveMessage}</span>
         </div>
       )}
+      {stagedCandidateNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="p-3.5 bg-[#FFFBEB] border border-[#D97706] rounded-md text-xs text-[#7C2D12] space-y-1"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              Yerel Taslağa Aktarılan Aday: {stagedCandidateNotice.label}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              <span className="rounded border border-[#D6CEBE] bg-white px-1.5 py-0.5 text-[#1C1917]">
+                {stagedCandidateNotice.strategy}
+              </span>
+              <span className="rounded border border-[#D6CEBE] bg-white px-1.5 py-0.5 text-[#1C1917]">
+                heuristic-unmeasured
+              </span>
+              <span className="rounded border border-[#D6CEBE] bg-white px-1.5 py-0.5 text-[#1C1917]">
+                nativeLayoutVerified: false
+              </span>
+              <span className="rounded border border-[#D6CEBE] bg-white px-1.5 py-0.5 text-[#1C1917]">
+                humanApprovalRequired: true
+              </span>
+            </div>
+          </div>
+          <p className="text-[#57534E]">
+            {stagedCandidateNotice.keptCount} makale taslakta tutuldu,{' '}
+            {stagedCandidateNotice.deferredCount} makale ertelendi. Henüz sunucuya kaydedilmedi —
+            kalıcı kayıt için <strong>Doğrula ve Kaydet</strong> veya iptal için{' '}
+            <strong>Taslağı bırak</strong> düğmesini kullanın.
+          </p>
+        </div>
+      )}
       {saveError && (
         <div className="p-3.5 bg-white border border-[#DC2626] rounded-md text-xs text-[#DC2626] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -792,19 +895,35 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
               <p className="text-xs text-[#57534E] mt-0.5">
                 Salt-okunur taslak önizlemesi — kaydedilmiş plan değiştirilmedi. Tüm sayfa tahminleri{' '}
                 <code className="font-mono text-[11px]">heuristic-unmeasured</code> sınıfındadır;{' '}
-                <code className="font-mono text-[11px]">nativeLayoutVerified: false</code>.
+                <code className="font-mono text-[11px]">nativeLayoutVerified: false</code> ·{' '}
+                <code className="font-mono text-[11px]">humanApprovalRequired: true</code>.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setOptimizationPreview(null);
-                setPreviewError(null);
-              }}
-              className="self-start sm:self-auto px-2.5 py-1 text-xs text-[#57534E] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded"
-            >
-              Önizlemeyi Kapat
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              {optimizationPreview && (
+                <button
+                  ref={candidateDrawerTriggerRef}
+                  type="button"
+                  onClick={() => setIsCandidateDrawerOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Adayları İncele ve Aktar</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOptimizationPreview(null);
+                  setPreviewInputKey(null);
+                  setPreviewError(null);
+                  setIsCandidateDrawerOpen(false);
+                }}
+                className="px-2.5 py-1.5 text-xs text-[#57534E] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded"
+              >
+                Önizlemeyi Kapat
+              </button>
+            </div>
           </div>
 
           {previewError && (
@@ -815,6 +934,25 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
           {optimizationPreview && (
             <div className="space-y-4">
+              {/* Compact Candidate & Section Summary Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#E7E2D8] bg-white px-3.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-3 text-[#1C1917]">
+                  <span>
+                    <strong className="font-mono">{optimizationPreview.candidatePlans.length}</strong> aday plan
+                  </span>
+                  <span aria-hidden="true" className="text-[#D6CEBE]">·</span>
+                  <span>
+                    <strong className="font-mono">{optimizationPreview.sections.length}</strong> bölüm özeti
+                  </span>
+                  <span aria-hidden="true" className="text-[#D6CEBE]">·</span>
+                  <span className="font-mono text-[11px] text-[#57534E]">
+                    Plan sürümü: {optimizationPreview.planVersion !== null ? `v${optimizationPreview.planVersion}` : 'yok'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-[#625C56]">
+                  Aday karşılaştırması, bölüm özeti ve erteleme kontrolleri için inceleme çekmecesini açın.
+                </span>
+              </div>
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
                 <div className="p-3 bg-white border border-[#E7E2D8] rounded">
                   <div className="text-[#625C56]">Sezgisel Toplam</div>
@@ -1528,6 +1666,27 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Guided 3-Step Optimization Candidate Review Drawer */}
+      {optimizationPreview && (
+        <IssuePlanCandidateReviewDrawer
+          isOpen={isCandidateDrawerOpen}
+          preview={optimizationPreview}
+          currentPlanVersion={plan.version}
+          externalPlanChanged={externalPlanChanged}
+          previewInputKey={previewInputKey}
+          currentInputKey={currentPreviewInputKey}
+          currentItems={items}
+          sectionConstraints={sectionConstraints}
+          articles={articles}
+          idmlReports={idmlReports}
+          isPreviewing={isPreviewing}
+          onClose={handleCloseCandidateDrawer}
+          onRerunPreview={onPreviewOptimization ? () => void handlePreviewOptimization() : undefined}
+          onReloadPlan={reloadCurrentPlan}
+          onStageCandidate={handleStageCandidate}
+        />
       )}
     </div>
   );

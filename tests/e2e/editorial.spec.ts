@@ -1799,3 +1799,147 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('guides candidate review through 3-step drawer, enforces heuristic acknowledgment & drift gates, preserves unlocked IDML bindings on staging, and saves via versioned PATCH', async ({ page }) => {
+  const projectName = `[Candidate Review Drawer E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+
+  // Upload a second article and an IDML layout so we can verify unlocked story binding preservation
+  await openSection(page, /Kontrol Merkezi/);
+  const uploadFile = async (name: string, buffer: Buffer) => {
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({ name, mimeType: 'application/octet-stream', buffer });
+    await expect(page.getByRole('status')).toContainText(name);
+  };
+  await uploadFile('drawer-second.docx', await buildSyntheticDocxBuffer('simple-article'));
+  await uploadFile('drawer-layout.idml', await buildSyntheticIdmlBuffer('threaded-story'));
+
+  await openSection(page, /Sayı Planlayıcı/);
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Bölüm kısıtı ekle' }).click();
+  const secId = await page.getByLabel('Bölüm kimliği sıra 1').locator('option').nth(1).getAttribute('value');
+  expect(secId).toBeTruthy();
+  await page.getByLabel('Bölüm kimliği sıra 1').selectOption(secId!);
+  await page.getByLabel('Bölüm kimliği sıra 2').selectOption(secId!);
+
+  // Bind unlocked article #1 to an active safe-editable IDML story
+  const bindingSelect1 = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
+  const safeStoryOptionValue = await bindingSelect1
+    .locator('option', { hasText: 'Aktif · Güvenli' })
+    .first()
+    .getAttribute('value');
+  expect(safeStoryOptionValue).toBeTruthy();
+  await bindingSelect1.selectOption(safeStoryOptionValue!);
+  await expect(bindingSelect1).toHaveValue(safeStoryOptionValue!);
+
+  // Save baseline plan v2
+  const apiHeaders = await getLocalApiHeaders(page);
+  const projects = (await (await page.request.get('/api/projects', { headers: apiHeaders })).json()).projects as Array<{ projectId: string; name: string }>;
+  const project = projects.find((p) => p.name === projectName)!;
+  const planId = (await (await page.request.get(`/api/projects/${project.projectId}`, { headers: apiHeaders })).json()).issuePlans[0].planId as string;
+
+  const initialSave = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await initialSave).status()).toBe(200);
+
+  // Run dry-run optimize preview
+  const previewResponsePromise = page.waitForResponse(
+    (res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  const previewResponse = await previewResponsePromise;
+  expect(previewResponse.status()).toBe(200);
+  const previewJson = await previewResponse.json();
+  expect(previewJson.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(previewJson.humanApprovalRequired).toBe(true);
+
+  // Compact summary bar shows candidate count, section count, and drawer trigger
+  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('aday plan');
+  await expect(previewRegion).toContainText('bölüm özeti');
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+  await expect(previewRegion).toContainText('humanApprovalRequired: true');
+
+  // Open guided review drawer and verify Escape closes it cleanly
+  await previewRegion.getByRole('button', { name: 'Adayları İncele ve Aktar' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Aday Planları İncele ve Yerel Taslağa Aktar' });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer).toHaveCount(0);
+
+  // Re-open drawer for full 3-step guided review
+  await previewRegion.getByRole('button', { name: 'Adayları İncele ve Aktar' }).click();
+  await expect(drawer).toBeVisible();
+
+  // Step 1: candidates, section summary table, and placements table
+  await expect(drawer).toContainText('heuristic-unmeasured');
+  await expect(drawer).toContainText('nativeLayoutVerified: false');
+  await expect(drawer).toContainText('humanApprovalRequired: true');
+  await expect(drawer.getByRole('table').first()).toBeVisible();
+  await drawer.getByRole('button', { name: /compact-minimum-pages/ }).click();
+
+  // Accessibility scan on open drawer
+  const axeResults = await new AxeBuilder({ page }).include('[role="dialog"]').analyze();
+  expect(axeResults.violations).toEqual([]);
+
+  // Step 2: deferral impact, section compatibility, and preserved IDML story binding
+  await drawer.getByRole('button', { name: 'Sonraki Adım' }).click();
+  await expect(drawer).toContainText('Ertelenen Makaleler (0)');
+  await expect(drawer).toContainText('Tüm kalıcı bölüm kısıtları uyumlu');
+  await expect(drawer).toContainText('Korunacak IDML Öykü Bağlantıları (1)');
+  await expect(drawer).toContainText('korunacak');
+
+  // Step 3: staging disabled until heuristic acknowledgment checkbox is checked
+  await drawer.getByRole('button', { name: 'Sonraki Adım' }).click();
+  const stageButton = drawer.getByRole('button', { name: 'Adayı Taslağa Aktar' });
+  await expect(stageButton).toBeDisabled();
+
+  // Track PATCH requests to ensure staging NEVER persists
+  let patchCountDuringStage = 0;
+  const onRequest = (req: { method: () => string; url: () => string }) => {
+    if (req.method() === 'PATCH' && req.url().includes(`/api/issue-plans/${planId}`)) {
+      patchCountDuringStage += 1;
+    }
+  };
+  page.on('request', onRequest);
+
+  await drawer.getByRole('checkbox').check();
+  await expect(stageButton).toBeEnabled();
+  await stageButton.click();
+  await expect(drawer).toHaveCount(0);
+  page.off('request', onRequest);
+  expect(patchCountDuringStage).toBe(0);
+
+  // Verify transient staging notice, hasUnsavedPlanChanges ("Taslağı bırak"), and preserved unlocked binding
+  const stagedBanner = page.getByRole('status').filter({ hasText: 'Yerel Taslağa Aktarılan Aday:' });
+  await expect(stagedBanner).toBeVisible();
+  await expect(stagedBanner).toContainText('compact-minimum-pages');
+  await expect(stagedBanner).toContainText('heuristic-unmeasured');
+  await expect(stagedBanner).toContainText('nativeLayoutVerified: false');
+  await expect(stagedBanner).toContainText('humanApprovalRequired: true');
+  await expect(page.getByRole('button', { name: 'Taslağı bırak' })).toBeVisible();
+  await expect(page.getByLabel('Hedef IDML öykü bağlantısı sıra 1')).toHaveValue(safeStoryOptionValue!);
+
+  // Re-opening drawer on the now-drifted draft blocks staging until preview is refreshed
+  await previewRegion.getByRole('button', { name: 'Adayları İncele ve Aktar' }).click();
+  await expect(drawer).toBeVisible();
+  await expect(drawer.getByRole('alert')).toContainText('Önizleme güncel değil');
+  await drawer.getByRole('button', { name: /3\. Sezgisel Onay ve Aktarım/ }).click();
+  await drawer.getByRole('checkbox').check();
+  await expect(drawer.getByRole('button', { name: 'Adayı Taslağa Aktar' })).toBeDisabled();
+  await drawer.getByRole('button', { name: 'İptal' }).click();
+  await expect(drawer).toHaveCount(0);
+
+  // Explicitly save staged draft via "Doğrula ve Kaydet" and verify transient notice clears
+  const finalSave = page.waitForResponse((res) => res.url().endsWith(`/api/issue-plans/${planId}`) && res.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  expect((await finalSave).status()).toBe(200);
+  await expect(stagedBanner).toHaveCount(0);
+  await expect(page.getByRole('status').filter({ hasText: 'Sayı planı doğrulandı' })).toBeVisible();
+});
+
+

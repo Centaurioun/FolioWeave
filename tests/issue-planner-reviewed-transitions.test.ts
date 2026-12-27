@@ -411,13 +411,26 @@ test('POST /api/projects/:id/issue-plans/optimize-preview returns deterministic 
 
   assert.equal(first.response.status, 200, JSON.stringify(first.json));
   assert.equal(first.json.dryRun, true);
+  assert.equal(first.json.readOnlyPreview, true);
   assert.equal(first.json.evidenceClassification, 'heuristic-unmeasured');
   assert.equal(first.json.nativeLayoutVerified, false);
+  assert.equal(first.json.humanApprovalRequired, true);
+  assert.equal(first.json.planVersion, versionBefore);
+  assert.match(first.json.inputDigest, /^[a-f0-9]{64}$/);
   assert.equal(first.json.budgetReport.evidenceClassification, 'heuristic-unmeasured');
   assert.equal(first.json.budgetReport.nativeLayoutVerified, false);
   assert.equal(first.json.placements.length, 2);
   assert.equal(typeof first.json.budgetReport.totalParityPaddingPages, 'number');
   assert.deepEqual(first.json, second.json);
+
+  // Mutating draft inputs yields a different deterministic inputDigest
+  const mutatedPreview = await apiRequest(baseUrl, 'POST', `/api/projects/${project.projectId}/issue-plans/optimize-preview`, {
+    ...previewPayload,
+    targetPageBudget: 24,
+  });
+  assert.equal(mutatedPreview.response.status, 200, JSON.stringify(mutatedPreview.json));
+  assert.match(mutatedPreview.json.inputDigest, /^[a-f0-9]{64}$/);
+  assert.notEqual(mutatedPreview.json.inputDigest, first.json.inputDigest);
 
   // Verify read-only: plan version and title were NOT mutated
   const afterPlan = repository.getIssuePlan('optimize-preview-plan')!;

@@ -228,8 +228,12 @@ export interface IssuePlanOptimizePreviewPayload {
 
 export interface IssuePlanOptimizePreviewResponse {
   dryRun: true;
+  readOnlyPreview: true;
   evidenceClassification: 'heuristic-unmeasured';
   nativeLayoutVerified: false;
+  humanApprovalRequired: true;
+  planVersion: number | null;
+  inputDigest?: string;
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;

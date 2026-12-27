@@ -16,6 +16,7 @@ import {
   planWholeIssue,
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
+import { serializeOptimizePreviewInputs } from '../lib/issue-plan-candidate-staging.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export const MAX_OPTIMIZE_PREVIEW_ARTICLES = 250;
@@ -39,6 +40,7 @@ export interface IssuePlanOptimizePreviewResult {
   nativeLayoutVerified: false;
   humanApprovalRequired: true;
   planVersion: number | null;
+  inputDigest?: string;
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;
@@ -328,14 +330,29 @@ export async function previewIssuePlanOptimization(
   const knownArticleIds = new Set(snapshot.articles.map((article) => article.articleId));
   const knownArchetypeIds = new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId));
   const currentVersion = existingPlan?.version ?? 1;
+  const resolvedIssueTitle = payload.issueTitle ?? existingPlan?.issueTitle ?? snapshot.project.name;
+  const resolvedIssueNumber = payload.issueNumber ?? existingPlan?.issueNumber ?? '1';
+  const inputDigest = crypto
+    .createHash('sha256')
+    .update(
+      serializeOptimizePreviewInputs({
+        issueTitle: resolvedIssueTitle,
+        issueNumber: resolvedIssueNumber,
+        targetPageBudget: payload.targetPageBudget,
+        articles: payload.articles,
+        sectionConstraints,
+      }),
+      'utf8'
+    )
+    .digest('hex');
 
   try {
     const planned = planWholeIssue({
       planId: existingPlan?.planId ?? payload.planId ?? `preview-${projectId}`,
       projectId,
       publicationId: existingPlan?.publicationId ?? snapshot.project.publicationTitle,
-      issueTitle: payload.issueTitle ?? existingPlan?.issueTitle ?? snapshot.project.name,
-      issueNumber: payload.issueNumber ?? existingPlan?.issueNumber ?? '1',
+      issueTitle: resolvedIssueTitle,
+      issueNumber: resolvedIssueNumber,
       targetPageBudget: payload.targetPageBudget,
       articles: orderedArticles,
       version: currentVersion,
@@ -380,6 +397,7 @@ export async function previewIssuePlanOptimization(
       nativeLayoutVerified: false,
       humanApprovalRequired: true,
       planVersion: finalPlan?.version ?? null,
+      inputDigest,
       placements: planned.placements,
       sections: planned.sections,
       budgetReport,
