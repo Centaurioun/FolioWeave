@@ -10,7 +10,12 @@ import {
   formatDirectEmphasisLabel,
   formatEmphasisKeyLabel,
 } from './composerEmphasis.ts';
-import { type ArticleStyleGroupSummary } from './composerModel.ts';
+import {
+  type ArticleComposerMappingState,
+  type ArticleStyleGroupSummary,
+  getMappingForStyleGroup,
+  type ResolvedArticleEmphasisState,
+} from './composerModel.ts';
 
 export interface ComposerStyleGroupEmphasisSelectorsProps {
   articleId: string;
@@ -152,5 +157,87 @@ export function ComposerArticleEmphasisSummaryTable({
         </tbody>
       </table>
     </div>
+  );
+}
+
+export interface ComposerStyleGroupReviewTableProps {
+  styleGroups: ArticleStyleGroupSummary[];
+  articleMapping: ArticleComposerMappingState | undefined;
+  resolvedEmphasis: ResolvedArticleEmphasisState;
+  stylesById: Map<string, IdmlStyleRecord>;
+}
+
+export function ComposerStyleGroupReviewTable({
+  styleGroups,
+  articleMapping,
+  resolvedEmphasis,
+  stylesById,
+}: ComposerStyleGroupReviewTableProps) {
+  return (
+    <table className="w-full border-collapse text-left text-xs">
+      <thead>
+        <tr className="border-b border-[#E7E2D8] text-[#625C56]">
+          <th className="py-1 font-medium">Rol / Kaynak stili</th>
+          <th className="py-1 font-medium">Paragraf / Karakter stili</th>
+        </tr>
+      </thead>
+      <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
+        {styleGroups.map((styleGroup) => {
+          const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
+          const paragraphStyle = mapped?.paragraphStyleId
+            ? stylesById.get(mapped.paragraphStyleId)
+            : undefined;
+          const onlyEmphasisKey =
+            !styleGroup.requiresEmphasisMappings && styleGroup.distinctEmphasisKeys.length === 1
+              ? styleGroup.distinctEmphasisKeys[0]
+              : undefined;
+          const resolvedSingleCharStyleId =
+            mapped?.characterStyleId ??
+            (onlyEmphasisKey
+              ? resolvedEmphasis.mappings?.[onlyEmphasisKey] ??
+                articleMapping?.emphasisStyleMappings?.[onlyEmphasisKey]
+              : undefined);
+          const characterStyle = resolvedSingleCharStyleId
+            ? stylesById.get(resolvedSingleCharStyleId)
+            : undefined;
+          const emphasisParts: string[] = [];
+          if (styleGroup.requiresEmphasisMappings) {
+            for (const emphasisKey of styleGroup.distinctEmphasisKeys) {
+              const mappedId =
+                resolvedEmphasis.mappings?.[emphasisKey] ??
+                articleMapping?.emphasisStyleMappings?.[emphasisKey];
+              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+              emphasisParts.push(
+                `${formatEmphasisKeyLabel(emphasisKey)}: ${mappedStyle?.name ?? 'atanmadı'}`
+              );
+            }
+            for (const charStyleName of styleGroup.distinctCharacterStyleNames) {
+              const mappedId =
+                resolvedEmphasis.mappings?.characterStyles?.[charStyleName] ??
+                articleMapping?.emphasisStyleMappings?.characterStyles?.[charStyleName];
+              const mappedStyle = mappedId ? stylesById.get(mappedId) : undefined;
+              emphasisParts.push(`${charStyleName}: ${mappedStyle?.name ?? 'atanmadı'}`);
+            }
+          }
+          const styleSummary =
+            styleGroup.requiresEmphasisMappings && emphasisParts.length > 0
+              ? `${paragraphStyle?.name ?? 'atanmadı'} · ${emphasisParts.join(', ')}`
+              : styleGroup.mixedCharacterStyleBlocks
+              ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? 'atanmadı'})`
+              : styleGroup.needsCharacterStyle
+              ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
+              : paragraphStyle?.name ?? 'atanmadı';
+          const rowLabel = styleGroup.hasSiblingSourceStyles
+            ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
+            : `${styleGroup.role} (${styleGroup.blockCount})`;
+          return (
+            <tr key={styleGroup.groupKey}>
+              <td className="py-1.5 pr-2 text-[#57534E]">{rowLabel}</td>
+              <td className="py-1.5 break-words">{styleSummary}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }

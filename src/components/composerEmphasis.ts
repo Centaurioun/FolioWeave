@@ -338,3 +338,131 @@ export function suggestEmphasisStyleMappings(input: {
 
   return next;
 }
+
+export function updateArticleEmphasisStyleMapping<
+  T extends {
+    targetStoryId: string;
+    seededFromPlan: boolean;
+    roleStyles: Record<string, { paragraphStyleId: string | null; characterStyleId: string | null }>;
+    emphasisStyleMappings?: ArticleEmphasisStyleMappingState;
+  },
+>(
+  previous: Record<string, T>,
+  articleId: string,
+  emphasisKey: BlockDirectEmphasisKey,
+  value: string
+): Record<string, T> {
+  const current =
+    previous[articleId] ??
+    ({
+      targetStoryId: '',
+      seededFromPlan: false,
+      roleStyles: {},
+    } as T);
+  const nextEmphasis = { ...(current.emphasisStyleMappings ?? {}) };
+  if (value) {
+    nextEmphasis[emphasisKey] = value;
+  } else {
+    delete nextEmphasis[emphasisKey];
+  }
+  return {
+    ...previous,
+    [articleId]: {
+      ...current,
+      emphasisStyleMappings: nextEmphasis,
+    },
+  };
+}
+
+export function updateArticleNamedCharacterStyleMapping<
+  T extends {
+    targetStoryId: string;
+    seededFromPlan: boolean;
+    roleStyles: Record<string, { paragraphStyleId: string | null; characterStyleId: string | null }>;
+    emphasisStyleMappings?: ArticleEmphasisStyleMappingState;
+  },
+>(
+  previous: Record<string, T>,
+  articleId: string,
+  docxStyleName: string,
+  value: string
+): Record<string, T> {
+  const current =
+    previous[articleId] ??
+    ({
+      targetStoryId: '',
+      seededFromPlan: false,
+      roleStyles: {},
+    } as T);
+  const nextCharStyles = { ...(current.emphasisStyleMappings?.characterStyles ?? {}) };
+  if (value) {
+    nextCharStyles[docxStyleName] = value;
+  } else {
+    delete nextCharStyles[docxStyleName];
+  }
+  const nextEmphasis = { ...(current.emphasisStyleMappings ?? {}) };
+  if (Object.keys(nextCharStyles).length > 0) {
+    nextEmphasis.characterStyles = nextCharStyles;
+  } else {
+    delete nextEmphasis.characterStyles;
+  }
+  return {
+    ...previous,
+    [articleId]: {
+      ...current,
+      emphasisStyleMappings: nextEmphasis,
+    },
+  };
+}
+
+export function applyArticleEmphasisSuggestionsToMappings<
+  T extends {
+    targetStoryId: string;
+    seededFromPlan: boolean;
+    roleStyles: Record<string, { paragraphStyleId: string | null; characterStyleId: string | null }>;
+    emphasisStyleMappings?: ArticleEmphasisStyleMappingState;
+  },
+>(input: {
+  previous: Record<string, T>;
+  articleId: string;
+  groups: ReadonlyArray<{
+    distinctEmphasisKeys: readonly BlockDirectEmphasisKey[];
+    distinctCharacterStyleNames: readonly string[];
+  }>;
+  characterStyles: readonly Pick<IdmlStyleRecord, 'styleId' | 'name'>[];
+}): Record<string, T> {
+  const { previous, articleId, groups, characterStyles } = input;
+  const observedEmphasisKeys: BlockDirectEmphasisKey[] = [];
+  const observedCharacterStyleNames: string[] = [];
+  for (const group of groups) {
+    for (const key of group.distinctEmphasisKeys) {
+      if (!observedEmphasisKeys.includes(key)) observedEmphasisKeys.push(key);
+    }
+    for (const name of group.distinctCharacterStyleNames) {
+      if (!observedCharacterStyleNames.includes(name)) observedCharacterStyleNames.push(name);
+    }
+  }
+  if (observedEmphasisKeys.length === 0 && observedCharacterStyleNames.length === 0) {
+    return previous;
+  }
+  const current =
+    previous[articleId] ??
+    ({
+      targetStoryId: '',
+      seededFromPlan: false,
+      roleStyles: {},
+    } as T);
+  const suggested = suggestEmphasisStyleMappings({
+    observedEmphasisKeys,
+    observedCharacterStyleNames,
+    characterStyles,
+    existing: current.emphasisStyleMappings,
+  });
+  return {
+    ...previous,
+    [articleId]: {
+      ...current,
+      emphasisStyleMappings: suggested,
+    },
+  };
+}
