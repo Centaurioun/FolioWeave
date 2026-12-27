@@ -437,6 +437,7 @@ test('Direct DOCX pipeline rejects invalid overflowLayout with OVERFLOW_YERLESIM
               workspaceRoot: tempDir,
               outputDir: outputScope,
               runId,
+              durableLockOptions: { lockFilePath: path.join(tempDir, 'machine.lock') },
               admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
               jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
                 onBeforeDispatchCalled = true;
@@ -547,6 +548,7 @@ test('Direct DOCX pipeline with valid bound overflowLayout succeeds end-to-end',
         workspaceRoot: tempDir,
         outputDir: outputScope,
         runId,
+        durableLockOptions: { lockFilePath: path.join(tempDir, 'machine.lock') },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
           onBeforeDispatchCalled = true;
@@ -647,6 +649,7 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
             workspaceRoot: tempDir,
             outputDir: outputScope,
             runId,
+            durableLockOptions: { lockFilePath: path.join(tempDir, 'machine.lock') },
             admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
             jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
               onBeforeDispatchCalled = true;
