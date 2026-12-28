@@ -8,10 +8,13 @@ Use a new destination path for each backup and restore. Existing destinations ar
 
 ```sh
 ./node_modules/.bin/tsx tools/local-backup.ts create-application "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-backup-20261026"
+./node_modules/.bin/tsx tools/local-backup.ts create-application --exclude-orphan-artifacts "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-backup-20261026"
 ./node_modules/.bin/tsx tools/local-backup.ts restore-application "/secure/location/folio-backup-20261026" "/new/private/folio-data"
 ```
 
 The legacy `create` and `restore` operations continue to handle one `ProjectRepository` workspace. The application operations are bounded to 1 GiB and 20,000 files by default. Payload and manifest files are SHA-256 checked; files and directories are created with owner-only permissions. Symlinks, hard links, traversal paths, unmanifested content, incomplete backups, corrupt hashes and existing destinations are refused. Restore builds a private staging tree and publishes it atomically.
+
+By default, `create-application` fails closed when any unmanifested orphan artifact blob exists under `artifacts-v1/objects/<kind>` and reports a bounded list of offending artifact IDs. When an operator needs an immediate offline snapshot before investigating an interrupted artifact write, `create-application --exclude-orphan-artifacts` acquires the same exclusive data-root lease, validates `artifacts-v1/artifact-manifest-v1.json`, skips only verified regular single-link owner-only unmanifested `art_<uuid>.blob` files during backup staging, and prints their artifact IDs, kinds, sizes, and SHA-256 digests in the `excludedOrphanArtifacts` stdout JSON array. It never modifies, moves, quarantines, or deletes any file in `FOLIOWEAVE_DATA_DIR`, and it continues failing closed on missing or corrupt manifested artifacts, invalid manifests, symlinks, hard links, non-private permissions, or unexpected filenames. `--exclude-orphan-artifacts` is strictly rejected on `restore-application` (as well as legacy `create` and `restore`); `restore-application` always fails closed if any unmanifested blob exists inside a backup bundle.
 
 ## Consistency boundary
 

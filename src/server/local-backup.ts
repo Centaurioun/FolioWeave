@@ -6,15 +6,24 @@ import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
+  readPrivateManifestFile as readPrivateFile,
+  requireAbsolutePath as requireAbsolute,
+  requirePrivateDirectory,
   streamCopyAndHashPrivateFile,
   streamCopyAndHashPrivateFileWithIdentity,
   streamHashPrivateFileWithIdentity,
+  syncDirectory,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
   type RepositoryDryRunResult,
   type VerifiedFileDigest,
 } from './backup-verifier.ts';
+import {
+  prepareArtifactOrphanExclusion, sortExcludedOrphanArtifacts, tryRecordExcludedOrphanArtifact, verifyArtifactManifestUnchanged,
+  type ArtifactOrphanExclusionContext, type ExcludedOrphanArtifactRecord,
+} from './local-backup-artifact-orphans.ts';
+export type { ExcludedOrphanArtifactRecord };
 import {
   PROJECT_SOURCE_FILE_ID,
   classifySourceBlobEntries,
@@ -95,6 +104,8 @@ export interface LocalBackupOptions {
   dryRunRepositoryLoad?: boolean;
   maxDryRunBlobBytes?: number;
   onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  /** Opt-in for createApplicationBackup only: skip verified unmanifested artifact blobs without mutating dataRoot. */
+  excludeOrphanArtifacts?: boolean;
   /** Deterministic fault points used by focused recovery/atomicity tests. */
   fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
@@ -109,6 +120,8 @@ export interface LocalBackupResult {
     verifiedBlobTotalBytes: number;
     repositoryDryRun: RepositoryDryRunResult;
   };
+  /** Present for createApplicationBackup when excludeOrphanArtifacts is enabled. */
+  excludedOrphanArtifacts?: ExcludedOrphanArtifactRecord[];
 }
 
 export interface LocalDataLease {
@@ -415,6 +428,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
 }
 
 export async function createLocalBackup(sourceRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
+  if (options.excludeOrphanArtifacts) throw new Error('excludeOrphanArtifacts is only supported for createApplicationBackup');
   const source = requireAbsolute(sourceRoot, 'source workspace');
   const lease = await acquireLocalDataLease(dirname(source), { adjustRootPermissions: false });
   try { return await createLocalBackupUnlocked(sourceRoot, destination, options); }
@@ -513,6 +527,7 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
 }
 
 export async function restoreLocalBackup(backupRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
+  if (options.excludeOrphanArtifacts) throw new Error('excludeOrphanArtifacts is only supported for createApplicationBackup');
   const target = requireAbsolute(destination, 'restore destination');
   // A legacy workspace may be restored beneath an arbitrary user-selected parent.
   // projects-v1 under the configured application root shares the server's lease;
@@ -554,6 +569,9 @@ export async function createApplicationBackup(dataRoot: string, destination: str
   if (await exists(target)) throw new Error('Application backup destination already exists');
   const lease = await acquireLocalDataLease(source);
   try {
+    const orphanExclusion = options.excludeOrphanArtifacts
+      ? await prepareArtifactOrphanExclusion(join(source, 'artifacts-v1'))
+      : undefined;
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -563,7 +581,7 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       const from = join(source, storeRoot);
       const to = join(payload, storeRoot);
       await requirePrivateDirectory(from, `${storeRoot} store`);
-      await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed);
+      await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed, storeRoot === 'artifacts-v1' ? orphanExclusion : undefined);
     }
     if (state.fileMap.size === 0) throw new Error('Application backup has no durable payload');
     if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
@@ -619,12 +637,16 @@ export async function createApplicationBackup(dataRoot: string, destination: str
     });
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
-    return { backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: state.totalBytes, manifestPath: join(target, APPLICATION_MANIFEST) };
+    return {
+      backupId: manifest.backupId, fileCount: manifest.fileCount, totalBytes: state.totalBytes, manifestPath: join(target, APPLICATION_MANIFEST),
+      ...(orphanExclusion ? { excludedOrphanArtifacts: sortExcludedOrphanArtifacts(orphanExclusion.excludedOrphanArtifacts) } : {}),
+    };
   } finally { await lease.release(); }
 }
 
 /** Verifies a complete application backup and atomically publishes a new data root. */
 export async function restoreApplicationBackup(backupRoot: string, destination: string, options: LocalBackupOptions = {}): Promise<LocalBackupResult> {
+  if (options.excludeOrphanArtifacts) throw new Error('excludeOrphanArtifacts is not supported for restoreApplicationBackup');
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
   const maxFiles = checkedLimit(options.maxFiles ?? DEFAULT_MAX_FILES, DEFAULT_MAX_FILES, 'maxFiles');
   const backup = await requirePrivateDirectory(backupRoot, 'application backup');
@@ -748,12 +770,14 @@ async function collectApplicationStore(
   maxBytes: number,
   maxFiles: number,
   onFileHashed?: LocalBackupOptions['onFileHashed'],
+  orphanExclusion?: ArtifactOrphanExclusionContext,
 ): Promise<void> {
   await mkdir(destination, { mode: 0o700 });
   const visit = async (current: string, relativePath: string): Promise<void> => {
     const metadata = await lstat(current);
     if (metadata.isSymbolicLink() || !ownedByCurrentUser(metadata.uid) || (metadata.mode & 0o077) !== 0) throw new Error(`Unsafe ${storeRoot} backup path`);
     if (metadata.isDirectory()) {
+      if (storeRoot === 'artifacts-v1' && relativePath.startsWith('objects/') && relativePath.split('/').length > 2) throw new Error(`Unsafe ${storeRoot} backup path`);
       validateApplicationPath(`${storeRoot}/${relativePath}`);
       for (const name of (await readdir(current)).sort()) {
         const nextRelative = relativePath ? `${relativePath}/${name}` : name;
@@ -763,6 +787,7 @@ async function collectApplicationStore(
       return;
     }
     if (!metadata.isFile() || metadata.nlink !== 1) throw new Error(`Backup payload must be a single-link regular file: ${relativePath}`);
+    if (orphanExclusion && await tryRecordExcludedOrphanArtifact(orphanExclusion, current, relativePath, DEFAULT_MAX_BYTES)) return;
     const path = `${storeRoot}/${relativePath}`;
     if (state.fileMap.size + 1 > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
     const remainingBytes = maxBytes - state.totalBytes;
@@ -770,6 +795,7 @@ async function collectApplicationStore(
     const destinationPath = join(destination, ...relativePath.split('/'));
     await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
     const copied = await streamCopyAndHashPrivateFileWithIdentity(current, destinationPath, remainingBytes, path);
+    if (orphanExclusion && relativePath === 'artifact-manifest-v1.json') verifyArtifactManifestUnchanged(orphanExclusion, copied);
     onFileHashed?.({ path, phase: 'transfer' });
     state.totalBytes += copied.sizeBytes;
     state.fileMap.set(path, { path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
@@ -983,20 +1009,6 @@ function checkedLimit(value: number, ceiling: number, label: string): number {
   return value;
 }
 
-function requireAbsolute(value: string, label: string): string {
-  if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) throw new Error(`${label} must be absolute`);
-  const resolved = resolve(value);
-  if (resolved !== value) throw new Error(`${label} must not contain traversal or noncanonical segments`);
-  return resolved;
-}
-
-async function requirePrivateDirectory(value: string, label: string): Promise<string> {
-  const root = requireAbsolute(value, label);
-  const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) throw new Error(`${label} must be an owner-only, owned, non-symlink directory`);
-  return await realpath(root);
-}
-
 async function requireDirectory(value: string, label: string): Promise<string> {
   const root = requireAbsolute(value, label);
   const metadata = await lstat(root);
@@ -1004,30 +1016,10 @@ async function requireDirectory(value: string, label: string): Promise<string> {
   return await realpath(root);
 }
 
-async function readPrivateFile(value: string, maxBytes: number, label: string): Promise<Buffer> {
-  const before = await lstat(value);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  const file = await open(value, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  try {
-    const after = await file.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || !ownedByCurrentUser(after.uid) || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) throw new Error(`${label} changed while being read`);
-    const bytes = await file.readFile();
-    if (bytes.length !== after.size) throw new Error(`${label} changed while being read`);
-    const finalStat = await lstat(value);
-    if (!finalStat.isFile() || finalStat.isSymbolicLink() || finalStat.nlink !== 1 || (finalStat.mode & 0o077) !== 0 || !ownedByCurrentUser(finalStat.uid) || finalStat.dev !== after.dev || finalStat.ino !== after.ino || finalStat.size !== bytes.length) throw new Error(`${label} changed while being read`);
-    return bytes;
-  } finally { await file.close(); }
-}
-
 async function writePrivateFile(filePath: string, bytes: Buffer): Promise<void> {
   const file = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
   await chmod(filePath, 0o600);
-}
-
-async function syncDirectory(value: string): Promise<void> {
-  const file = await open(value, constants.O_RDONLY);
-  try { await file.sync(); } finally { await file.close(); }
 }
 
 async function exists(value: string): Promise<boolean> {

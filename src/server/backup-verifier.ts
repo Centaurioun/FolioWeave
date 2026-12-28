@@ -28,17 +28,18 @@ export interface RepositoryDryRunResult {
 
 const WORKSPACE = 'workspace-v1.json';
 const SOURCES = 'source-bytes';
-const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
-const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
-const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
-function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
+export const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
+export const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
+export const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
+export function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
   return kind === 'source' || kind === 'derivative' || kind === 'report';
 }
 
-const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
+export const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+const MAX_REPORTED_ARTIFACT_IDS = 10;
 
-type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
 export interface VerifiedFileDigest {
   sizeBytes: number;
@@ -117,7 +118,7 @@ function ownedByCurrentUser(uid: number): boolean {
   return process.getuid === undefined || uid === process.getuid();
 }
 
-function requireAbsolutePath(value: string, label: string): string {
+export function requireAbsolutePath(value: string, label: string): string {
   if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) {
     throw new Error(`${label} must be absolute`);
   }
@@ -128,7 +129,7 @@ function requireAbsolutePath(value: string, label: string): string {
   return resolved;
 }
 
-async function requirePrivateDirectory(value: string, label: string): Promise<string> {
+export async function requirePrivateDirectory(value: string, label: string): Promise<string> {
   const root = requireAbsolutePath(value, label);
   const metadata = await lstat(root);
   if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) {
@@ -149,7 +150,7 @@ async function ensurePrivateDirectory(value: string, label: string): Promise<str
   }
 }
 
-async function syncDirectory(value: string): Promise<void> {
+export async function syncDirectory(value: string): Promise<void> {
   const file = await open(value, constants.O_RDONLY);
   try {
     await file.sync();
@@ -158,7 +159,7 @@ async function syncDirectory(value: string): Promise<void> {
   }
 }
 
-async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
+export async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
@@ -558,6 +559,74 @@ export async function verifyProjectStore(
   return { projectIds, filesById, verifiedBlobTotalBytes, dryRun };
 }
 
+export interface ParsedArtifactManifest {
+  artifactRecords: NativeArtifactMetadata[];
+  artifactsById: Map<string, NativeArtifactMetadata>;
+  artifactsByKind: Map<ArtifactKind, Map<string, NativeArtifactMetadata>>;
+}
+
+export function parseAndValidateArtifactManifest(artifactBytes: Buffer): ParsedArtifactManifest {
+  let artifactRecords: NativeArtifactMetadata[];
+  try {
+    const raw = JSON.parse(artifactBytes.toString('utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
+    const record = raw as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (record.schemaVersion !== 1 || !Array.isArray(record.artifacts) || keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')) {
+      throw new Error();
+    }
+    artifactRecords = record.artifacts.map((item: unknown) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error();
+      const copy = { ...(item as Record<string, unknown>) };
+      delete copy.materializations;
+      return NativeArtifactMetadataSchema.parse(copy);
+    });
+  } catch {
+    throw new Error('Artifact backup manifest is invalid');
+  }
+
+  const artifactsById = new Map<string, NativeArtifactMetadata>();
+  const artifactsByKind = new Map<ArtifactKind, Map<string, NativeArtifactMetadata>>([
+    ['source', new Map()],
+    ['derivative', new Map()],
+    ['report', new Map()],
+  ]);
+
+  for (const entry of artifactRecords) {
+    if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
+      throw new Error('Artifact backup manifest is invalid');
+    }
+    artifactsById.set(entry.artifactId, entry);
+    artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
+  }
+
+  return { artifactRecords, artifactsById, artifactsByKind };
+}
+
+function formatBoundedArtifactCategory(label: string, items: readonly string[]): string | null {
+  if (items.length === 0) return null;
+  const sorted = [...new Set(items)].sort();
+  const shown = sorted.slice(0, MAX_REPORTED_ARTIFACT_IDS);
+  const overflow = sorted.length - shown.length;
+  return overflow > 0 ? `${label}=${shown.join(', ')} (+${overflow} more)` : `${label}=${shown.join(', ')}`;
+}
+
+function createArtifactIntegrityError(details: {
+  orphanIds?: readonly string[];
+  missingIds?: readonly string[];
+  corruptIds?: readonly string[];
+  unexpectedEntries?: readonly string[];
+}): Error {
+  const sections = [
+    formatBoundedArtifactCategory('orphans', details.orphanIds ?? []),
+    formatBoundedArtifactCategory('missing', details.missingIds ?? []),
+    formatBoundedArtifactCategory('corrupt', details.corruptIds ?? []),
+    formatBoundedArtifactCategory('unexpected', details.unexpectedEntries ?? []),
+  ].filter((section): section is string => section !== null);
+  const suffix = sections.length > 0 ? ` (${sections.join('; ')})` : '';
+  return new Error(`Artifact backup failed integrity or orphan checks${suffix}`);
+}
+
 /**
  * Standalone streaming cross-store verifier and normalizer for an application payload
  * (`projects-v1`, `artifacts-v1`, `native-jobs-v1`).
@@ -604,39 +673,7 @@ export async function verifyAndNormalizeApplicationPayload(
     }
   }
 
-  let artifactRecords: NativeArtifactMetadata[];
-  try {
-    const raw = JSON.parse(artifactBytes.toString('utf8')) as unknown;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
-    const record = raw as Record<string, unknown>;
-    const keys = Object.keys(record);
-    if (record.schemaVersion !== 1 || !Array.isArray(record.artifacts) || keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')) {
-      throw new Error();
-    }
-    artifactRecords = record.artifacts.map((item: unknown) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error();
-      const copy = { ...(item as Record<string, unknown>) };
-      delete copy.materializations;
-      return NativeArtifactMetadataSchema.parse(copy);
-    });
-  } catch {
-    throw new Error('Artifact backup manifest is invalid');
-  }
-
-  const artifactsById = new Map<string, NativeArtifactMetadata>();
-  const artifactsByKind = new Map<ArtifactKind, Map<string, NativeArtifactMetadata>>([
-    ['source', new Map()],
-    ['derivative', new Map()],
-    ['report', new Map()],
-  ]);
-
-  for (const entry of artifactRecords) {
-    if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
-      throw new Error('Artifact backup manifest is invalid');
-    }
-    artifactsById.set(entry.artifactId, entry);
-    artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
-  }
+  const { artifactRecords, artifactsById, artifactsByKind } = parseAndValidateArtifactManifest(artifactBytes);
 
   const normalizedArtifactBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: artifactRecords }));
   if (Buffer.compare(normalizedArtifactBytes, artifactBytes) !== 0) {
@@ -645,21 +682,39 @@ export async function verifyAndNormalizeApplicationPayload(
   }
 
   const objectsRoot = await ensurePrivateDirectory(join(artifactRoot, 'objects'), 'artifact objects directory');
+  const orphanIds: string[] = [];
+  const missingIds: string[] = [];
+  const unexpectedEntries: string[] = [];
   for (const kind of ARTIFACT_KINDS) {
     const kindDir = await ensurePrivateDirectory(join(objectsRoot, kind), `artifact ${kind} directory`);
-    const names = await readdir(kindDir);
+    const names = (await readdir(kindDir)).sort();
     const expected = artifactsByKind.get(kind)!;
-    if (names.length !== expected.size) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
-    }
+    const presentIds = new Set<string>();
     for (const name of names) {
       const match = ARTIFACT_BLOB_NAME.exec(name);
-      if (!match || !expected.has(match[1]!)) {
-        throw new Error('Artifact backup failed integrity or orphan checks');
+      if (!match) {
+        unexpectedEntries.push(`${kind}/${name}`);
+        continue;
+      }
+      const artifactId = match[1]!;
+      if (!expected.has(artifactId)) {
+        orphanIds.push(artifactId);
+        continue;
+      }
+      presentIds.add(artifactId);
+    }
+    for (const artifactId of expected.keys()) {
+      if (!presentIds.has(artifactId)) {
+        missingIds.push(artifactId);
       }
     }
   }
+  if (orphanIds.length > 0 || missingIds.length > 0 || unexpectedEntries.length > 0) {
+    throw createArtifactIntegrityError({ orphanIds, missingIds, unexpectedEntries });
+  }
 
+  const corruptIds: string[] = [];
+  const runtimeMissingIds: string[] = [];
   const sourceArtifacts = artifactsByKind.get('source')!;
   for (const artifact of artifactsById.values()) {
     const relPath = `artifacts-v1/objects/${artifact.kind}/${artifact.artifactId}.blob`;
@@ -672,11 +727,17 @@ export async function verifyAndNormalizeApplicationPayload(
         label: relPath,
         onFileHashed: options.onFileHashed,
       });
-    } catch {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        runtimeMissingIds.push(artifact.artifactId);
+      } else {
+        corruptIds.push(artifact.artifactId);
+      }
+      continue;
     }
     if (!valid) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+      corruptIds.push(artifact.artifactId);
+      continue;
     }
 
     if (!projectIds.has(artifact.projectId)) {
@@ -688,6 +749,9 @@ export async function verifyAndNormalizeApplicationPayload(
         throw new Error(`Artifact backup has a missing or foreign source lineage: ${artifact.artifactId}`);
       }
     }
+  }
+  if (corruptIds.length > 0 || runtimeMissingIds.length > 0) {
+    throw createArtifactIntegrityError({ missingIds: runtimeMissingIds, corruptIds });
   }
 
   // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
