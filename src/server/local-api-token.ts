@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import { lstatSync, unlinkSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export const LOCAL_API_TOKEN_HEADER = 'X-FolioWeave-Local-Token';
 export const LOCAL_API_TOKEN_HEADER_LOWER = 'x-folioweave-local-token';
@@ -57,4 +62,86 @@ export function buildLocalApiTokenCookieHeader(token: string): string {
     throw new Error('INVALID_LOCAL_API_TOKEN');
   }
   return `${LOCAL_API_TOKEN_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/api`;
+}
+
+export interface LocalApiTokenFileHandle {
+  readonly tokenPath: string;
+  readonly dev: number;
+  readonly ino: number;
+  cleanup(): Promise<void>;
+  cleanupSync(): void;
+}
+
+export interface WriteLocalApiTokenFileOptions {
+  dataRoot: string;
+  token: string;
+  fenceToken?: WriterFenceToken;
+  onBeforeRename?: () => void | Promise<void>;
+}
+
+/**
+ * Publishes `local-api-token` atomically under WriterFenceToken and returns an
+ * inode-verified cleanup handle that only unlinks the exact `(dev, ino)` written
+ * by this server instance.
+ */
+export async function writeLocalApiTokenFile(options: WriteLocalApiTokenFileOptions): Promise<LocalApiTokenFileHandle> {
+  assertWriterFenceToken(options.fenceToken);
+  if (!isWellFormedLocalApiToken(options.token)) {
+    throw new Error('INVALID_LOCAL_API_TOKEN');
+  }
+  const tokenPath = path.join(options.dataRoot, 'local-api-token');
+  const tempPath = path.join(options.dataRoot, `.local-api-token.${crypto.randomUUID()}.tmp`);
+  let publishedIdentity: { dev: number; ino: number } | undefined;
+
+  await fencedAtomicReplaceFile({
+    targetPath: tokenPath,
+    tempPath,
+    content: `${options.token}\n`,
+    directoryPath: options.dataRoot,
+    fenceToken: options.fenceToken,
+    mode: 0o600,
+    onAfterSync: async () => {
+      const stat = await lstat(tempPath);
+      publishedIdentity = { dev: Number(stat.dev), ino: Number(stat.ino) };
+    },
+    onBeforeRename: options.onBeforeRename,
+  });
+
+  if (!publishedIdentity) {
+    throw new Error('LOCAL_API_TOKEN_IDENTITY_UNAVAILABLE');
+  }
+  const { dev, ino } = publishedIdentity;
+  let cleaned = false;
+
+  const cleanupSync = (): void => {
+    if (cleaned) return;
+    try {
+      const current = lstatSync(tokenPath);
+      if (
+        !current.isFile() ||
+        current.isSymbolicLink() ||
+        Number(current.dev) !== dev ||
+        Number(current.ino) !== ino
+      ) {
+        cleaned = true;
+        return;
+      }
+      unlinkSync(tokenPath);
+      cleaned = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        cleaned = true;
+      }
+    }
+  };
+
+  return {
+    tokenPath,
+    dev,
+    ino,
+    cleanupSync,
+    async cleanup(): Promise<void> {
+      cleanupSync();
+    },
+  };
 }

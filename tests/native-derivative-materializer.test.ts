@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { NativeDerivativeMaterializer, type ArtifactAccess, type JobAccess, type MaterializationRecord, type NativeDerivativeMaterializerOptions } from '../src/server/native-derivative-materializer.ts';
+import { acquireProjectWriterLease, getLeaseWriterFenceToken } from '../src/server/writer-authority.ts';
 
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 function fixture(bytes: Buffer, overrides: Record<string, unknown> = {}) {
@@ -104,4 +105,41 @@ test('does not remove a replacement occupying the temporary path after an inject
     assert.deepEqual(await readFile(path.join(root, entries.find(name => name.endsWith('.tmp'))!)), replacement);
     assert.equal(f.records.length, 0);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('aborts IDML publication before link when writer lease is invalidated and leaves zero files on disk', async (t) => {
+  const dataRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-mat-fence-')));
+  const lease = await acquireProjectWriterLease(dataRoot, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(dataRoot, { recursive: true, force: true });
+  });
+
+  const workspace = path.join(dataRoot, 'native-materializations');
+  const lockPath = path.join(path.dirname(dataRoot), `.${path.basename(dataRoot)}.folioweave-active.lock`);
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const f = fixture(bytes);
+  const materializer = new NativeDerivativeMaterializer(
+    workspace,
+    f.artifacts,
+    f.jobs,
+    { recordMaterialization: async record => { f.records.push(record); } },
+    {
+      fenceToken: getLeaseWriterFenceToken(lease),
+      fault: async (point) => {
+        if (point === 'before-link') {
+          await unlink(lockPath);
+          await writeFile(lockPath, JSON.stringify({ pid: 999999, hostname: 'replacement', acquiredAt: new Date().toISOString() }), { mode: 0o600 });
+        }
+      },
+    },
+  );
+
+  await assert.rejects(
+    materializer.materialize('art_22222222-2222-4222-8222-222222222222'),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+
+  assert.deepEqual(await readdir(workspace), [], 'aborted pre-link publication must leave zero .idml or .tmp files');
+  assert.equal(f.records.length, 0, 'aborted materialization must not record provenance');
 });

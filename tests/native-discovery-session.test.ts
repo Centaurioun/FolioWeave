@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { HOST_DISCOVERY_CLASSIFICATION } from '../packages/native-bridge/src/host-discovery-protocol.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeChannelSessionManager } from '../src/server/native-channel-session.ts';
+import { acquireProjectWriterLease, getLeaseWriterFenceToken } from '../src/server/writer-authority.ts';
 
 async function setup(t: import('node:test').TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-')); t.after(() => rm(dir, { recursive: true, force: true }));
@@ -155,4 +156,108 @@ test('old terminal records are pruned after replay retention while new credentia
   assert.equal((await f.store.accept(done.credential, body(done))).status, 'accepted-untrusted');
   f.advance(120_001); const next = await f.store.activate('21.0.0', '8.0.0');
   assert.equal(await f.store.status(done.sessionId), null); assert.equal((await f.store.status(next.sessionId))?.state, 'active');
+});
+
+test('discovery store aborts journal rename, activation-lock creation, and lock unlink on writer lease invalidation', async (t) => {
+  const replaceLock = async (root: string) => {
+    const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+    await unlink(lockPath);
+    await writeFile(lockPath, JSON.stringify({ pid: 999999, hostname: 'replacement', acquiredAt: new Date().toISOString() }), { mode: 0o600 });
+  };
+
+  // 1. Invalidate before .activation-lock creation -> zero lockfile or journal created.
+  {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-fence-lock-')));
+    const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+    t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+    const discoveryDir = path.join(root, 'native-discovery-v1');
+    const journalPath = path.join(discoveryDir, 'journal.json');
+    const store = new NativeDiscoverySessionStore(journalPath, {
+      enabled: true,
+      fenceToken: getLeaseWriterFenceToken(lease),
+      fault: async (point) => {
+        if (point === 'before-activation-lock-create') await replaceLock(root);
+      },
+    });
+    await store.load();
+    await assert.rejects(store.activate('21.0.0', '8.0.0'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+    await assert.rejects(lstat(`${journalPath}.activation-lock`), { code: 'ENOENT' });
+    await assert.rejects(lstat(journalPath), { code: 'ENOENT' });
+  }
+
+  // 2. Invalidate right before journal rename -> original journal intact, no temp files.
+  {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-fence-rename-')));
+    const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+    t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+    const discoveryDir = path.join(root, 'native-discovery-v1');
+    const journalPath = path.join(discoveryDir, 'journal.json');
+    let inject = false;
+    const store = new NativeDiscoverySessionStore(journalPath, {
+      enabled: true,
+      fenceToken: getLeaseWriterFenceToken(lease),
+      fault: async (point) => {
+        if (inject && point === 'before-journal-rename') await replaceLock(root);
+      },
+    });
+    await store.load();
+    const ticket = await store.activate('21.0.0', '8.0.0');
+    const beforeJournal = await readFile(journalPath, 'utf8');
+
+    inject = true;
+    await assert.rejects(store.revoke(ticket.sessionId), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+    assert.equal(await readFile(journalPath, 'utf8'), beforeJournal, 'journal must not be mutated after fenced abort');
+    const entries = await readdir(discoveryDir);
+    assert.equal(entries.some((name) => name.endsWith('.tmp')), false, 'temp journal must be cleaned up');
+  }
+
+  // 3. Invalidate right before .activation-lock unlink -> throws authority error without unlinking lockfile.
+  {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-fence-unlink-')));
+    const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+    t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+    const discoveryDir = path.join(root, 'native-discovery-v1');
+    const journalPath = path.join(discoveryDir, 'journal.json');
+    const store = new NativeDiscoverySessionStore(journalPath, {
+      enabled: true,
+      fenceToken: getLeaseWriterFenceToken(lease),
+      fault: async (point) => {
+        if (point === 'before-activation-lock-unlink') await replaceLock(root);
+      },
+    });
+    await store.load();
+    await assert.rejects(store.activate('21.0.0', '8.0.0'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+    await stat(`${journalPath}.activation-lock`);
+  }
+});
+
+test('status() and list() return projected expired state without modifying journal.json even after lease release', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-readonly-get-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const journalPath = path.join(root, 'native-discovery-v1', 'journal.json');
+  let now = Date.now();
+  const store = new NativeDiscoverySessionStore(journalPath, {
+    enabled: true,
+    now: () => now,
+    fenceToken: getLeaseWriterFenceToken(lease),
+  });
+  await store.load();
+  const ticket = await store.activate('21.0.0', '8.0.0');
+  const beforeBytes = await readFile(journalPath, 'utf8');
+  const beforeStat = await stat(journalPath);
+
+  // Release writer lease and advance clock past 60s ticket TTL (within 60s post-expiry retention window).
+  await lease.release();
+  now += 60_001;
+
+  const statusResult = await store.status(ticket.sessionId);
+  assert.equal(statusResult?.state, 'expired');
+  const listResult = await store.list();
+  assert.deepEqual(listResult, [{ sessionId: ticket.sessionId, state: 'expired', expiresAt: ticket.expiresAt }]);
+
+  const afterBytes = await readFile(journalPath, 'utf8');
+  const afterStat = await stat(journalPath);
+  assert.equal(afterBytes, beforeBytes, 'read-only status/list must not modify journal.json');
+  assert.equal(afterStat.ino, beforeStat.ino, 'read-only status/list must not replace journal.json inode');
 });

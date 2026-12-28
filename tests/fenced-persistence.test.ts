@@ -14,6 +14,8 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { closeServerAndDrainWriter } from '../src/server/graceful-shutdown.ts';
+import { fencedPublishImmutableFile } from '../src/server/fenced-persistence.ts';
+import { generateLocalApiToken, writeLocalApiTokenFile } from '../src/server/local-api-token.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { captureRawBodyText } from '../src/server/strict-json-preflight.ts';
@@ -557,4 +559,128 @@ test('openExecutionAuthority rolls back SQLite transaction before COMMIT when .f
   } finally {
     db.close();
   }
+});
+
+test('fencedPublishImmutableFile aborts before link on lock replacement and cleans up its temp file', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-immutable-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const targetPath = path.join(root, 'published.bin');
+  const tempPath = path.join(root, `.${randomUUID()}.tmp`);
+
+  await assert.rejects(
+    fencedPublishImmutableFile({
+      targetPath,
+      tempPath,
+      content: Buffer.from('immutable-payload'),
+      fenceToken,
+      onBeforeLink: async () => {
+        await replaceLockFile(root);
+      },
+    }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+
+  assert.deepEqual(await readdir(root), [], 'fencedPublishImmutableFile must leave zero target or temp files on abort');
+});
+
+test('writeLocalApiTokenFile aborts before rename on lock replacement and inode-verified cleanup preserves successor token', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-token-file-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Pre-rename lock replacement aborts publication without writing local-api-token.
+  const leaseA = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceA = getLeaseWriterFenceToken(leaseA);
+  const tokenA = generateLocalApiToken();
+  await assert.rejects(
+    writeLocalApiTokenFile({
+      dataRoot: root,
+      token: tokenA,
+      fenceToken: fenceA,
+      onBeforeRename: async () => {
+        await replaceLockFile(root);
+      },
+    }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  leaseA.releaseSync();
+  await unlink(lockPathFor(root)).catch(() => undefined);
+  assert.deepEqual(await readdir(root), [], 'aborted token write must leave neither local-api-token nor temp files');
+
+  // 2. Successor server writes a new token before stale process runs cleanup: successor token survives.
+  const lease1 = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const token1 = generateLocalApiToken();
+  const handle1 = await writeLocalApiTokenFile({
+    dataRoot: root,
+    token: token1,
+    fenceToken: getLeaseWriterFenceToken(lease1),
+  });
+  assert.equal(await readFile(handle1.tokenPath, 'utf8'), `${token1}\n`);
+  await lease1.release();
+
+  const lease2 = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(() => lease2.releaseSync());
+  const token2 = generateLocalApiToken();
+  const handle2 = await writeLocalApiTokenFile({
+    dataRoot: root,
+    token: token2,
+    fenceToken: getLeaseWriterFenceToken(lease2),
+  });
+  assert.notEqual(handle2.ino, handle1.ino, 'atomic replacement must produce a distinct inode');
+
+  // Stale process 1 runs cleanup after successor process 2 replaced the file.
+  handle1.cleanupSync();
+  assert.equal(await readFile(handle2.tokenPath, 'utf8'), `${token2}\n`, 'stale cleanup must leave successor token intact');
+
+  // Active process 2 cleans up its own inode cleanly.
+  await handle2.cleanup();
+  await assert.rejects(access(handle2.tokenPath), { code: 'ENOENT' });
+});
+
+test('closeServerAndDrainWriter executes beforeLeaseRelease while writer lease is still active', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-shutdown-order-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const token = generateLocalApiToken();
+  const tokenHandle = await writeLocalApiTokenFile({ dataRoot: root, token, fenceToken });
+  const events: string[] = [];
+
+  const fakeListener = {
+    listening: true,
+    close(cb: (error?: Error) => void) {
+      this.listening = false;
+      events.push('listener-closed');
+      cb();
+    },
+  };
+  const fakeSpa = {
+    close: async () => {
+      events.push('spa-closed');
+    },
+  };
+
+  await closeServerAndDrainWriter(fakeListener, fakeSpa, lease, {
+    beforeLeaseRelease: async () => {
+      // Writer lease must still be active when token cleanup runs.
+      assert.doesNotThrow(() => assertWriterFenceToken(fenceToken));
+      await access(lockPathFor(root));
+      events.push('before-lease-release');
+      tokenHandle.cleanupSync();
+    },
+  });
+
+  assert.deepEqual(events, ['listener-closed', 'spa-closed', 'before-lease-release']);
+  assert.throws(() => assertWriterFenceToken(fenceToken), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(access(tokenHandle.tokenPath), { code: 'ENOENT' });
+  await assert.rejects(access(lockPathFor(root)), { code: 'ENOENT' });
 });

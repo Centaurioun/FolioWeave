@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest, type Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
@@ -208,4 +208,50 @@ test('activation refuses unpaired and wrong Host, Origin, or Fetch Metadata requ
     assert.equal(refused.status, 403);
     assert.equal(refused.headers['cache-control'], 'no-store');
   }
+});
+
+test('GET discovery session routes return expired state without modifying journal.json', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-http-expired-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataRoot = path.join(dir, 'data');
+  let now = Date.now();
+  const projectRepository = await createLeasedTestProjectRepository(dataRoot);
+  const app = await createAppServer({
+    dataRoot,
+    projectRepository,
+    pairingSecret: SECRET,
+    nativeDiscoveryEnabled: true,
+    now: () => now,
+  });
+  const f = await listen(app);
+  t.after(() => {
+    tokensByOrigin.delete(f.base);
+    return new Promise<void>((resolve) => f.server.close(() => resolve()));
+  });
+
+  const cookie = await ownerCookie(f);
+  const ticket = await ownerTicket(f, cookie);
+  const journalPath = path.join(dataRoot, 'native-discovery-v1', 'journal.json');
+  const beforeBytes = await readFile(journalPath, 'utf8');
+  const beforeStat = await stat(journalPath);
+
+  // Advance clock past 60s ticket TTL while staying inside the 60s post-expiry retention window.
+  now += 60_001;
+
+  const headers = { Host: '127.0.0.1:3000', Origin: 'http://127.0.0.1:3000', 'Sec-Fetch-Site': 'same-origin', Cookie: cookie };
+  const listResponse = await request(`${f.base}/api/native-discovery/sessions`, 'GET', headers);
+  assert.equal(listResponse.status, 200, listResponse.body);
+  const listed = JSON.parse(listResponse.body) as { sessions: Array<{ sessionId: string; state: string }> };
+  assert.deepEqual(listed.sessions.map((s) => ({ sessionId: s.sessionId, state: s.state })), [
+    { sessionId: ticket.sessionId, state: 'expired' },
+  ]);
+
+  const statusResponse = await request(`${f.base}/api/native-discovery/sessions/${ticket.sessionId}`, 'GET', headers);
+  assert.equal(statusResponse.status, 200, statusResponse.body);
+  assert.equal(JSON.parse(statusResponse.body).session.state, 'expired');
+
+  const afterBytes = await readFile(journalPath, 'utf8');
+  const afterStat = await stat(journalPath);
+  assert.equal(afterBytes, beforeBytes, 'GET discovery endpoints must not mutate journal.json');
+  assert.equal(afterStat.ino, beforeStat.ino, 'GET discovery endpoints must not replace journal.json inode');
 });

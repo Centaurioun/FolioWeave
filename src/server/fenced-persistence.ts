@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { chmod, lstat, open, rename, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
@@ -182,6 +182,112 @@ export function fencedSqliteTransaction<T>(options: FencedSqliteTransactionOptio
     throw error;
   }
   return result;
+}
+
+export interface FencedPublishImmutableFileOptions {
+  targetPath: string;
+  tempPath: string;
+  content: Buffer | string;
+  directoryPath?: string;
+  fenceToken?: WriterFenceToken;
+  tempMode?: number;
+  finalMode?: number;
+  allowExistingTarget?: boolean;
+  ignoreUnsupportedDirSync?: boolean;
+  onBeforeWrite?: (tempPath: string) => void | Promise<void>;
+  onAfterWrite?: (tempPath: string) => void | Promise<void>;
+  onBeforeChmod?: (tempPath: string) => void | Promise<void>;
+  onAfterChmod?: (tempPath: string) => void | Promise<void>;
+  onBeforeSync?: (tempPath: string) => void | Promise<void>;
+  onAfterSync?: (tempPath: string) => void | Promise<void>;
+  onBeforeLink?: (tempPath: string) => void | Promise<void>;
+  onAfterLink?: (targetPath: string) => void | Promise<void>;
+}
+
+/**
+ * Publishes an immutable file via a private temp file (0o600, O_CREAT | O_EXCL | O_NOFOLLOW),
+ * transitions permissions to 0o400, fsyncs it, re-verifies the active WriterFenceToken
+ * immediately before `link`, unlinks the owned temp name, and syncs the parent directory.
+ */
+export async function fencedPublishImmutableFile(options: FencedPublishImmutableFileOptions): Promise<void> {
+  assertWriterFenceToken(options.fenceToken);
+  const tempMode = options.tempMode ?? 0o600;
+  const finalMode = options.finalMode ?? 0o400;
+  const directoryPath = options.directoryPath ?? path.dirname(options.targetPath);
+  const handle = await open(
+    options.tempPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    tempMode,
+  );
+  let handleClosed = false;
+  let tempIdentity: { dev: number | bigint; ino: number | bigint } | undefined;
+  let linked = false;
+  try {
+    try {
+      tempIdentity = await handle.stat();
+      await options.onBeforeWrite?.(options.tempPath);
+      await handle.writeFile(options.content);
+      await options.onAfterWrite?.(options.tempPath);
+      await options.onBeforeChmod?.(options.tempPath);
+      await handle.chmod(finalMode);
+      await options.onAfterChmod?.(options.tempPath);
+      await options.onBeforeSync?.(options.tempPath);
+      await handle.sync();
+      await options.onAfterSync?.(options.tempPath);
+    } finally {
+      await handle.close();
+      handleClosed = true;
+    }
+    await options.onBeforeLink?.(options.tempPath);
+    assertWriterFenceToken(options.fenceToken);
+    try {
+      await link(options.tempPath, options.targetPath);
+      linked = true;
+    } catch (error) {
+      if (options.allowExistingTarget === true && (error as NodeJS.ErrnoException).code === 'EEXIST') {
+        linked = false;
+      } else {
+        throw error;
+      }
+    }
+    if (tempIdentity) {
+      await unlinkOwnedTemporary(options.tempPath, tempIdentity, linked ? options.targetPath : undefined);
+    }
+    await options.onAfterLink?.(options.targetPath);
+    await syncDirectory(directoryPath, options.ignoreUnsupportedDirSync === true);
+  } catch (error) {
+    if (!handleClosed) {
+      await handle.close().catch(() => undefined);
+    }
+    if (tempIdentity) {
+      await unlinkOwnedTemporary(options.tempPath, tempIdentity, linked ? options.targetPath : undefined);
+    }
+    throw error;
+  }
+}
+
+async function unlinkOwnedTemporary(
+  tempPath: string,
+  identity: { dev: number | bigint; ino: number | bigint },
+  publishedPath?: string,
+): Promise<void> {
+  try {
+    const current = await lstat(tempPath);
+    if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+      return;
+    }
+    if (current.nlink === 1) {
+      await unlink(tempPath);
+      return;
+    }
+    if (current.nlink !== 2 || !publishedPath) return;
+    const published = await lstat(publishedPath);
+    if (published.isFile() && !published.isSymbolicLink() && published.dev === identity.dev && published.ino === identity.ino) {
+      await unlink(tempPath);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
 }
 
 async function syncDirectory(directoryPath: string, ignoreUnsupported: boolean): Promise<void> {

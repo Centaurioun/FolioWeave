@@ -4,8 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
-import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -80,7 +80,7 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getLeaseWriterFenceToken, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
@@ -99,8 +99,7 @@ import {
   injectLocalApiTokenIntoHtml,
   isValidLocalApiToken,
   isWellFormedLocalApiToken,
-  LOCAL_API_TOKEN_COOKIE,
-  LOCAL_API_TOKEN_HEADER_LOWER,
+  LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER_LOWER, writeLocalApiTokenFile, type LocalApiTokenFileHandle,
 } from './src/server/local-api-token.ts';
 import { buildIssueProductionOutput } from './src/server/production-output.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
@@ -441,7 +440,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     now: options.now,
   });
   const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
-  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore);
+  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, writerFenceToken ? { fenceToken: writerFenceToken } : {});
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
     jobs: jobStore,
@@ -455,6 +454,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   if (!readOnly) {
     await nativeDiscovery.load();
@@ -2331,8 +2331,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           }
           const workspaceRoot = realpathSync(executionAuthorityRoot);
           const [docxPath, composedIdmlPath] = await Promise.all([
-            materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx'),
-            materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
+            materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx', writerFenceToken ? { fenceToken: writerFenceToken } : undefined),
+            materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml', writerFenceToken ? { fenceToken: writerFenceToken } : undefined),
           ]);
           const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
           const nativeAuthorityContract = {
@@ -3180,10 +3180,9 @@ async function startServer() {
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
   let approvalKey: string | undefined;
-  const tokenFilePath = path.join(dataRoot, 'local-api-token');
-  const cleanupTokenFile = () => {
-    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
-  };
+  const writerFenceToken = getLeaseWriterFenceToken(lease);
+  let tokenFile: LocalApiTokenFileHandle | null = null;
+  const cleanupTokenFile = () => { tokenFile?.cleanupSync(); };
   try {
     approvalKey = await loadNativeApprovalKey({ dataRoot });
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
@@ -3200,7 +3199,7 @@ async function startServer() {
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
     const localApiToken = app.locals.localApiToken as string;
-    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
+    tokenFile = await writeLocalApiTokenFile({ dataRoot, token: localApiToken, fenceToken: writerFenceToken });
 
     let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
@@ -3231,9 +3230,8 @@ async function startServer() {
       shutdownKeepAlive = setInterval(() => {
         console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
       }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+      void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: cleanupTokenFile }).then(({ spaError }) => {
         if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-        cleanupTokenFile();
         if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
         process.removeListener('SIGTERM', handleSignal);
         process.removeListener('SIGINT', handleInterrupt);
