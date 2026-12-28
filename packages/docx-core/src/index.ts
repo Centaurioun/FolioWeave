@@ -50,17 +50,12 @@ export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
 export {
-  formatDocxSourceBlockId,
-  hasLedgerBlockContent,
-  hasParagraphContent,
-  inferDocxParagraphRoleAndHeading,
-  projectDocxLedgerParagraphs,
+  PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION, PROJECTED_OVERFLOW_BLOCKS_POLICY,
+  ProjectedDocxBlockSchema, ProjectedOverflowBlocksContractSchema,
+  buildProjectedOverflowBlocksContract, formatDocxSourceBlockId,
+  hasLedgerBlockContent, hasParagraphContent, inferDocxParagraphRoleAndHeading, projectDocxLedgerParagraphs,
 } from './paragraph-projection.ts';
-export type {
-  DocxLedgerProjectionResult,
-  ParagraphContentPresence,
-  ProjectedDocxBlock,
-} from './paragraph-projection.ts';
+export type { DocxLedgerProjectionResult, ParagraphContentPresence, ProjectedDocxBlock, ProjectedOverflowBlocksContract } from './paragraph-projection.ts';
 export type {
   ContentLedgerBlock,
   ContentLedgerCell,

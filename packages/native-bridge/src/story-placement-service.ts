@@ -7,8 +7,10 @@ import {
 } from '../../contracts/src/index.ts';
 import {
   buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
   parseDocxBuffer,
   type DocxContentLedger,
+  type ProjectedOverflowBlocksContract,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import {
@@ -90,6 +92,8 @@ export interface OverflowPlacementValidationOptions {
   readonly expectedSourceTextHash?: string;
   readonly expectedFrameAssignmentsHash?: string;
   readonly expectedPlanRevision?: number;
+  readonly expectedProjectionVersion?: string;
+  readonly expectedOmittedEmptyParagraphCount?: number;
   readonly requireZeroOverset?: boolean;
 }
 
@@ -184,6 +188,26 @@ export function validateOverflowLayoutBeforePlacement(
 
   // Binding integrity verification (R10-04): recompute hashes & verify metadata
   const { binding } = layout;
+
+  if (
+    options?.expectedProjectionVersion !== undefined &&
+    binding.projectionVersion !== undefined &&
+    binding.projectionVersion !== options.expectedProjectionVersion
+  ) {
+    reasons.push(
+      `PROJECTION_VERSION_MISMATCH: expected "${options.expectedProjectionVersion}", got "${binding.projectionVersion}"`,
+    );
+  }
+
+  if (
+    options?.expectedOmittedEmptyParagraphCount !== undefined &&
+    binding.omittedEmptyParagraphCount !== undefined &&
+    binding.omittedEmptyParagraphCount !== options.expectedOmittedEmptyParagraphCount
+  ) {
+    reasons.push(
+      `PROJECTION_OMITTED_COUNT_MISMATCH: expected ${options.expectedOmittedEmptyParagraphCount}, got ${binding.omittedEmptyParagraphCount}`,
+    );
+  }
 
   if (binding.storyId !== layout.storyId) {
     reasons.push(
@@ -294,6 +318,7 @@ async function extractDocxPlacementBlocks(
   docxSha256: string,
   targetStoryId: string,
 ): Promise<{
+  readonly contract: ProjectedOverflowBlocksContract;
   readonly placementBlocks: readonly DocxPlacementBlock[];
   readonly expectedCanonicalText: string;
 }> {
@@ -316,41 +341,55 @@ async function extractDocxPlacementBlocks(
     );
   }
 
-  // Extract placement blocks preserving exact source order and text
-  const placementBlocks: DocxPlacementBlock[] = [];
-  const expectedTextSegments: string[] = [];
-
-  for (let i = 0; i < contentLedger.blocks.length; i += 1) {
-    const block = contentLedger.blocks[i]!;
-    if (block.kind === 'paragraph') {
-      placementBlocks.push({
-        sourceOrder: block.sourceOrder,
-        sourceBlockId: block.id,
-        text: block.text,
-        styleName: block.styleName,
-        runs: block.runs.map((r) => ({
-          text: r.text,
-          bold: r.formatting.bold,
-          italic: r.formatting.italic,
-          underline: r.formatting.underline,
-        })),
-      });
-      expectedTextSegments.push(block.text);
-    }
-  }
-
-  if (placementBlocks.length === 0) {
-    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
-  }
-
-  if (placementBlocks.length !== contentLedger.blocks.length) {
+  const rawParagraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
+  if (rawParagraphBlocks.length !== contentLedger.blocks.length) {
     throw new DocxPlacementError(
       'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${rawParagraphBlocks.length} could be placed. Silent loss is forbidden.`,
     );
   }
 
+  const contract = buildProjectedOverflowBlocksContract(contentLedger.blocks);
+  if (contract.blocks.length + contract.omittedEmptyParagraphCount !== contract.rawBlockCount) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `DOCX projection accounting mismatch: ${contract.blocks.length} projected + ${contract.omittedEmptyParagraphCount} omitted !== ${contract.rawBlockCount} raw block(s).`,
+    );
+  }
+
+  if (contract.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+
+  // Extract projected placement blocks preserving contiguous order and run formatting
+  const placementBlocks: DocxPlacementBlock[] = [];
+  const expectedTextSegments: string[] = [];
+
+  for (const projected of contract.blocks) {
+    const rawBlock = contentLedger.blocks[projected.ledgerSourceOrder];
+    if (!rawBlock || rawBlock.kind !== 'paragraph' || rawBlock.id !== projected.ledgerBlockId) {
+      throw new DocxPlacementError(
+        'ICERIK_KAYBI',
+        `Projected block "${projected.ledgerBlockId}" could not be resolved to its raw ledger paragraph.`,
+      );
+    }
+    placementBlocks.push({
+      sourceOrder: projected.orderIndex,
+      sourceBlockId: projected.ledgerBlockId,
+      text: projected.text,
+      styleName: projected.styleName,
+      runs: rawBlock.runs.map((r) => ({
+        text: r.text,
+        bold: r.formatting.bold,
+        italic: r.formatting.italic,
+        underline: r.formatting.underline,
+      })),
+    });
+    expectedTextSegments.push(projected.text);
+  }
+
   return {
+    contract,
     placementBlocks,
     expectedCanonicalText: expectedTextSegments.join('\r'),
   };
@@ -373,27 +412,23 @@ export async function validateDirectDocxOverflowPreDispatch(input: {
     return null;
   }
 
-  const { placementBlocks } = await extractDocxPlacementBlocks(
+  const { contract } = await extractDocxPlacementBlocks(
     docxBuffer,
     docxSha256,
     targetStoryId,
   );
 
-  const expectedSourceTextHash = computeOverflowSourceTextHash(
-    placementBlocks.map((b) => ({
-      sourceBlockId: b.sourceBlockId,
-      orderIndex: b.sourceOrder,
-      text: b.text,
-    })),
-  );
+  const expectedSourceTextHash = computeOverflowSourceTextHash(contract.flowBlocks);
 
   const preflight = validateOverflowLayoutBeforePlacement(guards.overflowLayout, {
     ...(targetStoryId !== 'auto' ? { expectedStoryId: targetStoryId } : {}),
-    expectedBlockCount: placementBlocks.length,
+    expectedBlockCount: contract.blocks.length,
     expectedSourceDocumentSha256: docxSha256,
     expectedSourceTextHash,
     expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.expectedVersion,
     expectedFrameAssignmentsHash: guards.expectedOverflowFrameAssignmentsHash,
+    expectedProjectionVersion: contract.projectionVersion,
+    expectedOmittedEmptyParagraphCount: contract.omittedEmptyParagraphCount,
     requireZeroOverset: true,
   });
 
@@ -457,7 +492,7 @@ export async function placeDocxIntoNativeStory(
     fileName: 'article.docx',
   });
 
-  const { placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
+  const { contract, placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
     request.docxBuffer,
     request.docxSha256,
     request.targetStoryId,
@@ -467,20 +502,16 @@ export async function placeDocxIntoNativeStory(
 
   // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)
   if (request.overflowLayout !== undefined) {
-    const expectedSourceTextHash = computeOverflowSourceTextHash(
-      placementBlocks.map((b) => ({
-        sourceBlockId: b.sourceBlockId,
-        orderIndex: b.sourceOrder,
-        text: b.text,
-      })),
-    );
+    const expectedSourceTextHash = computeOverflowSourceTextHash(contract.flowBlocks);
     const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
       expectedStoryId: request.targetStoryId,
-      expectedBlockCount: placementBlocks.length,
+      expectedBlockCount: contract.blocks.length,
       expectedSourceDocumentSha256: request.docxSha256,
       expectedSourceTextHash,
       expectedPlanRevision: request.expectedOverflowPlanRevision ?? request.expectedVersion,
       expectedFrameAssignmentsHash: request.expectedOverflowFrameAssignmentsHash,
+      expectedProjectionVersion: contract.projectionVersion,
+      expectedOmittedEmptyParagraphCount: contract.omittedEmptyParagraphCount,
       requireZeroOverset: true,
     });
     if (!preflight.ok) {

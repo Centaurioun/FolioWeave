@@ -1,6 +1,35 @@
+import { z } from 'zod';
 import { collapseStyleName, normalizeStyleName } from '../../contracts/src/index.ts';
-import type { EditorialFlowBlock, EditorialFlowBlockRole } from '../../story-flow/src/index.ts';
+import {
+  EditorialFlowBlockSchema,
+  type EditorialFlowBlock,
+  type EditorialFlowBlockRole,
+} from '../../story-flow/src/index.ts';
 import type { ContentLedgerBlock } from './content-ledger.ts';
+
+export const PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION = 'v1' as const;
+export const PROJECTED_OVERFLOW_BLOCKS_POLICY = 'omit-empty-spacers' as const;
+
+export const ProjectedDocxBlockSchema = z.object({
+  segmentBlockId: z.string().min(1),
+  ledgerBlockId: z.string().min(1),
+  ledgerSourceOrder: z.number().int().min(0),
+  orderIndex: z.number().int().min(0),
+  role: EditorialFlowBlockSchema.shape.role,
+  headingLevel: z.number().int().min(1).max(6).nullable(),
+  text: z.string(),
+  styleName: z.string().nullable(),
+  flowBlock: EditorialFlowBlockSchema,
+});
+
+export const ProjectedOverflowBlocksContractSchema = z.object({
+  projectionVersion: z.literal(PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION),
+  policy: z.literal(PROJECTED_OVERFLOW_BLOCKS_POLICY),
+  omittedEmptyParagraphCount: z.number().int().min(0),
+  blocks: z.array(ProjectedDocxBlockSchema),
+  flowBlocks: z.array(EditorialFlowBlockSchema),
+  rawBlockCount: z.number().int().min(0),
+});
 
 export interface ParagraphContentPresence {
   text: string;
@@ -210,5 +239,30 @@ export function projectDocxLedgerParagraphs(
     blocks,
     flowBlocks,
     omittedEmptyParagraphCount,
+  };
+}
+
+export interface ProjectedOverflowBlocksContract extends DocxLedgerProjectionResult {
+  readonly projectionVersion: typeof PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION;
+  readonly policy: typeof PROJECTED_OVERFLOW_BLOCKS_POLICY;
+  readonly rawBlockCount: number;
+}
+
+/**
+ * Builds the canonical versioned projection contract shared by overflow
+ * composition (`composeOverflowSafeV1`), composed IDML pre-dispatch, and
+ * direct DOCX native story placement.
+ */
+export function buildProjectedOverflowBlocksContract(
+  ledgerBlocks: readonly ContentLedgerBlock[]
+): ProjectedOverflowBlocksContract {
+  const projection = projectDocxLedgerParagraphs(ledgerBlocks);
+  return {
+    projectionVersion: PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION,
+    policy: PROJECTED_OVERFLOW_BLOCKS_POLICY,
+    omittedEmptyParagraphCount: projection.omittedEmptyParagraphCount,
+    blocks: projection.blocks,
+    flowBlocks: projection.flowBlocks,
+    rawBlockCount: ledgerBlocks.length,
   };
 }

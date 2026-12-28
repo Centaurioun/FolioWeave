@@ -5,12 +5,21 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import JSZip from 'jszip';
-import { compileDocxFidelity } from '../packages/docx-core/src/index.ts';
+import {
+  buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
+  compileDocxFidelity,
+} from '../packages/docx-core/src/index.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+} from '../packages/story-flow/src/index.ts';
 import type { SemanticDocumentContext } from '../packages/contracts/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
   DocxPlacementError,
   placeDocxIntoNativeStory,
+  validateDirectDocxOverflowPreDispatch,
 } from '../packages/native-bridge/src/story-placement-service.ts';
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
@@ -402,4 +411,185 @@ test('integrated compiler retains a table between Unicode paragraphs and native 
   }), /DESTEKLENMEYEN_ICERIK|ICERIK_KAYBI/);
   assert.equal(dispatches, 0);
   assert.equal(createHash('sha256').update(bytes).digest('hex'), sourceHash);
+});
+
+test('direct DOCX pre-dispatch and placement accept empty spacer paragraphs with Turkish diacritics, preserve runs, reject version mismatch, and accept legacy layouts', async () => {
+  const zip = new JSZip();
+  zip.file(
+    'word/document.xml',
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p/>
+      <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>İstanbul’da </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>Özel Baskı</w:t></w:r></w:p>
+      <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>
+      <w:p><w:r><w:t>Çağdaş yayıncılıkta ğ, ş, ı, İ, ö, ü ve ç eksiksiz taşınır.</w:t></w:r></w:p>
+      <w:p/>
+    </w:body></w:document>`,
+  );
+  const docxBuf = await zip.generateAsync({ type: 'nodebuffer' });
+  const docxSha256 = createHash('sha256').update(docxBuf).digest('hex');
+
+  const ledger = await buildDocxContentLedger(docxBuf, {
+    articleId: 'art-401',
+    sourceFileId: `file-${docxSha256.slice(0, 12)}`,
+  });
+  const contract = buildProjectedOverflowBlocksContract(ledger.blocks);
+  assert.equal(contract.rawBlockCount, 5);
+  assert.equal(contract.omittedEmptyParagraphCount, 3);
+  assert.equal(contract.blocks.length, 2);
+
+  const solveForContract = (withMetadata: boolean) =>
+    solveOverflowLayout({
+      storyId: '401',
+      blocks: contract.flowBlocks,
+      initialFrames: [
+        {
+          frameId: '501',
+          pageIndex: 0,
+          pageId: 'p1',
+          spreadId: 's1',
+          widthPt: 400,
+          heightPt: 500,
+          columnCount: 1,
+          columnGutterPt: 0,
+        },
+      ],
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      planRevision: 1,
+      sourceDocumentSha256: docxSha256,
+      ...(withMetadata
+        ? {
+            projectionVersion: contract.projectionVersion,
+            omittedEmptyParagraphCount: contract.omittedEmptyParagraphCount,
+          }
+        : {}),
+      policy: {
+        allowFrameExpansion: false,
+        allowPageExpansion: false,
+        maxContinuationFrames: 0,
+        maxContinuationPages: 0,
+        targetPageBudget: 1,
+        templatePageGeometry: {
+          pageWidthPt: 595,
+          pageHeightPt: 842,
+          frameWidthPt: 400,
+          frameHeightPt: 500,
+          columnCount: 1,
+          columnGutterPt: 0,
+        },
+      },
+    });
+
+  const versionedLayout = solveForContract(true);
+  const legacyLayout = solveForContract(false);
+  const mismatchedLayout = {
+    ...versionedLayout,
+    binding: { ...versionedLayout.binding, projectionVersion: 'v2' },
+  };
+
+  // 1. Pre-dispatch accepts versioned layout with empty spacer paragraphs
+  const preDispatchOk = await validateDirectDocxOverflowPreDispatch({
+    docxBuffer: docxBuf,
+    docxSha256,
+    targetStoryId: '401',
+    guards: {
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: undefined,
+      overflowLayout: versionedLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: versionedLayout.binding.frameAssignmentsHash,
+    },
+  });
+  assert.equal(preDispatchOk?.ok, true);
+
+  // 2. Pre-dispatch accepts legacy layout (projectionVersion omitted) when hashes match
+  const legacyPreDispatchOk = await validateDirectDocxOverflowPreDispatch({
+    docxBuffer: docxBuf,
+    docxSha256,
+    targetStoryId: '401',
+    guards: {
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: undefined,
+      overflowLayout: legacyLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: legacyLayout.binding.frameAssignmentsHash,
+    },
+  });
+  assert.equal(legacyPreDispatchOk?.ok, true);
+
+  // 3. Pre-dispatch refuses mismatched projectionVersion fail-closed
+  await assert.rejects(
+    () =>
+      validateDirectDocxOverflowPreDispatch({
+        docxBuffer: docxBuf,
+        docxSha256,
+        targetStoryId: '401',
+        guards: {
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: undefined,
+          overflowLayout: mismatchedLayout,
+          expectedOverflowPlanRevision: 1,
+          expectedOverflowFrameAssignmentsHash: mismatchedLayout.binding.frameAssignmentsHash,
+        },
+      }),
+    (err: unknown) =>
+      err instanceof DocxPlacementError &&
+      err.code === 'OVERFLOW_YERLESIM_REDDEDILDI' &&
+      err.message.includes('PROJECTION_VERSION_MISMATCH'),
+  );
+
+  // 4. Full placeDocxIntoNativeStory succeeds and preserves run formatting per projected block
+  const host = createMockExtendScriptHost();
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-docx-spacers-'));
+  try {
+    const doc = host.app.documents.add();
+    doc.save({ fsName: path.join(tempDir, 'spacers-derivative.indd') });
+    const opId = 'op-place-spacers-401';
+    let dispatchedBlocks: Array<{
+      sourceOrder: number;
+      text: string;
+      runs?: Array<{ text: string; bold: boolean; italic: boolean; underline: boolean }>;
+    }> = [];
+    const receipt = await placeDocxIntoNativeStory({
+      runDir: tempDir,
+      docxBuffer: docxBuf,
+      docxSha256,
+      targetDocument: { nativeDocumentId: doc.id, filePath: doc.fullName.fsName },
+      targetStoryId: '401',
+      semanticContext: {
+        fingerprint: 'fp-spacers',
+        activeStoryIds: new Set(['401']),
+        orphanStoryIds: new Set(),
+        knownFrameIds: new Set(['501']),
+        knownArchetypeIds: new Set(),
+        approvedOperationIds: new Set([opId]),
+      },
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      operationId: opId,
+      overflowLayout: versionedLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: versionedLayout.binding.frameAssignmentsHash,
+      runner: async (args) => {
+        dispatchedBlocks = (args.params.blocks as typeof dispatchedBlocks) ?? [];
+        return host.runDispatch(args);
+      },
+    });
+    assert.equal(receipt.ok, true);
+    assert.equal(receipt.textMatchVerified, true);
+    assert.equal(receipt.placedBlockCount, 2);
+    assert.deepEqual(
+      dispatchedBlocks.map((b) => b.sourceOrder),
+      [0, 1],
+    );
+    assert.deepEqual(dispatchedBlocks[0]?.runs, [
+      { text: 'İstanbul’da ', bold: true, italic: false, underline: false },
+      { text: 'Özel Baskı', bold: false, italic: true, underline: false },
+    ]);
+  } finally {
+    host.cleanup();
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 });

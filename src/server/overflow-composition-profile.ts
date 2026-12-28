@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import {
   buildDocxContentLedger,
-  projectDocxLedgerParagraphs,
+  buildProjectedOverflowBlocksContract,
   type DocxLedgerProjectionResult,
 } from '../../packages/docx-core/src/index.ts';
 import {
@@ -197,7 +197,7 @@ export async function composeOverflowSafeV1(input: {
   if (ledger.accounting.unsupportedConstructCount > 0 || ledger.blocks.some((block) => block.kind !== 'paragraph')) {
     throw new CompositionRefusalError('OVERFLOW_UNSUPPORTED_DOCX_CONTENT');
   }
-  const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  const projection = buildProjectedOverflowBlocksContract(ledger.blocks);
   if (
     projection.blocks.length !== article.segments.length ||
     projection.blocks.some((projected, index) => {
@@ -265,6 +265,8 @@ export async function composeOverflowSafeV1(input: {
       pageBoundsPt: page.rawBounds }],
     typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
+    projectionVersion: projection.projectionVersion,
+    omittedEmptyParagraphCount: projection.omittedEmptyParagraphCount,
     policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
       maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,
       targetPageBudget: profile.geometry.targetPageBudget,

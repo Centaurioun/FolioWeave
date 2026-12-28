@@ -18,8 +18,8 @@ import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
 import {
   buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
   compileDocxFidelity,
-  projectDocxLedgerParagraphs,
 } from '../packages/docx-core/src/index.ts';
 import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
@@ -75,7 +75,8 @@ async function syntheticOverflowLayout(input: {
   const ledger = await buildDocxContentLedger(input.docx, {
     articleId: input.articleId, sourceFileId: input.sourceFileId, fileName: 'composition-source.docx',
   });
-  const blocks = projectDocxLedgerParagraphs(ledger.blocks).flowBlocks;
+  const projection = buildProjectedOverflowBlocksContract(ledger.blocks);
+  const blocks = projection.flowBlocks;
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
@@ -96,6 +97,8 @@ async function syntheticOverflowLayout(input: {
       pageBoundsPt: page.rawBounds }],
     typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
     planRevision: planVersion, sourceDocumentSha256: sourceSha256,
+    projectionVersion: projection.projectionVersion,
+    omittedEmptyParagraphCount: projection.omittedEmptyParagraphCount,
     policy: { allowFrameExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowFrameExpansion, allowPageExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowPageExpansion,
       maxContinuationFrames: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationFrames, maxContinuationPages: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationPages,
       targetPageBudget: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.targetPageBudget,
@@ -531,7 +534,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   };
   assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
-  assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
+  assert.equal(body.composition.producerBinding.overflowLayoutSha256, 'dccc4bdfc8c7548456fbabd4f8c3ddf9ff0498e9c22d6f7d5a60e47006e7a1a7');
   assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
   assert.equal(body.composition.producerBinding.frameAssignmentsHash, 'c9363129794a665ec4ff93dc3a796b937ceec10d417f996e69af84e01e117faa');
   assert.equal(body.composition.producerBinding.typographyHash, '4a234c7fe4963c70532902cf21eeeb4dc97a74b8abb938958e09d8e2c6afdd67');

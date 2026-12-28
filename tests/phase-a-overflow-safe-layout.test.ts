@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  OverflowLayoutResultSchema,
   TypographyMutationError,
   analyzeStoryFlows,
   assertTypographyUnchanged,
@@ -2375,4 +2376,100 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
       `Expected BINDING_HASH_MISMATCH for tampered ${label}, got: ${preflight.reasons.join(' | ')}`
     );
   }
+});
+
+test('versioned overflow projection binding: enforces projectionVersion mismatch fail-closed and preserves legacy layout compatibility', () => {
+  const blocks = makeTurkishFeatureBlocks().slice(0, 3);
+  const baseInput = {
+    storyId: 'u201',
+    blocks,
+    initialFrames: [makeBaseFrame({ widthPt: 400, heightPt: 500 })],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    planRevision: 2,
+    policy: makeBasePolicy({
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 400,
+        frameHeightPt: 500,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  };
+
+  // 1. Versioned layout with projectionVersion and omittedEmptyParagraphCount
+  const versioned = solveOverflowLayout({
+    ...baseInput,
+    projectionVersion: 'v1',
+    omittedEmptyParagraphCount: 2,
+  });
+  assert.equal(versioned.status, 'fit');
+  assert.equal(versioned.binding.projectionVersion, 'v1');
+  assert.equal(versioned.binding.omittedEmptyParagraphCount, 2);
+  assert.equal(OverflowLayoutResultSchema.safeParse(versioned).success, true);
+
+  const matchingPreflight = validateOverflowLayoutBeforePlacement(versioned, {
+    expectedStoryId: 'u201',
+    expectedBlockCount: blocks.length,
+    expectedSourceTextHash: computeOverflowSourceTextHash(blocks),
+    expectedPlanRevision: 2,
+    expectedProjectionVersion: 'v1',
+    expectedOmittedEmptyParagraphCount: 2,
+  });
+  assert.equal(matchingPreflight.ok, true);
+
+  // 2. Mismatched projectionVersion fails closed with explicit PROJECTION_VERSION_MISMATCH
+  const mismatchedVersionLayout = {
+    ...versioned,
+    binding: { ...versioned.binding, projectionVersion: 'v2' },
+  };
+  assert.equal(OverflowLayoutResultSchema.safeParse(mismatchedVersionLayout).success, true);
+  const refusedVersion = validateOverflowLayoutBeforePlacement(mismatchedVersionLayout, {
+    expectedStoryId: 'u201',
+    expectedBlockCount: blocks.length,
+    expectedSourceTextHash: computeOverflowSourceTextHash(blocks),
+    expectedPlanRevision: 2,
+    expectedProjectionVersion: 'v1',
+    expectedOmittedEmptyParagraphCount: 2,
+  });
+  assert.equal(refusedVersion.ok, false);
+  assert.ok(
+    refusedVersion.reasons.some((r) => r.includes('PROJECTION_VERSION_MISMATCH')),
+    `Expected PROJECTION_VERSION_MISMATCH, got: ${refusedVersion.reasons.join(' | ')}`,
+  );
+
+  // 3. Mismatched omittedEmptyParagraphCount fails closed
+  const mismatchedOmittedLayout = {
+    ...versioned,
+    binding: { ...versioned.binding, omittedEmptyParagraphCount: 9 },
+  };
+  const refusedOmitted = validateOverflowLayoutBeforePlacement(mismatchedOmittedLayout, {
+    expectedStoryId: 'u201',
+    expectedBlockCount: blocks.length,
+    expectedSourceTextHash: computeOverflowSourceTextHash(blocks),
+    expectedPlanRevision: 2,
+    expectedProjectionVersion: 'v1',
+    expectedOmittedEmptyParagraphCount: 2,
+  });
+  assert.equal(refusedOmitted.ok, false);
+  assert.ok(
+    refusedOmitted.reasons.some((r) => r.includes('PROJECTION_OMITTED_COUNT_MISMATCH')),
+    `Expected PROJECTION_OMITTED_COUNT_MISMATCH, got: ${refusedOmitted.reasons.join(' | ')}`,
+  );
+
+  // 4. Legacy layout without projectionVersion/omittedEmptyParagraphCount remains schema-valid and accepted
+  const legacy = solveOverflowLayout(baseInput);
+  assert.equal(legacy.binding.projectionVersion, undefined);
+  assert.equal(legacy.binding.omittedEmptyParagraphCount, undefined);
+  assert.equal(OverflowLayoutResultSchema.safeParse(legacy).success, true);
+  const legacyPreflight = validateOverflowLayoutBeforePlacement(legacy, {
+    expectedStoryId: 'u201',
+    expectedBlockCount: blocks.length,
+    expectedSourceTextHash: computeOverflowSourceTextHash(blocks),
+    expectedPlanRevision: 2,
+    expectedProjectionVersion: 'v1',
+    expectedOmittedEmptyParagraphCount: 2,
+  });
+  assert.equal(legacyPreflight.ok, true);
 });

@@ -211,6 +211,8 @@ export const OverflowLayoutBindingSchema = z.object({
   sourceTextHash: z.string().min(1),
   blockCount: z.number().int().min(0),
   planRevision: z.number().int().min(0).optional(),
+  projectionVersion: z.string().min(1).optional(),
+  omittedEmptyParagraphCount: z.number().int().min(0).optional(),
   orderedFrameIds: z.array(z.string()),
   frameAssignmentsHash: z.string().min(1),
   typographyHash: z.string().min(1),
@@ -297,6 +299,8 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
+  readonly projectionVersion?: string;
+  readonly omittedEmptyParagraphCount?: number;
 }
 
 export const DEFAULT_TURKISH_TYPOGRAPHY_LOCK: TypographyLockSpec = Object.freeze({
@@ -1302,25 +1306,20 @@ export function solveOverflowLayout(input: SolveOverflowLayoutInput): OverflowLa
 
   const buildBinding = (frameAssignments: FrameFlowAssignment[]): OverflowLayoutBinding => {
     const orderedFrameIds = frameAssignments.map((f) => f.frameId);
-    const frameAssignmentsHash = computeOverflowFrameAssignmentsHash(
-      frameAssignments,
-      snapshot,
-      input.storyId
-    );
-    const binding: OverflowLayoutBinding = {
+    const frameAssignmentsHash = computeOverflowFrameAssignmentsHash(frameAssignments, snapshot, input.storyId);
+    return {
       storyId: input.storyId,
-      ...(input.sourceDocumentSha256 !== undefined
-        ? { sourceDocumentSha256: input.sourceDocumentSha256 }
-        : {}),
+      ...(input.sourceDocumentSha256 !== undefined ? { sourceDocumentSha256: input.sourceDocumentSha256 } : {}),
       sourceTextHash,
       blockCount: orderedBlocks.length,
       ...(input.planRevision !== undefined ? { planRevision: input.planRevision } : {}),
+      ...(input.projectionVersion !== undefined ? { projectionVersion: input.projectionVersion } : {}),
+      ...(input.omittedEmptyParagraphCount !== undefined ? { omittedEmptyParagraphCount: input.omittedEmptyParagraphCount } : {}),
       orderedFrameIds,
       frameAssignmentsHash,
       typographyHash,
       nativeLayoutVerified: false,
     };
-    return binding;
   };
 
   const buildRefused = (

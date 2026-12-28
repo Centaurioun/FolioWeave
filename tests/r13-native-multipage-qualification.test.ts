@@ -30,6 +30,20 @@ import {
   ComposedIdmlVerificationError,
   verifyNativeStoryTextFidelity,
 } from '../packages/native-bridge/src/composed-idml-verification.ts';
+import { runComposedIdmlPreDispatchGate } from '../packages/native-bridge/src/composed-idml-pre-dispatch.ts';
+import {
+  buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
+  compileDocxFidelity,
+  parseDocxBuffer,
+} from '../packages/docx-core/src/index.ts';
+import {
+  composeOverflowSafeV1,
+  OVERFLOW_SAFE_V1_PROFILE_CONTENT,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+} from '../src/server/overflow-composition-profile.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
+import { digestIssueCompositionProposal } from '../packages/contracts/src/index.ts';
 import {
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
@@ -48,7 +62,7 @@ import {
 } from '../packages/native-bridge/src/pdf-proof-service.ts';
 import { DurableRecoveryStore } from '../packages/native-bridge/src/recovery-engine.ts';
 import { DocxPlacementError } from '../packages/native-bridge/src/story-placement-service.ts';
-import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { createAppServer } from '../server.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
@@ -2976,6 +2990,290 @@ test('R14-05: verifyOrderedPdfTextCoverage linear-scan scale and semantic equiva
       err.code === 'PDF_TEXT_COVERAGE_FAILED' &&
       err.message ===
         'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[], unexpectedCount=3, ambiguousCount=0.',
+  );
+});
+
+test('composed IDML pre-dispatch gate accepts Turkish manuscript with empty spacer paragraphs via versioned projection contract, rejects version mismatch, and accepts legacy layouts', async () => {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+  );
+  const longTurkishParagraph =
+    'İstanbul matbaa arşivlerinde ğ, ş, ı, İ, ö, ü ve ç harfleriyle dizilen uzun editoryal metin, çok sayfalı akış doğrulamasını tetiklemek için tekrar edilmektedir. '.repeat(28);
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p/>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Şehir ve Tipografi</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>
+    <w:p><w:r><w:t>${longTurkishParagraph}</w:t></w:r></w:p>
+    <w:p/>
+    <w:p><w:r><w:t>${longTurkishParagraph}</w:t></w:r></w:p>
+    <w:p/>
+    <w:sectPr/>
+  </w:body>
+</w:document>`,
+  );
+  const docxBuffer = await zip.generateAsync({ type: 'nodebuffer' });
+  const docxSha256 = createHash('sha256').update(docxBuffer).digest('hex');
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceIdmlSha256 = createHash('sha256').update(sourceIdmlBytes).digest('hex');
+
+  const article = await parseDocxBuffer(docxBuffer, {
+    articleId: 'art-r13-spacers',
+    sourceFileId: 'file-r13-spacers',
+    fileName: 'r13-spacers.docx',
+  });
+  const compiled = await compileDocxFidelity(docxBuffer, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: article.sourceFileName,
+  });
+  const roles = [...new Set(article.segments.map((s) => s.role))];
+  const unsignedReq = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'proj-r13-spacers',
+    idmlSourceFileId: 'file-idml-r13-spacers',
+    idmlSourceSha256: sourceIdmlSha256,
+    planId: 'plan-r13-spacers',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [
+      {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId: 'u201',
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+        roleStyleMappings: roles.map((role) => ({
+          role,
+          paragraphStyleId: role === 'headline' ? 'ParagraphStyle/Baslik_Ana' : 'ParagraphStyle/Govde_Metin',
+        })),
+        blocks: article.segments.map((seg, orderIndex) => ({
+          sourceBlockId: seg.sourceBlockId,
+          orderIndex,
+          role: seg.role,
+          preservationStatus: seg.preservationStatus,
+        })),
+      },
+    ],
+    idempotencyKey: 'r13-spacers-1',
+  };
+  const composedResult = await composeOverflowSafeV1({
+    request: {
+      ...unsignedReq,
+      proposalDigest: await digestIssueCompositionProposal(unsignedReq),
+    },
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBuffer,
+  });
+  assert.ok(composedResult.totalPagesUsed >= 2, 'Expected multi-page composed IDML');
+
+  // Build matching OverflowLayoutResult using the same contract + source IDML geometry
+  const sourceReport = await inspectIdmlBuffer(sourceIdmlBytes, {
+    fileId: 'src-r13',
+    fileName: 'src-r13.idml',
+  });
+  const initialFrame = sourceReport.textFrames.find(
+    (f) => f.parentStoryId === 'u201' && f.isVisible && f.spreadType === 'document-spread',
+  )!;
+  const spread = sourceReport.spreads.find((s) => s.spreadId === initialFrame.spreadId)!;
+  const page = spread.pages.find((p) => p.pageId === initialFrame.pageId)!;
+  const frameWidthPt = Number((initialFrame.bounds!.right - initialFrame.bounds!.left).toFixed(4));
+  const frameHeightPt = Number((initialFrame.bounds!.bottom - initialFrame.bounds!.top).toFixed(4));
+  const pageWidthPt = Number((page.rawBounds!.right - page.rawBounds!.left).toFixed(4));
+  const pageHeightPt = Number((page.rawBounds!.bottom - page.rawBounds!.top).toFixed(4));
+
+  const ledger = await buildDocxContentLedger(docxBuffer, {
+    articleId: 'art-u201',
+    sourceFileId: `file-${docxSha256.slice(0, 12)}`,
+    fileName: 'r13-spacers.docx',
+  });
+  const contract = buildProjectedOverflowBlocksContract(ledger.blocks);
+  assert.equal(contract.rawBlockCount, 7);
+  assert.equal(contract.omittedEmptyParagraphCount, 4);
+  assert.equal(contract.blocks.length, 3);
+
+  const profile = OVERFLOW_SAFE_V1_PROFILE_CONTENT;
+  const typography = {
+    ...profile.typography,
+    marginsPt: { ...profile.typography.marginsPt },
+    insetPt: { ...profile.typography.insetPt },
+  };
+  const buildLayout = (withMetadata: boolean) =>
+    solveOverflowLayout({
+      storyId: 'u201',
+      blocks: contract.flowBlocks,
+      initialFrames: [
+        {
+          frameId: initialFrame.frameId,
+          pageIndex: 0,
+          pageId: initialFrame.pageId!,
+          spreadId: initialFrame.spreadId!,
+          widthPt: frameWidthPt,
+          heightPt: frameHeightPt,
+          columnCount: initialFrame.columnCount ?? 1,
+          columnGutterPt: profile.geometry.columnGutterPt,
+          topPt: initialFrame.bounds!.top,
+          leftPt: initialFrame.bounds!.left,
+          pageBoundsPt: page.rawBounds!,
+        },
+      ],
+      typography,
+      existingTotalPageCount: sourceReport.counts.pages,
+      pageBoundsPt: page.rawBounds!,
+      planRevision: 1,
+      sourceDocumentSha256: sourceIdmlSha256,
+      ...(withMetadata
+        ? {
+            projectionVersion: contract.projectionVersion,
+            omittedEmptyParagraphCount: contract.omittedEmptyParagraphCount,
+          }
+        : {}),
+      policy: {
+        allowFrameExpansion: profile.geometry.allowFrameExpansion,
+        allowPageExpansion: profile.geometry.allowPageExpansion,
+        maxContinuationFrames: profile.geometry.maxContinuationFrames,
+        maxContinuationPages: profile.geometry.maxContinuationPages,
+        targetPageBudget: profile.geometry.targetPageBudget,
+        templatePageGeometry: {
+          pageWidthPt,
+          pageHeightPt,
+          frameWidthPt,
+          frameHeightPt,
+          columnCount: initialFrame.columnCount ?? 1,
+          columnGutterPt: profile.geometry.columnGutterPt,
+        },
+      },
+    });
+
+  const versionedLayout = buildLayout(true);
+  const legacyLayout = buildLayout(false);
+  const mismatchedLayout = {
+    ...versionedLayout,
+    binding: { ...versionedLayout.binding, projectionVersion: 'v2' },
+  };
+
+  const composedReport = await inspectIdmlBuffer(composedResult.buffer, {
+    fileId: 'composed-r13',
+    fileName: 'composed-r13.idml',
+  });
+  const composedSha256 = createHash('sha256').update(composedResult.buffer).digest('hex');
+  const opId = 'op-r13-spacers-u201';
+  const effectiveContext: SemanticDocumentContext = {
+    fingerprint: composedReport.documentFingerprint,
+    activeStoryIds: new Set(['u201']),
+    orphanStoryIds: new Set(),
+    knownFrameIds: new Set(composedReport.textFrames.map((f) => f.frameId)),
+    knownArchetypeIds: new Set(),
+    approvedOperationIds: new Set([opId]),
+  };
+  const baseGateInput = {
+    request: {
+      jobId: 'job-r13-spacers',
+      docxPath: '/tmp/r13-spacers.docx',
+      composedIdmlPath: '/tmp/composed-r13.idml',
+      targetStoryId: 'u201',
+      semanticContext: effectiveContext,
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      approvedOperationId: opId,
+    } as Parameters<typeof runComposedIdmlPreDispatchGate>[0]['request'],
+    docxBuffer,
+    docxStat: {
+      canonicalPath: '/tmp/r13-spacers.docx',
+      sha256: docxSha256,
+      sizeBytes: docxBuffer.byteLength,
+      mtimeMs: 0,
+      device: 1,
+      inode: 1,
+      links: 1,
+    },
+    composedIdmlBuffer: composedResult.buffer,
+    composedIdmlStat: {
+      canonicalPath: '/tmp/composed-r13.idml',
+      sha256: composedSha256,
+      sizeBytes: composedResult.buffer.byteLength,
+      mtimeMs: 0,
+      device: 1,
+      inode: 2,
+      links: 1,
+    },
+    fingerprint: composedReport.documentFingerprint,
+    effectiveContext,
+  };
+
+  // 1. Versioned layout with empty spacers passes pre-dispatch gate and aligns with text fidelity verification
+  const gateResult = await runComposedIdmlPreDispatchGate({
+    ...baseGateInput,
+    guards: {
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: composedReport.documentFingerprint,
+      overflowLayout: versionedLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: versionedLayout.binding.frameAssignmentsHash,
+    },
+  });
+  assert.equal(gateResult.expectedBlocks.length, 3);
+  assert.deepEqual(
+    gateResult.expectedBlocks.map((b) => b.text),
+    contract.blocks.map((b) => b.text),
+  );
+  const fidelity = verifyNativeStoryTextFidelity({
+    expectedBlocks: gateResult.expectedBlocks,
+    nativeStoryContents: gateResult.expectedBlocks.map((b) => b.text).join('\r'),
+  });
+  assert.equal(fidelity.ok, true);
+  assert.equal(fidelity.paragraphCount, 3);
+
+  // 2. Legacy layout (without projectionVersion) passes pre-dispatch gate when hashes match
+  const legacyGateResult = await runComposedIdmlPreDispatchGate({
+    ...baseGateInput,
+    guards: {
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: composedReport.documentFingerprint,
+      overflowLayout: legacyLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: legacyLayout.binding.frameAssignmentsHash,
+    },
+  });
+  assert.equal(legacyGateResult.expectedBlocks.length, 3);
+
+  // 3. Mismatched projectionVersion fails closed with explicit diagnostic
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        ...baseGateInput,
+        guards: {
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+          overflowLayout: mismatchedLayout,
+          expectedOverflowPlanRevision: 1,
+          expectedOverflowFrameAssignmentsHash: mismatchedLayout.binding.frameAssignmentsHash,
+        },
+      }),
+    /COMPOSED_IDML_OVERFLOW_PROJECTION_VERSION_MISMATCH/,
   );
 });
 

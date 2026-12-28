@@ -8,7 +8,9 @@ import {
 } from '../../contracts/src/index.ts';
 import {
   buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
   type DocxContentLedger,
+  type ProjectedOverflowBlocksContract,
 } from '../../docx-core/src/index.ts';
 import {
   extractStoryParagraphsFromXml,
@@ -70,7 +72,7 @@ async function validateDocxParagraphLedger(
   docxBuffer: Buffer,
   docxStat: FileDigestAndStat,
   targetStoryId: string,
-): Promise<DocxContentLedger['blocks']> {
+): Promise<ProjectedOverflowBlocksContract> {
   const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
     articleId: `art-${targetStoryId}`,
     sourceFileId: `file-${docxStat.sha256.slice(0, 12)}`,
@@ -103,12 +105,23 @@ async function validateDocxParagraphLedger(
   if (ledgerParagraphBlocks.every((b) => b.text.length === 0)) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains only empty paragraph text.');
   }
-  return ledgerParagraphBlocks;
+
+  const contract = buildProjectedOverflowBlocksContract(contentLedger.blocks);
+  if (contract.blocks.length + contract.omittedEmptyParagraphCount !== contract.rawBlockCount) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `Projected paragraph contract accounting mismatch: ${contract.blocks.length} projected + ${contract.omittedEmptyParagraphCount} omitted !== ${contract.rawBlockCount} raw blocks.`,
+    );
+  }
+  if (contract.blocks.length === 0 || contract.blocks.every((b) => b.text.length === 0)) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains only empty paragraph text.');
+  }
+  return contract;
 }
 
 function validateComposedIdmlOverflowLayout(input: {
   readonly overflowLayout: OverflowLayoutResult;
-  readonly ledgerParagraphBlocks: DocxContentLedger['blocks'];
+  readonly projectedContract: ProjectedOverflowBlocksContract;
   readonly composedReport: IdmlInspectionReport;
   readonly targetStoryId: string;
   readonly expectedPlanRevision: number;
@@ -117,7 +130,7 @@ function validateComposedIdmlOverflowLayout(input: {
 }): void {
   const {
     overflowLayout,
-    ledgerParagraphBlocks,
+    projectedContract,
     composedReport,
     targetStoryId,
     expectedPlanRevision,
@@ -125,13 +138,29 @@ function validateComposedIdmlOverflowLayout(input: {
     orderedFrameIds,
   } = input;
 
-  const expectedSourceTextHash = computeOverflowSourceTextHash(
-    ledgerParagraphBlocks.map((b) => ({
-      sourceBlockId: b.id,
-      orderIndex: b.sourceOrder,
-      text: b.text,
-    })),
-  );
+  const bindingProjectionVersion = overflowLayout?.binding?.projectionVersion;
+  if (
+    typeof bindingProjectionVersion === 'string' &&
+    bindingProjectionVersion.length > 0 &&
+    bindingProjectionVersion !== projectedContract.projectionVersion
+  ) {
+    throw new Error(
+      `COMPOSED_IDML_OVERFLOW_PROJECTION_VERSION_MISMATCH: Expected projectionVersion "${projectedContract.projectionVersion}", got "${bindingProjectionVersion}".`,
+    );
+  }
+  const bindingOmittedCount = overflowLayout?.binding?.omittedEmptyParagraphCount;
+  if (
+    typeof bindingOmittedCount === 'number' &&
+    Number.isInteger(bindingOmittedCount) &&
+    bindingOmittedCount >= 0 &&
+    bindingOmittedCount !== projectedContract.omittedEmptyParagraphCount
+  ) {
+    throw new Error(
+      `COMPOSED_IDML_OVERFLOW_PROJECTION_OMITTED_COUNT_MISMATCH: Expected omittedEmptyParagraphCount ${projectedContract.omittedEmptyParagraphCount}, got ${bindingOmittedCount}.`,
+    );
+  }
+
+  const expectedSourceTextHash = computeOverflowSourceTextHash(projectedContract.flowBlocks);
   const validated = validateOverflowLayoutBinding(overflowLayout, {
     expectedStoryId: targetStoryId,
     expectedSourceTextHash,
@@ -322,7 +351,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
   };
   validateStoryTarget(op, effectiveContext);
 
-  const ledgerParagraphBlocks = await validateDocxParagraphLedger(docxBuffer, docxStat, request.targetStoryId);
+  const projectedContract = await validateDocxParagraphLedger(docxBuffer, docxStat, request.targetStoryId);
 
   const composedReport = await inspectIdmlBuffer(composedIdmlBuffer, {
     fileId: `composed-${composedIdmlStat.sha256.slice(0, 12)}`,
@@ -361,7 +390,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
   if (guards.overflowLayout !== undefined) {
     validateComposedIdmlOverflowLayout({
       overflowLayout: guards.overflowLayout,
-      ledgerParagraphBlocks,
+      projectedContract,
       composedReport,
       targetStoryId: request.targetStoryId,
       expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.currentPlanVersion,
@@ -383,23 +412,23 @@ export async function runComposedIdmlPreDispatchGate(input: {
     throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
   }
   const idmlParagraphs = extractStoryParagraphsFromXml(storyEntry.buffer.toString('utf8'));
-  if (idmlParagraphs.length !== ledgerParagraphBlocks.length) {
+  if (idmlParagraphs.length !== projectedContract.blocks.length) {
     throw new DocxPlacementError(
       'METIN_UYUSMAZLIGI',
-      `Composed IDML story "${request.targetStoryId}" paragraph count (${idmlParagraphs.length}) does not match DOCX Content Ledger (${ledgerParagraphBlocks.length}).`,
+      `Composed IDML story "${request.targetStoryId}" paragraph count (${idmlParagraphs.length}) does not match projected DOCX Content Ledger (${projectedContract.blocks.length}).`,
     );
   }
-  for (let i = 0; i < ledgerParagraphBlocks.length; i += 1) {
-    const expectedNormalized = ledgerParagraphBlocks[i]!.text.replace(/\r\n?|\n/g, '\u2028');
+  for (let i = 0; i < projectedContract.blocks.length; i += 1) {
+    const expectedNormalized = projectedContract.blocks[i]!.text.replace(/\r\n?|\n/g, '\u2028');
     if (idmlParagraphs[i]!.text !== expectedNormalized) {
       throw new DocxPlacementError(
         'METIN_UYUSMAZLIGI',
-        `Composed IDML story "${request.targetStoryId}" text mismatch against DOCX Content Ledger at paragraph ${i}.`,
+        `Composed IDML story "${request.targetStoryId}" text mismatch against projected DOCX Content Ledger at paragraph ${i}.`,
       );
     }
   }
 
-  const expectedBlocks = ledgerParagraphBlocks.map((b, idx) => ({
+  const expectedBlocks = projectedContract.blocks.map((b, idx) => ({
     text: b.text,
     styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
   }));

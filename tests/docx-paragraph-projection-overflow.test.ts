@@ -4,10 +4,19 @@ import test from 'node:test';
 import JSZip from 'jszip';
 import {
   buildDocxContentLedger,
+  buildProjectedOverflowBlocksContract,
   compileDocxFidelity,
   parseDocxBuffer,
+  PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION,
+  PROJECTED_OVERFLOW_BLOCKS_POLICY,
+  ProjectedOverflowBlocksContractSchema,
   projectDocxLedgerParagraphs,
 } from '../packages/docx-core/src/index.ts';
+import {
+  computeOverflowSourceTextHash,
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+} from '../packages/story-flow/src/index.ts';
 import {
   computeDocxLossReportDigest,
   validateAndResolveCompiledArticle,
@@ -1043,4 +1052,81 @@ test('composeOverflowSafeV1 preserves #153 Story metadata children and rejects S
       ),
     /QC_STORY_METADATA_CHANGED:u201/,
   );
+});
+
+test('buildProjectedOverflowBlocksContract emits validated v1 contract with Turkish diacritics and records binding metadata in solveOverflowLayout', async () => {
+  const docxBytes = await buildWordDocxFromBodyXml([
+    '<w:p/>',
+    p('Çağdaş İstanbul Tipografisi — Özel Dosya', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>',
+    p('Şehir arşivinde ğ, ş, ı, İ, ö, ü ve ç karakterleri eksiksiz korunur.', 'Normal'),
+    '<w:p/>',
+  ].join('\n'));
+
+  const ledger = await buildDocxContentLedger(docxBytes, {
+    articleId: 'art-v1-contract',
+    sourceFileId: 'file-v1-contract',
+    fileName: 'turkish-spacers.docx',
+  });
+  const contract = buildProjectedOverflowBlocksContract(ledger.blocks);
+  const parsed = ProjectedOverflowBlocksContractSchema.parse(contract);
+
+  assert.equal(parsed.projectionVersion, PROJECTED_OVERFLOW_BLOCKS_CONTRACT_VERSION);
+  assert.equal(parsed.projectionVersion, 'v1');
+  assert.equal(parsed.policy, PROJECTED_OVERFLOW_BLOCKS_POLICY);
+  assert.equal(parsed.policy, 'omit-empty-spacers');
+  assert.equal(parsed.rawBlockCount, 5);
+  assert.equal(parsed.omittedEmptyParagraphCount, 3);
+  assert.equal(parsed.blocks.length, 2);
+  assert.equal(parsed.blocks.length + parsed.omittedEmptyParagraphCount, parsed.rawBlockCount);
+  assert.deepEqual(
+    parsed.flowBlocks.map((b) => [b.orderIndex, b.text]),
+    [
+      [0, 'Çağdaş İstanbul Tipografisi — Özel Dosya'],
+      [1, 'Şehir arşivinde ğ, ş, ı, İ, ö, ü ve ç karakterleri eksiksiz korunur.'],
+    ],
+  );
+
+  const solved = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: contract.flowBlocks,
+    initialFrames: [
+      {
+        frameId: 'tf-1',
+        pageIndex: 0,
+        pageId: 'p1',
+        spreadId: 's1',
+        widthPt: 400,
+        heightPt: 500,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    planRevision: 1,
+    sourceDocumentSha256: sha256(docxBytes),
+    projectionVersion: contract.projectionVersion,
+    omittedEmptyParagraphCount: contract.omittedEmptyParagraphCount,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: false,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 0,
+      targetPageBudget: 1,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 400,
+        frameHeightPt: 500,
+        columnCount: 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+
+  assert.equal(solved.status, 'fit');
+  assert.equal(solved.binding.projectionVersion, 'v1');
+  assert.equal(solved.binding.omittedEmptyParagraphCount, 3);
+  assert.equal(solved.binding.blockCount, 2);
+  assert.equal(solved.binding.sourceTextHash, computeOverflowSourceTextHash(contract.flowBlocks));
 });
