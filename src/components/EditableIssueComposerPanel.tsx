@@ -1,17 +1,4 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Download,
-  FileText,
-  Layers,
-  Loader2,
-  Search,
-  ShieldCheck,
-  Sparkles,
-} from 'lucide-react';
 import { api, type CompiledManuscriptResponse } from '../lib/api.ts';
 import {
   type CompiledManuscriptCompositionContract,
@@ -23,10 +10,6 @@ import {
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import {
-  ComposerEffectiveEmphasisSummary,
-  ComposerEmphasisPaletteSection,
-} from './ComposerEmphasisControls.tsx';
 import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
 import {
   type BlockDirectEmphasisKey,
@@ -41,13 +24,8 @@ import {
   createSignedIssueCompositionRequest,
   evaluateArticleReadiness,
   filterArticleBlocks,
-  formatEditorialRoleLabel,
   getActiveEditableStories,
-  getMappingForStyleGroup,
-  getStyleGroupKey,
   type IssueEmphasisPaletteState,
-  isStyleGroupEmphasisResolvedByPalette,
-  resolveBlockStyleMapping,
   seedArticleMappings,
   setArticleCharacterStyleOverride,
   setArticleDirectEmphasisOverride,
@@ -55,6 +33,9 @@ import {
   summarizeArticleStyleGroups,
   summarizeIssueEmphasisRequirements,
 } from './composerModel.ts';
+import { EditableIssueComposerSourceColumn } from './EditableIssueComposerSourceColumn.tsx';
+import { EditableIssueComposerMappingColumn } from './EditableIssueComposerMappingColumn.tsx';
+import { EditableIssueComposerReviewColumn } from './EditableIssueComposerReviewColumn.tsx';
 
 export interface EditableIssueComposerPanelProps {
   projectId: string;
@@ -801,7 +782,6 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
       ? currentArticleMapping.targetStoryId
       : '';
-  const statusIsSuccess = status === 'success';
 
   return (
     <section className="space-y-4" aria-labelledby="editable-composer-title">
@@ -826,965 +806,111 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       </header>
 
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-3">
-        {/* COLUMN 1: 1. KAYNAK SEÇİMİ */}
-        <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-source-heading">
-          <div className="flex items-center justify-between gap-2 border-b border-[#E7E2D8] pb-2.5">
-            <h3 id="composer-source-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]">
-              <FileText className="h-4 w-4 text-[#9A3412]" />
-              1. Kaynak seçimi
-            </h3>
-            <span className="font-mono-tabular text-xs text-[#625C56]">
-              {selectedArticles.length} makale · {totalSelectedBlocks} blok
-            </span>
-          </div>
+        <EditableIssueComposerSourceColumn
+          panelClass={panelClass}
+          inputClass={inputClass}
+          busy={busy}
+          disabled={disabled}
+          idmlSources={idmlSources}
+          sourceIdmlFileId={sourceIdmlFileId}
+          sourceIdml={sourceIdml}
+          onSourceIdmlFileIdChange={onSourceIdmlFileIdChange}
+          mode={mode}
+          onModeChange={(nextMode) => {
+            setMode(nextMode);
+            if (nextMode === 'single') {
+              setSelectedArticleIds((ids) => ids.slice(0, 1));
+            }
+          }}
+          plannedNonSampleArticles={plannedNonSampleArticles}
+          selectedArticleIds={selectedArticleIds}
+          selectedArticles={selectedArticles}
+          totalSelectedBlocks={totalSelectedBlocks}
+          articleMappings={articleMappings}
+          planByArticleId={planByArticleId}
+          onToggleArticle={toggleArticle}
+          modeCountValid={modeCountValid}
+          currentArticle={currentArticle}
+          onViewArticleIdChange={setViewArticleId}
+          blockSearch={blockSearch}
+          onBlockSearchChange={setBlockSearch}
+          roleFilter={roleFilter}
+          onRoleFilterChange={setRoleFilter}
+          currentRoleSummaries={currentRoleSummaries}
+          blockedOnly={blockedOnly}
+          onBlockedOnlyChange={setBlockedOnly}
+          currentBlockedCount={currentBlockedCount}
+          visibleCurrentBlocks={visibleCurrentBlocks}
+          filteredCurrentBlocks={filteredCurrentBlocks}
+          inspectedBlock={inspectedBlock}
+          onOpenBlockForInspection={openBlockForInspection}
+          onCloseInspectedBlock={() => setInspectedSourceBlock(null)}
+          onDetailScrollKeys={handleDetailScrollKeys}
+          onLoadMoreBlocks={() => setVisibleBlockCount((count) => count + COMPOSER_BLOCKS_PER_PAGE)}
+        />
 
-          <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-idml">
-              Tek kaynak IDML
-            </label>
-            <select
-              id="composer-idml"
-              className={inputClass}
-              value={sourceIdmlFileId}
-              onChange={(event) => onSourceIdmlFileIdChange(event.target.value)}
-              disabled={busy || disabled}
-            >
-              {idmlSources.map((file) => (
-                <option key={file.fileId} value={file.fileId}>
-                  {file.originalName} · {file.sha256.slice(0, 12)}
-                </option>
-              ))}
-            </select>
-            <p className="break-all text-xs text-[#625C56]">
-              Kaynak SHA-256: <code className="font-mono-tabular">{sourceIdml?.sha256 ?? 'kaynak seçilmedi'}</code>
-            </p>
-          </div>
+        <EditableIssueComposerMappingColumn
+          panelClass={panelClass}
+          inputClass={inputClass}
+          busy={busy}
+          disabled={disabled}
+          currentArticle={currentArticle}
+          currentArticleMapping={currentArticleMapping}
+          currentArticleReadiness={currentArticleReadiness}
+          currentArticleEmphasisRequirements={currentArticleEmphasisRequirements}
+          hasIssueEmphasisRequirements={hasIssueEmphasisRequirements}
+          issueEmphasisRequirements={issueEmphasisRequirements}
+          issueEmphasisPalette={issueEmphasisPalette}
+          paragraphStyles={paragraphStyles}
+          characterStyles={characterStyles}
+          stylesById={stylesById}
+          currentTargetStoryId={currentTargetStoryId}
+          availableStoriesForCurrentArticle={availableStoriesForCurrentArticle}
+          activeEditableStories={activeEditableStories}
+          currentStyleGroups={currentStyleGroups}
+          currentRoleSummaries={currentRoleSummaries}
+          currentBlocks={currentBlocks}
+          onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
+          onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
+          onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
+          onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
+          onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
+          onUpdateArticleCharacterStyleOverride={updateArticleCharacterStyleOverride}
+          onUpdateArticleStory={updateArticleStory}
+          onUpdateRoleStyle={updateRoleStyle}
+        />
 
-          <fieldset className="space-y-2" disabled={busy || disabled}>
-            <legend className="mb-1.5 text-xs font-semibold text-[#57534E]">Oluşturma kapsamı</legend>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label
-                className={`flex cursor-pointer items-center gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  mode === 'single' ? 'border-[#9A3412] bg-white font-semibold' : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-mode"
-                  checked={mode === 'single'}
-                  onChange={() => {
-                    setMode('single');
-                    setSelectedArticleIds((ids) => ids.slice(0, 1));
-                  }}
-                  className="accent-[#9A3412]"
-                />
-                Tek makale
-              </label>
-              <label
-                className={`flex cursor-pointer items-center gap-2 rounded border p-2 text-xs text-[#1C1917] ${
-                  mode === 'issue' ? 'border-[#9A3412] bg-white font-semibold' : 'border-[#E7E2D8] bg-white'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="composer-mode"
-                  checked={mode === 'issue'}
-                  onChange={() => setMode('issue')}
-                  className="accent-[#9A3412]"
-                />
-                Sayı oluşturma (en az iki makale)
-              </label>
-            </div>
-          </fieldset>
-
-          <fieldset
-            className="space-y-1.5 rounded border border-[#E7E2D8] bg-white p-3"
-            disabled={busy || disabled}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <legend className="px-1 text-xs font-semibold text-[#57534E]">Sayı planındaki makaleler</legend>
-              <span className="font-mono-tabular text-xs font-medium text-[#9A3412]">
-                {selectedArticleIds.length} / {plannedNonSampleArticles.length} seçili
-              </span>
-            </div>
-            <div className="max-h-48 space-y-1 overflow-y-auto divide-y divide-[#E7E2D8]/60">
-              {plannedNonSampleArticles.map((article) => {
-                const assignedStoryId = articleMappings[article.articleId]?.targetStoryId;
-                const plannedStoryId = planByArticleId.get(article.articleId)?.targetStoryId;
-                const storyHint = assignedStoryId || plannedStoryId || 'Story atanmadı';
-                return (
-                  <label
-                    key={article.articleId}
-                    className="flex cursor-pointer items-start gap-2 py-1.5 text-sm text-[#1C1917]"
-                  >
-                    <input
-                      type="checkbox"
-                      className="mt-1 accent-[#9A3412]"
-                      checked={selectedArticleIds.includes(article.articleId)}
-                      onChange={(event) => toggleArticle(article.articleId, event.target.checked)}
-                    />
-                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                      <span className="block font-medium text-[#1C1917]">{article.title}</span>
-                      <span className="block font-mono-tabular text-xs text-[#625C56]">
-                        {storyHint} · {article.segments.length} blok
-                      </span>
-                    </span>
-                  </label>
-                );
-              })}
-              {plannedNonSampleArticles.length === 0 && (
-                <p className="py-1 text-sm text-[#625C56]">Sayı planında gerçek makale yok.</p>
-              )}
-            </div>
-          </fieldset>
-
-          {!modeCountValid && (
-            <p className="text-sm font-medium text-[#9A3412]">
-              {mode === 'issue'
-                ? 'Sayı oluşturmak için en az iki makale seçin.'
-                : 'Tek makale modunda bir makale seçin.'}
-            </p>
-          )}
-
-          {selectedArticles.length > 0 && (
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-[#57534E]" htmlFor="composer-current-article">
-                Etkin makale
-              </label>
-              <select
-                id="composer-current-article"
-                className={inputClass}
-                value={currentArticle?.articleId ?? ''}
-                onChange={(event) => setViewArticleId(event.target.value)}
-              >
-                {selectedArticles.map((article) => (
-                  <option key={article.articleId} value={article.articleId}>
-                    {article.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {currentArticle && (
-            <div
-              className="overflow-hidden rounded-md border border-[#E7E2D8] bg-white"
-              aria-label={`${currentArticle.title} kaynak blokları`}
-            >
-              <div className="space-y-2 border-b border-[#E7E2D8] bg-[#F7F4EE] p-3">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                  <div className="relative min-w-0 flex-1">
-                    <Search
-                      className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#625C56]"
-                      aria-hidden="true"
-                    />
-                    <input
-                      id="composer-block-search"
-                      type="search"
-                      value={blockSearch}
-                      onChange={(event) => setBlockSearch(event.target.value)}
-                      placeholder="Blok ara..."
-                      aria-label="Blok ara"
-                      className="w-full rounded border border-[#D6CEBE] bg-white py-1.5 pl-8 pr-2.5 text-xs text-[#1C1917] placeholder:text-[#625C56] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
-                    />
-                  </div>
-                  <select
-                    id="composer-role-filter"
-                    aria-label="Rol filtresi"
-                    value={roleFilter}
-                    onChange={(event) => setRoleFilter(event.target.value)}
-                    className="rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]"
-                  >
-                    <option value="all">Tüm roller</option>
-                    {currentRoleSummaries.map((summary) => (
-                      <option key={summary.role} value={summary.role}>
-                        {summary.role} ({summary.blockCount})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-[#57534E]">
-                    <input
-                      id="composer-blocked-only"
-                      type="checkbox"
-                      checked={blockedOnly}
-                      onChange={(event) => setBlockedOnly(event.target.checked)}
-                      className="accent-[#9A3412]"
-                    />
-                    <span>Yalnızca engelli</span>
-                  </label>
-                  <span
-                    className={`rounded px-2 py-0.5 font-mono-tabular text-[11px] font-medium ${
-                      currentBlockedCount > 0
-                        ? 'border border-[#F59E0B] bg-[#FFFBEB] text-[#92400E]'
-                        : 'bg-[#EBE6DF] text-[#57534E]'
-                    }`}
-                  >
-                    {currentBlockedCount} engelli blok
-                  </span>
-                </div>
-              </div>
-
-              <div
-                className="max-h-80 space-y-2 overflow-y-auto p-2.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                tabIndex={0}
-                role="region"
-                aria-label={`${currentArticle.title} filtrelenmiş kaynak blokları`}
-              >
-                {visibleCurrentBlocks.map((block) => {
-                  const blocked = blockIsBlocked(block);
-                  return (
-                    <article
-                      key={block.sourceBlockId}
-                      className={`rounded border p-2.5 ${
-                        blocked
-                          ? 'border-[#F59E0B] border-l-4 bg-[#FFFBEB]'
-                          : 'border-[#E7E2D8] bg-white'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <code className="font-mono-tabular text-xs font-medium text-[#57534E]">
-                            {block.sourceBlockId}
-                          </code>
-                          {blocked && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#F59E0B] bg-[#FEF3C7] px-1.5 py-0.5 text-[11px] font-semibold text-[#92400E]">
-                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                              Engelli
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {block.styleName && (
-                            <span className="rounded border border-[#E7E2D8] bg-[#FBF9F5] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#625C56]">
-                              {block.styleName}
-                            </span>
-                          )}
-                          <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#57534E]">
-                            {block.role}
-                          </span>
-                          {(block.text.length > 280 || block.text.includes('\n')) && (
-                            <button
-                              type="button"
-                              onClick={() => openBlockForInspection(block.sourceBlockId)}
-                              aria-label={`Tam metni incele — ${block.sourceBlockId}`}
-                              className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-                            >
-                              Tam metni incele
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-[#1C1917]">
-                        {block.text || '(Boş kaynak bloğu)'}
-                      </p>
-                      {block.unsupportedFormattingFlags.length > 0 ||
-                      block.revisions.length > 0 ||
-                      block.referencedFootnoteIds.length > 0 ||
-                      block.inlineFormatting.hasLinks ? (
-                        <p className="mt-1.5 text-[11px] text-[#9A3412]">
-                          Biçim bulguları: {block.unsupportedFormattingFlags.join(', ') || 'yok'} · değişiklik:{' '}
-                          {block.revisions.length} · dipnot: {block.referencedFootnoteIds.length} · bağlantı:{' '}
-                          {block.inlineFormatting.hasLinks ? 'var' : 'yok'}
-                        </p>
-                      ) : null}
-                    </article>
-                  );
-                })}
-                {visibleCurrentBlocks.length === 0 && (
-                  <p className="py-6 text-center text-xs text-[#625C56]">
-                    Seçili filtrelere uyan kaynak bloğu bulunamadı.
-                  </p>
-                )}
-              </div>
-
-              {inspectedBlock && currentArticle && (
-                <section className="border-t border-[#E7E2D8] bg-[#FBF9F5] p-3" aria-label="Seçili kaynak bloğu">
-                  <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <h4 className="text-xs font-semibold text-[#1C1917]">
-                        Tam kaynak bloğu · <code className="font-mono-tabular">{inspectedBlock.sourceBlockId}</code>
-                      </h4>
-                      <p className="mt-1 text-[11px] text-[#625C56]">
-                        {inspectedBlock.role}{inspectedBlock.styleName ? ` · ${inspectedBlock.styleName}` : ''} · {inspectedBlock.text.length} karakter
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setInspectedSourceBlock(null)}
-                      className="rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#57534E] hover:bg-[#F3EFE6] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-                    >
-                      Kapat
-                    </button>
-                  </div>
-                  <div
-                    data-testid="selected-block-detail-scroll"
-                    role="region"
-                    aria-label={`${currentArticle.title} · ${inspectedBlock.sourceBlockId} tam blok metni`}
-                    tabIndex={0}
-                    onKeyDown={handleDetailScrollKeys}
-                    className="max-h-60 overflow-y-auto rounded border border-[#E7E2D8] bg-white p-3 text-sm leading-6 text-[#1C1917] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-                  >
-                    <p className="whitespace-pre-wrap break-words">{inspectedBlock.text || '(Boş kaynak bloğu)'}</p>
-                  </div>
-                </section>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E2D8] bg-[#F7F4EE] px-3 py-2 text-xs">
-                <span className="font-mono-tabular text-[#57534E]">
-                  {visibleCurrentBlocks.length} / {filteredCurrentBlocks.length} blok gösteriliyor
-                </span>
-                {visibleCurrentBlocks.length < filteredCurrentBlocks.length && (
-                  <button
-                    type="button"
-                    onClick={() => setVisibleBlockCount((count) => count + COMPOSER_BLOCKS_PER_PAGE)}
-                    className="font-semibold text-[#9A3412] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-                  >
-                    Daha fazla yükle
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* COLUMN 2: 2. STORY VE STİL EŞLEMELERİ */}
-        <section className={`${panelClass} space-y-4 p-4`} aria-labelledby="composer-mapping-heading">
-          <div className="flex items-center justify-between gap-2 border-b border-[#E7E2D8] pb-2.5">
-            <h3 id="composer-mapping-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]">
-              <Layers className="h-4 w-4 text-[#9A3412]" />
-              2. Story ve stil eşlemeleri
-            </h3>
-            {currentArticle && (
-              <span className="max-w-[12rem] truncate rounded bg-[#FFEDD5] px-2 py-0.5 text-xs font-semibold text-[#9A3412]">
-                {currentArticle.title}
-              </span>
-            )}
-          </div>
-
-          <p className="text-xs leading-5 text-[#57534E]">
-            Her makale tek bir etkin Story&apos;ye atanır; iki makale aynı Story&apos;yi paylaşamaz. Her benzersiz editoryal rol için stili bir kez seçin.
-          </p>
-
-          {hasIssueEmphasisRequirements && (
-            <ComposerEmphasisPaletteSection
-              issueEmphasisRequirements={issueEmphasisRequirements}
-              issueEmphasisPalette={issueEmphasisPalette}
-              characterStyles={characterStyles}
-              stylesById={stylesById}
-              inputClass={inputClass}
-              disabled={busy || disabled}
-              currentArticle={currentArticle}
-              currentArticleEmphasisRequirements={currentArticleEmphasisRequirements}
-              currentArticleMapping={currentArticleMapping}
-              currentArticleOverrideCount={currentArticleReadiness?.resolvedEmphasis.overrideCount ?? 0}
-              onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
-              onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
-              onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
-              onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
-              onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
-              onUpdateArticleCharacterStyleOverride={updateArticleCharacterStyleOverride}
-            />
-          )}
-
-          {currentArticle && (
-            <>
-              <div className="space-y-2 rounded-md border border-[#E7E2D8] bg-white p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label
-                    className="text-xs font-semibold text-[#1C1917]"
-                    htmlFor={`story-${currentArticle.articleId}`}
-                  >
-                    Etkin Story
-                  </label>
-                  {currentArticleMapping?.seededFromPlan && currentTargetStoryId && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[#DCFCE7] px-2 py-0.5 text-[11px] font-semibold text-[#15803D]">
-                      <Sparkles className="h-3 w-3" aria-hidden="true" />
-                      Plandan dolduruldu
-                    </span>
-                  )}
-                </div>
-                <select
-                  id={`story-${currentArticle.articleId}`}
-                  className={inputClass}
-                  value={currentTargetStoryId}
-                  onChange={(event) => updateArticleStory(currentArticle.articleId, event.target.value)}
-                  disabled={busy || disabled}
-                >
-                  <option value="">Öykü seçin</option>
-                  {availableStoriesForCurrentArticle.map((story) => (
-                    <option key={story.storyId} value={story.storyId}>
-                      {story.storyTitle || story.storyId} ({story.storyId})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-3">
-                <div className="flex items-center justify-between text-xs text-[#57534E]">
-                  <span className="font-semibold">
-                    {currentStyleGroups.length === currentRoleSummaries.length
-                      ? `Rol bazlı stil eşlemesi (${currentRoleSummaries.length} benzersiz rol)`
-                      : `Stil ve rol bazlı eşleme (${currentStyleGroups.length} kaynak stili · ${currentRoleSummaries.length} rol)`}
-                  </span>
-                  <span className="font-mono-tabular">{currentBlocks.length} blok</span>
-                </div>
-
-                {currentStyleGroups.map((styleGroup, groupIndex) => {
-                  const groupMapping = getMappingForStyleGroup(currentArticleMapping, styleGroup);
-                  const resolvedByPalette = currentArticleReadiness
-                    ? isStyleGroupEmphasisResolvedByPalette(
-                        styleGroup,
-                        currentArticleReadiness.emphasisRequirements,
-                        currentArticleReadiness.resolvedEmphasis
-                      )
-                    : false;
-                  const hasBlocked =
-                    styleGroup.blockedCount > 0 ||
-                    (styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette);
-                  const controlSuffix = styleGroup.hasSiblingSourceStyles
-                    ? `${styleGroup.role}-${groupIndex}`
-                    : styleGroup.role;
-                  return (
-                    <fieldset
-                      key={styleGroup.groupKey}
-                      data-role={styleGroup.role}
-                      data-source-style={styleGroup.sourceStyleName ?? ''}
-                      className={`space-y-2.5 rounded-md border bg-white p-3.5 ${
-                        hasBlocked
-                          ? 'border-[#F59E0B] bg-[#FFFBEB]/40'
-                          : styleGroup.needsCharacterStyle
-                          ? 'border-[#9A3412]/50'
-                          : 'border-[#E7E2D8]'
-                      }`}
-                      disabled={busy || disabled}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <legend className="text-sm font-semibold text-[#1C1917]">
-                            {formatEditorialRoleLabel(styleGroup.role)}
-                          </legend>
-                          {styleGroup.hasSiblingSourceStyles ? (
-                            <span className="rounded border border-[#D6CEBE] bg-[#FBF9F5] px-2 py-0.5 font-mono-tabular text-xs font-medium text-[#1C1917]">
-                              Kaynak stili: {styleGroup.sourceStyleName ?? 'Adsız (varsayılan)'}
-                            </span>
-                          ) : styleGroup.sourceStyleName ? (
-                            <span className="rounded bg-[#F3EFE6] px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#625C56]">
-                              {styleGroup.sourceStyleName}
-                            </span>
-                          ) : null}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="rounded bg-[#F3EFE6] px-2 py-0.5 font-mono-tabular text-xs text-[#57534E]">
-                            {styleGroup.blockCount} blok
-                          </span>
-                          {hasBlocked && (
-                            <span className="inline-flex items-center gap-1 rounded border border-[#F59E0B] bg-[#FEF3C7] px-2 py-0.5 font-mono-tabular text-xs font-semibold text-[#92400E]">
-                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                              {styleGroup.blockedCount} engelli
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div>
-                        <label
-                          className="mb-1 block text-xs font-medium text-[#57534E]"
-                          htmlFor={`style-${currentArticle.articleId}-${controlSuffix}`}
-                        >
-                          Mevcut paragraf stili
-                        </label>
-                        <select
-                          id={`style-${currentArticle.articleId}-${controlSuffix}`}
-                          data-role={styleGroup.role}
-                          data-source-style={styleGroup.sourceStyleName ?? ''}
-                          className={inputClass}
-                          value={groupMapping?.paragraphStyleId ?? ''}
-                          onChange={(event) =>
-                            updateRoleStyle(
-                              currentArticle.articleId,
-                              styleGroup.groupKey,
-                              'paragraphStyleId',
-                              event.target.value
-                            )
-                          }
-                        >
-                          <option value="">Stil seçilmedi</option>
-                          {paragraphStyles.map((style) => (
-                            <option key={style.styleId} value={style.styleId}>
-                              {style.name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {styleGroup.needsCharacterStyle &&
-                        !styleGroup.hasAmbiguousDirectEmphasis &&
-                        !currentArticleEmphasisRequirements?.hasPartialInlineFormatting && (
-                          <div className="border-t border-[#E7E2D8]/70 pt-2">
-                            <label
-                              className="mb-1 block text-xs font-medium text-[#57534E]"
-                              htmlFor={`char-${currentArticle.articleId}-${controlSuffix}`}
-                            >
-                              {styleGroup.mixedCharacterStyleBlocks
-                                ? `Mevcut karakter stili (yalnızca vurgulu ${styleGroup.characterStyleBlockCount}/${styleGroup.blockCount} blok)`
-                                : 'Mevcut karakter stili (satır içi vurgu)'}
-                            </label>
-                            <select
-                              id={`char-${currentArticle.articleId}-${controlSuffix}`}
-                              data-role={styleGroup.role}
-                              data-source-style={styleGroup.sourceStyleName ?? ''}
-                              className={inputClass}
-                              value={groupMapping?.characterStyleId ?? ''}
-                              onChange={(event) =>
-                                updateRoleStyle(
-                                  currentArticle.articleId,
-                                  styleGroup.groupKey,
-                                  'characterStyleId',
-                                  event.target.value
-                                )
-                              }
-                            >
-                              <option value="">Stil seçilmedi</option>
-                              {characterStyles.map((style) => (
-                                <option key={style.styleId} value={style.styleId}>
-                                  {style.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-
-                      {styleGroup.hasAmbiguousDirectEmphasis && !resolvedByPalette && (
-                        <p className="text-xs font-medium text-[#9A3412]">
-                          Aynı rol ve kaynak stilinde birden fazla farklı doğrudan vurgu (
-                          {styleGroup.distinctEmphasisKeys.join(', ')}) tek karakter stiline eşlenemez. Yukarıdaki sayı geneli vurgu eşlemelerini tamamlayın.
-                        </p>
-                      )}
-
-                      {styleGroup.hasAmbiguousDirectEmphasis && resolvedByPalette && (
-                        <p className="text-xs font-medium text-[#15803D]">
-                          Karışık doğrudan vurgular ({styleGroup.distinctEmphasisKeys.join(', ')}) sayı geneli vurgu paleti ile eşlendi.
-                        </p>
-                      )}
-
-                      {styleGroup.blockedCount > 0 && (
-                        <p className="text-xs font-medium text-[#9A3412]">
-                          Bu rolde {styleGroup.blockedCount} desteklenmeyen veya inceleme bekleyen blok var. Oluşturma reddedilir.
-                        </p>
-                      )}
-                    </fieldset>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {!activeEditableStories.length && (
-            <p className="rounded border border-[#F59E0B] bg-[#FFFBEB] p-3 text-sm text-[#57534E]">
-              Etkin, güvenle düzenlenebilir Story bulunamadı.
-            </p>
-          )}
-        </section>
-
-        {/* COLUMN 3: 3. TAM TEKLİF İNCELEMESİ */}
-        <section className={`${panelClass} space-y-3 p-4`} aria-labelledby="composer-review-heading">
-          <div className="flex items-center justify-between gap-2 border-b border-[#E7E2D8] pb-2.5">
-            <h3 id="composer-review-heading" className="flex items-center gap-2 text-sm font-semibold text-[#1C1917]">
-              <ShieldCheck className="h-4 w-4 text-[#9A3412]" />
-              3. Tam teklif incelemesi
-            </h3>
-            <span
-              className={`rounded px-2 py-0.5 font-mono-tabular text-xs font-semibold ${
-                allReady ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#FFEDD5] text-[#9A3412]'
-              }`}
-            >
-              {readyArticleCount} / {articleReadiness.length} hazır
-            </span>
-          </div>
-
-          <p className="rounded border border-[#E7E2D8] bg-white p-3 text-xs leading-5 text-[#57534E]">
-            {mode === 'single' ? 'Tek makale taslağı' : 'Sayı düzeyinde çoklu makale taslağı'} · plan sürümü{' '}
-            {plan.version} · {selectedArticles.length} makale. Her makalenin Story ve rol eşlemeleri aşağıda özetlenir.
-          </p>
-
-          <div
-            className="max-h-[34rem] space-y-3 overflow-y-auto"
-            role="region"
-            aria-label="Tüm blok ve stil eşlemeleri"
-            tabIndex={0}
-          >
-            {articleReadiness.map(
-              ({
-                article,
-                compiledEntry,
-                compiledError,
-                lossReportUnsupported,
-                blocks,
-                styleGroups,
-                emphasisRequirements,
-                resolvedEmphasis,
-                targetStoryId,
-                ready,
-                blockedCount,
-                missingRolesCount,
-                missingEmphasisCount,
-              }) => {
-                const story = targetStoryId ? storiesById.get(targetStoryId) : undefined;
-                const articleMapping = articleMappings[article.articleId];
-                const styleGroupByKey = new Map(styleGroups.map((group) => [group.groupKey, group]));
-                const expandedLimit = expandedArticleBlocks[article.articleId] ?? 0;
-                const isExpanded = expandedLimit > 0;
-                const expandedBlocks = isExpanded ? blocks.slice(0, expandedLimit) : [];
-                const lossReport = compiledEntry?.lossReport;
-                const lossDigest = compiledEntry?.lossReportDigest;
-
-                return (
-                  <article
-                    key={article.articleId}
-                    className="space-y-2.5 rounded-md border border-[#E7E2D8] bg-white p-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <h4 className="truncate text-sm font-semibold text-[#1C1917]">{article.title}</h4>
-                        <p className="mt-0.5 font-mono-tabular text-xs text-[#625C56]">
-                          {story?.storyTitle || targetStoryId || 'Story seçilmedi'} · {blocks.length} blok
-                        </p>
-                      </div>
-                      <span
-                        className={`shrink-0 inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-semibold ${
-                          ready ? 'bg-[#DCFCE7] text-[#15803D]' : 'bg-[#FFEDD5] text-[#9A3412]'
-                        }`}
-                      >
-                        {ready && <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                        {ready
-                          ? 'Eşleme hazır'
-                          : lossReportUnsupported
-                          ? 'Desteklenmeyen DOCX yapısı'
-                          : !compiledEntry
-                          ? 'Kayıp raporu bekleniyor'
-                          : blockedCount > 0
-                          ? `${blockedCount} engelli blok`
-                          : missingRolesCount > 0 && missingEmphasisCount > 0
-                          ? `${missingRolesCount} eksik rol · ${missingEmphasisCount} eksik vurgu`
-                          : missingEmphasisCount > 0
-                          ? `${missingEmphasisCount} eksik vurgu eşlemesi`
-                          : `${missingRolesCount} eksik rol eşlemesi`}
-                      </span>
-                    </div>
-
-                    <div
-                      className={`rounded border p-2.5 text-xs ${
-                        lossReportUnsupported || compiledError
-                          ? 'border-[#F59E0B] bg-[#FFFBEB]'
-                          : 'border-[#E7E2D8] bg-[#FBF9F5]'
-                      }`}
-                      aria-label={`${article.title} kayıp muhasebesi raporu`}
-                    >
-                      <p className="font-semibold text-[#1C1917]">Kayıp muhasebesi raporu</p>
-                      {compiledError ? (
-                        <p className="mt-1 text-[#9A3412]">Kayıp raporu yüklenemedi: {compiledError}</p>
-                      ) : !lossReport || !lossDigest ? (
-                        <p className="mt-1 text-[#57534E]">Derlenmiş kayıp muhasebesi raporu yükleniyor…</p>
-                      ) : (
-                        <>
-                          <p className="mt-1 text-[#57534E]">
-                            Genel durum:{' '}
-                            <strong className="font-mono-tabular text-[#1C1917]">
-                              {lossReport.overallDisposition}
-                            </strong>
-                            {' · '}Bloklar: {lossReport.summary.supportedBlocks}/
-                            {lossReport.summary.totalSourceBlocks} desteklenen
-                            {lossReport.summary.reviewRequiredBlocks > 0
-                              ? `, ${lossReport.summary.reviewRequiredBlocks} inceleme gerekli`
-                              : ''}
-                            {lossReport.summary.unsupportedBlocks > 0
-                              ? `, ${lossReport.summary.unsupportedBlocks} desteklenmeyen`
-                              : ''}
-                            {' · '}Karakterler: {lossReport.summary.preservedCharacters}/
-                            {lossReport.summary.totalCharacters} korunan
-                          </p>
-                          <p className="mt-1 text-[#57534E]">
-                            Yapılar: tablo {lossReport.summary.tableCount} · dipnot{' '}
-                            {lossReport.summary.footnoteCount} · sonnot {lossReport.summary.endnoteCount} ·
-                            medya {lossReport.summary.mediaAssetCount} · alan{' '}
-                            {lossReport.summary.fieldReferenceCount}
-                          </p>
-                          <p className="mt-1 break-all text-[#57534E]">
-                            Kayıp raporu SHA-256:{' '}
-                            <code className="font-mono-tabular text-[#1C1917]">{lossDigest}</code>
-                          </p>
-                          {lossReport.findings.length === 0 ? (
-                            <p className="mt-1 text-[#15803D]">Kayıp veya inceleme bulgusu yok (0 bulgu).</p>
-                          ) : (
-                            <ul className="mt-1.5 space-y-1 border-t border-[#E7E2D8] pt-1.5">
-                              {lossReport.findings.map((finding, findingIndex) => (
-                                <li
-                                  key={`${finding.sourcePath}:${finding.blockId ?? 'doc'}:${finding.construct}:${findingIndex}`}
-                                  className="text-[#57534E]"
-                                >
-                                  <span className="font-mono-tabular font-semibold text-[#9A3412]">
-                                    [{finding.disposition}]
-                                  </span>{' '}
-                                  <code className="font-mono-tabular text-[#1C1917]">{finding.construct}</code>
-                                  {finding.blockId ? ` (${finding.blockId})` : ''}: {finding.reason}
-                                  {finding.evidenceText ? ` — "${finding.evidenceText}"` : ''}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </>
-                      )}
-                    </div>
-
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-[#E7E2D8] text-[#625C56]">
-                          <th className="py-1 font-medium">Rol / Kaynak stili</th>
-                          <th className="py-1 font-medium">Paragraf / Karakter stili</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E7E2D8]/60 font-mono-tabular text-[#1C1917]">
-                        {styleGroups.map((styleGroup) => {
-                          const mapped = getMappingForStyleGroup(articleMapping, styleGroup);
-                          const paragraphStyle = mapped?.paragraphStyleId
-                            ? stylesById.get(mapped.paragraphStyleId)
-                            : undefined;
-                          const characterStyle = mapped?.characterStyleId
-                            ? stylesById.get(mapped.characterStyleId)
-                            : undefined;
-                          const resolvedByPalette = isStyleGroupEmphasisResolvedByPalette(
-                            styleGroup,
-                            emphasisRequirements,
-                            resolvedEmphasis
-                          );
-                          const styleSummary = styleGroup.hasAmbiguousDirectEmphasis
-                            ? resolvedByPalette
-                              ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti (${styleGroup.distinctEmphasisKeys.join(', ')})`
-                              : `${paragraphStyle?.name ?? 'atanmadı'} · desteklenmeyen karışık vurgu (${styleGroup.distinctEmphasisKeys.join(', ')})`
-                            : emphasisRequirements.hasPartialInlineFormatting && styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} · vurgu paleti`
-                            : styleGroup.mixedCharacterStyleBlocks
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} (düz ${styleGroup.blockCount - styleGroup.characterStyleBlockCount} · vurgulu ${styleGroup.characterStyleBlockCount}: + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')})`
-                            : styleGroup.needsCharacterStyle
-                            ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? (resolvedByPalette ? 'vurgu paleti' : 'atanmadı')}`
-                            : paragraphStyle?.name ?? 'atanmadı';
-                          const rowLabel = styleGroup.hasSiblingSourceStyles
-                            ? `${styleGroup.role} · ${styleGroup.sourceStyleName ?? 'adsız'} (${styleGroup.blockCount})`
-                            : `${styleGroup.role} (${styleGroup.blockCount})`;
-                          return (
-                            <tr key={styleGroup.groupKey}>
-                              <td className="py-1.5 pr-2 text-[#57534E]">{rowLabel}</td>
-                              <td className="py-1.5 break-words">{styleSummary}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-
-                    <ComposerEffectiveEmphasisSummary
-                      articleTitle={article.title}
-                      emphasisRequirements={emphasisRequirements}
-                      resolvedEmphasis={resolvedEmphasis}
-                      stylesById={stylesById}
-                    />
-
-                    <button
-                      type="button"
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleExpandedArticleBlocks(article.articleId)}
-                      className="flex w-full items-center justify-center gap-1.5 rounded border border-[#D6CEBE] bg-[#FBF9F5] px-3 py-1.5 text-xs font-medium text-[#1C1917] transition-colors hover:bg-[#F3EFE6]"
-                    >
-                      {isExpanded ? (
-                        <>
-                          <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Blokları daralt</span>
-                        </>
-                      ) : (
-                        <>
-                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Blokları genişlet ({blocks.length})</span>
-                        </>
-                      )}
-                    </button>
-
-                    {isExpanded && (
-                      <div className="space-y-2 border-t border-[#E7E2D8] pt-2">
-                        <p className="break-all font-mono-tabular text-[11px] text-[#625C56]">
-                          DOCX {article.sourceFileId} · SHA-256 {article.sourceSha256}
-                        </p>
-                        <ol
-                          className="max-h-56 space-y-1.5 overflow-y-auto text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                          tabIndex={0}
-                          aria-label={`${article.title} genişletilmiş blok listesi`}
-                        >
-                          {expandedBlocks.map((block) => {
-                            const blockGroup = styleGroupByKey.get(getStyleGroupKey(block.role, block.styleName));
-                            const mapped = blockGroup
-                              ? getMappingForStyleGroup(articleMapping, blockGroup)
-                              : undefined;
-                            const blockStyle = resolveBlockStyleMapping(block, mapped);
-                            const paragraphStyle = blockStyle.paragraphStyleId
-                              ? stylesById.get(blockStyle.paragraphStyleId)
-                              : undefined;
-                            const characterStyle = blockStyle.characterStyleId
-                              ? stylesById.get(blockStyle.characterStyleId)
-                              : undefined;
-                            const styleText = blockStyle.characterStyleId
-                              ? `${paragraphStyle?.name ?? 'atanmadı'} + ${characterStyle?.name ?? 'atanmadı'}`
-                              : paragraphStyle?.name ?? 'atanmadı';
-                            const blocked = blockIsBlocked(block);
-                            return (
-                              <li
-                                key={block.sourceBlockId}
-                                className={`flex items-center justify-between gap-2 border-t border-[#E7E2D8]/60 pt-1.5 font-mono-tabular ${
-                                  blocked ? 'text-[#92400E]' : 'text-[#57534E]'
-                                }`}
-                              >
-                                <span className="min-w-0 truncate">
-                                  {block.sourceBlockId} ({block.role}
-                                  {blockGroup?.hasSiblingSourceStyles
-                                    ? ` · ${block.styleName || 'adsız'}`
-                                    : ''}
-                                  ) → {styleText}
-                                </span>
-                                <span className="shrink-0 font-semibold">
-                                  {blocked ? 'Engelli' : 'OK'}
-                                </span>
-                              </li>
-                            );
-                          })}
-                        </ol>
-                        {expandedBlocks.length < blocks.length && (
-                          <div className="flex items-center justify-between pt-1 text-xs">
-                            <span className="font-mono-tabular text-[#625C56]">
-                              {expandedBlocks.length} / {blocks.length} blok
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => loadMoreExpandedArticleBlocks(article.articleId)}
-                              className="font-semibold text-[#9A3412] underline-offset-2 hover:underline"
-                            >
-                              Daha fazla blok göster
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </article>
-                );
-              }
-            )}
-          </div>
-
-          {!allTargetsDistinct && articleReadiness.length > 1 && (
-            <p className="text-sm font-medium text-[#9A3412]">
-              Her makaleye farklı etkin Story atanmalıdır.
-            </p>
-          )}
-
-          <label className="flex cursor-pointer items-start gap-2 rounded border border-[#E7E2D8] bg-white p-3 text-sm text-[#1C1917]">
-            <input
-              type="checkbox"
-              className="mt-0.5 h-4 w-4 accent-[#9A3412] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412]"
-              checked={confirmed}
-              onChange={(event) => void handleConfirm(event.target.checked)}
-              disabled={!allReady || !modeCountValid || !sourceIdml || disabled || busy || digestPending}
-            />
-            <span>
-              {digestPending
-                ? 'Teklif özeti hazırlanıyor…'
-                : 'Yukarıdaki tüm kaynakları, kayıp muhasebesi raporlarını ve SHA-256 özetlerini, sıralı blokları, Story ve stil eşlemelerini inceledim; tam teklifi onaylıyorum.'}
-            </span>
-          </label>
-
-          {proposalDigest && confirmed && (
-            <p className="break-all rounded border border-[#E7E2D8] bg-white px-3 py-2 text-xs text-[#57534E]">
-              Onaylanan teklif SHA-256: <code className="font-mono-tabular">{proposalDigest}</code>
-            </p>
-          )}
-
-          <button
-            type="button"
-            onClick={() => void buildProposal()}
-            disabled={!canCompose}
-            className="flex w-full items-center justify-center gap-2 rounded bg-[#1C1917] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#292524] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Layers className="h-4 w-4" aria-hidden="true" />
-            )}
-            {busy
-              ? 'Tek yapısal çıktı hazırlanıyor…'
-              : mode === 'single'
-              ? 'Tek makale taslağı oluştur'
-              : 'Tek sayı çıktısı oluştur'}
-          </button>
-
-          <div role="status" aria-live="polite" aria-busy={busy} className="min-h-6 text-sm [overflow-wrap:anywhere]">
-            {status === 'loading' && (
-              <span className="text-[#57534E]">Tek işlem ve tek yapısal çıktı hazırlanıyor.</span>
-            )}
-            {status === 'refused' && (
-              <span className="flex gap-2 text-[#9A3412]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                İşlem reddedildi{statusMessage ? `: ${statusMessage}` : '.'}
-              </span>
-            )}
-            {status === 'error' && (
-              <span className="flex gap-2 text-[#9A3412]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                Oluşturma başarısız{statusMessage ? `: ${statusMessage}` : '.'}
-              </span>
-            )}
-            {statusIsSuccess && (
-              <span className="flex gap-2 text-[#15803D]">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                {mode === 'single' ? 'Tek makale yapısal taslağı' : 'Sayı düzeyinde yapısal taslak'} ve QC
-                tamamlandı{statusMessage ? `: ${statusMessage}` : '.'} Native InDesign durumu: doğrulanmadı.
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {statusIsSuccess && structuralDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={structuralDownloadUrl}
-                download
-              >
-                <Download className="h-4 w-4" />
-                Tek IDML çıktısını indir
-              </a>
-            )}
-            {statusIsSuccess && qcDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={qcDownloadUrl}
-                download
-              >
-                Tek QC raporunu indir
-              </a>
-            )}
-            {statusIsSuccess && nativeDownloadUrl && (
-              <a
-                className="inline-flex items-center gap-2 rounded border border-[#D6CEBE] bg-white px-3 py-2 text-sm font-medium text-[#1C1917] underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                href={nativeDownloadUrl}
-                download
-              >
-                Native çıktı indir
-              </a>
-            )}
-          </div>
-          {statusIsSuccess && !nativeDownloadUrl && (
-            <p className="text-xs text-[#625C56]">
-              Native InDesign renderı: NOT TESTED. İndirilebilir dosya yaklaşık yapısal IDML taslağıdır.
-            </p>
-          )}
-        </section>
+        <EditableIssueComposerReviewColumn
+          panelClass={panelClass}
+          mode={mode}
+          plan={plan}
+          selectedArticles={selectedArticles}
+          articleReadiness={articleReadiness}
+          readyArticleCount={readyArticleCount}
+          allReady={allReady}
+          allTargetsDistinct={allTargetsDistinct}
+          storiesById={storiesById}
+          stylesById={stylesById}
+          articleMappings={articleMappings}
+          expandedArticleBlocks={expandedArticleBlocks}
+          onToggleExpandedArticleBlocks={toggleExpandedArticleBlocks}
+          onLoadMoreExpandedArticleBlocks={loadMoreExpandedArticleBlocks}
+          confirmed={confirmed}
+          onConfirm={(checked) => void handleConfirm(checked)}
+          modeCountValid={modeCountValid}
+          sourceIdml={sourceIdml}
+          disabled={disabled}
+          busy={busy}
+          digestPending={digestPending}
+          proposalDigest={proposalDigest}
+          canCompose={canCompose}
+          onBuildProposal={() => void buildProposal()}
+          status={status}
+          statusMessage={statusMessage}
+          structuralDownloadUrl={structuralDownloadUrl}
+          qcDownloadUrl={qcDownloadUrl}
+          nativeDownloadUrl={nativeDownloadUrl}
+        />
       </div>
     </section>
   );

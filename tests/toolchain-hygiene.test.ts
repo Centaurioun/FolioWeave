@@ -322,3 +322,46 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
   );
   assert.ok(engineLoc < 400, `Expected native-publishing-engine.ts < 400 LOC, got ${engineLoc}`);
 });
+
+test('refactored workbench views, composer, planner, and hooks stay within LOC budget and out of oversized baseline', () => {
+  const repoRoot = process.cwd();
+  const resolvedModules = [
+    'src/components/DesignDnaAndQualityViews.tsx',
+    'src/components/EditableIssueComposerPanel.tsx',
+    'src/components/IssuePlannerView.tsx',
+    'src/hooks/useFolioWeaveWorkbench.ts',
+  ];
+
+  for (const relativePath of resolvedModules) {
+    assert.equal(
+      relativePath in OVERSIZED_MODULE_LOC_BASELINE,
+      false,
+      `${relativePath} must be removed from the oversized baseline list`,
+    );
+  }
+
+  const splitWorkbenchModules = [
+    ...resolvedModules,
+    'src/components/DesignDnaView.tsx',
+    'src/components/DesignDnaReviewPanels.tsx',
+    'src/components/QualityControlView.tsx',
+    'src/components/ExportView.tsx',
+    'src/components/SettingsView.tsx',
+    'src/components/EditableIssueComposerSourceColumn.tsx',
+    'src/components/EditableIssueComposerMappingColumn.tsx',
+    'src/components/EditableIssueComposerReviewColumn.tsx',
+    'src/components/IssuePlannerOptimizationPanel.tsx',
+    'src/components/IssuePlannerArticlesTable.tsx',
+    'src/components/IssuePlannerReviewedTransitionDialog.tsx',
+    'src/hooks/workbench-helpers.ts',
+    'src/hooks/useDesignDnaWorkbench.ts',
+  ];
+
+  for (const relativePath of splitWorkbenchModules) {
+    const loc = countSourceLines(readFileSync(join(repoRoot, relativePath), 'utf8'));
+    assert.ok(
+      loc <= PRODUCTION_MODULE_MAX_LOC,
+      `Expected ${relativePath} <= ${PRODUCTION_MODULE_MAX_LOC} LOC, got ${loc}`,
+    );
+  }
+});

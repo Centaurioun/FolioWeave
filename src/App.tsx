@@ -30,10 +30,10 @@ const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx'
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
 const IssuePlannerView = lazy(() => import('./components/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
 const LayoutWorkspaceView = lazy(() => import('./components/LayoutWorkspaceView.tsx').then((module) => ({ default: module.LayoutWorkspaceView })));
-const DesignDnaView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.DesignDnaView })));
-const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.QualityControlView })));
-const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
-const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
+const DesignDnaView = lazy(() => import('./components/DesignDnaView.tsx').then((module) => ({ default: module.DesignDnaView })));
+const QualityControlView = lazy(() => import('./components/QualityControlView.tsx').then((module) => ({ default: module.QualityControlView })));
+const ExportView = lazy(() => import('./components/ExportView.tsx').then((module) => ({ default: module.ExportView })));
+const SettingsView = lazy(() => import('./components/SettingsView.tsx').then((module) => ({ default: module.SettingsView })));
 
 const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }>> = {
   'kontrol-merkezi': LayoutGrid,
