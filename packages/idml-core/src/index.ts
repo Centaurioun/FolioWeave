@@ -42,6 +42,7 @@ import {
   type TransformResolution,
 } from './geometry.ts';
 import { analyzeStoryXml } from './composer/index.ts';
+import { resolveCanonicalSpreadEntries } from './spread-order.ts';
 import {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
@@ -513,9 +514,8 @@ export async function inspectIdmlArchiveSession(
   const masterStoryToSpreadsMap = new Map<string, Set<string>>();
   let nestedGroupFramesCount = 0;
 
-  const spreadEntries = zipManifest.filter(
-    (e) => e.category === 'spread' || e.category === 'master-spread'
-  );
+  const { spreadEntries, undeclaredSpreadEntries } = resolveCanonicalSpreadEntries(declaredSpreadRefs, declaredMasterRefs, zipManifest);
+  for (const u of undeclaredSpreadEntries) addFinding('warning', 'UNDECLARED_SPREAD_ENTRY', `Arşivde bulunan "${u.path}" spread dosyası designmap.xml içinde bildirilmemiş ve aktif spread listesine dahil edilmedi.`, u.path, u.path);
 
   for (const entry of spreadEntries) {
     const xmlText = rawFiles.get(entry.path);
@@ -532,8 +532,7 @@ export async function inspectIdmlArchiveSession(
     const spreadNode = pkgNode?.Spread || pkgNode?.MasterSpread;
     if (!spreadNode) continue;
 
-    const spreadType: 'document-spread' | 'master-spread' =
-      entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
+    const spreadType = entry.spreadType;
     const spreadId = String(spreadNode['@_Self'] || entry.path);
 
     const pageNodes = toArray(spreadNode.Page);

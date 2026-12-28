@@ -289,7 +289,7 @@ export const IdmlValidationFindingSchema = z.object({
     'UNSUPPORTED_CONSTRUCT',
     'MISSING_DESIGNMAP_TARGET',
     'UNLINKED_IMAGE_ASSET',
-    'ARCHIVE_SECURITY_NOTICE',
+    'ARCHIVE_SECURITY_NOTICE', 'UNDECLARED_SPREAD_ENTRY',
   ]),
   message: z.string().min(1),
   targetId: z.string().optional(),

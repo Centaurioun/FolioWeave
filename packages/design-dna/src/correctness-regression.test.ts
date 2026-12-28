@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import JSZip from 'jszip';
+import { inspectIdmlBuffer } from '../../idml-core/src/index.ts';
+import { extractPublicationLayoutFeatures } from './extractor/index.ts';
 import { extractPageGeometries } from './extractor/geometry.ts';
 import { extractTypographyHierarchy } from './extractor/typography.ts';
 import { partitionDesignEras } from './eras/change-point.ts';
@@ -362,4 +365,104 @@ test('extractTypographyHierarchy classifies ANA BAŞLIK variants (precomposed/de
   for (const style of styles) {
     assert.equal(roleByStyle.get(style.name), 'headline', `Expected headline role for IDML paragraph style "${style.name}"`);
   }
+});
+
+test('extractPublicationLayoutFeatures assigns spreadIndex 0 and primaryTypography from the first designmap.xml spread even when another spread sorts earlier in ZIP order', async () => {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/vnd.adobe.indesign-idml-package', { compression: 'STORE' });
+  zip.file(
+    'designmap.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0" Self="d">
+  <idPkg:Styles src="Resources/Styles.xml"/>
+  <idPkg:Spread src="Spreads/Spread_z_first.xml"/>
+  <idPkg:Spread src="Spreads/Spread_a_second.xml"/>
+  <idPkg:Story src="Stories/Story_first.xml"/>
+  <idPkg:Story src="Stories/Story_second.xml"/>
+</Document>`,
+  );
+  zip.file(
+    'Resources/Styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <RootParagraphStyleGroup Self="rpsg">
+    <ParagraphStyle Self="ParagraphStyle/FirstBody" Name="Govde_Ilk" PointSize="11">
+      <Properties>
+        <AppliedFont type="string">CoverSerif</AppliedFont>
+        <Leading type="unit">15</Leading>
+      </Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/SecondBody" Name="Govde_Ikinci" PointSize="9">
+      <Properties>
+        <AppliedFont type="string">AppendixSans</AppliedFont>
+        <Leading type="unit">12</Leading>
+      </Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+</idPkg:Styles>`,
+  );
+  // Add Spread_a_second.xml BEFORE Spread_z_first.xml in ZIP entry order.
+  zip.file(
+    'Spreads/Spread_a_second.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="sp_second" PageCount="1">
+    <Page Self="p_second" Name="2" AppliedMaster="n" GeometricBounds="0 0 842 595" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_second" ParentStory="st_second" PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 0 0">
+      <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="72 72"/><PathPointType Anchor="72 700"/><PathPointType Anchor="523 700"/><PathPointType Anchor="523 72"/></PathPointArray></GeometryPathType></PathGeometry></Properties>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`,
+  );
+  zip.file(
+    'Spreads/Spread_z_first.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Spread Self="sp_first" PageCount="1">
+    <Page Self="p_first" Name="i" AppliedMaster="n" GeometricBounds="0 0 842 595" ItemTransform="1 0 0 1 0 0"/>
+    <TextFrame Self="tf_first" ParentStory="st_first" PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 0 0">
+      <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="72 72"/><PathPointType Anchor="72 700"/><PathPointType Anchor="523 700"/><PathPointType Anchor="523 72"/></PathPointArray></GeometryPathType></PathGeometry></Properties>
+    </TextFrame>
+  </Spread>
+</idPkg:Spread>`,
+  );
+  zip.file(
+    'Stories/Story_first.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="st_first">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/FirstBody">
+      <CharacterStyleRange><Content>Kapak önsöz metni</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`,
+  );
+  zip.file(
+    'Stories/Story_second.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="19.0">
+  <Story Self="st_second">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/SecondBody">
+      <CharacterStyleRange><Content>Ek bölüm metni</Content></CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>`,
+  );
+
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const report = await inspectIdmlBuffer(buffer, {
+    fileId: 'design-dna-canonical-order',
+    fileName: 'design-dna-canonical-order.idml',
+  });
+  const features = extractPublicationLayoutFeatures(report);
+
+  assert.equal(features.spreads.length, 2);
+  assert.equal(features.spreads[0]!.spreadId, 'sp_first');
+  assert.equal(features.spreads[0]!.spreadIndex, 0);
+  assert.equal(features.spreads[0]!.typography.primaryBodyFontFamily, 'CoverSerif');
+  assert.equal(features.spreads[0]!.typography.primaryBodyPointSizePt, 11);
+  assert.equal(features.spreads[1]!.spreadId, 'sp_second');
+  assert.equal(features.spreads[1]!.spreadIndex, 1);
+  assert.equal(features.spreads[1]!.typography.primaryBodyFontFamily, 'AppendixSans');
+  assert.equal(features.spreads[1]!.typography.primaryBodyPointSizePt, 9);
 });

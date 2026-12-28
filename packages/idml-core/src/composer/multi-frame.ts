@@ -850,6 +850,7 @@ export async function composeMultiFrameIdmlPackage(
     fileName: 'source.idml',
   });
   const sourceEntries = sourceSession.entries;
+  for (const frame of request.frames) if (!sourceSession.spreadsById.has(frame.spreadId) && sourceEntries.has(`Spreads/Spread_${frame.spreadId}.xml`)) throw new Error(`Target spread "Spreads/Spread_${frame.spreadId}.xml" is not registered via <idPkg:Spread src="..."/> in designmap.xml.`);
 
   const storyMatches = sourceSession.storiesById.get(request.storyId) ?? [];
   if (storyMatches.length !== 1) {
@@ -1062,7 +1063,6 @@ export async function composeMultiFrameIdmlPackage(
       existingTargetSpreadPaths.push(mut.existingPath);
     }
   }
-  addedSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
   existingTargetSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
 
   const designMapEntry = sourceEntries.get('designmap.xml');
