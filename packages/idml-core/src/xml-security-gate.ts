@@ -173,17 +173,28 @@ function validateDeclaredXmlEncoding(
 }
 
 function validateXml10Characters(text: string, entryPath: string): void {
-  for (const character of text) {
-    const codePoint = character.codePointAt(0)!;
-    const allowed = codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d ||
-      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
-      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
-      (codePoint >= 0x10000 && codePoint <= 0x10ffff);
-    if (!allowed) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${codePoint.toString(16).toUpperCase()}).`,
-      );
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (
+      (unit >= 0x20 && unit <= 0xd7ff) ||
+      unit === 0x09 ||
+      unit === 0x0a ||
+      unit === 0x0d ||
+      (unit >= 0xe000 && unit <= 0xfffd)
+    ) {
+      continue;
     }
+    if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < len) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+    }
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${unit.toString(16).toUpperCase()}).`,
+    );
   }
 }
 
@@ -338,6 +349,14 @@ export function validateXmlSecurity(
     }
   }
 
+  validateXmlStructureAndDepth(xmlText, entryPath, options);
+}
+
+function validateXmlStructureAndDepth(
+  xmlText: string,
+  entryPath: string,
+  options: XmlSecurityValidationOptions = {},
+): void {
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
   const len = xmlText.length;
   let depth = 0;
@@ -473,7 +492,7 @@ export function decodeAndValidateXmlBuffer(
   options: XmlSecurityValidationOptions = {},
 ): string {
   const { text } = detectAndDecodeXmlBuffer(input, entryPath);
-  validateXmlSecurity(text, entryPath, options);
+  validateXmlStructureAndDepth(text, entryPath, options);
   return text;
 }
 

@@ -16,7 +16,7 @@ import {
   parseSafeXml,
   validateXmlSecurity,
 } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
+import { analyzeStoryXml, composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
 import {
   buildDocxContentLedger,
   compileDocxFidelity,
@@ -490,4 +490,166 @@ test('validateIssueCompositionOutput decodes predefined XML entities in composed
 
   assert.equal(qcReport.status, 'passed');
   assert.deepEqual(qcReport.verifiedStories, ['u310']);
+});
+
+test('validateXml10Characters charCodeAt loop preserves exact XML 1.0 parity, surrogate handling, and NUL precedence', () => {
+  // Valid ASCII, Turkish UTF-8, allowed whitespace, BMP boundaries, and valid surrogate pairs
+  const validPayload =
+    '<?xml version="1.0" encoding="UTF-8"?><root>\t\n\r ASCII ŞĞÜÖÇİ şğüöçı Iİıi \uD7FF\uE000\uFFFD 😀 𝄞 \uD800\uDC00 \uDBFF\uDFFF</root>';
+  assert.doesNotThrow(() => validateXmlSecurity(validPayload, 'valid-chars.xml'));
+  assert.equal(
+    decodeAndValidateXmlBuffer(Buffer.from(validPayload, 'utf8'), 'valid-chars.xml'),
+    validPayload,
+  );
+
+  // Rejected C0 controls, U+FFFE, U+FFFF, lone high surrogates, and lone low surrogates
+  const rejectedCases: Array<[string, string, RegExp]> = [
+    ['C0 0x01', '<root>\x01</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+1\)/],
+    ['C0 0x08', '<root>\x08</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+8\)/],
+    ['C0 0x0B', '<root>\x0b</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+B\)/],
+    ['C0 0x0C', '<root>\x0c</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+C\)/],
+    ['C0 0x1F', '<root>\x1f</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+1F\)/],
+    ['U+FFFE', '<root>\uFFFE</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+FFFE\)/],
+    ['U+FFFF', '<root>\uFFFF</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+FFFF\)/],
+    ['lone high surrogate before tag', '<root>\uD800</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+D800\)/],
+    ['lone high surrogate at EOF', '<root/>' + '\uDBFF', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+DBFF\)/],
+    ['consecutive high surrogates', '<root>\uD800\uD801</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+D800\)/],
+    ['lone low surrogate', '<root>\uDC00</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+DC00\)/],
+    ['lone low surrogate 0xDFFF', '<root>\uDFFF</root>', /GUVENLIK_IHLALI_XML_CHARACTER.*U\+DFFF\)/],
+  ];
+
+  for (const [label, xml, pattern] of rejectedCases) {
+    assert.throws(() => validateXmlSecurity(xml, `${label}.xml`), pattern, `validateXmlSecurity must reject ${label}`);
+  }
+
+  // NUL check precedence: NUL must throw GUVENLIK_IHLALI_XML_ENCODING before XML 1.0 character error
+  assert.throws(
+    () => validateXmlSecurity('<root>\x01\0\uFFFE</root>', 'nul-precedence.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<root>\x01\0</root>', 'utf8'), 'nul-buf-precedence.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+});
+
+test('decodeAndValidateXmlBuffer enforces full encoding, prolog, DTD, syntax, and depth checks in a single pass', () => {
+  // Invalid UTF-8 bytes
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from([0x3c, 0x72, 0x3e, 0xff, 0xfe, 0x3c, 0x2f, 0x72, 0x3e]), 'bad-utf8.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  // UTF-32 and EBCDIC
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from([0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 0x3c]), 'utf32.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from([0x4c, 0x6f, 0xa7, 0x94, 0x40, 0x40]), 'ebcdic.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  // Mismatched prolog encoding
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<?xml version="1.0" encoding="ISO-8859-9"?><root/>', 'utf8'), 'iso.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  // DTD / ENTITY, unclosed comment, unclosed CDATA, and maxDepth overflow
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<!DOCTYPE x><root/>', 'utf8'), 'dtd.xml'),
+    /GUVENLIK_IHLALI_XXE/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<root><!-- unclosed', 'utf8'), 'comment.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<root><![CDATA[unclosed', 'utf8'), 'cdata.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from(buildDeepXml(5), 'utf8'), 'deep.xml', { maxDepth: 4 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+  assert.doesNotThrow(() => decodeAndValidateXmlBuffer(Buffer.from(buildDeepXml(4), 'utf8'), 'ok-depth.xml', { maxDepth: 4 }));
+});
+
+test('parseSafeDocxXml memoizes parsers safely, resets entity counters between calls, and enforces limits', () => {
+  const xmlWithFiveEntities = '<root><t>&amp;&lt;&gt;&quot;&apos; ŞĞÜÖÇİ</t></root>';
+  const xmlWithSixEntities = '<root><t>&amp;&lt;&gt;&quot;&apos;&amp;</t></root>';
+
+  // Back-to-back valid calls at exact custom limit must never accumulate counters across calls
+  for (let i = 0; i < 5; i += 1) {
+    const parsedOrdered = parseSafeDocxXml<Array<{ root: Array<{ t: Array<{ '#text': string }> }> }>>(
+      xmlWithFiveEntities,
+      `doc-${i}.xml`,
+      { preserveOrder: true, maxTotalExpansions: 5, maxExpandedLength: 5 },
+    );
+    assert.equal(parsedOrdered[0]?.root?.[0]?.t?.[0]?.['#text'], `&<>"' ŞĞÜÖÇİ`);
+
+    const parsedUnordered = parseSafeDocxXml<{ root: { t: string } }>(
+      xmlWithFiveEntities,
+      `doc-u-${i}.xml`,
+      { preserveOrder: false, maxTotalExpansions: 5, maxExpandedLength: 5 },
+    );
+    assert.equal(parsedUnordered.root.t, `&<>"' ŞĞÜÖÇİ`);
+  }
+
+  // Oversized payload fails closed, and the cached parser still recovers cleanly on the next valid call
+  assert.throws(
+    () =>
+      parseSafeDocxXml(xmlWithSixEntities, 'over-limit.xml', {
+        preserveOrder: true,
+        maxTotalExpansions: 5,
+        maxExpandedLength: 5,
+      }),
+    /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+  );
+  const recovered = parseSafeDocxXml<Array<{ root: Array<{ t: Array<{ '#text': string }> }> }>>(
+    xmlWithFiveEntities,
+    'recovered.xml',
+    { preserveOrder: true, maxTotalExpansions: 5, maxExpandedLength: 5 },
+  );
+  assert.equal(recovered[0]?.root?.[0]?.t?.[0]?.['#text'], `&<>"' ŞĞÜÖÇİ`);
+
+  // Default cached parsers respect per-call maxDepth overrides and fail closed on invalid maxDepth
+  assert.throws(
+    () => parseSafeDocxXml(buildDeepXml(5), 'deep-default-cache.xml', { maxDepth: 4 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml('<root/>', 'bad-depth-default-cache.xml', { maxDepth: NaN }),
+    /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/,
+  );
+  assert.doesNotThrow(() =>
+    parseSafeDocxXml('<root><t>İstanbul &amp; İzmir</t></root>', 'default-ordered.xml', { preserveOrder: true }),
+  );
+  assert.doesNotThrow(() =>
+    parseSafeDocxXml('<root><t>İstanbul &amp; İzmir</t></root>', 'default-unordered.xml', { preserveOrder: false }),
+  );
+
+  // Bounded cache handles > 16 distinct custom limit configurations without error
+  for (let limit = 10; limit < 30; limit += 1) {
+    const res = parseSafeDocxXml<{ root: { t: string } }>(
+      '<root><t>a &amp; b</t></root>',
+      `custom-${limit}.xml`,
+      { preserveOrder: false, maxTotalExpansions: limit, maxExpandedLength: limit * 2 },
+    );
+    assert.equal(res.root.t, 'a & b');
+  }
+});
+
+test('analyzeStoryXml still throws GUVENLIK_IHLALI_XXE and GUVENLIK_IHLALI_XML_DEPTH on direct malicious calls', () => {
+  const xxeStory =
+    '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><idPkg:Story><Story Self="u1"/></idPkg:Story>';
+  assert.throws(() => analyzeStoryXml(xxeStory, 'Stories/Evil.xml'), /GUVENLIK_IHLALI_XXE/);
+
+  const deepStory = buildDeepXml(DEFAULT_MAX_XML_DEPTH + 1);
+  assert.throws(() => analyzeStoryXml(deepStory, 'Stories/Deep.xml'), /GUVENLIK_IHLALI_XML_DEPTH/);
+
+  const validStory =
+    '<?xml version="1.0" encoding="UTF-8"?><idPkg:Story><Story Self="u42"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Govde"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]"><Content>İstanbul &amp; İzmir</Content></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>';
+  const analyzed = analyzeStoryXml(validStory, 'Stories/Story_u42.xml');
+  assert.ok(analyzed);
+  assert.equal(analyzed.storyId, 'u42');
+  assert.equal(analyzed.fullText, 'İstanbul & İzmir');
 });

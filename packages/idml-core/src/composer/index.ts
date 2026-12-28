@@ -743,8 +743,6 @@ function extractCdataText(cdataValue: unknown): string {
  * and `<Br/>` text in exact document order with XML entity decoding.
  */
 export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
-  assertXmlSafeNoEntities(sourceXml, entryPath);
-
   const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
   const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
   for (const node of ast) {

@@ -91,6 +91,13 @@ export interface IdmlParseOptions {
   maxCompressionRatio?: number;
 }
 
+const xmlParser = createSafeXmlParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  trimValues: false,
+});
+
 export interface ValidatedArchiveSession {
   readonly sha256: string;
   readonly totalUncompressedBytes: number;
@@ -420,13 +427,6 @@ export async function inspectIdmlArchiveSession(
       'GECERSIZ_IDML_ARSIVI: Arşivde "designmap.xml" bulunamadı. Standart bir ZIP veya DOCX dosyası IDML olarak kabul edilemez.'
     );
   }
-
-  const xmlParser = createSafeXmlParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    parseTagValue: false,
-    trimValues: false,
-  });
 
   const findings: IdmlValidationFinding[] = [];
   let findingCounter = 1;
