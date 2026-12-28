@@ -25,7 +25,7 @@ import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
-import { resolveSupportedWorkspaceArticleId } from '../lib/designer-selection.ts';
+import { isSafeEditableStory, resolvePreservedReadOnlyStoryId, resolveSupportedWorkspaceArticleId } from '../lib/designer-selection.ts';
 
 export { resolveSupportedWorkspaceArticleId };
 
@@ -360,6 +360,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     idmlFileId: resolvedIdmlFileId,
   });
   const workspaceContextEpochRef = useRef(0);
+  const pendingReadOnlyStoryRef = useRef<{ fileId: string; storyId: string } | null>(null);
 
   useEffect(() => {
     const previous = previousWorkspaceContextRef.current;
@@ -367,6 +368,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       return;
     }
     workspaceContextEpochRef.current += 1;
+    pendingReadOnlyStoryRef.current = null;
     previousWorkspaceContextRef.current = {
       projectId,
       idmlFileId: resolvedIdmlFileId,
@@ -400,7 +402,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     const frameStoryId = frame && 'parentStoryId' in frame ? frame.parentStoryId : undefined;
     const storyMatchesFrame = !frame || frameStoryId === requestedStory?.storyId;
     const storyMatchesSpread = !workspaceSelection.spreadId || requestedStory?.referencedOnSpreadIds.includes(workspaceSelection.spreadId);
-    setSelectedStoryId(requestedStory && storyMatchesFrame && storyMatchesSpread ? requestedStory.storyId : null);
+    const pendingReadOnly = pendingReadOnlyStoryRef.current;
+    pendingReadOnlyStoryRef.current = null;
+    const preservedReadOnlyStoryId = resolvePreservedReadOnlyStoryId(pendingReadOnly, report, Boolean(requestedStory), Boolean(frame));
+    setSelectedStoryId(requestedStory && storyMatchesFrame && storyMatchesSpread ? requestedStory.storyId : preservedReadOnlyStoryId);
   }, [idmlFiles, idmlReports, onSelectIdmlFile, selectedIdmlFileId, workspaceSelection]);
 
   const spreadFrames = useMemo(() => {
@@ -435,6 +440,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const currentStorySafe = currentStory?.isActive === true && currentStory.storyContext === 'document-active' && currentStory.editSafety === 'safe-editable';
 
   const handleSelectFrame = (frameId: string, storyId?: string | null) => {
+    pendingReadOnlyStoryRef.current = null;
     setSelectedFrameId(frameId);
     const story = storyId ? activeReport?.stories.find((item) => item.storyId === storyId) : undefined;
     const safeStoryId = story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
@@ -605,6 +611,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
               id="workspace-idml-select"
               value={resolvedIdmlFileId}
               onChange={(e) => {
+                pendingReadOnlyStoryRef.current = null;
                 onSelectIdmlFile?.(e.target.value);
                 setSelectedSpreadIndex(0);
                 setSelectedFrameId(null);
@@ -641,6 +648,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                       key={sp.spreadId}
                       type="button"
                       onClick={() => {
+                        pendingReadOnlyStoryRef.current = null;
                         setSelectedSpreadIndex(idx);
                         setSelectedFrameId(null);
                         setSelectedStoryId(null);
@@ -674,7 +682,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                         key={st.storyId}
                         type="button"
                         onClick={() => {
-                          setSelectedStoryId(st.storyId);
+                          const targetStoryId = st.storyId;
+                          pendingReadOnlyStoryRef.current = isSafeEditableStory(st) ? null : { fileId: activeReport.fileId, storyId: targetStoryId };
+                          setSelectedStoryId(targetStoryId);
                           setSelectedFrameId(null);
                           setValidationResult(null);
                           const articleId = resolveSupportedWorkspaceArticleId(workspaceSelection?.articleId, activeReport.fileId, st.storyId, plan, activeReport);

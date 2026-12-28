@@ -50,6 +50,25 @@ export function resolveSupportedWorkspaceArticleId(
   return resolvePlanBoundArticleId(articleId, fileId, storyId, plan);
 }
 
+export function resolvePreservedReadOnlyStoryId(
+  pendingReadOnly: { fileId: string; storyId: string } | null,
+  report: IdmlInspectionReport,
+  hasRequestedStory: boolean,
+  hasSelectedFrame: boolean
+): string | null {
+  if (
+    hasRequestedStory ||
+    hasSelectedFrame ||
+    !pendingReadOnly ||
+    pendingReadOnly.fileId !== report.fileId
+  ) {
+    return null;
+  }
+  return report.stories.some((story) => story.storyId === pendingReadOnly.storyId)
+    ? pendingReadOnly.storyId
+    : null;
+}
+
 export function resolveSafeDesignerSelection(
   snapshot: WorkspaceSnapshot | null,
   target: DesignerWorkspaceSelection,

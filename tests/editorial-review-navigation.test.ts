@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
 import { LayoutWorkspaceView, resolveSupportedWorkspaceArticleId } from '../src/components/LayoutWorkspaceView.tsx';
+import { resolvePreservedReadOnlyStoryId } from '../src/lib/designer-selection.ts';
 import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
 import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
 
@@ -178,4 +179,26 @@ test('LayoutWorkspaceView does not leak stale workspaceSelection.articleId into 
   } as never));
   assert.doesNotMatch(html, /Eski Makale Başlığı/);
   assert.doesNotMatch(html, /article-stale/);
+});
+
+test('resolvePreservedReadOnlyStoryId preserves local orphan story inspection when workspaceSelection strips unsafe storyId', () => {
+  const orphanReport = report('frame-syn');
+  orphanReport.stories.push({
+    ...orphanReport.stories[0]!,
+    storyId: 'uc29',
+    isActive: false,
+    storyContext: 'orphan',
+    editSafety: 'unsupported-read-only',
+    referencedByFrameIds: [],
+    referencedOnSpreadIds: [],
+  });
+
+  // Preserves local read-only inspection when sanitized workspaceSelection omits storyId and frameId
+  assert.equal(resolvePreservedReadOnlyStoryId({ fileId: 'synthetic-idml', storyId: 'uc29' }, orphanReport, false, false), 'uc29');
+  // Clears when workspaceSelection targets a valid story or frame, or a different file, or unknown story
+  assert.equal(resolvePreservedReadOnlyStoryId({ fileId: 'synthetic-idml', storyId: 'uc29' }, orphanReport, true, false), null);
+  assert.equal(resolvePreservedReadOnlyStoryId({ fileId: 'synthetic-idml', storyId: 'uc29' }, orphanReport, false, true), null);
+  assert.equal(resolvePreservedReadOnlyStoryId({ fileId: 'other-idml', storyId: 'uc29' }, orphanReport, false, false), null);
+  assert.equal(resolvePreservedReadOnlyStoryId({ fileId: 'synthetic-idml', storyId: 'missing-story' }, orphanReport, false, false), null);
+  assert.equal(resolvePreservedReadOnlyStoryId(null, orphanReport, false, false), null);
 });
