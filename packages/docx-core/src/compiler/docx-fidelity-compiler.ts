@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { XMLBuilder } from 'fast-xml-parser';
 import {
   loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
+  scanArchiveXmlDocuments,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
@@ -84,10 +84,10 @@ export async function compileDocxFidelity(
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
 
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+  const validatedXmlDocs = scanArchiveXmlDocuments(entries);
 
   // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
-  const docXml = decodedXmlEntries.get('word/document.xml')!;
+  const docXml = validatedXmlDocs.get('word/document.xml')!;
   const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml');
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
@@ -103,6 +103,7 @@ export async function compileDocxFidelity(
       sourceBytesSha256: initialHash,
       byteLength: docxBuffer.length,
       parsedDocumentXml: parsedDoc,
+      validatedXmlDocs,
     },
     {
       articleId: options.articleId,

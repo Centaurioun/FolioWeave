@@ -11,10 +11,16 @@ import {
   DEFAULT_MAX_XML_DEPTH,
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
+  decodeAndValidateXmlDocument,
   detectAndDecodeXmlBuffer,
+  getXmlSecurityGateMetrics,
   inspectIdmlArchiveSession,
+  isValidatedXmlDocument,
   parseSafeXml,
+  resetXmlSecurityGateMetrics,
+  scanArchiveXmlDocuments,
   validateXmlSecurity,
+  type ValidatedXmlDocument,
 } from '../packages/idml-core/src/index.ts';
 import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
 import {
@@ -490,4 +496,111 @@ test('validateIssueCompositionOutput decodes predefined XML entities in composed
 
   assert.equal(qcReport.status, 'passed');
   assert.deepEqual(qcReport.verifiedStories, ['u310']);
+});
+
+test('ValidatedXmlDocument token integrity: frozen, unforgeable symbol brand, tighter maxDepth re-validation, and surrogate-pair/NUL checks', () => {
+  // 1. Genuine ValidatedXmlDocument is frozen and branded
+  const deepXml = buildDeepXml(32);
+  const token = decodeAndValidateXmlDocument(Buffer.from(deepXml, 'utf8'), 'deep.xml', { maxDepth: 256 });
+  assert.equal(isValidatedXmlDocument(token), true);
+  assert.equal(token.entryPath, 'deep.xml');
+  assert.equal(token.encoding, 'utf-8');
+  assert.equal(token.validatedMaxDepth, 256);
+  assert.equal(Object.isFrozen(token), true);
+
+  // Mutating .text or .validatedMaxDepth throws TypeError in strict mode
+  assert.throws(() => {
+    (token as { text: string }).text = '<!DOCTYPE evil><root/>';
+  }, TypeError);
+  assert.throws(() => {
+    (token as { validatedMaxDepth: number }).validatedMaxDepth = 1;
+  }, TypeError);
+
+  // 2. Tighter maxDepth override re-validates a genuine token and fails closed with GUVENLIK_IHLALI_XML_DEPTH
+  const parser = createSafeXmlParser();
+  assert.throws(
+    () => parser.parse(token, 'deep.xml', { maxDepth: 16 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml(token, 'deep.xml', { maxDepth: 16 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+
+  // Parsing with >= validatedMaxDepth skips redundant decode/char/structure scans
+  resetXmlSecurityGateMetrics();
+  const parsedAllowed = parser.parse(token, 'deep.xml', { maxDepth: 256 });
+  assert.ok(parsedAllowed);
+  const afterTokenMetrics = getXmlSecurityGateMetrics();
+  assert.equal(afterTokenMetrics.decodeCount, 0);
+  assert.equal(afterTokenMetrics.charScanCount, 0);
+  assert.equal(afterTokenMetrics.structureScanCount, 0);
+
+  // 3. Forged plain object mimicking ValidatedXmlDocument without the private symbol brand fails closed
+  const forgedXxe = {
+    text: '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>',
+    entryPath: 'forged.xml',
+    encoding: 'utf-8',
+    validatedMaxDepth: 1,
+  } as unknown as ValidatedXmlDocument;
+  assert.equal(isValidatedXmlDocument(forgedXxe), false);
+  assert.throws(() => parser.parse(forgedXxe, 'forged.xml'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => parseSafeDocxXml(forgedXxe, 'forged.xml'), /GUVENLIK_IHLALI_XXE/);
+
+  const forgedDeep = {
+    text: buildDeepXml(20),
+    entryPath: 'forged-deep.xml',
+    encoding: 'utf-8',
+    validatedMaxDepth: 1,
+  } as unknown as ValidatedXmlDocument;
+  assert.throws(() => parser.parse(forgedDeep, 'forged-deep.xml', { maxDepth: 16 }), /GUVENLIK_IHLALI_XML_DEPTH/);
+  assert.throws(() => parseSafeDocxXml(forgedDeep, 'forged-deep.xml', { maxDepth: 16 }), /GUVENLIK_IHLALI_XML_DEPTH/);
+
+  // Forged object with valid XML still triggers full validation (cannot skip scan)
+  const forgedValid = {
+    text: '<root><item>Merhaba İıŞşĞğÜüÖöÇç</item></root>',
+    entryPath: 'forged-valid.xml',
+    encoding: 'utf-8',
+    validatedMaxDepth: 128,
+  } as unknown as ValidatedXmlDocument;
+  resetXmlSecurityGateMetrics();
+  const forgedParsed = parser.parse<{ root: { item: string } }>(forgedValid, 'forged-valid.xml');
+  assert.equal(forgedParsed.root.item, 'Merhaba İıŞşĞğÜüÖöÇç');
+  const forgedMetrics = getXmlSecurityGateMetrics();
+  assert.equal(forgedMetrics.charScanCount, 1);
+  assert.equal(forgedMetrics.structureScanCount, 1);
+
+  // Non-string forged input fails closed
+  assert.throws(
+    () => parser.parse({ text: 123 } as unknown as ValidatedXmlDocument, 'bad-input.xml'),
+    /GUVENLIK_IHLALI_XML_INPUT/,
+  );
+
+  // 4. Zero-allocation charCodeAt surrogate-pair, illegal char, and NUL precedence checks
+  const validSupplementary = '<root><emoji>😀</emoji><trText>İstanbul ışıkları ŞĞÜÖÇİ</trText></root>';
+  const suppDoc = decodeAndValidateXmlDocument(Buffer.from(validSupplementary, 'utf8'), 'supp.xml');
+  assert.equal(suppDoc.text, validSupplementary);
+
+  // Unpaired high surrogate (at end and followed by ASCII), unpaired low surrogate, U+FFFE, U+FFFF
+  assert.throws(() => validateXmlSecurity(`<root>\uD800</root>`, 'high-ascii.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+  assert.throws(() => validateXmlSecurity(`<root>\uD800`, 'high-eof.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+  assert.throws(() => validateXmlSecurity(`<root>\uDC00</root>`, 'low-unpaired.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+  assert.throws(() => validateXmlSecurity(`<root>\uFFFE</root>`, 'fffe.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+  assert.throws(() => validateXmlSecurity(`<root>\uFFFF</root>`, 'ffff.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+
+  // NUL precedence over earlier illegal control character (0x01 before 0x00 must still throw XML_ENCODING)
+  assert.throws(() => validateXmlSecurity('<root>\x01\x00</root>', 'nul-precedence.xml'), /GUVENLIK_IHLALI_XML_ENCODING/);
+
+  // scanArchiveXmlDocuments returns branded ValidatedXmlDocument entries for .xml/.rels only
+  const archiveDocs = scanArchiveXmlDocuments(
+    new Map([
+      ['word/document.xml', { buffer: Buffer.from('<root/>', 'utf8') }],
+      ['word/_rels/document.xml.RELS', { buffer: Buffer.from('<Relationships/>', 'utf8') }],
+      ['word/media/pic.png', { buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]) }],
+    ]),
+  );
+  assert.equal(archiveDocs.size, 2);
+  assert.equal(isValidatedXmlDocument(archiveDocs.get('word/document.xml')), true);
+  assert.equal(isValidatedXmlDocument(archiveDocs.get('word/_rels/document.xml.RELS')), true);
+  assert.equal(archiveDocs.has('word/media/pic.png'), false);
 });

@@ -1,4 +1,8 @@
-import { assertXmlTraversalDepth, DEFAULT_MAX_XML_DEPTH } from '../../idml-core/src/xml-security-gate.ts';
+import {
+  assertXmlTraversalDepth,
+  DEFAULT_MAX_XML_DEPTH,
+  type ValidatedXmlDocument,
+} from '../../idml-core/src/xml-security-gate.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
 export interface OrderedXmlNode {
@@ -125,7 +129,11 @@ export function collectAcceptedText(
   return text;
 }
 
-export function parseRelationships(entries: ArchiveEntries, partPath: string): RelationshipMap {
+export function parseRelationships(
+  entries: ArchiveEntries,
+  partPath: string,
+  validatedXmlDocs?: ReadonlyMap<string, ValidatedXmlDocument>,
+): RelationshipMap {
   const slash = partPath.lastIndexOf('/');
   const relPath =
     slash >= 0
@@ -146,7 +154,10 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
 
   const output: RelationshipMap = new Map();
   for (const [matchedPath, entry] of matchedEntries) {
-    const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath);
+    const tree = parseSafeDocxXml<OrderedXmlNode[]>(
+      validatedXmlDocs?.get(matchedPath) ?? entry.buffer,
+      matchedPath,
+    );
     for (const root of tree) {
       for (const relationship of getChildren(root)) {
         if (!isTag(relationship, 'Relationship')) continue;
@@ -309,12 +320,16 @@ export interface RawNoteEntry {
 export function extractRawNotes(
   entries: ArchiveEntries,
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  validatedXmlDocs?: ReadonlyMap<string, ValidatedXmlDocument>,
 ): RawNoteEntry[] {
   const entry = entries.get(partPath);
   if (!entry) return [];
-  const rels = parseRelationships(entries, partPath);
-  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, partPath);
+  const rels = parseRelationships(entries, partPath, validatedXmlDocs);
+  const tree = parseSafeDocxXml<OrderedXmlNode[]>(
+    validatedXmlDocs?.get(partPath) ?? entry.buffer,
+    partPath,
+  );
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
     for (const note of getChildren(root)) {

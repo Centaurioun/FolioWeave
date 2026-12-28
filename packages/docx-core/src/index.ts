@@ -12,7 +12,7 @@ import {
   assertXmlTraversalDepth,
   DEFAULT_MAX_XML_DEPTH,
   loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
+  scanArchiveXmlDocuments,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
@@ -710,7 +710,7 @@ export async function parseDocxBuffer(
     );
   }
 
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+  const validatedXmlDocs = scanArchiveXmlDocuments(entries);
 
   let embeddedMediaCount = 0;
   for (const name of entries.keys()) {
@@ -719,10 +719,10 @@ export async function parseDocxBuffer(
     }
   }
 
-  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
+  const docXmlDoc = validatedXmlDocs.get('word/document.xml')!;
 
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
-  const relEntries = parseRelationships(entries, 'word/document.xml');
+  const relEntries = parseRelationships(entries, 'word/document.xml', validatedXmlDocs);
 
   interface ExtractedNoteData {
     text: string;
@@ -738,7 +738,7 @@ export async function parseDocxBuffer(
     kind: 'footnote' | 'endnote'
   ): Map<string, ExtractedNoteData> => {
     const map = new Map<string, ExtractedNoteData>();
-    for (const rawNote of extractRawNotes(entries, partPath, kind)) {
+    for (const rawNote of extractRawNotes(entries, partPath, kind, validatedXmlDocs)) {
       const paraTexts: string[] = [];
       const noteRevisions: DocxTrackedRevision[] = [];
       const noteUnsupported = new Set<string>();
@@ -781,7 +781,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap('word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap('word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlDoc, 'word/document.xml');
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
     if (matchesTag(getTagName(rootNode), 'document')) {

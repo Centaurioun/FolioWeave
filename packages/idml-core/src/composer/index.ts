@@ -5,6 +5,7 @@ import {
   assertXmlSafeNoEntities,
   createSafeXmlParser,
   decodeAndValidateXmlBuffer,
+  type ValidatedXmlDocument,
 } from '../xml-security-gate.ts';
 import {
   inspectIdmlArchiveSession,
@@ -742,9 +743,10 @@ function extractCdataText(cdataValue: unknown): string {
  * unsupported rich constructs (matching composer guards), and extracts `<Content>`
  * and `<Br/>` text in exact document order with XML entity decoding.
  */
-export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
-  assertXmlSafeNoEntities(sourceXml, entryPath);
-
+export function analyzeStoryXml(
+  sourceXml: string | ValidatedXmlDocument,
+  entryPath = 'Story.xml',
+): OrderedStoryAnalysis | null {
   const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
   const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
   for (const node of ast) {

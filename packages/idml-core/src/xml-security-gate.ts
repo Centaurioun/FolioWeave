@@ -8,6 +8,51 @@ export const MAX_SUPPORTED_XML_DEPTH = 512;
 
 export type SupportedXmlEncoding = 'utf-8' | 'utf-16le' | 'utf-16be';
 
+const VALIDATED_XML_BRAND: unique symbol = Symbol('folioweave.validatedXmlDocument');
+
+export interface ValidatedXmlDocument {
+  readonly [VALIDATED_XML_BRAND]: true;
+  readonly text: string;
+  readonly entryPath: string;
+  readonly encoding: SupportedXmlEncoding;
+  readonly validatedMaxDepth: number;
+}
+
+export type SafeXmlInput = string | Buffer | Uint8Array | ValidatedXmlDocument;
+
+export interface XmlSecurityGateMetrics {
+  readonly decodeCount: number;
+  readonly charScanCount: number;
+  readonly structureScanCount: number;
+  readonly parserInstantiationCount: number;
+}
+
+const gateMetrics = {
+  decodeCount: 0,
+  charScanCount: 0,
+  structureScanCount: 0,
+  parserInstantiationCount: 0,
+};
+
+export function getXmlSecurityGateMetrics(): XmlSecurityGateMetrics {
+  return { ...gateMetrics };
+}
+
+export function resetXmlSecurityGateMetrics(): void {
+  gateMetrics.decodeCount = 0;
+  gateMetrics.charScanCount = 0;
+  gateMetrics.structureScanCount = 0;
+  gateMetrics.parserInstantiationCount = 0;
+}
+
+export function isValidatedXmlDocument(value: unknown): value is ValidatedXmlDocument {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<PropertyKey, unknown>)[VALIDATED_XML_BRAND] === true
+  );
+}
+
 export interface DecodedXmlBuffer {
   text: string;
   encoding: SupportedXmlEncoding;
@@ -66,7 +111,7 @@ export interface SafeXmlParserConfig {
 
 export interface SafeXmlParser {
   parse<T = unknown>(
-    input: string | Buffer | Uint8Array,
+    input: SafeXmlInput,
     entryPath: string,
     overrides?: XmlSecurityValidationOptions,
   ): T;
@@ -173,17 +218,34 @@ function validateDeclaredXmlEncoding(
 }
 
 function validateXml10Characters(text: string, entryPath: string): void {
-  for (const character of text) {
-    const codePoint = character.codePointAt(0)!;
-    const allowed = codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d ||
-      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
-      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
-      (codePoint >= 0x10000 && codePoint <= 0x10ffff);
-    if (!allowed) {
+  gateMetrics.charScanCount += 1;
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x20 && code <= 0xd7ff) ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      (code >= 0xe000 && code <= 0xfffd)
+    ) {
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
       throw new Error(
-        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${codePoint.toString(16).toUpperCase()}).`,
+        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${code.toString(16).toUpperCase()}).`,
       );
     }
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${code.toString(16).toUpperCase()}).`,
+    );
   }
 }
 
@@ -196,6 +258,7 @@ export function detectAndDecodeXmlBuffer(
   input: Buffer | Uint8Array,
   entryPath: string,
 ): DecodedXmlBuffer {
+  gateMetrics.decodeCount += 1;
   const buf = toBuffer(input);
   const len = buf.byteLength;
 
@@ -303,42 +366,13 @@ export function detectAndDecodeXmlBuffer(
   return { text, encoding };
 }
 
-/**
- * Single-pass streaming XML pre-validator:
- * - Rejects NUL bytes (prevents UTF-16-as-UTF-8 evasion on string callers).
- * - Rejects unsupported XML prolog encodings.
- * - Ignores comments (`<!-- ... -->`), CDATA sections (`<![CDATA[ ... ]]>`),
- *   and processing instructions (`<? ... ?>`).
- * - Rejects `DOCTYPE`, `ENTITY`, `ELEMENT`, and `ATTLIST` declarations.
- * - Enforces maximum element nesting depth (default 128) before AST allocation.
- */
-export function validateXmlSecurity(
+function validateXmlStructureAndDepth(
   xmlText: string,
   entryPath: string,
   options: XmlSecurityValidationOptions = {},
-): void {
-  if (xmlText.includes('\0')) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
-    );
-  }
-  validateXml10Characters(xmlText, entryPath);
-
-  const prologMatch = XML_PROLOG_ENCODING_RE.exec(xmlText);
-  if (prologMatch) {
-    const declared = prologMatch[1]!.trim().toLowerCase();
-    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
-    if (
-      (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) && !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) ||
-      (asciiDeclaration && /[^\x00-\x7f]/.test(xmlText))
-    ) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${prologMatch[1]}").`,
-      );
-    }
-  }
-
+): number {
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
+  gateMetrics.structureScanCount += 1;
   const len = xmlText.length;
   let depth = 0;
   let i = 0;
@@ -461,6 +495,67 @@ export function validateXmlSecurity(
 
     i = lt + 1;
   }
+
+  return maxDepth;
+}
+
+/**
+ * Single-pass streaming XML pre-validator:
+ * - Rejects NUL bytes (prevents UTF-16-as-UTF-8 evasion on string callers).
+ * - Rejects unsupported XML prolog encodings.
+ * - Ignores comments (`<!-- ... -->`), CDATA sections (`<![CDATA[ ... ]]>`),
+ *   and processing instructions (`<? ... ?>`).
+ * - Rejects `DOCTYPE`, `ENTITY`, `ELEMENT`, and `ATTLIST` declarations.
+ * - Enforces maximum element nesting depth (default 128) before AST allocation.
+ */
+export function validateXmlSecurity(
+  xmlText: string,
+  entryPath: string,
+  options: XmlSecurityValidationOptions = {},
+): void {
+  if (xmlText.includes('\0')) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
+    );
+  }
+  validateXml10Characters(xmlText, entryPath);
+
+  const prologMatch = XML_PROLOG_ENCODING_RE.exec(xmlText);
+  if (prologMatch) {
+    const declared = prologMatch[1]!.trim().toLowerCase();
+    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
+    if (
+      (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) && !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) ||
+      (asciiDeclaration && /[^\x00-\x7f]/.test(xmlText))
+    ) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${prologMatch[1]}").`,
+      );
+    }
+  }
+
+  validateXmlStructureAndDepth(xmlText, entryPath, options);
+}
+
+/**
+ * Decodes a raw XML buffer (UTF-8 / UTF-16LE / UTF-16BE) once, runs the
+ * single-pass security pre-validator, and returns a frozen, symbol-branded
+ * `ValidatedXmlDocument` token.
+ */
+export function decodeAndValidateXmlDocument(
+  input: Buffer | Uint8Array,
+  entryPath: string,
+  options: XmlSecurityValidationOptions = {},
+): ValidatedXmlDocument {
+  const { text, encoding } = detectAndDecodeXmlBuffer(input, entryPath);
+  const validatedMaxDepth = validateXmlStructureAndDepth(text, entryPath, options);
+  return Object.freeze({
+    [VALIDATED_XML_BRAND]: true as const,
+    text,
+    entryPath,
+    encoding,
+    validatedMaxDepth,
+  });
 }
 
 /**
@@ -472,9 +567,7 @@ export function decodeAndValidateXmlBuffer(
   entryPath: string,
   options: XmlSecurityValidationOptions = {},
 ): string {
-  const { text } = detectAndDecodeXmlBuffer(input, entryPath);
-  validateXmlSecurity(text, entryPath, options);
-  return text;
+  return decodeAndValidateXmlDocument(input, entryPath, options).text;
 }
 
 /**
@@ -499,18 +592,33 @@ export function isXmlOrRelsPath(entryPath: string): boolean {
 
 /**
  * Archive-wide scanner that matches every `.xml` and `.rels` entry
- * case-insensitively, decodes UTF-8/UTF-16LE/UTF-16BE buffers, and runs
+ * case-insensitively, decodes UTF-8/UTF-16LE/UTF-16BE buffers once, and runs
  * DTD/ENTITY and tag-depth pre-validation before any parser runs.
- * Returns a map of archive entry path -> decoded UTF-8 XML text.
+ * Returns a map of archive entry path -> frozen, symbol-branded `ValidatedXmlDocument`.
+ */
+export function scanArchiveXmlDocuments(
+  entries: ReadonlyMap<string, { buffer: Buffer }>,
+  options: XmlSecurityValidationOptions = {},
+): Map<string, ValidatedXmlDocument> {
+  const validated = new Map<string, ValidatedXmlDocument>();
+  for (const [name, entry] of entries.entries()) {
+    if (!isXmlOrRelsPath(name)) continue;
+    validated.set(name, decodeAndValidateXmlDocument(entry.buffer, name, options));
+  }
+  return validated;
+}
+
+/**
+ * Compatibility wrapper around `scanArchiveXmlDocuments` that projects `.text`.
  */
 export function scanArchiveXmlEntries(
   entries: ReadonlyMap<string, { buffer: Buffer }>,
   options: XmlSecurityValidationOptions = {},
 ): Map<string, string> {
+  const validated = scanArchiveXmlDocuments(entries, options);
   const decoded = new Map<string, string>();
-  for (const [name, entry] of entries.entries()) {
-    if (!isXmlOrRelsPath(name)) continue;
-    decoded.set(name, decodeAndValidateXmlBuffer(entry.buffer, name, options));
+  for (const [name, doc] of validated.entries()) {
+    decoded.set(name, doc.text);
   }
   return decoded;
 }
@@ -551,11 +659,12 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
         }),
   };
 
+  gateMetrics.parserInstantiationCount += 1;
   const parser = new XMLParser(parserOptions);
 
   return {
     parse<T = unknown>(
-      input: string | Buffer | Uint8Array,
+      input: SafeXmlInput,
       entryPath: string,
       overrides?: XmlSecurityValidationOptions,
     ): T {
@@ -563,10 +672,32 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
         ? overrides.maxDepth
         : defaultMaxDepth;
       const effectiveMaxDepth = resolveXmlDepthLimit(requestedMaxDepth, entryPath);
-      const xmlText =
-        typeof input === 'string'
-          ? (validateXmlSecurity(input, entryPath, { maxDepth: effectiveMaxDepth }), input)
-          : decodeAndValidateXmlBuffer(input, entryPath, { maxDepth: effectiveMaxDepth });
+
+      let xmlText: string;
+      if (isValidatedXmlDocument(input)) {
+        xmlText = input.text;
+        if (input.validatedMaxDepth > effectiveMaxDepth) {
+          validateXmlStructureAndDepth(xmlText, entryPath, { maxDepth: effectiveMaxDepth });
+        }
+      } else if (typeof input === 'string') {
+        validateXmlSecurity(input, entryPath, { maxDepth: effectiveMaxDepth });
+        xmlText = input;
+      } else if (Buffer.isBuffer(input) || input instanceof Uint8Array) {
+        xmlText = decodeAndValidateXmlDocument(input, entryPath, { maxDepth: effectiveMaxDepth }).text;
+      } else if (
+        typeof input === 'object' &&
+        input !== null &&
+        typeof (input as { text?: unknown }).text === 'string'
+      ) {
+        // Unbranded object mimicking ValidatedXmlDocument: treat as untrusted and run full validation.
+        const untrustedText = (input as { text: string }).text;
+        validateXmlSecurity(untrustedText, entryPath, { maxDepth: effectiveMaxDepth });
+        xmlText = untrustedText;
+      } else {
+        throw new Error(
+          `GUVENLIK_IHLALI_XML_INPUT: "${entryPath}" geçersiz XML girdi türü aldı.`,
+        );
+      }
 
       if (entityDecoding && typeof entityDecoding.entityDecoder.reset === 'function') {
         entityDecoding.entityDecoder.reset();
@@ -581,7 +712,7 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
  * One-shot helper that validates and parses XML via the unified security gate.
  */
 export function parseSafeXml<T = unknown>(
-  input: string | Buffer | Uint8Array,
+  input: SafeXmlInput,
   entryPath: string,
   config: SafeXmlParserConfig = {},
 ): T {
