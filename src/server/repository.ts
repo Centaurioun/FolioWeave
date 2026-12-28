@@ -9,7 +9,6 @@ import {
   IssueCompositionRecordSchema,
   IssueCompositionRecordV2Schema,
   IssuePlanTransitionAuditRecord,
-  IssuePlanTransitionAuditRecordSchema,
   LegacyIssueCompositionRecordSchema,
   LayoutArchetype,
   ProjectRecord,
@@ -17,7 +16,6 @@ import {
   StructuredArticle,
   UploadedFileRecord,
   VersionedIssuePlan,
-  VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
@@ -53,6 +51,7 @@ import {
   type PersistedWorkspace,
 } from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
+import { buildIssuePlanTransitionsByPlanId, resolveActiveIssuePlanUpdate, validateIssuePlanSave } from './repository-issue-plans.ts';
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
@@ -60,6 +59,7 @@ export interface ProjectWorkspaceSnapshot {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   issuePlans: VersionedIssuePlan[];
+  issuePlanTransitionsByPlanId?: Record<string, IssuePlanTransitionAuditRecord[]>;
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
@@ -604,6 +604,7 @@ export class ProjectRepository {
     this.assertWritable();
     const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
+    const initialPlanId = `plan-${projectId}-01`;
     const record: ProjectRecord = {
       projectId,
       name: input.name.trim(),
@@ -611,6 +612,7 @@ export class ProjectRepository {
       issnOrCode: input.issnOrCode?.trim() || undefined,
       createdAt: now,
       isSampleData: false,
+      activeIssuePlanId: initialPlanId,
     };
     this.projects.set(projectId, record);
 
@@ -701,6 +703,7 @@ export class ProjectRepository {
       idmlReports,
       articles,
       issuePlans,
+      issuePlanTransitionsByPlanId: buildIssuePlanTransitionsByPlanId(issuePlans, (planId) => this.listIssuePlanTransitions(planId)),
       issueCompositions,
       designProfile: workspaceDesignProfile,
       archetypes: workspaceDesignProfile.archetypes,
@@ -1115,31 +1118,19 @@ export class ProjectRepository {
     return this.issuePlanTransitions.filter((record) => record.planId === planId);
   }
 
+  setActiveIssuePlan(projectId: string, planId: string): ProjectRecord {
+    this.assertWritable();
+    const { updatedProject } = resolveActiveIssuePlanUpdate(this.projects, this.issuePlans, projectId, planId);
+    this.projects.set(projectId, updatedProject);
+    this.persist();
+    return updatedProject;
+  }
+
   saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
     this.assertWritable();
-    // Validate the persisted contract before mutating repository state. In particular,
-    // section identity and membership must survive both the in-memory and manifest paths.
-    const parsed = VersionedIssuePlanSchema.parse(plan);
-    const existing = this.issuePlans.get(parsed.planId);
-    if (existing && existing.projectId !== parsed.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
-    if (existing && parsed.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
-    if (!existing && parsed.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
-    const sectionIds = new Set((parsed.sectionConstraints ?? []).map((section) => section.sectionId));
-    for (const item of parsed.articles) {
-      if (item.sectionId !== undefined && !sectionIds.has(item.sectionId)) {
-        throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
-      }
-    }
-    const parsedTransition = transitionRecord
-      ? IssuePlanTransitionAuditRecordSchema.parse(transitionRecord)
-      : undefined;
-    if (parsedTransition && (parsedTransition.planId !== parsed.planId || parsedTransition.projectId !== parsed.projectId || parsedTransition.nextVersion !== parsed.version)) {
-      throw new Error('SAYI_PLANI_GECIS_KAYDI_KIMLIK_UYUSMAZLIGI');
-    }
+    const { parsed, parsedTransition } = validateIssuePlanSave(plan, this.issuePlans.get(plan.planId), transitionRecord);
     this.issuePlans.set(parsed.planId, parsed);
-    if (parsedTransition) {
-      this.issuePlanTransitions.push(parsedTransition);
-    }
+    if (parsedTransition) this.issuePlanTransitions.push(parsedTransition);
     this.persist();
   }
 

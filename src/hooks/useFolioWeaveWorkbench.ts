@@ -18,17 +18,47 @@ import {
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import {
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
+  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
+  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
+  createEmptyWorkspaceFileSelection,
+  evaluateIssuePlanSwitch,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  reconcileWorkspaceFileSelection,
+  resolveActiveIssuePlan,
+  resolveActiveIssuePlanTransitions,
+  resolveArchiveFileSelection,
+  resolvePreferredProjectId,
+  type IssuePlanSwitchResult,
+  type NavSectionId,
+  type NavigationTransitionResult,
+  type ProjectSwitchResult,
+  type WorkspaceFileSelection,
+} from './workbench-transitions.ts';
 
-export type NavSectionId =
-  | 'kontrol-merkezi'
-  | 'dergi-arsivi'
-  | 'tasarim-dnasi'
-  | 'icerik-kutuphanesi'
-  | 'sayi-planlayici'
-  | 'mizanpaj-calisma-alani'
-  | 'kalite-kontrol'
-  | 'disa-aktarim'
-  | 'ayarlar';
+export {
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
+  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
+  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
+  createEmptyWorkspaceFileSelection,
+  evaluateIssuePlanSwitch,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  reconcileWorkspaceFileSelection,
+  resolveActiveIssuePlan,
+  resolveActiveIssuePlanTransitions,
+  resolveArchiveFileSelection,
+  resolvePreferredProjectId,
+  type IssuePlanSwitchResult,
+  type NavSectionId,
+  type NavigationTransitionResult,
+  type ProjectSwitchResult,
+  type WorkspaceFileSelection,
+};
 
 export interface NavSectionMeta {
   id: NavSectionId;
@@ -60,15 +90,6 @@ export interface ProductionStepItem {
 }
 
 export const ACTIVE_PROJECT_STORAGE_KEY = 'folioweave.activeProjectId';
-
-export const DIRTY_PLAN_NAV_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı var. Taslağı kaydedin veya güncel planı yükleyip taslağı bırakın; diğer bölümlere geçiş bu sırada engellendi.';
-
-export const DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı var. Proje değiştirmeden önce taslağı kaydedin veya güncel planı yükleyip taslağı bırakın.';
-
-export const DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı varken Story Flow ve mizanpaj incelemesine geçilemez.';
 
 export const NAV_SECTIONS: readonly NavSectionMeta[] = [
   { id: 'kontrol-merkezi', code: '01', label: 'Kontrol Merkezi' },
@@ -132,123 +153,6 @@ export const SYNTHETIC_FIXTURES: readonly SyntheticFixtureMeta[] = [
     desc: 'XML varlık genişletme (ENTITY/DOCTYPE) güvenlik engellemesini doğrular.',
   },
 ];
-
-export type NavigationTransitionResult =
-  | { allowed: true; nextNav: NavSectionId }
-  | { allowed: false; blockedMessage: string };
-
-export function evaluateNavigationRequest(input: {
-  activeNav: NavSectionId;
-  destination: NavSectionId;
-  hasUnsavedIssuePlanChanges: boolean;
-}): NavigationTransitionResult {
-  if (
-    input.activeNav === 'sayi-planlayici' &&
-    input.hasUnsavedIssuePlanChanges &&
-    input.destination !== input.activeNav
-  ) {
-    return {
-      allowed: false,
-      blockedMessage: DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
-    };
-  }
-  return {
-    allowed: true,
-    nextNav: input.destination,
-  };
-}
-
-export type ProjectSwitchResult =
-  | { allowed: true; nextProjectId: string }
-  | { allowed: false; blockedMessage: string };
-
-export function evaluateProjectSwitch(input: {
-  activeNav: NavSectionId;
-  nextProjectId: string;
-  hasUnsavedIssuePlanChanges: boolean;
-}): ProjectSwitchResult {
-  if (input.activeNav === 'sayi-planlayici' && input.hasUnsavedIssuePlanChanges) {
-    return {
-      allowed: false,
-      blockedMessage: DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
-    };
-  }
-  return {
-    allowed: true,
-    nextProjectId: input.nextProjectId,
-  };
-}
-
-export interface WorkspaceFileSelection {
-  selectedFileId: string | null;
-  selectedIdmlFileId: string;
-  selectedPdfFileId: string;
-}
-
-export function createEmptyWorkspaceFileSelection(): WorkspaceFileSelection {
-  return {
-    selectedFileId: null,
-    selectedIdmlFileId: '',
-    selectedPdfFileId: '',
-  };
-}
-
-export function reconcileWorkspaceFileSelection(
-  files: readonly UploadedFileRecord[],
-  current: WorkspaceFileSelection
-): WorkspaceFileSelection {
-  const archiveFiles = files.filter(
-    (file) => file.kind === 'idml' || file.kind === 'pdf' || file.kind === 'unsupported'
-  );
-  const idmlFiles = files.filter((file) => file.kind === 'idml');
-  const pdfFiles = files.filter((file) => file.kind === 'pdf');
-
-  const selectedFileId =
-    current.selectedFileId && archiveFiles.some((file) => file.fileId === current.selectedFileId)
-      ? current.selectedFileId
-      : (archiveFiles[0]?.fileId ?? null);
-  const selectedIdmlFileId =
-    current.selectedIdmlFileId && idmlFiles.some((file) => file.fileId === current.selectedIdmlFileId)
-      ? current.selectedIdmlFileId
-      : (idmlFiles[0]?.fileId ?? '');
-  const selectedPdfFileId =
-    current.selectedPdfFileId && pdfFiles.some((file) => file.fileId === current.selectedPdfFileId)
-      ? current.selectedPdfFileId
-      : (pdfFiles[0]?.fileId ?? '');
-
-  return {
-    selectedFileId,
-    selectedIdmlFileId,
-    selectedPdfFileId,
-  };
-}
-
-export function resolveArchiveFileSelection(
-  files: readonly UploadedFileRecord[],
-  fileId: string,
-  current: WorkspaceFileSelection
-): WorkspaceFileSelection {
-  const target = files.find((file) => file.fileId === fileId);
-  return {
-    selectedFileId: fileId,
-    selectedIdmlFileId: target?.kind === 'idml' ? target.fileId : current.selectedIdmlFileId,
-    selectedPdfFileId: target?.kind === 'pdf' ? target.fileId : current.selectedPdfFileId,
-  };
-}
-
-export function resolvePreferredProjectId(
-  projects: readonly ProjectRecord[],
-  currentProjectId: string,
-  storedPreferredId: string | null
-): string {
-  if (projects.some((project) => project.projectId === currentProjectId)) {
-    return currentProjectId;
-  }
-  if (storedPreferredId && projects.some((project) => project.projectId === storedPreferredId)) {
-    return storedPreferredId;
-  }
-  return projects[0]?.projectId ?? '';
-}
 
 export function resolveSafeDesignerSelection(
   snapshot: WorkspaceSnapshot | null,
@@ -962,7 +866,87 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   };
 
-  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
+  const activeIssuePlan = resolveActiveIssuePlan(activeSnapshot);
+  const activeIssuePlanTransitions = resolveActiveIssuePlanTransitions(activeSnapshot, activeIssuePlan);
+
+  const selectIssuePlan = async (nextPlanId: string): Promise<boolean> => {
+    const outcome = evaluateIssuePlanSwitch({ nextPlanId, hasUnsavedIssuePlanChanges });
+    if (!outcome.allowed) {
+      setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+      return false;
+    }
+    if (!activeSnapshot || !selectedProjectId || nextPlanId === activeIssuePlan?.planId) {
+      return true;
+    }
+    if (activeSnapshot.project.isSampleData) {
+      setStatusBanner({
+        type: 'info',
+        text: 'Örnek proje salt okunurdur; aktif sayı planı değiştirilemez.',
+      });
+      return false;
+    }
+    const op = sessionController.beginOperation({ trackBusy: true });
+    try {
+      const res = await apiClient.setActiveIssuePlan(op.session.projectId, nextPlanId);
+      if (!op.isCurrent()) return false;
+      setStatusBanner({
+        type: 'success',
+        text: `Aktif sayı planı güncellendi: ${res.plan ? `Sayı ${res.plan.issueNumber} — ${res.plan.issueTitle}` : nextPlanId}.`,
+      });
+      await refreshWorkspace(op.session.projectId, op.session);
+      return true;
+    } catch (err) {
+      if (op.isCurrent()) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+      return false;
+    } finally {
+      op.finish();
+    }
+  };
+
+  const handleCreateIssuePlan = async (input: {
+    issueTitle: string;
+    issueNumber: string;
+    targetPageBudget: number;
+    activate?: boolean;
+  }): Promise<VersionedIssuePlan> => {
+    const activate = input.activate ?? true;
+    if (activate) {
+      const outcome = evaluateIssuePlanSwitch({ nextPlanId: 'new-plan', hasUnsavedIssuePlanChanges });
+      if (!outcome.allowed) {
+        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+        throw new Error(outcome.blockedMessage);
+      }
+    }
+    const op = sessionController.beginOperation({ trackBusy: true });
+    try {
+      const res = await apiClient.createIssuePlan({
+        projectId: op.session.projectId,
+        issueTitle: input.issueTitle,
+        issueNumber: input.issueNumber,
+        targetPageBudget: input.targetPageBudget,
+        activate,
+      });
+      if (op.isCurrent()) {
+        setStatusBanner({
+          type: 'success',
+          text: activate
+            ? `Yeni sayı planı oluşturuldu ve aktifleştirildi: Sayı ${res.plan.issueNumber} — ${res.plan.issueTitle}.`
+            : `Yeni sayı planı oluşturuldu: Sayı ${res.plan.issueNumber} — ${res.plan.issueTitle}.`,
+        });
+        await refreshWorkspace(op.session.projectId, op.session);
+      }
+      return res.plan;
+    } catch (err) {
+      if (op.isCurrent()) {
+        setStatusBanner({ type: 'error', text: (err as Error).message });
+      }
+      throw err;
+    } finally {
+      op.finish();
+    }
+  };
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -1459,12 +1443,15 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     newIssn,
     setNewIssn,
     activeIssuePlan,
+    activeIssuePlanTransitions,
     requestNavigation,
     selectProject,
+    selectIssuePlan,
     openNewProjectPanel,
     handleUploadFile,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,

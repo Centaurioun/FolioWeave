@@ -82,12 +82,15 @@ export default function App({ initialHealth }: AppProps) {
     newIssn,
     setNewIssn,
     activeIssuePlan,
+    activeIssuePlanTransitions,
     requestNavigation,
     selectProject,
+    selectIssuePlan,
     openNewProjectPanel,
     handleUploadFile,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
@@ -202,6 +205,36 @@ export default function App({ initialHealth }: AppProps) {
                 </p>
               )}
             </div>
+
+            {/* Active Issue Plan Switcher */}
+            {snapshot && snapshot.issuePlans.length > 0 && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="active-issue-plan-select"
+                  className="block text-[11px] font-semibold uppercase tracking-wider text-[#625C56]"
+                >
+                  Aktif Sayı Planı
+                </label>
+                <select
+                  id="active-issue-plan-select"
+                  value={activeIssuePlan?.planId ?? ''}
+                  disabled={isBusy || snapshot.project.isSampleData || snapshot.issuePlans.length <= 1}
+                  onChange={(e) => {
+                    void selectIssuePlan(e.target.value);
+                  }}
+                  className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412] disabled:bg-[#F3EFE6] disabled:text-[#625C56]"
+                >
+                  {snapshot.issuePlans.map((issuePlan) => (
+                    <option key={issuePlan.planId} value={issuePlan.planId}>
+                      Sayı {issuePlan.issueNumber} — {issuePlan.issueTitle} (v{issuePlan.version})
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-[#625C56] font-mono">
+                  {snapshot.issuePlans.length} plan · v{activeIssuePlan?.version ?? 1}
+                </p>
+              </div>
+            )}
 
             {/* 9 Editorial Navigation Items */}
             <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
@@ -621,9 +654,14 @@ export default function App({ initialHealth }: AppProps) {
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
               plan={activeIssuePlan}
+              issuePlans={snapshot.issuePlans}
+              transitions={activeIssuePlanTransitions}
+              isSampleProject={snapshot.project.isSampleData}
+              publicationTitle={snapshot.project.publicationTitle}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              onCreateIssuePlan={handleCreateIssuePlan}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}

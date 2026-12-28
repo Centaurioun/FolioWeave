@@ -218,6 +218,18 @@ export function validatePersistedWorkspaceManifest(
     issuePlansById.set(id, value);
   }
 
+  for (const project of parsed.projects) {
+    if (project.activeIssuePlanId !== undefined) {
+      const activePlan = issuePlansById.get(project.activeIssuePlanId);
+      if (activePlan && activePlan.projectId !== project.projectId) {
+        throw new Error('Persisted active issue plan reference is invalid');
+      }
+      if (!activePlan && issuePlansById.size > 0) {
+        throw new Error('Persisted active issue plan reference is invalid');
+      }
+    }
+  }
+
   const designProfilesByProjectId = new Map<string, DesignProfile>();
   for (const [id, value] of parsed.designProfiles) {
     if (!projectIds.has(id) || value.profileId.length === 0) {

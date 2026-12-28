@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+import { buildProjectWorkspaceSnapshotSchema, ProjectRecordSchema } from './workspace-snapshot.ts';
+export { ProjectRecordSchema, type ProjectRecord } from './workspace-snapshot.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -2035,16 +2037,7 @@ export const UploadedFileRecordSchema = z
 export type UploadedFileRecord = z.input<typeof UploadedFileRecordSchema>;
 export type NormalizedUploadedFileRecord = z.output<typeof UploadedFileRecordSchema>;
 
-export const ProjectRecordSchema = z.object({
-  projectId: z.string().min(1),
-  name: z.string().min(1),
-  publicationTitle: z.string().min(1),
-  issnOrCode: z.string().optional(),
-  createdAt: z.string(),
-  isSampleData: z.boolean(),
-});
-
-export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
+// ProjectRecordSchema and ProjectRecord are defined in ./workspace-snapshot.ts and re-exported above.
 
 // ---------------------------------------------------------------------------
 // 8. AI PROPOSAL CONTRACTS (Section 6.6 & 16)
@@ -3968,3 +3961,6 @@ export const APPROVAL_CONSUMPTION_SCHEMA_DESCRIPTOR = {
     'AC-CONSUME-12',
   ],
 } as const;
+
+export const ProjectWorkspaceSnapshotSchema = buildProjectWorkspaceSnapshotSchema({ UploadedFileRecordSchema, IdmlInspectionReportSchema, StructuredArticleSchema, VersionedIssuePlanSchema, IssueCompositionRecordSchema, DesignProfileSchema, LayoutArchetypeSchema, IssuePlanTransitionAuditRecordSchema });
+export type ProjectWorkspaceSnapshot = z.infer<typeof ProjectWorkspaceSnapshotSchema>;

@@ -89,6 +89,16 @@ function resolveTargetPlan(
     }
     return plan;
   }
+  if (snapshot.project.activeIssuePlanId) {
+    const activePlan = snapshot.issuePlans.find(
+      (candidate) =>
+        candidate.planId === snapshot.project.activeIssuePlanId &&
+        candidate.projectId === projectId
+    );
+    if (activePlan) {
+      return activePlan;
+    }
+  }
   return snapshot.issuePlans[0];
 }
 

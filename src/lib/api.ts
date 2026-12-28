@@ -102,6 +102,7 @@ export interface WorkspaceSnapshot {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   issuePlans: VersionedIssuePlan[];
+  issuePlanTransitionsByPlanId?: Record<string, IssuePlanTransitionAuditRecord[]>;
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
@@ -406,6 +407,47 @@ export const api = {
       body: JSON.stringify(payload),
       cache: 'no-store',
     }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+  },
+
+  createIssuePlan(payload: {
+    projectId: string;
+    planId?: string;
+    publicationId?: string;
+    issueTitle: string;
+    issueNumber: string;
+    targetPageBudget?: number;
+    articles?: IssuePlanArticleItem[];
+    sectionConstraints?: IssueSectionConstraint[];
+    activate?: boolean;
+  }): Promise<{ plan: VersionedIssuePlan; warnings: string[]; project?: ProjectRecord; activeIssuePlanId?: string }> {
+    return apiFetch('/api/issue-plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) =>
+      handleJson<{ plan: VersionedIssuePlan; warnings: string[]; project?: ProjectRecord; activeIssuePlanId?: string }>(r)
+    );
+  },
+
+  setActiveIssuePlan(
+    projectId: string,
+    planId: string
+  ): Promise<{ project: ProjectRecord; activeIssuePlanId?: string; plan: VersionedIssuePlan | null }> {
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/active-issue-plan`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId }),
+    }).then((r) =>
+      handleJson<{ project: ProjectRecord; activeIssuePlanId?: string; plan: VersionedIssuePlan | null }>(r)
+    );
+  },
+
+  listIssuePlanTransitions(
+    planId: string
+  ): Promise<{ transitions: IssuePlanTransitionAuditRecord[] }> {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}/transitions`, {
+      cache: 'no-store',
+    }).then((r) => handleJson<{ transitions: IssuePlanTransitionAuditRecord[] }>(r));
   },
 
   updateIssuePlan(

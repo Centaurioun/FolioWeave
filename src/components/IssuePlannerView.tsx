@@ -32,6 +32,10 @@ import type {
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { IssuePlanCreatePanel } from './IssuePlanCreatePanel.tsx';
+import { IssuePlanTransitionAuditPanel } from './IssuePlanTransitionAuditPanel.tsx';
+import { IssuePlanUnscheduledPool } from './IssuePlanUnscheduledPool.tsx';
+import { computeNextIssueNumber, validateIssueSectionConstraints } from './issue-planner-helpers.ts';
 
 type PendingReviewedTransition =
   | {
@@ -47,9 +51,19 @@ type PendingReviewedTransition =
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
+  issuePlans?: VersionedIssuePlan[];
+  transitions?: IssuePlanTransitionAuditRecord[];
+  isSampleProject?: boolean;
+  publicationTitle?: string;
   articles: StructuredArticle[];
   archetypes: LayoutArchetype[];
   idmlReports: Record<string, IdmlInspectionReport>;
+  onCreateIssuePlan?: (input: {
+    issueTitle: string;
+    issueNumber: string;
+    targetPageBudget: number;
+    activate?: boolean;
+  }) => Promise<VersionedIssuePlan>;
   onSavePlan: (
     planId: string,
     payload: {
@@ -77,9 +91,14 @@ interface IssuePlannerViewProps {
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   plan,
+  issuePlans = [],
+  transitions = [],
+  isSampleProject = false,
+  publicationTitle,
   articles,
   archetypes,
   idmlReports,
+  onCreateIssuePlan,
   onSavePlan,
   onPreviewOptimization,
   onUnsavedChangesChange,
@@ -93,6 +112,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [sectionConstraints, setSectionConstraints] = useState<IssueSectionConstraint[]>(plan?.sectionConstraints ?? []);
   const [sectionConstraintsTouched, setSectionConstraintsTouched] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
+  const [showCreatePlanPanel, setShowCreatePlanPanel] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
@@ -128,6 +148,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       setExternalPlanChanged(true);
       return;
     }
+    const planSwitched = baseline?.planId !== plan.planId;
     setIssueTitle(plan.issueTitle);
     setIssueNumber(plan.issueNumber);
     setTargetPageBudget(plan.targetPageBudget);
@@ -137,6 +158,13 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     baselineRef.current = plan;
     setExternalPlanChanged(false);
     setSaveError(null);
+    if (planSwitched) {
+      setSaveMessage(null);
+      setPlanWarnings([]);
+      setPreviewError(null);
+      setOptimizationPreview(null);
+      setPendingTransition(null);
+    }
   }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
@@ -158,55 +186,10 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
   const idmlReportList = useMemo(() => Object.values(idmlReports), [idmlReports]);
 
-  const sectionValidationErrors = useMemo(() => {
-    const errors: string[] = [];
-    const ids = new Set<string>();
-    const orders = new Set<number>();
-    let minimumCommittedPages = 0;
-    for (const section of sectionConstraints) {
-      if (ids.has(section.sectionId)) errors.push(`Bölüm kimliği tekrar ediyor: ${section.sectionId}`);
-      ids.add(section.sectionId);
-      if (section.orderIndex !== undefined) {
-        if (orders.has(section.orderIndex)) errors.push(`${section.orderIndex}. bölüm sırası birden fazla kez kullanılmış.`);
-        orders.add(section.orderIndex);
-      }
-      if (section.minPageBudget !== undefined && section.maxPageBudget !== undefined && section.minPageBudget > section.maxPageBudget) {
-        errors.push(`${section.sectionLabel}: en düşük sayfa bütçesi en yüksek bütçeyi aşamaz.`);
-      }
-      if (section.fixedPageCount !== undefined && ((section.minPageBudget !== undefined && section.fixedPageCount < section.minPageBudget) || (section.maxPageBudget !== undefined && section.fixedPageCount > section.maxPageBudget))) {
-        errors.push(`${section.sectionLabel}: sabit sayfa sayısı en düşük/en yüksek bütçe aralığıyla çelişiyor.`);
-      }
-      minimumCommittedPages += section.fixedPageCount ?? section.minPageBudget ?? 0;
-      if (section.lockedStartPage !== undefined && section.lockedStartPage > targetPageBudget) {
-        errors.push(`${section.sectionLabel}: sabit başlangıç sayfası sayı bütçesinin dışında.`);
-      }
-      if (section.lockedStartPage !== undefined && section.startPageParity && section.startPageParity !== 'any') {
-        const isRecto = section.lockedStartPage % 2 === 1;
-        if ((section.startPageParity === 'recto') !== isRecto) errors.push(`${section.sectionLabel}: sabit başlangıç sayfası recto/verso şartıyla çelişiyor.`);
-      }
-    }
-    if (minimumCommittedPages > targetPageBudget) errors.push('Bölümlerin sabit/en düşük bütçeleri sayı için ayrılan toplam sayfa bütçesini aşıyor.');
-    const ordered = sectionConstraints.map((section, index) => ({ section, order: section.orderIndex ?? index })).sort((a, b) => a.order - b.order);
-    for (let index = 1; index < ordered.length; index++) {
-      const previous = ordered[index - 1].section;
-      const current = ordered[index].section;
-      if (previous.lockedStartPage !== undefined && current.lockedStartPage !== undefined && current.lockedStartPage < previous.lockedStartPage + (previous.fixedPageCount ?? 1)) {
-        errors.push(`${current.sectionLabel}: sabit başlangıç sayfası bölüm sırasıyla çelişiyor.`);
-      }
-    }
-    for (const item of items) {
-      if (item.sectionId && !ids.has(item.sectionId)) errors.push(`${item.articleId}: bilinmeyen bölüm kimliği ${item.sectionId}.`);
-      if (!item.sectionId && sectionConstraints.some((section) => section.sectionLabel === item.sectionLabel)) {
-        errors.push(`${item.articleId}: kısıtlı bölüm etiketinde kalıcı bölüm kimliği seçilmelidir.`);
-      }
-    }
-    for (const section of sectionConstraints) {
-      if (!items.some((item) => item.sectionId === section.sectionId)) {
-        errors.push(`${section.sectionLabel}: kısıtlı bölümün en az bir üyesi olmalıdır; bölüm kimliği ve kısıtlar korunur.`);
-      }
-    }
-    return [...new Set(errors)];
-  }, [sectionConstraints, items, targetPageBudget]);
+  const sectionValidationErrors = useMemo(
+    () => validateIssueSectionConstraints(sectionConstraints, items, targetPageBudget),
+    [sectionConstraints, items, targetPageBudget]
+  );
 
   const baselinePlan = baselineRef.current ?? plan;
   const baselineSectionById = new Map<string, IssueSectionConstraint>(
@@ -689,6 +672,17 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {onCreateIssuePlan && (
+            <button
+              type="button"
+              disabled={isBusy || isSaving}
+              onClick={() => setShowCreatePlanPanel((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{showCreatePlanPanel ? 'Yeni Plan Formunu Gizle' : 'Yeni Sayı Planı'}</span>
+            </button>
+          )}
           {onPreviewOptimization && (
             <button
               type="button"
@@ -740,6 +734,20 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline Issue Plan Creation Panel */}
+      {showCreatePlanPanel && onCreateIssuePlan && (
+        <IssuePlanCreatePanel
+          nextIssueNumber={computeNextIssueNumber(issuePlans.length > 0 ? issuePlans : [plan])}
+          defaultTitlePrefix={publicationTitle || plan.issueTitle}
+          defaultTargetPageBudget={plan.targetPageBudget}
+          isBusy={isBusy || isSaving}
+          isSampleProject={isSampleProject}
+          hasUnsavedPlanChanges={hasUnsavedPlanChanges}
+          onCreateIssuePlan={onCreateIssuePlan}
+          onClose={() => setShowCreatePlanPanel(false)}
+        />
+      )}
 
       {/* Feedback Banner */}
       {saveMessage && (
@@ -1312,46 +1320,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       </div>
 
       {/* Unscheduled Articles Pool */}
-      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
-            Plana Eklenebilecek Yazmalar ({unscheduledArticles.length})
-          </h3>
-          <span className="text-xs text-[#625C56]">
-            İçerik Kütüphanesindeki ayrıştırılmış DOCX makaleleri
-          </span>
-        </div>
+      <IssuePlanUnscheduledPool
+        articles={unscheduledArticles}
+        onAddArticle={handleAddArticleToPlan}
+      />
 
-        {unscheduledArticles.length === 0 ? (
-          <p className="text-xs text-[#625C56]">
-            Kütüphanedeki tüm makaleler şu anda sayı planına eklenmiş durumda. Yeni bir DOCX yükleyerek plana dahil edebilirsiniz.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {unscheduledArticles.map((art) => (
-              <div
-                key={art.articleId}
-                className="p-3 bg-white border border-[#E7E2D8] rounded-md flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#1C1917] truncate">{art.title}</div>
-                  <div className="text-[11px] text-[#625C56] font-mono tabular-nums">
-                    {art.editorialType} · {art.lossAccounting.totalWordsExtracted} kelime
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleAddArticleToPlan(art)}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Plana Ekle</span>
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      {/* Bundled Transition Audit History Table */}
+      <IssuePlanTransitionAuditPanel planId={plan.planId} transitions={transitions} />
+
       {/* Reviewed Persisted Section Transition Dialog */}
       {pendingTransition && pendingTransitionSummary && (
         <div
