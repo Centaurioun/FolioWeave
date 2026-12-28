@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import {
   DEFAULT_MAX_XML_DEPTH,
-  loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
+  openValidatedZipArchive,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { loadDocxLedgerEntries } from './docx-archive-loader.ts';
 import { hasLedgerBlockContent } from './paragraph-projection.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
@@ -592,15 +592,19 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
     maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
   };
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
-  if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  scanArchiveXmlEntries(entries);
-  return buildDocxContentLedgerFromEntries(
-    {
-      entries,
-      sourceBytesSha256: digest(buffer),
-      byteLength: buffer.length,
-    },
-    options
-  );
+  const archive = openValidatedZipArchive(buffer, limits);
+  try {
+    if (!archive.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
+    const { entries } = await loadDocxLedgerEntries(archive);
+    return buildDocxContentLedgerFromEntries(
+      {
+        entries,
+        sourceBytesSha256: digest(buffer),
+        byteLength: buffer.length,
+      },
+      options
+    );
+  } finally {
+    archive.close();
+  }
 }

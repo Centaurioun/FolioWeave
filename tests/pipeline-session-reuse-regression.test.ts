@@ -136,12 +136,12 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     },
   ];
 
-  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
   let archiveLoadCalls = 0;
-  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
     archiveLoadCalls++;
-    return originalReadZipArchive(...args);
-  }) as typeof originalReadZipArchive;
+    return originalOpenZipArchive(...args);
+  }) as typeof originalOpenZipArchive;
 
   try {
     const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({
@@ -170,7 +170,7 @@ test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput p
     assert.equal(second.buffer.equals(result.buffer), true);
     assert.equal(second.outputSha256, result.outputSha256);
   } finally {
-    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
   }
 });
 
@@ -180,12 +180,12 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
   const targetStory = sourceReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
   const existingFrameId = targetStory.referencedByFrameIds[0]!;
   const existingFrame = sourceReport.textFrames.find((f) => f.frameId === existingFrameId)!;
-  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
   let archiveLoadCalls = 0;
-  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
     archiveLoadCalls++;
-    return originalReadZipArchive(...args);
-  }) as typeof originalReadZipArchive;
+    return originalOpenZipArchive(...args);
+  }) as typeof originalOpenZipArchive;
 
   try {
     const composed = await composeMultiFrameIdmlPackage({
@@ -217,7 +217,7 @@ test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression 
     assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
     assert.deepEqual(composed.orderedFrameIds, [existingFrame.frameId, 'tf_cont_2']);
   } finally {
-    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
   }
 });
 
@@ -229,15 +229,15 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
     fileName: 'complex.docx',
   });
 
-  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
   const originalParse = XMLParser.prototype.parse;
   let archiveLoadCalls = 0;
   let documentXmlParseCalls = 0;
 
-  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
     archiveLoadCalls++;
-    return originalReadZipArchive(...args);
-  }) as typeof originalReadZipArchive;
+    return originalOpenZipArchive(...args);
+  }) as typeof originalOpenZipArchive;
 
   XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
     const text = typeof xmlData === 'string' ? xmlData : xmlData.toString('utf8');
@@ -271,7 +271,7 @@ test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml par
       assert.ok(tbl.table.rows.length > 0, 'Expected parsed table rows');
     }
   } finally {
-    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
     XMLParser.prototype.parse = originalParse;
   }
 });
@@ -572,16 +572,16 @@ test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZi
   };
 
   const sourceIdmlSha256 = sha256(sourceIdmlBytes);
-  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
   const loadedIdmlHashes: string[] = [];
 
-  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
     const [buffer, limits] = args;
     if (limits.archiveLabel === 'IDML') {
       loadedIdmlHashes.push(sha256(buffer));
     }
-    return originalReadZipArchive(...args);
-  }) as typeof originalReadZipArchive;
+    return originalOpenZipArchive(...args);
+  }) as typeof originalOpenZipArchive;
 
   try {
     const first = await composeOverflowSafeV1({
@@ -665,7 +665,7 @@ test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZi
       /Unexpected source-relative byte change/,
     );
   } finally {
-    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
   }
 });
 
@@ -679,12 +679,12 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
   const mutatedSource = await mutatedZip.generateAsync({ type: 'nodebuffer' });
   assert.notEqual(sha256(source), sha256(mutatedSource));
 
-  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
   let archiveLoadCalls = 0;
-  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
     archiveLoadCalls++;
-    return originalReadZipArchive(...args);
-  }) as typeof originalReadZipArchive;
+    return originalOpenZipArchive(...args);
+  }) as typeof originalOpenZipArchive;
 
   try {
     // 1. Outside any scope, there is zero global caching
@@ -808,6 +808,6 @@ test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/
       );
     });
   } finally {
-    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
   }
 });

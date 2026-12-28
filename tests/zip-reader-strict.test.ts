@@ -4,10 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {
+  inspectIdmlArchiveSession,
   inspectIdmlBuffer,
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  openValidatedZipArchive,
+  withIdmlArchiveSessionScope,
+  zipArchiveReaderHooks,
+  type ValidatedZipArchive,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
@@ -572,4 +577,265 @@ test('streaming DEFLATE aborts before exceeding maxSingleEntryUncompressedBytes,
       }),
     /TOPLAM_ACILMIS_BOYUT_ASILDI/
   );
+});
+
+test('openValidatedZipArchive rejects adversarial structures synchronously before any readEntry call', () => {
+  // 1. Fake aligned EOCD inside comment
+  const fakeAlignedEocd = Buffer.alloc(22);
+  fakeAlignedEocd.writeUInt32LE(0x06054b50, 0);
+  fakeAlignedEocd.writeUInt16LE(0, 20);
+  const decoyAlignedArchive = buildRawZip(
+    [{ name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 }],
+    { eocdComment: fakeAlignedEocd }
+  );
+  assert.throws(() => openValidatedZipArchive(decoyAlignedArchive, IDML_LIMITS), /BOZUK_IDML_ARSIVI/);
+
+  // 2. Zip-Slip path traversal
+  const zipSlipArchive = buildRawZip([
+    { name: '../escape.xml', data: Buffer.from('<x/>', 'utf8'), method: 0 },
+  ]);
+  assert.throws(() => openValidatedZipArchive(zipSlipArchive, IDML_LIMITS), /GUVENSIZ_ARSIV_YOLU/);
+
+  // 3. Case-colliding duplicate entries
+  const caseCollisionArchive = buildRawZip([
+    { name: 'word/Document.xml', data: Buffer.from('<w:document/>', 'utf8'), method: 0 },
+    { name: 'word/document.xml', data: Buffer.from('<w:document/>', 'utf8'), method: 0 },
+  ]);
+  assert.throws(() => openValidatedZipArchive(caseCollisionArchive, DOCX_LIMITS), /BOZUK_DOCX_ARSIVI/);
+
+  // 4. Overlapping LFH ranges
+  const nestedName = Buffer.from('nested.bin', 'utf8');
+  const nestedData = Buffer.from('nested payload', 'utf8');
+  const nestedHeader = Buffer.alloc(30 + nestedName.byteLength);
+  nestedHeader.writeUInt32LE(0x04034b50, 0);
+  nestedHeader.writeUInt16LE(20, 4);
+  nestedHeader.writeUInt32LE(zlib.crc32(nestedData) >>> 0, 14);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 18);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 22);
+  nestedHeader.writeUInt16LE(nestedName.byteLength, 26);
+  nestedName.copy(nestedHeader, 30);
+  const firstData = Buffer.concat([Buffer.alloc(4, 0x41), nestedHeader, nestedData, Buffer.alloc(4, 0x42)]);
+  const overlappingArchive = buildRawZip([
+    { name: 'first.bin', data: firstData, method: 0 },
+    { name: nestedName, data: nestedData, method: 0 },
+  ]);
+  const eocdOffset = overlappingArchive.byteLength - 22;
+  const cdOffset = overlappingArchive.readUInt32LE(eocdOffset + 16);
+  const firstNameLen = overlappingArchive.readUInt16LE(cdOffset + 28);
+  const firstExtraLen = overlappingArchive.readUInt16LE(cdOffset + 30);
+  const secondEntryOffset = cdOffset + 46 + firstNameLen + firstExtraLen;
+  overlappingArchive.writeUInt32LE(30 + Buffer.byteLength('first.bin', 'utf8') + 4, secondEntryOffset + 42);
+  assert.throws(() => openValidatedZipArchive(overlappingArchive, IDML_LIMITS), /çakış/i);
+
+  // 5. Zip-bomb declared header ratio
+  const bombPayload = Buffer.alloc(200_000, 0x41);
+  const declaredBombArchive = buildRawZip([
+    { name: 'Stories/Story_bomb.xml', data: bombPayload, method: 8 },
+  ]);
+  assert.throws(
+    () => openValidatedZipArchive(declaredBombArchive, { ...IDML_LIMITS, maxCompressionRatio: 20 }),
+    /ZIP_BOMBASI_TESPITI/
+  );
+});
+
+test('ValidatedZipArchive memoizes repeated reads without re-decompressing or double-counting totalUncompressedBytes, returns isolated buffers, and enforces close() lifecycle', async () => {
+  const payloadA = Buffer.alloc(40_000, 0x61); // 'a' * 40KB
+  const payloadB = Buffer.alloc(40_000, 0x62); // 'b' * 40KB
+  const archiveBytes = buildRawZip([
+    { name: 'Stories/', data: Buffer.alloc(0), method: 0 },
+    { name: 'Stories/a.xml', data: payloadA, method: 8 },
+    { name: 'Stories/b.xml', data: payloadB, method: 8 },
+  ]);
+
+  // Total limit 85 KB allows reading a.xml + b.xml once each (80 KB),
+  // and would fail if repeated reads of a.xml double-counted 40 KB!
+  const archive = openValidatedZipArchive(archiveBytes, {
+    ...IDML_LIMITS,
+    maxUncompressedBytes: 85_000,
+    maxCompressionRatio: 10_000,
+  });
+
+  const originalInflateRawSync = zlib.inflateRawSync;
+  let inflateCalls = 0;
+  zlib.inflateRawSync = ((...args: Parameters<typeof zlib.inflateRawSync>) => {
+    inflateCalls += 1;
+    return originalInflateRawSync(...args);
+  }) as typeof zlib.inflateRawSync;
+
+  try {
+    assert.equal(archive.isClosed(), false);
+    assert.deepEqual(archive.listEntries(), ['Stories/a.xml', 'Stories/b.xml']);
+    assert.equal(archive.has('Stories/'), false);
+    assert.equal(archive.has('Stories/a.xml'), true);
+    assert.equal(archive.has('Stories/missing.xml'), false);
+    assert.equal(await archive.readEntry('Stories/missing.xml'), undefined);
+    assert.equal(await archive.readText('Stories/missing.xml'), undefined);
+
+    const firstA = await archive.readEntry('Stories/a.xml');
+    const secondA = await archive.readEntry('Stories/a.xml');
+    const thirdA = await archive.readEntry('Stories/a.xml');
+    const textA = await archive.readText('Stories/a.xml');
+    assert.ok(firstA && secondA && thirdA);
+    assert.equal(inflateCalls, 1, 'Repeated reads of the same entry must not re-decompress');
+    assert.notEqual(firstA.buffer, secondA.buffer, 'readEntry must return isolated buffer copies');
+    firstA.buffer[0] = 0x58; // mutate caller copy
+    assert.equal(secondA.buffer[0], 0x61, 'Mutating returned buffer must not corrupt memoized data');
+    assert.equal(textA?.length, 40_000);
+
+    // Reading b.xml succeeds because a.xml was only counted once (40 KB + 40 KB = 80 KB <= 85 KB)
+    const entryB = await archive.readEntry('Stories/b.xml');
+    assert.ok(entryB);
+    assert.equal(entryB.buffer.equals(payloadB), true);
+    assert.equal(inflateCalls, 2);
+
+    // Close lifecycle
+    archive.close();
+    assert.equal(archive.isClosed(), true);
+    archive.close(); // idempotent
+    assert.equal(archive.isClosed(), true);
+
+    await assert.rejects(() => archive.readEntry('Stories/a.xml'), /ARSIV_KAPALI/);
+    await assert.rejects(() => archive.readText('Stories/a.xml'), /ARSIV_KAPALI/);
+    await assert.rejects(() => archive.readEntry('Stories/missing.xml'), /ARSIV_KAPALI/);
+  } finally {
+    zlib.inflateRawSync = originalInflateRawSync;
+    archive.close();
+  }
+});
+
+test('ValidatedZipArchive enforces cumulative maxUncompressedBytes, live maxCompressionRatio, and >1 MiB streaming DEFLATE across on-demand reads', async () => {
+  // 1. Cumulative maxUncompressedBytes across multiple on-demand reads with spoofed CD header
+  const firstData = Buffer.alloc(50_000, 0x42);
+  const bombPayload = Buffer.alloc(300_000, 0x41);
+  const compressedBomb = zlib.deflateRawSync(bombPayload);
+  const twoEntrySpoofedZip = buildRawZip([
+    { name: 'designmap.xml', data: firstData, method: 0 },
+    {
+      name: 'Stories/Story_bomb.xml',
+      data: bombPayload,
+      method: 8,
+      rawCompressedData: compressedBomb,
+      cdUncompressedSize: 100,
+    },
+  ]);
+
+  const cumulativeArchive = openValidatedZipArchive(twoEntrySpoofedZip, {
+    ...IDML_LIMITS,
+    maxSingleEntryUncompressedBytes: 10 * 1024 * 1024,
+    maxUncompressedBytes: 100_000,
+    maxCompressionRatio: 10_000,
+  });
+  try {
+    const first = await cumulativeArchive.readEntry('designmap.xml');
+    assert.equal(first?.uncompressedBytes, 50_000);
+    await assert.rejects(() => cumulativeArchive.readEntry('Stories/Story_bomb.xml'), /TOPLAM_ACILMIS_BOYUT_ASILDI/);
+  } finally {
+    cumulativeArchive.close();
+  }
+
+  // 2. Live maxCompressionRatio on on-demand read
+  const ratioArchive = openValidatedZipArchive(twoEntrySpoofedZip, {
+    ...IDML_LIMITS,
+    maxSingleEntryUncompressedBytes: 10 * 1024 * 1024,
+    maxUncompressedBytes: 10 * 1024 * 1024,
+    maxCompressionRatio: 50,
+  });
+  try {
+    await assert.rejects(() => ratioArchive.readEntry('Stories/Story_bomb.xml'), /ZIP_BOMBASI_TESPITI/);
+  } finally {
+    ratioArchive.close();
+  }
+
+  // 3. Streaming DEFLATE path for entries > 1 MiB
+  const largePayload = Buffer.alloc(1_200_000);
+  let state = 0x12345678;
+  for (let i = 0; i < largePayload.byteLength; i += 1) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    largePayload[i] = (state >>> 24) & 0xff;
+  }
+  const largeZip = buildRawZip([
+    { name: 'Stories/Story_large.xml', data: largePayload, method: 8 },
+  ]);
+  const largeArchive = openValidatedZipArchive(largeZip, IDML_LIMITS);
+  try {
+    const entry = await largeArchive.readEntry('Stories/Story_large.xml');
+    assert.ok(entry);
+    assert.equal(entry.uncompressedBytes, largePayload.byteLength);
+    assert.equal(entry.buffer.equals(largePayload), true);
+  } finally {
+    largeArchive.close();
+  }
+});
+
+test('withIdmlArchiveSessionScope closes ValidatedZipArchive handles deterministically on both resolve and reject', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const originalOpenZipArchive = zipArchiveReaderHooks.openZipArchive;
+  const capturedHandles: ValidatedZipArchive[] = [];
+
+  zipArchiveReaderHooks.openZipArchive = ((...args: Parameters<typeof originalOpenZipArchive>) => {
+    const handle = originalOpenZipArchive(...args);
+    capturedHandles.push(handle);
+    return handle;
+  }) as typeof originalOpenZipArchive;
+
+  try {
+    // 1. Scope resolves -> handle is closed on exit
+    capturedHandles.length = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      await inspectIdmlArchiveSession(source, { fileId: 'scope-ok', fileName: 'ok.idml' });
+      assert.equal(capturedHandles.length, 1);
+      assert.equal(capturedHandles[0]!.isClosed(), false);
+    });
+    assert.equal(capturedHandles[0]!.isClosed(), true);
+    await assert.rejects(() => capturedHandles[0]!.readEntry('designmap.xml'), /ARSIV_KAPALI/);
+
+    // 2. Scope rejects -> handle is closed on exit
+    capturedHandles.length = 0;
+    await assert.rejects(
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'scope-fail', fileName: 'fail.idml' });
+        assert.equal(capturedHandles.length, 1);
+        assert.equal(capturedHandles[0]!.isClosed(), false);
+        throw new Error('SIMULATED_SCOPE_FAILURE');
+      }),
+      /SIMULATED_SCOPE_FAILURE/
+    );
+    assert.equal(capturedHandles[0]!.isClosed(), true);
+    await assert.rejects(() => capturedHandles[0]!.readEntry('designmap.xml'), /ARSIV_KAPALI/);
+
+    // 3. Unscoped call closes handle immediately before returning
+    capturedHandles.length = 0;
+    await inspectIdmlArchiveSession(source, { fileId: 'unscoped', fileName: 'unscoped.idml' });
+    assert.equal(capturedHandles.length, 1);
+    assert.equal(capturedHandles[0]!.isClosed(), true);
+  } finally {
+    zipArchiveReaderHooks.openZipArchive = originalOpenZipArchive;
+  }
+});
+
+test('parseDocxBuffer counts word/media/* via listEntries without reading media payloads', async () => {
+  const docXml = Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Merhaba İstanbul</w:t></w:r></w:p></w:body></w:document>',
+    'utf8'
+  );
+  // Corrupt media CRC-32 intentionally: if parseDocxBuffer ever tried to read word/media/photo1.jpg,
+  // CRC-32 validation would fail! Counting via listEntries() must succeed without touching media bytes.
+  const mediaBytes = Buffer.alloc(256 * 1024, 0xaa);
+  const docxWithMedia = buildRawZip([
+    { name: 'word/document.xml', data: docXml, method: 8 },
+    {
+      name: 'word/media/photo1.jpg',
+      data: mediaBytes,
+      method: 0,
+      cdCrc32: (zlib.crc32(mediaBytes) ^ 0xffffffff) >>> 0,
+    },
+  ]);
+
+  const parsed = await parseDocxBuffer(docxWithMedia, {
+    articleId: 'media-lazy-check',
+    sourceFileId: 'media-lazy-file',
+    fileName: 'media-lazy.docx',
+  });
+  assert.equal(parsed.lossAccounting.embeddedMediaCount, 1);
+  assert.equal(parsed.segments[0]?.text, 'Merhaba İstanbul');
 });

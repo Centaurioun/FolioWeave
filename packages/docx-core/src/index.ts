@@ -11,10 +11,11 @@ import {
 import {
   assertXmlTraversalDepth,
   DEFAULT_MAX_XML_DEPTH,
-  loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
-  ZipSecurityLimits,
+  openValidatedZipArchive,
+  type ValidatedZipEntry,
+  type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
+import { loadDocxXmlEntries } from './docx-archive-loader.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
   formatDocxSourceBlockId,
@@ -702,21 +703,18 @@ export async function parseDocxBuffer(
 
   const sourceSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
-
-  if (!entries.has('word/document.xml')) {
-    throw new Error(
-      'GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı; geçerli bir Word (.docx) belgesi değil.'
-    );
-  }
-
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
-
+  const archive = openValidatedZipArchive(buffer, limits);
+  let entries: Map<string, ValidatedZipEntry>;
+  let decodedXmlEntries: Map<string, string>;
   let embeddedMediaCount = 0;
-  for (const name of entries.keys()) {
-    if (name.startsWith('word/media/')) {
-      embeddedMediaCount++;
+  try {
+    if (!archive.has('word/document.xml')) {
+      throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı; geçerli bir Word (.docx) belgesi değil.');
     }
+    for (const name of archive.listEntries()) if (name.startsWith('word/media/')) embeddedMediaCount++;
+    ({ entries, decodedXmlEntries } = await loadDocxXmlEntries(archive));
+  } finally {
+    archive.close();
   }
 
   const docXmlText = decodedXmlEntries.get('word/document.xml')!;

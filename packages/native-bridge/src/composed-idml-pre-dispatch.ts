@@ -16,7 +16,7 @@ import {
 } from '../../idml-core/src/composer/index.ts';
 import {
   inspectIdmlBuffer,
-  loadAndValidateZipArchive,
+  openValidatedZipArchive,
 } from '../../idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
@@ -370,7 +370,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
     });
   }
 
-  const { entries } = await loadAndValidateZipArchive(composedIdmlBuffer, {
+  const archive = openValidatedZipArchive(composedIdmlBuffer, {
     archiveLabel: 'IDML',
     maxCompressedBytes: 25 * 1024 * 1024,
     maxUncompressedBytes: 80 * 1024 * 1024,
@@ -378,11 +378,16 @@ export async function runComposedIdmlPreDispatchGate(input: {
     maxEntries: 1500,
     maxCompressionRatio: 120,
   });
-  const storyEntry = entries.get(targetStory.filePath);
-  if (!storyEntry) {
+  let storyXml: string | undefined;
+  try {
+    storyXml = await archive.readText(targetStory.filePath);
+  } finally {
+    archive.close();
+  }
+  if (storyXml === undefined) {
     throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
   }
-  const idmlParagraphs = extractStoryParagraphsFromXml(storyEntry.buffer.toString('utf8'));
+  const idmlParagraphs = extractStoryParagraphsFromXml(storyXml);
   if (idmlParagraphs.length !== ledgerParagraphBlocks.length) {
     throw new DocxPlacementError(
       'METIN_UYUSMAZLIGI',

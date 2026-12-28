@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { XMLBuilder } from 'fast-xml-parser';
 import {
-  loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
-  ZipSecurityLimits,
+  openValidatedZipArchive,
+  type ValidatedZipEntry,
+  type ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
+import { loadDocxLedgerEntries } from '../docx-archive-loader.ts';
 import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
 import { parseSafeDocxXml } from '../safe-xml-parser.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
@@ -78,13 +79,18 @@ export async function compileDocxFidelity(
     maxCompressionRatio: options.maxCompressionRatio ?? 120,
   };
 
-  // 1. Unpack ZIP and validate security invariants
-  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
-  if (!entries.has('word/document.xml')) {
-    throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
+  // 1. Open validated ZIP handle and extract only XML/rels + referenced media entries
+  const archive = openValidatedZipArchive(docxBuffer, limits);
+  let entries: Map<string, ValidatedZipEntry>;
+  let decodedXmlEntries: Map<string, string>;
+  try {
+    if (!archive.has('word/document.xml')) {
+      throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
+    }
+    ({ entries, decodedXmlEntries } = await loadDocxLedgerEntries(archive));
+  } finally {
+    archive.close();
   }
-
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
 
   // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
   const docXml = decodedXmlEntries.get('word/document.xml')!;
