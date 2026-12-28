@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
+import { assertWriterFenceToken, isProjectWriterAuthorityError, type WriterFenceToken } from './writer-authority.ts';
 import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, UxpRuntimeVersionSchema, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 
 type DiscoveryState = 'active' | 'request-dispatched' | 'accepted-untrusted' | 'refused' | 'revoked' | 'expired' | 'reconciliation-required';
@@ -26,7 +27,7 @@ export class NativeDiscoverySessionStore {
   private queue: Promise<void> = Promise.resolve();
   private queued = 0;
   private readonly rate = new Map<string, { start: number; count: number }>();
-  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void } = {}) {
+  constructor(private readonly journalPath: string, private readonly options: { now?: () => number; enabled?: boolean; fault?: (point: string) => void; fenceToken?: WriterFenceToken } = {}) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
   }
   get enabled(): boolean { return this.options.enabled === true && this.ready && !this.blocked; }
@@ -69,7 +70,8 @@ export class NativeDiscoverySessionStore {
         this.journal = parsed;
         this.ready = true;
         if (JSON.stringify(parsed) !== await this.readOriginalOrEmpty()) await this.persist();
-      } catch {
+      } catch (error) {
+        if (isProjectWriterAuthorityError(error)) throw error;
         this.blocked = true;
         this.ready = true;
       }
@@ -80,7 +82,7 @@ export class NativeDiscoverySessionStore {
       if (!this.enabled) throw new Error('discovery-disabled-or-journal-unavailable');
       await this.reloadJournalForActivation();
       if (this.pruneExpired()) {
-        try { await this.persist(); } catch { this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+        try { await this.persist(); } catch (error) { this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; throw new Error('discovery-journal-write-failed'); }
       }
       if (this.journal.records.some((record) => record.state === 'active' || record.state === 'request-dispatched' || record.state === 'reconciliation-required')) {
         throw new Error('discovery-session-unresolved');
@@ -92,7 +94,7 @@ export class NativeDiscoverySessionStore {
         credentialDigest: hostDiscoveryCredentialDigest(ticket.credential), issuedAt: ticket.issuedAt, expiresAt: ticket.expiresAt,
         expectedHostVersion: ticket.expectedHostVersion, expectedUxpVersion: ticket.expectedUxpVersion, state: 'active' };
       this.journal.records.push(record);
-      try { await this.persist(); } catch { this.journal.records.pop(); this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+      try { await this.persist(); } catch (error) { this.journal.records.pop(); this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; throw new Error('discovery-journal-write-failed'); }
       return ticket;
     }));
   }
@@ -107,7 +109,7 @@ export class NativeDiscoverySessionStore {
       if (record.state !== 'active') return refused(record.state === 'accepted-untrusted' || record.state === 'request-dispatched' || record.state === 'reconciliation-required' ? 'discovery-session-replay-or-uncertain' : 'discovery-session-unavailable');
       if (this.now() >= Date.parse(record.expiresAt)) { record.state = 'expired'; return await this.saveRefusal('discovery-session-expired'); }
       record.state = 'request-dispatched';
-      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return refused('discovery-outcome-uncertain'); }
+      try { await this.persist(); } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; return refused('discovery-outcome-uncertain'); }
       let value: unknown;
       try {
         if (raw.length < 1 || raw.length > MAX_REPORT_BYTES) throw new Error('discovery-report-size-invalid');
@@ -120,9 +122,9 @@ export class NativeDiscoverySessionStore {
       const report = validateHostDiscoveryReport(ticket, value, this.now());
       if (!report) { record.state = 'refused'; return await this.saveRefusal('discovery-report-binding-invalid'); }
       record.state = 'accepted-untrusted';
-      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return refused('discovery-outcome-uncertain'); }
+      try { await this.persist(); } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; return refused('discovery-outcome-uncertain'); }
       return { status: 'accepted-untrusted', sessionId: record.sessionId, classification: 'uxp-transport-discovery-untrusted-v1', nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
-    }); } catch { return refused('discovery-capacity-reached'); }
+    }); } catch (error) { if (isProjectWriterAuthorityError(error)) throw error; return refused('discovery-capacity-reached'); }
   }
   async rejectInput(credential: unknown, uncertain = false, rateKey = 'loopback'): Promise<void> {
     try { await this.lock(async () => {
@@ -132,10 +134,10 @@ export class NativeDiscoverySessionStore {
       if (!record) return;
       if (this.now() >= Date.parse(record.expiresAt)) record.state = 'expired';
       else record.state = 'request-dispatched';
-      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; return; }
+      try { await this.persist(); } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; return; }
       if (record.state !== 'expired') record.state = uncertain ? 'reconciliation-required' : 'refused';
-      try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; }
-    }); } catch { /* bounded queue refusal is safe; persistence failures poison the store above */ }
+      try { await this.persist(); } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; }
+    }); } catch (error) { if (isProjectWriterAuthorityError(error)) throw error; /* bounded queue refusal is safe; persistence failures poison the store above */ }
   }
   async revoke(sessionId: string): Promise<boolean> {
     return this.lock(async () => {
@@ -144,7 +146,7 @@ export class NativeDiscoverySessionStore {
       const record = this.journal.records.find((item) => item.sessionId === sessionId && item.state === 'active');
       if (!record) return false;
       record.state = 'revoked';
-      try { await this.persist(); return true; } catch { record.state = 'reconciliation-required'; this.blocked = true; return false; }
+      try { await this.persist(); return true; } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; return false; }
     });
   }
   async status(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
@@ -154,7 +156,7 @@ export class NativeDiscoverySessionStore {
       if (!record) return null;
       if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
         record.state = 'expired';
-        try { await this.persist(); } catch { record.state = 'reconciliation-required'; this.blocked = true; }
+        try { await this.persist(); } catch (error) { record.state = 'reconciliation-required'; this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; }
       }
       return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
     });
@@ -166,7 +168,7 @@ export class NativeDiscoverySessionStore {
       await this.reloadJournalForActivation();
       const changed = this.pruneExpired();
       if (changed) {
-        try { await this.persist(); } catch { this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+        try { await this.persist(); } catch (error) { this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; throw new Error('discovery-journal-write-failed'); }
       }
       return this.journal.records.map(({ sessionId, state, expiresAt }) => ({ sessionId, state, expiresAt }));
     });
@@ -189,18 +191,28 @@ export class NativeDiscoverySessionStore {
     return before !== JSON.stringify(this.journal.records);
   }
   private async saveRefusal(reason: string): Promise<DiscoveryAccept> {
-    try { await this.persist(); return refused(reason); } catch { this.blocked = true; return refused('discovery-outcome-uncertain'); }
+    try { await this.persist(); return refused(reason); } catch (error) { this.blocked = true; if (isProjectWriterAuthorityError(error)) throw error; return refused('discovery-outcome-uncertain'); }
   }
   private async persist(): Promise<void> {
+    assertWriterFenceToken(this.options.fenceToken);
     const dir = path.dirname(this.journalPath); await mkdir(dir, { recursive: true, mode: 0o700 });
     const directoryMetadata = await lstat(dir);
     if (!directoryMetadata.isDirectory() || directoryMetadata.isSymbolicLink() || (directoryMetadata.mode & 0o077) !== 0 ||
         (typeof process.getuid === 'function' && directoryMetadata.uid !== process.getuid())) throw new Error('journal-directory-permissions-invalid');
     const temp = `${this.journalPath}.${randomUUID()}.tmp`;
-    const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    try { await handle.writeFile(JSON.stringify(this.journal)); await handle.sync(); } finally { await handle.close(); }
-    this.options.fault?.('before-journal-rename');
-    await rename(temp, this.journalPath);
+    assertWriterFenceToken(this.options.fenceToken);
+    const handle = await open(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+    let renamed = false;
+    try {
+      try { await handle.writeFile(JSON.stringify(this.journal)); await handle.sync(); } finally { await handle.close(); }
+      this.options.fault?.('before-journal-rename');
+      assertWriterFenceToken(this.options.fenceToken);
+      await rename(temp, this.journalPath);
+      renamed = true;
+    } catch (error) {
+      if (!renamed) await unlink(temp).catch(() => undefined);
+      throw error;
+    }
     this.options.fault?.('after-journal-rename');
     const directory = await open(dir, constants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
@@ -231,6 +243,7 @@ export class NativeDiscoverySessionStore {
     }
   }
   private async withActivationFileLock<T>(fn: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.options.fenceToken);
     const lockPath = `${this.journalPath}.activation-lock`;
     await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
     const directoryMetadata = await lstat(path.dirname(lockPath));
@@ -238,6 +251,7 @@ export class NativeDiscoverySessionStore {
         (typeof process.getuid === 'function' && directoryMetadata.uid !== process.getuid())) throw new Error('discovery-activation-lock-unavailable');
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const nonce = randomBytes(16).toString('hex');
+      assertWriterFenceToken(this.options.fenceToken);
       let handle: Awaited<ReturnType<typeof open>>;
       try {
         handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
@@ -256,8 +270,13 @@ export class NativeDiscoverySessionStore {
           let current: { pid?: number; nonce?: string };
           try { current = JSON.parse(await read.readFile('utf8')) as { pid?: number; nonce?: string }; } finally { await read.close(); }
           if (current.pid !== process.pid || current.nonce !== nonce) throw new Error('lock-owner-changed');
+          assertWriterFenceToken(this.options.fenceToken);
           await unlink(lockPath);
-        } catch { this.blocked = true; throw new Error('discovery-activation-lock-unavailable'); }
+        } catch (error) {
+          this.blocked = true;
+          if (isProjectWriterAuthorityError(error)) throw error;
+          throw new Error('discovery-activation-lock-unavailable');
+        }
       }
     }
     throw new Error('discovery-activation-lock-unavailable');

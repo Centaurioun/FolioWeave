@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { HOST_DISCOVERY_CLASSIFICATION } from '../packages/native-bridge/src/host-discovery-protocol.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeChannelSessionManager } from '../src/server/native-channel-session.ts';
+import { acquireProjectWriterLease, getLeaseWriterFenceToken } from '../src/server/writer-authority.ts';
 
 async function setup(t: import('node:test').TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-')); t.after(() => rm(dir, { recursive: true, force: true }));
@@ -155,4 +157,51 @@ test('old terminal records are pruned after replay retention while new credentia
   assert.equal((await f.store.accept(done.credential, body(done))).status, 'accepted-untrusted');
   f.advance(120_001); const next = await f.store.activate('21.0.0', '8.0.0');
   assert.equal(await f.store.status(done.sessionId), null); assert.equal((await f.store.status(next.sessionId))?.state, 'active');
+});
+
+test('lease invalidation before activation-lock creation throws PROJECT_WRITER_AUTHORITY_INVALIDATED with no files created', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-fence-lock-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const journalDir = path.join(root, 'native-discovery-v1');
+  const journalPath = path.join(journalDir, 'journal.json');
+  const store = new NativeDiscoverySessionStore(journalPath, { enabled: true, fenceToken });
+  await store.load();
+
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  await unlink(lockPath);
+  await writeFile(lockPath, JSON.stringify({ pid: 999999, hostname: 'replacement', acquiredAt: new Date().toISOString() }), { mode: 0o600 });
+
+  await assert.rejects(store.activate('21.0.0', '8.0.0'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  const entries = await readdir(journalDir).catch(() => []);
+  assert.deepEqual(entries, [], 'no .activation-lock or journal file may be created after lease invalidation');
+});
+
+test('lease invalidation right before journal rename throws PROJECT_WRITER_AUTHORITY_INVALIDATED with no journal published', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-fence-rename-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const journalDir = path.join(root, 'native-discovery-v1');
+  const journalPath = path.join(journalDir, 'journal.json');
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+
+  const store = new NativeDiscoverySessionStore(journalPath, {
+    enabled: true,
+    fenceToken,
+    fault: (point) => {
+      if (point === 'before-journal-rename') {
+        unlinkSync(lockPath);
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999, hostname: 'replacement', acquiredAt: new Date().toISOString() }), { mode: 0o600 });
+      }
+    },
+  });
+  await store.load();
+
+  await assert.rejects(store.activate('21.0.0', '8.0.0'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  const entries = await readdir(journalDir);
+  assert.equal(entries.includes('journal.json'), false, 'journal must not be published when lease is invalidated before rename');
+  assert.equal(entries.some((name) => name.endsWith('.tmp')), false, 'aborted temp file must be cleaned up');
+  assert.equal(entries.includes('journal.json.activation-lock'), true, 'activation lock must not be unlinked after lease invalidation');
 });

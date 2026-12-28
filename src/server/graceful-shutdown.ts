@@ -13,6 +13,7 @@ export async function closeServerAndDrainWriter(
   listener: ShutdownListener,
   spa: { close: () => Promise<void> },
   lease: ProjectWriterLease,
+  options?: { beforeLeaseRelease?: () => void | Promise<void> },
 ): Promise<{ spaError?: unknown }> {
   await new Promise<void>((resolve, reject) => {
     listener.close((error) => {
@@ -30,6 +31,12 @@ export async function closeServerAndDrainWriter(
     await spa.close();
   } catch (error) {
     spaError = error;
+  }
+
+  try {
+    await options?.beforeLeaseRelease?.();
+  } catch {
+    // Best-effort pre-release cleanup must not prevent writer lease drain/release.
   }
 
   // No timeout here: a timeout followed by process termination would strand

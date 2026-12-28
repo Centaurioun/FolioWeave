@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { NativeDerivativeMaterializer, type ArtifactAccess, type JobAccess, type MaterializationRecord, type NativeDerivativeMaterializerOptions } from '../src/server/native-derivative-materializer.ts';
+import { acquireProjectWriterLease, getLeaseWriterFenceToken } from '../src/server/writer-authority.ts';
 
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');
 function fixture(bytes: Buffer, overrides: Record<string, unknown> = {}) {
@@ -104,4 +105,54 @@ test('does not remove a replacement occupying the temporary path after an inject
     assert.deepEqual(await readFile(path.join(root, entries.find(name => name.endsWith('.tmp'))!)), replacement);
     assert.equal(f.records.length, 0);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('aborts before link publication when writer lease is invalidated after temp sync', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-mat-fence-link-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => { lease.releaseSync(); await rm(root, { recursive: true, force: true }); });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const workspace = path.join(root, 'native-materializations');
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}.folioweave-active.lock`);
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const f = fixture(bytes);
+  const materializer = new NativeDerivativeMaterializer(
+    workspace,
+    f.artifacts,
+    f.jobs,
+    { recordMaterialization: async (record) => { f.records.push(record); } },
+    {
+      fenceToken,
+      fault: async (point) => {
+        if (point === 'after-temp-sync') {
+          await unlink(lockPath);
+          await writeFile(lockPath, JSON.stringify({ pid: 999999, hostname: 'replacement', acquiredAt: new Date().toISOString() }), { mode: 0o600 });
+        }
+      },
+    },
+  );
+  await assert.rejects(materializer.materialize('art_22222222-2222-4222-8222-222222222222'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  assert.deepEqual(await readdir(workspace), [], 'no .idml or .tmp file may remain after fenced pre-link abort');
+  assert.equal(f.records.length, 0);
+});
+
+test('aborts before mkdir when writer lease is already released', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-mat-fence-mkdir-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  await lease.release();
+
+  const workspace = path.join(root, 'native-materializations');
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const f = fixture(bytes);
+  const materializer = new NativeDerivativeMaterializer(
+    workspace,
+    f.artifacts,
+    f.jobs,
+    { recordMaterialization: async (record) => { f.records.push(record); } },
+    { fenceToken },
+  );
+  await assert.rejects(materializer.materialize('art_22222222-2222-4222-8222-222222222222'), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  assert.deepEqual(await readdir(workspace).catch(() => []), []);
 });

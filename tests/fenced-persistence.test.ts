@@ -14,6 +14,7 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { closeServerAndDrainWriter } from '../src/server/graceful-shutdown.ts';
+import { cleanupOwnedLocalApiTokenFileSync, generateLocalApiToken, publishLocalApiTokenFile } from '../src/server/local-api-token.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { captureRawBodyText } from '../src/server/strict-json-preflight.ts';
@@ -557,4 +558,156 @@ test('openExecutionAuthority rolls back SQLite transaction before COMMIT when .f
   } finally {
     db.close();
   }
+});
+
+test('discovery GET expiry routes execute inside writer operation, fail 503 when lease is invalidated, and drain before lease release', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-discovery-get-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const secret = 'stage-zero-discovery-fenced-get-secret-123456';
+  let now = Date.now();
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    pairingSecret: secret,
+    nativeDiscoveryEnabled: true,
+    now: () => now,
+  });
+
+  const { createServer } = await import('node:http');
+  const listener = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const token = String(app.locals.localApiToken);
+  t.after(() => new Promise<void>((resolve) => listener.close(() => resolve())));
+
+  const pair = await fetch(`${base}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: { Origin: base, 'Content-Type': 'application/json', 'X-FolioWeave-Local-Token': token },
+    body: JSON.stringify({ pairingSecret: secret }),
+  });
+  assert.equal(pair.status, 200);
+  const cookie = pair.headers.get('set-cookie')!.split(';')[0]!;
+
+  const { request: httpRequest } = await import('node:http');
+  const send = (reqPath: string, method: string, body?: string) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: address.port,
+        path: reqPath,
+        method,
+        headers: {
+          Host: '127.0.0.1:3000',
+          Origin: 'http://127.0.0.1:3000',
+          'Sec-Fetch-Site': 'same-origin',
+          Cookie: cookie,
+          'X-FolioWeave-Local-Token': token,
+          ...(body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
+        },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+  const activated = await send(
+    '/api/native-discovery/activation',
+    'POST',
+    JSON.stringify({ expectedHostVersion: '21.0.0', expectedUxpVersion: '8.0.0', confirmZeroDocumentDiscovery: true }),
+  );
+  assert.equal(activated.status, 201, activated.body);
+  const { ticket } = JSON.parse(activated.body) as { ticket: { sessionId: string } };
+
+  // Advance clock past expiry so GET status / GET list must persist expiry state.
+  now += 61_000;
+  await replaceLockFile(root);
+
+  const statusRes = await send(`/api/native-discovery/sessions/${ticket.sessionId}`, 'GET');
+  assert.equal(statusRes.status, 503, statusRes.body);
+  assert.match(statusRes.body, /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+
+  const listRes = await send('/api/native-discovery/sessions', 'GET');
+  assert.equal(listRes.status, 503, listRes.body);
+  assert.match(listRes.body, /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+
+  // Verify the on-disk journal still has the original active record (expiry write was fenced).
+  const journal = JSON.parse(await readFile(path.join(root, 'native-discovery-v1', 'journal.json'), 'utf8')) as {
+    records: Array<{ sessionId: string; state: string }>;
+  };
+  assert.equal(journal.records.find((r) => r.sessionId === ticket.sessionId)?.state, 'active');
+});
+
+test('local-api-token is published via fenced atomic replace, cleaned up before lease release, and never unlinks a successor token', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-token-file-')));
+  const lease1 = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease1.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const tokenFilePath = path.join(root, 'local-api-token');
+  const token1 = generateLocalApiToken();
+  const identity1 = await publishLocalApiTokenFile(tokenFilePath, token1, getLeaseWriterFenceToken(lease1));
+  assert.ok(identity1, 'published token file must record (dev, ino) identity');
+  assert.equal((await readFile(tokenFilePath, 'utf8')).trim(), token1);
+
+  // Verify closeServerAndDrainWriter executes beforeLeaseRelease while the lease is STILL held.
+  let lockHeldDuringCleanup = false;
+  let tokenRemovedBeforeRelease = false;
+  const fakeListener = {
+    listening: true,
+    close(cb: (error?: Error) => void) {
+      this.listening = false;
+      cb();
+    },
+  };
+  await closeServerAndDrainWriter(
+    fakeListener,
+    { close: async () => undefined },
+    lease1,
+    {
+      beforeLeaseRelease: async () => {
+        lockHeldDuringCleanup = await access(lockPathFor(root)).then(() => true, () => false);
+        tokenRemovedBeforeRelease = cleanupOwnedLocalApiTokenFileSync(tokenFilePath, identity1);
+      },
+    },
+  );
+  assert.equal(lockHeldDuringCleanup, true, 'writer lease lock must still be held during beforeLeaseRelease');
+  assert.equal(tokenRemovedBeforeRelease, true, 'owner cleanup must unlink its own token inode');
+  assert.equal(await access(tokenFilePath).then(() => true, () => false), false);
+
+  // Stale fence token from lease1 must refuse to publish a new token file.
+  await assert.rejects(
+    publishLocalApiTokenFile(tokenFilePath, generateLocalApiToken(), getLeaseWriterFenceToken(lease1)),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+
+  // A successor acquires a new lease and publishes its own token file (different inode).
+  const lease2 = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(() => lease2.releaseSync());
+  const token2 = generateLocalApiToken();
+  const identity2 = await publishLocalApiTokenFile(tokenFilePath, token2, getLeaseWriterFenceToken(lease2));
+  assert.ok(identity2);
+
+  // A late cleanup from the exiting process (with identity1) must NOT unlink the successor's token.
+  assert.equal(cleanupOwnedLocalApiTokenFileSync(tokenFilePath, identity1), false);
+  assert.equal((await readFile(tokenFilePath, 'utf8')).trim(), token2);
+
+  // Cleanup with the successor's own identity removes it cleanly.
+  assert.equal(cleanupOwnedLocalApiTokenFileSync(tokenFilePath, identity2), true);
+  assert.equal(await access(tokenFilePath).then(() => true, () => false), false);
 });

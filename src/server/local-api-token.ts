@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import { lstatSync, unlinkSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import type { WriterFenceToken } from './writer-authority.ts';
 
 export const LOCAL_API_TOKEN_HEADER = 'X-FolioWeave-Local-Token';
 export const LOCAL_API_TOKEN_HEADER_LOWER = 'x-folioweave-local-token';
@@ -57,4 +62,47 @@ export function buildLocalApiTokenCookieHeader(token: string): string {
     throw new Error('INVALID_LOCAL_API_TOKEN');
   }
   return `${LOCAL_API_TOKEN_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/api`;
+}
+
+export interface LocalApiTokenFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/** Publishes local-api-token via fencedAtomicReplaceFile and returns its (dev, ino) stat identity. */
+export async function publishLocalApiTokenFile(
+  tokenFilePath: string,
+  token: string,
+  fenceToken?: WriterFenceToken,
+): Promise<LocalApiTokenFileIdentity | undefined> {
+  const tempPath = path.join(path.dirname(tokenFilePath), `.${path.basename(tokenFilePath)}.${crypto.randomUUID()}.tmp`);
+  await fencedAtomicReplaceFile({
+    targetPath: tokenFilePath,
+    tempPath,
+    content: `${token}\n`,
+    fenceToken,
+    mode: 0o600,
+    ignoreUnsupportedDirSync: true,
+  });
+  const stat = await lstat(tokenFilePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+  return { dev: stat.dev, ino: stat.ino };
+}
+
+/** Removes local-api-token only if its current (dev, ino) matches the recorded identity. */
+export function cleanupOwnedLocalApiTokenFileSync(
+  tokenFilePath: string,
+  identity: LocalApiTokenFileIdentity | undefined,
+): boolean {
+  if (!identity) return false;
+  try {
+    const current = lstatSync(tokenFilePath);
+    if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+      return false;
+    }
+    unlinkSync(tokenFilePath);
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -4,6 +4,7 @@ import { link, mkdir, open, lstat, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { NativeArtifactMetadata, NativeJobRecord } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export interface ArtifactAccess {
   get(artifactId: string): Promise<NativeArtifactMetadata | null>;
@@ -20,6 +21,7 @@ export interface MaterializedDerivative extends MaterializationRecord { absolute
 export interface NativeDerivativeMaterializerOptions {
   /** Deterministic fault points used by focused filesystem-safety tests. */
   fault?: (point: 'before-temp-write' | 'after-temp-write' | 'before-temp-chmod' | 'after-temp-chmod' | 'before-temp-sync' | 'after-temp-sync', tempPath: string) => void | Promise<void>;
+  fenceToken?: WriterFenceToken;
 }
 
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -46,6 +48,7 @@ export class NativeDerivativeMaterializer {
     if (bytes.length !== derivative.sizeBytes || HASH(bytes) !== derivative.sha256) throw new Error('Derivative bytes do not match artifact metadata');
     await inspectIdmlBuffer(bytes, { fileId: artifactId, fileName: 'derivative.idml' });
 
+    assertWriterFenceToken(this.options.fenceToken);
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const rootStat = await lstat(this.workspace);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0 || rootStat.uid !== process.getuid?.()) throw new Error('Materialization workspace must be a private, owned non-symlink directory');
@@ -53,6 +56,7 @@ export class NativeDerivativeMaterializer {
     const name = `${randomUUID()}.idml`;
     const finalPath = path.join(root, name);
     const tempPath = path.join(root, `.${randomUUID()}.tmp`);
+    assertWriterFenceToken(this.options.fenceToken);
     const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
     let tempIdentity;
     try {
@@ -73,6 +77,7 @@ export class NativeDerivativeMaterializer {
       throw error;
     }
     try {
+      assertWriterFenceToken(this.options.fenceToken);
       await link(tempPath, finalPath); // same-filesystem atomic no-replace publication
       await unlink(tempPath);
       const directory = await open(root, constants.O_RDONLY);
