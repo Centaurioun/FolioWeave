@@ -56,8 +56,8 @@ export {
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
   zipArchiveReaderHooks,
-  type ValidatedZipEntry,
-  type ZipSecurityLimits,
+  type ParsedCentralDirectoryEntry, type ValidatedZipArchive, type ValidatedZipEntry,
+  type ZipReadOptions, type ZipSecurityLimits,
 } from './zip-reader.ts';
 export {
   assertXmlSafeNoEntities,

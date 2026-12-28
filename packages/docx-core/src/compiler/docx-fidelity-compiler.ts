@@ -79,7 +79,7 @@ export async function compileDocxFidelity(
   };
 
   // 1. Unpack ZIP and validate security invariants
-  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
+  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits, { copyStoreEntries: false });
   if (!entries.has('word/document.xml')) {
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }

@@ -592,7 +592,7 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
     maxSingleEntryUncompressedBytes: options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
     maxEntries: options.maxEntries ?? 1000, maxCompressionRatio: options.maxCompressionRatio ?? 120,
   };
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
+  const { entries } = await loadAndValidateZipArchive(buffer, limits, { copyStoreEntries: false });
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
   scanArchiveXmlEntries(entries);
   return buildDocxContentLedgerFromEntries(
