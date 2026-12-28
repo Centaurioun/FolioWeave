@@ -742,10 +742,14 @@ function extractCdataText(cdataValue: unknown): string {
  * unsupported rich constructs (matching composer guards), and extracts `<Content>`
  * and `<Br/>` text in exact document order with XML entity decoding.
  */
-export function analyzeStoryXml(sourceXml: string, entryPath = 'Story.xml'): OrderedStoryAnalysis | null {
-  assertXmlSafeNoEntities(sourceXml, entryPath);
-
-  const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
+export function analyzeStoryXml(
+  sourceXml: string,
+  entryPath = 'Story.xml',
+  options?: { prevalidated?: boolean },
+): OrderedStoryAnalysis | null {
+  const ast = options?.prevalidated
+    ? storyXmlParser.parsePrevalidated<OrderedXmlNode[]>(sourceXml)
+    : storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
   const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
   for (const node of ast) {
     if (isTriviaNode(node)) continue;

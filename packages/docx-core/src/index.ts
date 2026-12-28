@@ -722,7 +722,7 @@ export async function parseDocxBuffer(
   const docXmlText = decodedXmlEntries.get('word/document.xml')!;
 
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
-  const relEntries = parseRelationships(entries, 'word/document.xml');
+  const relEntries = parseRelationships(entries, 'word/document.xml', decodedXmlEntries);
 
   interface ExtractedNoteData {
     text: string;
@@ -738,7 +738,7 @@ export async function parseDocxBuffer(
     kind: 'footnote' | 'endnote'
   ): Map<string, ExtractedNoteData> => {
     const map = new Map<string, ExtractedNoteData>();
-    for (const rawNote of extractRawNotes(entries, partPath, kind)) {
+    for (const rawNote of extractRawNotes(entries, partPath, kind, decodedXmlEntries)) {
       const paraTexts: string[] = [];
       const noteRevisions: DocxTrackedRevision[] = [];
       const noteUnsupported = new Set<string>();
@@ -781,7 +781,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap('word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap('word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml', { prevalidated: true });
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
     if (matchesTag(getTagName(rootNode), 'document')) {

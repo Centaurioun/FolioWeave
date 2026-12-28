@@ -13,10 +13,13 @@ import {
   decodeAndValidateXmlBuffer,
   detectAndDecodeXmlBuffer,
   inspectIdmlArchiveSession,
+  inspectIdmlBuffer,
+  isXmlOrRelsPath,
   parseSafeXml,
   validateXmlSecurity,
 } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
+import { xmlSecurityGateHooks } from '../packages/idml-core/src/xml-security-gate.ts';
+import { analyzeStoryXml, composeIdmlStories } from '../packages/idml-core/src/composer/index.ts';
 import {
   buildDocxContentLedger,
   compileDocxFidelity,
@@ -24,9 +27,11 @@ import {
   parseSafeDocxXml,
   walkParagraphChildren,
 } from '../packages/docx-core/src/index.ts';
+import { SAFE_DOCX_XML_ENTITY_LIMITS } from '../packages/docx-core/src/safe-xml-parser.ts';
 import {
   collectAcceptedText,
   collectAllText,
+  extractRawNotes,
   IMAGE_RELATIONSHIP_TYPE,
   parseRelationships,
   type OrderedXmlNode,
@@ -491,3 +496,214 @@ test('validateIssueCompositionOutput decodes predefined XML entities in composed
   assert.equal(qcReport.status, 'passed');
   assert.deepEqual(qcReport.verifiedStories, ['u310']);
 });
+
+test('XML 1.0 charCodeAt character validation accepts valid BMP/Turkish/surrogate pairs and rejects illegal controls, noncharacters, and lone surrogates', () => {
+  const validXml =
+    '<root>ASCII\t\n\r Turkish: ŞĞÜÖÇİı Boundaries: \uD7FF\uE000\uFFFD Supplementary: \u{10000}\u{1F600}\u{1D49C}\u{10FFFF}</root>';
+  assert.doesNotThrow(() => validateXmlSecurity(validXml, 'valid-chars.xml'));
+  assert.equal(decodeAndValidateXmlBuffer(Buffer.from(validXml, 'utf8'), 'valid-chars.xml'), validXml);
+
+  // Reject all illegal C0 control characters (0x01..0x08, 0x0B, 0x0C, 0x0E..0x1F)
+  const illegalC0Codes = [
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x0b, 0x0c,
+    0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+  ];
+  for (const code of illegalC0Codes) {
+    const payload = `<root>${String.fromCharCode(code)}</root>`;
+    assert.throws(
+      () => validateXmlSecurity(payload, `c0-${code}.xml`),
+      /GUVENLIK_IHLALI_XML_CHARACTER/,
+      `C0 code 0x${code.toString(16)} must be rejected`,
+    );
+  }
+
+  // Reject U+FFFE and U+FFFF
+  for (const code of [0xfffe, 0xffff]) {
+    assert.throws(
+      () => validateXmlSecurity(`<root>${String.fromCharCode(code)}</root>`, `nonchar-${code}.xml`),
+      /GUVENLIK_IHLALI_XML_CHARACTER/,
+    );
+  }
+
+  // Reject lone high surrogates (mid-string, followed by non-low, and at EOF) and lone low surrogates
+  assert.throws(
+    () => validateXmlSecurity(`<root>\uD800x</root>`, 'lone-high-mid.xml'),
+    /GUVENLIK_IHLALI_XML_CHARACTER/,
+  );
+  assert.throws(
+    () => validateXmlSecurity(`<root>\uDBFF`, 'lone-high-eof.xml'),
+    /GUVENLIK_IHLALI_XML_CHARACTER/,
+  );
+  assert.throws(
+    () => validateXmlSecurity(`<root>\uDC00</root>`, 'lone-low.xml'),
+    /GUVENLIK_IHLALI_XML_CHARACTER/,
+  );
+
+  // NUL byte precedence remains GUVENLIK_IHLALI_XML_ENCODING even when illegal XML 1.0 chars also exist
+  assert.throws(
+    () => validateXmlSecurity('<root>\x01\0\uD800</root>', 'nul-precedence.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+  assert.throws(
+    () => decodeAndValidateXmlBuffer(Buffer.from('<root>\x01\0</root>', 'utf8'), 'nul-buf-precedence.xml'),
+    /GUVENLIK_IHLALI_XML_ENCODING/,
+  );
+});
+
+test('Direct callers of analyzeStoryXml, parseRelationships, extractRawNotes, and parseSafeDocxXml enforce full XML security without prevalidated maps', () => {
+  const xxeStory =
+    '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Story Self="u1"><ParagraphStyleRange><CharacterStyleRange><Content>&xxe;</Content></CharacterStyleRange></ParagraphStyleRange></Story>';
+  assert.throws(() => analyzeStoryXml(xxeStory, 'Stories/Story_u1.xml'), /GUVENLIK_IHLALI_XXE/);
+  assert.throws(() => analyzeStoryXml('<Story Self="u1">\x07</Story>', 'Stories/Story_u1.xml'), /GUVENLIK_IHLALI_XML_CHARACTER/);
+  assert.throws(() => analyzeStoryXml(buildDeepXml(DEFAULT_MAX_XML_DEPTH + 2), 'Stories/Story_deep.xml'), /GUVENLIK_IHLALI_XML_DEPTH/);
+
+  const xxeRels = Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE r [<!ENTITY e "x">]><Relationships><Relationship Id="rId1" Target="media/a.png"/></Relationships>',
+    'utf8',
+  );
+  const relEntries = new Map([['word/_rels/document.xml.rels', { buffer: xxeRels }]]);
+  assert.throws(() => parseRelationships(relEntries, 'word/document.xml'), /GUVENLIK_IHLALI_XXE/);
+
+  const xxeNotes = Buffer.from(
+    '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE n [<!ENTITY e "x">]><w:footnotes><w:footnote w:id="1"><w:p><w:r><w:t>&e;</w:t></w:r></w:p></w:footnote></w:footnotes>',
+    'utf8',
+  );
+  const noteEntries = new Map([['word/footnotes.xml', { buffer: xxeNotes }]]);
+  assert.throws(() => extractRawNotes(noteEntries, 'word/footnotes.xml', 'footnote'), /GUVENLIK_IHLALI_XXE/);
+
+  // parseSafeDocxXml fails closed on raw buffers and stricter maxDepth even if prevalidated: true is passed
+  assert.throws(
+    () => parseSafeDocxXml(xxeNotes, 'word/footnotes.xml', { prevalidated: true }),
+    /GUVENLIK_IHLALI_XXE/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml(buildDeepXml(12), 'word/document.xml', { prevalidated: true, maxDepth: 8 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml('<root/>', 'word/document.xml', { prevalidated: true, maxDepth: 0 }),
+    /GUVENLIK_IHLALI_XML_DEPTH_LIMIT_CONFIG/,
+  );
+});
+
+test('Cached parseSafeDocxXml instances allocate zero XMLParser instances per part and reset bounded entity counters on every parse', () => {
+  let parserAllocations = 0;
+  xmlSecurityGateHooks.observer = {
+    onParserCreate: () => {
+      parserAllocations += 1;
+    },
+  };
+  try {
+    // Repeat parses with 6,000 entities each (total 12,000 > 10,000 default limit across 2 calls)
+    const underLimitXml = `<w:t>${'&amp;'.repeat(6_000)}</w:t>`;
+    const first = parseSafeDocxXml<OrderedXmlNode[]>(underLimitXml, 'word/document.xml');
+    const second = parseSafeDocxXml<OrderedXmlNode[]>(underLimitXml, 'word/document.xml', { prevalidated: true });
+    const unordered = parseSafeDocxXml<{ 'w:t': string }>('<w:t>ŞĞÜÖÇİ &amp; &lt;ok&gt;</w:t>', 'word/document.xml', {
+      preserveOrder: false,
+    });
+    assert.ok(Array.isArray(first));
+    assert.ok(Array.isArray(second));
+    assert.equal(unordered['w:t'], 'ŞĞÜÖÇİ & <ok>');
+    assert.equal(parserAllocations, 0, 'Default parseSafeDocxXml calls must reuse cached module-scoped parsers');
+
+    // Payload exceeding default maxTotalExpansions (10,000) must still be rejected
+    const overExpansionsXml = `<w:t>${'&amp;'.repeat(SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions + 1)}</w:t>`;
+    assert.throws(
+      () => parseSafeDocxXml(overExpansionsXml, 'word/document.xml', { prevalidated: true }),
+      /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+    );
+
+    // Subsequent valid parse after an error must still succeed (counter reset before parse)
+    const afterError = parseSafeDocxXml<OrderedXmlNode[]>('<w:t>&amp;</w:t>', 'word/document.xml', {
+      prevalidated: true,
+    });
+    assert.ok(Array.isArray(afterError));
+    assert.equal(parserAllocations, 0);
+
+    // Custom maxExpandedLength limit is enforced
+    assert.throws(
+      () => parseSafeDocxXml('<w:t>&amp;&amp;&amp;</w:t>', 'word/document.xml', { maxExpandedLength: 2 }),
+      /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
+    );
+  } finally {
+    xmlSecurityGateHooks.observer = null;
+  }
+});
+
+test('Single-pass invariant: inspectIdmlBuffer, parseDocxBuffer, buildDocxContentLedger, and compileDocxFidelity decode and validate each XML/.rels entry exactly once', async () => {
+  const idmlBuffer = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const idmlZip = await JSZip.loadAsync(idmlBuffer);
+  const expectedIdmlXmlEntries = Object.keys(idmlZip.files).filter(
+    (name) => !idmlZip.files[name]!.dir && isXmlOrRelsPath(name),
+  );
+
+  const docxBuffer = await buildSyntheticDocxBuffer('fidelity-ledger');
+  const docxWithExtras = await cloneZipWithExtraEntry(
+    docxBuffer,
+    'word/header1.xml',
+    '<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Üstbilgi ŞĞÜÖÇİ</w:t></w:r></w:p></w:hdr>',
+  );
+  const docxZip = await JSZip.loadAsync(docxWithExtras);
+  const expectedDocxXmlEntries = Object.keys(docxZip.files).filter(
+    (name) => !docxZip.files[name]!.dir && isXmlOrRelsPath(name),
+  );
+
+  const measureSinglePass = async (fn: () => Promise<unknown>, expectedEntries: string[], label: string) => {
+    const decodes = new Map<string, number>();
+    const charScans = new Map<string, number>();
+    const structureScans = new Map<string, number>();
+    let parserCreations = 0;
+
+    xmlSecurityGateHooks.observer = {
+      onBufferDecode: (p) => decodes.set(p, (decodes.get(p) ?? 0) + 1),
+      onCharScan: (p) => charScans.set(p, (charScans.get(p) ?? 0) + 1),
+      onStructureScan: (p) => structureScans.set(p, (structureScans.get(p) ?? 0) + 1),
+      onParserCreate: () => {
+        parserCreations += 1;
+      },
+    };
+    try {
+      await fn();
+    } finally {
+      xmlSecurityGateHooks.observer = null;
+    }
+
+    assert.equal(parserCreations, 0, `${label}: expected 0 XMLParser allocations`);
+    assert.equal(decodes.size, expectedEntries.length, `${label}: decode entry count mismatch`);
+
+    const archiveCharScans = [...charScans.keys()].filter((p) => !p.includes('#'));
+    const archiveStructureScans = [...structureScans.keys()].filter((p) => !p.includes('#'));
+    assert.equal(archiveCharScans.length, expectedEntries.length, `${label}: archive charScan entry count mismatch`);
+    assert.equal(archiveStructureScans.length, expectedEntries.length, `${label}: archive structureScan entry count mismatch`);
+
+    for (const entryPath of expectedEntries) {
+      assert.equal(decodes.get(entryPath), 1, `${label}: ${entryPath} decoded ${decodes.get(entryPath)} times`);
+      assert.equal(charScans.get(entryPath), 1, `${label}: ${entryPath} char-scanned ${charScans.get(entryPath)} times`);
+      assert.equal(structureScans.get(entryPath), 1, `${label}: ${entryPath} structure-scanned ${structureScans.get(entryPath)} times`);
+    }
+  };
+
+  await measureSinglePass(
+    () => inspectIdmlBuffer(idmlBuffer, { fileId: 'sp-idml', fileName: 'sp.idml' }),
+    expectedIdmlXmlEntries,
+    'inspectIdmlBuffer',
+  );
+  await measureSinglePass(
+    () => parseDocxBuffer(docxWithExtras, { articleId: 'sp-art', sourceFileId: 'sp-docx', fileName: 'sp.docx' }),
+    expectedDocxXmlEntries,
+    'parseDocxBuffer',
+  );
+  await measureSinglePass(
+    () => buildDocxContentLedger(docxWithExtras, { articleId: 'sp-art', sourceFileId: 'sp-docx', fileName: 'sp.docx' }),
+    expectedDocxXmlEntries,
+    'buildDocxContentLedger',
+  );
+  await measureSinglePass(
+    () => compileDocxFidelity(docxWithExtras, { articleId: 'sp-art', sourceFileId: 'sp-docx', fileName: 'sp.docx' }),
+    expectedDocxXmlEntries,
+    'compileDocxFidelity',
+  );
+});
+

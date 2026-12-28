@@ -70,7 +70,23 @@ export interface SafeXmlParser {
     entryPath: string,
     overrides?: XmlSecurityValidationOptions,
   ): T;
+  parsePrevalidated<T = unknown>(xmlText: string): T;
 }
+
+export interface XmlSecurityGateObserver {
+  onBufferDecode?: (entryPath: string) => void;
+  onCharScan?: (entryPath: string) => void;
+  onStructureScan?: (entryPath: string) => void;
+  onParserCreate?: () => void;
+}
+
+/**
+ * Optional read-only instrumentation hook for deterministic single-pass and
+ * parser-reuse regression tests. Remains `null` in production.
+ */
+export const xmlSecurityGateHooks: { observer: XmlSecurityGateObserver | null } = {
+  observer: null,
+};
 
 const FORBIDDEN_DTD_KEYWORDS = new Set(['DOCTYPE', 'ENTITY', 'ELEMENT', 'ATTLIST']);
 
@@ -173,17 +189,29 @@ function validateDeclaredXmlEncoding(
 }
 
 function validateXml10Characters(text: string, entryPath: string): void {
-  for (const character of text) {
-    const codePoint = character.codePointAt(0)!;
-    const allowed = codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d ||
-      (codePoint >= 0x20 && codePoint <= 0xd7ff) ||
-      (codePoint >= 0xe000 && codePoint <= 0xfffd) ||
-      (codePoint >= 0x10000 && codePoint <= 0x10ffff);
-    if (!allowed) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${codePoint.toString(16).toUpperCase()}).`,
-      );
+  xmlSecurityGateHooks.observer?.onCharScan?.(entryPath);
+  const len = text.length;
+  for (let i = 0; i < len; i += 1) {
+    const unit = text.charCodeAt(i);
+    // Fast path: common BMP XML 1.0 characters (0x20..0xD7FF)
+    if (unit >= 0x20 && unit <= 0xd7ff) continue;
+    // Allowed C0 whitespace: TAB, LF, CR
+    if (unit === 0x09 || unit === 0x0a || unit === 0x0d) continue;
+    // High BMP excluding noncharacters U+FFFE and U+FFFF
+    if (unit >= 0xe000 && unit <= 0xfffd) continue;
+    // Valid UTF-16 surrogate pair (U+10000..U+10FFFF are all valid XML 1.0 chars)
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (i + 1 < len) {
+        const low = text.charCodeAt(i + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
     }
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${unit.toString(16).toUpperCase()}).`,
+    );
   }
 }
 
@@ -196,6 +224,7 @@ export function detectAndDecodeXmlBuffer(
   input: Buffer | Uint8Array,
   entryPath: string,
 ): DecodedXmlBuffer {
+  xmlSecurityGateHooks.observer?.onBufferDecode?.(entryPath);
   const buf = toBuffer(input);
   const len = buf.byteLength;
 
@@ -303,41 +332,12 @@ export function detectAndDecodeXmlBuffer(
   return { text, encoding };
 }
 
-/**
- * Single-pass streaming XML pre-validator:
- * - Rejects NUL bytes (prevents UTF-16-as-UTF-8 evasion on string callers).
- * - Rejects unsupported XML prolog encodings.
- * - Ignores comments (`<!-- ... -->`), CDATA sections (`<![CDATA[ ... ]]>`),
- *   and processing instructions (`<? ... ?>`).
- * - Rejects `DOCTYPE`, `ENTITY`, `ELEMENT`, and `ATTLIST` declarations.
- * - Enforces maximum element nesting depth (default 128) before AST allocation.
- */
-export function validateXmlSecurity(
+function validateXmlStructureAndDepth(
   xmlText: string,
   entryPath: string,
   options: XmlSecurityValidationOptions = {},
 ): void {
-  if (xmlText.includes('\0')) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
-    );
-  }
-  validateXml10Characters(xmlText, entryPath);
-
-  const prologMatch = XML_PROLOG_ENCODING_RE.exec(xmlText);
-  if (prologMatch) {
-    const declared = prologMatch[1]!.trim().toLowerCase();
-    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
-    if (
-      (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) && !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) ||
-      (asciiDeclaration && /[^\x00-\x7f]/.test(xmlText))
-    ) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${prologMatch[1]}").`,
-      );
-    }
-  }
-
+  xmlSecurityGateHooks.observer?.onStructureScan?.(entryPath);
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
   const len = xmlText.length;
   let depth = 0;
@@ -464,8 +464,47 @@ export function validateXmlSecurity(
 }
 
 /**
+ * Single-pass streaming XML pre-validator:
+ * - Rejects NUL bytes (prevents UTF-16-as-UTF-8 evasion on string callers).
+ * - Rejects unsupported XML prolog encodings.
+ * - Ignores comments (`<!-- ... -->`), CDATA sections (`<![CDATA[ ... ]]>`),
+ *   and processing instructions (`<? ... ?>`).
+ * - Rejects `DOCTYPE`, `ENTITY`, `ELEMENT`, and `ATTLIST` declarations.
+ * - Enforces maximum element nesting depth (default 128) before AST allocation.
+ */
+export function validateXmlSecurity(
+  xmlText: string,
+  entryPath: string,
+  options: XmlSecurityValidationOptions = {},
+): void {
+  if (xmlText.includes('\0')) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
+    );
+  }
+  validateXml10Characters(xmlText, entryPath);
+
+  const prologMatch = XML_PROLOG_ENCODING_RE.exec(xmlText);
+  if (prologMatch) {
+    const declared = prologMatch[1]!.trim().toLowerCase();
+    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
+    if (
+      (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) && !ALLOWED_UTF16_DECLARED_ENCODINGS.has(declared)) ||
+      (asciiDeclaration && /[^\x00-\x7f]/.test(xmlText))
+    ) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${prologMatch[1]}").`,
+      );
+    }
+  }
+
+  validateXmlStructureAndDepth(xmlText, entryPath, options);
+}
+
+/**
  * Decodes a raw XML buffer (UTF-8 / UTF-16LE / UTF-16BE) and runs the
- * single-pass security pre-validator.
+ * single-pass security pre-validator without duplicating NUL, XML 1.0 character,
+ * or prolog encoding checks.
  */
 export function decodeAndValidateXmlBuffer(
   input: Buffer | Uint8Array,
@@ -473,7 +512,7 @@ export function decodeAndValidateXmlBuffer(
   options: XmlSecurityValidationOptions = {},
 ): string {
   const { text } = detectAndDecodeXmlBuffer(input, entryPath);
-  validateXmlSecurity(text, entryPath, options);
+  validateXmlStructureAndDepth(text, entryPath, options);
   return text;
 }
 
@@ -551,6 +590,7 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
         }),
   };
 
+  xmlSecurityGateHooks.observer?.onParserCreate?.();
   const parser = new XMLParser(parserOptions);
 
   return {
@@ -568,6 +608,13 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
           ? (validateXmlSecurity(input, entryPath, { maxDepth: effectiveMaxDepth }), input)
           : decodeAndValidateXmlBuffer(input, entryPath, { maxDepth: effectiveMaxDepth });
 
+      if (entityDecoding && typeof entityDecoding.entityDecoder.reset === 'function') {
+        entityDecoding.entityDecoder.reset();
+      }
+
+      return parser.parse(xmlText) as T;
+    },
+    parsePrevalidated<T = unknown>(xmlText: string): T {
       if (entityDecoding && typeof entityDecoding.entityDecoder.reset === 'function') {
         entityDecoding.entityDecoder.reset();
       }

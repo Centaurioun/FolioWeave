@@ -125,7 +125,11 @@ export function collectAcceptedText(
   return text;
 }
 
-export function parseRelationships(entries: ArchiveEntries, partPath: string): RelationshipMap {
+export function parseRelationships(
+  entries: ArchiveEntries,
+  partPath: string,
+  decodedXmlEntries?: ReadonlyMap<string, string>,
+): RelationshipMap {
   const slash = partPath.lastIndexOf('/');
   const relPath =
     slash >= 0
@@ -146,7 +150,11 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
 
   const output: RelationshipMap = new Map();
   for (const [matchedPath, entry] of matchedEntries) {
-    const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath);
+    const prevalidatedXml = decodedXmlEntries?.get(matchedPath);
+    const tree =
+      prevalidatedXml !== undefined
+        ? parseSafeDocxXml<OrderedXmlNode[]>(prevalidatedXml, matchedPath, { prevalidated: true })
+        : parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath);
     for (const root of tree) {
       for (const relationship of getChildren(root)) {
         if (!isTag(relationship, 'Relationship')) continue;
@@ -309,12 +317,17 @@ export interface RawNoteEntry {
 export function extractRawNotes(
   entries: ArchiveEntries,
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  decodedXmlEntries?: ReadonlyMap<string, string>,
 ): RawNoteEntry[] {
   const entry = entries.get(partPath);
   if (!entry) return [];
-  const rels = parseRelationships(entries, partPath);
-  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, partPath);
+  const rels = parseRelationships(entries, partPath, decodedXmlEntries);
+  const prevalidatedXml = decodedXmlEntries?.get(partPath);
+  const tree =
+    prevalidatedXml !== undefined
+      ? parseSafeDocxXml<OrderedXmlNode[]>(prevalidatedXml, partPath, { prevalidated: true })
+      : parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, partPath);
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
     for (const note of getChildren(root)) {

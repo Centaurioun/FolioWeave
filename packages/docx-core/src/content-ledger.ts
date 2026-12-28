@@ -422,8 +422,14 @@ function parseTable(node: XmlNode, prefix: string, rels: RelationshipMap, entrie
   return toLedgerTable(traversed);
 }
 
-function parseNotes(entries: ArchiveEntries, partPath: 'word/footnotes.xml' | 'word/endnotes.xml', kind: 'footnote' | 'endnote', unsupported: ContentLedgerLedgerUnsupported): DocxContentLedger['notes'] {
-  const rawNotes = extractRawNotes(entries, partPath, kind);
+function parseNotes(
+  entries: ArchiveEntries,
+  partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
+  kind: 'footnote' | 'endnote',
+  unsupported: ContentLedgerLedgerUnsupported,
+  decodedXmlEntries?: ReadonlyMap<string, string>,
+): DocxContentLedger['notes'] {
+  const rawNotes = extractRawNotes(entries, partPath, kind, decodedXmlEntries);
   const output: DocxContentLedger['notes'] = [];
   for (const rawNote of rawNotes) {
     const text: string[] = []; const runs: ContentLedgerRun[] = []; const hyperlinks: ContentLedgerNote['hyperlinks'] = [];
@@ -452,11 +458,12 @@ export interface PreUnpackedDocxArchive {
   readonly sourceBytesSha256: string;
   readonly byteLength: number;
   readonly parsedDocumentXml?: readonly XmlNode[];
+  readonly decodedXmlEntries?: ReadonlyMap<string, string>;
 }
 
 /**
  * Internal pre-unpacked entry point for callers (such as `compileDocxFidelity`)
- * that have already validated the DOCX ZIP archive, run `assertXmlSafeNoEntities`
+ * that have already validated the DOCX ZIP archive, run `scanArchiveXmlEntries`
  * across all `.xml`/`.rels` entries, and optionally parsed `word/document.xml`
  * via `parseSafeDocxXml`.
  */
@@ -465,11 +472,15 @@ export function buildDocxContentLedgerFromEntries(
   options: ContentLedgerOptions = {}
 ): DocxContentLedger {
   const entries = archive.entries as ArchiveEntries;
+  const decodedXmlEntries = archive.decodedXmlEntries;
   const partPath = 'word/document.xml';
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  const rels = parseRelationships(entries, partPath);
+  const rels = parseRelationships(entries, partPath, decodedXmlEntries);
+  const prevalidatedDocXml = decodedXmlEntries?.get(partPath);
   const document = (archive.parsedDocumentXml ??
-    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer, partPath)) as XmlNode[];
+    (prevalidatedDocXml !== undefined
+      ? parseSafeDocxXml<XmlNode[]>(prevalidatedDocXml, partPath, { prevalidated: true })
+      : parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer, partPath))) as XmlNode[];
   let body: XmlNode | undefined;
   for (const root of document) for (const child of children(root)) if (is(child, 'body')) body = child;
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
@@ -515,8 +526,8 @@ export function buildDocxContentLedgerFromEntries(
     blocks.push(block); order++;
   }
   const notes = [
-    ...parseNotes(entries, 'word/footnotes.xml', 'footnote', unsupported),
-    ...parseNotes(entries, 'word/endnotes.xml', 'endnote', unsupported),
+    ...parseNotes(entries, 'word/footnotes.xml', 'footnote', unsupported, decodedXmlEntries),
+    ...parseNotes(entries, 'word/endnotes.xml', 'endnote', unsupported, decodedXmlEntries),
   ];
   const notesByKey = new Map<string, ContentLedgerNote>();
   for (const note of notes) {
@@ -538,7 +549,11 @@ export function buildDocxContentLedgerFromEntries(
   const modeledParts = new Set(['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml']);
   for (const [name, entry] of [...entries.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     if (!name.startsWith('word/') || !name.toLowerCase().endsWith('.xml') || modeledParts.has(name)) continue;
-    const partTree = parseSafeDocxXml<XmlNode[]>(entry.buffer, name);
+    const prevalidatedPartXml = decodedXmlEntries?.get(name);
+    const partTree =
+      prevalidatedPartXml !== undefined
+        ? parseSafeDocxXml<XmlNode[]>(prevalidatedPartXml, name, { prevalidated: true })
+        : parseSafeDocxXml<XmlNode[]>(entry.buffer, name);
     const evidenceText = collectAllText(partTree);
     if (!evidenceText) continue;
     textIdentityBlocks.push(collectAcceptedText(partTree));
@@ -594,12 +609,13 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits);
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  scanArchiveXmlEntries(entries);
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
   return buildDocxContentLedgerFromEntries(
     {
       entries,
       sourceBytesSha256: digest(buffer),
       byteLength: buffer.length,
+      decodedXmlEntries,
     },
     options
   );

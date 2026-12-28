@@ -80,6 +80,13 @@ export {
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
 
+const idmlXmlParser = createSafeXmlParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  trimValues: false,
+});
+
 export interface IdmlParseOptions {
   fileId: string;
   fileName: string;
@@ -421,13 +428,6 @@ export async function inspectIdmlArchiveSession(
     );
   }
 
-  const xmlParser = createSafeXmlParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    parseTagValue: false,
-    trimValues: false,
-  });
-
   const findings: IdmlValidationFinding[] = [];
   let findingCounter = 1;
   const addFinding = (
@@ -449,7 +449,7 @@ export async function inspectIdmlArchiveSession(
 
   let designMapDoc: any;
   try {
-    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!, 'designmap.xml');
+    designMapDoc = idmlXmlParser.parsePrevalidated(rawFiles.get('designmap.xml')!);
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -488,7 +488,7 @@ export async function inspectIdmlArchiveSession(
     if (!xmlText) continue;
     let parsedLayer: any;
     try {
-      parsedLayer = xmlParser.parse(xmlText, ref);
+      parsedLayer = decodedXmlEntries.has(ref) ? idmlXmlParser.parsePrevalidated(xmlText) : idmlXmlParser.parse(xmlText, ref);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -523,7 +523,7 @@ export async function inspectIdmlArchiveSession(
 
     let parsed: any;
     try {
-      parsed = xmlParser.parse(xmlText, entry.path);
+      parsed = decodedXmlEntries.has(entry.path) ? idmlXmlParser.parsePrevalidated(xmlText) : idmlXmlParser.parse(xmlText, entry.path);
     } catch (err) {
       throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
     }
@@ -811,7 +811,7 @@ export async function inspectIdmlArchiveSession(
 
     let analysis: ReturnType<typeof analyzeStoryXml>;
     try {
-      analysis = analyzeStoryXml(xmlText, entry.path);
+      analysis = analyzeStoryXml(xmlText, entry.path, { prevalidated: decodedXmlEntries.has(entry.path) });
     } catch (err) {
       const message = (err as Error).message;
       if (message.includes('GUVENLIK_IHLALI_XXE')) {
@@ -1120,7 +1120,7 @@ export async function inspectIdmlArchiveSession(
   const styles: IdmlStyleRecord[] = [];
   if (rawFiles.has('Resources/Styles.xml')) {
     try {
-      const stylesDoc = xmlParser.parse<any>(rawFiles.get('Resources/Styles.xml')!, 'Resources/Styles.xml');
+      const stylesDoc = idmlXmlParser.parsePrevalidated<any>(rawFiles.get('Resources/Styles.xml')!);
       const root = stylesDoc['idPkg:Styles'] || stylesDoc;
 
       const collectStyles = (
@@ -1185,7 +1185,7 @@ export async function inspectIdmlArchiveSession(
   const swatches: string[] = [];
   if (rawFiles.has('Resources/Graphic.xml')) {
     try {
-      const graphicDoc = xmlParser.parse<any>(rawFiles.get('Resources/Graphic.xml')!, 'Resources/Graphic.xml');
+      const graphicDoc = idmlXmlParser.parsePrevalidated<any>(rawFiles.get('Resources/Graphic.xml')!);
       const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
       for (const c of toArray(root.Color)) {
         if (c['@_Self'] || c['@_Name']) {
@@ -1201,7 +1201,7 @@ export async function inspectIdmlArchiveSession(
   const fonts: string[] = [];
   if (rawFiles.has('Resources/Fonts.xml')) {
     try {
-      const fontsDoc = xmlParser.parse<any>(rawFiles.get('Resources/Fonts.xml')!, 'Resources/Fonts.xml');
+      const fontsDoc = idmlXmlParser.parsePrevalidated<any>(rawFiles.get('Resources/Fonts.xml')!);
       const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
       for (const ff of toArray(root.FontFamily)) {
         if (ff['@_Name']) {

@@ -1,5 +1,10 @@
 import type { EntityDecoderOptions } from 'fast-xml-parser';
-import { DEFAULT_MAX_XML_DEPTH, parseSafeXml } from '../../idml-core/src/xml-security-gate.ts';
+import {
+  createSafeXmlParser,
+  DEFAULT_MAX_XML_DEPTH,
+  resolveXmlDepthLimit,
+  type SafeXmlParser,
+} from '../../idml-core/src/xml-security-gate.ts';
 
 export const SAFE_DOCX_XML_ENTITY_LIMITS = {
   maxTotalExpansions: 10_000,
@@ -11,6 +16,7 @@ export interface SafeDocxXmlParserOptions {
   maxTotalExpansions?: number;
   maxExpandedLength?: number;
   maxDepth?: number;
+  prevalidated?: boolean;
 }
 
 const PREDEFINED_XML_ENTITIES: Record<string, string> = {
@@ -163,24 +169,13 @@ export function createBoundedXmlEntityDecoder(limits?: {
   };
 }
 
-/**
- * Enforces the unified XML security gate (encoding normalization, DTD/ENTITY
- * blocking, and nesting depth cap) before parsing DOCX XML with bounded
- * predefined/numeric entity decoding (`htmlEntities: false`).
- */
-export function parseSafeDocxXml<T = unknown>(
-  xmlInput: string | Buffer | Uint8Array,
-  entryPath: string,
-  options: SafeDocxXmlParserOptions = {},
-): T {
-  const preserveOrder = options.preserveOrder ?? true;
-  const maxTotalExpansions =
-    options.maxTotalExpansions ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions;
-  const maxExpandedLength =
-    options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
-  const maxDepth = options.maxDepth ?? DEFAULT_MAX_XML_DEPTH;
-
-  return parseSafeXml<T>(xmlInput, entryPath, {
+function createDocxSafeXmlParser(
+  preserveOrder: boolean,
+  maxTotalExpansions: number,
+  maxExpandedLength: number,
+  maxDepth: number,
+): SafeXmlParser {
+  return createSafeXmlParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder,
@@ -196,4 +191,60 @@ export function parseSafeDocxXml<T = unknown>(
     },
     ...(preserveOrder ? { trimValues: false, parseTagValue: false } : {}),
   });
+}
+
+const defaultOrderedDocxXmlParser = createDocxSafeXmlParser(
+  true,
+  SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions,
+  SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength,
+  DEFAULT_MAX_XML_DEPTH,
+);
+
+const defaultUnorderedDocxXmlParser = createDocxSafeXmlParser(
+  false,
+  SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions,
+  SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength,
+  DEFAULT_MAX_XML_DEPTH,
+);
+
+/**
+ * Enforces the unified XML security gate (encoding normalization, DTD/ENTITY
+ * blocking, and nesting depth cap) before parsing DOCX XML with bounded
+ * predefined/numeric entity decoding (`htmlEntities: false`).
+ */
+export function parseSafeDocxXml<T = unknown>(
+  xmlInput: string | Buffer | Uint8Array,
+  entryPath: string,
+  options: SafeDocxXmlParserOptions = {},
+): T {
+  const preserveOrder = options.preserveOrder ?? true;
+  const maxTotalExpansions =
+    options.maxTotalExpansions ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions;
+  const maxExpandedLength =
+    options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
+  const hasExplicitMaxDepth = Object.prototype.hasOwnProperty.call(options, 'maxDepth');
+  const effectiveMaxDepth = resolveXmlDepthLimit(
+    hasExplicitMaxDepth ? options.maxDepth : DEFAULT_MAX_XML_DEPTH,
+    entryPath,
+  );
+
+  const usesDefaultEntityLimits =
+    maxTotalExpansions === SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions &&
+    maxExpandedLength === SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
+
+  const parser = usesDefaultEntityLimits
+    ? preserveOrder
+      ? defaultOrderedDocxXmlParser
+      : defaultUnorderedDocxXmlParser
+    : createDocxSafeXmlParser(preserveOrder, maxTotalExpansions, maxExpandedLength, effectiveMaxDepth);
+
+  if (
+    options.prevalidated === true &&
+    typeof xmlInput === 'string' &&
+    effectiveMaxDepth >= DEFAULT_MAX_XML_DEPTH
+  ) {
+    return parser.parsePrevalidated<T>(xmlInput);
+  }
+
+  return parser.parse<T>(xmlInput, entryPath, { maxDepth: effectiveMaxDepth });
 }

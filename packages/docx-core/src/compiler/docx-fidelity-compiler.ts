@@ -88,7 +88,7 @@ export async function compileDocxFidelity(
 
   // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
   const docXml = decodedXmlEntries.get('word/document.xml')!;
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml');
+  const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml', { prevalidated: true });
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
@@ -103,6 +103,7 @@ export async function compileDocxFidelity(
       sourceBytesSha256: initialHash,
       byteLength: docxBuffer.length,
       parsedDocumentXml: parsedDoc,
+      decodedXmlEntries,
     },
     {
       articleId: options.articleId,
