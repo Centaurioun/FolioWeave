@@ -5,6 +5,7 @@ import type {
   EditOperation,
   IssueCompositionRequest,
   IssuePlanArticleItem,
+  IssuePlanTransitionAuditRecord,
   ProjectRecord,
   ReviewedSectionTransition,
   UploadedFileRecord,
@@ -18,34 +19,49 @@ import {
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import {
+  ACTIVE_PROJECT_STORAGE_KEY,
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
+  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
+  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
+  NAV_SECTIONS,
+  SYNTHETIC_FIXTURES,
+  TOP_NAV_LINKS,
+  evaluateIssuePlanSwitch,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  reconcileActiveIssuePlanSelection,
+  type IssuePlanSwitchResult,
+  type NavSectionId,
+  type NavSectionMeta,
+  type NavigationTransitionResult,
+  type ProjectSwitchResult,
+  type SyntheticFixtureMeta,
+  type TopNavLinkMeta,
+} from './workbenchIssuePlanState.ts';
 
-export type NavSectionId =
-  | 'kontrol-merkezi'
-  | 'dergi-arsivi'
-  | 'tasarim-dnasi'
-  | 'icerik-kutuphanesi'
-  | 'sayi-planlayici'
-  | 'mizanpaj-calisma-alani'
-  | 'kalite-kontrol'
-  | 'disa-aktarim'
-  | 'ayarlar';
-
-export interface NavSectionMeta {
-  id: NavSectionId;
-  code: string;
-  label: string;
-}
-
-export interface TopNavLinkMeta {
-  id: NavSectionId;
-  label: string;
-}
-
-export interface SyntheticFixtureMeta {
-  key: string;
-  label: string;
-  desc: string;
-}
+export {
+  ACTIVE_PROJECT_STORAGE_KEY,
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
+  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
+  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
+  NAV_SECTIONS,
+  SYNTHETIC_FIXTURES,
+  TOP_NAV_LINKS,
+  evaluateIssuePlanSwitch,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  reconcileActiveIssuePlanSelection,
+  type IssuePlanSwitchResult,
+  type NavSectionId,
+  type NavSectionMeta,
+  type NavigationTransitionResult,
+  type ProjectSwitchResult,
+  type SyntheticFixtureMeta,
+  type TopNavLinkMeta,
+};
 
 export interface StatusBannerState {
   type: 'success' | 'error' | 'info';
@@ -57,126 +73,6 @@ export interface ProductionStepItem {
   detail: string;
   section: NavSectionId;
   ready: boolean;
-}
-
-export const ACTIVE_PROJECT_STORAGE_KEY = 'folioweave.activeProjectId';
-
-export const DIRTY_PLAN_NAV_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı var. Taslağı kaydedin veya güncel planı yükleyip taslağı bırakın; diğer bölümlere geçiş bu sırada engellendi.';
-
-export const DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı var. Proje değiştirmeden önce taslağı kaydedin veya güncel planı yükleyip taslağı bırakın.';
-
-export const DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE =
-  'Kaydedilmemiş sayı planı taslağı varken Story Flow ve mizanpaj incelemesine geçilemez.';
-
-export const NAV_SECTIONS: readonly NavSectionMeta[] = [
-  { id: 'kontrol-merkezi', code: '01', label: 'Kontrol Merkezi' },
-  { id: 'dergi-arsivi', code: '02', label: 'Dergi Arşivi (IDML)' },
-  { id: 'tasarim-dnasi', code: '03', label: "Tasarım DNA'sı" },
-  { id: 'icerik-kutuphanesi', code: '04', label: 'İçerik Kütüphanesi (DOCX)' },
-  { id: 'sayi-planlayici', code: '05', label: 'Sayı Planlayıcı' },
-  { id: 'mizanpaj-calisma-alani', code: '06', label: 'Mizanpaj Çalışma Alanı' },
-  { id: 'kalite-kontrol', code: '07', label: 'Kalite Kontrol' },
-  { id: 'disa-aktarim', code: '08', label: 'Dışa Aktarım' },
-  { id: 'ayarlar', code: '09', label: 'Ayarlar' },
-];
-
-export const TOP_NAV_LINKS: readonly TopNavLinkMeta[] = [
-  { id: 'kontrol-merkezi', label: 'Kontrol Merkezi' },
-  { id: 'dergi-arsivi', label: 'Dergi Arşivi' },
-  { id: 'icerik-kutuphanesi', label: 'İçerik Kütüphanesi' },
-  { id: 'sayi-planlayici', label: 'Sayı Planlayıcı' },
-  { id: 'mizanpaj-calisma-alani', label: 'Mizanpaj Alanı' },
-];
-
-export const SYNTHETIC_FIXTURES: readonly SyntheticFixtureMeta[] = [
-  {
-    key: 'two-stories.idml',
-    label: 'two-stories.idml (Aktif u310/u320 + Yetim uc29)',
-    desc: 'Yetim öykü (Self="uc29") tespiti ve aktif çerçeve çözümleme testi.',
-  },
-  {
-    key: 'threaded-story.idml',
-    label: 'threaded-story.idml (Zincirli 3 Çerçeve)',
-    desc: 'İki forma (spread) boyunca 3 TextFrame üzerinden akan tek öykü testi.',
-  },
-  {
-    key: 'broken-ref.idml',
-    label: 'broken-ref.idml (Kırık ParentStory & Zincir)',
-    desc: 'Mevcut olmayan ParentStory ve NextTextFrame hata yakalama testi.',
-  },
-  {
-    key: 'simple-article.docx',
-    label: 'simple-article.docx (Başlık + Altbaşlık + Alıntı)',
-    desc: 'Sıralı kaynak blok (block-1..block-8) ve semantik rol çıkarımı.',
-  },
-  {
-    key: 'plain-article.docx',
-    label: 'plain-article.docx (Düzenlenebilir metin denemesi)',
-    desc: 'Biçimlendirme run’ı veya desteklenmeyen OOXML nesnesi içermeyen çok paragraflı sentetik makale.',
-  },
-  {
-    key: 'complex-article.docx',
-    label: 'complex-article.docx (Söyleşi + Tablo + Dipnot)',
-    desc: 'Tablo, dipnot ve gömülü görsel içeren karmaşık DOCX kayıp muhasebesi.',
-  },
-  {
-    key: 'non-idml.zip',
-    label: 'non-idml.zip (Reddedilen Standart ZIP)',
-    desc: 'designmap.xml içermeyen sıradan bir ZIP arşivinin reddedilmesini doğrular.',
-  },
-  {
-    key: 'xxe-attack.idml',
-    label: 'xxe-attack.idml (Reddedilen XXE/DOCTYPE Saldırısı)',
-    desc: 'XML varlık genişletme (ENTITY/DOCTYPE) güvenlik engellemesini doğrular.',
-  },
-];
-
-export type NavigationTransitionResult =
-  | { allowed: true; nextNav: NavSectionId }
-  | { allowed: false; blockedMessage: string };
-
-export function evaluateNavigationRequest(input: {
-  activeNav: NavSectionId;
-  destination: NavSectionId;
-  hasUnsavedIssuePlanChanges: boolean;
-}): NavigationTransitionResult {
-  if (
-    input.activeNav === 'sayi-planlayici' &&
-    input.hasUnsavedIssuePlanChanges &&
-    input.destination !== input.activeNav
-  ) {
-    return {
-      allowed: false,
-      blockedMessage: DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
-    };
-  }
-  return {
-    allowed: true,
-    nextNav: input.destination,
-  };
-}
-
-export type ProjectSwitchResult =
-  | { allowed: true; nextProjectId: string }
-  | { allowed: false; blockedMessage: string };
-
-export function evaluateProjectSwitch(input: {
-  activeNav: NavSectionId;
-  nextProjectId: string;
-  hasUnsavedIssuePlanChanges: boolean;
-}): ProjectSwitchResult {
-  if (input.activeNav === 'sayi-planlayici' && input.hasUnsavedIssuePlanChanges) {
-    return {
-      allowed: false,
-      blockedMessage: DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
-    };
-  }
-  return {
-    allowed: true,
-    nextProjectId: input.nextProjectId,
-  };
 }
 
 export interface WorkspaceFileSelection {
@@ -583,6 +479,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
   const [selectedDesignEraId, setSelectedDesignEraId] = useState<string>('');
@@ -634,6 +531,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setSelectedIdmlFileId(empty.selectedIdmlFileId);
     setSelectedPdfFileId(empty.selectedPdfFileId);
     setSelectedArticleId(null);
+    setSelectedPlanId(null);
     setDesignerSelection(null);
     designDnaRequestRef.current?.abort();
     designDnaRequestRef.current = null;
@@ -821,6 +719,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
             ? current
             : (snap.articles[0]?.articleId ?? null)
         );
+        setSelectedPlanId((current) => reconcileActiveIssuePlanSelection(snap.issuePlans, current));
         setDesignerSelection((current) =>
           current ? resolveSafeDesignerSelection(snap, current) : null
         );
@@ -962,7 +861,104 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     }
   };
 
-  const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
+  const resolvedPlanId = reconcileActiveIssuePlanSelection(
+    activeSnapshot?.issuePlans ?? [],
+    selectedPlanId
+  );
+  const activeIssuePlan =
+    (resolvedPlanId
+      ? activeSnapshot?.issuePlans.find((plan) => plan.planId === resolvedPlanId)
+      : null) ?? null;
+
+  const selectIssuePlan = useCallback(
+    (nextPlanId: string): boolean => {
+      const outcome = evaluateIssuePlanSwitch({
+        activeNav,
+        currentPlanId: resolvedPlanId,
+        nextPlanId,
+        hasUnsavedIssuePlanChanges,
+      });
+      if (!outcome.allowed) {
+        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+        return false;
+      }
+      if (outcome.nextPlanId !== resolvedPlanId) {
+        setStatusBanner(null);
+        setSelectedPlanId(outcome.nextPlanId);
+      }
+      return true;
+    },
+    [activeNav, hasUnsavedIssuePlanChanges, resolvedPlanId]
+  );
+
+  const handleCreateIssuePlan = useCallback(
+    async (payload: {
+      issueTitle: string;
+      issueNumber: string;
+      targetPageBudget: number;
+    }): Promise<{ plan: VersionedIssuePlan; warnings: string[] } | null> => {
+      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
+        const message = 'Örnek projede yeni sayı planı oluşturulamaz; önce gerçek bir yayın projesi seçin.';
+        setStatusBanner({ type: 'error', text: message });
+        throw new Error(message);
+      }
+      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+        setStatusBanner({ type: 'info', text: DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE });
+        return null;
+      }
+      const op = sessionController.beginOperation({ trackBusy: true });
+      setStatusBanner(null);
+      try {
+        const res = await apiClient.createIssuePlan({
+          projectId: op.session.projectId,
+          publicationId: activeIssuePlan?.publicationId ?? `pub-${op.session.projectId}`,
+          issueTitle: payload.issueTitle.trim(),
+          issueNumber: payload.issueNumber.trim(),
+          targetPageBudget: payload.targetPageBudget,
+        });
+        if (!op.isCurrent()) return null;
+        setSelectedPlanId(res.plan.planId);
+        await refreshWorkspace(op.session.projectId, op.session);
+        if (!op.isCurrent()) return null;
+        setStatusBanner({
+          type: 'success',
+          text: `Yeni sayı planı oluşturuldu: Sayı ${res.plan.issueNumber} — ${res.plan.issueTitle} (${res.plan.planId}).`,
+        });
+        return res;
+      } catch (err) {
+        if (op.isCurrent()) {
+          setStatusBanner({ type: 'error', text: (err as Error).message });
+        }
+        throw err;
+      } finally {
+        op.finish();
+      }
+    },
+    [
+      activeIssuePlan?.publicationId,
+      activeNav,
+      activeSnapshot,
+      apiClient,
+      hasUnsavedIssuePlanChanges,
+      refreshWorkspace,
+      sessionController,
+    ]
+  );
+
+  const handleLoadIssuePlanTransitions = useCallback(
+    async (planId: string): Promise<IssuePlanTransitionAuditRecord[] | null> => {
+      if (!planId) return [];
+      const op = sessionController.beginOperation({ trackBusy: false });
+      try {
+        const res = await apiClient.listIssuePlanTransitions(planId);
+        if (!op.isCurrent()) return null;
+        return res.transitions;
+      } finally {
+        op.finish();
+      }
+    },
+    [apiClient, sessionController]
+  );
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -1458,13 +1454,17 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setNewPubTitle,
     newIssn,
     setNewIssn,
+    selectedPlanId: resolvedPlanId,
     activeIssuePlan,
+    selectIssuePlan,
     requestNavigation,
     selectProject,
     openNewProjectPanel,
     handleUploadFile,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
+    handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,

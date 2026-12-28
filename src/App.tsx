@@ -82,12 +82,15 @@ export default function App({ initialHealth }: AppProps) {
     newIssn,
     setNewIssn,
     activeIssuePlan,
+    selectIssuePlan,
     requestNavigation,
     selectProject,
     openNewProjectPanel,
     handleUploadFile,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
+    handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
@@ -202,6 +205,42 @@ export default function App({ initialHealth }: AppProps) {
                 </p>
               )}
             </div>
+
+            {/* Active Issue Plan Switcher */}
+            {snapshot && snapshot.issuePlans.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t border-[#E7E2D8]">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="active-issue-plan-select"
+                    className="block text-[11px] font-semibold uppercase tracking-wider text-[#625C56]"
+                  >
+                    Aktif Sayı Planı
+                  </label>
+                  <span className="text-[10px] font-mono text-[#625C56]">
+                    {snapshot.issuePlans.length} plan
+                  </span>
+                </div>
+                <select
+                  id="active-issue-plan-select"
+                  value={activeIssuePlan?.planId ?? ''}
+                  onChange={(e) => {
+                    selectIssuePlan(e.target.value);
+                  }}
+                  className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
+                >
+                  {snapshot.issuePlans.map((plan) => (
+                    <option key={plan.planId} value={plan.planId}>
+                      Sayı {plan.issueNumber} — {plan.issueTitle} (v{plan.version})
+                    </option>
+                  ))}
+                </select>
+                {activeIssuePlan && (
+                  <p className="text-[11px] font-mono text-[#625C56] truncate" title={activeIssuePlan.planId}>
+                    {activeIssuePlan.planId} · v{activeIssuePlan.version}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* 9 Editorial Navigation Items */}
             <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
@@ -450,7 +489,9 @@ export default function App({ initialHealth }: AppProps) {
                 </div>
 
                 <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#625C56] block">Sayı Planı (v{activeIssuePlan?.version ?? 1})</span>
+                  <span className="text-xs text-[#625C56] block truncate" title={activeIssuePlan?.issueTitle}>
+                    Sayı {activeIssuePlan?.issueNumber ?? '—'} Planı (v{activeIssuePlan?.version ?? 1})
+                  </span>
                   <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
                     {activeIssuePlan?.articles.length ?? 0} makale
                   </span>
@@ -621,9 +662,14 @@ export default function App({ initialHealth }: AppProps) {
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
               plan={activeIssuePlan}
+              issuePlans={snapshot.issuePlans}
+              isSampleProject={snapshot.project.isSampleData}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              onSelectIssuePlan={selectIssuePlan}
+              onCreateIssuePlan={handleCreateIssuePlan}
+              onLoadTransitions={handleLoadIssuePlanTransitions}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}

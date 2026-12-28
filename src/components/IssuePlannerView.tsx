@@ -32,24 +32,26 @@ import type {
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
-
-type PendingReviewedTransition =
-  | {
-      kind: 'remove-section';
-      sectionId: string;
-      targetSectionId: string;
-    }
-  | {
-      kind: 'reassign-membership';
-      articleId: string;
-      targetSectionId: string;
-    };
+import { IssuePlanCreatePanel, type CreateIssuePlanInput } from './IssuePlanCreatePanel.tsx';
+import { IssuePlanTransitionAuditPanel } from './IssuePlanTransitionAuditPanel.tsx';
+import {
+  IssuePlannerReviewedTransitionDialog,
+  type PendingReviewedTransition,
+} from './IssuePlannerReviewedTransitionDialog.tsx';
+import { IssuePlannerUnscheduledPool } from './IssuePlannerUnscheduledPool.tsx';
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
+  issuePlans?: readonly VersionedIssuePlan[];
+  isSampleProject?: boolean;
   articles: StructuredArticle[];
   archetypes: LayoutArchetype[];
   idmlReports: Record<string, IdmlInspectionReport>;
+  onSelectIssuePlan?: (planId: string) => boolean;
+  onCreateIssuePlan?: (
+    payload: CreateIssuePlanInput
+  ) => Promise<{ plan: VersionedIssuePlan; warnings: string[] } | null>;
+  onLoadTransitions?: (planId: string) => Promise<IssuePlanTransitionAuditRecord[] | null>;
   onSavePlan: (
     planId: string,
     payload: {
@@ -77,9 +79,13 @@ interface IssuePlannerViewProps {
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   plan,
+  issuePlans = [],
+  isSampleProject = false,
   articles,
   archetypes,
   idmlReports,
+  onCreateIssuePlan,
+  onLoadTransitions,
   onSavePlan,
   onPreviewOptimization,
   onUnsavedChangesChange,
@@ -93,6 +99,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [sectionConstraints, setSectionConstraints] = useState<IssueSectionConstraint[]>(plan?.sectionConstraints ?? []);
   const [sectionConstraintsTouched, setSectionConstraintsTouched] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
+  const [showCreateIssuePanel, setShowCreateIssuePanel] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [planWarnings, setPlanWarnings] = useState<string[]>([]);
@@ -127,6 +134,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     if (baseline?.planId === plan.planId && hasUnsavedPlanChanges) {
       setExternalPlanChanged(true);
       return;
+    }
+    if (baseline?.planId !== plan.planId) {
+      setSaveMessage(null);
+      setPlanWarnings([]);
+      setPreviewError(null);
+      setOptimizationPreview(null);
+      setPendingTransition(null);
+      setShowCreateIssuePanel(false);
     }
     setIssueTitle(plan.issueTitle);
     setIssueNumber(plan.issueNumber);
@@ -688,7 +703,17 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 lg:justify-end">
+          {onCreateIssuePlan && (
+            <button
+              type="button"
+              onClick={() => setShowCreateIssuePanel((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#9A3412]" />
+              <span>{showCreateIssuePanel ? 'Yeni Plan Formunu Gizle' : 'Yeni Sayı Planı'}</span>
+            </button>
+          )}
           {onPreviewOptimization && (
             <button
               type="button"
@@ -740,6 +765,19 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Inline New Issue Plan Panel */}
+      {showCreateIssuePanel && onCreateIssuePlan && (
+        <IssuePlanCreatePanel
+          existingPlans={issuePlans.length > 0 ? issuePlans : [plan]}
+          defaultPageBudget={targetPageBudget}
+          isSampleProject={isSampleProject}
+          hasUnsavedChanges={hasUnsavedPlanChanges}
+          isBusy={isBusy || isSaving}
+          onCreateIssuePlan={onCreateIssuePlan}
+          onClose={() => setShowCreateIssuePanel(false)}
+        />
+      )}
 
       {/* Feedback Banner */}
       {saveMessage && (
@@ -1311,223 +1349,41 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         )}
       </div>
 
-      {/* Unscheduled Articles Pool */}
-      <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[#57534E]">
-            Plana Eklenebilecek Yazmalar ({unscheduledArticles.length})
-          </h3>
-          <span className="text-xs text-[#625C56]">
-            İçerik Kütüphanesindeki ayrıştırılmış DOCX makaleleri
-          </span>
-        </div>
+      {/* Collapsible Read-Only Section Transition Audit History */}
+      {onLoadTransitions && (
+        <IssuePlanTransitionAuditPanel
+          planId={plan.planId}
+          planVersion={plan.version}
+          onLoadTransitions={onLoadTransitions}
+        />
+      )}
 
-        {unscheduledArticles.length === 0 ? (
-          <p className="text-xs text-[#625C56]">
-            Kütüphanedeki tüm makaleler şu anda sayı planına eklenmiş durumda. Yeni bir DOCX yükleyerek plana dahil edebilirsiniz.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {unscheduledArticles.map((art) => (
-              <div
-                key={art.articleId}
-                className="p-3 bg-white border border-[#E7E2D8] rounded-md flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#1C1917] truncate">{art.title}</div>
-                  <div className="text-[11px] text-[#625C56] font-mono tabular-nums">
-                    {art.editorialType} · {art.lossAccounting.totalWordsExtracted} kelime
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleAddArticleToPlan(art)}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-[#1C1917] hover:bg-[#292524] rounded whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Plana Ekle</span>
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      {/* Unscheduled Articles Pool */}
+      <IssuePlannerUnscheduledPool
+        unscheduledArticles={unscheduledArticles}
+        onAddArticleToPlan={handleAddArticleToPlan}
+      />
       {/* Reviewed Persisted Section Transition Dialog */}
       {pendingTransition && pendingTransitionSummary && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reviewed-transition-dialog-title"
-        >
-          <div className="w-full max-w-xl rounded-md border border-[#D6CEBE] bg-[#FBF9F5] p-5 shadow-lg space-y-4">
-            <div className="border-b border-[#E7E2D8] pb-3">
-              <h2 id="reviewed-transition-dialog-title" className="text-base font-serif-editorial font-semibold text-[#1C1917]">
-                {pendingTransition.kind === 'remove-section'
-                  ? 'İncelemeli Bölüm Kaldırma Onayı'
-                  : 'İncelemeli Bölüm Üyeliği Değişikliği Onayı'}
-              </h2>
-              <p className="mt-1 text-xs text-[#57534E]">
-                Kalıcı bölüm geçişi denetim kaydına yazılır. Plan onaylıysa durumu otomatik olarak{' '}
-                <code className="font-mono text-[11px]">proposed</code> düzeyine düşürülür; Story Flow yeniden eşleştirmesi ayrı inceleme adımıdır.
-              </p>
-            </div>
-
-            <div className="space-y-3 text-xs">
-              {pendingTransition.kind === 'remove-section' ? (
-                <label className="block font-medium text-[#57534E]">
-                  Kaldırılan bölümdeki makalelerin hedefi
-                  <select
-                    value={pendingTransition.targetSectionId}
-                    onChange={(event) =>
-                      setPendingTransition({
-                        ...pendingTransition,
-                        targetSectionId: event.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917]"
-                  >
-                    <option value="">Bölümden çıkar (atanmamış bırak)</option>
-                    {sectionConstraints
-                      .filter(
-                        (section) =>
-                          section.sectionId !== pendingTransition.sectionId &&
-                          !section.locked &&
-                          !baselineSectionById.get(section.sectionId)?.locked
-                      )
-                      .map((section) => (
-                        <option key={section.sectionId} value={section.sectionId}>
-                          {section.sectionLabel} ({section.sectionId})
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              ) : (
-                <label className="block font-medium text-[#57534E]">
-                  Yeni hedef bölüm
-                  <select
-                    value={pendingTransition.targetSectionId}
-                    onChange={(event) =>
-                      setPendingTransition({
-                        ...pendingTransition,
-                        targetSectionId: event.target.value,
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917]"
-                  >
-                    <option value="">Bölüme atanmamış</option>
-                    {sectionConstraints
-                      .filter(
-                        (section) =>
-                          section.sectionId !== items.find((i) => i.articleId === pendingTransition.articleId)?.sectionId &&
-                          !section.locked &&
-                          !baselineSectionById.get(section.sectionId)?.locked
-                      )
-                      .map((section) => (
-                        <option key={section.sectionId} value={section.sectionId}>
-                          {section.sectionLabel} ({section.sectionId})
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              )}
-
-              <div className="rounded border border-[#E7E2D8] bg-white p-3 space-y-2">
-                <div>
-                  <span className="font-semibold text-[#1C1917]">Etkilenen kalıcı bölümler:</span>
-                  <ul className="mt-1 list-disc list-inside font-mono text-[11px] text-[#57534E]">
-                    {pendingTransitionSummary.affectedSectionIds.map((sectionId) => {
-                      const label =
-                        baselineSectionById.get(sectionId)?.sectionLabel ??
-                        sectionConstraints.find((s) => s.sectionId === sectionId)?.sectionLabel ??
-                        sectionId;
-                      return (
-                        <li key={sectionId}>
-                          {label} ({sectionId})
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-                <div>
-                  <span className="font-semibold text-[#1C1917]">Değişen makale üyelikleri:</span>
-                  <ul className="mt-1 list-disc list-inside text-[#57534E]">
-                    {pendingTransitionSummary.changedArticles.map((change) => (
-                      <li key={change.articleId}>
-                        <span className="font-medium text-[#1C1917]">{change.title}</span>:{' '}
-                        <code className="font-mono text-[11px]">{change.fromSectionId ?? 'atanmamış'}</code> →{' '}
-                        <code className="font-mono text-[11px]">{change.toSectionId ?? 'atanmamış'}</code>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-
-              {pendingTransitionSummary.emptyRemainingSections.length > 0 && (
-                <div role="alert" className="rounded border border-[#D97706] bg-[#FFFBEB] p-2.5 text-[#92400E]">
-                  Bu işlem şu kalıcı bölümü üyesiz bırakır:{' '}
-                  {pendingTransitionSummary.emptyRemainingSections.map((s) => s.sectionLabel).join(', ')}. Bölümü
-                  emekliye ayırmak için &ldquo;Bölümü kaldır (İncelemeli)&rdquo; düğmesini kullanın.
-                </div>
-              )}
-
-              <label className="block font-medium text-[#57534E]">
-                İnceleme gerekçesi (zorunlu)
-                <textarea
-                  rows={2}
-                  value={transitionReason}
-                  onChange={(event) => setTransitionReason(event.target.value)}
-                  placeholder="Örn: Dosya bölümü yeni sayı kurgusunda birleştirildi."
-                  className="mt-1 w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917]"
-                />
-              </label>
-
-              <label className="flex items-start gap-2 text-xs text-[#1C1917]">
-                <input
-                  type="checkbox"
-                  checked={transitionConfirmed}
-                  onChange={(event) => setTransitionConfirmed(event.target.checked)}
-                  className="mt-0.5 accent-[#9A3412]"
-                />
-                <span>
-                  Etkilenen kalıcı bölüm geçişini, sürüm denetimini (v{plan.version}) ve denetim kaydının yazılmasını
-                  onaylıyorum.
-                </span>
-              </label>
-
-              {transitionDialogError && (
-                <div role="alert" className="rounded border border-[#DC2626] bg-white p-2.5 text-[#DC2626]">
-                  {transitionDialogError}
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E7E2D8]">
-              <button
-                type="button"
-                disabled={isSaving}
-                onClick={closeTransitionDialog}
-                className="px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md"
-              >
-                İptal
-              </button>
-              <button
-                type="button"
-                disabled={
-                  isSaving ||
-                  !transitionConfirmed ||
-                  !transitionReason.trim() ||
-                  pendingTransitionSummary.emptyRemainingSections.length > 0 ||
-                  pendingTransitionSummary.affectedSectionIds.length === 0
-                }
-                onClick={() => void handleConfirmReviewedTransition()}
-                className="px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md disabled:opacity-50"
-              >
-                {isSaving ? 'Kaydediliyor…' : 'İncelemeli Geçişi Kaydet'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <IssuePlannerReviewedTransitionDialog
+          planVersion={plan.version}
+          pendingTransition={pendingTransition}
+          pendingTransitionSummary={pendingTransitionSummary}
+          items={items}
+          sectionConstraints={sectionConstraints}
+          baselineSectionById={baselineSectionById}
+          transitionReason={transitionReason}
+          transitionConfirmed={transitionConfirmed}
+          transitionDialogError={transitionDialogError}
+          isSaving={isSaving}
+          onChangeTargetSectionId={(targetSectionId) =>
+            setPendingTransition({ ...pendingTransition, targetSectionId })
+          }
+          onChangeReason={setTransitionReason}
+          onChangeConfirmed={setTransitionConfirmed}
+          onCancel={closeTransitionDialog}
+          onConfirm={() => void handleConfirmReviewedTransition()}
+        />
       )}
     </div>
   );
