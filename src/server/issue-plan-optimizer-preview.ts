@@ -13,9 +13,12 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
+  UNASSIGNED_ARCHETYPE_ID,
   planWholeIssue,
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
+import { findCrossEraArchetypeViolation } from './design-dna-planning-helpers.ts';
+import { createProjectDesignDnaPlanningContext } from './design-dna-state.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export const MAX_OPTIMIZE_PREVIEW_ARTICLES = 250;
@@ -315,15 +318,40 @@ export async function previewIssuePlanOptimization(
     }
   }
 
+  const designDnaContext = createProjectDesignDnaPlanningContext(
+    repository.buildProjectDesignDnaBundle(projectId)
+  );
+  if (designDnaContext) {
+    const crossEraViolation = findCrossEraArchetypeViolation(
+      repository,
+      projectId,
+      designDnaContext.targetDesignEraId,
+      payload.articles.flatMap((item) => item.archetypeCandidates)
+    );
+    if (crossEraViolation) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'CROSS_ERA_CONTAMINATION_PREVENTED',
+        crossEraViolation
+      );
+    }
+  }
+
   const lockedArticles: LockedArticleConstraint[] = payload.articles
     .filter((item) => item.locked)
-    .map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
+    .map((item) => {
+      const primaryArchetypeId = item.archetypeCandidates[0];
+      return {
+        articleId: item.articleId,
+        lockedPosition: item.position,
+        lockedSectionLabel: item.sectionLabel,
+        ...(designDnaContext && primaryArchetypeId && primaryArchetypeId !== UNASSIGNED_ARCHETYPE_ID
+          ? { lockedArchetypeId: primaryArchetypeId }
+          : {}),
+        ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+        ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+      };
+    });
 
   const knownArticleIds = new Set(snapshot.articles.map((article) => article.articleId));
   const knownArchetypeIds = new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId));
@@ -342,6 +370,12 @@ export async function previewIssuePlanOptimization(
       updatedAt: existingPlan?.updatedAt ?? '2026-10-27T00:00:00.000Z',
       isSampleData: existingPlan?.isSampleData ?? snapshot.project.isSampleData,
       fallbackArchetypes: snapshot.archetypes,
+      ...(designDnaContext
+        ? {
+            designDnaProvider: designDnaContext.designDnaProvider,
+            targetDesignEraId: designDnaContext.targetDesignEraId,
+          }
+        : {}),
       knownArticleIds,
       requireAllKnownArticles: false,
       knownArchetypeIds,
@@ -358,6 +392,12 @@ export async function previewIssuePlanOptimization(
       sectionConstraints: hasSectionConstraints ? sectionConstraints : undefined,
       sectionConstraintsUseStableIds: hasSectionConstraints,
       lockedArticles,
+      ...(designDnaContext
+        ? {
+            designDnaProvider: designDnaContext.designDnaProvider,
+            targetDesignEraId: designDnaContext.targetDesignEraId,
+          }
+        : {}),
       knownArticleIds,
       requireAllKnownArticles: false,
       knownArchetypeIds,

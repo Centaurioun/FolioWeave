@@ -34,11 +34,17 @@ import {
   rankArchetypesForContent,
   scoreCandidateArchetype,
   synthesizeDesignRules,
+  toOfflinePlanningLibrary,
   validateDesignDnaConstraintBundle,
   type DesignDnaConstraintBundle,
+  type DesignDnaRoleStyleMapping,
   type ExtractedPublicationFeatures,
 } from '../../packages/design-dna/src/index.ts';
-import { isVerifiedRealProvenance } from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import {
+  LiveDesignDnaAdapter,
+  isVerifiedRealProvenance,
+} from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import { deriveEraRoleStyleMappings } from './design-dna-planning-helpers.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
@@ -772,6 +778,8 @@ export function buildProjectDesignDnaConstraintBundle(params: {
   publicationName: string;
   state: PersistedProjectDesignDnaState;
   eraId?: string;
+  idmlReports?: ReadonlyArray<IdmlInspectionReport>;
+  roleStyleMappings?: ReadonlyArray<DesignDnaRoleStyleMapping>;
 }): DesignDnaConstraintBundle | null {
   const targetEraId = params.eraId?.trim() || params.state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(params.state.library);
@@ -788,6 +796,13 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     return null;
   }
 
+  const roleStyleMappings = deriveEraRoleStyleMappings({
+    sourceCorpusHashes,
+    eraArchetypes,
+    idmlReports: params.idmlReports,
+    explicitRoleStyleMappings: params.roleStyleMappings,
+  });
+
   const bundle = buildDesignDnaConstraintBundle({
     bundleId: `bundle-${params.projectId}-${targetEraId}`,
     designEraId: targetEraId,
@@ -797,6 +812,7 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     targetUsage: 'local-analysis',
     archetypes: eraArchetypes,
     rules: eraRules,
+    roleStyleMappings,
     sourceCorpusHashes,
     createdAt: params.state.lastExtractedAt ?? '1970-01-01T00:00:00.000Z',
   });
@@ -806,6 +822,28 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     throw new Error(`DESIGN_DNA_BUNDLE_INVALID: ${validated.errors.join(' | ')}`);
   }
   return validated.bundle;
+}
+
+export interface ProjectDesignDnaPlanningContext {
+  designDnaProvider: LiveDesignDnaAdapter;
+  targetDesignEraId: string;
+}
+
+/**
+ * Pure read-only helper that projects a validated `DesignDnaConstraintBundle`
+ * into a `LiveDesignDnaAdapter` and its active `targetDesignEraId` for server
+ * issue planners. Returns `null` when no bundle exists (e.g. sample projects or
+ * projects without extracted IDML reports) so callers fall back cleanly.
+ */
+export function createProjectDesignDnaPlanningContext(
+  bundle: DesignDnaConstraintBundle | null | undefined
+): ProjectDesignDnaPlanningContext | null {
+  if (!bundle) return null;
+  const library = toOfflinePlanningLibrary(bundle);
+  return {
+    designDnaProvider: new LiveDesignDnaAdapter(library),
+    targetDesignEraId: bundle.designEraId,
+  };
 }
 
 export function appendProjectEditorialOverride(params: {

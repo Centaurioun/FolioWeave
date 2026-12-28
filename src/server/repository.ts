@@ -1207,6 +1207,11 @@ export class ProjectRepository {
     });
   }
 
+  private listProjectIdmlReports(projectId: string): IdmlInspectionReport[] {
+    const fileIds = new Set(Array.from(this.files.values()).filter((f) => f.projectId === projectId && f.kind === 'idml').map((f) => f.fileId));
+    return Array.from(this.idmlReports.values()).filter((report) => fileIds.has(report.fileId));
+  }
+
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
   buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
     const project = this.projects.get(projectId);
@@ -1218,6 +1223,7 @@ export class ProjectRepository {
       publicationName: project.publicationTitle,
       state,
       eraId,
+      idmlReports: this.listProjectIdmlReports(projectId),
     });
   }
 
@@ -1238,14 +1244,7 @@ export class ProjectRepository {
     if (!existingProfile) {
       throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}"`);
     }
-    const projectFileIds = new Set(
-      Array.from(this.files.values())
-        .filter((file) => file.projectId === projectId && file.kind === 'idml')
-        .map((file) => file.fileId)
-    );
-    const reports = Array.from(this.idmlReports.values()).filter((report) =>
-      projectFileIds.has(report.fileId)
-    );
+    const reports = this.listProjectIdmlReports(projectId);
 
     const { state, designProfile } = extractProjectDesignDna({
       projectId,

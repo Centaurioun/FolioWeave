@@ -30,7 +30,7 @@ import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
-import { estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
+import { UNASSIGNED_ARCHETYPE_ID, estimateHeuristicPageRange, recommendArchetypes } from '../packages/issue-planner/src/index.ts';
 import { LOCAL_API_TOKEN_HEADER, LOCAL_API_TOKEN_META_NAME } from '../src/server/local-api-token.ts';
 import { api } from '../src/lib/api.ts';
 import {
@@ -719,6 +719,9 @@ test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatib
     assert.equal(recs[0]!.archetypeId, archetype.archetypeId);
 
     const initialPlan = snapshot.issuePlans[0]!;
+    // With LiveDesignDnaAdapter wired into StoryFlowReviewService, an unapproved
+    // inferred-candidate archetype that fails Design DNA hard constraints yields
+    // UNASSIGNED_ARCHETYPE_ID rather than silently falling back to recommendArchetypes.
     repo.saveIssuePlan({
       ...initialPlan,
       version: initialPlan.version + 1,
@@ -727,8 +730,8 @@ test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatib
           articleId: article.articleId,
           position: 1,
           sectionLabel: 'Deneme & İnceleme',
-          archetypeCandidates: [archetype.archetypeId],
-          estimatedPages: estimateHeuristicPageRange(article, archetype),
+          archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+          estimatedPages: estimateHeuristicPageRange(article),
           targetIssueFileId: idmlIngest.file.fileId,
           targetStoryId: 'u310',
           bindingStatus: 'confirmed',

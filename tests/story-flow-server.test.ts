@@ -11,6 +11,7 @@ import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
+import { createProjectDesignDnaPlanningContext } from '../src/server/design-dna-state.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
@@ -43,6 +44,9 @@ async function makeContext(t: test.TestContext) {
   const story = analyzeStoryFlows(importedIdml.idmlReport).find((flow) => flow.status === 'verified-structural-chain');
   assert.ok(story);
   const projectSnapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const designDnaContext = createProjectDesignDnaPlanningContext(
+    repository.buildProjectDesignDnaBundle(project.projectId)
+  );
   const wholeIssue = planWholeIssue({
     planId: 'story-flow-test-plan',
     projectId: project.projectId,
@@ -56,6 +60,12 @@ async function makeContext(t: test.TestContext) {
     knownArticleIds: new Set([importedDocx.article.articleId]),
     knownArchetypeIds: new Set(projectSnapshot.archetypes.map((archetype) => archetype.archetypeId)),
     fallbackArchetypes: projectSnapshot.archetypes,
+    ...(designDnaContext
+      ? {
+          designDnaProvider: designDnaContext.designDnaProvider,
+          targetDesignEraId: designDnaContext.targetDesignEraId,
+        }
+      : {}),
     inspectedIdmlByFileId: new Map([[importedIdml.file.fileId, importedIdml.idmlReport]]),
   });
   const plan: VersionedIssuePlan = {
@@ -335,6 +345,9 @@ test('Story Flow keeps unrelated articles unconstrained beside persisted section
     orderIndex: 0,
     maxPageBudget: 20,
   }];
+  const designDnaContext = createProjectDesignDnaPlanningContext(
+    context.repository.buildProjectDesignDnaBundle(context.project.projectId)
+  );
   const scheduled = planWholeIssue({
     planId: context.plan.planId,
     projectId: context.project.projectId,
@@ -348,6 +361,12 @@ test('Story Flow keeps unrelated articles unconstrained beside persisted section
     knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
     knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
     fallbackArchetypes: snapshot.archetypes,
+    ...(designDnaContext
+      ? {
+          designDnaProvider: designDnaContext.designDnaProvider,
+          targetDesignEraId: designDnaContext.targetDesignEraId,
+        }
+      : {}),
   });
   const plan = {
     ...scheduled.plan,

@@ -10,8 +10,10 @@ import {
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
+import { UNASSIGNED_ARCHETYPE_ID, planWholeIssue } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
+import { findCrossEraArchetypeViolation } from './design-dna-planning-helpers.ts';
+import { createProjectDesignDnaPlanningContext } from './design-dna-state.ts';
 import { ProjectRepository } from './repository.ts';
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
@@ -234,13 +236,34 @@ export class StoryFlowReviewService {
       }
     }
 
-    const lockedArticles: LockedArticleConstraint[] = plan.articles.filter((item) => item.locked).map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
+    const designDnaContext = createProjectDesignDnaPlanningContext(
+      this.repository.buildProjectDesignDnaBundle(plan.projectId)
+    );
+    if (designDnaContext) {
+      const crossEraViolation = findCrossEraArchetypeViolation(
+        this.repository,
+        plan.projectId,
+        designDnaContext.targetDesignEraId,
+        plan.articles.flatMap((item) => item.archetypeCandidates)
+      );
+      if (crossEraViolation) {
+        return { reason: crossEraViolation };
+      }
+    }
+
+    const lockedArticles: LockedArticleConstraint[] = plan.articles.filter((item) => item.locked).map((item) => {
+      const primaryArchetypeId = item.archetypeCandidates[0];
+      return {
+        articleId: item.articleId,
+        lockedPosition: item.position,
+        lockedSectionLabel: item.sectionLabel,
+        ...(designDnaContext && primaryArchetypeId && primaryArchetypeId !== UNASSIGNED_ARCHETYPE_ID
+          ? { lockedArchetypeId: primaryArchetypeId }
+          : {}),
+        ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+        ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+      };
+    });
     const baseInput = {
       planId: plan.planId,
       projectId: plan.projectId,
@@ -255,6 +278,12 @@ export class StoryFlowReviewService {
       updatedAt: plan.updatedAt,
       isSampleData: plan.isSampleData,
       fallbackArchetypes: snapshot.archetypes,
+      ...(designDnaContext
+        ? {
+            designDnaProvider: designDnaContext.designDnaProvider,
+            targetDesignEraId: designDnaContext.targetDesignEraId,
+          }
+        : {}),
       knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
       knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
       inspectedIdmlByFileId: reports,
@@ -312,7 +341,14 @@ export class StoryFlowReviewService {
         ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
       });
       return { result, reason: '' };
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message.includes('CROSS_ERA_CONTAMINATION_PREVENTED') ||
+          error.message.includes('MISSING_OR_UNSUPPORTED_ARCHETYPE'))
+      ) {
+        return { reason: error.message };
+      }
       return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
     }
   }
