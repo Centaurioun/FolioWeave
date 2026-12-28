@@ -3,37 +3,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync, readdirSync } from 'node:fs';
 import {
-  DesignProfile,
-  IdmlInspectionReport,
-  IssueCompositionRecord,
-  IssueCompositionRecordSchema,
-  IssueCompositionRecordV2Schema,
-  IssuePlanTransitionAuditRecord,
-  IssuePlanTransitionAuditRecordSchema,
-  LegacyIssueCompositionRecordSchema,
-  LayoutArchetype,
-  ProjectRecord,
-  SCHEMA_VERSION,
-  StructuredArticle,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-  VersionedIssuePlanSchema,
+  DesignProfile, IdmlInspectionReport, IssueCompositionRecord, IssueCompositionRecordSchema,
+  IssueCompositionRecordV2Schema, IssuePlanTransitionAuditRecord, IssuePlanTransitionAuditRecordSchema,
+  LegacyIssueCompositionRecordSchema, LayoutArchetype, ProjectRecord, SCHEMA_VERSION,
+  StructuredArticle, UploadedFileRecord, VersionedIssuePlan, VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
 import {
-  buildSampleSourceProofPdfBuffer,
-  buildSyntheticDocxBuffer,
-  buildSyntheticIdmlBuffer,
-  getSampleArchetypes,
-  getSampleDesignProfile,
+  buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer,
+  getSampleArchetypes, getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
-import {
-  ArchetypeLibraryStore,
-  EditorialOverrideTrace,
-  type DesignDnaConstraintBundle,
-} from '../../packages/design-dna/src/index.ts';
+import { ArchetypeLibraryStore, EditorialOverrideTrace, type DesignDnaConstraintBundle } from '../../packages/design-dna/src/index.ts';
+import { assertDesignDnaBindingForPlan, resolveProjectDesignDnaPlannerContext, type ResolvedProjectDesignDnaPlannerContext } from './issue-plan-design-dna.ts';
 import {
   AutoDesignDnaExtractionStatus,
   PersistedProjectDesignDnaState,
@@ -1130,6 +1113,13 @@ export class ProjectRepository {
         throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
       }
     }
+    if (!parsed.isSampleData && parsed.targetDesignEraId) {
+      assertDesignDnaBindingForPlan({
+        targetDesignEraId: parsed.targetDesignEraId, savedBundleSha256: parsed.designDnaBundleSha256,
+        designDnaPolicy: parsed.designDnaPolicy, articles: parsed.articles,
+        resolved: this.resolveDesignDnaPlannerContext(parsed.projectId, parsed.targetDesignEraId),
+      });
+    }
     const parsedTransition = transitionRecord
       ? IssuePlanTransitionAuditRecordSchema.parse(transitionRecord)
       : undefined;
@@ -1143,16 +1133,24 @@ export class ProjectRepository {
     this.persist();
   }
 
-  getValidationContextForProject(projectId: string) {
+  getValidationContextForProject(projectId: string, eraId?: string) {
     const snap = this.getWorkspaceSnapshot(projectId);
-    if (!snap) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
-    }
+    if (!snap) throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
+    const resolvedDna = eraId ? this.resolveDesignDnaPlannerContext(projectId, eraId) : null;
     return {
       knownArticleIds: new Set(snap.articles.map((a) => a.articleId)),
       knownArchetypeIds: new Set(snap.archetypes.map((a) => a.archetypeId)),
       inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),
+      ...(resolvedDna ? { designDnaProvider: resolvedDna.designDnaProvider, expectedDesignDnaBundleSha256: resolvedDna.designDnaBundleSha256 } : {}),
     };
+  }
+
+  resolveDesignDnaPlannerContext(projectId: string, eraId?: string): ResolvedProjectDesignDnaPlannerContext | null {
+    const project = this.projects.get(projectId);
+    if (!project || project.isSampleData) return null;
+    const state = this.designDnaStates.get(projectId);
+    if (!state) return null;
+    return resolveProjectDesignDnaPlannerContext({ projectId, publicationName: project.publicationTitle, state, eraId });
   }
 
   getDesignDnaSummary(projectId: string, eraId?: string): ProjectDesignDnaSummary | null {

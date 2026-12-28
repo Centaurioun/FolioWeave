@@ -8,6 +8,7 @@ import {
   type EditorialSectionRole,
   type IdmlInspectionReport,
   type IssuePlanArticleItem,
+  type IssuePlanDesignDnaPolicy,
   type IssueSectionConstraint,
   type LayoutArchetype,
   type LockedArticleConstraint,
@@ -86,6 +87,8 @@ export interface WholeIssuePlanningInput {
   updatedAt?: string;
   isSampleData?: boolean;
   targetDesignEraId?: string;
+  designDnaBundleSha256?: string;
+  designDnaPolicy?: IssuePlanDesignDnaPolicy;
   designDnaProvider?: DesignDnaProvider;
   fallbackArchetypes?: readonly LayoutArchetype[];
   sectionConstraints?: readonly IssueSectionConstraint[];
@@ -218,6 +221,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
   const designDna = input.designDnaProvider ?? new OfflineFallbackDesignDnaProvider();
   const pageFitAdapter = input.pageFitAdapter ?? new OfflineHeuristicPageFitAdapter();
   const targetEraId = input.targetDesignEraId ?? 'default-design-era';
+  const designDnaPolicy: IssuePlanDesignDnaPolicy = input.designDnaPolicy ?? 'allow-inferred-review';
   const deterministicTimestamp = input.updatedAt ?? '2026-10-27T00:00:00.000Z';
 
   // Detect duplicate article IDs upfront
@@ -321,6 +325,14 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         designDna.assertEraCompatibility(targetEraId, [lockedArchId]);
         const dnaArch = designDna.getArchetype(lockedArchId);
         if (dnaArch) {
+          if (
+            designDnaPolicy === 'strict-approved-only' &&
+            dnaArch.provenance.reviewLifecycleStatus !== 'approved'
+          ) {
+            throw new Error(
+              `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${lockedArchId}" arketipi onaylı değil (durum: ${dnaArch.provenance.reviewLifecycleStatus}); strict-approved-only politikasında kullanılamaz.`
+            );
+          }
           provenanceVerified = isVerifiedRealProvenance(dnaArch.provenance, dnaArch.status);
           primaryDnaRec = {
             archetypeId: dnaArch.archetypeId,
@@ -362,9 +374,13 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         effectiveContentRole,
         classification.manuscriptMetrics
       );
-      if (retrieval.status === 'matched' && retrieval.recommendations.length > 0) {
-        primaryDnaRec = retrieval.recommendations[0];
-        archetypeCandidates = retrieval.recommendations.slice(0, 3).map((r) => r.archetypeId);
+      const eligibleRecommendations =
+        designDnaPolicy === 'strict-approved-only'
+          ? retrieval.recommendations.filter((r) => r.reviewLifecycleStatus === 'approved')
+          : retrieval.recommendations;
+      if (retrieval.status === 'matched' && eligibleRecommendations.length > 0) {
+        primaryDnaRec = eligibleRecommendations[0];
+        archetypeCandidates = eligibleRecommendations.slice(0, 3).map((r) => r.archetypeId);
         provenanceVerified = isVerifiedRealProvenance({
           issueId: primaryDnaRec.sourceIssueId,
           sourceSha256: primaryDnaRec.sourceSha256,
@@ -373,6 +389,21 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         const isApproved = primaryDnaRec.reviewLifecycleStatus === 'approved' && provenanceVerified;
         bindingStatus = isApproved ? 'confirmed' : 'inferred';
         notes = `Design DNA eşleşmesi (${primaryDnaRec.archetypeId}, durum=${primaryDnaRec.reviewLifecycleStatus}, kalibre edilmemiş sezgisel uyum=${primaryDnaRec.heuristicAffinityScore}).`;
+      } else if (
+        designDnaPolicy === 'strict-approved-only' &&
+        retrieval.status === 'matched' &&
+        retrieval.recommendations.length > 0
+      ) {
+        noMatchDiagnostics = [
+          {
+            code: 'STRICT_APPROVED_ARCHETYPE_REQUIRED',
+            message: `"${targetEraId}" döneminde yalnızca onaylı arketiplere izin veriliyor (strict-approved-only); onaylanmamış çıkarımlı adaylar reddedildi.`,
+            candidateArchetypeId: retrieval.recommendations[0]?.archetypeId,
+          },
+        ];
+        archetypeCandidates = [UNASSIGNED_ARCHETYPE_ID];
+        bindingStatus = 'unassigned';
+        notes = `strict-approved-only politikası gereği onaylanmamış Design DNA adayları reddedildi. Tasarımcı onayı gerekiyor.`;
       } else {
         noMatchDiagnostics = retrieval.diagnosticReasons;
         archetypeCandidates = [UNASSIGNED_ARCHETYPE_ID];
@@ -570,6 +601,9 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     targetPageBudget: input.targetPageBudget,
     articles: planItems,
     ...(input.sectionIdByArticleId ? { sectionConstraints: [...sectionConstraints] } : {}),
+    ...(input.targetDesignEraId ? { targetDesignEraId: input.targetDesignEraId } : {}),
+    ...(input.designDnaBundleSha256 ? { designDnaBundleSha256: input.designDnaBundleSha256 } : {}),
+    ...(input.designDnaPolicy ? { designDnaPolicy: input.designDnaPolicy } : {}),
     createdBy: 'user-or-ai-proposal',
     nativeLayoutVerified: false,
     isSampleData: Boolean(input.isSampleData),

@@ -38,6 +38,17 @@ import {
   type DesignDnaConstraintBundle,
   type ExtractedPublicationFeatures,
 } from '../../packages/design-dna/src/index.ts';
+import {
+  deriveDesignDnaRoleStyleMappings,
+  resolveProjectDesignDnaPlannerContext,
+  type ResolvedProjectDesignDnaPlannerContext,
+} from './issue-plan-design-dna.ts';
+
+export {
+  deriveDesignDnaRoleStyleMappings,
+  resolveProjectDesignDnaPlannerContext,
+  type ResolvedProjectDesignDnaPlannerContext,
+};
 import { isVerifiedRealProvenance } from '../../packages/issue-planner/src/design-dna-adapter.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
@@ -788,6 +799,8 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     return null;
   }
 
+  const roleStyleMappings = deriveDesignDnaRoleStyleMappings(eraArchetypes);
+
   const bundle = buildDesignDnaConstraintBundle({
     bundleId: `bundle-${params.projectId}-${targetEraId}`,
     designEraId: targetEraId,
@@ -797,6 +810,7 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     targetUsage: 'local-analysis',
     archetypes: eraArchetypes,
     rules: eraRules,
+    roleStyleMappings,
     sourceCorpusHashes,
     createdAt: params.state.lastExtractedAt ?? '1970-01-01T00:00:00.000Z',
   });

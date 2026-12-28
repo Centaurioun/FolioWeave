@@ -1,5 +1,8 @@
 import {
   IdmlInspectionReport,
+  IssuePlanDesignDnaPolicy,
+  IssuePlanDesignDnaRebind,
+  IssuePlanDesignDnaRebindSchema,
   IssueSectionConstraint,
   IssuePlanArticleItem,
   LayoutArchetype,
@@ -12,6 +15,7 @@ import {
   VersionedIssuePlanSchema,
   collapseStyleName,
 } from '../../contracts/src/index.ts';
+import type { DesignDnaProvider } from './design-dna-adapter.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
@@ -201,6 +205,8 @@ export interface IssuePlanValidationContext {
   knownArticleIds: ReadonlySet<string>;
   knownArchetypeIds: ReadonlySet<string>;
   inspectedIdmlByFileId: ReadonlyMap<string, IdmlInspectionReport>;
+  designDnaProvider?: DesignDnaProvider;
+  expectedDesignDnaBundleSha256?: string;
 }
 
 export function estimateHeuristicPageRange(
@@ -241,6 +247,17 @@ export function validateIssuePlanProposal(
   const parsed = VersionedIssuePlanSchema.parse(plan);
   const warnings: string[] = [];
 
+  // 1b. Enforce persisted Design DNA bundle digest match when provided
+  if (
+    parsed.designDnaBundleSha256 &&
+    context.expectedDesignDnaBundleSha256 &&
+    parsed.designDnaBundleSha256.toLowerCase() !== context.expectedDesignDnaBundleSha256.toLowerCase()
+  ) {
+    throw new Error(
+      `DESIGN_DNA_BUNDLE_DIGEST_DRIFT: Planın bağlı olduğu Tasarım DNA paket özeti (${parsed.designDnaBundleSha256.slice(0, 12)}) güncel dönem paketiyle (${context.expectedDesignDnaBundleSha256.slice(0, 12)}) uyuşmuyor. Planı güncel pakete yeniden bağlayın.`
+    );
+  }
+
   // 2. Check duplicate positions or duplicate articleIds
   const seenArticles = new Set<string>();
   const seenPositions = new Set<number>();
@@ -272,6 +289,17 @@ export function validateIssuePlanProposal(
         throw new Error(
           `BILINMEYEN_ARKETIP_ADAYI: "${item.articleId}" makalesi için belirtilen "${archId}" mizanpaj arketipi kayıtlı değil.`
         );
+      }
+      if (parsed.targetDesignEraId && context.designDnaProvider?.isAvailable()) {
+        context.designDnaProvider.assertEraCompatibility(parsed.targetDesignEraId, [archId]);
+        if (parsed.designDnaPolicy === 'strict-approved-only') {
+          const dnaArch = context.designDnaProvider.getArchetype(archId);
+          if (!dnaArch || dnaArch.provenance.reviewLifecycleStatus !== 'approved') {
+            throw new Error(
+              `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${archId}" arketipi onaylı değil; strict-approved-only politikasındaki sayı planında kullanılamaz.`
+            );
+          }
+        }
       }
     }
 
@@ -447,6 +475,10 @@ export function applyIssuePlanUpdate(
     articles?: IssuePlanArticleItem[];
     sectionConstraints?: IssueSectionConstraint[];
     compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
+    targetDesignEraId?: string;
+    designDnaBundleSha256?: string;
+    designDnaPolicy?: IssuePlanDesignDnaPolicy;
+    designDnaRebind?: IssuePlanDesignDnaRebind;
     reviewedTransition?: ReviewedSectionTransition;
   },
   context: IssuePlanValidationContext
@@ -455,6 +487,37 @@ export function applyIssuePlanUpdate(
     throw new Error(
       `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${existing.version}). Üzerine yazma engellendi.`
     );
+  }
+
+  let nextTargetDesignEraId = existing.targetDesignEraId;
+  let nextDesignDnaBundleSha256 = existing.designDnaBundleSha256;
+  let nextDesignDnaPolicy = patch.designDnaPolicy ?? existing.designDnaPolicy;
+  let designDnaBindingChanged = false;
+
+  if (patch.designDnaRebind !== undefined) {
+    const parsedRebind = IssuePlanDesignDnaRebindSchema.parse(patch.designDnaRebind);
+    designDnaBindingChanged =
+      parsedRebind.targetDesignEraId !== existing.targetDesignEraId ||
+      parsedRebind.designDnaBundleSha256.toLowerCase() !==
+        existing.designDnaBundleSha256?.toLowerCase();
+    nextTargetDesignEraId = parsedRebind.targetDesignEraId;
+    nextDesignDnaBundleSha256 = parsedRebind.designDnaBundleSha256;
+    if (parsedRebind.designDnaPolicy !== undefined) {
+      nextDesignDnaPolicy = parsedRebind.designDnaPolicy;
+    }
+  } else {
+    const eraMutationAttempted =
+      patch.targetDesignEraId !== undefined &&
+      patch.targetDesignEraId !== existing.targetDesignEraId;
+    const digestMutationAttempted =
+      patch.designDnaBundleSha256 !== undefined &&
+      patch.designDnaBundleSha256.toLowerCase() !==
+        existing.designDnaBundleSha256?.toLowerCase();
+    if (eraMutationAttempted || digestMutationAttempted) {
+      throw new Error(
+        'DESIGN_DNA_REBIND_REQUIRED: Planın Tasarım DNA dönem veya paket özeti bağı yalnızca açık yeniden bağlama (designDnaRebind) yoluyla değiştirilebilir.'
+      );
+    }
   }
 
   const candidate: VersionedIssuePlan = {
@@ -479,6 +542,9 @@ export function applyIssuePlanUpdate(
       : patch.compositionProfileRef === null
         ? {}
         : { compositionProfileRef: patch.compositionProfileRef }),
+    ...(nextTargetDesignEraId ? { targetDesignEraId: nextTargetDesignEraId } : {}),
+    ...(nextDesignDnaBundleSha256 ? { designDnaBundleSha256: nextDesignDnaBundleSha256 } : {}),
+    ...(nextDesignDnaPolicy ? { designDnaPolicy: nextDesignDnaPolicy } : {}),
     version: existing.version + 1,
     updatedAt: new Date().toISOString(),
     schemaVersion: SCHEMA_VERSION,
@@ -487,10 +553,11 @@ export function applyIssuePlanUpdate(
 
   const validatedTransition = validateSectionConstraintTransition(existing, candidate, patch.reviewedTransition);
   const sectionChanged = hasMaterialSectionChange(existing, candidate);
-  if (sectionChanged && patch.status === 'approved') {
+  const materialGovernanceChange = sectionChanged || designDnaBindingChanged;
+  if (materialGovernanceChange && patch.status === 'approved') {
     throw new Error('APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE');
   }
-  const updated: VersionedIssuePlan = sectionChanged &&
+  const updated: VersionedIssuePlan = materialGovernanceChange &&
       ['approved', 'processing', 'structurally-validated', 'native-verified'].includes(existing.status)
     ? { ...candidate, status: 'proposed' }
     : candidate;

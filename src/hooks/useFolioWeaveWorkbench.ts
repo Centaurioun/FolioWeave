@@ -14,6 +14,7 @@ import {
   api,
   type HealthResponse,
   type IssuePlanOptimizePreviewPayload,
+  type IssuePlanUpdatePayload,
   type ProjectDesignDnaSummaryDto,
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
@@ -964,19 +965,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const activeIssuePlan = activeSnapshot?.issuePlans[0] ?? null;
 
-  const handleSaveIssuePlan = async (
-    planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
-      reviewedTransition?: ReviewedSectionTransition;
-    }
-  ) => {
+  const handleSaveIssuePlan = async (planId: string, payload: IssuePlanUpdatePayload) => {
     const op = sessionController.beginOperation({ trackBusy: false });
     try {
       const res = await apiClient.updateIssuePlan(planId, payload);

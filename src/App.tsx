@@ -620,6 +620,10 @@ export default function App({ initialHealth }: AppProps) {
           {/* VIEW 05: SAYI PLANLAYICI */}
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
+              projectId={selectedProjectId}
+              isSampleProject={snapshot.project.isSampleData}
+              availableDesignEraIds={snapshot.designDna?.availableEraIds ?? []}
+              activeDesignEraId={snapshot.designDna?.activeEraId}
               plan={activeIssuePlan}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}

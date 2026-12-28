@@ -1,37 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  CheckCircle2,
-  Download,
-  Lock,
-  Plus,
-  RotateCcw,
-  Save,
-  Sparkles,
-  Trash2,
-  Unlock,
+  AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Download, Lock, Plus, RotateCcw, Save, Sparkles, Trash2, Unlock,
 } from 'lucide-react';
 import {
-  IdmlInspectionReport,
-  IssuePlanArticleItem,
-  IssuePlanTransitionAuditRecord,
-  IssueSectionConstraint,
-  LayoutArchetype,
-  ReviewedSectionTransition,
-  StructuredArticle,
-  VersionedIssuePlan,
+  IdmlInspectionReport, IssuePlanArticleItem, IssuePlanTransitionAuditRecord, IssueSectionConstraint,
+  LayoutArchetype, ReviewedSectionTransition, StructuredArticle, VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import {
-  estimateHeuristicPageRange,
-  UNASSIGNED_ARCHETYPE_ID,
-} from '../../packages/issue-planner/src/index.ts';
-import type {
-  IssuePlanOptimizePreviewPayload,
-  IssuePlanOptimizePreviewResponse,
-} from '../lib/api.ts';
+import { estimateHeuristicPageRange, UNASSIGNED_ARCHETYPE_ID } from '../../packages/issue-planner/src/index.ts';
+import type { IssuePlanOptimizePreviewPayload, IssuePlanOptimizePreviewResponse, IssuePlanUpdatePayload } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { IssuePlanDesignDnaBanner } from './IssuePlanDesignDnaBanner.tsx';
 
 type PendingReviewedTransition =
   | {
@@ -46,27 +24,18 @@ type PendingReviewedTransition =
     };
 
 interface IssuePlannerViewProps {
+  projectId?: string;
+  isSampleProject?: boolean;
+  availableDesignEraIds?: string[];
+  activeDesignEraId?: string;
   plan: VersionedIssuePlan | null;
   articles: StructuredArticle[];
   archetypes: LayoutArchetype[];
   idmlReports: Record<string, IdmlInspectionReport>;
   onSavePlan: (
     planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: IssueSectionConstraint[];
-      reviewedTransition?: ReviewedSectionTransition;
-    }
-  ) => Promise<{
-    warnings: string[];
-    plan?: VersionedIssuePlan;
-    transitionRecord?: IssuePlanTransitionAuditRecord;
-  }>;
+    payload: IssuePlanUpdatePayload
+  ) => Promise<{ warnings: string[]; plan?: VersionedIssuePlan; transitionRecord?: IssuePlanTransitionAuditRecord }>;
   onPreviewOptimization?: (
     payload: IssuePlanOptimizePreviewPayload
   ) => Promise<IssuePlanOptimizePreviewResponse>;
@@ -76,6 +45,10 @@ interface IssuePlannerViewProps {
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
+  projectId,
+  isSampleProject = false,
+  availableDesignEraIds = [],
+  activeDesignEraId,
   plan,
   articles,
   archetypes,
@@ -742,6 +715,22 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       </div>
 
       {/* Feedback Banner */}
+      {projectId && (
+        <IssuePlanDesignDnaBanner
+          projectId={projectId}
+          isSampleProject={isSampleProject}
+          plan={plan}
+          availableEraIds={availableDesignEraIds}
+          activeEraId={activeDesignEraId}
+          isBusy={isBusy || isSaving}
+          onRebindPlan={async (designDnaRebind) => {
+            const res = await onSavePlan(plan.planId, { expectedVersion: plan.version, designDnaRebind });
+            if (res.plan) baselineRef.current = res.plan;
+            setSaveError(null);
+            setSaveMessage(`Plan "${designDnaRebind.targetDesignEraId}" Tasarım DNA paketine yeniden bağlandı.`);
+          }}
+        />
+      )}
       {saveMessage && (
         <div role="status" className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />

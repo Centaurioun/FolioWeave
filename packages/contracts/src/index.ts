@@ -1,21 +1,11 @@
 import { z } from 'zod';
-
+import { IssuePlanDesignDnaBindingFields, validateIssuePlanDesignDnaFields } from './issue-plan-design-dna.ts';
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
-
+export * from './issue-plan-design-dna.ts';
 export const SCHEMA_VERSION = '1.0.0' as const;
 
-// ---------------------------------------------------------------------------
 // 1. ARCHETYPE & DESIGN PROFILE CONTRACTS (Section 2 & 6.1)
-// ---------------------------------------------------------------------------
-
-export const ProvenanceStatusSchema = z.enum([
-  'sample-only',
-  'inferred-candidate',
-  'approved',
-  'rejected',
-  'unverified',
-]);
-
+export const ProvenanceStatusSchema = z.enum(['sample-only', 'inferred-candidate', 'approved', 'rejected', 'unverified']);
 export type ProvenanceStatus = z.infer<typeof ProvenanceStatusSchema>;
 
 export const ArchetypeSourceEvidenceSchema = z.object({
@@ -630,10 +620,12 @@ export const VersionedIssuePlanSchema = z.object({
   articles: z.array(IssuePlanArticleItemSchema),
   sectionConstraints: z.array(IssueSectionConstraintSchema).optional(),
   compositionProfileRef: CompositionProfileRefSchema.optional(),
+  ...IssuePlanDesignDnaBindingFields,
   createdBy: z.enum(['user-authored', 'user-or-ai-proposal', 'sample-seed']),
   nativeLayoutVerified: z.literal(false),
   isSampleData: z.boolean(),
 }).superRefine((plan, ctx) => {
+  validateIssuePlanDesignDnaFields(plan, ctx);
   const constraints = plan.sectionConstraints;
   if (!constraints) {
     plan.articles.forEach((article, index) => {

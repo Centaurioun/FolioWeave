@@ -12,6 +12,7 @@ import {
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
+import { assertDesignDnaBindingForPlan } from './issue-plan-design-dna.ts';
 import { ProjectRepository } from './repository.ts';
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
@@ -241,6 +242,22 @@ export class StoryFlowReviewService {
       ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
       ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
     }));
+    const resolvedDna = !plan.isSampleData && plan.targetDesignEraId
+      ? this.repository.resolveDesignDnaPlannerContext(plan.projectId, plan.targetDesignEraId)
+      : null;
+    if (!plan.isSampleData && plan.targetDesignEraId) {
+      try {
+        assertDesignDnaBindingForPlan({
+          targetDesignEraId: plan.targetDesignEraId,
+          savedBundleSha256: plan.designDnaBundleSha256,
+          designDnaPolicy: plan.designDnaPolicy,
+          articles: plan.articles,
+          resolved: resolvedDna,
+        });
+      } catch (err) {
+        return { reason: (err as Error).message || 'Design DNA doğrulaması başarısız.' };
+      }
+    }
     const baseInput = {
       planId: plan.planId,
       projectId: plan.projectId,
@@ -254,6 +271,14 @@ export class StoryFlowReviewService {
       existingPlanVersion: plan.version,
       updatedAt: plan.updatedAt,
       isSampleData: plan.isSampleData,
+      ...(resolvedDna
+        ? {
+            designDnaProvider: resolvedDna.designDnaProvider,
+            targetDesignEraId: resolvedDna.targetDesignEraId,
+            designDnaBundleSha256: resolvedDna.designDnaBundleSha256,
+            designDnaPolicy: plan.designDnaPolicy ?? 'allow-inferred-review',
+          }
+        : {}),
       fallbackArchetypes: snapshot.archetypes,
       knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
       knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),

@@ -144,33 +144,12 @@ function sanitizeExportPlanIdToken(planId: string): string {
   return sanitized || 'plan';
 }
 
-const IssuePlanCreateRequestSchema = z.object({
-  projectId: z.string().min(1),
-  planId: z.preprocess(
-    (value) => (typeof value === 'string' ? value.trim() : value),
-    z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
-  ),
-  publicationId: z.string().optional(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
-  targetPageBudget: z.number().int().positive().optional(),
-  articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
-  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
-  compositionProfileRef: CompositionProfileRefSchema.optional(),
-  isSampleData: z.boolean().optional(),
-}).strict();
-
-const IssuePlanPatchRequestSchema = z.object({
-  expectedVersion: z.number().int().positive(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
-  targetPageBudget: z.number().int().positive().optional(),
-  status: VersionedIssuePlanSchema.shape.status.optional(),
-  articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
-  sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
-  compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
-  reviewedTransition: ReviewedSectionTransitionSchema.optional(),
-}).strict();
+import {
+  assertDesignDnaBindingForPlan,
+  enrichNewIssuePlanWithDesignDna,
+  IssuePlanCreateRequestSchema,
+  IssuePlanPatchRequestSchema,
+} from './src/server/issue-plan-design-dna.ts';
 
 const DesignDnaExtractRequestSchema = z.object({
   eraId: z.string().trim().min(1).max(80).optional(),
@@ -1684,7 +1663,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         }
       }
       const projectId = payload.projectId;
-      const context = repository.getValidationContextForProject(projectId);
+      const resolvedDna = repository.resolveDesignDnaPlannerContext(projectId, payload.targetDesignEraId);
+      const context = repository.getValidationContextForProject(projectId, resolvedDna?.targetDesignEraId);
       const requestedPlanId = typeof payload?.planId === 'string' ? payload.planId.trim() : '';
       if (requestedPlanId && !SAFE_ISSUE_PLAN_ID_PATTERN.test(requestedPlanId)) {
         return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_ID' });
@@ -1692,7 +1672,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       const planId = requestedPlanId || `plan-${crypto.randomUUID().slice(0, 8)}`;
       if (repository.getIssuePlan(planId)) return res.status(409).json({ error: 'ISSUE_PLAN_ID_ALREADY_EXISTS' });
 
-      const newPlan: VersionedIssuePlan = {
+      const draftPlan: VersionedIssuePlan = {
         schemaVersion: SCHEMA_VERSION,
         planId,
         projectId,
@@ -1709,14 +1689,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         isSampleData: payload.isSampleData ?? false,
         ...(payload.sectionConstraints === undefined ? {} : { sectionConstraints: payload.sectionConstraints }),
         ...(payload.compositionProfileRef ? { compositionProfileRef: payload.compositionProfileRef } : {}),
+        ...(payload.targetDesignEraId ? { targetDesignEraId: payload.targetDesignEraId } : {}),
+        ...(payload.designDnaBundleSha256 ? { designDnaBundleSha256: payload.designDnaBundleSha256 } : {}),
+        ...(payload.designDnaPolicy ? { designDnaPolicy: payload.designDnaPolicy } : {}),
       };
+      const newPlan = enrichNewIssuePlanWithDesignDna({ plan: draftPlan, resolved: resolvedDna });
 
       const { warnings } = validateIssuePlanProposal(newPlan, context);
       repository.saveIssuePlan(newPlan);
       return res.status(201).json({ plan: newPlan, warnings });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(422).json({ error: (err as Error).message });
+      const msg = (err as Error).message;
+      return res.status(msg.includes('DESIGN_DNA_BUNDLE_DIGEST_DRIFT') ? 409 : 422).json({ error: msg });
     }
   });
 
@@ -1781,19 +1766,27 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         }
       }
 
-      const context = repository.getValidationContextForProject(existing.projectId);
+      const effectiveEraId = payload.designDnaRebind?.targetDesignEraId ?? existing.targetDesignEraId;
+      const resolvedDna = effectiveEraId ? repository.resolveDesignDnaPlannerContext(existing.projectId, effectiveEraId) : null;
+      if (!existing.isSampleData && effectiveEraId) {
+        assertDesignDnaBindingForPlan({
+          targetDesignEraId: effectiveEraId,
+          savedBundleSha256: payload.designDnaRebind?.designDnaBundleSha256 ?? existing.designDnaBundleSha256,
+          designDnaPolicy: payload.designDnaRebind?.designDnaPolicy ?? payload.designDnaPolicy ?? existing.designDnaPolicy,
+          articles: payload.articles ?? existing.articles,
+          resolved: resolvedDna,
+        });
+      }
+      const context = repository.getValidationContextForProject(existing.projectId, effectiveEraId);
       const { plan, warnings, reviewedTransition } = applyIssuePlanUpdate(
         existing,
         payload.expectedVersion,
         {
-          issueTitle: payload.issueTitle,
-          issueNumber: payload.issueNumber,
-          targetPageBudget: payload.targetPageBudget,
-          status: payload.status,
-          articles: payload.articles,
-          sectionConstraints: payload.sectionConstraints,
-          compositionProfileRef: payload.compositionProfileRef,
-          reviewedTransition: payload.reviewedTransition,
+          issueTitle: payload.issueTitle, issueNumber: payload.issueNumber, targetPageBudget: payload.targetPageBudget,
+          status: payload.status, articles: payload.articles, sectionConstraints: payload.sectionConstraints,
+          compositionProfileRef: payload.compositionProfileRef, targetDesignEraId: payload.targetDesignEraId,
+          designDnaBundleSha256: payload.designDnaBundleSha256, designDnaPolicy: payload.designDnaPolicy,
+          designDnaRebind: payload.designDnaRebind, reviewedTransition: payload.reviewedTransition,
         },
         context
       );
@@ -1821,7 +1814,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
       const msg = (err as Error).message;
-      const status = msg.includes('SURUM_CAKISMASI') ? 409 : 422;
+      const status = msg.includes('SURUM_CAKISMASI') || msg.includes('DESIGN_DNA_BUNDLE_DIGEST_DRIFT') ? 409 : 422;
       return res.status(status).json({ error: msg });
     }
   });

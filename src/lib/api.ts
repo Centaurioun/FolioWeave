@@ -8,6 +8,8 @@ import {
   EditOperation,
   IdmlInspectionReport,
   IssuePlanArticleItem,
+  IssuePlanDesignDnaPolicy,
+  IssuePlanDesignDnaRebind,
   IssuePlanTransitionAuditRecord,
   IssueSectionConstraint,
   IssueCompositionRecord,
@@ -111,6 +113,44 @@ export interface WorkspaceSnapshot {
 export interface ProjectDesignDnaResponse {
   designProfile: DesignProfile;
   designDna: ProjectDesignDnaSummaryDto | null;
+}
+
+export interface DesignDnaRoleStyleMappingDto {
+  role: string;
+  sourceStyleName?: string;
+  paragraphStyleId?: string;
+  characterStyleId?: string;
+}
+
+export interface DesignDnaConstraintBundleDto {
+  schemaVersion: string;
+  bundleId: string;
+  designEraId: string;
+  publicationName: string;
+  corpusOrigin: 'synthetic' | 'local-project' | 'real-held-out';
+  calibrationStatus: string;
+  calibratedNativeMeasurement: false;
+  sourceCorpusHashes: string[];
+  archetypes: ProvenanceRichLayoutArchetype[];
+  rules: SynthesizedDesignRule[];
+  roleStyleMappings: DesignDnaRoleStyleMappingDto[];
+  createdAt: string;
+  contentSha256: string;
+}
+
+export interface IssuePlanUpdatePayload {
+  expectedVersion: number;
+  issueTitle?: string;
+  issueNumber?: string;
+  targetPageBudget?: number;
+  status?: VersionedIssuePlan['status'];
+  articles?: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+  targetDesignEraId?: string;
+  designDnaBundleSha256?: string;
+  designDnaPolicy?: IssuePlanDesignDnaPolicy;
+  designDnaRebind?: IssuePlanDesignDnaRebind;
+  reviewedTransition?: ReviewedSectionTransition;
 }
 
 export interface GeneratedArtifactRecord {
@@ -410,16 +450,7 @@ export const api = {
 
   updateIssuePlan(
     planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle?: string;
-      issueNumber?: string;
-      targetPageBudget?: number;
-      status?: VersionedIssuePlan['status'];
-      articles?: IssuePlanArticleItem[];
-      sectionConstraints?: IssueSectionConstraint[];
-      reviewedTransition?: ReviewedSectionTransition;
-    }
+    payload: IssuePlanUpdatePayload
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {
     return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}`, {
       method: 'PATCH',
@@ -539,12 +570,12 @@ export const api = {
     projectId: string,
     eraId?: string,
     signal?: AbortSignal
-  ): Promise<Record<string, unknown>> {
+  ): Promise<DesignDnaConstraintBundleDto> {
     const query = eraId ? `?${new URLSearchParams({ eraId }).toString()}` : '';
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/bundle${query}`, {
       cache: 'no-store',
       signal,
-    }).then((r) => handleJson<Record<string, unknown>>(r));
+    }).then((r) => handleJson<DesignDnaConstraintBundleDto>(r));
   },
 
   extractDesignDna(
