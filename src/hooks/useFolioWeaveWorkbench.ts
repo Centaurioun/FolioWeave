@@ -18,6 +18,9 @@ import {
   type WorkspaceSnapshot,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import { resolveSafeDesignerSelection } from '../lib/designer-selection.ts';
+
+export { resolveSafeDesignerSelection };
 
 export type NavSectionId =
   | 'kontrol-merkezi'
@@ -248,61 +251,6 @@ export function resolvePreferredProjectId(
     return storedPreferredId;
   }
   return projects[0]?.projectId ?? '';
-}
-
-export function resolveSafeDesignerSelection(
-  snapshot: WorkspaceSnapshot | null,
-  target: DesignerWorkspaceSelection
-): DesignerWorkspaceSelection | null {
-  if (!snapshot) return null;
-  const file = snapshot.files.find(
-    (candidate) => candidate.fileId === target.fileId && candidate.kind === 'idml'
-  );
-  const report = snapshot.idmlReports[target.fileId];
-  if (!file || !report) return null;
-
-  const frame = target.frameId
-    ? [...report.textFrames, ...report.imageFrames].find(
-        (candidate) => candidate.frameId === target.frameId
-      )
-    : undefined;
-  const spread = target.spreadId
-    ? report.spreads.find((candidate) => candidate.spreadId === target.spreadId)
-    : undefined;
-
-  if (
-    target.frameId &&
-    (!frame || !report.spreads.some((candidate) => candidate.spreadId === frame.spreadId))
-  ) {
-    return null;
-  }
-  if (target.spreadId && !spread && !frame) return null;
-
-  const story = target.storyId
-    ? report.stories.find((candidate) => candidate.storyId === target.storyId)
-    : undefined;
-  const article = target.articleId
-    ? snapshot.articles.find((candidate) => candidate.articleId === target.articleId)
-    : undefined;
-
-  const targetStoryMatches =
-    !frame || ('parentStoryId' in frame && frame.parentStoryId === story?.storyId);
-  const safeStoryId =
-    targetStoryMatches &&
-    story?.isActive &&
-    story.storyContext === 'document-active' &&
-    story.editSafety === 'safe-editable'
-      ? story.storyId
-      : undefined;
-  const matchingSpreadId = frame?.spreadId ?? spread?.spreadId;
-
-  return {
-    fileId: file.fileId,
-    ...(matchingSpreadId ? { spreadId: matchingSpreadId } : {}),
-    ...(frame ? { frameId: frame.frameId } : {}),
-    ...(safeStoryId ? { storyId: safeStoryId } : {}),
-    ...(article ? { articleId: article.articleId } : {}),
-  };
 }
 
 export function buildProductionSteps(
@@ -822,7 +770,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
             : (snap.articles[0]?.articleId ?? null)
         );
         setDesignerSelection((current) =>
-          current ? resolveSafeDesignerSelection(snap, current) : null
+          current ? resolveSafeDesignerSelection(snap, current, snap.issuePlans[0] ?? null) : null
         );
         return true;
       } catch (err) {
@@ -1047,6 +995,21 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     return apiClient.validateEditOperation(payload);
   };
 
+  const updateDesignerSelection = useCallback(
+    (target: DesignerWorkspaceSelection | null) => {
+      if (!target) {
+        setDesignerSelection(null);
+        return;
+      }
+      const resolved = resolveSafeDesignerSelection(activeSnapshot, target, activeIssuePlan);
+      setDesignerSelection(resolved);
+      if (resolved?.articleId) {
+        setSelectedArticleId(resolved.articleId);
+      }
+    },
+    [activeIssuePlan, activeSnapshot]
+  );
+
   const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
     if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
       setStatusBanner({
@@ -1055,7 +1018,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       });
       return;
     }
-    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
+    const resolved = resolveSafeDesignerSelection(activeSnapshot, target, activeIssuePlan);
     if (!resolved) return;
 
     setDesignerSelection(resolved);
@@ -1446,6 +1409,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setSelectedArticleId,
     designerSelection,
     setDesignerSelection,
+    updateDesignerSelection,
     aiProposals,
     isBusy,
     statusBanner,

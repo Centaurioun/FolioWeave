@@ -25,17 +25,13 @@ import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
+import { resolveSupportedWorkspaceArticleId } from '../lib/designer-selection.ts';
+
+export { resolveSupportedWorkspaceArticleId };
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
 type StructuralImage = IdmlInspectionReport['imageFrames'][number];
 type StructuralTextFrame = IdmlInspectionReport['textFrames'][number];
-
-export function resolveSupportedWorkspaceArticleId(articleId: string | undefined, fileId: string, storyId: string | undefined, plan: VersionedIssuePlan | null | undefined, report: IdmlInspectionReport | undefined): string | undefined {
-  if (!articleId || !storyId || !plan || !report || report.fileId !== fileId) return undefined;
-  const planned = plan.articles.find((item) => item.articleId === articleId && item.targetIssueFileId === fileId && item.targetStoryId === storyId);
-  const story = report.stories.find((item) => item.storyId === storyId);
-  return planned && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? articleId : undefined;
-}
 
 export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrames, selectedFrameId, onSelectFrame, layers = DEFAULT_GEOMETRY_LAYERS, findings = [] }: { activeSpread: StructuralSpread; spreadImages: StructuralImage[]; spreadFrames: StructuralTextFrame[]; selectedFrameId: string | null; onSelectFrame: (frameId: string, storyId?: string | null) => void; layers?: GeometryLayers; findings?: IdmlValidationFinding[] }) {
   const unavailableObjects = [
@@ -454,6 +450,13 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     if (!activeReport) return;
     const operationEpoch = workspaceContextEpochRef.current;
     const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
+    const sourceArticleId = resolveSupportedWorkspaceArticleId(
+      workspaceSelection?.articleId,
+      activeReport.fileId,
+      targetStoryId,
+      plan,
+      activeReport
+    );
     const op: EditOperation = {
       schemaVersion: SCHEMA_VERSION,
       operationId: `op-test-${targetStoryId}`,
@@ -463,7 +466,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         storyId: targetStoryId,
         frameId: selectedFrameId ?? undefined,
       },
-      sourceArticleId: articles[0]?.articleId,
+      ...(sourceArticleId ? { sourceArticleId } : {}),
       bindingState: bindingConfirmedCheckbox ? 'confirmed' : 'inferred',
       preconditions: [
         {
@@ -851,7 +854,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 <StoryFlowReviewPanel
                   projectId={projectId}
                   plan={plan}
-                  article={articles.find((article) => article.articleId === (workspaceSelection?.articleId ?? supportedArticleId))}
+                  article={articles.find((article) => article.articleId === supportedArticleId)}
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}

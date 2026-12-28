@@ -117,3 +117,65 @@ test('issue-plan navigation appears only for an existing Story and spread target
   const stale = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': staleSpreadReport } }));
   assert.doesNotMatch(stale, /Öykü akışını ve Story hedefini mizanpajda incele/);
 });
+
+test('resolveSupportedWorkspaceArticleId resolves unique bound articles on direct clicks and fails closed on ambiguous or unsafe targets', () => {
+  const baseReport = report('frame-syn');
+  const multiStoryReport = {
+    ...baseReport,
+    stories: [
+      ...baseReport.stories,
+      { ...baseReport.stories[0]!, storyId: 'story-second', referencedByFrameIds: ['frame-second'] },
+      { ...baseReport.stories[0]!, storyId: 'story-unbound', referencedByFrameIds: ['frame-unbound'] },
+      { ...baseReport.stories[0]!, storyId: 'story-ambiguous', referencedByFrameIds: ['frame-ambiguous'] },
+      { ...baseReport.stories[0]!, storyId: 'story-hidden', isActive: false, storyContext: 'hidden-only', editSafety: 'unsupported-read-only', referencedByFrameIds: [] },
+      { ...baseReport.stories[0]!, storyId: 'story-master', isActive: false, storyContext: 'master-spread-only', editSafety: 'unsupported-read-only', referencedByFrameIds: [] },
+    ],
+  } as IdmlInspectionReport;
+
+  const multiPlan = {
+    articles: [
+      { articleId: 'article-syn', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn' },
+      { articleId: 'article-second', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-second' },
+      { articleId: 'article-amb-1', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-amb-2', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-hidden', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-hidden' },
+      { articleId: 'article-master', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-master' },
+    ],
+  } as never;
+
+  // Direct click without articleId resolves uniquely bound active safe-editable story
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-syn', multiPlan, multiStoryReport), 'article-syn');
+  // Switching from story-syn (article-syn) to story-second resolves article-second
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'story-second', multiPlan, multiStoryReport), 'article-second');
+  // Unbound story returns undefined
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-unbound', multiPlan, multiStoryReport), undefined);
+  // Ambiguous binding fails closed when articleId is omitted or unrelated
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-ambiguous', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'story-ambiguous', multiPlan, multiStoryReport), undefined);
+  // Hidden-only and master-spread-only stories never resolve article bindings
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-hidden', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-master', multiPlan, multiStoryReport), undefined);
+});
+
+test('LayoutWorkspaceView does not leak stale workspaceSelection.articleId into DesignerContextSummary or StoryFlowReviewPanel', () => {
+  const currentReport = report('frame-syn');
+  const staleSelection = { fileId: 'synthetic-idml', spreadId: 'spread-syn', frameId: 'frame-syn', storyId: 'story-syn', articleId: 'article-stale' };
+  const unboundPlan = { articles: [] } as never;
+  const html = renderToStaticMarkup(React.createElement(LayoutWorkspaceView, {
+    projectId: 'project-syn',
+    files: [{ fileId: 'synthetic-idml', originalName: 'synthetic.idml', kind: 'idml', isSampleData: true }],
+    idmlReports: { 'synthetic-idml': currentReport },
+    articles: [
+      { articleId: 'article-other', title: 'Diğer Makale' },
+      { articleId: 'article-stale', title: 'Eski Makale Başlığı' },
+    ],
+    plan: unboundPlan,
+    workspaceSelection: staleSelection,
+    onValidateOperation: async () => ({ valid: false }),
+    onRequestAISuggestion: async () => {},
+    aiAvailable: false,
+    isBusy: false,
+  } as never));
+  assert.doesNotMatch(html, /Eski Makale Başlığı/);
+  assert.doesNotMatch(html, /article-stale/);
+});

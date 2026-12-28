@@ -319,3 +319,134 @@ test('resolvePreferredProjectId, resolveSafeDesignerSelection, and buildProducti
   assert.equal(steps[2]?.detail, '1 makale · v3');
   assert.equal(steps[3]?.detail, 'approved');
 });
+
+test('resolveSafeDesignerSelection resolves unique bound articles from activeIssuePlan and fails closed on unsafe or ambiguous targets', () => {
+  const idmlReport = {
+    fileId: 'file-idml-1',
+    spreads: [{ spreadId: 'spread-1' }],
+    textFrames: [
+      { frameId: 'tf-1', spreadId: 'spread-1', parentStoryId: 'u310' },
+      { frameId: 'tf-2', spreadId: 'spread-1', parentStoryId: 'u320' },
+      { frameId: 'tf-unbound', spreadId: 'spread-1', parentStoryId: 'u330' },
+      { frameId: 'tf-ambiguous', spreadId: 'spread-1', parentStoryId: 'u340' },
+      { frameId: 'tf-orphan', spreadId: 'spread-1', parentStoryId: 'uc29' },
+      { frameId: 'tf-hidden', spreadId: 'spread-1', parentStoryId: 'u-hidden' },
+      { frameId: 'tf-master', spreadId: 'spread-1', parentStoryId: 'u-master' },
+    ],
+    imageFrames: [],
+    stories: [
+      { storyId: 'u310', isActive: true, storyContext: 'document-active', editSafety: 'safe-editable' },
+      { storyId: 'u320', isActive: true, storyContext: 'document-active', editSafety: 'safe-editable' },
+      { storyId: 'u330', isActive: true, storyContext: 'document-active', editSafety: 'safe-editable' },
+      { storyId: 'u340', isActive: true, storyContext: 'document-active', editSafety: 'safe-editable' },
+      { storyId: 'uc29', isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only' },
+      { storyId: 'u-hidden', isActive: false, storyContext: 'hidden-only', editSafety: 'unsupported-read-only' },
+      { storyId: 'u-master', isActive: false, storyContext: 'master-spread-only', editSafety: 'unsupported-read-only' },
+    ],
+  } as unknown as IdmlInspectionReport;
+
+  const activePlan = {
+    version: 1,
+    status: 'proposed',
+    articles: [
+      { articleId: 'art-1', targetIssueFileId: 'file-idml-1', targetStoryId: 'u310' },
+      { articleId: 'art-2', targetIssueFileId: 'file-idml-1', targetStoryId: 'u320' },
+      { articleId: 'art-amb-1', targetIssueFileId: 'file-idml-1', targetStoryId: 'u340' },
+      { articleId: 'art-amb-2', targetIssueFileId: 'file-idml-1', targetStoryId: 'u340' },
+      { articleId: 'art-orphan', targetIssueFileId: 'file-idml-1', targetStoryId: 'uc29' },
+      { articleId: 'art-hidden', targetIssueFileId: 'file-idml-1', targetStoryId: 'u-hidden' },
+      { articleId: 'art-master', targetIssueFileId: 'file-idml-1', targetStoryId: 'u-master' },
+    ],
+  } as unknown as VersionedIssuePlan;
+
+  const snapshot = {
+    project: { projectId: 'proj-2', name: 'P2', publicationTitle: 'Pub2', createdAt: '2026-01-02', isSampleData: false },
+    files: [
+      {
+        fileId: 'file-idml-1',
+        projectId: 'proj-2',
+        originalName: 'issue.idml',
+        sanitizedName: 'issue.idml',
+        kind: 'idml',
+        mimeType: 'application/zip',
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        uploadedAt: '2026-01-02',
+        status: 'parsed',
+        proofKind: 'approximate-idml-preview',
+        isSampleData: false,
+      },
+    ],
+    idmlReports: { 'file-idml-1': idmlReport },
+    articles: [
+      { articleId: 'art-1' },
+      { articleId: 'art-2' },
+      { articleId: 'art-amb-1' },
+      { articleId: 'art-amb-2' },
+      { articleId: 'art-orphan' },
+      { articleId: 'art-hidden' },
+      { articleId: 'art-master' },
+    ],
+    issuePlans: [activePlan],
+    issueCompositions: [],
+    designProfile: {},
+    archetypes: [],
+  } as unknown as WorkspaceSnapshot;
+
+  // Quality Control jump (articleId omitted) resolves unique bound article
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-1', storyId: 'u310' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-1', storyId: 'u310', articleId: 'art-1' }
+  );
+
+  // Story switch carrying previous story's articleId resolves the newly selected story's unique articleId
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-2', storyId: 'u320', articleId: 'art-1' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-2', storyId: 'u320', articleId: 'art-2' }
+  );
+
+  // Unbound story omits articleId even if caller passed a stale articleId
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-unbound', storyId: 'u330', articleId: 'art-1' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-unbound', storyId: 'u330' }
+  );
+
+  // Ambiguous binding omits articleId when omitted or mismatched
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-ambiguous', storyId: 'u340' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-ambiguous', storyId: 'u340' }
+  );
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-ambiguous', storyId: 'u340', articleId: 'art-1' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-ambiguous', storyId: 'u340' }
+  );
+
+  // Spread-only, orphan, hidden-only, and master-spread-only targets omit articleId
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', spreadId: 'spread-1', articleId: 'art-1' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1' }
+  );
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-orphan', storyId: 'uc29', articleId: 'art-orphan' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-orphan' }
+  );
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-hidden', storyId: 'u-hidden', articleId: 'art-hidden' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-hidden' }
+  );
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-master', storyId: 'u-master', articleId: 'art-master' }, activePlan),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-master' }
+  );
+
+  // Explicit null plan fails closed and omits articleId
+  assert.deepEqual(
+    resolveSafeDesignerSelection(snapshot, { fileId: 'file-idml-1', frameId: 'tf-1', storyId: 'u310', articleId: 'art-1' }, null),
+    { fileId: 'file-idml-1', spreadId: 'spread-1', frameId: 'tf-1', storyId: 'u310' }
+  );
+
+  // App.tsx routes LayoutWorkspaceView selection changes through updateDesignerSelection
+  const appSource = readRepoFile('src/App.tsx');
+  assert.match(appSource, /onWorkspaceSelectionChange=\{updateDesignerSelection\}/);
+  assert.doesNotMatch(appSource, /onWorkspaceSelectionChange=\{setDesignerSelection\}/);
+});

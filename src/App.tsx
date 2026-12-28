@@ -68,7 +68,7 @@ export default function App({ initialHealth }: AppProps) {
     selectedArticleId,
     setSelectedArticleId,
     designerSelection,
-    setDesignerSelection,
+    updateDesignerSelection,
     aiProposals,
     isBusy,
     statusBanner,
@@ -651,7 +651,7 @@ export default function App({ initialHealth }: AppProps) {
               issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
-              onWorkspaceSelectionChange={setDesignerSelection}
+              onWorkspaceSelectionChange={updateDesignerSelection}
             /></Suspense>
           )}
 
