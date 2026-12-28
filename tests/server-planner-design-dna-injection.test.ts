@@ -425,3 +425,111 @@ test('5. Sample projects and non-sample projects without Design DNA extraction f
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('6. StoryFlowReviewService.continuation accepts unlocked active-era extracted archetypes and refuses rejected ones', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-storyflow-active-'));
+  const repo = await createLeasedTestProjectRepository(tmpDir);
+  try {
+    await repo.ensureInitialized();
+    const project = repo.createProject({
+      name: 'Story Flow Active-Era Reconciliation Project',
+      publicationTitle: 'FolioWeave Story Flow Active',
+    });
+
+    const idmlIngest = await repo.ingestBuffer(
+      project.projectId,
+      'two-stories-with-orphan.idml',
+      await buildSyntheticIdmlBuffer('two-stories-with-orphan'),
+      false
+    );
+    await repo.ingestBuffer(
+      project.projectId,
+      'simple-article.docx',
+      await buildSyntheticDocxBuffer('simple-article'),
+      false
+    );
+
+    const snapshot = repo.getWorkspaceSnapshot(project.projectId)!;
+    const article = snapshot.articles[0]!;
+    const activeArchetype = snapshot.archetypes[0]!;
+    const initialPlan = snapshot.issuePlans[0]!;
+
+    repo.saveIssuePlan({
+      ...initialPlan,
+      version: initialPlan.version + 1,
+      articles: [
+        {
+          articleId: article.articleId,
+          position: 1,
+          sectionLabel: 'Deneme & İnceleme',
+          archetypeCandidates: [activeArchetype.archetypeId],
+          estimatedPages: estimateHeuristicPageRange(article, activeArchetype),
+          targetIssueFileId: idmlIngest.file.fileId,
+          targetStoryId: 'u310',
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: true,
+        },
+      ],
+    });
+
+    const savedPlan = repo.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+    const storyFlow = new StoryFlowReviewService(repo);
+    const analysis = await storyFlow.analyze(project.projectId, {
+      planId: savedPlan.planId,
+      articleId: article.articleId,
+      idmlFileId: idmlIngest.file.fileId,
+      storyId: 'u310',
+      expectedPlanVersion: savedPlan.version,
+      expectedIdmlSha256: idmlIngest.file.sha256,
+      expectedArticleSha256: article.sourceSha256,
+    });
+
+    const validContinuation = await storyFlow.continuation(project.projectId, {
+      planId: savedPlan.planId,
+      articleId: article.articleId,
+      idmlFileId: idmlIngest.file.fileId,
+      storyId: 'u310',
+      expectedPlanVersion: savedPlan.version,
+      expectedIdmlSha256: idmlIngest.file.sha256,
+      expectedArticleSha256: article.sourceSha256,
+      expectedPlanDigest: analysis.planDigest,
+    });
+
+    assert.equal(validContinuation.result.status, 'proposed');
+    assert.ok(validContinuation.result.alternatives.length >= 2);
+    assert.equal(validContinuation.result.nativeLayoutVerified, false);
+
+    // Rejecting the active-era archetype must now refuse continuation even for an unlocked article
+    const summary = repo.getDesignDnaSummary(project.projectId)!;
+    repo.reviewDesignDnaArchetype(project.projectId, activeArchetype.archetypeId, {
+      decision: 'rejected',
+      actorId: 'editor-test',
+      reason: 'Bu sayı için reddedildi.',
+      expectedEraId: summary.activeEraId,
+      expectedStateVersion: summary.stateVersion,
+    });
+
+    const rejectedContinuation = await storyFlow.continuation(project.projectId, {
+      planId: savedPlan.planId,
+      articleId: article.articleId,
+      idmlFileId: idmlIngest.file.fileId,
+      storyId: 'u310',
+      expectedPlanVersion: savedPlan.version,
+      expectedIdmlSha256: idmlIngest.file.sha256,
+      expectedArticleSha256: article.sourceSha256,
+      expectedPlanDigest: analysis.planDigest,
+    });
+
+    assert.equal(rejectedContinuation.result.status, 'refused');
+    assert.ok(
+      rejectedContinuation.result.diagnostics.some((d) =>
+        d.message.includes('MISSING_OR_UNSUPPORTED_ARCHETYPE')
+      ),
+      `Expected MISSING_OR_UNSUPPORTED_ARCHETYPE diagnostic, got ${JSON.stringify(rejectedContinuation.result.diagnostics)}`
+    );
+  } finally {
+    await releaseLeasedTestProjectRepository(repo);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -47,6 +47,35 @@ function digestBytes(bytes: Buffer): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
+function reconcileValidatedActiveEraArchetypes(
+  result: ReturnType<typeof planWholeIssue>,
+  plan: VersionedIssuePlan,
+  hasDesignDnaContext: boolean,
+): ReturnType<typeof planWholeIssue> {
+  if (!hasDesignDnaContext) return result;
+  const plannedByArticleId = new Map(plan.articles.map((item) => [item.articleId, item]));
+  let changed = false;
+  const placements = result.placements.map((placement) => {
+    const planned = plannedByArticleId.get(placement.articleId);
+    if (
+      !planned ||
+      planned.locked ||
+      placement.archetypeCandidates.length !== 1 ||
+      placement.archetypeCandidates[0] !== UNASSIGNED_ARCHETYPE_ID ||
+      planned.archetypeCandidates.length === 0 ||
+      planned.archetypeCandidates.some((id) => id === UNASSIGNED_ARCHETYPE_ID)
+    ) {
+      return placement;
+    }
+    changed = true;
+    return {
+      ...placement,
+      archetypeCandidates: [...planned.archetypeCandidates],
+    };
+  });
+  return changed ? { ...result, placements } : result;
+}
+
 function refusedResult(plan: VersionedIssuePlan, sourceIdmlSha256: string, code: 'whole-issue-schedule-required' | 'optimizer-infeasible', message: string): StoryContinuationPlanningResult {
   return StoryContinuationPlanningResultSchema.parse({
     schemaVersion: SCHEMA_VERSION,
@@ -240,14 +269,29 @@ export class StoryFlowReviewService {
       this.repository.buildProjectDesignDnaBundle(plan.projectId)
     );
     if (designDnaContext) {
+      const candidateIds = plan.articles.flatMap((item) => item.archetypeCandidates);
       const crossEraViolation = findCrossEraArchetypeViolation(
         this.repository,
         plan.projectId,
         designDnaContext.targetDesignEraId,
-        plan.articles.flatMap((item) => item.archetypeCandidates)
+        candidateIds
       );
       if (crossEraViolation) {
         return { reason: crossEraViolation };
+      }
+      try {
+        designDnaContext.designDnaProvider.assertEraCompatibility(
+          designDnaContext.targetDesignEraId,
+          candidateIds
+        );
+      } catch (error) {
+        if (error instanceof Error) {
+          return { reason: error.message };
+        }
+        return {
+          reason:
+            'MISSING_OR_UNSUPPORTED_ARCHETYPE: Plan archetype candidates failed Design DNA era compatibility validation.',
+        };
       }
     }
 
@@ -324,7 +368,11 @@ export class StoryFlowReviewService {
             sectionRole: section.sectionRole,
             orderIndex: orderByRole.get(section.sectionRole)!,
           }));
-        const result = planWholeIssue({ ...baseInput, sectionConstraints: legacyDisplayMappings });
+        const result = reconcileValidatedActiveEraArchetypes(
+          planWholeIssue({ ...baseInput, sectionConstraints: legacyDisplayMappings }),
+          plan,
+          Boolean(designDnaContext)
+        );
         return { result, reason: '' };
       }
 
@@ -336,10 +384,14 @@ export class StoryFlowReviewService {
       )) {
         return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
       }
-      const result = planWholeIssue({
-        ...baseInput,
-        ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
-      });
+      const result = reconcileValidatedActiveEraArchetypes(
+        planWholeIssue({
+          ...baseInput,
+          ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
+        }),
+        plan,
+        Boolean(designDnaContext)
+      );
       return { result, reason: '' };
     } catch (error) {
       if (
