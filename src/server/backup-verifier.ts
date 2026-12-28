@@ -113,11 +113,11 @@ export interface ApplicationPayloadNormalizationResult {
   };
 }
 
-function ownedByCurrentUser(uid: number): boolean {
+export function ownedByCurrentUser(uid: number): boolean {
   return process.getuid === undefined || uid === process.getuid();
 }
 
-function requireAbsolutePath(value: string, label: string): string {
+export function requireAbsolutePath(value: string, label: string): string {
   if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) {
     throw new Error(`${label} must be absolute`);
   }
@@ -128,7 +128,16 @@ function requireAbsolutePath(value: string, label: string): string {
   return resolved;
 }
 
-async function requirePrivateDirectory(value: string, label: string): Promise<string> {
+export async function requireDirectory(value: string, label: string): Promise<string> {
+  const root = requireAbsolutePath(value, label);
+  const metadata = await lstat(root);
+  if (!metadata.isDirectory() || metadata.isSymbolicLink() || !ownedByCurrentUser(metadata.uid)) {
+    throw new Error(`${label} must be an owned, non-symlink directory`);
+  }
+  return await realpath(root);
+}
+
+export async function requirePrivateDirectory(value: string, label: string): Promise<string> {
   const root = requireAbsolutePath(value, label);
   const metadata = await lstat(root);
   if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) {
@@ -149,7 +158,7 @@ async function ensurePrivateDirectory(value: string, label: string): Promise<str
   }
 }
 
-async function syncDirectory(value: string): Promise<void> {
+export async function syncDirectory(value: string): Promise<void> {
   const file = await open(value, constants.O_RDONLY);
   try {
     await file.sync();
@@ -158,7 +167,21 @@ async function syncDirectory(value: string): Promise<void> {
   }
 }
 
-async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
+export async function syncTreeDirectories(root: string): Promise<void> {
+  for (const name of await readdir(root)) {
+    const target = join(root, name);
+    const metadata = await lstat(target);
+    if (metadata.isDirectory() && !metadata.isSymbolicLink()) await syncTreeDirectories(target);
+  }
+  await syncDirectory(root);
+}
+
+export async function pathExists(value: string): Promise<boolean> {
+  try { await lstat(value); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
+
+export async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
   const before = await lstat(filePath);
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
@@ -198,6 +221,27 @@ async function readPrivateManifestFile(filePath: string, maxBytes: number, label
   } finally {
     await handle.close();
   }
+}
+
+export async function writePrivateFileWithIdentity(filePath: string, bytes: Buffer): Promise<VerifiedFileIdentity> {
+  const handle = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
+  let fdStat: Awaited<ReturnType<typeof handle.stat>>;
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    fdStat = await handle.stat();
+  } finally {
+    await handle.close();
+  }
+  await chmod(filePath, 0o600);
+  const finalStat = await lstat(filePath);
+  if (
+    !finalStat.isFile() || finalStat.isSymbolicLink() || finalStat.nlink !== 1 || (finalStat.mode & 0o077) !== 0 ||
+    !ownedByCurrentUser(finalStat.uid) || finalStat.dev !== fdStat.dev || finalStat.ino !== fdStat.ino || finalStat.size !== bytes.length
+  ) {
+    throw new Error(`${filePath} changed while being written`);
+  }
+  return { sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), dev: fdStat.dev, ino: fdStat.ino };
 }
 
 async function replacePrivateFile(filePath: string, bytes: Buffer): Promise<void> {

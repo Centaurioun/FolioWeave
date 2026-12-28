@@ -2,18 +2,27 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir, hostname as osHostname } from 'node:os';
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
-  streamCopyAndHashPrivateFile,
+  ownedByCurrentUser,
+  pathExists as exists,
+  readPrivateManifestFile as readPrivateFile,
+  requireAbsolutePath as requireAbsolute,
+  requireDirectory,
+  requirePrivateDirectory,
   streamCopyAndHashPrivateFileWithIdentity,
   streamHashPrivateFileWithIdentity,
+  syncDirectory,
+  syncTreeDirectories,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
+  writePrivateFileWithIdentity as writePrivateFile,
   type BackupPayloadFileEntry,
   type RepositoryDryRunResult,
   type VerifiedFileDigest,
+  type VerifiedFileIdentity,
 } from './backup-verifier.ts';
 import {
   PROJECT_SOURCE_FILE_ID,
@@ -147,10 +156,13 @@ export class RestorePostPublishSyncError extends Error {
   readonly target: string;
   readonly parent: string;
 
-  constructor(target: string, parent: string, cause: unknown) {
+  constructor(target: string, parent: string, cause: unknown, stage: 'parent-sync' | 'post-rename-verification' = 'parent-sync') {
     const detail = cause instanceof Error ? cause.message : String(cause);
+    const reason = stage === 'post-rename-verification'
+      ? `post-rename verification failed (${detail})`
+      : `syncing parent directory ${parent} failed (${detail})`;
     super(
-      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      `Restore published at ${target}, but ${reason}; ` +
       'the restored destination is already in place and was not rolled back',
       { cause },
     );
@@ -475,16 +487,16 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     stagedCreated = true;
     await mkdir(join(staged, SOURCES), { mode: 0o700 });
     const verifiedDigests = new Map<string, VerifiedFileDigest>();
+    const expectedIdentities = new Map<string, { dev: number; ino: number }>();
     for (const item of manifest.files) {
       const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
       const destinationPath = item.path === WORKSPACE ? join(staged, WORKSPACE) : join(staged, SOURCES, item.path.slice(SOURCES.length + 1));
-      const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
+      const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
       options.onFileHashed?.({ path: item.path, phase: 'transfer' });
       if (copied.sizeBytes !== item.sizeBytes || copied.sha256 !== item.sha256) throw new Error(`Backup payload integrity check failed: ${item.path}`);
-      verifiedDigests.set(item.path, copied);
+      verifiedDigests.set(item.path, { sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+      expectedIdentities.set(item.path, { dev: copied.dev, ino: copied.ino });
     }
-    await syncDirectory(join(staged, SOURCES));
-    await syncDirectory(staged);
     const projectStoreResult = await verifyProjectStore(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
@@ -493,7 +505,10 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await publishStagedRestore(parent, staged, target, options);
+    await syncDirectory(join(staged, SOURCES));
+    await publishStagedRestore(parent, staged, target, options, {
+      prePublishSeal: () => verifyPersistedLocalPayloadForPublication(staged, manifest.files, expectedIdentities, manifest.totalBytes, maxBytes, 'Local restore'),
+    });
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
@@ -577,24 +592,7 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
-    // Delta re-hash only files modified or newly created during normalization.
-    const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
-    for (const relPath of deltaPaths) {
-      validateApplicationFilePath(relPath);
-      const previous = state.fileMap.get(relPath);
-      const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
-      if (!previous && state.fileMap.size + 1 > maxFiles) {
-        throw new Error('Application backup exceeds configured file or byte limit');
-      }
-      const updated = await streamHashPrivateFileWithIdentity(join(payload, ...relPath.split('/')), remainingBytes, relPath);
-      options.onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
-      state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
-      state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
-      state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
-      if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
-        throw new Error('Application backup exceeds configured file or byte limit');
-      }
-    }
+    await rehashApplicationNormalizationDeltas(payload, modifiedPaths, addedPaths, state, maxFiles, maxBytes, options.onFileHashed);
 
     const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     await syncTreeDirectories(payload);
@@ -686,39 +684,47 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     // workspace has no required or retained source blobs. Keep this mutation in
     // the authorized restore staging path, not in the read-only verifier.
     await mkdir(join(staged, 'projects-v1', SOURCES), { mode: 0o700 });
-    const verifiedDigests = new Map<string, VerifiedFileDigest>();
-    let streamedBytes = 0;
+    const state: ApplicationTransferState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
     for (const file of manifest.files) {
       const sourcePath = join(payload, ...file.path.split('/'));
       const destinationPath = join(staged, ...file.path.split('/'));
       await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-      const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes - streamedBytes, file.path);
+      const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes - state.totalBytes, file.path);
       options.onFileHashed?.({ path: file.path, phase: 'transfer' });
       if (copied.sizeBytes !== file.sizeBytes || copied.sha256 !== file.sha256) {
         throw new Error(`Application backup payload integrity check failed: ${file.path}`);
       }
-      streamedBytes += copied.sizeBytes;
-      verifiedDigests.set(file.path, copied);
+      state.totalBytes += copied.sizeBytes;
+      state.fileMap.set(file.path, { path: file.path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+      state.identityMap.set(file.path, { dev: copied.dev, ino: copied.ino });
     }
-    if (streamedBytes !== totalBytes) {
+    if (state.totalBytes !== totalBytes) {
       throw new Error('Application backup has inconsistent size metadata');
     }
     const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
-      verifiedDigests,
+      verifiedDigests: state.fileMap,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
       dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
+    await rehashApplicationNormalizationDeltas(staged, payloadVerification.modifiedPaths, payloadVerification.addedPaths, state, maxFiles, maxBytes, options.onFileHashed);
+    const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const restoreStateIdentity = await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
       schemaVersion: 1,
       format: 'folioweave-restore-state-v1',
       approvalStoreId: randomUUID(),
       authorizationResetRequired: true,
     })));
     await syncTreeDirectories(staged);
-    await publishStagedRestore(parent, staged, target, options);
+    const extraRootFiles = new Map([[APPLICATION_RESTORE_STATE, restoreStateIdentity]]);
+    await publishStagedRestore(parent, staged, target, options, {
+      prePublishSeal: () => verifyPersistedApplicationPayloadForPublication(
+        staged, normalizedFiles, state.identityMap, state.totalBytes, maxFiles, maxBytes, 'Application restore', extraRootFiles,
+      ),
+      expectedRestoreState: restoreStateIdentity,
+    });
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
@@ -782,6 +788,58 @@ async function collectApplicationStore(
   }
 }
 
+async function rehashApplicationNormalizationDeltas(
+  payloadRoot: string,
+  modifiedPaths: readonly string[],
+  addedPaths: readonly string[],
+  state: ApplicationTransferState,
+  maxFiles: number,
+  maxBytes: number,
+  onFileHashed?: LocalBackupOptions['onFileHashed'],
+): Promise<void> {
+  const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
+  for (const relPath of deltaPaths) {
+    validateApplicationFilePath(relPath);
+    const previous = state.fileMap.get(relPath);
+    const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
+    if (!previous && state.fileMap.size + 1 > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
+    const updated = await streamHashPrivateFileWithIdentity(join(payloadRoot, ...relPath.split('/')), remainingBytes, relPath);
+    onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
+    state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
+    state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
+    state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
+    if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
+  }
+}
+
+async function verifyPersistedFileEntries(
+  resolvePath: (entryPath: string) => string,
+  expectedFiles: readonly BackupPayloadFileEntry[],
+  expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
+  expectedTotalBytes: number,
+  maxBytes: number,
+  label: string,
+): Promise<void> {
+  let verifiedTotalBytes = 0;
+  for (const entry of expectedFiles) {
+    let actual: VerifiedFileIdentity;
+    try { actual = await streamHashPrivateFileWithIdentity(resolvePath(entry.path), maxBytes, entry.path); }
+    catch { throw new Error(`${label} final pre-publication integrity check failed: ${entry.path}`); }
+    const expectedIdentity = expectedIdentities.get(entry.path);
+    if (
+      actual.sizeBytes !== entry.sizeBytes || actual.sha256 !== entry.sha256 ||
+      !expectedIdentity || actual.dev !== expectedIdentity.dev || actual.ino !== expectedIdentity.ino
+    ) {
+      throw new Error(`${label} final pre-publication integrity check failed: ${entry.path}`);
+    }
+    verifiedTotalBytes += actual.sizeBytes;
+    if (verifiedTotalBytes > maxBytes) throw new Error(`${label} final pre-publication integrity check failed: ${entry.path}`);
+  }
+  if (verifiedTotalBytes !== expectedTotalBytes) {
+    throw new Error(`${label} final pre-publication integrity check failed: total byte count mismatch`);
+  }
+}
+
 async function verifyPersistedApplicationPayloadForPublication(
   payload: string,
   expectedFiles: readonly BackupPayloadFileEntry[],
@@ -789,43 +847,38 @@ async function verifyPersistedApplicationPayloadForPublication(
   expectedTotalBytes: number,
   maxFiles: number,
   maxBytes: number,
+  label = 'Application backup',
+  extraRootFiles?: ReadonlyMap<string, VerifiedFileIdentity>,
 ): Promise<void> {
-  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
+  const rootEntries = (await readdir(payload)).sort();
+  const expectedRootEntries = [...APP_STORE_ROOTS, ...(extraRootFiles ? extraRootFiles.keys() : [])].sort();
+  if (rootEntries.join('\0') !== expectedRootEntries.join('\0')) {
+    throw new Error(`${label} payload changed unexpectedly before publication`);
+  }
+  const ignoredRootFiles = extraRootFiles ? new Set(extraRootFiles.keys()) : undefined;
+  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles, ignoredRootFiles);
   if (onDiskPaths.size !== expectedFiles.length) {
-    throw new Error('Application backup payload changed unexpectedly before publication');
+    throw new Error(`${label} payload changed unexpectedly before publication`);
   }
   const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
   for (const relPath of onDiskPaths) {
     if (!expectedByPath.has(relPath)) {
-      throw new Error(`Application backup payload contains an untracked file before publication: ${relPath}`);
+      throw new Error(`${label} payload contains an untracked file before publication: ${relPath}`);
     }
   }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = join(payload, ...entry.path.split('/'));
-    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
+  await verifyPersistedFileEntries(
+    (entryPath) => join(payload, ...entryPath.split('/')),
+    expectedFiles, expectedIdentities, expectedTotalBytes, maxBytes, label,
+  );
+  if (extraRootFiles) {
+    for (const [name, expected] of extraRootFiles) {
+      await verifyPersistedFileEntries(
+        () => join(payload, name),
+        [{ path: name, sizeBytes: expected.sizeBytes, sha256: expected.sha256 }],
+        new Map([[name, { dev: expected.dev, ino: expected.ino }]]),
+        expected.sizeBytes, maxBytes, label,
+      );
     }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Application backup final pre-publication integrity check failed: total byte count mismatch');
   }
 }
 
@@ -835,10 +888,11 @@ async function verifyPersistedLocalPayloadForPublication(
   expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
   expectedTotalBytes: number,
   maxBytes: number,
+  label = 'Local backup',
 ): Promise<void> {
   const rootEntries = (await readdir(target)).sort();
   if (rootEntries.join('\0') !== [SOURCES, WORKSPACE].sort().join('\0')) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected root entries');
+    throw new Error(`${label} final pre-publication integrity check failed: unexpected root entries`);
   }
   const sourceDir = join(target, SOURCES);
   await requirePrivateDirectory(sourceDir, 'backup source bytes directory');
@@ -847,38 +901,15 @@ async function verifyPersistedLocalPayloadForPublication(
   );
   const actualSourceNames = await readdir(sourceDir);
   if (actualSourceNames.length !== expectedSourceNames.size || actualSourceNames.some((name) => !expectedSourceNames.has(name))) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected source entries');
+    throw new Error(`${label} final pre-publication integrity check failed: unexpected source entries`);
   }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = entry.path === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, entry.path.slice(SOURCES.length + 1));
-    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Local backup final pre-publication integrity check failed: total byte count mismatch');
-  }
+  await verifyPersistedFileEntries(
+    (entryPath) => (entryPath === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, entryPath.slice(SOURCES.length + 1))),
+    expectedFiles, expectedIdentities, expectedTotalBytes, maxBytes, label,
+  );
 }
 
-async function scanApplicationPayloadPaths(payload: string, maxFiles: number): Promise<Set<string>> {
+async function scanApplicationPayloadPaths(payload: string, maxFiles: number, ignoredRootFiles?: ReadonlySet<string>): Promise<Set<string>> {
   const paths = new Set<string>();
   const visit = async (current: string, relativePath: string): Promise<void> => {
     const metadata = await lstat(current);
@@ -896,17 +927,11 @@ async function scanApplicationPayloadPaths(payload: string, maxFiles: number): P
       if (paths.size > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
     }
   };
-  for (const name of (await readdir(payload)).sort()) await visit(join(payload, name), name);
-  return paths;
-}
-
-async function syncTreeDirectories(root: string): Promise<void> {
-  for (const name of await readdir(root)) {
-    const target = join(root, name);
-    const metadata = await lstat(target);
-    if (metadata.isDirectory() && !metadata.isSymbolicLink()) await syncTreeDirectories(target);
+  for (const name of (await readdir(payload)).sort()) {
+    if (ignoredRootFiles?.has(name)) continue;
+    await visit(join(payload, name), name);
   }
-  await syncDirectory(root);
+  return paths;
 }
 
 async function publishStagedRestore(
@@ -914,6 +939,7 @@ async function publishStagedRestore(
   staged: string,
   target: string,
   options: LocalBackupOptions = {},
+  sealOptions: { prePublishSeal?: () => Promise<void>; expectedRestoreState?: VerifiedFileIdentity } = {},
 ): Promise<void> {
   const finalParent = await realpath(parent);
   if (finalParent !== parent || await exists(target)) {
@@ -923,13 +949,39 @@ async function publishStagedRestore(
   await chmod(staged, 0o700);
   await options.fault?.('before-publish-staged-sync');
   await syncDirectory(staged);
+  await sealOptions.prePublishSeal?.();
+  const stagedStat = await lstat(staged);
+  if (!stagedStat.isDirectory() || stagedStat.isSymbolicLink() || !ownedByCurrentUser(stagedStat.uid) || (stagedStat.mode & 0o777) !== 0o700) {
+    throw new Error('Staged restore root is not an owned 0700 non-symlink directory');
+  }
   await options.fault?.('before-publish-rename');
+  if (await realpath(parent) !== parent || await exists(target)) {
+    throw new Error('Restore destination changed or already exists');
+  }
   await rename(staged, target);
   try {
     await options.fault?.('after-publish-rename-before-parent-sync');
     await syncDirectory(parent);
   } catch (error) {
-    throw new RestorePostPublishSyncError(target, parent, error);
+    throw new RestorePostPublishSyncError(target, parent, error, 'parent-sync');
+  }
+  try {
+    const liveStat = await lstat(target);
+    if (
+      !liveStat.isDirectory() || liveStat.isSymbolicLink() || !ownedByCurrentUser(liveStat.uid) ||
+      (liveStat.mode & 0o777) !== 0o700 || liveStat.dev !== stagedStat.dev || liveStat.ino !== stagedStat.ino
+    ) {
+      throw new Error('Published restore root identity or permissions changed after rename');
+    }
+    if (sealOptions.expectedRestoreState) {
+      const expected = sealOptions.expectedRestoreState;
+      const actual = await streamHashPrivateFileWithIdentity(join(target, APPLICATION_RESTORE_STATE), MAX_MANIFEST_BYTES, APPLICATION_RESTORE_STATE);
+      if (actual.sizeBytes !== expected.sizeBytes || actual.sha256 !== expected.sha256 || actual.dev !== expected.dev || actual.ino !== expected.ino) {
+        throw new Error('Published application restore marker identity or integrity changed after rename');
+      }
+    }
+  } catch (error) {
+    throw new RestorePostPublishSyncError(target, parent, error, 'post-rename-verification');
   }
 }
 
@@ -983,60 +1035,7 @@ function checkedLimit(value: number, ceiling: number, label: string): number {
   return value;
 }
 
-function requireAbsolute(value: string, label: string): string {
-  if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) throw new Error(`${label} must be absolute`);
-  const resolved = resolve(value);
-  if (resolved !== value) throw new Error(`${label} must not contain traversal or noncanonical segments`);
-  return resolved;
-}
-
-async function requirePrivateDirectory(value: string, label: string): Promise<string> {
-  const root = requireAbsolute(value, label);
-  const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) throw new Error(`${label} must be an owner-only, owned, non-symlink directory`);
-  return await realpath(root);
-}
-
-async function requireDirectory(value: string, label: string): Promise<string> {
-  const root = requireAbsolute(value, label);
-  const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || !ownedByCurrentUser(metadata.uid)) throw new Error(`${label} must be an owned, non-symlink directory`);
-  return await realpath(root);
-}
-
-async function readPrivateFile(value: string, maxBytes: number, label: string): Promise<Buffer> {
-  const before = await lstat(value);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  const file = await open(value, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  try {
-    const after = await file.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || !ownedByCurrentUser(after.uid) || before.dev !== after.dev || before.ino !== after.ino || after.size > maxBytes) throw new Error(`${label} changed while being read`);
-    const bytes = await file.readFile();
-    if (bytes.length !== after.size) throw new Error(`${label} changed while being read`);
-    const finalStat = await lstat(value);
-    if (!finalStat.isFile() || finalStat.isSymbolicLink() || finalStat.nlink !== 1 || (finalStat.mode & 0o077) !== 0 || !ownedByCurrentUser(finalStat.uid) || finalStat.dev !== after.dev || finalStat.ino !== after.ino || finalStat.size !== bytes.length) throw new Error(`${label} changed while being read`);
-    return bytes;
-  } finally { await file.close(); }
-}
-
-async function writePrivateFile(filePath: string, bytes: Buffer): Promise<void> {
-  const file = await open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
-  await chmod(filePath, 0o600);
-}
-
-async function syncDirectory(value: string): Promise<void> {
-  const file = await open(value, constants.O_RDONLY);
-  try { await file.sync(); } finally { await file.close(); }
-}
-
-async function exists(value: string): Promise<boolean> {
-  try { await lstat(value); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
-}
-
 function digest(bytes: Buffer): string { return createHash('sha256').update(bytes).digest('hex'); }
-function ownedByCurrentUser(uid: number): boolean { return process.getuid === undefined || uid === process.getuid(); }
 function isWithin(parent: string, child: string): boolean {
   const path = relative(parent, child);
   return path === '' || (!path.startsWith(`..${sep}`) && path !== '..' && !isAbsolute(path));
