@@ -12,6 +12,7 @@ import { FileUploadButton } from './FileUploadButton.tsx';
 import {
   IdmlInspectionReport,
   UploadedFileRecord,
+  orderDeclaredSpreads,
 } from '../../packages/contracts/src/index.ts';
 import { buildIdmlSpreadPreview } from '../../packages/idml-core/src/structural-preview.ts';
 
@@ -351,7 +352,7 @@ export const IdmlInspectorView: React.FC<IdmlInspectorViewProps> = ({
               </div>
 
               {activeTab === 'preview' && (() => {
-                const documentSpreads = currentReport.spreads.filter((spread) => spread.spreadType === 'document-spread');
+                const documentSpreads = orderDeclaredSpreads(currentReport.spreads, 'document-spread');
                 const selectedSpreadId = documentSpreads.some((spread) => spread.spreadId === previewSpreadId)
                   ? previewSpreadId!
                   : documentSpreads[0]?.spreadId;

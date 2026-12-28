@@ -1,6 +1,13 @@
 import { z } from 'zod';
 
 export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export {
+  IdmlSpreadRecordSchema,
+  buildDeclaredSpreadOrderMap,
+  orderDeclaredSpreads,
+} from './idml-spread.ts';
+export type { IdmlSpreadRecord } from './idml-spread.ts';
+import { IdmlGeometryBoundsSchema, IdmlSpreadRecordSchema } from './idml-spread.ts';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -150,10 +157,6 @@ export const IdmlStoryRecordSchema = z.object({
 
 export type IdmlStoryRecord = z.infer<typeof IdmlStoryRecordSchema>;
 
-const IdmlGeometryBoundsSchema = z.object({
-  top: z.number(), left: z.number(), bottom: z.number(), right: z.number(),
-});
-
 /** Additive geometry evidence. Optional so stored schema 1.0.0 reports remain readable. */
 const IdmlGeometryEvidenceSchema = z.object({
   version: z.literal('1.0.0'),
@@ -229,36 +232,6 @@ export const IdmlImageFrameRecordSchema = z.object({
 });
 
 export type IdmlImageFrameRecord = z.infer<typeof IdmlImageFrameRecordSchema>;
-
-export const IdmlSpreadRecordSchema = z.object({
-  spreadId: z.string().min(1),
-  filePath: z.string().min(1),
-  spreadType: z.enum(['document-spread', 'master-spread']),
-  pageCount: z.number().int().nonnegative(),
-  pages: z.array(
-    z.object({
-      pageId: z.string(),
-      name: z.string(),
-      appliedMaster: z.string().nullable(),
-      geometricBounds: z
-        .object({
-          top: z.number(),
-          left: z.number(),
-          bottom: z.number(),
-          right: z.number(),
-        })
-        .nullable(),
-      rawBounds: IdmlGeometryBoundsSchema.nullable().optional(),
-      worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
-      coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
-      polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
-    })
-  ),
-  textFrameIds: z.array(z.string()),
-  imageFrameIds: z.array(z.string()),
-});
-
-export type IdmlSpreadRecord = z.infer<typeof IdmlSpreadRecordSchema>;
 
 export const IdmlStyleRecordSchema = z.object({
   styleId: z.string().min(1),

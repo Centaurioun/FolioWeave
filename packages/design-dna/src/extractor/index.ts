@@ -1,4 +1,4 @@
-import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
+import { orderDeclaredSpreads, type IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import { extractPageGeometries } from './geometry.ts';
 import { extractGridStructure } from './grids.ts';
 import { extractWhitespaceMetrics } from './whitespace.ts';
@@ -25,8 +25,8 @@ export function extractPublicationLayoutFeatures(
 ): ExtractedPublicationFeatures {
   const spreadsFeatures: ExtractedSpreadFeatures[] = [];
 
-  // Filter spreads: only document-spreads for layout archetypes
-  const docSpreads = report.spreads.filter((s) => s.spreadType === 'document-spread');
+  // Filter declared document spreads in canonical designmap.xml order for layout archetypes
+  const docSpreads = orderDeclaredSpreads(report.spreads, 'document-spread');
 
   for (let spreadIdx = 0; spreadIdx < docSpreads.length; spreadIdx++) {
     const spread = docSpreads[spreadIdx];

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {
   SCHEMA_VERSION,
+  orderDeclaredSpreads,
   validateStoryTarget,
   type EditOperation,
   type IdmlInspectionReport,
@@ -41,27 +42,18 @@ export function buildComposedIdmlPageLookup(idmlReport: IdmlInspectionReport): {
   readonly pageIndexById: Map<string, number>;
   readonly pageOriginById: Map<string, { readonly top: number; readonly left: number }>;
 } {
-  const docSpreads = idmlReport.spreads.filter((s) => s.spreadType === 'document-spread');
+  const docSpreads = orderDeclaredSpreads(idmlReport.spreads, 'document-spread');
   const docPages = docSpreads.flatMap((s) => s.pages);
   const pageOriginById = new Map<string, { readonly top: number; readonly left: number }>();
-  for (const page of docPages) {
+  const pageIndexById = new Map<string, number>();
+  for (let idx = 0; idx < docPages.length; idx += 1) {
+    const page = docPages[idx]!;
     const origin = page.worldBounds ?? page.geometricBounds;
     pageOriginById.set(page.pageId, {
       top: origin ? origin.top : 0,
       left: origin ? origin.left : 0,
     });
-  }
-  const pageNumbers = docPages.map((p) => (/^[1-9]\d*$/.test(p.name) ? Number(p.name) : NaN));
-  const allUniquePositiveIntegers =
-    docPages.length > 0 &&
-    pageNumbers.every((n) => Number.isSafeInteger(n) && n >= 1) &&
-    new Set(pageNumbers).size === pageNumbers.length;
-  const orderedPages = allUniquePositiveIntegers
-    ? [...docPages].sort((a, b) => Number(a.name) - Number(b.name))
-    : docPages;
-  const pageIndexById = new Map<string, number>();
-  for (let idx = 0; idx < orderedPages.length; idx += 1) {
-    pageIndexById.set(orderedPages[idx]!.pageId, idx);
+    pageIndexById.set(page.pageId, idx);
   }
   return { pageIndexById, pageOriginById };
 }

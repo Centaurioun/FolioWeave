@@ -473,12 +473,11 @@ export function allocateMultiFrameSlots(input: AllocateMultiFrameSlotsInput): Mu
   );
   const usedFrameIds = new Set(input.report.textFrames.map((f) => f.frameId));
 
-  const allocateUnique = (used: Set<string>, prefix: string, start: number): string => {
+  const allocateUnique = (used: Set<string>, prefix: string, start: number, padWidth = 0): string => {
     let idx = start;
-    while (used.has(`${prefix}_${idx}`)) {
-      idx++;
-    }
-    const id = `${prefix}_${idx}`;
+    const formatId = (n: number) => `${prefix}_${padWidth > 0 ? String(n).padStart(padWidth, '0') : n}`;
+    while (used.has(formatId(idx))) idx++;
+    const id = formatId(idx);
     used.add(id);
     return id;
   };
@@ -522,7 +521,7 @@ export function allocateMultiFrameSlots(input: AllocateMultiFrameSlotsInput): Mu
     let pageId: string;
     let pageName: string;
     if (onePerSpread || !sharedSpreadId || !sharedPageId || !sharedPageName) {
-      spreadId = allocateUnique(usedSpreadIds, spreadPrefix, i + 1);
+      spreadId = allocateUnique(usedSpreadIds, spreadPrefix, i + 1, 4);
       pageId = allocateUnique(usedPageIds, pagePrefix, nextPageNumber);
       pageName = String(nextPageNumber++);
       if (!onePerSpread) {
@@ -1062,7 +1061,6 @@ export async function composeMultiFrameIdmlPackage(
       existingTargetSpreadPaths.push(mut.existingPath);
     }
   }
-  addedSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
   existingTargetSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
 
   const designMapEntry = sourceEntries.get('designmap.xml');

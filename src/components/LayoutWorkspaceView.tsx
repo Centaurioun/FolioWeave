@@ -19,6 +19,7 @@ import {
   IssueCompositionRecord,
   VersionedIssuePlan,
   IssueCompositionRequest,
+  orderDeclaredSpreads,
 } from '../../packages/contracts/src/index.ts';
 import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
@@ -354,10 +355,13 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     return resolvedIdmlFileId ? idmlReports[resolvedIdmlFileId] : undefined;
   }, [idmlReports, resolvedIdmlFileId]);
 
+  const orderedSpreads = useMemo(() => {
+    return activeReport ? orderDeclaredSpreads(activeReport.spreads) : [];
+  }, [activeReport]);
+
   const activeSpread = useMemo(() => {
-    if (!activeReport) return null;
-    return activeReport.spreads[selectedSpreadIndex] ?? activeReport.spreads[0] ?? null;
-  }, [activeReport, selectedSpreadIndex]);
+    return orderedSpreads[selectedSpreadIndex] ?? orderedSpreads[0] ?? null;
+  }, [orderedSpreads, selectedSpreadIndex]);
 
   const previousWorkspaceContextRef = useRef({
     projectId,
@@ -394,7 +398,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     if (report.fileId !== selectedIdmlFileId) {
       onSelectIdmlFile?.(report.fileId);
     }
-    const spreadIndex = workspaceSelection.spreadId ? report.spreads.findIndex((spread) => spread.spreadId === workspaceSelection.spreadId) : -1;
+    const spreadIndex = workspaceSelection.spreadId ? orderDeclaredSpreads(report.spreads).findIndex((spread) => spread.spreadId === workspaceSelection.spreadId) : -1;
     setSelectedSpreadIndex(spreadIndex >= 0 ? spreadIndex : 0);
     const requestedFrame = workspaceSelection.frameId ? [...report.textFrames, ...report.imageFrames].find((item) => item.frameId === workspaceSelection.frameId) : undefined;
     const frameSpreadId = requestedFrame?.spreadId;
@@ -630,10 +634,10 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
               <div className="p-3.5 space-y-2">
                 <div className="text-xs font-semibold text-[#57534E] flex items-center gap-1.5">
                   <Layers className="w-3.5 h-3.5 text-[#9A3412]" />
-                  <span>Formalar (Spreads: {activeReport.spreads.length})</span>
+                  <span>Formalar (Spreads: {orderedSpreads.length})</span>
                 </div>
                 <div className="space-y-1">
-                  {activeReport.spreads.map((sp, idx) => (
+                  {orderedSpreads.map((sp, idx) => (
                     <button
                       key={sp.spreadId}
                       type="button"

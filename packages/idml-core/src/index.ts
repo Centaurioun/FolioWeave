@@ -20,6 +20,7 @@ import {
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
 import {
+  buildDeclaredSpreadOrderMap,
   IdmlImageFrameRecord,
   IdmlInspectionReport,
   IdmlInspectionReportSchema,
@@ -464,6 +465,8 @@ export async function inspectIdmlArchiveSession(
   const declaredStoryRefs = toArray(docNode['idPkg:Story']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredSpreadRefs = toArray(docNode['idPkg:Spread']).map((n: any) => n?.['@_src']).filter(Boolean);
   const declaredMasterRefs = toArray(docNode['idPkg:MasterSpread']).map((n: any) => n?.['@_src']).filter(Boolean);
+  const declaredSpreadOrder = buildDeclaredSpreadOrderMap(declaredSpreadRefs);
+  const declaredMasterOrder = buildDeclaredSpreadOrderMap(declaredMasterRefs);
   const declaredLayerRefs = toArray(docNode['idPkg:Layer']).map((n: any) => n?.['@_src']).filter(Boolean);
   const layerVisibility = new Map<string, boolean>();
   for (const layer of toArray(docNode.Layer)) {
@@ -789,14 +792,11 @@ export async function inspectIdmlArchiveSession(
       }
     }
 
+    const declaredIndex = (spreadType === 'master-spread' ? declaredMasterOrder : declaredSpreadOrder).get(entry.path);
     spreads.push({
-      spreadId,
-      filePath: entry.path,
-      spreadType,
-      pageCount: pages.length,
-      pages,
-      textFrameIds: spreadTfIds,
-      imageFrameIds: spreadImgIds,
+      spreadId, filePath: entry.path, spreadType,
+      declaredOrder: declaredIndex ?? null, declaredInDesignMap: declaredIndex !== undefined,
+      pageCount: pages.length, pages, textFrameIds: spreadTfIds, imageFrameIds: spreadImgIds,
     });
   }
 
