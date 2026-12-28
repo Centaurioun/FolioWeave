@@ -20,8 +20,20 @@ import {
   type StructuredArticle,
 } from '../packages/contracts/src/index.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
+import {
+  composeMultiFrameIdmlFromOverflowLayout,
+  extractStoryParagraphsFromXml,
+} from '../packages/idml-core/src/composer/multi-frame.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
+import { runComposedIdmlPreDispatchGate } from '../packages/native-bridge/src/composed-idml-pre-dispatch.ts';
+import {
+  buildPlacementGuardFields,
+  DocxPlacementError,
+} from '../packages/native-bridge/src/story-placement-service.ts';
+import {
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+  solveOverflowLayout,
+} from '../packages/story-flow/src/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 import {
   assertCompiledBlocksMatchProjection,
@@ -1042,5 +1054,316 @@ test('composeOverflowSafeV1 preserves #153 Story metadata children and rejects S
         { allowLayoutSpreadChanges: true },
       ),
     /QC_STORY_METADATA_CHANGED:u201/,
+  );
+});
+
+test('runComposedIdmlPreDispatchGate succeeds on Turkish manuscript with leading, interleaved, and trailing empty spacer paragraphs (with and without overflowLayout) and fails closed on tampering or unsupported content', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const baseIdmlSha256 = sha256(baseIdmlBytes);
+  const baseReport = await inspectIdmlBuffer(baseIdmlBytes, {
+    fileId: 'base-spacer-test',
+    fileName: 'turkish-multipage-base.idml',
+  });
+  const initialFrame = baseReport.textFrames.find((f) => f.frameId === 'tf_article_1' && f.parentStoryId === 'u201')!;
+  const baseSpread = baseReport.spreads.find((s) => s.spreadId === initialFrame.spreadId)!;
+  const basePage = baseSpread.pages.find((pg) => pg.pageId === initialFrame.pageId)!;
+  const frameWidthPt = Number((initialFrame.bounds!.right - initialFrame.bounds!.left).toFixed(4));
+  const frameHeightPt = Number((initialFrame.bounds!.bottom - initialFrame.bounds!.top).toFixed(4));
+  const pageWidthPt = Number((basePage.rawBounds!.right - basePage.rawBounds!.left).toFixed(4));
+  const pageHeightPt = Number((basePage.rawBounds!.bottom - basePage.rawBounds!.top).toFixed(4));
+
+  const longParagraph = (index: number) =>
+    `Bölüm ${index}: Çağdaş İstanbul yayıncılığında Türkçe karakterler (ç, ğ, ı, İ, ö, ş, ü) ile hazırlanan çok sayfalı dergi metinleri, boş paragraflar arasında bile birebir bütünlükle dizilmelidir. Öğleden sonra matbaaya gönderilen nüshalarda ölçüm doğruluğu ve taşma kontrolü zorunludur.`;
+
+  const docxBytes = await buildWordDocxFromBodyXml([
+    '<w:p/>',
+    p('İstanbul Çağdaş Dergi Taslağı: Boş Paragraf Projeksiyonu', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>',
+    p('Hazırlayan: Şebnem Öğütçü — Özel Dosya', 'Subtitle'),
+    ...Array.from({ length: 16 }, (_, idx) =>
+      idx % 4 === 2 ? `<w:p/>\n${p(longParagraph(idx + 1), 'Normal')}` : p(longParagraph(idx + 1), 'Normal'),
+    ),
+    '<w:p/>',
+  ].join('\n'));
+  const docxSha256 = sha256(docxBytes);
+
+  const ledger = await buildDocxContentLedger(docxBytes, {
+    articleId: 'art-u201',
+    sourceFileId: `file-${docxSha256.slice(0, 12)}`,
+    fileName: 'spacer-manuscript.docx',
+  });
+  const projection = projectDocxLedgerParagraphs(ledger.blocks);
+  assert.equal(projection.omittedEmptyParagraphCount, 7);
+  assert.equal(projection.blocks.length, 18);
+
+  const overflowLayout = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: projection.flowBlocks,
+    initialFrames: [
+      {
+        frameId: initialFrame.frameId,
+        pageIndex: 0,
+        pageId: initialFrame.pageId!,
+        spreadId: initialFrame.spreadId,
+        widthPt: frameWidthPt,
+        heightPt: frameHeightPt,
+        columnCount: initialFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+        topPt: initialFrame.bounds!.top,
+        leftPt: initialFrame.bounds!.left,
+        pageBoundsPt: basePage.rawBounds!,
+      },
+    ],
+    typography: {
+      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      fontSizePt: 10,
+      leadingPt: 14,
+      marginsPt: { top: 56, right: 56, bottom: 56, left: 56 },
+      paragraphSpaceAfterPt: 6,
+      avgCharWidthRatio: 0.56,
+    },
+    existingTotalPageCount: baseReport.counts.pages,
+    pageBoundsPt: basePage.rawBounds!,
+    planRevision: 1,
+    sourceDocumentSha256: baseIdmlSha256,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 5,
+      targetPageBudget: 6,
+      templatePageGeometry: {
+        pageWidthPt,
+        pageHeightPt,
+        frameWidthPt,
+        frameHeightPt,
+        columnCount: initialFrame.columnCount ?? 1,
+        columnGutterPt: 0,
+      },
+    },
+  });
+  assert.equal(overflowLayout.status, 'fit');
+  assert.equal(overflowLayout.hasOverset, false);
+  assert.ok(overflowLayout.totalPagesUsed >= 2);
+
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(baseIdmlBytes, overflowLayout, {
+    expectedStoryId: 'u201',
+    expectedSourceTextHash: overflowLayout.binding.sourceTextHash,
+    expectedPlanRevision: 1,
+    expectedSourceDocumentSha256: baseIdmlSha256,
+    expectedFrameAssignmentsHash: overflowLayout.binding.frameAssignmentsHash,
+    resolveBlockStyle: (block) => ({
+      paragraphStyleId:
+        block.role === 'headline' || block.role === 'heading'
+          ? 'ParagraphStyle/Baslik_Ana'
+          : block.role === 'subtitle'
+            ? 'ParagraphStyle/Spot_Giris'
+            : 'ParagraphStyle/Govde_Metin',
+    }),
+  });
+  const composedReport = await inspectIdmlBuffer(composed.buffer, {
+    fileId: 'composed-spacer',
+    fileName: 'composed-spacer.idml',
+  });
+
+  const opId = 'op-pre-dispatch-spacer';
+  const effectiveContext = {
+    fingerprint: composedReport.documentFingerprint,
+    sourceSha256: composed.outputSha256,
+    activeStoryIds: new Set(composedReport.stories.filter((s) => s.isActive).map((s) => s.storyId)),
+    orphanStoryIds: new Set(composedReport.stories.filter((s) => s.storyContext === 'orphan').map((s) => s.storyId)),
+    knownFrameIds: new Set(composedReport.textFrames.map((f) => f.frameId)),
+    knownArchetypeIds: new Set<string>(),
+    approvedOperationIds: new Set([opId]),
+  };
+  const docxStat = {
+    canonicalPath: '/tmp/spacer-manuscript.docx',
+    sha256: docxSha256,
+    sizeBytes: docxBytes.byteLength,
+    mtimeMs: 0,
+    inode: 1,
+    device: 1,
+    links: 1,
+  };
+  const composedIdmlStat = {
+    canonicalPath: '/tmp/composed-spacer.idml',
+    sha256: composed.outputSha256,
+    sizeBytes: composed.buffer.byteLength,
+    mtimeMs: 0,
+    inode: 2,
+    device: 1,
+    links: 1,
+  };
+  const baseGateRequest = {
+    jobId: 'job-spacer-1',
+    docxPath: docxStat.canonicalPath,
+    composedIdmlPath: composedIdmlStat.canonicalPath,
+    targetStoryId: 'u201',
+    semanticContext: effectiveContext,
+    expectedVersion: 1,
+    currentPlanVersion: 1,
+    approvedOperationId: opId,
+  };
+
+  // 1. Succeeds WITH overflowLayout
+  const withOverflow = await runComposedIdmlPreDispatchGate({
+    request: baseGateRequest,
+    guards: buildPlacementGuardFields({
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: composedReport.documentFingerprint,
+      overflowLayout,
+      expectedOverflowPlanRevision: 1,
+      expectedOverflowFrameAssignmentsHash: overflowLayout.binding.frameAssignmentsHash,
+    }),
+    docxBuffer: docxBytes,
+    docxStat,
+    composedIdmlBuffer: composed.buffer,
+    composedIdmlStat,
+    fingerprint: composedReport.documentFingerprint,
+    effectiveContext,
+  });
+  assert.equal(withOverflow.expectedBlocks.length, projection.blocks.length);
+  assert.deepEqual(
+    withOverflow.expectedBlocks.map((b) => b.text),
+    projection.blocks.map((b) => b.text),
+  );
+
+  // 2. Succeeds WITHOUT overflowLayout
+  const withoutOverflow = await runComposedIdmlPreDispatchGate({
+    request: baseGateRequest,
+    guards: buildPlacementGuardFields({
+      expectedVersion: 1,
+      currentPlanVersion: 1,
+      expectedDocumentFingerprint: composedReport.documentFingerprint,
+    }),
+    docxBuffer: docxBytes,
+    docxStat,
+    composedIdmlBuffer: composed.buffer,
+    composedIdmlStat,
+    fingerprint: composedReport.documentFingerprint,
+    effectiveContext,
+  });
+  assert.equal(withoutOverflow.expectedBlocks.length, projection.blocks.length);
+  assert.deepEqual(withoutOverflow.expectedBlocks, withOverflow.expectedBlocks);
+
+  // 3. Real text tampering fails closed with METIN_UYUSMAZLIGI (without overflowLayout) and OVERFLOW_BINDING_MISMATCH (with overflowLayout)
+  const tamperedDocx = await buildWordDocxFromBodyXml([
+    '<w:p/>',
+    p('İstanbul Çağdaş Dergi Taslağı: DEĞİŞTİRİLMİŞ BAŞLIK', 'Heading1'),
+    '<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>',
+    p('Hazırlayan: Şebnem Öğütçü — Özel Dosya', 'Subtitle'),
+    ...Array.from({ length: 16 }, (_, idx) =>
+      idx % 4 === 2 ? `<w:p/>\n${p(longParagraph(idx + 1), 'Normal')}` : p(longParagraph(idx + 1), 'Normal'),
+    ),
+    '<w:p/>',
+  ].join('\n'));
+  const tamperedStat = { ...docxStat, sha256: sha256(tamperedDocx), sizeBytes: tamperedDocx.byteLength };
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        request: baseGateRequest,
+        guards: buildPlacementGuardFields({
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+        }),
+        docxBuffer: tamperedDocx,
+        docxStat: tamperedStat,
+        composedIdmlBuffer: composed.buffer,
+        composedIdmlStat,
+        fingerprint: composedReport.documentFingerprint,
+        effectiveContext,
+      }),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'METIN_UYUSMAZLIGI',
+  );
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        request: baseGateRequest,
+        guards: buildPlacementGuardFields({
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+          overflowLayout,
+          expectedOverflowPlanRevision: 1,
+        }),
+        docxBuffer: tamperedDocx,
+        docxStat: tamperedStat,
+        composedIdmlBuffer: composed.buffer,
+        composedIdmlStat,
+        fingerprint: composedReport.documentFingerprint,
+        effectiveContext,
+      }),
+    /OVERFLOW_BINDING_MISMATCH/,
+  );
+
+  // 4. Unsupported constructs (oMath) and non-paragraph blocks (table) still fail closed with DESTEKLENMEYEN_ICERIK
+  const tableDocx = await buildWordDocxFromBodyXml([
+    '<w:p/>',
+    p('Başlık', 'Heading1'),
+    '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
+  ].join('\n'));
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        request: baseGateRequest,
+        guards: buildPlacementGuardFields({
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+        }),
+        docxBuffer: tableDocx,
+        docxStat: { ...docxStat, sha256: sha256(tableDocx), sizeBytes: tableDocx.byteLength },
+        composedIdmlBuffer: composed.buffer,
+        composedIdmlStat,
+        fingerprint: composedReport.documentFingerprint,
+        effectiveContext,
+      }),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'DESTEKLENMEYEN_ICERIK',
+  );
+
+  const mathDocx = await buildWordDocxFromBodyXml([
+    '<w:p/>',
+    '<w:p><m:oMath><m:r><m:t>a+b=c</m:t></m:r></m:oMath></w:p>',
+  ].join('\n'));
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        request: baseGateRequest,
+        guards: buildPlacementGuardFields({
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+        }),
+        docxBuffer: mathDocx,
+        docxStat: { ...docxStat, sha256: sha256(mathDocx), sizeBytes: mathDocx.byteLength },
+        composedIdmlBuffer: composed.buffer,
+        composedIdmlStat,
+        fingerprint: composedReport.documentFingerprint,
+        effectiveContext,
+      }),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'DESTEKLENMEYEN_ICERIK',
+  );
+
+  // 5. Empty-only manuscript fails closed with BOS_METIN
+  const emptyOnlyDocx = await buildWordDocxFromBodyXml('<w:p/><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>');
+  await assert.rejects(
+    () =>
+      runComposedIdmlPreDispatchGate({
+        request: baseGateRequest,
+        guards: buildPlacementGuardFields({
+          expectedVersion: 1,
+          currentPlanVersion: 1,
+          expectedDocumentFingerprint: composedReport.documentFingerprint,
+        }),
+        docxBuffer: emptyOnlyDocx,
+        docxStat: { ...docxStat, sha256: sha256(emptyOnlyDocx), sizeBytes: emptyOnlyDocx.byteLength },
+        composedIdmlBuffer: composed.buffer,
+        composedIdmlStat,
+        fingerprint: composedReport.documentFingerprint,
+        effectiveContext,
+      }),
+    (err: unknown) => err instanceof DocxPlacementError && err.code === 'BOS_METIN',
   );
 });

@@ -8,7 +8,10 @@ import {
 import {
   buildDocxContentLedger,
   parseDocxBuffer,
+  projectDocxLedgerParagraphs,
+  type ContentLedgerBlock,
   type DocxContentLedger,
+  type DocxLedgerProjectionResult,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import {
@@ -296,6 +299,7 @@ async function extractDocxPlacementBlocks(
 ): Promise<{
   readonly placementBlocks: readonly DocxPlacementBlock[];
   readonly expectedCanonicalText: string;
+  readonly projection: DocxLedgerProjectionResult;
 }> {
   const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
     articleId: `art-${targetStoryId}`,
@@ -316,43 +320,61 @@ async function extractDocxPlacementBlocks(
     );
   }
 
-  // Extract placement blocks preserving exact source order and text
+  const nonParagraphBlocks = contentLedger.blocks.filter((b) => b.kind !== 'paragraph');
+  if (nonParagraphBlocks.length > 0) {
+    throw new DocxPlacementError(
+      'DESTEKLENMEYEN_ICERIK',
+      `DOCX contains non-paragraph blocks (${nonParagraphBlocks.length}); direct native story placement requires pure paragraph blocks.`,
+    );
+  }
+
+  const projection = projectDocxLedgerParagraphs(contentLedger.blocks);
+  const ledgerBlockById = new Map<string, ContentLedgerBlock>(
+    contentLedger.blocks.map((block) => [block.id, block]),
+  );
+
+  // Extract projected placement blocks preserving exact source order, text, and run formatting
   const placementBlocks: DocxPlacementBlock[] = [];
   const expectedTextSegments: string[] = [];
 
-  for (let i = 0; i < contentLedger.blocks.length; i += 1) {
-    const block = contentLedger.blocks[i]!;
-    if (block.kind === 'paragraph') {
-      placementBlocks.push({
-        sourceOrder: block.sourceOrder,
-        sourceBlockId: block.id,
-        text: block.text,
-        styleName: block.styleName,
-        runs: block.runs.map((r) => ({
-          text: r.text,
-          bold: r.formatting.bold,
-          italic: r.formatting.italic,
-          underline: r.formatting.underline,
-        })),
-      });
-      expectedTextSegments.push(block.text);
+  for (const projected of projection.blocks) {
+    const rawBlock = ledgerBlockById.get(projected.ledgerBlockId);
+    if (!rawBlock || rawBlock.kind !== 'paragraph') {
+      throw new DocxPlacementError(
+        'ICERIK_KAYBI',
+        `Projected block "${projected.ledgerBlockId}" could not be mapped back to a source paragraph block.`,
+      );
     }
+    placementBlocks.push({
+      sourceOrder: projected.orderIndex,
+      sourceBlockId: projected.ledgerBlockId,
+      text: projected.text,
+      styleName: rawBlock.styleName,
+      runs: rawBlock.runs.map((r) => ({
+        text: r.text,
+        bold: r.formatting.bold,
+        italic: r.formatting.italic,
+        underline: r.formatting.underline,
+      })),
+    });
+    expectedTextSegments.push(projected.text);
   }
 
   if (placementBlocks.length === 0) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
   }
 
-  if (placementBlocks.length !== contentLedger.blocks.length) {
+  if (placementBlocks.length + projection.omittedEmptyParagraphCount !== contentLedger.blocks.length) {
     throw new DocxPlacementError(
       'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), omitted ${projection.omittedEmptyParagraphCount} empty spacer paragraph(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
     );
   }
 
   return {
     placementBlocks,
     expectedCanonicalText: expectedTextSegments.join('\r'),
+    projection,
   };
 }
 
@@ -373,23 +395,17 @@ export async function validateDirectDocxOverflowPreDispatch(input: {
     return null;
   }
 
-  const { placementBlocks } = await extractDocxPlacementBlocks(
+  const { projection } = await extractDocxPlacementBlocks(
     docxBuffer,
     docxSha256,
     targetStoryId,
   );
 
-  const expectedSourceTextHash = computeOverflowSourceTextHash(
-    placementBlocks.map((b) => ({
-      sourceBlockId: b.sourceBlockId,
-      orderIndex: b.sourceOrder,
-      text: b.text,
-    })),
-  );
+  const expectedSourceTextHash = computeOverflowSourceTextHash(projection.flowBlocks);
 
   const preflight = validateOverflowLayoutBeforePlacement(guards.overflowLayout, {
     ...(targetStoryId !== 'auto' ? { expectedStoryId: targetStoryId } : {}),
-    expectedBlockCount: placementBlocks.length,
+    expectedBlockCount: projection.blocks.length,
     expectedSourceDocumentSha256: docxSha256,
     expectedSourceTextHash,
     expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.expectedVersion,
@@ -457,7 +473,7 @@ export async function placeDocxIntoNativeStory(
     fileName: 'article.docx',
   });
 
-  const { placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
+  const { placementBlocks, expectedCanonicalText, projection } = await extractDocxPlacementBlocks(
     request.docxBuffer,
     request.docxSha256,
     request.targetStoryId,
@@ -467,16 +483,10 @@ export async function placeDocxIntoNativeStory(
 
   // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)
   if (request.overflowLayout !== undefined) {
-    const expectedSourceTextHash = computeOverflowSourceTextHash(
-      placementBlocks.map((b) => ({
-        sourceBlockId: b.sourceBlockId,
-        orderIndex: b.sourceOrder,
-        text: b.text,
-      })),
-    );
+    const expectedSourceTextHash = computeOverflowSourceTextHash(projection.flowBlocks);
     const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
       expectedStoryId: request.targetStoryId,
-      expectedBlockCount: placementBlocks.length,
+      expectedBlockCount: projection.blocks.length,
       expectedSourceDocumentSha256: request.docxSha256,
       expectedSourceTextHash,
       expectedPlanRevision: request.expectedOverflowPlanRevision ?? request.expectedVersion,
