@@ -31,10 +31,46 @@ type StructuralImage = IdmlInspectionReport['imageFrames'][number];
 type StructuralTextFrame = IdmlInspectionReport['textFrames'][number];
 
 export function resolveSupportedWorkspaceArticleId(articleId: string | undefined, fileId: string, storyId: string | undefined, plan: VersionedIssuePlan | null | undefined, report: IdmlInspectionReport | undefined): string | undefined {
-  if (!articleId || !storyId || !plan || !report || report.fileId !== fileId) return undefined;
-  const planned = plan.articles.find((item) => item.articleId === articleId && item.targetIssueFileId === fileId && item.targetStoryId === storyId);
+  if (!fileId || !storyId || !plan || !report || report.fileId !== fileId) return undefined;
   const story = report.stories.find((item) => item.storyId === storyId);
-  return planned && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? articleId : undefined;
+  if (!story?.isActive || story.storyContext !== 'document-active' || story.editSafety !== 'safe-editable') return undefined;
+  const matchingArticles = plan.articles.filter((item) => item.targetIssueFileId === fileId && item.targetStoryId === storyId);
+  if (articleId && matchingArticles.some((item) => item.articleId === articleId)) return articleId;
+  return matchingArticles.length === 1 ? matchingArticles[0]!.articleId : undefined;
+}
+
+export function buildWorkspaceTestEditOperation(params: {
+  report: IdmlInspectionReport;
+  targetStoryId: string;
+  selectedFrameId: string | null;
+  bindingConfirmed: boolean;
+  workspaceArticleId?: string;
+  plan?: VersionedIssuePlan | null;
+}): EditOperation {
+  const { report, targetStoryId, selectedFrameId, bindingConfirmed, workspaceArticleId, plan } = params;
+  const preservedFrame = report.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
+  const sourceArticleId = resolveSupportedWorkspaceArticleId(workspaceArticleId, report.fileId, targetStoryId, plan, report);
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    operationId: `op-test-${targetStoryId}`,
+    documentFingerprint: report.documentFingerprint,
+    operation: 'replace_story_content',
+    target: {
+      storyId: targetStoryId,
+      frameId: selectedFrameId ?? undefined,
+    },
+    sourceArticleId,
+    bindingState: bindingConfirmed ? 'confirmed' : 'inferred',
+    preconditions: [
+      {
+        field: 'document.sha256',
+        operator: 'unchanged-hash',
+        value: report.sha256,
+      },
+    ],
+    preserve: preservedFrame ? [`frame:${preservedFrame.frameId}.parentStoryId`] : [],
+    requiresApproval: true,
+  };
 }
 
 export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrames, selectedFrameId, onSelectFrame, layers = DEFAULT_GEOMETRY_LAYERS, findings = [] }: { activeSpread: StructuralSpread; spreadImages: StructuralImage[]; spreadFrames: StructuralTextFrame[]; selectedFrameId: string | null; onSelectFrame: (frameId: string, storyId?: string | null) => void; layers?: GeometryLayers; findings?: IdmlValidationFinding[] }) {
@@ -453,28 +489,14 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
     const operationEpoch = workspaceContextEpochRef.current;
-    const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
-    const op: EditOperation = {
-      schemaVersion: SCHEMA_VERSION,
-      operationId: `op-test-${targetStoryId}`,
-      documentFingerprint: activeReport.documentFingerprint,
-      operation: 'replace_story_content',
-      target: {
-        storyId: targetStoryId,
-        frameId: selectedFrameId ?? undefined,
-      },
-      sourceArticleId: articles[0]?.articleId,
-      bindingState: bindingConfirmedCheckbox ? 'confirmed' : 'inferred',
-      preconditions: [
-        {
-          field: 'document.sha256',
-          operator: 'unchanged-hash',
-          value: activeReport.sha256,
-        },
-      ],
-      preserve: preservedFrame ? [`frame:${preservedFrame.frameId}.parentStoryId`] : [],
-      requiresApproval: true,
-    };
+    const op = buildWorkspaceTestEditOperation({
+      report: activeReport,
+      targetStoryId,
+      selectedFrameId,
+      bindingConfirmed: bindingConfirmedCheckbox,
+      workspaceArticleId: workspaceSelection?.articleId,
+      plan,
+    });
 
     const res = await onValidateOperation({
       fileId: activeReport.fileId,
@@ -851,7 +873,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 <StoryFlowReviewPanel
                   projectId={projectId}
                   plan={plan}
-                  article={articles.find((article) => article.articleId === (workspaceSelection?.articleId ?? supportedArticleId))}
+                  article={supportedArticleId ? articles.find((article) => article.articleId === supportedArticleId) : undefined}
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}
