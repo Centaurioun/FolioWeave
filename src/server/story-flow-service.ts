@@ -5,14 +5,18 @@ import {
   SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
   type IdmlInspectionReport,
-  type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
+  type WholeIssuePlanningResult,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
-import { ProjectRepository } from './repository.ts';
+import type { ProjectRepository } from './repository.ts';
+import {
+  projectSavedPlanSchedule,
+  toWholeIssuePlanningResult,
+  verifyScheduleSnapshotBindings,
+} from './schedule-snapshot-service.ts';
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 const idSchema = z.string().min(1).max(256);
@@ -45,7 +49,12 @@ function digestBytes(bytes: Buffer): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-function refusedResult(plan: VersionedIssuePlan, sourceIdmlSha256: string, code: 'whole-issue-schedule-required' | 'optimizer-infeasible', message: string): StoryContinuationPlanningResult {
+function refusedResult(
+  plan: VersionedIssuePlan,
+  sourceIdmlSha256: string,
+  code: 'whole-issue-schedule-required' | 'whole-issue-schedule-mismatch' | 'optimizer-infeasible',
+  message: string
+): StoryContinuationPlanningResult {
   return StoryContinuationPlanningResultSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     status: 'refused',
@@ -107,10 +116,10 @@ export class StoryFlowReviewService {
     if (request.expectedPlanDigest !== planDigest) throw new StoryFlowServiceError(409, 'STORY_FLOW_PLAN_DIGEST_STALE');
 
     const articles = state.plan.articles.map((item) => state.snapshot.articles.find((candidate) => candidate.articleId === item.articleId)!);
-    const schedule = await this.recomputeWholeIssue(state.snapshot, state.plan, articles, state.idmlReport);
+    const schedule = await this.resolveWholeIssueSchedule(state.snapshot, state.plan, planDigest, articles, state.idmlReport);
     let result: StoryContinuationPlanningResult;
     if (!schedule.result) {
-      result = refusedResult(state.plan, state.idmlFile.sha256, 'whole-issue-schedule-required', schedule.reason);
+      result = refusedResult(state.plan, state.idmlFile.sha256, schedule.refusalCode, schedule.reason);
     } else {
       result = await planStoryContinuation({
         report: state.idmlReport,
@@ -121,7 +130,7 @@ export class StoryFlowReviewService {
         expectedPlanVersion: state.plan.version,
         expectedSourceIdmlSha256: state.idmlFile.sha256,
         expectedTargetStoryId: request.storyId,
-        wholeIssueResult: { ...schedule.result, plan: state.plan },
+        wholeIssueResult: schedule.result,
       });
     }
 
@@ -188,30 +197,47 @@ export class StoryFlowReviewService {
     return { snapshot, plan, article, articleFile, articleBytes, idmlFile, idmlBytes, idmlReport };
   }
 
-  private async recomputeWholeIssue(
+  private async resolveWholeIssueSchedule(
     snapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>,
     plan: VersionedIssuePlan,
+    planDigest: string,
     articles: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>['articles'],
     selectedIdmlReport: IdmlInspectionReport,
-  ): Promise<{ result?: ReturnType<typeof planWholeIssue>; reason: string }> {
+  ): Promise<
+    | { result: WholeIssuePlanningResult }
+    | { result?: undefined; refusalCode: 'whole-issue-schedule-required' | 'whole-issue-schedule-mismatch'; reason: string }
+  > {
     if (plan.articles.length === 0 || plan.articles.length > 250) {
-      return { reason: 'The current issue plan has no articles or exceeds the bounded schedule recomputation limit.' };
+      return {
+        refusalCode: 'whole-issue-schedule-required',
+        reason: 'The current issue plan has no articles or exceeds the bounded schedule recomputation limit.',
+      };
     }
     const articleById = new Map(articles.map((article) => [article.articleId, article]));
     const planArticles = plan.articles.map((item) => articleById.get(item.articleId));
     if (planArticles.some((article) => !article)) {
-      return { reason: 'One or more current plan articles cannot be resolved from this project.' };
+      return {
+        refusalCode: 'whole-issue-schedule-required',
+        reason: 'One or more current plan articles cannot be resolved from this project.',
+      };
     }
+
+    const articleSourceSha256ByArticleId: Record<string, string> = {};
     for (const article of planArticles as NonNullable<(typeof planArticles)[number]>[]) {
       const source = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
       const bytes = source ? this.repository.getFileBuffer(source.fileId) : undefined;
       if (!source || source.projectId !== plan.projectId || !bytes || source.sha256 !== article.sourceSha256 ||
           bytes.byteLength !== source.sizeBytes || digestBytes(bytes) !== source.sha256) {
-        return { reason: `The DOCX source for article ${article.articleId} is missing or no longer matches its project record.` };
+        return {
+          refusalCode: 'whole-issue-schedule-required',
+          reason: `The DOCX source for article ${article.articleId} is missing or no longer matches its project record.`,
+        };
       }
+      articleSourceSha256ByArticleId[article.articleId] = source.sha256;
     }
 
     const reports = new Map<string, IdmlInspectionReport>();
+    const idmlSourceSha256ByFileId: Record<string, string> = {};
     for (const item of plan.articles) {
       if (!item.targetIssueFileId || reports.has(item.targetIssueFileId)) continue;
       const file = snapshot.files.find((candidate) => candidate.fileId === item.targetIssueFileId && candidate.kind === 'idml');
@@ -219,101 +245,71 @@ export class StoryFlowReviewService {
       const bytes = file ? this.repository.getFileBuffer(file.fileId) : undefined;
       if (!file || file.projectId !== plan.projectId || !stored || !bytes || stored.fileId !== file.fileId ||
           stored.sha256 !== file.sha256 || bytes.byteLength !== file.sizeBytes || digestBytes(bytes) !== file.sha256) {
-        return { reason: 'A plan-bound IDML source or its inspection report is no longer current in this project.' };
+        return {
+          refusalCode: 'whole-issue-schedule-required',
+          reason: 'A plan-bound IDML source or its inspection report is no longer current in this project.',
+        };
       }
+      idmlSourceSha256ByFileId[file.fileId] = file.sha256;
       if (file.fileId === selectedIdmlReport.fileId) {
         reports.set(file.fileId, selectedIdmlReport);
       } else {
         try {
           const fresh = await inspectIdmlBuffer(bytes, { fileId: file.fileId, fileName: file.sanitizedName, isSampleData: file.isSampleData });
-          if (fresh.sha256 !== file.sha256) return { reason: 'A plan-bound IDML report does not match the current source bytes.' };
+          if (fresh.sha256 !== file.sha256) {
+            return {
+              refusalCode: 'whole-issue-schedule-required',
+              reason: 'A plan-bound IDML report does not match the current source bytes.',
+            };
+          }
           reports.set(file.fileId, fresh);
         } catch {
-          return { reason: 'A plan-bound IDML source cannot be safely inspected.' };
+          return {
+            refusalCode: 'whole-issue-schedule-required',
+            reason: 'A plan-bound IDML source cannot be safely inspected.',
+          };
         }
       }
     }
 
-    const lockedArticles: LockedArticleConstraint[] = plan.articles.filter((item) => item.locked).map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
-    const baseInput = {
-      planId: plan.planId,
-      projectId: plan.projectId,
-      publicationId: plan.publicationId,
-      issueTitle: plan.issueTitle,
-      issueNumber: plan.issueNumber,
-      targetPageBudget: plan.targetPageBudget,
+    const persistedSnapshot = this.repository.getIssuePlanScheduleSnapshot(plan.planId);
+    if (persistedSnapshot) {
+      const bindingCheck = verifyScheduleSnapshotBindings(persistedSnapshot, {
+        planId: plan.planId,
+        planVersion: plan.version,
+        planDigest,
+        articleSourceSha256ByArticleId,
+        idmlSourceSha256ByFileId,
+      });
+      if (!bindingCheck.valid) {
+        return {
+          refusalCode: 'whole-issue-schedule-mismatch',
+          reason: bindingCheck.reason,
+        };
+      }
+      return {
+        result: toWholeIssuePlanningResult(plan, persistedSnapshot),
+      };
+    }
+
+    // Legacy fallback: workspace plans saved prior to schedule-snapshot persistence
+    // project deterministically in read-only mode without mutating persisted storage.
+    const projected = projectSavedPlanSchedule({
+      plan,
       articles: planArticles as NonNullable<(typeof planArticles)[number]>[],
-      version: plan.version,
-      expectedVersion: plan.version,
-      existingPlanVersion: plan.version,
-      updatedAt: plan.updatedAt,
-      isSampleData: plan.isSampleData,
-      fallbackArchetypes: snapshot.archetypes,
+      archetypes: snapshot.archetypes,
+      inspectedIdmlByFileId: reports,
       knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
       knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
-      inspectedIdmlByFileId: reports,
-      lockedArticles,
-      requireAllKnownArticles: false,
-    };
-    try {
-      const hasPersistedConstraints = Boolean(plan.sectionConstraints?.length);
-      if (!hasPersistedConstraints) {
-        // Legacy plans retain the existing read-only reconstruction from saved labels
-        // and positions. These ephemeral mappings carry no locks or page budgets and
-        // are never written back as persisted editorial constraints.
-        const unsectioned = planWholeIssue(baseInput);
-        const labelsByRole = new Map<string, string>();
-        const orderByRole = new Map<string, number>();
-        for (const section of unsectioned.sections) {
-          const savedLabels = new Set(section.articleIds
-            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.sectionLabel)
-            .filter((label): label is string => Boolean(label)));
-          if (savedLabels.size !== 1) {
-            return { reason: `Section ${section.sectionId} has no single saved editorial label to recompute deterministically.` };
-          }
-          const label = [...savedLabels][0]!;
-          const priorLabel = labelsByRole.get(section.sectionRole);
-          if (priorLabel !== undefined && priorLabel !== label) {
-            return { reason: `The current legacy plan has multiple saved labels for section role ${section.sectionRole}; its schedule cannot be reconstructed deterministically.` };
-          }
-          labelsByRole.set(section.sectionRole, label);
-          const earliestPosition = Math.min(...section.articleIds
-            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.position ?? Number.MAX_SAFE_INTEGER));
-          orderByRole.set(section.sectionRole, Math.max(0, earliestPosition - 1));
-        }
-        const legacyDisplayMappings = unsectioned.sections
-          .filter((section, index, values) => values.findIndex((candidate) => candidate.sectionRole === section.sectionRole) === index)
-          .map((section) => ({
-            sectionId: section.sectionId,
-            sectionLabel: labelsByRole.get(section.sectionRole)!,
-            sectionRole: section.sectionRole,
-            orderIndex: orderByRole.get(section.sectionRole)!,
-          }));
-        const result = planWholeIssue({ ...baseInput, sectionConstraints: legacyDisplayMappings });
-        return { result, reason: '' };
-      }
-
-      const sectionIdByArticleId = hasPersistedConstraints
-        ? new Map(plan.articles.map((item) => [item.articleId, item.sectionId]).filter((entry): entry is [string, string] => Boolean(entry[1])))
-        : undefined;
-      if (hasPersistedConstraints && plan.sectionConstraints!.some((constraint) =>
-        !plan.articles.some((item) => item.sectionId === constraint.sectionId)
-      )) {
-        return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
-      }
-      const result = planWholeIssue({
-        ...baseInput,
-        ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
-      });
-      return { result, reason: '' };
-    } catch {
-      return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
+    });
+    if (!projected.ok) {
+      return {
+        refusalCode: 'whole-issue-schedule-required',
+        reason: projected.reason,
+      };
     }
+    return {
+      result: toWholeIssuePlanningResult(plan, projected),
+    };
   }
 }

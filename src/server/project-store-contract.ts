@@ -3,11 +3,13 @@ import {
   DesignProfileSchema,
   IdmlInspectionReportSchema,
   IssueCompositionRecordSchema,
+  IssueCompositionRecordV2Schema,
   IssuePlanTransitionAuditRecordSchema,
   ProjectRecordSchema,
   StructuredArticleSchema,
   UploadedFileRecordSchema,
   VersionedIssuePlanSchema,
+  WholeIssueScheduleSnapshotSchema,
   type DesignProfile,
   type IdmlInspectionReport,
   type IssueCompositionRecord,
@@ -16,6 +18,7 @@ import {
   type StructuredArticle,
   type UploadedFileRecord,
   type VersionedIssuePlan,
+  type WholeIssueScheduleSnapshot,
 } from '../../packages/contracts/src/index.ts';
 import {
   PersistedProjectDesignDnaStateSchema,
@@ -38,6 +41,7 @@ export interface PersistedWorkspace {
   designProfiles: Array<[string, DesignProfile]>;
   issueCompositions: Array<[string, IssueCompositionRecord]>;
   issuePlanTransitions?: IssuePlanTransitionAuditRecord[];
+  issuePlanScheduleSnapshots?: Array<[string, WholeIssueScheduleSnapshot]>;
   designDnaStates?: Array<[string, PersistedProjectDesignDnaState]>;
 }
 
@@ -52,6 +56,7 @@ export const PersistedWorkspaceManifestSchema = z.object({
   designProfiles: z.array(z.tuple([z.string(), DesignProfileSchema])),
   issueCompositions: z.array(z.tuple([z.string(), IssueCompositionRecordSchema])).optional(),
   issuePlanTransitions: z.array(IssuePlanTransitionAuditRecordSchema).optional(),
+  issuePlanScheduleSnapshots: z.array(z.tuple([z.string(), WholeIssueScheduleSnapshotSchema])).optional(),
   designDnaStates: z.array(z.tuple([z.string(), PersistedProjectDesignDnaStateSchema])).optional(),
 });
 
@@ -66,6 +71,7 @@ export interface ValidatedPersistedWorkspace {
   designProfilesByProjectId: Map<string, DesignProfile>;
   issueCompositionsById: Map<string, IssueCompositionRecord>;
   issuePlanTransitions: IssuePlanTransitionAuditRecord[];
+  issuePlanScheduleSnapshotsByPlanId: Map<string, WholeIssueScheduleSnapshot>;
   designDnaStatesByProjectId: Map<string, PersistedProjectDesignDnaState>;
 }
 
@@ -158,6 +164,7 @@ export function parsePersistedWorkspace(input: string | Buffer): PersistedWorksp
     designProfiles: parsed.designProfiles,
     issueCompositions: parsed.issueCompositions ?? [],
     ...(parsed.issuePlanTransitions !== undefined ? { issuePlanTransitions: parsed.issuePlanTransitions } : {}),
+    ...(parsed.issuePlanScheduleSnapshots !== undefined ? { issuePlanScheduleSnapshots: parsed.issuePlanScheduleSnapshots } : {}),
     designDnaStates: parsed.designDnaStates ?? [],
   };
 }
@@ -265,6 +272,17 @@ export function validatePersistedWorkspaceManifest(
     designDnaStatesByProjectId.set(id, value);
   }
 
+  const issuePlanScheduleSnapshotsByPlanId = new Map<string, WholeIssueScheduleSnapshot>();
+  for (const [planId, snapshot] of parsed.issuePlanScheduleSnapshots ?? []) {
+    if (issuePlanScheduleSnapshotsByPlanId.has(planId)) {
+      throw new Error(`Persisted schedule snapshot contains duplicate plan key: ${planId}`);
+    }
+    if (planId !== snapshot.planId || !issuePlansById.has(planId)) {
+      throw new Error('Persisted issue plan schedule snapshot reference is invalid');
+    }
+    issuePlanScheduleSnapshotsByPlanId.set(planId, snapshot);
+  }
+
   return {
     workspace: parsed,
     projectsById,
@@ -276,6 +294,7 @@ export function validatePersistedWorkspaceManifest(
     designProfilesByProjectId,
     issueCompositionsById,
     issuePlanTransitions,
+    issuePlanScheduleSnapshotsByPlanId,
     designDnaStatesByProjectId,
   };
 }
@@ -284,4 +303,25 @@ export function parseAndValidatePersistedWorkspace(
   input: string | Buffer,
 ): ValidatedPersistedWorkspace {
   return validatePersistedWorkspaceManifest(parsePersistedWorkspace(input));
+}
+
+export type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
+export function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
+  return a.compositionId === b.compositionId && a.jobId === b.jobId && a.projectId === b.projectId &&
+    a.planId === b.planId && a.planVersion === b.planVersion && a.idmlSourceFileId === b.idmlSourceFileId &&
+    a.idmlSourceSha256 === b.idmlSourceSha256 && JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
+    a.requestDigest === b.requestDigest;
+}
+
+export function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: CompositionV2['lifecycleStatus']): boolean {
+  if (from === to) return true;
+  const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
+    queued: ['running', 'reconciliation-required', 'failed'],
+    running: ['artifacts-published', 'reconciliation-required', 'failed'],
+    'artifacts-published': ['completed', 'reconciliation-required'],
+    'reconciliation-required': ['artifacts-published', 'completed', 'failed'],
+    completed: [],
+    failed: [],
+  };
+  return transitions[from].includes(to);
 }

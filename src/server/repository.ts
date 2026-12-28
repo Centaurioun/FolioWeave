@@ -18,6 +18,7 @@ import {
   UploadedFileRecord,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  type WholeIssueScheduleSnapshot,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
@@ -47,11 +48,14 @@ import {
   syncDesignProfileFromLibrary,
 } from './design-dna-state.ts';
 import {
+  canAdvanceComposition,
   isSourceBlobRequired,
   parseAndValidatePersistedWorkspace,
   projectSourceBlobFileName,
+  sameCompositionIdentity,
   type PersistedWorkspace,
 } from './project-store-contract.ts';
+import { buildWholeIssueScheduleSnapshotForWorkspace } from './schedule-snapshot-service.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 
 export interface ProjectWorkspaceSnapshot {
@@ -174,6 +178,7 @@ export class ProjectRepository {
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
   private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
+  private issuePlanScheduleSnapshots = new Map<string, WholeIssueScheduleSnapshot>();
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
   private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
   private committedWorkspace: PersistedWorkspace | null = null;
@@ -307,6 +312,7 @@ export class ProjectRepository {
     for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
     for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
     this.issuePlanTransitions = [...validated.issuePlanTransitions];
+    for (const [id, value] of validated.issuePlanScheduleSnapshotsByPlanId) this.issuePlanScheduleSnapshots.set(id, value);
     for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
     return validated.workspace;
   }
@@ -486,6 +492,7 @@ export class ProjectRepository {
     this.designProfiles.clear();
     this.issueCompositions.clear();
     this.issuePlanTransitions = [];
+    this.issuePlanScheduleSnapshots.clear();
     this.designDnaStates.clear();
     this.derivedArchetypeCache.clear();
     this.committedWorkspace = null;
@@ -1115,6 +1122,11 @@ export class ProjectRepository {
     return this.issuePlanTransitions.filter((record) => record.planId === planId);
   }
 
+  getIssuePlanScheduleSnapshot(planId: string): WholeIssueScheduleSnapshot | undefined {
+    const snapshot = this.issuePlanScheduleSnapshots.get(planId);
+    return snapshot ? structuredClone(snapshot) : undefined;
+  }
+
   saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
     this.assertWritable();
     // Validate the persisted contract before mutating repository state. In particular,
@@ -1140,6 +1152,9 @@ export class ProjectRepository {
     if (parsedTransition) {
       this.issuePlanTransitions.push(parsedTransition);
     }
+    const scheduleSnapshot = buildWholeIssueScheduleSnapshotForWorkspace(parsed, this.getWorkspaceSnapshot(parsed.projectId));
+    if (scheduleSnapshot) this.issuePlanScheduleSnapshots.set(parsed.planId, scheduleSnapshot);
+    else this.issuePlanScheduleSnapshots.delete(parsed.planId);
     this.persist();
   }
 
@@ -1472,6 +1487,7 @@ export class ProjectRepository {
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
       ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
+      ...(this.issuePlanScheduleSnapshots.size > 0 ? { issuePlanScheduleSnapshots: [...this.issuePlanScheduleSnapshots.entries()] } : {}),
       designDnaStates: [...this.designDnaStates.entries()],
     };
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
@@ -1752,6 +1768,7 @@ export class ProjectRepository {
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
     this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
+    this.issuePlanScheduleSnapshots = new Map(state.issuePlanScheduleSnapshots ?? []);
     this.designDnaStates = new Map(state.designDnaStates ?? []);
     this.derivedArchetypeCache.clear();
   }
@@ -1764,24 +1781,3 @@ const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
     : path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1');
 
 export const projectRepository = new ProjectRepository(defaultProjectRoot);
-
-type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
-function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
-  return a.compositionId === b.compositionId && a.jobId === b.jobId && a.projectId === b.projectId &&
-    a.planId === b.planId && a.planVersion === b.planVersion && a.idmlSourceFileId === b.idmlSourceFileId &&
-    a.idmlSourceSha256 === b.idmlSourceSha256 && JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
-    a.requestDigest === b.requestDigest;
-}
-
-function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: CompositionV2['lifecycleStatus']): boolean {
-  if (from === to) return true;
-  const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
-    queued: ['running', 'reconciliation-required', 'failed'],
-    running: ['artifacts-published', 'reconciliation-required', 'failed'],
-    'artifacts-published': ['completed', 'reconciliation-required'],
-    'reconciliation-required': ['artifacts-published', 'completed', 'failed'],
-    completed: [],
-    failed: [],
-  };
-  return transitions[from].includes(to);
-}

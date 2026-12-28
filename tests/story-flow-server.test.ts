@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
+import { digestIssueCompositionProposal, WholeIssueScheduleSnapshotSchema, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
+import { applyIssuePlanUpdate, estimateHeuristicPageRange, planWholeIssue } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
-import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
 
 async function listen(app: Express) {
@@ -371,4 +371,189 @@ test('Story Flow analysis rejects stale report identity instead of serving it as
   const response = await postAnalysis(context);
 
   assert.equal(response.status, 409);
+});
+
+test('UI-edited plan saves a digest-bound WholeIssueScheduleSnapshot and succeeds in Story Flow continuation', async (t) => {
+  const context = await makeContext(t);
+  const secondDocx = await context.repository.ingestBuffer(
+    context.project.projectId,
+    'second-article.docx',
+    await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+  assert.ok(secondDocx.article);
+  const snapshot = context.repository.getWorkspaceSnapshot(context.project.projectId)!;
+  const pickedArchetype = snapshot.archetypes[0];
+  assert.ok(pickedArchetype);
+
+  // Simulate IssuePlannerView authoring: unlocked manual order (second article first),
+  // single-element archetypeCandidates, custom Turkish sectionLabels, estimateHeuristicPageRange,
+  // and no persisted sectionConstraints.
+  const patchResponse = await fetch(`${context.baseUrl}/api/issue-plans/${encodeURIComponent(context.plan.planId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl, 'X-FolioWeave-Local-Token': context.localToken },
+    body: JSON.stringify({
+      expectedVersion: context.plan.version,
+      issueTitle: 'Düzenlenmiş Sayı Planı',
+      issueNumber: '2',
+      targetPageBudget: 32,
+      articles: [
+        {
+          articleId: secondDocx.article.articleId,
+          position: 1,
+          sectionLabel: 'Özel Dosya — İnceleme',
+          archetypeCandidates: [pickedArchetype.archetypeId],
+          estimatedPages: estimateHeuristicPageRange(secondDocx.article, pickedArchetype),
+          targetIssueFileId: null,
+          targetStoryId: null,
+          bindingStatus: 'unassigned',
+          locked: false,
+          reviewRequired: true,
+        },
+        {
+          articleId: context.article.articleId,
+          position: 2,
+          sectionLabel: 'Deneme & İnceleme',
+          archetypeCandidates: [pickedArchetype.archetypeId],
+          estimatedPages: estimateHeuristicPageRange(context.article, pickedArchetype),
+          targetIssueFileId: context.idml.fileId,
+          targetStoryId: context.storyId,
+          bindingStatus: 'confirmed',
+          locked: false,
+          reviewRequired: false,
+        },
+      ],
+    }),
+  });
+  assert.equal(patchResponse.status, 200, await patchResponse.clone().text());
+  const patched = (await patchResponse.json() as { plan: VersionedIssuePlan }).plan;
+
+  const persistedSnapshot = context.repository.getIssuePlanScheduleSnapshot(patched.planId);
+  assert.ok(persistedSnapshot, 'Saving an edited plan must persist a WholeIssueScheduleSnapshot');
+  WholeIssueScheduleSnapshotSchema.parse(persistedSnapshot);
+  assert.equal(persistedSnapshot.planId, patched.planId);
+  assert.equal(persistedSnapshot.planVersion, patched.version);
+  assert.equal(persistedSnapshot.planDigest, await digestIssueCompositionProposal(patched));
+  assert.equal(persistedSnapshot.articleSourceSha256ByArticleId[context.article.articleId], context.docx.sha256);
+  assert.equal(persistedSnapshot.articleSourceSha256ByArticleId[secondDocx.article.articleId], secondDocx.file.sha256);
+  assert.equal(persistedSnapshot.idmlSourceSha256ByFileId[context.idml.fileId], context.idml.sha256);
+  assert.deepEqual(
+    persistedSnapshot.placements.map((placement) => placement.articleId),
+    [secondDocx.article.articleId, context.article.articleId],
+  );
+
+  const continuationResponse = await postContinuation({ ...context, plan: patched }, { expectedPlanVersion: patched.version });
+  assert.equal(continuationResponse.status, 200, await continuationResponse.clone().text());
+  const payload = await continuationResponse.json() as {
+    result: { status: string; alternatives: Array<{ kind: string; budgetImpact: { pageDelta: number } }>; diagnostics: unknown[] };
+  };
+  assert.equal(payload.result.status, 'proposed', JSON.stringify(payload.result.diagnostics));
+  assert.deepEqual(payload.result.alternatives.map((item) => item.kind), [
+    'preserve-existing-threading',
+    'review-required-continuation-page',
+  ]);
+  assert.equal(payload.result.alternatives[1].budgetImpact.pageDelta, 1);
+});
+
+test('Story Flow continuation rejects stale snapshot digest and corrupted snapshot placements, and falls back read-only for legacy plans', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-story-flow-snapshot-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repo1 = await createLeasedTestProjectRepository(root);
+  await repo1.ensureInitialized();
+  const project = repo1.createProject({ name: 'Snapshot Integrity', publicationTitle: 'Integrity Review' });
+  const importedIdml = await repo1.ingestBuffer(project.projectId, 'threaded-story.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
+  const importedDocx = await repo1.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('plain-article'), false);
+  assert.ok(importedIdml.idmlReport && importedDocx.article);
+  const story = analyzeStoryFlows(importedIdml.idmlReport).find((flow) => flow.status === 'verified-structural-chain');
+  assert.ok(story);
+  const snap1 = repo1.getWorkspaceSnapshot(project.projectId)!;
+  const pickedArch = snap1.archetypes[0];
+  assert.ok(pickedArch);
+  const plan: VersionedIssuePlan = {
+    ...snap1.issuePlans[0],
+    version: snap1.issuePlans[0].version + 1,
+    updatedAt: new Date().toISOString(),
+    targetPageBudget: 32,
+    articles: [
+      {
+        articleId: importedDocx.article.articleId,
+        position: 1,
+        sectionLabel: 'Deneme & İnceleme',
+        archetypeCandidates: [pickedArch.archetypeId],
+        estimatedPages: estimateHeuristicPageRange(importedDocx.article, pickedArch),
+        targetIssueFileId: importedIdml.file.fileId,
+        targetStoryId: story.storyId,
+        bindingStatus: 'confirmed',
+        locked: false,
+        reviewRequired: false,
+      },
+    ],
+  };
+  repo1.saveIssuePlan(plan);
+  await releaseLeasedTestProjectRepository(repo1);
+
+  const manifestPath = path.join(root, 'projects-v1', 'workspace-v1.json');
+  const originalManifestRaw = await readFile(manifestPath, 'utf8');
+
+  async function runContinuationAgainstManifest(mutateManifest: (manifest: Record<string, unknown>) => void) {
+    const mutated = JSON.parse(originalManifestRaw) as Record<string, unknown>;
+    mutateManifest(mutated);
+    await writeFile(manifestPath, JSON.stringify(mutated), { encoding: 'utf8', mode: 0o600 });
+    const repo = await createLeasedTestProjectRepository(root);
+    await repo.ensureInitialized();
+    const app = await createAppServer({ projectRepository: repo, dataRoot: path.join(root, `runtime-${crypto.randomUUID().slice(0, 8)}`) });
+    const server = await listen(app);
+    try {
+      const response = await fetch(`${server.baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/story-flow/continuation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: server.baseUrl,
+          'X-FolioWeave-Local-Token': String(app.locals.localApiToken),
+        },
+        body: JSON.stringify({
+          planId: plan.planId,
+          articleId: importedDocx.article!.articleId,
+          idmlFileId: importedIdml.file.fileId,
+          storyId: story!.storyId,
+          expectedPlanVersion: plan.version,
+          expectedPlanDigest: await digestIssueCompositionProposal(plan),
+          expectedIdmlSha256: importedIdml.file.sha256,
+          expectedArticleSha256: importedDocx.file.sha256,
+        }),
+      });
+      const payload = await response.json() as { result: { status: string; diagnostics: Array<{ code: string }> } };
+      const persistedAfter = repo.getIssuePlanScheduleSnapshot(plan.planId);
+      return { status: response.status, payload, persistedAfter };
+    } finally {
+      await new Promise<void>((resolve, reject) => server.server.close((err) => err ? reject(err) : resolve()));
+      await releaseLeasedTestProjectRepository(repo);
+    }
+  }
+
+  // 1. Stale planDigest in persisted snapshot -> refused with whole-issue-schedule-mismatch
+  const staleDigestRun = await runContinuationAgainstManifest((manifest) => {
+    const snapshots = manifest.issuePlanScheduleSnapshots as Array<[string, Record<string, unknown>]>;
+    snapshots[0][1].planDigest = 'f'.repeat(64);
+  });
+  assert.equal(staleDigestRun.status, 200);
+  assert.equal(staleDigestRun.payload.result.status, 'refused');
+  assert.ok(staleDigestRun.payload.result.diagnostics.some((d) => d.code === 'whole-issue-schedule-mismatch'));
+
+  // 2. Corrupted placement range in persisted snapshot (with matching digest) -> refused by scheduleConsistencyIssues
+  const corruptedPlacementRun = await runContinuationAgainstManifest((manifest) => {
+    const snapshots = manifest.issuePlanScheduleSnapshots as Array<[string, { placements: Array<{ endPageMax: number }> }]>;
+    snapshots[0][1].placements[0].endPageMax += 1;
+  });
+  assert.equal(corruptedPlacementRun.status, 200);
+  assert.equal(corruptedPlacementRun.payload.result.status, 'refused');
+  assert.ok(corruptedPlacementRun.payload.result.diagnostics.some((d) => d.code === 'whole-issue-schedule-mismatch'));
+
+  // 3. Legacy workspace without issuePlanScheduleSnapshots -> loads cleanly & falls back read-only without mutating storage
+  const legacyRun = await runContinuationAgainstManifest((manifest) => {
+    delete manifest.issuePlanScheduleSnapshots;
+  });
+  assert.equal(legacyRun.status, 200);
+  assert.equal(legacyRun.payload.result.status, 'proposed', JSON.stringify(legacyRun.payload.result.diagnostics));
+  assert.equal(legacyRun.persistedAfter, undefined, 'Legacy fallback must not mutate persisted storage');
 });

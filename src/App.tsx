@@ -1,4 +1,4 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import type { StagedContinuationDraft } from './components/ContinuationStagingBanner.tsx';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -112,6 +113,16 @@ export default function App({ initialHealth }: AppProps) {
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
+  const [stagedContinuationDraft, setStagedContinuationDraft] = useState<StagedContinuationDraft | null>(null);
+
+  useEffect(() => {
+    setStagedContinuationDraft(null);
+  }, [selectedProjectId]);
+
+  const handleStageContinuation = (draft: StagedContinuationDraft) => {
+    setStagedContinuationDraft(draft);
+    requestNavigation('sayi-planlayici');
+  };
 
   const effectiveHealth = health ?? initialHealth ?? null;
   const healthVm = normalizeHealthDiagnostics(effectiveHealth);
@@ -628,6 +639,8 @@ export default function App({ initialHealth }: AppProps) {
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
+              stagedContinuationDraft={stagedContinuationDraft}
+              onClearStagedContinuation={() => setStagedContinuationDraft(null)}
               isBusy={isBusy}
             /></Suspense>
           )}
@@ -652,6 +665,7 @@ export default function App({ initialHealth }: AppProps) {
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
+              onStageContinuation={handleStageContinuation}
             /></Suspense>
           )}
 

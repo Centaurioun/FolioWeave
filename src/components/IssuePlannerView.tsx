@@ -32,18 +32,17 @@ import type {
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import {
+  buildStagedContinuationArticles,
+  ContinuationStagingBanner,
+  useStagedContinuationPreview,
+  type StagedContinuationDraft,
+} from './ContinuationStagingBanner.tsx';
+import { IssuePlanJsonPreview } from './IssuePlanJsonPreview.tsx';
 
 type PendingReviewedTransition =
-  | {
-      kind: 'remove-section';
-      sectionId: string;
-      targetSectionId: string;
-    }
-  | {
-      kind: 'reassign-membership';
-      articleId: string;
-      targetSectionId: string;
-    };
+  | { kind: 'remove-section'; sectionId: string; targetSectionId: string }
+  | { kind: 'reassign-membership'; articleId: string; targetSectionId: string };
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -73,6 +72,8 @@ interface IssuePlannerViewProps {
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
+  stagedContinuationDraft?: StagedContinuationDraft | null;
+  onClearStagedContinuation?: () => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
@@ -85,6 +86,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
+  stagedContinuationDraft,
+  onClearStagedContinuation,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -464,7 +467,16 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     }
   };
 
-  const handlePreviewOptimization = async () => {
+  const activeStagedDraft = stagedContinuationDraft && plan && stagedContinuationDraft.planId === plan.planId ? stagedContinuationDraft : null;
+  useStagedContinuationPreview({
+    draft: activeStagedDraft, plan, issueTitle, issueNumber, targetPageBudget, items, sectionConstraints, onPreviewOptimization,
+    onStart: () => { setPreviewError(null); setIsPreviewing(true); },
+    onSuccess: (result) => setOptimizationPreview(result),
+    onError: (msg) => { setPreviewError(msg); setOptimizationPreview(null); },
+    onFinish: () => setIsPreviewing(false),
+  });
+
+  const handlePreviewOptimization = async (overrideArticles?: IssuePlanArticleItem[]) => {
     if (!plan || !onPreviewOptimization) return;
     setPreviewError(null);
     setIsPreviewing(true);
@@ -475,7 +487,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         issueTitle,
         issueNumber,
         targetPageBudget,
-        articles: items,
+        articles: overrideArticles ?? items,
         ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
       });
       setOptimizationPreview(result);
@@ -742,6 +754,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       </div>
 
       {/* Feedback Banner */}
+      {activeStagedDraft && (
+        <ContinuationStagingBanner
+          draft={activeStagedDraft}
+          isPreviewing={isPreviewing}
+          onRerunPreview={onPreviewOptimization ? () => void handlePreviewOptimization(buildStagedContinuationArticles(items, activeStagedDraft)) : undefined}
+          onDismiss={() => { onClearStagedContinuation?.(); setOptimizationPreview(null); setPreviewError(null); }}
+        />
+      )}
       {saveMessage && (
         <div role="status" className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1048,27 +1068,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       </div>
 
       {/* JSON Schema Preview Drawer */}
-      {showJsonModal && (
-        <div className="p-4 bg-[#1C1917] text-[#F7F4EE] rounded-md overflow-x-auto">
-          <div className="flex items-center justify-between text-xs text-[#A8A29E] mb-2 font-mono">
-            <span>VersionedIssuePlan (schemaVersion: {plan.schemaVersion})</span>
-            <span>expectedVersion: {plan.version}</span>
-          </div>
-          <pre className="text-xs font-mono tabular-nums leading-relaxed">
-            {JSON.stringify(
-              {
-                ...plan,
-                issueTitle,
-                issueNumber,
-                targetPageBudget,
-                articles: items,
-              },
-              null,
-              2
-            )}
-          </pre>
-        </div>
-      )}
+      {showJsonModal && <IssuePlanJsonPreview plan={plan} issueTitle={issueTitle} issueNumber={issueNumber} targetPageBudget={targetPageBudget} articles={items} />}
 
       {/* Main Articles Table in Issue Plan */}
       <div className="border border-[#E7E2D8] bg-[#FBF9F5] rounded-md overflow-hidden">
