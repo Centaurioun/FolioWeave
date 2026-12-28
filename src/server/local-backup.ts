@@ -6,9 +6,7 @@ import { chmod, lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
-  streamCopyAndHashPrivateFile,
   streamCopyAndHashPrivateFileWithIdentity,
-  streamHashPrivateFileWithIdentity,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
@@ -22,6 +20,19 @@ import {
   projectSourceBlobFileName,
   type ValidatedPersistedWorkspace,
 } from './project-store-contract.ts';
+import {
+  RestorePostPublishVerificationError,
+  deltaRehashApplicationPaths,
+  sealStagedApplicationRestore,
+  sealStagedLocalRestore,
+  verifyPublishedRestoreRootAndAnchors,
+  writePrivateFileWithIdentity,
+  type ApplicationDeltaState,
+  type FileInodeIdentity,
+  type SealedRestoreAnchor,
+} from './restore-sealer.ts';
+
+export { RestorePostPublishVerificationError };
 
 const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 const WORKSPACE = 'workspace-v1.json';
@@ -81,10 +92,12 @@ export const ApplicationManifestSchema = z.object({
 export type RestoreFaultPoint =
   | 'before-acquire-lease'
   | 'after-acquire-lease-before-stage'
+  | 'before-pre-publish-seal'
   | 'before-publish-chmod'
   | 'before-publish-staged-sync'
   | 'before-publish-rename'
-  | 'after-publish-rename-before-parent-sync';
+  | 'after-publish-rename-before-parent-sync'
+  | 'after-publish-parent-sync-before-verify';
 
 export interface LocalBackupOptions {
   maxBytes?: number;
@@ -393,7 +406,7 @@ async function createLocalBackupUnlocked(sourceRoot: string, destination: string
 
     await syncDirectory(join(target, SOURCES));
     await syncDirectory(target);
-    await verifyPersistedLocalPayloadForPublication(target, files, expectedIdentities, totalBytes, maxBytes);
+    await sealStagedLocalRestore(target, files, expectedIdentities, totalBytes, maxBytes, 'Local backup');
     const manifest = BackupManifestSchema.parse({
       schemaVersion: 1,
       format: 'folioweave-local-backup-v1',
@@ -475,16 +488,16 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
     stagedCreated = true;
     await mkdir(join(staged, SOURCES), { mode: 0o700 });
     const verifiedDigests = new Map<string, VerifiedFileDigest>();
+    const expectedIdentities = new Map<string, FileInodeIdentity>();
     for (const item of manifest.files) {
       const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
       const destinationPath = item.path === WORKSPACE ? join(staged, WORKSPACE) : join(staged, SOURCES, item.path.slice(SOURCES.length + 1));
-      const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
+      const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
       options.onFileHashed?.({ path: item.path, phase: 'transfer' });
       if (copied.sizeBytes !== item.sizeBytes || copied.sha256 !== item.sha256) throw new Error(`Backup payload integrity check failed: ${item.path}`);
-      verifiedDigests.set(item.path, copied);
+      verifiedDigests.set(item.path, { sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+      expectedIdentities.set(item.path, { dev: copied.dev, ino: copied.ino });
     }
-    await syncDirectory(join(staged, SOURCES));
-    await syncDirectory(staged);
     const projectStoreResult = await verifyProjectStore(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
@@ -493,7 +506,16 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await publishStagedRestore(parent, staged, target, options);
+    await syncDirectory(join(staged, SOURCES));
+    await syncDirectory(staged);
+    await options.fault?.('before-pre-publish-seal');
+    await sealStagedLocalRestore(staged, manifest.files, expectedIdentities, manifest.totalBytes, maxBytes);
+    const workspaceIdentity = expectedIdentities.get(WORKSPACE)!;
+    const anchors: SealedRestoreAnchor[] = [{
+      relativePath: WORKSPACE,
+      expected: { sizeBytes: workspaceEntry!.sizeBytes, sha256: workspaceEntry!.sha256, ...workspaceIdentity },
+    }];
+    await publishStagedRestore(parent, staged, target, anchors, maxBytes, options);
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
@@ -505,7 +527,7 @@ async function restoreLocalBackupUnlocked(backupRoot: string, destination: strin
       },
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+    if (stagedCreated && !(error instanceof RestorePostPublishSyncError) && !(error instanceof RestorePostPublishVerificationError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
@@ -558,7 +580,7 @@ export async function createApplicationBackup(dataRoot: string, destination: str
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
     await mkdir(payload, { mode: 0o700 });
-    const state: ApplicationTransferState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
+    const state: ApplicationDeltaState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
     for (const storeRoot of APP_STORE_ROOTS) {
       const from = join(source, storeRoot);
       const to = join(payload, storeRoot);
@@ -577,24 +599,13 @@ export async function createApplicationBackup(dataRoot: string, destination: str
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
-    // Delta re-hash only files modified or newly created during normalization.
-    const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
-    for (const relPath of deltaPaths) {
-      validateApplicationFilePath(relPath);
-      const previous = state.fileMap.get(relPath);
-      const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
-      if (!previous && state.fileMap.size + 1 > maxFiles) {
-        throw new Error('Application backup exceeds configured file or byte limit');
-      }
-      const updated = await streamHashPrivateFileWithIdentity(join(payload, ...relPath.split('/')), remainingBytes, relPath);
-      options.onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
-      state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
-      state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
-      state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
-      if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
-        throw new Error('Application backup exceeds configured file or byte limit');
-      }
-    }
+    await deltaRehashApplicationPaths(payload, modifiedPaths, addedPaths, state, {
+      maxFiles,
+      maxBytes,
+      limitLabel: 'Application backup',
+      validatePath: validateApplicationFilePath,
+      onFileHashed: options.onFileHashed,
+    });
 
     const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     await syncTreeDirectories(payload);
@@ -602,14 +613,12 @@ export async function createApplicationBackup(dataRoot: string, destination: str
     // Final callback-free pre-publication seal: bind the completion manifest to the exact
     // persisted bytes and file identities on disk across all files (blobs, manifests,
     // native-job records, normalized files, and added files).
-    await verifyPersistedApplicationPayloadForPublication(
-      payload,
-      normalizedFiles,
-      state.identityMap,
-      state.totalBytes,
+    await sealStagedApplicationRestore(payload, normalizedFiles, state.identityMap, state.totalBytes, {
       maxFiles,
       maxBytes,
-    );
+      validatePath: validateApplicationPath,
+      label: 'Application backup',
+    });
 
     const manifest = ApplicationManifestSchema.parse({
       schemaVersion: 1, format: APPLICATION_FORMAT, backupId: randomUUID(),
@@ -686,39 +695,66 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
     // workspace has no required or retained source blobs. Keep this mutation in
     // the authorized restore staging path, not in the read-only verifier.
     await mkdir(join(staged, 'projects-v1', SOURCES), { mode: 0o700 });
-    const verifiedDigests = new Map<string, VerifiedFileDigest>();
-    let streamedBytes = 0;
+    const state: ApplicationDeltaState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
     for (const file of manifest.files) {
       const sourcePath = join(payload, ...file.path.split('/'));
       const destinationPath = join(staged, ...file.path.split('/'));
       await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-      const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes - streamedBytes, file.path);
+      const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes - state.totalBytes, file.path);
       options.onFileHashed?.({ path: file.path, phase: 'transfer' });
       if (copied.sizeBytes !== file.sizeBytes || copied.sha256 !== file.sha256) {
         throw new Error(`Application backup payload integrity check failed: ${file.path}`);
       }
-      streamedBytes += copied.sizeBytes;
-      verifiedDigests.set(file.path, copied);
+      state.totalBytes += copied.sizeBytes;
+      state.fileMap.set(file.path, { path: file.path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+      state.identityMap.set(file.path, { dev: copied.dev, ino: copied.ino });
     }
-    if (streamedBytes !== totalBytes) {
+    if (state.totalBytes !== totalBytes) {
       throw new Error('Application backup has inconsistent size metadata');
     }
     const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
-      verifiedDigests,
+      verifiedDigests: state.fileMap,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
       dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })));
+    await deltaRehashApplicationPaths(staged, payloadVerification.modifiedPaths, payloadVerification.addedPaths, state, {
+      maxFiles,
+      maxBytes,
+      limitLabel: 'Application restore',
+      validatePath: validateApplicationFilePath,
+      onFileHashed: options.onFileHashed,
+    });
+    const restoreStateIdentity = await writePrivateFileWithIdentity(
+      join(staged, APPLICATION_RESTORE_STATE),
+      Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        format: 'folioweave-restore-state-v1',
+        approvalStoreId: randomUUID(),
+        authorizationResetRequired: true,
+      })),
+      APPLICATION_RESTORE_STATE,
+    );
     await syncTreeDirectories(staged);
-    await publishStagedRestore(parent, staged, target, options);
+    await options.fault?.('before-pre-publish-seal');
+    const sealedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    await sealStagedApplicationRestore(staged, sealedFiles, state.identityMap, state.totalBytes, {
+      restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
+      maxFiles,
+      maxBytes,
+      validatePath: validateApplicationPath,
+      label: 'Application restore',
+    });
+    const workspacePath = `projects-v1/${WORKSPACE}`;
+    const artifactManifestPath = 'artifacts-v1/artifact-manifest-v1.json';
+    const anchors: SealedRestoreAnchor[] = [
+      { relativePath: workspacePath, expected: { ...state.fileMap.get(workspacePath)!, ...state.identityMap.get(workspacePath)! } },
+      { relativePath: artifactManifestPath, expected: { ...state.fileMap.get(artifactManifestPath)!, ...state.identityMap.get(artifactManifestPath)! } },
+      { relativePath: APPLICATION_RESTORE_STATE, expected: restoreStateIdentity },
+    ];
+    await publishStagedRestore(parent, staged, target, anchors, maxBytes, options);
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
@@ -727,24 +763,18 @@ export async function restoreApplicationBackup(backupRoot: string, destination: 
       projectStoreVerification: payloadVerification.projectStoreVerification,
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+    if (stagedCreated && !(error instanceof RestorePostPublishSyncError) && !(error instanceof RestorePostPublishVerificationError)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
   } finally { await lease.release(); }
 }
 
-interface ApplicationTransferState {
-  fileMap: Map<string, BackupPayloadFileEntry>;
-  identityMap: Map<string, { dev: number; ino: number }>;
-  totalBytes: number;
-}
-
 async function collectApplicationStore(
   source: string,
   destination: string,
   storeRoot: string,
-  state: ApplicationTransferState,
+  state: ApplicationDeltaState,
   maxBytes: number,
   maxFiles: number,
   onFileHashed?: LocalBackupOptions['onFileHashed'],
@@ -779,102 +809,6 @@ async function collectApplicationStore(
   for (const name of (await readdir(source)).sort()) {
     validateApplicationPath(`${storeRoot}/${name}`);
     await visit(join(source, name), name);
-  }
-}
-
-async function verifyPersistedApplicationPayloadForPublication(
-  payload: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
-  expectedTotalBytes: number,
-  maxFiles: number,
-  maxBytes: number,
-): Promise<void> {
-  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
-  if (onDiskPaths.size !== expectedFiles.length) {
-    throw new Error('Application backup payload changed unexpectedly before publication');
-  }
-  const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
-  for (const relPath of onDiskPaths) {
-    if (!expectedByPath.has(relPath)) {
-      throw new Error(`Application backup payload contains an untracked file before publication: ${relPath}`);
-    }
-  }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = join(payload, ...entry.path.split('/'));
-    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Application backup final pre-publication integrity check failed: total byte count mismatch');
-  }
-}
-
-async function verifyPersistedLocalPayloadForPublication(
-  target: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
-  expectedTotalBytes: number,
-  maxBytes: number,
-): Promise<void> {
-  const rootEntries = (await readdir(target)).sort();
-  if (rootEntries.join('\0') !== [SOURCES, WORKSPACE].sort().join('\0')) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected root entries');
-  }
-  const sourceDir = join(target, SOURCES);
-  await requirePrivateDirectory(sourceDir, 'backup source bytes directory');
-  const expectedSourceNames = new Set(
-    expectedFiles.filter((entry) => entry.path.startsWith(`${SOURCES}/`)).map((entry) => entry.path.slice(SOURCES.length + 1)),
-  );
-  const actualSourceNames = await readdir(sourceDir);
-  if (actualSourceNames.length !== expectedSourceNames.size || actualSourceNames.some((name) => !expectedSourceNames.has(name))) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected source entries');
-  }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = entry.path === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, entry.path.slice(SOURCES.length + 1));
-    let actual: Awaited<ReturnType<typeof streamHashPrivateFileWithIdentity>>;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Local backup final pre-publication integrity check failed: total byte count mismatch');
   }
 }
 
@@ -913,6 +847,8 @@ async function publishStagedRestore(
   parent: string,
   staged: string,
   target: string,
+  anchors: readonly SealedRestoreAnchor[],
+  maxBytes: number,
   options: LocalBackupOptions = {},
 ): Promise<void> {
   const finalParent = await realpath(parent);
@@ -923,13 +859,28 @@ async function publishStagedRestore(
   await chmod(staged, 0o700);
   await options.fault?.('before-publish-staged-sync');
   await syncDirectory(staged);
+  const stagedStat = await lstat(staged);
+  if (!stagedStat.isDirectory() || stagedStat.isSymbolicLink() || !ownedByCurrentUser(stagedStat.uid) || (stagedStat.mode & 0o777) !== 0o700) {
+    throw new Error('Staged restore root is unsafe before publication');
+  }
+  const expectedRootIdentity: FileInodeIdentity = { dev: stagedStat.dev, ino: stagedStat.ino };
   await options.fault?.('before-publish-rename');
+  if (await realpath(parent) !== parent || await exists(target)) {
+    throw new Error('Restore destination changed or already exists before rename');
+  }
   await rename(staged, target);
   try {
     await options.fault?.('after-publish-rename-before-parent-sync');
     await syncDirectory(parent);
   } catch (error) {
     throw new RestorePostPublishSyncError(target, parent, error);
+  }
+  try {
+    await options.fault?.('after-publish-parent-sync-before-verify');
+    await verifyPublishedRestoreRootAndAnchors(target, expectedRootIdentity, anchors, maxBytes);
+  } catch (error) {
+    if (error instanceof RestorePostPublishVerificationError) throw error;
+    throw new RestorePostPublishVerificationError(target, error instanceof Error ? error.message : String(error), error);
   }
 }
 

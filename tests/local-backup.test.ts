@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { linkSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
-import { RestorePostPublishSyncError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import { RestorePostPublishSyncError, RestorePostPublishVerificationError, acquireLocalDataLease, createLocalBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 import { verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 
@@ -983,4 +983,283 @@ test('bounded read-only ProjectRepository dry-run runs after streaming verificat
     /Persisted source integrity check failed/i,
   );
   assert.equal(corruptDryRunEvents.length, 0);
+});
+
+test('restoreLocalBackup fails closed on post-verification mutation, inode/symlink/hardlink replacement, and untracked staged files without seal callbacks', async (t) => {
+  const root = await tempRoot('folioweave-restore-seal-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+  const backupPath = path.join(root, 'backup');
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Restore Seal', publicationTitle: 'Seal Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  const blobRelPath = `source-bytes/${input.file.fileId}.blob`;
+  const findStagedDir = async (parentDir: string): Promise<string> => {
+    const stagedName = (await readdir(parentDir)).find((name) => name.includes('.restore-'));
+    assert.ok(stagedName, 'expected staged restore directory');
+    return path.join(parentDir, stagedName);
+  };
+
+  // Positive control: seal and post-rename verification invoke zero user callbacks
+  {
+    const parentDir = path.join(root, 'parent-clean');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    let sealStarted = false;
+    let callbacksAfterSeal = 0;
+    await restoreLocalBackup(backupPath, restoreRoot, {
+      onFileHashed: () => { if (sealStarted) callbacksAfterSeal += 1; },
+      onRepositoryDryRun: () => { if (sealStarted) callbacksAfterSeal += 1; },
+      fault: (point) => { if (point === 'before-pre-publish-seal') sealStarted = true; },
+    });
+    assert.equal(sealStarted, true);
+    assert.equal(callbacksAfterSeal, 0);
+  }
+
+  // 1. Same-size mutation of source blob after verification and repository dry-run
+  {
+    const parentDir = path.join(root, 'parent-blob-mut');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    let mutated = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        onRepositoryDryRun: () => {
+          if (!mutated) {
+            const stagedName = readdirSync(parentDir).find((n) => n.includes('.restore-'))!;
+            const stagedFile = path.join(parentDir, stagedName, ...blobRelPath.split('/'));
+            const orig = readFileSync(stagedFile);
+            const tampered = Buffer.from(orig);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            assert.equal(tampered.length, orig.length);
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+
+  // 2. Same-size mutation of workspace-v1.json after verification and repository dry-run
+  {
+    const parentDir = path.join(root, 'parent-ws-mut');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    let mutated = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        onRepositoryDryRun: () => {
+          if (!mutated) {
+            const stagedName = readdirSync(parentDir).find((n) => n.includes('.restore-'))!;
+            const stagedFile = path.join(parentDir, stagedName, 'workspace-v1.json');
+            const orig = readFileSync(stagedFile, 'utf8');
+            const tampered = orig.replace('"Restore Seal"', '"Restore Seak"');
+            assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(orig));
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+
+  // 3. Atomic inode replacement with identical bytes before seal
+  {
+    const parentDir = path.join(root, 'parent-inode');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const stagedDir = await findStagedDir(parentDir);
+            const targetFile = path.join(stagedDir, ...blobRelPath.split('/'));
+            const replacement = path.join(root, 'local-restore-inode.tmp');
+            writeFileSync(replacement, readFileSync(targetFile), { mode: 0o600 });
+            renameSync(replacement, targetFile);
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+
+  // 4. Symlink replacement before seal
+  {
+    const parentDir = path.join(root, 'parent-symlink');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    const outside = path.join(root, 'outside-restore.blob');
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const stagedDir = await findStagedDir(parentDir);
+            const targetFile = path.join(stagedDir, ...blobRelPath.split('/'));
+            writeFileSync(outside, readFileSync(targetFile), { mode: 0o600 });
+            unlinkSync(targetFile);
+            symlinkSync(outside, targetFile);
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+
+  // 5. Hardlink replacement (nlink === 2) before seal
+  {
+    const parentDir = path.join(root, 'parent-hardlink');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    const outsideHardlink = path.join(root, 'outside-hardlink-restore.blob');
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const stagedDir = await findStagedDir(parentDir);
+            const targetFile = path.join(stagedDir, ...blobRelPath.split('/'));
+            writeFileSync(outsideHardlink, readFileSync(targetFile), { mode: 0o600 });
+            unlinkSync(targetFile);
+            linkSync(outsideHardlink, targetFile);
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+
+  // 6. Untracked staged file before seal
+  {
+    const parentDir = path.join(root, 'parent-untracked');
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    await assert.rejects(
+      restoreLocalBackup(backupPath, restoreRoot, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const stagedDir = await findStagedDir(parentDir);
+            await writeFile(path.join(stagedDir, 'stray.txt'), 'untracked', { mode: 0o600 });
+          }
+        },
+      }),
+      /final pre-publication integrity check failed.*unexpected root entries/i,
+    );
+    await assert.rejects(lstat(restoreRoot), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parentDir), []);
+  }
+});
+
+test('restoreLocalBackup rejects empty-directory target creation before rename and leaves target untouched', async (t) => {
+  const root = await tempRoot('folioweave-restore-empty-dir-race-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+  const backupPath = path.join(root, 'backup');
+  const restoreParent = path.join(root, 'parent');
+  const restoreRoot = path.join(restoreParent, 'restored');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  let racedIno: number | undefined;
+  await assert.rejects(
+    restoreLocalBackup(backupPath, restoreRoot, {
+      fault: async (point) => {
+        if (point === 'before-publish-rename') {
+          await mkdir(restoreRoot, { mode: 0o700 });
+          racedIno = (await lstat(restoreRoot)).ino;
+        }
+      },
+    }),
+    /already exists before rename/i,
+  );
+  assert.ok(racedIno !== undefined);
+  assert.equal((await lstat(restoreRoot)).ino, racedIno);
+  assert.deepEqual(await readdir(restoreRoot), []);
+  assert.deepEqual(await readdir(restoreParent), ['restored']);
+  await assert.rejects(lstat(path.join(root, '.parent.folioweave-active.lock')), { code: 'ENOENT' });
+});
+
+test('restoreLocalBackup throws RestorePostPublishVerificationError with published=true on post-rename root or anchor mismatch without deleting target', async (t) => {
+  const root = await tempRoot('folioweave-restore-post-verify-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+  const backupPath = path.join(root, 'backup');
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  const cases: Array<{ name: string; mutate: (restoreRoot: string, parentDir: string) => Promise<void>; pattern: RegExp }> = [
+    {
+      name: 'root-inode-swap',
+      mutate: async (restoreRoot, parentDir) => {
+        await rename(restoreRoot, path.join(parentDir, 'displaced'));
+        await mkdir(restoreRoot, { mode: 0o700 });
+      },
+      pattern: /live root identity or permissions changed/i,
+    },
+    {
+      name: 'root-permission-drift',
+      mutate: async (restoreRoot) => {
+        await chmod(restoreRoot, 0o755);
+      },
+      pattern: /live root identity or permissions changed/i,
+    },
+    {
+      name: 'workspace-anchor-tamper',
+      mutate: async (restoreRoot) => {
+        const wsPath = path.join(restoreRoot, 'workspace-v1.json');
+        const original = await readFile(wsPath);
+        const tampered = Buffer.from(original);
+        tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+        await writeFile(wsPath, tampered, { mode: 0o600 });
+      },
+      pattern: /anchor mismatch for workspace-v1\.json/i,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const parentDir = path.join(root, `parent-${testCase.name}`);
+    await mkdir(parentDir, { mode: 0o700 });
+    const restoreRoot = path.join(parentDir, 'restored');
+    let caught: unknown;
+    try {
+      await restoreLocalBackup(backupPath, restoreRoot, {
+        fault: async (point) => {
+          if (point === 'after-publish-parent-sync-before-verify') {
+            await testCase.mutate(restoreRoot, parentDir);
+          }
+        },
+      });
+      assert.fail(`expected RestorePostPublishVerificationError for ${testCase.name}`);
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishVerificationError, `expected RestorePostPublishVerificationError for ${testCase.name}`);
+    assert.equal(caught.published, true);
+    assert.equal(caught.target, path.join(await realpath(parentDir), 'restored'));
+    assert.match(caught.message, testCase.pattern);
+    assert.ok((await lstat(restoreRoot)).isDirectory(), `expected published target preserved for ${testCase.name}`);
+    await assert.rejects(lstat(path.join(root, `.parent-${testCase.name}.folioweave-active.lock`)), { code: 'ENOENT' });
+  }
 });
