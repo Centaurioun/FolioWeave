@@ -992,6 +992,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
 
   const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
     apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
+  const handleLoadDesignDnaBundle = (eraId?: string, signal?: AbortSignal) =>
+    apiClient.getDesignDnaBundle(selectedProjectId, eraId, signal);
 
   const handleComposeIssue = async (input: IssueCompositionRequest) => {
     const op = sessionController.beginOperation({ trackBusy: false });
@@ -1466,10 +1468,8 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
-    handlePreviewIssuePlanOptimization,
-    handleComposeIssue,
-    handleValidateOperation,
-    openDesignerSelection,
+    handlePreviewIssuePlanOptimization, handleLoadDesignDnaBundle,
+    handleComposeIssue, handleValidateOperation, openDesignerSelection,
     handleRequestAISuggestion,
     runRenderJob,
     generateProductionOutput,

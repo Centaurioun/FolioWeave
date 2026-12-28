@@ -14,8 +14,13 @@ import {
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
   planWholeIssue,
+  UNASSIGNED_ARCHETYPE_ID,
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
+import {
+  resolveProjectDesignDnaPlannerContext,
+  type ProjectDesignDnaMode,
+} from './design-dna-state.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export const MAX_OPTIMIZE_PREVIEW_ARTICLES = 250;
@@ -26,6 +31,7 @@ export const IssuePlanOptimizePreviewRequestSchema = z.object({
   issueTitle: z.string().min(1).optional(),
   issueNumber: z.string().min(1).optional(),
   targetPageBudget: z.number().int().positive(),
+  targetDesignEraId: z.string().trim().min(1).max(80).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
 }).strict();
@@ -39,6 +45,9 @@ export interface IssuePlanOptimizePreviewResult {
   nativeLayoutVerified: false;
   humanApprovalRequired: true;
   planVersion: number | null;
+  targetDesignEraId: string | null;
+  designDnaMode: ProjectDesignDnaMode;
+  designDnaBundleSha256: string | null;
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;
@@ -315,18 +324,40 @@ export async function previewIssuePlanOptimization(
     }
   }
 
+  const dnaContext = resolveProjectDesignDnaPlannerContext(
+    repository,
+    projectId,
+    payload.targetDesignEraId
+  );
+  if (dnaContext.requestedEraNotFound) {
+    throw new IssuePlanOptimizePreviewError(
+      422,
+      'DESIGN_DNA_ERA_NOT_FOUND',
+      `İstenen tasarım dönemi ("${payload.targetDesignEraId}") bu projede bulunamadı.`
+    );
+  }
+
   const lockedArticles: LockedArticleConstraint[] = payload.articles
     .filter((item) => item.locked)
-    .map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
+    .map((item) => {
+      const primaryArchetypeId = item.archetypeCandidates.find(
+        (candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID
+      );
+      return {
+        articleId: item.articleId,
+        lockedPosition: item.position,
+        lockedSectionLabel: item.sectionLabel,
+        ...(primaryArchetypeId ? { lockedArchetypeId: primaryArchetypeId } : {}),
+        ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+        ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+      };
+    });
 
   const knownArticleIds = new Set(snapshot.articles.map((article) => article.articleId));
-  const knownArchetypeIds = new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId));
+  const knownArchetypeIds = new Set<string>([
+    ...snapshot.archetypes.map((archetype) => archetype.archetypeId),
+    ...(dnaContext.bundle?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+  ]);
   const currentVersion = existingPlan?.version ?? 1;
 
   try {
@@ -341,6 +372,8 @@ export async function previewIssuePlanOptimization(
       version: currentVersion,
       updatedAt: existingPlan?.updatedAt ?? '2026-10-27T00:00:00.000Z',
       isSampleData: existingPlan?.isSampleData ?? snapshot.project.isSampleData,
+      designDnaProvider: dnaContext.designDnaProvider,
+      ...(dnaContext.targetDesignEraId ? { targetDesignEraId: dnaContext.targetDesignEraId } : {}),
       fallbackArchetypes: snapshot.archetypes,
       knownArticleIds,
       requireAllKnownArticles: false,
@@ -362,6 +395,8 @@ export async function previewIssuePlanOptimization(
       requireAllKnownArticles: false,
       knownArchetypeIds,
       inspectedIdmlByFileId,
+      designDnaProvider: dnaContext.designDnaProvider,
+      ...(dnaContext.targetDesignEraId ? { targetDesignEraId: dnaContext.targetDesignEraId } : {}),
       ...(payload.expectedVersion !== undefined ? { expectedVersion: payload.expectedVersion } : {}),
     });
 
@@ -380,6 +415,9 @@ export async function previewIssuePlanOptimization(
       nativeLayoutVerified: false,
       humanApprovalRequired: true,
       planVersion: finalPlan?.version ?? null,
+      targetDesignEraId: dnaContext.targetDesignEraId,
+      designDnaMode: dnaContext.mode,
+      designDnaBundleSha256: dnaContext.designDnaBundleSha256,
       placements: planned.placements,
       sections: planned.sections,
       budgetReport,
@@ -387,10 +425,10 @@ export async function previewIssuePlanOptimization(
     };
   } catch (error) {
     if (error instanceof IssuePlanOptimizePreviewError) throw error;
-    throw new IssuePlanOptimizePreviewError(
-      422,
-      'OPTIMIZE_PREVIEW_FAILED',
-      (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.'
-    );
+    const message = (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.';
+    const code = message.includes('CROSS_ERA_CONTAMINATION_PREVENTED')
+      ? 'CROSS_ERA_CONTAMINATION_PREVENTED'
+      : 'OPTIMIZE_PREVIEW_FAILED';
+    throw new IssuePlanOptimizePreviewError(422, code, message);
   }
 }

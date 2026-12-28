@@ -10,9 +10,10 @@ import {
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
+import { planWholeIssue, UNASSIGNED_ARCHETYPE_ID } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
-import { ProjectRepository } from './repository.ts';
+import { resolveProjectDesignDnaPlannerContext } from './design-dna-state.ts';
+import type { ProjectRepository } from './repository.ts';
 
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 const idSchema = z.string().min(1).max(256);
@@ -234,13 +235,35 @@ export class StoryFlowReviewService {
       }
     }
 
-    const lockedArticles: LockedArticleConstraint[] = plan.articles.filter((item) => item.locked).map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
+    const dnaContext = resolveProjectDesignDnaPlannerContext(this.repository, plan.projectId);
+    const hasApprovedEraArchetypes = Boolean(
+      dnaContext.bundle?.archetypes.some(
+        (archetype) =>
+          archetype.status === 'approved' &&
+          archetype.provenance.reviewLifecycleStatus === 'approved'
+      )
+    );
+    const hasSavedPreApprovalArchetype =
+      dnaContext.mode === 'live-bundle' &&
+      !hasApprovedEraArchetypes &&
+      plan.articles.some((item) =>
+        item.archetypeCandidates.some((candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID)
+      );
+    const lockedArticles: LockedArticleConstraint[] = plan.articles
+      .filter((item) => item.locked)
+      .map((item) => {
+        const primaryArchetypeId = item.archetypeCandidates.find(
+          (candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID
+        );
+        return {
+          articleId: item.articleId,
+          lockedPosition: item.position,
+          lockedSectionLabel: item.sectionLabel,
+          ...(primaryArchetypeId ? { lockedArchetypeId: primaryArchetypeId } : {}),
+          ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+          ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+        };
+      });
     const baseInput = {
       planId: plan.planId,
       projectId: plan.projectId,
@@ -254,14 +277,27 @@ export class StoryFlowReviewService {
       existingPlanVersion: plan.version,
       updatedAt: plan.updatedAt,
       isSampleData: plan.isSampleData,
+      ...(hasSavedPreApprovalArchetype ? {} : { designDnaProvider: dnaContext.designDnaProvider }),
+      ...(dnaContext.targetDesignEraId ? { targetDesignEraId: dnaContext.targetDesignEraId } : {}),
       fallbackArchetypes: snapshot.archetypes,
       knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
-      knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
+      knownArchetypeIds: new Set<string>([
+        ...snapshot.archetypes.map((archetype) => archetype.archetypeId),
+        ...(dnaContext.bundle?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+      ]),
       inspectedIdmlByFileId: reports,
       lockedArticles,
       requireAllKnownArticles: false,
     };
     try {
+      if (dnaContext.mode === 'live-bundle' && dnaContext.targetDesignEraId) {
+        for (const item of plan.articles) {
+          dnaContext.designDnaProvider.assertEraCompatibility(
+            dnaContext.targetDesignEraId,
+            item.archetypeCandidates
+          );
+        }
+      }
       const hasPersistedConstraints = Boolean(plan.sectionConstraints?.length);
       if (!hasPersistedConstraints) {
         // Legacy plans retain the existing read-only reconstruction from saved labels
@@ -312,7 +348,11 @@ export class StoryFlowReviewService {
         ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
       });
       return { result, reason: '' };
-    } catch {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('CROSS_ERA_CONTAMINATION_PREVENTED')) {
+        return { reason: message };
+      }
       return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
     }
   }

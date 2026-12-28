@@ -88,6 +88,8 @@ export interface WholeIssuePlanningInput {
   targetDesignEraId?: string;
   designDnaProvider?: DesignDnaProvider;
   fallbackArchetypes?: readonly LayoutArchetype[];
+  /** When true, offline fallback recommendations only admit archetypes with status='approved'. */
+  approvedFallbackArchetypesOnly?: boolean;
   sectionConstraints?: readonly IssueSectionConstraint[];
   /** Explicit persisted membership. When present, every input article must map to one exact section ID. */
   sectionIdByArticleId?: ReadonlyMap<string, string>;
@@ -381,7 +383,9 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         notes = `Design DNA eşleşmesi bulunamadı (no-match: ${codes || 'NONE'}). Tasarımcı incelemesi gerekiyor.`;
       }
     } else if (input.fallbackArchetypes && input.fallbackArchetypes.length > 0) {
-      const recs = recommendArchetypes(article, input.fallbackArchetypes, 3);
+      const recs = recommendArchetypes(article, input.fallbackArchetypes, 3, {
+        approvedOnly: input.approvedFallbackArchetypesOnly,
+      });
       if (recs.length > 0 && recs[0].score > 0) {
         const top = recs[0];
         matchedFallbackArch = input.fallbackArchetypes.find(
@@ -390,7 +394,10 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         archetypeCandidates = recs.map((r) => r.archetypeId);
         provenanceVerified = false; // Proposal generation cannot confirm a persisted Story binding.
         bindingStatus = provenanceVerified ? 'confirmed' : 'inferred';
-        notes = top.rationale;
+        notes =
+          top.status === 'approved'
+            ? top.rationale
+            : `[Onaysız sezgisel yedek taslak — durum: ${top.status}] ${top.rationale}`;
       } else {
         noMatchDiagnostics = [
           {

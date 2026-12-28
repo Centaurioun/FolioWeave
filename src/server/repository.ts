@@ -1210,14 +1210,11 @@ export class ProjectRepository {
   /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
   buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
     const project = this.projects.get(projectId);
-    if (!project || project.isSampleData) return null;
-    const state = this.designDnaStates.get(projectId);
-    if (!state) return null;
+    const state = project && !project.isSampleData ? this.designDnaStates.get(projectId) : undefined;
+    if (!project || !state) return null;
+    const idmlReports = [...this.idmlReports.values()].filter((r) => this.files.get(r.fileId)?.projectId === projectId);
     return buildProjectDesignDnaConstraintBundle({
-      projectId,
-      publicationName: project.publicationTitle,
-      state,
-      eraId,
+      projectId, publicationName: project.publicationTitle, state, eraId, idmlReports,
     });
   }
 

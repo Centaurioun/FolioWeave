@@ -234,6 +234,7 @@ export interface IssuePlanOptimizePreviewPayload {
   issueTitle: string;
   issueNumber: string;
   targetPageBudget: number;
+  targetDesignEraId?: string;
   articles: IssuePlanArticleItem[];
   sectionConstraints?: IssueSectionConstraint[];
 }
@@ -242,10 +243,37 @@ export interface IssuePlanOptimizePreviewResponse {
   dryRun: true;
   evidenceClassification: 'heuristic-unmeasured';
   nativeLayoutVerified: false;
+  targetDesignEraId: string | null;
+  designDnaMode: 'live-bundle' | 'offline-fallback';
+  designDnaBundleSha256: string | null;
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;
   candidatePlans: AlternativeIssuePlanProposal[];
+}
+
+export interface DesignDnaBundleRoleStyleMappingDto {
+  role: string;
+  sourceStyleName?: string;
+  paragraphStyleId?: string;
+  characterStyleId?: string;
+}
+
+export interface DesignDnaBundleSummaryDto {
+  schemaVersion: string;
+  bundleId: string;
+  designEraId: string;
+  publicationName: string;
+  corpusOrigin: 'synthetic' | 'local-project' | 'real-held-out';
+  calibrationStatus: string;
+  calibratedNativeMeasurement: false;
+  sourceCorpusHashes: string[];
+  archetypes: Array<{ archetypeId: string; label: string; designEraId: string; status: string }>;
+  rules: Array<{ ruleId: string; title: string; designEraId: string; status: string }>;
+  roleStyleMappings: DesignDnaBundleRoleStyleMappingDto[];
+  createdAt: string;
+  contentSha256: string;
+  [key: string]: unknown;
 }
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -539,12 +567,13 @@ export const api = {
     projectId: string,
     eraId?: string,
     signal?: AbortSignal
-  ): Promise<Record<string, unknown>> {
-    const query = eraId ? `?${new URLSearchParams({ eraId }).toString()}` : '';
+  ): Promise<DesignDnaBundleSummaryDto> {
+    const trimmedEraId = eraId?.trim();
+    const query = trimmedEraId ? `?${new URLSearchParams({ eraId: trimmedEraId }).toString()}` : '';
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/bundle${query}`, {
       cache: 'no-store',
       signal,
-    }).then((r) => handleJson<Record<string, unknown>>(r));
+    }).then((r) => handleJson<DesignDnaBundleSummaryDto>(r));
   },
 
   extractDesignDna(

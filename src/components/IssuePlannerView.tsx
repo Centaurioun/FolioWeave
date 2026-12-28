@@ -28,10 +28,13 @@ import {
   UNASSIGNED_ARCHETYPE_ID,
 } from '../../packages/issue-planner/src/index.ts';
 import type {
+  DesignDnaBundleSummaryDto,
   IssuePlanOptimizePreviewPayload,
   IssuePlanOptimizePreviewResponse,
+  ProjectDesignDnaSummaryDto,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { IssuePlannerDesignDnaPanel } from './IssuePlannerDesignDnaPanel.tsx';
 
 type PendingReviewedTransition =
   | {
@@ -50,41 +53,29 @@ interface IssuePlannerViewProps {
   articles: StructuredArticle[];
   archetypes: LayoutArchetype[];
   idmlReports: Record<string, IdmlInspectionReport>;
+  designDna?: ProjectDesignDnaSummaryDto | null;
+  selectedDesignEraId?: string;
+  onSelectDesignEra?: (eraId: string) => void;
+  isSampleProject?: boolean;
+  onLoadDesignDnaBundle?: (eraId?: string, signal?: AbortSignal) => Promise<DesignDnaBundleSummaryDto>;
   onSavePlan: (
     planId: string,
     payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: IssueSectionConstraint[];
-      reviewedTransition?: ReviewedSectionTransition;
+      expectedVersion: number; issueTitle: string; issueNumber: string; targetPageBudget: number;
+      status: VersionedIssuePlan['status']; articles: IssuePlanArticleItem[];
+      sectionConstraints?: IssueSectionConstraint[]; reviewedTransition?: ReviewedSectionTransition;
     }
-  ) => Promise<{
-    warnings: string[];
-    plan?: VersionedIssuePlan;
-    transitionRecord?: IssuePlanTransitionAuditRecord;
-  }>;
-  onPreviewOptimization?: (
-    payload: IssuePlanOptimizePreviewPayload
-  ) => Promise<IssuePlanOptimizePreviewResponse>;
+  ) => Promise<{ warnings: string[]; plan?: VersionedIssuePlan; transitionRecord?: IssuePlanTransitionAuditRecord }>;
+  onPreviewOptimization?: (payload: IssuePlanOptimizePreviewPayload) => Promise<IssuePlanOptimizePreviewResponse>;
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
-  plan,
-  articles,
-  archetypes,
-  idmlReports,
-  onSavePlan,
-  onPreviewOptimization,
-  onUnsavedChangesChange,
-  isBusy,
-  onOpenLayoutSelection,
+  plan, articles, archetypes, idmlReports, designDna, selectedDesignEraId, onSelectDesignEra,
+  isSampleProject, onLoadDesignDnaBundle, onSavePlan, onPreviewOptimization,
+  onUnsavedChangesChange, isBusy, onOpenLayoutSelection,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -469,12 +460,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     setPreviewError(null);
     setIsPreviewing(true);
     try {
+      const effectiveEraId = selectedDesignEraId?.trim() || designDna?.activeEraId;
       const result = await onPreviewOptimization({
         planId: plan.planId,
         expectedVersion: plan.version,
         issueTitle,
         issueNumber,
         targetPageBudget,
+        ...(effectiveEraId && !isSampleProject ? { targetDesignEraId: effectiveEraId } : {}),
         articles: items,
         ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
       });
@@ -777,6 +770,12 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           <ul className="mt-1 list-disc list-inside">{sectionValidationErrors.map((error) => <li key={error}>{error}</li>)}</ul>
         </div>
       )}
+
+      <IssuePlannerDesignDnaPanel
+        designDna={designDna} selectedEraId={selectedDesignEraId} onSelectEra={onSelectDesignEra}
+        isSampleProject={isSampleProject} onLoadDesignDnaBundle={onLoadDesignDnaBundle}
+        optimizationPreview={optimizationPreview} disabled={isBusy || isSaving || isPreviewing}
+      />
 
       {/* Dry-Run Whole-Issue & Budget Optimization Preview Panel */}
       {(previewError || optimizationPreview) && (

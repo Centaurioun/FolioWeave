@@ -90,6 +90,7 @@ export default function App({ initialHealth }: AppProps) {
     handleCreateProject,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
+    handleLoadDesignDnaBundle,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
@@ -624,6 +625,11 @@ export default function App({ initialHealth }: AppProps) {
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              designDna={viewedDesignDna ?? snapshot.designDna}
+              selectedDesignEraId={selectedDesignEraId}
+              onSelectDesignEra={selectDesignEra}
+              isSampleProject={snapshot.project.isSampleData}
+              onLoadDesignDnaBundle={handleLoadDesignDnaBundle}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
