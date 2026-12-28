@@ -376,7 +376,6 @@ export class NativeJobStore {
 
   async reload(): Promise<void> {
     const work = async () => {
-      if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
       const lockPath = path.join(this.root, 'jobs.writer-lock');
       const lock = await acquireWriterLock(lockPath);
       try {
@@ -410,6 +409,7 @@ export class NativeJobStore {
     this.lastDigest = staging.lastDigest;
     this.replayedJournal = staging.replayedJournal;
     this.loaded = true;
+    this.poisoned = false;
   }
 
   private async syncReplayedJournal(): Promise<void> {

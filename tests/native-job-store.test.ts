@@ -293,3 +293,92 @@ test('store rejects non-private roots and symlinked snapshot, journal and writer
   await assert.rejects(lockStore.reload(), /writer lock/i);
   assert.equal(await (await import('node:fs/promises')).readFile(lockTarget, 'utf8'), '123\n');
 });
+
+test('reload reconciles a poisoned store after journal-write, journal-sync, snapshot-write and stale-head faults', async (t) => {
+  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+    let shouldFail = true;
+    const { store } = await fixture(t, {
+      snapshotEvery: faultPoint === 'snapshot-write' ? 1 : 32,
+      fault: (point) => {
+        if (point === faultPoint && shouldFail) {
+          shouldFail = false;
+          throw new Error(`injected ${faultPoint} failure`);
+        }
+      },
+    });
+    await assert.rejects(store.create(input({ idempotencyKey: `req-${faultPoint}` })), new RegExp(`injected ${faultPoint} failure`));
+    assert.equal(store.isPoisoned(), true);
+    await assert.rejects(store.create(input({ idempotencyKey: `blocked-${faultPoint}` })), /poison/i);
+
+    await store.reload();
+    assert.equal(store.isPoisoned(), false);
+    const reconciled = await store.findIdempotent('project-1', `req-${faultPoint}`);
+    assert.equal(reconciled?.state, 'queued');
+    const running = await store.transition(reconciled!.jobId, 'running');
+    assert.equal(running.state, 'running');
+  }
+
+  const { root, store } = await fixture(t);
+  const stale = new NativeJobStore(root);
+  await stale.load();
+  const committed = await store.create(input({ idempotencyKey: 'writer-1' }));
+  await assert.rejects(stale.create(input({ idempotencyKey: 'writer-2' })), /stale writer/i);
+  assert.equal(stale.isPoisoned(), true);
+
+  await stale.reload();
+  assert.equal(stale.isPoisoned(), false);
+  assert.equal((await stale.get(committed.jobId))?.state, 'queued');
+  const second = await stale.create(input({ idempotencyKey: 'writer-2' }));
+  assert.equal(second.state, 'queued');
+});
+
+test('failed reload on a poisoned store preserves poisoned state and prior projection', async (t) => {
+  let failWriteSync = false;
+  let failRecoverySync = false;
+  const { store } = await fixture(t, {
+    fault: (point) => {
+      if (point === 'journal-sync' && failWriteSync) {
+        failWriteSync = false;
+        throw new Error('injected write sync failure');
+      }
+      if (point === 'recovery-journal-sync' && failRecoverySync) {
+        throw new Error('injected recovery sync failure');
+      }
+    },
+  });
+  const job = await store.create(input());
+  failWriteSync = true;
+  await assert.rejects(store.transition(job.jobId, 'running'), /injected write sync failure/);
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(job.jobId))?.state, 'queued');
+
+  failRecoverySync = true;
+  await assert.rejects(store.reload(), /injected recovery sync failure/);
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(job.jobId))?.state, 'queued');
+
+  failRecoverySync = false;
+  await store.reload();
+  assert.equal(store.isPoisoned(), false);
+  assert.equal((await store.get(job.jobId))?.state, 'running');
+
+  const { root: corruptRoot, store: corruptStore } = await fixture(t, {
+    fault: (point) => {
+      if (point === 'journal-write' && failWriteSync) {
+        failWriteSync = false;
+        throw new Error('injected corrupt write failure');
+      }
+    },
+  });
+  const corruptJob = await corruptStore.create(input({ idempotencyKey: 'corrupt-1' }));
+  failWriteSync = true;
+  await assert.rejects(corruptStore.transition(corruptJob.jobId, 'running'), /injected corrupt write failure/);
+  assert.equal(corruptStore.isPoisoned(), true);
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(path.join(corruptRoot, 'jobs.journal'), '{invalid-complete-record}\n');
+
+  await assert.rejects(corruptStore.reload(), /corrupt|invalid/i);
+  assert.equal(corruptStore.isPoisoned(), true);
+  assert.equal((await corruptStore.get(corruptJob.jobId))?.state, 'queued');
+});
+

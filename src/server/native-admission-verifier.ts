@@ -391,6 +391,12 @@ export function createDurableAdmissionClaimVerifier(
 export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): NativeJobLifecycleHooks {
   return {
     async onBeforeDispatch({ jobId, hostLockId }): Promise<NativeJobDispatchTransitionReceipt> {
+      if (jobStore.isPoisoned()) {
+        throw new DurableAdmissionVerificationError(
+          'ERR_DURABLE_JOB_NOT_ADMITTED',
+          'native job store is poisoned and requires reconciliation',
+        );
+      }
       await jobStore.reload();
       const job = await jobStore.get(jobId);
       if (!job || job.state !== 'queued') {

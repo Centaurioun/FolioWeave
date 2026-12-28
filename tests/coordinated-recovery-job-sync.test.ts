@@ -230,3 +230,78 @@ test('wrong job identity or conflicting terminal projection is refused without m
   assert.equal((await f.store.get(f.job.jobId))?.projectId, 'project-1');
   assert.equal((await f.store.get(f.job.jobId))?.state, 'failed');
 });
+
+test('synchronizeVerifiedNativeJob confirms committed terminal state on the same poisoned store instance', async (t) => {
+  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+    let failTransition = false;
+    const root = await mkdtemp(path.join(tmpdir(), `fw-recovery-poison-${faultPoint}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const store = new NativeJobStore(root, {
+      snapshotEvery: faultPoint === 'snapshot-write' ? 1 : 32,
+      fault: (point) => {
+        if (failTransition && point === faultPoint) {
+          failTransition = false;
+          throw new Error(`synthetic ${faultPoint} fault`);
+        }
+      },
+    });
+    await store.load();
+    const created = await store.create({
+      projectId: 'project-1', idempotencyKey: `req-${faultPoint}`, requestDigest: digest('b'), mode: 'inspect',
+      documentId: 'document-1', sourceArtifactId: 'artifact-1', sourceSha256: digest('c'),
+      issuePlanId: 'plan-1', issuePlanVersion: 1,
+    });
+    const hooks = createDurableJobLifecycleHooks(store);
+    await hooks.onBeforeDispatch({ jobId: created.jobId, hostLockId: 'host-lock-1', runDir: '/synthetic/run-1' });
+    await store.transition(created.jobId, 'unknown-outcome');
+    await store.transition(created.jobId, 'reconciliation-required');
+
+    failTransition = true;
+    const synced = await synchronizeVerifiedNativeJob(store, binding(created.jobId), 'project-1', 'succeeded');
+    assert.equal(synced.jobId, created.jobId);
+    assert.equal(synced.projectId, 'project-1');
+    assert.equal(synced.state, 'succeeded');
+    assert.equal(store.isPoisoned(), false);
+    assert.equal((await store.get(created.jobId))?.state, 'succeeded');
+  }
+});
+
+test('onBeforeDispatch refuses a poisoned store fail-closed without clearing poisoned state', async (t) => {
+  let failSync = false;
+  const root = await mkdtemp(path.join(tmpdir(), 'fw-recovery-pre-dispatch-poison-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new NativeJobStore(root, {
+    fault: (point) => {
+      if (failSync && point === 'journal-sync') {
+        failSync = false;
+        throw new Error('synthetic pre-dispatch sync failure');
+      }
+    },
+  });
+  await store.load();
+  const queued = await store.create({
+    projectId: 'project-1', idempotencyKey: 'queued-job', requestDigest: digest('b'), mode: 'inspect',
+    documentId: 'document-1', sourceArtifactId: 'artifact-1', sourceSha256: digest('c'),
+    issuePlanId: 'plan-1', issuePlanVersion: 1,
+  });
+
+  failSync = true;
+  await assert.rejects(
+    store.create({
+      projectId: 'project-1', idempotencyKey: 'poisoning-job', requestDigest: digest('d'), mode: 'inspect',
+      documentId: 'document-2', sourceArtifactId: 'artifact-2', sourceSha256: digest('e'),
+      issuePlanId: 'plan-2', issuePlanVersion: 1,
+    }),
+    /synthetic pre-dispatch sync failure/,
+  );
+  assert.equal(store.isPoisoned(), true);
+
+  const hooks = createDurableJobLifecycleHooks(store);
+  await assert.rejects(
+    hooks.onBeforeDispatch({ jobId: queued.jobId, hostLockId: 'host-lock-1', runDir: '/synthetic/run-1' }),
+    /poisoned/i,
+  );
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(queued.jobId))?.state, 'queued');
+});
+

@@ -442,14 +442,7 @@ export class ApprovalClaimJournal {
           'APPROVAL_STORE_UNCERTAIN_STATE',
         );
       }
-      if (deps.jobStore.isPoisoned()) {
-        this.poisoned = true;
-        throw new ApprovalAdmissionError(
-          'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED',
-          503,
-          'NATIVE_JOB_STORE_POISONED',
-        );
-      }
+      this.assertJobStoreNotPoisoned(deps.jobStore, true);
 
       return this.withWriterLock(async () => {
         await this.syncFromDiskLocked();
@@ -590,6 +583,12 @@ export class ApprovalClaimJournal {
     });
   }
 
+  private assertJobStoreNotPoisoned(jobStore: NativeJobStore, poisonSelf = false): void {
+    if (!jobStore.isPoisoned()) return;
+    if (poisonSelf) this.poisoned = true;
+    throw new ApprovalAdmissionError('JOURNAL_CORRUPT_RECONCILIATION_REQUIRED', 503, 'NATIVE_JOB_STORE_POISONED');
+  }
+
   /** Transitions an admitted claim to `dispatched` alongside `NativeJobStore` (`queued -> running`). */
   async markDispatched(claimId: string, jobStore: NativeJobStore): Promise<ApprovalClaimRecord> {
     return this.serialized(async () => {
@@ -604,6 +603,7 @@ export class ApprovalClaimJournal {
             'INVALID_CLAIM_DISPATCH_STATE',
           );
         }
+        this.assertJobStoreNotPoisoned(jobStore);
         await jobStore.reload();
         const job = await jobStore.get(claim.jobId);
         if (!job || job.state !== 'queued') {
@@ -774,13 +774,7 @@ export class ApprovalClaimJournal {
           'APPROVAL_STORE_UNCERTAIN_STATE',
         );
       }
-      if (params.jobStore.isPoisoned()) {
-        throw new ApprovalAdmissionError(
-          'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED',
-          503,
-          'NATIVE_JOB_STORE_POISONED',
-        );
-      }
+      this.assertJobStoreNotPoisoned(params.jobStore);
 
       return this.withWriterLock(async () => {
         await this.syncFromDiskLocked();
