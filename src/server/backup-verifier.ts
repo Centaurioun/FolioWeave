@@ -644,24 +644,45 @@ export async function verifyAndNormalizeApplicationPayload(
     modifiedPaths.push(`artifacts-v1/${ARTIFACT_MANIFEST}`);
   }
 
+  const MAX_REPORTED_ARTIFACT_IDS = 10;
+  const formatBoundedArtifactIds = (label: string, ids: string[]): string | null => {
+    if (ids.length === 0) return null;
+    const shown = ids.slice(0, MAX_REPORTED_ARTIFACT_IDS);
+    const suffix = ids.length > MAX_REPORTED_ARTIFACT_IDS ? `, ... (+${ids.length - MAX_REPORTED_ARTIFACT_IDS} more)` : '';
+    return `${label}: ${shown.join(', ')}${suffix}`;
+  };
+
   const objectsRoot = await ensurePrivateDirectory(join(artifactRoot, 'objects'), 'artifact objects directory');
+  const orphanArtifactIds: string[] = [];
+  const missingArtifactIds: string[] = [];
+  const corruptArtifactIds: string[] = [];
+  let unexpectedEntryCount = 0;
+  const presentNamesByKind = new Map<ArtifactKind, Set<string>>();
+
   for (const kind of ARTIFACT_KINDS) {
     const kindDir = await ensurePrivateDirectory(join(objectsRoot, kind), `artifact ${kind} directory`);
     const names = await readdir(kindDir);
+    const present = new Set(names);
+    presentNamesByKind.set(kind, present);
     const expected = artifactsByKind.get(kind)!;
-    if (names.length !== expected.size) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
-    }
     for (const name of names) {
       const match = ARTIFACT_BLOB_NAME.exec(name);
-      if (!match || !expected.has(match[1]!)) {
-        throw new Error('Artifact backup failed integrity or orphan checks');
+      if (!match) {
+        unexpectedEntryCount += 1;
+      } else if (!expected.has(match[1]!)) {
+        orphanArtifactIds.push(match[1]!);
+      }
+    }
+    for (const artifactId of expected.keys()) {
+      if (!present.has(`${artifactId}.blob`)) {
+        missingArtifactIds.push(artifactId);
       }
     }
   }
 
-  const sourceArtifacts = artifactsByKind.get('source')!;
+  const missingSet = new Set(missingArtifactIds);
   for (const artifact of artifactsById.values()) {
+    if (missingSet.has(artifact.artifactId)) continue;
     const relPath = `artifacts-v1/objects/${artifact.kind}/${artifact.artifactId}.blob`;
     const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
     let valid: boolean;
@@ -672,13 +693,40 @@ export async function verifyAndNormalizeApplicationPayload(
         label: relPath,
         onFileHashed: options.onFileHashed,
       });
-    } catch {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        missingArtifactIds.push(artifact.artifactId);
+        missingSet.add(artifact.artifactId);
+      } else {
+        corruptArtifactIds.push(artifact.artifactId);
+      }
+      continue;
     }
     if (!valid) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+      corruptArtifactIds.push(artifact.artifactId);
     }
+  }
 
+  if (
+    orphanArtifactIds.length > 0 ||
+    missingArtifactIds.length > 0 ||
+    corruptArtifactIds.length > 0 ||
+    unexpectedEntryCount > 0
+  ) {
+    orphanArtifactIds.sort();
+    missingArtifactIds.sort();
+    corruptArtifactIds.sort();
+    const details = [
+      formatBoundedArtifactIds('orphans', orphanArtifactIds),
+      formatBoundedArtifactIds('missing', missingArtifactIds),
+      formatBoundedArtifactIds('corrupt', corruptArtifactIds),
+      unexpectedEntryCount > 0 ? `unexpected: ${unexpectedEntryCount}` : null,
+    ].filter((part): part is string => part !== null);
+    throw new Error(`Artifact backup failed integrity or orphan checks (${details.join('; ')})`);
+  }
+
+  const sourceArtifacts = artifactsByKind.get('source')!;
+  for (const artifact of artifactsById.values()) {
     if (!projectIds.has(artifact.projectId)) {
       throw new Error(`Artifact backup has a project reference outside the workspace: ${artifact.artifactId}`);
     }

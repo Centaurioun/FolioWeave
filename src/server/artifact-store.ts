@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, readdir, lstat, link, unlink, realpath } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
@@ -8,11 +8,39 @@ import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
+const QUARANTINE_MANIFEST = 'quarantine-manifest-v1.json';
 export const LocalArtifactManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
 type ValidationStatus = 'unverified' | 'structural';
+type ArtifactKind = 'source' | 'derivative' | 'report';
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
+
+export const QuarantineOrphanEntrySchema = z.object({
+  artifactId: z.string().regex(SAFE_ID),
+  kind: z.enum(['source', 'derivative', 'report']),
+  relativePath: z.string().min(1).max(128),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  sizeBytes: z.number().int().nonnegative(),
+  quarantinedAt: z.string().datetime(),
+}).strict();
+
+export const ArtifactQuarantineManifestSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-artifact-quarantine-v1'),
+  createdAt: z.string().datetime(),
+  entries: z.array(QuarantineOrphanEntrySchema),
+}).strict();
+
+export type QuarantineOrphanEntry = z.infer<typeof QuarantineOrphanEntrySchema>;
+
+export interface QuarantineOrphansResult {
+  quarantineDir: string | null;
+  manifestPath: string | null;
+  quarantinedArtifactIds: string[];
+  entries: QuarantineOrphanEntry[];
+  skippedUnsafeIds: string[];
+}
 
 export interface LocalArtifactStoreOptions {
   now?: () => number;
@@ -223,6 +251,218 @@ export class LocalArtifactStore {
     });
   }
 
+  async quarantineOrphans(quarantineRoot: string): Promise<QuarantineOrphansResult> {
+    if (!quarantineRoot || !isAbsolute(quarantineRoot)) {
+      throw new Error('Quarantine root must be absolute');
+    }
+    return this.serialize(async () => {
+      this.requireWritable();
+      assertWriterFenceToken(this.fenceToken);
+      const resolvedQuarantineRoot = resolve(quarantineRoot);
+      if (
+        resolvedQuarantineRoot === this.root ||
+        resolvedQuarantineRoot.startsWith(`${this.root}${sep}`) ||
+        this.root.startsWith(`${resolvedQuarantineRoot}${sep}`)
+      ) {
+        throw new Error('Quarantine root must be outside artifact store root');
+      }
+
+      // If quarantineRoot already exists, verify it is a private non-symlink directory before scanning.
+      try {
+        const existingStat = await lstat(resolvedQuarantineRoot);
+        if (!existingStat.isDirectory() || existingStat.isSymbolicLink() || (existingStat.mode & 0o077) !== 0) {
+          throw new Error(`Unsafe or non-private quarantine directory: ${resolvedQuarantineRoot}`);
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+
+      // Re-verify manifest membership against both in-memory state and on-disk manifest.
+      const diskManifest = await this.readManifest(join(this.root, MANIFEST));
+      const known = new Set<string>([...this.artifacts.keys(), ...diskManifest.keys()]);
+
+      interface VerifiedOrphan {
+        artifactId: string;
+        kind: ArtifactKind;
+        sourcePath: string;
+        dev: number;
+        ino: number;
+        sha256: string;
+        sizeBytes: number;
+      }
+
+      const verified: VerifiedOrphan[] = [];
+      const skippedUnsafeIds: string[] = [];
+
+      for (const kind of ['source', 'derivative', 'report'] as const) {
+        const kindDir = join(this.root, 'objects', kind);
+        const entries = (await readdir(kindDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
+          if (!match) continue;
+          const artifactId = match[1]!;
+          if (known.has(artifactId)) continue;
+          const sourcePath = join(kindDir, entry.name);
+          let before;
+          try {
+            before = await lstat(sourcePath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+            skippedUnsafeIds.push(artifactId);
+            continue;
+          }
+          if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+            skippedUnsafeIds.push(artifactId);
+            continue;
+          }
+          let handle;
+          try {
+            handle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          } catch {
+            skippedUnsafeIds.push(artifactId);
+            continue;
+          }
+          try {
+            const after = await handle.stat();
+            if (
+              !after.isFile() ||
+              after.nlink !== 1 ||
+              (after.mode & 0o077) !== 0 ||
+              after.dev !== before.dev ||
+              after.ino !== before.ino
+            ) {
+              skippedUnsafeIds.push(artifactId);
+              continue;
+            }
+            const bytes = await handle.readFile();
+            verified.push({
+              artifactId,
+              kind,
+              sourcePath,
+              dev: before.dev,
+              ino: before.ino,
+              sha256: HASH(bytes),
+              sizeBytes: bytes.length,
+            });
+          } finally {
+            await handle.close();
+          }
+        }
+      }
+
+      skippedUnsafeIds.sort();
+      if (verified.length === 0) {
+        return {
+          quarantineDir: null,
+          manifestPath: null,
+          quarantinedArtifactIds: [],
+          entries: [],
+          skippedUnsafeIds,
+        };
+      }
+
+      assertWriterFenceToken(this.fenceToken);
+      await this.ensurePrivateRootDirectory(resolvedQuarantineRoot);
+      const canonicalQuarantineRoot = await realpath(resolvedQuarantineRoot);
+      if (
+        canonicalQuarantineRoot === this.root ||
+        canonicalQuarantineRoot.startsWith(`${this.root}${sep}`) ||
+        this.root.startsWith(`${canonicalQuarantineRoot}${sep}`)
+      ) {
+        throw new Error('Quarantine root must be outside artifact store root');
+      }
+
+      const createdAt = new Date(this.now()).toISOString();
+      const timestampSlug = createdAt.replace(/[:.]/g, '-');
+      const batchDir = join(canonicalQuarantineRoot, `quarantine-${timestampSlug}-${randomUUID().slice(0, 8)}`);
+      await mkdir(batchDir, { mode: 0o700 });
+      const batchStat = await lstat(batchDir);
+      if (!batchStat.isDirectory() || batchStat.isSymbolicLink() || (batchStat.mode & 0o077) !== 0) {
+        throw new Error(`Unsafe or non-private quarantine batch directory: ${batchDir}`);
+      }
+
+      const touchedSourceKinds = new Set<ArtifactKind>();
+      const touchedDestDirs = new Set<string>();
+      const quarantinedEntries: QuarantineOrphanEntry[] = [];
+
+      for (const item of verified) {
+        assertWriterFenceToken(this.fenceToken);
+        let current;
+        try {
+          current = await lstat(item.sourcePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          skippedUnsafeIds.push(item.artifactId);
+          continue;
+        }
+        if (
+          !current.isFile() ||
+          current.isSymbolicLink() ||
+          current.nlink !== 1 ||
+          (current.mode & 0o077) !== 0 ||
+          current.dev !== item.dev ||
+          current.ino !== item.ino
+        ) {
+          skippedUnsafeIds.push(item.artifactId);
+          continue;
+        }
+
+        const objectsDir = join(batchDir, 'objects');
+        const destKindDir = join(objectsDir, item.kind);
+        await this.ensurePrivateSubdirectory(batchDir, objectsDir);
+        await this.ensurePrivateSubdirectory(objectsDir, destKindDir);
+
+        const destPath = join(destKindDir, `${item.artifactId}.blob`);
+        await this.fault('artifact-quarantine-rename');
+        assertWriterFenceToken(this.fenceToken);
+        await rename(item.sourcePath, destPath);
+        touchedSourceKinds.add(item.kind);
+        touchedDestDirs.add(destKindDir);
+        quarantinedEntries.push(QuarantineOrphanEntrySchema.parse({
+          artifactId: item.artifactId,
+          kind: item.kind,
+          relativePath: `objects/${item.kind}/${item.artifactId}.blob`,
+          sha256: item.sha256,
+          sizeBytes: item.sizeBytes,
+          quarantinedAt: new Date(this.now()).toISOString(),
+        }));
+      }
+
+      for (const kind of touchedSourceKinds) {
+        await this.syncDirectory(join(this.root, 'objects', kind));
+      }
+      for (const destDir of touchedDestDirs) {
+        await this.syncDirectory(destDir);
+      }
+
+      const manifestPath = join(batchDir, QUARANTINE_MANIFEST);
+      const manifestPayload = ArtifactQuarantineManifestSchema.parse({
+        schemaVersion: 1,
+        format: 'folioweave-artifact-quarantine-v1',
+        createdAt,
+        entries: quarantinedEntries,
+      });
+      await fencedAtomicReplaceFile({
+        targetPath: manifestPath,
+        tempPath: join(batchDir, `.${QUARANTINE_MANIFEST}-${randomUUID()}.tmp`),
+        content: Buffer.from(`${JSON.stringify(manifestPayload, null, 2)}\n`),
+        directoryPath: batchDir,
+        fenceToken: this.fenceToken,
+        mode: 0o600,
+      });
+      await this.syncDirectory(canonicalQuarantineRoot);
+
+      skippedUnsafeIds.sort();
+      return {
+        quarantineDir: batchDir,
+        manifestPath,
+        quarantinedArtifactIds: quarantinedEntries.map((entry) => entry.artifactId).sort(),
+        entries: quarantinedEntries,
+        skippedUnsafeIds,
+      };
+    });
+  }
+
   private async put(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus; sourceArtifactId?: string; jobId?: string; cleanupEligible?: boolean }, kind: 'source' | 'derivative' | 'report'): Promise<NativeArtifactMetadata> {
     this.requireWritable();
     assertWriterFenceToken(this.fenceToken);
@@ -356,6 +596,31 @@ export class LocalArtifactStore {
         const child = await lstat(current);
         if (!child.isDirectory() || child.isSymbolicLink()) throw new Error(`Unsafe artifact directory: ${current}`);
       }
+    }
+  }
+
+  private async ensurePrivateRootDirectory(path: string): Promise<void> {
+    const absolute = resolve(path);
+    await mkdir(absolute, { recursive: true, mode: 0o700 });
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe or non-private quarantine directory: ${absolute}`);
+    }
+  }
+
+  private async ensurePrivateSubdirectory(parent: string, child: string): Promise<void> {
+    const absolute = resolve(child);
+    if (!absolute.startsWith(`${resolve(parent)}${sep}`)) {
+      throw new Error(`Unsafe quarantine subdirectory: ${absolute}`);
+    }
+    try {
+      await mkdir(absolute, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
+      throw new Error(`Unsafe or non-private quarantine subdirectory: ${absolute}`);
     }
   }
 

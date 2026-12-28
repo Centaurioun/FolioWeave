@@ -60,6 +60,7 @@ import {
   type VerifyNativePublishingApproval,
 } from './packages/native-bridge/src/native-publishing-engine.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
+import { registerArtifactMaintenanceRoutes } from './src/server/artifact-maintenance-routes.ts';
 import {
   buildNonIdmlZipBuffer,
   buildSampleSourceProofPdfBuffer,
@@ -382,9 +383,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     throw new Error(readOnly
       ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
       : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
-  if (!readOnly && !isProjectRepositoryBound(repository)) {
-    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
   }
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
@@ -3094,6 +3092,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return res.status(502).json({ error: 'AI_PROVIDER_REQUEST_FAILED' });
     }
   });
+
+  registerArtifactMaintenanceRoutes(app, { dataRoot, artifactStore, assertWritable, isStandardLoopbackApiRequest, isSameOriginLoopbackBrowserRequest });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
