@@ -703,8 +703,13 @@ test('local-api-token is published via fenced atomic replace, cleaned up before 
   const identity2 = await publishLocalApiTokenFile(tokenFilePath, token2, getLeaseWriterFenceToken(lease2));
   assert.ok(identity2);
 
-  // A late cleanup from the exiting process (with identity1) must NOT unlink the successor's token.
+  // A late cleanup from the exiting process (with identity1) must NOT unlink the successor's token,
+  // even when the filesystem immediately reuses the previously unlinked (dev, ino).
   assert.equal(cleanupOwnedLocalApiTokenFileSync(tokenFilePath, identity1), false);
+  assert.equal(
+    cleanupOwnedLocalApiTokenFileSync(tokenFilePath, { dev: identity2.dev, ino: identity2.ino, token: token1 }),
+    false,
+  );
   assert.equal((await readFile(tokenFilePath, 'utf8')).trim(), token2);
 
   // Cleanup with the successor's own identity removes it cleanly.

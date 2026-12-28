@@ -3179,7 +3179,11 @@ async function startServer() {
   let approvalKey: string | undefined;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   let tokenFileIdentity: LocalApiTokenFileIdentity | undefined;
-  const cleanupTokenFile = () => { cleanupOwnedLocalApiTokenFileSync(tokenFilePath, tokenFileIdentity); };
+  const cleanupTokenFile = () => {
+    if (cleanupOwnedLocalApiTokenFileSync(tokenFilePath, tokenFileIdentity)) {
+      tokenFileIdentity = undefined;
+    }
+  };
   try {
     approvalKey = await loadNativeApprovalKey({ dataRoot });
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {

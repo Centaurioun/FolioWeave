@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { lstatSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
@@ -67,9 +67,10 @@ export function buildLocalApiTokenCookieHeader(token: string): string {
 export interface LocalApiTokenFileIdentity {
   readonly dev: number;
   readonly ino: number;
+  readonly token: string;
 }
 
-/** Publishes local-api-token via fencedAtomicReplaceFile and returns its (dev, ino) stat identity. */
+/** Publishes local-api-token via fencedAtomicReplaceFile and returns its (dev, ino, token) identity. */
 export async function publishLocalApiTokenFile(
   tokenFilePath: string,
   token: string,
@@ -86,10 +87,10 @@ export async function publishLocalApiTokenFile(
   });
   const stat = await lstat(tokenFilePath);
   if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
-  return { dev: stat.dev, ino: stat.ino };
+  return { dev: stat.dev, ino: stat.ino, token };
 }
 
-/** Removes local-api-token only if its current (dev, ino) matches the recorded identity. */
+/** Removes local-api-token only if its current (dev, ino) and token content match the recorded identity. */
 export function cleanupOwnedLocalApiTokenFileSync(
   tokenFilePath: string,
   identity: LocalApiTokenFileIdentity | undefined,
@@ -98,6 +99,25 @@ export function cleanupOwnedLocalApiTokenFileSync(
   try {
     const current = lstatSync(tokenFilePath);
     if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
+      return false;
+    }
+    const fd = openSync(tokenFilePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let matchesToken = false;
+    try {
+      const fdStat = fstatSync(fd);
+      if (
+        fdStat.isFile()
+        && fdStat.dev === identity.dev
+        && fdStat.ino === identity.ino
+        && fdStat.size <= 256
+      ) {
+        const content = readFileSync(fd, 'utf8');
+        matchesToken = isValidLocalApiToken(content.trim(), identity.token);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    if (!matchesToken) {
       return false;
     }
     unlinkSync(tokenFilePath);
