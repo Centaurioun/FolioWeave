@@ -293,3 +293,118 @@ test('store rejects non-private roots and symlinked snapshot, journal and writer
   await assert.rejects(lockStore.reload(), /writer lock/i);
   assert.equal(await (await import('node:fs/promises')).readFile(lockTarget, 'utf8'), '123\n');
 });
+
+test('reload stays fail-closed when poisoned while reloadAndReconcile clears poisoning across write, sync, snapshot, and stale-head faults', async (t) => {
+  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+    let shouldFail = false;
+    const { store } = await fixture(t, {
+      snapshotEvery: faultPoint === 'snapshot-write' ? 2 : 32,
+      fault: (point) => {
+        if (shouldFail && point === faultPoint) {
+          shouldFail = false;
+          throw new Error(`injected ${faultPoint} failure`);
+        }
+      },
+    });
+    const job = await store.create(input());
+    shouldFail = true;
+    await assert.rejects(store.transition(job.jobId, 'running'), new RegExp(`injected ${faultPoint} failure`));
+    assert.equal(store.isPoisoned(), true, `${faultPoint} must poison store`);
+    await assert.rejects(store.reload(), /poison/i);
+    assert.equal(store.isPoisoned(), true, 'routine reload must not clear poisoning');
+
+    await store.reloadAndReconcile();
+    assert.equal(store.isPoisoned(), false, `reloadAndReconcile must clear poisoning after ${faultPoint}`);
+    assert.equal((await store.get(job.jobId))?.state, 'running');
+
+    const completed = await store.transition(job.jobId, 'succeeded');
+    assert.equal(completed.state, 'succeeded');
+  }
+
+  // Stale-head fault
+  const { root, store: stale } = await fixture(t);
+  const other = new NativeJobStore(root);
+  await other.load();
+  const committedByOther = await other.create(input());
+  await assert.rejects(stale.create(input({ idempotencyKey: 'request-2' })), /stale writer/i);
+  assert.equal(stale.isPoisoned(), true);
+  await assert.rejects(stale.reload(), /poison/i);
+  assert.equal(stale.isPoisoned(), true);
+
+  await stale.reloadAndReconcile();
+  assert.equal(stale.isPoisoned(), false);
+  assert.equal((await stale.get(committedByOther.jobId))?.state, 'queued');
+  const next = await stale.create(input({ idempotencyKey: 'request-2' }));
+  assert.equal(next.state, 'queued');
+});
+
+test('reloadAndReconcile keeps store poisoned and preserves prior projection and diagnostics on corruption or recovery sync failure', async (t) => {
+  let failWrite = false;
+  let failRecoverySync = false;
+  const { root, store } = await fixture(t, {
+    fault: (point) => {
+      if (failWrite && point === 'journal-write') {
+        failWrite = false;
+        throw new Error('injected journal-write failure');
+      }
+      if (failRecoverySync && point === 'recovery-journal-sync') {
+        throw new Error('injected recovery-journal-sync failure');
+      }
+    },
+  });
+  const job = await store.create(input());
+  failWrite = true;
+  await assert.rejects(store.transition(job.jobId, 'running'), /injected journal-write failure/);
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(job.jobId))?.state, 'queued');
+
+  failRecoverySync = true;
+  await assert.rejects(store.reloadAndReconcile(), /injected recovery-journal-sync failure/);
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(job.jobId))?.state, 'queued');
+
+  failRecoverySync = false;
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(path.join(root, 'jobs.journal'), '{corrupt-complete-record}\n');
+  await assert.rejects(store.reloadAndReconcile(), /corrupt|invalid/i);
+  assert.equal(store.isPoisoned(), true);
+  assert.equal((await store.get(job.jobId))?.state, 'queued');
+  assert.ok(store.getRecoveryDiagnostics().some((message) => /corrupt|invalid/i.test(message)));
+});
+
+test('reloadAndReconcile enforces writer fence token during torn-tail truncation', async (t) => {
+  const { acquireProjectWriterLease, getLeaseWriterFenceToken } = await import('../src/server/writer-authority.ts');
+  const { appendFile, readFile } = await import('node:fs/promises');
+  const appDataRoot = await mkdtemp(path.join(tmpdir(), 'folioweave-fenced-reconcile-'));
+  t.after(() => rm(appDataRoot, { recursive: true, force: true }));
+  const lease = await acquireProjectWriterLease(appDataRoot, { createRoot: true });
+  t.after(() => lease.release().catch(() => undefined));
+  const fenceToken = getLeaseWriterFenceToken(lease);
+
+  let failSync = false;
+  const storeRoot = path.join(appDataRoot, 'native-jobs-v1');
+  const store = new NativeJobStore(storeRoot, {
+    fenceToken,
+    fault: (point) => {
+      if (failSync && point === 'journal-sync') {
+        failSync = false;
+        throw new Error('injected sync fault');
+      }
+    },
+  });
+  await store.load();
+  const job = await store.create(input());
+  failSync = true;
+  await assert.rejects(store.transition(job.jobId, 'running'), /injected sync fault/);
+  assert.equal(store.isPoisoned(), true);
+
+  const journalPath = path.join(storeRoot, 'jobs.journal');
+  const tornTail = Buffer.from('{"unterminated":');
+  await appendFile(journalPath, tornTail);
+  const bytesWithTornTail = await readFile(journalPath);
+
+  await lease.release();
+  await assert.rejects(store.reloadAndReconcile(), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  assert.equal(store.isPoisoned(), true);
+  assert.deepEqual(await readFile(journalPath), bytesWithTornTail);
+});

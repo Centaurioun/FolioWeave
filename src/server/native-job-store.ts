@@ -375,8 +375,18 @@ export class NativeJobStore {
   }
 
   async reload(): Promise<void> {
+    return this.reloadLocked(false);
+  }
+
+  async reloadAndReconcile(): Promise<void> {
+    return this.reloadLocked(true);
+  }
+
+  private async reloadLocked(allowPoisoned: boolean): Promise<void> {
     const work = async () => {
-      if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      if (this.poisoned && !allowPoisoned) {
+        throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      }
       const lockPath = path.join(this.root, 'jobs.writer-lock');
       const lock = await acquireWriterLock(lockPath);
       try {
@@ -385,9 +395,14 @@ export class NativeJobStore {
         await lock.writeFile(`${process.pid}\n`);
         await lock.sync();
         const staging = new NativeJobStore(this.root, this.options);
-        await staging.loadUnlocked();
-        await staging.syncReplayedJournal();
-        this.replaceProjection(staging);
+        try {
+          await staging.loadUnlocked();
+          await staging.syncReplayedJournal();
+          this.replaceProjection(staging, allowPoisoned);
+        } catch (error) {
+          if (staging.diagnostics.length > 0) this.diagnostics = [...staging.diagnostics];
+          throw error;
+        }
       } finally {
         await lock.close();
         await rm(lockPath, { force: true });
@@ -398,7 +413,7 @@ export class NativeJobStore {
     return result;
   }
 
-  private replaceProjection(staging: NativeJobStore): void {
+  private replaceProjection(staging: NativeJobStore, clearPoisoned = false): void {
     // Swap only after replay and synchronization complete so readers never see
     // an unloaded or partially replaced projection.
     this.jobs.clear();
@@ -410,6 +425,7 @@ export class NativeJobStore {
     this.lastDigest = staging.lastDigest;
     this.replayedJournal = staging.replayedJournal;
     this.loaded = true;
+    if (clearPoisoned) this.poisoned = false;
   }
 
   private async syncReplayedJournal(): Promise<void> {

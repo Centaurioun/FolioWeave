@@ -20,10 +20,11 @@ async function setup(
   t: test.TestContext,
   fault?: (point: string) => void | Promise<void>,
   lifecycleState: 'running' | 'unknown-outcome' | 'reconciliation-required' = 'reconciliation-required',
+  snapshotEvery?: number,
 ) {
   const root = await mkdtemp(path.join(tmpdir(), 'fw-recovery-job-sync-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const store = new NativeJobStore(root, { fault });
+  const store = new NativeJobStore(root, { fault, ...(snapshotEvery !== undefined ? { snapshotEvery } : {}) });
   await store.load();
   const created = await store.create({
     projectId: 'project-1', idempotencyKey: 'request-1', requestDigest: digest('b'), mode: 'inspect',
@@ -229,4 +230,67 @@ test('wrong job identity or conflicting terminal projection is refused without m
   await assert.rejects(synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded'), /JOB_STATE_MISMATCH/);
   assert.equal((await f.store.get(f.job.jobId))?.projectId, 'project-1');
   assert.equal((await f.store.get(f.job.jobId))?.state, 'failed');
+});
+
+test('synchronizeVerifiedNativeJob recovers in-process on the same poisoned store after journal-write, journal-sync, and snapshot-write faults', async (t) => {
+  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+    let failOnce = false;
+    const f = await setup(
+      t,
+      (point) => {
+        if (failOnce && point === faultPoint) {
+          failOnce = false;
+          throw new Error(`synthetic ${faultPoint} failure`);
+        }
+      },
+      'reconciliation-required',
+      faultPoint === 'snapshot-write' ? 5 : undefined,
+    );
+    failOnce = true;
+
+    const synced = await synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded');
+    assert.equal(synced.jobId, f.job.jobId);
+    assert.equal(synced.projectId, 'project-1');
+    assert.equal(synced.state, 'succeeded');
+    assert.equal(synced.jobVersion, 5);
+    assert.equal(f.store.isPoisoned(), false, `store must be reconciled and unpoisoned after ${faultPoint}`);
+    assert.equal((await f.store.get(f.job.jobId))?.state, 'succeeded');
+
+    const reopened = new NativeJobStore(f.root);
+    await reopened.load();
+    assert.equal((await reopened.get(f.job.jobId))?.state, 'succeeded');
+    assert.equal((await reopened.get(f.job.jobId))?.jobVersion, 5);
+  }
+});
+
+test('synchronizeVerifiedNativeJob reconciles an already-poisoned store at entry and stays fail-closed when recovery sync fails', async (t) => {
+  let failWrite = false;
+  let failRecoverySync = false;
+  const f = await setup(t, (point) => {
+    if (failWrite && point === 'journal-write') {
+      failWrite = false;
+      throw new Error('synthetic pre-existing journal-write failure');
+    }
+    if (failRecoverySync && point === 'recovery-journal-sync') {
+      throw new Error('synthetic recovery-journal-sync failure');
+    }
+  });
+
+  failWrite = true;
+  await assert.rejects(f.store.transition(f.job.jobId, 'succeeded'), /synthetic pre-existing journal-write failure/);
+  assert.equal(f.store.isPoisoned(), true);
+
+  failRecoverySync = true;
+  await assert.rejects(
+    synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded'),
+    /COORDINATED_RECOVERY_JOB_SYNC_FAILED/,
+  );
+  assert.equal(f.store.isPoisoned(), true);
+
+  failRecoverySync = false;
+  const synced = await synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded');
+  assert.equal(synced.state, 'succeeded');
+  assert.equal(synced.jobVersion, 5);
+  assert.equal(f.store.isPoisoned(), false);
+  assert.equal((await f.store.get(f.job.jobId))?.state, 'succeeded');
 });
