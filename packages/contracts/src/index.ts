@@ -710,11 +710,11 @@ export const VersionedIssuePlanSchema = z.object({
     }
   });
 
-  constraints.forEach((section, index) => {
-    if (!membership.has(section.sectionId)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints', index, 'sectionId'], message: 'SECTION_WITHOUT_MEMBERS' });
-    }
-  });
+  if (plan.articles.length > 0 || plan.status !== 'proposed') {
+    constraints.forEach((section, index) => {
+      if (!membership.has(section.sectionId)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints', index, 'sectionId'], message: 'SECTION_WITHOUT_MEMBERS' });
+    });
+  }
 
   const orderedSections = constraints
     .map((section, index) => ({ section, stableOrder: section.orderIndex ?? index }))

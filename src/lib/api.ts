@@ -408,6 +408,32 @@ export const api = {
     }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
   },
 
+  createIssuePlan(payload: {
+    projectId: string;
+    planId?: string;
+    publicationId?: string;
+    issueTitle?: string;
+    issueNumber?: string;
+    targetPageBudget?: number;
+    articles?: IssuePlanArticleItem[];
+    sectionConstraints?: IssueSectionConstraint[];
+    isSampleData?: boolean;
+  }): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+    return apiFetch('/api/issue-plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  listIssuePlanTransitions(
+    planId: string
+  ): Promise<{ transitions: IssuePlanTransitionAuditRecord[] }> {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}/transitions`, {
+      cache: 'no-store',
+    }).then((r) => handleJson<{ transitions: IssuePlanTransitionAuditRecord[] }>(r));
+  },
+
   updateIssuePlan(
     planId: string,
     payload: {

@@ -13,6 +13,7 @@ import {
   LayoutGrid,
   Settings,
 } from 'lucide-react';
+import { ActiveIssueContextBadge } from './components/ActiveIssueContextBadge.tsx';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
 import type { HealthResponse } from './lib/api.ts';
@@ -82,6 +83,9 @@ export default function App({ initialHealth }: AppProps) {
     newIssn,
     setNewIssn,
     activeIssuePlan,
+    selectIssuePlan,
+    handleCreateIssuePlan,
+    handleListIssuePlanTransitions,
     requestNavigation,
     selectProject,
     openNewProjectPanel,
@@ -620,10 +624,15 @@ export default function App({ initialHealth }: AppProps) {
           {/* VIEW 05: SAYI PLANLAYICI */}
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
+              projectId={selectedProjectId}
+              issuePlans={snapshot.issuePlans}
               plan={activeIssuePlan}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              onSelectPlan={selectIssuePlan}
+              onCreatePlan={handleCreateIssuePlan}
+              onLoadTransitions={handleListIssuePlanTransitions}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
@@ -634,50 +643,71 @@ export default function App({ initialHealth }: AppProps) {
 
           {/* VIEW 06: MİZANPAJ ÇALIŞMA ALANI */}
           {activeNav === 'mizanpaj-calisma-alani' && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
-              projectId={selectedProjectId}
-              files={snapshot?.files ?? []}
-              idmlReports={snapshot?.idmlReports ?? {}}
-              articles={snapshot?.articles ?? []}
-              selectedIdmlFileId={selectedIdmlFileId}
-              onSelectIdmlFile={setSelectedIdmlFileId}
-              selectedPdfFileId={selectedPdfFileId}
-              onSelectPdfFile={setSelectedPdfFileId}
-              onValidateOperation={handleValidateOperation}
-              onRequestAISuggestion={handleRequestAISuggestion}
-              aiAvailable={Boolean(health?.aiProvider.available)}
-              isBusy={isBusy}
-              plan={activeIssuePlan ?? undefined}
-              issueCompositions={snapshot?.issueCompositions}
-              onComposeIssue={handleComposeIssue}
-              workspaceSelection={designerSelection}
-              onWorkspaceSelectionChange={setDesignerSelection}
-            /></Suspense>
+            <div className="space-y-5">
+              <ActiveIssueContextBadge
+                plan={activeIssuePlan}
+                totalPlans={snapshot?.issuePlans.length ?? 0}
+                onOpenIssuePlanner={() => requestNavigation('sayi-planlayici')}
+              />
+              <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><LayoutWorkspaceView
+                projectId={selectedProjectId}
+                files={snapshot?.files ?? []}
+                idmlReports={snapshot?.idmlReports ?? {}}
+                articles={snapshot?.articles ?? []}
+                selectedIdmlFileId={selectedIdmlFileId}
+                onSelectIdmlFile={setSelectedIdmlFileId}
+                selectedPdfFileId={selectedPdfFileId}
+                onSelectPdfFile={setSelectedPdfFileId}
+                onValidateOperation={handleValidateOperation}
+                onRequestAISuggestion={handleRequestAISuggestion}
+                aiAvailable={Boolean(health?.aiProvider.available)}
+                isBusy={isBusy}
+                plan={activeIssuePlan ?? undefined}
+                issueCompositions={snapshot?.issueCompositions}
+                onComposeIssue={handleComposeIssue}
+                workspaceSelection={designerSelection}
+                onWorkspaceSelectionChange={setDesignerSelection}
+              /></Suspense>
+            </div>
           )}
 
           {/* VIEW 07: KALİTE KONTROL */}
           {activeNav === 'kalite-kontrol' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
-              idmlReports={snapshot.idmlReports}
-              articles={snapshot.articles}
-              plan={activeIssuePlan}
-              onOpenFinding={openDesignerSelection}
-            /></Suspense>
+            <div className="space-y-5">
+              <ActiveIssueContextBadge
+                plan={activeIssuePlan}
+                totalPlans={snapshot.issuePlans.length}
+                onOpenIssuePlanner={() => requestNavigation('sayi-planlayici')}
+              />
+              <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
+                idmlReports={snapshot.idmlReports}
+                articles={snapshot.articles}
+                plan={activeIssuePlan}
+                onOpenFinding={openDesignerSelection}
+              /></Suspense>
+            </div>
           )}
 
           {/* VIEW 08: DIŞA AKTARIM */}
           {activeNav === 'disa-aktarim' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView
-              projectId={selectedProjectId}
-              plan={activeIssuePlan}
-              idmlReports={snapshot.idmlReports}
-              files={snapshot.files}
-              health={effectiveHealth}
-              onRunRenderJob={runRenderJob}
-              onGenerateProductionOutput={generateProductionOutput}
-              onLoadJobHistory={loadJobHistory}
-              isBusy={isBusy}
-            /></Suspense>
+            <div className="space-y-5">
+              <ActiveIssueContextBadge
+                plan={activeIssuePlan}
+                totalPlans={snapshot.issuePlans.length}
+                onOpenIssuePlanner={() => requestNavigation('sayi-planlayici')}
+              />
+              <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView
+                projectId={selectedProjectId}
+                plan={activeIssuePlan}
+                idmlReports={snapshot.idmlReports}
+                files={snapshot.files}
+                health={effectiveHealth}
+                onRunRenderJob={runRenderJob}
+                onGenerateProductionOutput={generateProductionOutput}
+                onLoadJobHistory={loadJobHistory}
+                isBusy={isBusy}
+              /></Suspense>
+            </div>
           )}
 
           {/* VIEW 09: AYARLAR */}
