@@ -8,9 +8,16 @@ import {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  readSelectedZipEntries,
+  zipArchiveReaderHooks,
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
-import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
+import {
+  buildDocxContentLedger,
+  parseDocxBuffer,
+} from '../packages/docx-core/src/index.ts';
+import { inspectTrackedChangesAndConflicts } from '../packages/docx-core/src/revision-policy.ts';
+import { buildAcademicRichObjectInventory } from '../packages/docx-core/src/rich-objects.ts';
 import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
@@ -572,4 +579,234 @@ test('streaming DEFLATE aborts before exceeding maxSingleEntryUncompressedBytes,
       }),
     /TOPLAM_ACILMIS_BOYUT_ASILDI/
   );
+});
+
+test('readSelectedZipEntries supports Set and predicate selectors, returns all directoryEntries, and keeps defensive STORE copies', async () => {
+  const docPayload = Buffer.from('<w:document><w:body><w:p><w:r><w:t>Merhaba İstanbul</w:t></w:r></w:p></w:body></w:document>', 'utf8');
+  const commentsPayload = Buffer.from('<w:comments><w:comment w:id="1"><w:p><w:r><w:t>Not</w:t></w:r></w:p></w:comment></w:comments>', 'utf8');
+  const mediaPayload = Buffer.alloc(4096, 0x7a);
+
+  const archive = buildRawZip([
+    { name: 'word/', data: Buffer.alloc(0), method: 0 },
+    { name: 'word/document.xml', data: docPayload, method: 8 },
+    { name: 'word/comments.xml', data: commentsPayload, method: 0 },
+    { name: 'word/media/image1.jpg', data: mediaPayload, method: 0 },
+  ]);
+
+  const setResult = await readSelectedZipEntries(archive, DOCX_LIMITS, new Set(['word/comments.xml']));
+  assert.deepEqual([...setResult.entries.keys()], ['word/comments.xml']);
+  assert.equal(setResult.entries.get('word/comments.xml')?.buffer.toString('utf8'), commentsPayload.toString('utf8'));
+  assert.equal(setResult.totalUncompressedBytes, commentsPayload.byteLength);
+  assert.deepEqual(
+    setResult.directoryEntries.map((entry) => entry.path),
+    ['word/', 'word/document.xml', 'word/comments.xml', 'word/media/image1.jpg']
+  );
+
+  // Defensive STORE copy check: mutating returned buffer must not mutate the source archive buffer
+  const archiveCopyBefore = Buffer.from(archive);
+  setResult.entries.get('word/comments.xml')!.buffer[0] ^= 0xff;
+  assert.deepEqual(archive, archiveCopyBefore, 'STORE entry returned by readSelectedZipEntries must be a defensive copy');
+
+  const predicateResult = await readSelectedZipEntries(
+    archive,
+    DOCX_LIMITS,
+    (entryPath) => !entryPath.startsWith('word/media/') && entryPath.endsWith('.xml')
+  );
+  assert.deepEqual([...predicateResult.entries.keys()].sort(), ['word/comments.xml', 'word/document.xml']);
+  assert.equal(
+    predicateResult.directoryEntries.filter((entry) => !entry.isDirectory && entry.path.startsWith('word/media/')).length,
+    1
+  );
+});
+
+test('readSelectedZipEntries rejects malformed EOCD, duplicates/case collisions, zip-slip, overlapping LFH ranges, and zip-bomb headers even on non-selected entries', async () => {
+  const safeSelected = { name: 'word/document.xml', data: Buffer.from('<w:document/>', 'utf8'), method: 8 };
+  const selector = new Set(['word/document.xml']);
+
+  // 1. Malformed EOCD (trailing bytes)
+  const trailingArchive = buildRawZip([safeSelected], { appendTrailingBytes: Buffer.from('EXTRA', 'utf8') });
+  await assert.rejects(() => readSelectedZipEntries(trailingArchive, DOCX_LIMITS, selector), /BOZUK_DOCX_ARSIVI/);
+
+  // 2. Duplicate / case-colliding non-selected entries
+  const caseCollisionArchive = buildRawZip([
+    safeSelected,
+    { name: 'word/media/Img.png', data: Buffer.from('a', 'utf8'), method: 0 },
+    { name: 'word/media/img.png', data: Buffer.from('b', 'utf8'), method: 0 },
+  ]);
+  await assert.rejects(() => readSelectedZipEntries(caseCollisionArchive, DOCX_LIMITS, selector), /BOZUK_DOCX_ARSIVI/);
+
+  // 3. Zip-slip on a non-selected entry
+  const zipSlipArchive = buildRawZip([
+    safeSelected,
+    { name: '../evil.txt', data: Buffer.from('bad', 'utf8'), method: 0 },
+  ]);
+  await assert.rejects(() => readSelectedZipEntries(zipSlipArchive, DOCX_LIMITS, selector), /GUVENSIZ_ARSIV_YOLU/);
+
+  // 4. Overlapping LFH ranges on non-selected entries
+  const nestedName = Buffer.from('word/media/nested.bin', 'utf8');
+  const nestedData = Buffer.from('nested payload', 'utf8');
+  const nestedHeader = Buffer.alloc(30 + nestedName.byteLength);
+  nestedHeader.writeUInt32LE(0x04034b50, 0);
+  nestedHeader.writeUInt16LE(20, 4);
+  nestedHeader.writeUInt16LE(0, 6);
+  nestedHeader.writeUInt16LE(0, 8);
+  nestedHeader.writeUInt32LE(zlib.crc32(nestedData) >>> 0, 14);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 18);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 22);
+  nestedHeader.writeUInt16LE(nestedName.byteLength, 26);
+  nestedHeader.writeUInt16LE(0, 28);
+  nestedName.copy(nestedHeader, 30);
+
+  const wrapperData = Buffer.concat([Buffer.alloc(4, 0x41), nestedHeader, nestedData, Buffer.alloc(4, 0x42)]);
+  const overlapArchive = buildRawZip([
+    safeSelected,
+    { name: 'word/media/wrapper.bin', data: wrapperData, method: 0 },
+    { name: nestedName, data: nestedData, method: 0 },
+  ]);
+  const eocdOffset = overlapArchive.byteLength - 22;
+  const cdOffset = overlapArchive.readUInt32LE(eocdOffset + 16);
+  // Skip first CD entry (safeSelected) and second CD entry (wrapper.bin) to patch third entry's localHeaderOffset
+  const firstCdLen = 46 + overlapArchive.readUInt16LE(cdOffset + 28) + overlapArchive.readUInt16LE(cdOffset + 30);
+  const secondCdOffset = cdOffset + firstCdLen;
+  const secondLocalHeaderOffset = overlapArchive.readUInt32LE(secondCdOffset + 42);
+  const secondCdLen = 46 + overlapArchive.readUInt16LE(secondCdOffset + 28) + overlapArchive.readUInt16LE(secondCdOffset + 30);
+  const thirdCdOffset = secondCdOffset + secondCdLen;
+  const nestedOffsetInsideWrapper = secondLocalHeaderOffset + 30 + Buffer.byteLength('word/media/wrapper.bin', 'utf8') + 4;
+  overlapArchive.writeUInt32LE(nestedOffsetInsideWrapper, thirdCdOffset + 42);
+  await assert.rejects(() => readSelectedZipEntries(overlapArchive, DOCX_LIMITS, selector), /çakış|overlap/i);
+
+  // 5. Zip-bomb header on a non-selected entry
+  const bombHeaderArchive = buildRawZip([
+    safeSelected,
+    {
+      name: 'word/media/bomb.bin',
+      data: Buffer.from('tiny', 'utf8'),
+      method: 8,
+      cdUncompressedSize: 5 * 1024 * 1024,
+    },
+  ]);
+  await assert.rejects(() => readSelectedZipEntries(bombHeaderArchive, DOCX_LIMITS, selector), /ZIP_BOMBASI_TESPITI/);
+});
+
+test('readSelectedZipEntries verifies CRC-32 and uncompressed length for every selected entry', async () => {
+  const payload = Buffer.from('<w:comments/>', 'utf8');
+  const selector = new Set(['word/comments.xml']);
+
+  const badCrcArchive = buildRawZip([
+    {
+      name: 'word/comments.xml',
+      data: payload,
+      method: 8,
+      cdCrc32: (zlib.crc32(payload) ^ 0x00ff00ff) >>> 0,
+    },
+  ]);
+  await assert.rejects(() => readSelectedZipEntries(badCrcArchive, DOCX_LIMITS, selector), /BOZUK_DOCX_ARSIVI.*CRC-32/);
+
+  const badLengthArchive = buildRawZip([
+    {
+      name: 'word/comments.xml',
+      data: payload,
+      method: 8,
+      cdUncompressedSize: payload.byteLength + 10,
+    },
+  ]);
+  await assert.rejects(() => readSelectedZipEntries(badLengthArchive, DOCX_LIMITS, selector), /BOZUK_DOCX_ARSIVI/);
+});
+
+test('bounded inflateRawSync and streaming fallback enforce limits when spoofed payload exceeds declared CD size', async () => {
+  // 1. Sync fast path (declared <= 1 MiB) via readSelectedZipEntries
+  const bombPayload = Buffer.alloc(300_000, 0x41);
+  const compressedBomb = zlib.deflateRawSync(bombPayload);
+  const spoofedSyncZip = buildRawZip([
+    {
+      name: 'word/document.xml',
+      data: bombPayload,
+      method: 8,
+      rawCompressedData: compressedBomb,
+      cdUncompressedSize: 128,
+    },
+  ]);
+
+  await assert.rejects(
+    () =>
+      readSelectedZipEntries(
+        spoofedSyncZip,
+        { ...DOCX_LIMITS, maxSingleEntryUncompressedBytes: 64 * 1024, maxCompressionRatio: 10_000 },
+        new Set(['word/document.xml'])
+      ),
+    /GIRIS_ACILMIS_BOYUT_ASILDI/
+  );
+  await assert.rejects(
+    () =>
+      readSelectedZipEntries(
+        spoofedSyncZip,
+        { ...DOCX_LIMITS, maxSingleEntryUncompressedBytes: 10 * 1024 * 1024, maxCompressionRatio: 50 },
+        new Set(['word/document.xml'])
+      ),
+    /ZIP_BOMBASI_TESPITI/
+  );
+  await assert.rejects(
+    () =>
+      readSelectedZipEntries(
+        spoofedSyncZip,
+        { ...DOCX_LIMITS, maxSingleEntryUncompressedBytes: 10 * 1024 * 1024, maxUncompressedBytes: 100_000, maxCompressionRatio: 10_000 },
+        new Set(['word/document.xml'])
+      ),
+    /TOPLAM_ACILMIS_BOYUT_ASILDI/
+  );
+
+  // 2. Streaming fallback path (declared > 1 MiB)
+  const largePayload = Buffer.alloc(1_200_000, 0x43);
+  const largeZip = buildRawZip([
+    { name: 'Stories/Story_large.xml', data: largePayload, method: 8 },
+  ]);
+  const loadedLarge = await loadAndValidateZipArchive(largeZip, {
+    ...IDML_LIMITS,
+    maxCompressionRatio: 10_000,
+  });
+  assert.equal(loadedLarge.entries.get('Stories/Story_large.xml')?.buffer.byteLength, largePayload.byteLength);
+});
+
+test('migrated DOCX callers (parseDocxBuffer, inspectTrackedChangesAndConflicts, buildAcademicRichObjectInventory) use readSelectedZipEntries and preserve fixture outputs', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  let selectedCalls = 0;
+  const originalSelected = zipArchiveReaderHooks.readSelectedZipEntries;
+  zipArchiveReaderHooks.readSelectedZipEntries = ((...args: Parameters<typeof originalSelected>) => {
+    selectedCalls += 1;
+    return originalSelected(...args);
+  }) as typeof originalSelected;
+
+  try {
+    const parsed = await parseDocxBuffer(docxBuffer, {
+      articleId: 'selective-docx-parity',
+      sourceFileId: 'selective-docx-parity-src',
+      fileName: 'complex-article.docx',
+      isSampleData: true,
+    });
+    assert.ok(parsed.segments.length > 0);
+    assert.equal(selectedCalls, 1, 'parseDocxBuffer must invoke readSelectedZipEntries');
+
+    const ledger = await buildDocxContentLedger(docxBuffer, {
+      articleId: 'selective-docx-parity',
+      sourceFileId: 'selective-docx-parity-src',
+      fileName: 'complex-article.docx',
+    });
+
+    const revReport = await inspectTrackedChangesAndConflicts({
+      ledger,
+      sourceDocxBytes: docxBuffer,
+      policy: 'preserve-original',
+    });
+    assert.equal(revReport.format, 'folioweave-revision-conflict-report');
+    assert.equal(selectedCalls, 2, 'scanDocxComments must invoke readSelectedZipEntries');
+
+    const richInventory = await buildAcademicRichObjectInventory({
+      ledger,
+      sourceDocxBytes: docxBuffer,
+    });
+    assert.equal(richInventory.format, 'folioweave-academic-rich-object-inventory');
+    assert.equal(selectedCalls, 3, 'scanEquationsFromDocx must invoke readSelectedZipEntries');
+  } finally {
+    zipArchiveReaderHooks.readSelectedZipEntries = originalSelected;
+  }
 });

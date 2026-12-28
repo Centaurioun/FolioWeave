@@ -52,12 +52,10 @@ import {
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 export {
-  inspectRawZipCentralDirectory,
-  isUnsafeArchivePath,
-  loadAndValidateZipArchive,
-  zipArchiveReaderHooks,
-  type ValidatedZipEntry,
-  type ZipSecurityLimits,
+  inspectRawZipCentralDirectory, isUnsafeArchivePath, loadAndValidateZipArchive,
+  readSelectedZipEntries, zipArchiveReaderHooks,
+  type ParsedCentralDirectoryEntry, type SelectedZipEntriesResult,
+  type ValidatedZipEntry, type ZipEntrySelector, type ZipSecurityLimits,
 } from './zip-reader.ts';
 export {
   assertXmlSafeNoEntities,

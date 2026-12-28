@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
-  loadAndValidateZipArchive,
+  readSelectedZipEntries,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import type { DocxContentLedger } from './content-ledger.ts';
@@ -141,7 +141,11 @@ function collectText(nodes: XmlNode[]): string {
 }
 
 async function scanDocxComments(sourceDocxBytes: Buffer): Promise<CommentSummary[]> {
-  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS);
+  const archive = await readSelectedZipEntries(
+    sourceDocxBytes,
+    DOCX_ZIP_LIMITS,
+    new Set(['word/comments.xml'])
+  );
   const commentsEntry = archive.entries.get('word/comments.xml');
   if (!commentsEntry) return [];
   const xml = commentsEntry.buffer.toString('utf8');

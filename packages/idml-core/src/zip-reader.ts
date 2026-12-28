@@ -37,6 +37,14 @@ export interface ParsedZipDirectory {
   entries: ParsedCentralDirectoryEntry[];
 }
 
+export type ZipEntrySelector = ReadonlySet<string> | ((entryPath: string) => boolean);
+
+export interface SelectedZipEntriesResult {
+  entries: Map<string, ValidatedZipEntry>;
+  directoryEntries: ParsedCentralDirectoryEntry[];
+  totalUncompressedBytes: number;
+}
+
 const EOCD_SIGNATURE = 0x06054b50;
 const CENTRAL_DIRECTORY_SIGNATURE = 0x02014b50;
 const LOCAL_FILE_HEADER_SIGNATURE = 0x04034b50;
@@ -52,6 +60,7 @@ const COMPRESSION_METHOD_STORE = 0;
 const COMPRESSION_METHOD_DEFLATE = 8;
 
 const INFLATE_CHUNK_SIZE = 16 * 1024;
+const SYNC_INFLATE_MAX_DECLARED_BYTES = 1024 * 1024;
 const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 export function isUnsafeArchivePath(
@@ -476,7 +485,7 @@ function verifyLocalFileHeaderAndResolveDataOffset(
  * Streams a raw DEFLATE entry with strict per-chunk single-entry byte, total byte,
  * and live compression-ratio caps, verifying incremental CRC-32 and exact uncompressed size.
  */
-async function inflateRawBounded(
+async function inflateRawStreamingBounded(
   compressedSlice: Buffer,
   entry: ParsedCentralDirectoryEntry,
   limits: ZipSecurityLimits,
@@ -570,6 +579,70 @@ async function inflateRawBounded(
   });
 }
 
+/**
+ * Decompresses a raw DEFLATE entry using a bounded synchronous fast path for entries
+ * up to 1 MiB declared uncompressed size, falling back to streaming inflation for larger entries.
+ */
+async function inflateRawBounded(
+  compressedSlice: Buffer,
+  entry: ParsedCentralDirectoryEntry,
+  limits: ZipSecurityLimits,
+  currentTotalUncompressed: number
+): Promise<Buffer> {
+  const singleEntryLimit = limits.maxSingleEntryUncompressedBytes;
+  const ratioLimitBytes = Math.max(
+    65536,
+    Math.floor(limits.maxCompressionRatio * Math.max(1, entry.compressedSize))
+  );
+  const remainingTotalBudget = limits.maxUncompressedBytes - currentTotalUncompressed;
+  const maxOutputLength = Math.min(singleEntryLimit, ratioLimitBytes, remainingTotalBudget);
+
+  if (entry.uncompressedSize > SYNC_INFLATE_MAX_DECLARED_BYTES || maxOutputLength < 1) {
+    return inflateRawStreamingBounded(compressedSlice, entry, limits, currentTotalUncompressed);
+  }
+
+  let inflated: Buffer;
+  try {
+    inflated = zlib.inflateRawSync(compressedSlice, { maxOutputLength });
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
+      if (singleEntryLimit <= ratioLimitBytes && singleEntryLimit <= remainingTotalBudget) {
+        throw new Error(
+          `GIRIS_ACILMIS_BOYUT_ASILDI: "${entry.path}" açılırken tekil girdi boyutu sınırını (${limits.maxSingleEntryUncompressedBytes} bayt) aştı.`
+        );
+      }
+      if (ratioLimitBytes <= remainingTotalBudget) {
+        const exceededRatio = (maxOutputLength + 1) / Math.max(1, entry.compressedSize);
+        throw new Error(
+          `ZIP_BOMBASI_TESPITI: "${entry.path}" açılırken aşırı sıkıştırma oranı tespit edildi (${exceededRatio.toFixed(1)}:1).`
+        );
+      }
+      throw new Error(
+        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${currentTotalUncompressed + maxOutputLength + 1} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisi açılırken hata oluştu (${err instanceof Error ? err.message : String(error)}).`
+    );
+  }
+
+  if (inflated.byteLength !== entry.uncompressedSize) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinin açılmış boyutu (${inflated.byteLength}) merkezi dizin başlığıyla (${entry.uncompressedSize}) uyuşmuyor.`
+    );
+  }
+
+  const actualCrc = zlib.crc32(inflated);
+  if ((actualCrc >>> 0) !== (entry.crc32 >>> 0)) {
+    throw new Error(
+      `BOZUK_${limits.archiveLabel}_ARSIVI: "${entry.path}" girdisinin CRC-32 sağlama toplamı uyuşmuyor (beklenen: 0x${entry.crc32.toString(16)}, gerçek: 0x${(actualCrc >>> 0).toString(16)}).`
+    );
+  }
+
+  return inflated;
+}
+
 async function readStoreBounded(
   buffer: Buffer,
   dataOffset: number,
@@ -599,18 +672,16 @@ async function readStoreBounded(
   return out;
 }
 
-/**
- * Single Central-Directory-authoritative ZIP reader built on node:zlib.
- * Eliminates dual-parser differentials by reading EOCD, Central Directory headers,
- * Local File Headers, and compressed payloads in one strict, bounded code path.
- */
-export async function readValidatedZipArchive(
+interface ValidatedLocalRecord {
+  entry: ParsedCentralDirectoryEntry;
+  dataOffset: number;
+  recordEnd: number;
+}
+
+function validateZipArchiveStructure(
   buffer: Buffer,
   limits: ZipSecurityLimits
-): Promise<{
-  entries: Map<string, ValidatedZipEntry>;
-  totalUncompressedBytes: number;
-}> {
+): { directory: ParsedZipDirectory; localRecords: ValidatedLocalRecord[] } {
   if (buffer.byteLength > limits.maxCompressedBytes) {
     throw new Error(
       `BOYUT_SINIRI_ASILDI: ${limits.archiveLabel} arşiv boyutu (${buffer.byteLength} bayt) izin verilen sınırı (${limits.maxCompressedBytes} bayt) aşıyor.`
@@ -619,7 +690,7 @@ export async function readValidatedZipArchive(
 
   const directory = parseZipCentralDirectory(buffer, limits);
 
-  const localRecords = directory.entries.map((entry) => ({
+  const localRecords: ValidatedLocalRecord[] = directory.entries.map((entry) => ({
     entry,
     ...verifyLocalFileHeaderAndResolveDataOffset(buffer, entry, directory.cdOffset, limits),
   }));
@@ -636,11 +707,27 @@ export async function readValidatedZipArchive(
     }
   }
 
+  return { directory, localRecords };
+}
+
+/**
+ * Single Central-Directory-authoritative ZIP reader built on node:zlib.
+ * Eliminates dual-parser differentials by reading EOCD, Central Directory headers,
+ * Local File Headers, and compressed payloads in one strict, bounded code path.
+ */
+export async function readValidatedZipArchive(
+  buffer: Buffer,
+  limits: ZipSecurityLimits
+): Promise<{
+  entries: Map<string, ValidatedZipEntry>;
+  totalUncompressedBytes: number;
+}> {
+  const { localRecords } = validateZipArchiveStructure(buffer, limits);
+
   const entries = new Map<string, ValidatedZipEntry>();
   let totalUncompressedBytes = 0;
 
   for (const { entry: cdEntry, dataOffset } of localRecords) {
-
     const rawEntryBuffer =
       cdEntry.compressionMethod === COMPRESSION_METHOD_STORE
         ? await readStoreBounded(buffer, dataOffset, cdEntry, limits, totalUncompressedBytes)
@@ -689,11 +776,74 @@ export async function readValidatedZipArchive(
   return { entries, totalUncompressedBytes };
 }
 
+async function readValidatedSelectedZipEntries(
+  buffer: Buffer,
+  limits: ZipSecurityLimits,
+  selector: ZipEntrySelector
+): Promise<SelectedZipEntriesResult> {
+  const { directory, localRecords } = validateZipArchiveStructure(buffer, limits);
+  const matchesSelector =
+    typeof selector === 'function'
+      ? selector
+      : (entryPath: string) => selector.has(entryPath);
+
+  const entries = new Map<string, ValidatedZipEntry>();
+  let totalUncompressedBytes = 0;
+
+  for (const { entry: cdEntry, dataOffset } of localRecords) {
+    if (cdEntry.isDirectory || !matchesSelector(cdEntry.path)) {
+      continue;
+    }
+
+    const rawEntryBuffer =
+      cdEntry.compressionMethod === COMPRESSION_METHOD_STORE
+        ? await readStoreBounded(buffer, dataOffset, cdEntry, limits, totalUncompressedBytes)
+        : await inflateRawBounded(
+            buffer.subarray(dataOffset, dataOffset + cdEntry.compressedSize),
+            cdEntry,
+            limits,
+            totalUncompressedBytes
+          );
+
+    const uncompressedBytes = rawEntryBuffer.byteLength;
+    const compressedBytes = cdEntry.compressedSize;
+    const ratio = uncompressedBytes / Math.max(1, compressedBytes);
+
+    if (uncompressedBytes > 65536 && ratio > limits.maxCompressionRatio) {
+      throw new Error(
+        `ZIP_BOMBASI_TESPITI: "${cdEntry.path}" girdisi aşırı sıkıştırma oranına sahip (${ratio.toFixed(1)}:1).`
+      );
+    }
+
+    totalUncompressedBytes += uncompressedBytes;
+    if (totalUncompressedBytes > limits.maxUncompressedBytes) {
+      throw new Error(
+        `TOPLAM_ACILMIS_BOYUT_ASILDI: Arşivin açılmış boyutu (${totalUncompressedBytes} bayt) güvenlik sınırını (${limits.maxUncompressedBytes} bayt) aşıyor.`
+      );
+    }
+
+    entries.set(cdEntry.path, {
+      path: cdEntry.path,
+      compressedBytes,
+      uncompressedBytes,
+      compressionRatio: Number(ratio.toFixed(2)),
+      buffer: rawEntryBuffer,
+    });
+  }
+
+  return {
+    entries,
+    directoryEntries: directory.entries,
+    totalUncompressedBytes,
+  };
+}
+
 /**
- * Observable dispatch hook for deterministic session-reuse regression tests.
+ * Observable dispatch hook for deterministic session-reuse and selective-read regression tests.
  */
 export const zipArchiveReaderHooks = {
   readZipArchive: readValidatedZipArchive,
+  readSelectedZipEntries: readValidatedSelectedZipEntries,
 };
 
 /**
@@ -707,4 +857,16 @@ export async function loadAndValidateZipArchive(
   totalUncompressedBytes: number;
 }> {
   return zipArchiveReaderHooks.readZipArchive(buffer, limits);
+}
+
+/**
+ * Validates all EOCD, Central Directory, and Local File Headers across the archive,
+ * then extracts only entries matching `selector` while returning all validated directory entries.
+ */
+export async function readSelectedZipEntries(
+  buffer: Buffer,
+  limits: ZipSecurityLimits,
+  selector: ZipEntrySelector
+): Promise<SelectedZipEntriesResult> {
+  return zipArchiveReaderHooks.readSelectedZipEntries(buffer, limits, selector);
 }

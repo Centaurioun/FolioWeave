@@ -9,11 +9,8 @@ import {
   StructuredArticleSchema,
 } from '../../contracts/src/index.ts';
 import {
-  assertXmlTraversalDepth,
-  DEFAULT_MAX_XML_DEPTH,
-  loadAndValidateZipArchive,
-  scanArchiveXmlEntries,
-  ZipSecurityLimits,
+  assertXmlTraversalDepth, DEFAULT_MAX_XML_DEPTH, isXmlOrRelsPath,
+  readSelectedZipEntries, scanArchiveXmlEntries, ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 import {
@@ -702,7 +699,11 @@ export async function parseDocxBuffer(
 
   const sourceSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
+  const { entries, directoryEntries } = await readSelectedZipEntries(
+    buffer,
+    limits,
+    (entryPath) => !entryPath.startsWith('word/media/') && isXmlOrRelsPath(entryPath)
+  );
 
   if (!entries.has('word/document.xml')) {
     throw new Error(
@@ -712,12 +713,9 @@ export async function parseDocxBuffer(
 
   const decodedXmlEntries = scanArchiveXmlEntries(entries);
 
-  let embeddedMediaCount = 0;
-  for (const name of entries.keys()) {
-    if (name.startsWith('word/media/')) {
-      embeddedMediaCount++;
-    }
-  }
+  const embeddedMediaCount = directoryEntries.filter(
+    (entry) => !entry.isDirectory && entry.path.startsWith('word/media/')
+  ).length;
 
   const docXmlText = decodedXmlEntries.get('word/document.xml')!;
 

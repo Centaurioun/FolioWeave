@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
-  loadAndValidateZipArchive,
+  readSelectedZipEntries,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import type {
@@ -140,7 +140,11 @@ interface ScannedEquation {
 }
 
 async function scanEquationsFromDocx(sourceDocxBytes: Buffer): Promise<ScannedEquation[]> {
-  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS);
+  const archive = await readSelectedZipEntries(
+    sourceDocxBytes,
+    DOCX_ZIP_LIMITS,
+    new Set(['word/document.xml'])
+  );
   const docEntry = archive.entries.get('word/document.xml');
   if (!docEntry) return [];
   const xml = docEntry.buffer.toString('utf8');

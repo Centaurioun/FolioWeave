@@ -16,7 +16,7 @@ import {
 } from '../../idml-core/src/composer/index.ts';
 import {
   inspectIdmlBuffer,
-  loadAndValidateZipArchive,
+  readSelectedZipEntries,
 } from '../../idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
@@ -370,14 +370,18 @@ export async function runComposedIdmlPreDispatchGate(input: {
     });
   }
 
-  const { entries } = await loadAndValidateZipArchive(composedIdmlBuffer, {
-    archiveLabel: 'IDML',
-    maxCompressedBytes: 25 * 1024 * 1024,
-    maxUncompressedBytes: 80 * 1024 * 1024,
-    maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
-    maxEntries: 1500,
-    maxCompressionRatio: 120,
-  });
+  const { entries } = await readSelectedZipEntries(
+    composedIdmlBuffer,
+    {
+      archiveLabel: 'IDML',
+      maxCompressedBytes: 25 * 1024 * 1024,
+      maxUncompressedBytes: 80 * 1024 * 1024,
+      maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
+      maxEntries: 1500,
+      maxCompressionRatio: 120,
+    },
+    new Set([targetStory.filePath]),
+  );
   const storyEntry = entries.get(targetStory.filePath);
   if (!storyEntry) {
     throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
