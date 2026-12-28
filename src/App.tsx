@@ -28,12 +28,12 @@ import {
 
 const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx').then((module) => ({ default: module.IdmlInspectorView })));
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
-const IssuePlannerView = lazy(() => import('./components/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
+const IssuePlannerView = lazy(() => import('./features/issue-planner/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
 const LayoutWorkspaceView = lazy(() => import('./components/LayoutWorkspaceView.tsx').then((module) => ({ default: module.LayoutWorkspaceView })));
-const DesignDnaView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.DesignDnaView })));
-const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.QualityControlView })));
-const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
-const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
+const DesignDnaView = lazy(() => import('./features/design-dna/DesignDnaView.tsx').then((module) => ({ default: module.DesignDnaView })));
+const QualityControlView = lazy(() => import('./features/quality-control/QualityControlView.tsx').then((module) => ({ default: module.QualityControlView })));
+const ExportView = lazy(() => import('./features/export/ExportView.tsx').then((module) => ({ default: module.ExportView })));
+const SettingsView = lazy(() => import('./features/settings/SettingsView.tsx').then((module) => ({ default: module.SettingsView })));
 
 const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }>> = {
   'kontrol-merkezi': LayoutGrid,

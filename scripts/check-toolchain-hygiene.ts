@@ -3,7 +3,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export interface HygieneIssue {
-  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts' | 'module-loc-budget';
+  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts' | 'module-loc-budget' | 'entry-imports';
   message: string;
 }
 
@@ -55,16 +55,12 @@ export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = O
   'src/server/approval-claim-journal.ts': 1758,
   'packages/idml-core/src/composer/multi-frame.ts': 1724,
   'src/server/repository.ts': 1787,
-  'src/components/EditableIssueComposerPanel.tsx': 1884,
-  'src/components/DesignDnaAndQualityViews.tsx': 1865,
-  'src/components/IssuePlannerView.tsx': 1534,
   'packages/fixtures/src/corpus-fixtures.ts': 1526,
   'packages/fixtures/src/index.ts': 1452,
   'packages/docx-core/src/index.ts': 1426,
   'packages/native-bridge/src/pdf-proof-service.ts': 1306,
   'packages/idml-core/src/index.ts': 1358,
   'packages/native-bridge/src/appleevent-runner.ts': 1265,
-  'src/hooks/useFolioWeaveWorkbench.ts': 1492,
   'src/server/local-backup.ts': 1043,
 });
 
@@ -566,6 +562,37 @@ export function checkModuleLocBudget(
   return issues;
 }
 
+export const FORBIDDEN_STATIC_ENTRY_IMPORTS = [
+  'LocalPairingPage',
+  'NativeDiscoveryOperatorConsole',
+] as const;
+
+const STATIC_IMPORT_STATEMENT_RE = /^\s*import\s+(?!type\b)[\s\S]*?from\s+['"]([^'"]+)['"]\s*;?/gm;
+
+export function checkEntryImportHygiene(repositoryRoot: string): HygieneIssue[] {
+  const issues: HygieneIssue[] = [];
+  const mainEntryPath = join(repositoryRoot, 'src', 'main.tsx');
+  if (!existsSync(mainEntryPath)) {
+    return issues;
+  }
+
+  const content = readFileSync(mainEntryPath, 'utf8');
+  for (const match of content.matchAll(STATIC_IMPORT_STATEMENT_RE)) {
+    const statement = match[0];
+    const specifier = match[1] ?? '';
+    for (const forbidden of FORBIDDEN_STATIC_ENTRY_IMPORTS) {
+      if (statement.includes(forbidden) || specifier.includes(forbidden)) {
+        issues.push({
+          invariant: 'entry-imports',
+          message: `src/main.tsx must lazy-load "${forbidden}" instead of statically importing it at the top level.`,
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
 export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
   const manifest = readPackageManifest(repositoryRoot);
   const issues: HygieneIssue[] = [
@@ -574,6 +601,7 @@ export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
     ...checkRuntimePins(repositoryRoot, manifest),
     ...checkScriptTargets(repositoryRoot, manifest),
     ...checkModuleLocBudget(repositoryRoot),
+    ...checkEntryImportHygiene(repositoryRoot),
   ];
 
   return {

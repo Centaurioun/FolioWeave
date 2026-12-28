@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   checkBunLockHygiene,
   checkDeclaredDependencies,
+  checkEntryImportHygiene,
   checkModuleLocBudget,
   checkRuntimePins,
   checkScriptTargets,
@@ -303,7 +304,41 @@ test('fails when an allowlisted oversized module exceeds its baseline ceiling an
   assert.match(issues[0]!.message, /exceeding its recorded baseline ceiling/);
 });
 
-test('repository manifest, runtime pins, script targets, and module LOC budgets pass', () => {
+test('fails when src/main.tsx statically imports operator consoles and passes with lazy imports', (t) => {
+  const eagerRoot = createHygieneFixture(t, {
+    files: {
+      'src/main.tsx': [
+        "import { createRoot } from 'react-dom/client';",
+        "import App from './App.tsx';",
+        "import { LocalPairingPage } from './components/LocalPairingPage.tsx';",
+        "import { NativeDiscoveryOperatorConsole } from './components/NativeDiscoveryOperatorConsole.tsx';",
+        'void createRoot; void App; void LocalPairingPage; void NativeDiscoveryOperatorConsole;',
+      ].join('\n'),
+    },
+  });
+
+  const eagerIssues = checkEntryImportHygiene(eagerRoot);
+  assert.equal(eagerIssues.length, 2);
+  assert.ok(eagerIssues.every((issue) => issue.invariant === 'entry-imports'));
+  assert.ok(eagerIssues.some((issue) => /LocalPairingPage/.test(issue.message)));
+  assert.ok(eagerIssues.some((issue) => /NativeDiscoveryOperatorConsole/.test(issue.message)));
+
+  const lazyRoot = createHygieneFixture(t, {
+    files: {
+      'src/main.tsx': [
+        "import { Suspense, lazy } from 'react';",
+        "const App = lazy(() => import('./App.tsx'));",
+        "const LocalPairingPage = lazy(() => import('./components/LocalPairingPage.tsx'));",
+        "const NativeDiscoveryOperatorConsole = lazy(() => import('./components/NativeDiscoveryOperatorConsole.tsx'));",
+        'void Suspense; void App; void LocalPairingPage; void NativeDiscoveryOperatorConsole;',
+      ].join('\n'),
+    },
+  });
+
+  assert.deepEqual(checkEntryImportHygiene(lazyRoot), []);
+});
+
+test('repository manifest, runtime pins, script targets, module LOC budgets, and entry imports pass', () => {
   const repoRoot = process.cwd();
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
 
@@ -311,12 +346,21 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
   assert.deepEqual(checkRuntimePins(repoRoot, manifest), []);
   assert.deepEqual(checkScriptTargets(repoRoot, manifest), []);
   assert.deepEqual(checkModuleLocBudget(repoRoot), []);
+  assert.deepEqual(checkEntryImportHygiene(repoRoot), []);
 
-  assert.equal(
-    'packages/native-bridge/src/native-publishing-engine.ts' in OVERSIZED_MODULE_LOC_BASELINE,
-    false,
-    'native-publishing-engine.ts must be removed from the oversized baseline list',
-  );
+  for (const retiredEntry of [
+    'packages/native-bridge/src/native-publishing-engine.ts',
+    'src/components/EditableIssueComposerPanel.tsx',
+    'src/components/DesignDnaAndQualityViews.tsx',
+    'src/components/IssuePlannerView.tsx',
+    'src/hooks/useFolioWeaveWorkbench.ts',
+  ]) {
+    assert.equal(
+      retiredEntry in OVERSIZED_MODULE_LOC_BASELINE,
+      false,
+      `${retiredEntry} must be removed from the oversized baseline list`,
+    );
+  }
   const engineLoc = countSourceLines(
     readFileSync(join(repoRoot, 'packages/native-bridge/src/native-publishing-engine.ts'), 'utf8'),
   );

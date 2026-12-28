@@ -20,7 +20,7 @@ import {
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
-import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
+import { EditableIssueComposerPanel } from '../features/composer/EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
