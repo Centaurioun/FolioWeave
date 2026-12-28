@@ -32,18 +32,11 @@ import type {
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { StoryFlowContinuationHandoffBanner, type StoryFlowContinuationHandoffContext } from './StoryFlowContinuationHandoff.tsx';
 
 type PendingReviewedTransition =
-  | {
-      kind: 'remove-section';
-      sectionId: string;
-      targetSectionId: string;
-    }
-  | {
-      kind: 'reassign-membership';
-      articleId: string;
-      targetSectionId: string;
-    };
+  | { kind: 'remove-section'; sectionId: string; targetSectionId: string }
+  | { kind: 'reassign-membership'; articleId: string; targetSectionId: string };
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -73,6 +66,8 @@ interface IssuePlannerViewProps {
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
+  continuationHandoff?: StoryFlowContinuationHandoffContext | null;
+  onDismissContinuationHandoff?: () => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
@@ -85,6 +80,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
+  continuationHandoff,
+  onDismissContinuationHandoff,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -674,6 +671,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
 
   return (
     <div className="space-y-8">
+      {continuationHandoff && (
+        <StoryFlowContinuationHandoffBanner handoff={continuationHandoff} currentPlan={plan} onDismiss={onDismissContinuationHandoff} />
+      )}
       {/* Section Header */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
 import { api, StoryFlowAnalysisResponse, StoryFlowContinuationResponse } from '../lib/api.ts';
+import type { StoryFlowContinuationHandoffContext } from './StoryFlowContinuationHandoff.tsx';
 
 interface StoryFlowReviewPanelProps {
   projectId: string;
@@ -9,6 +10,7 @@ interface StoryFlowReviewPanelProps {
   sourceFile?: UploadedFileRecord;
   report?: IdmlInspectionReport;
   storyId?: string;
+  onHandoffToIssuePlanner?: (context: StoryFlowContinuationHandoffContext) => void;
 }
 
 type PanelStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -115,6 +117,7 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
   sourceFile,
   report,
   storyId,
+  onHandoffToIssuePlanner,
 }) => {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [analysisStatus, setAnalysisStatus] = useState<PanelStatus>('idle');
@@ -311,6 +314,37 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
                       {alternative.proposedStructure.kind === 'hypothetical-continuation' && <div className="font-mono text-[10px] text-[#625C56]">Yeni çerçeve/sayfa yuvaları varsayımsaldır; kaynak kimliği değildir.</div>}
                       {alternative.constraints.length > 0 && <ul aria-label="Uygulanan editoryal kısıtlar" className="list-disc pl-5">{alternative.constraints.map((constraint) => <li key={constraint}>{constraintLabel(constraint)}</li>)}</ul>}
                       {alternative.unknownMeasurements.length > 0 && <ul aria-label="Ölçülmemiş girdiler" className="list-disc pl-5">{alternative.unknownMeasurements.map((measurement) => <li key={measurement}>{unknownMeasurementLabels[measurement] ?? 'Bir veya daha fazla ölçüm mevcut değil.'}</li>)}</ul>}
+                      {onHandoffToIssuePlanner && (
+                        <div className="pt-1.5 border-t border-[#E7E2D8]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onHandoffToIssuePlanner({
+                                planId: currentContinuation.planId,
+                                planVersion: currentContinuation.planVersion,
+                                planDigest: currentContinuation.planDigest,
+                                articleId: currentContinuation.articleId,
+                                articleTitle: article.title,
+                                sourceFileId: currentContinuation.sourceFileId,
+                                sourceIdmlSha256: currentContinuation.sourceIdmlSha256,
+                                targetStoryId: currentContinuation.targetStoryId,
+                                proposalId: alternative.proposalId,
+                                alternativeKind: alternative.kind,
+                                pageDelta: alternative.budgetImpact.pageDelta,
+                                projectedTotalMaxPages: alternative.budgetImpact.projectedTotalMaxPages,
+                                targetPageBudget: alternative.budgetImpact.targetPageBudget,
+                                humanReviewRequired: alternative.humanReviewRequired,
+                                nativeVerificationRequired: alternative.nativeVerificationRequired,
+                                constraints: [...alternative.constraints],
+                                unknownMeasurements: [...alternative.unknownMeasurements],
+                              })
+                            }
+                            className="rounded border border-[#D6CEBE] bg-white px-2.5 py-1 text-[11px] font-medium text-[#9A3412] hover:bg-[#F3EFE6]"
+                          >
+                            Sayı Planlayıcı’da incele (salt okunur)
+                          </button>
+                        </div>
+                      )}
                     </article>
                   ))}
                 </div>

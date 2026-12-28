@@ -29,7 +29,15 @@ import {
   isVerifiedRealProvenance,
   OfflineFallbackDesignDnaProvider,
 } from './design-dna-adapter.ts';
+import {
+  buildDeterministicEditorialSectionId,
+  type EditorialArticleOverride,
+  indexEditorialOverrides,
+  resolveEditorialOverrideArchetype,
+} from './editorial-overrides.ts';
 import { recommendArchetypes, UNASSIGNED_ARCHETYPE_ID } from './index.ts';
+
+export type { EditorialArticleOverride } from './editorial-overrides.ts';
 import {
   assertOfflinePageFitHonesty,
   OfflineHeuristicPageFitAdapter,
@@ -92,6 +100,8 @@ export interface WholeIssuePlanningInput {
   /** Explicit persisted membership. When present, every input article must map to one exact section ID. */
   sectionIdByArticleId?: ReadonlyMap<string, string>;
   lockedArticles?: readonly LockedArticleConstraint[];
+  /** Opt-in non-locking editorial overrides (unlocked order, custom labels, explicit archetype picks). */
+  editorialOverrides?: readonly EditorialArticleOverride[];
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
   knownArchetypeIds?: ReadonlySet<string>;
@@ -110,7 +120,10 @@ function resolveSectionRoleAndLabel(
   articleLock?: LockedArticleConstraint,
   sectionConstraints: readonly IssueSectionConstraint[] = [],
   sectionIdByArticleId?: ReadonlyMap<string, string>,
-  sectionConstraintById?: ReadonlyMap<string, IssueSectionConstraint>
+  sectionConstraintById?: ReadonlyMap<string, IssueSectionConstraint>,
+  editorialOverride?: EditorialArticleOverride,
+  editorialSectionIdsByKey?: Map<string, string>,
+  reservedSectionIds?: ReadonlySet<string>
 ): {
   sectionId: string;
   sectionLabel: string;
@@ -131,7 +144,17 @@ function resolveSectionRoleAndLabel(
 
     // Partial section constraint plans may include articles that are deliberately unconstrained.
     // Resolve those structurally without letting a role or display label inherit a saved constraint.
-    const unconstrained = resolveSectionRoleAndLabel(classification, article, articleLock, []);
+    const unconstrained = resolveSectionRoleAndLabel(
+      classification,
+      article,
+      articleLock,
+      [],
+      undefined,
+      undefined,
+      editorialOverride,
+      editorialSectionIdsByKey,
+      reservedSectionIds
+    );
     let sectionId = unconstrained.sectionId;
     while (sectionConstraintById?.has(sectionId)) sectionId = `unconstrained-${sectionId}`;
     return { ...unconstrained, sectionId };
@@ -159,6 +182,35 @@ function resolveSectionRoleAndLabel(
   const validRole: EditorialSectionRole = CANONICAL_SECTION_ORDER.includes(rawRole)
     ? rawRole
     : 'general';
+
+  // 2b. If article has a non-locking editorial sectionLabel override, preserve it with a deterministic per-label sectionId
+  if (editorialOverride?.sectionLabel) {
+    const matchedConstraint = sectionConstraints.find(
+      (s) =>
+        s.sectionLabel === editorialOverride.sectionLabel ||
+        s.sectionId === editorialOverride.sectionLabel
+    );
+    if (matchedConstraint) {
+      return {
+        sectionId: matchedConstraint.sectionId,
+        sectionLabel: matchedConstraint.sectionLabel,
+        sectionRole: (matchedConstraint.sectionRole ?? validRole) as EditorialSectionRole,
+      };
+    }
+    const sectionId = editorialSectionIdsByKey
+      ? buildDeterministicEditorialSectionId(
+          validRole,
+          editorialOverride.sectionLabel,
+          editorialSectionIdsByKey,
+          reservedSectionIds
+        )
+      : `sec-${validRole}-${editorialOverride.sectionLabel.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/\s+/gu, '-')}`;
+    return {
+      sectionId,
+      sectionLabel: editorialOverride.sectionLabel,
+      sectionRole: validRole,
+    };
+  }
 
   // 3. Check if caller provided a sectionConstraint for this role
   const roleConstraint = sectionConstraints.find((s) => s.sectionRole === validRole);
@@ -236,11 +288,15 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     lockedArticleById.set(la.articleId, la);
   }
 
+  const editorialOverrideById = indexEditorialOverrides(input.editorialOverrides, seenInputIds);
+
   const sectionConstraintById = new Map<string, IssueSectionConstraint>();
   for (const sc of sectionConstraints) {
     if (sectionConstraintById.has(sc.sectionId)) throw new Error(`DUPLICATE_SECTION_ID: ${sc.sectionId}`);
     sectionConstraintById.set(sc.sectionId, sc);
   }
+  const editorialSectionIdsByKey = new Map<string, string>();
+  const reservedSectionIds = new Set<string>(sectionConstraintById.keys());
 
   if (input.sectionIdByArticleId) {
     for (const articleId of input.sectionIdByArticleId.keys()) {
@@ -268,6 +324,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     sectionRole: EditorialSectionRole;
     sectionSortKey: number;
     articleLock?: LockedArticleConstraint;
+    editorialOverride?: EditorialArticleOverride;
     originalIndex: number;
     placement: PlannedArticlePlacement;
   }
@@ -278,6 +335,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     const article = input.articles[i];
     const classification = classificationsByArticleId.get(article.articleId)!;
     const articleLock = lockedArticleById.get(article.articleId);
+    const editorialOverride = editorialOverrideById.get(article.articleId);
 
     const { sectionId, sectionLabel, sectionRole } = resolveSectionRoleAndLabel(
       classification,
@@ -285,7 +343,10 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
       articleLock,
       sectionConstraints,
       input.sectionIdByArticleId,
-      sectionConstraintById
+      sectionConstraintById,
+      editorialOverride,
+      editorialSectionIdsByKey,
+      reservedSectionIds
     );
 
     const matchedSecConstraint =
@@ -356,6 +417,21 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         bindingStatus = 'inferred';
         notes = `Kilitli arketip ataması (${lockedArchId}).`;
       }
+    } else if (editorialOverride?.archetypeCandidates) {
+      const resolvedOverride = resolveEditorialOverrideArchetype({
+        candidates: editorialOverride.archetypeCandidates,
+        designDna,
+        targetEraId,
+        fallbackArchetypes: input.fallbackArchetypes,
+        knownArchetypeIds: input.knownArchetypeIds,
+      });
+      archetypeCandidates = resolvedOverride.archetypeCandidates;
+      bindingStatus = resolvedOverride.bindingStatus;
+      primaryDnaRec = resolvedOverride.primaryDnaRec;
+      matchedFallbackArch = resolvedOverride.matchedFallbackArch;
+      noMatchDiagnostics = resolvedOverride.noMatchDiagnostics;
+      provenanceVerified = resolvedOverride.provenanceVerified;
+      notes = resolvedOverride.notes;
     } else if (designDna.isAvailable()) {
       const retrieval = designDna.retrieveArchetypes(
         targetEraId,
@@ -467,13 +543,19 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
       sectionRole,
       sectionSortKey,
       articleLock,
+      editorialOverride,
       originalIndex: i,
       placement,
     });
   }
 
-  // Step 3: Deterministic ordering (Section order -> lockedStartPage -> originalIndex -> articleId)
+  // Step 3: Deterministic ordering (Editorial position override -> Section order -> lockedStartPage -> originalIndex -> articleId)
   const unlockedOrSectionSorted = [...unscheduledEntries].sort((a, b) => {
+    const aEditorialPos = a.editorialOverride?.position;
+    const bEditorialPos = b.editorialOverride?.position;
+    if (aEditorialPos !== undefined && bEditorialPos !== undefined && aEditorialPos !== bEditorialPos) {
+      return aEditorialPos - bEditorialPos;
+    }
     const aSecStart = sectionConstraintById.get(a.sectionId)?.lockedStartPage;
     const bSecStart = sectionConstraintById.get(b.sectionId)?.lockedStartPage;
     if (aSecStart !== undefined && bSecStart !== undefined && aSecStart !== bSecStart) {

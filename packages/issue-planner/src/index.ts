@@ -535,6 +535,7 @@ export {
   buildSyntheticTwentyArticleCorpus,
   CANONICAL_SECTION_ORDER,
   DEFAULT_TURKISH_SECTION_LABELS,
+  type EditorialArticleOverride,
   planWholeIssue,
   type WholeIssuePlanningInput,
 } from './whole-issue-planner.ts';

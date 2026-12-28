@@ -1,4 +1,4 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import type { StoryFlowContinuationHandoffContext } from './components/StoryFlowContinuationHandoff.tsx';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -112,6 +113,19 @@ export default function App({ initialHealth }: AppProps) {
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
+
+  const [continuationHandoff, setContinuationHandoff] = useState<StoryFlowContinuationHandoffContext | null>(null);
+  useEffect(() => {
+    setContinuationHandoff(null);
+  }, [selectedProjectId]);
+
+  const handleHandoffContinuationToIssuePlanner = (context: StoryFlowContinuationHandoffContext) => {
+    setContinuationHandoff(context);
+    requestNavigation('sayi-planlayici');
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  };
 
   const effectiveHealth = health ?? initialHealth ?? null;
   const healthVm = normalizeHealthDiagnostics(effectiveHealth);
@@ -628,6 +642,8 @@ export default function App({ initialHealth }: AppProps) {
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
+              continuationHandoff={continuationHandoff}
+              onDismissContinuationHandoff={() => setContinuationHandoff(null)}
               isBusy={isBusy}
             /></Suspense>
           )}
@@ -652,6 +668,7 @@ export default function App({ initialHealth }: AppProps) {
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
+              onHandoffContinuationToIssuePlanner={handleHandoffContinuationToIssuePlanner}
             /></Suspense>
           )}
 

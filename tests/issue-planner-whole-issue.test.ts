@@ -336,3 +336,147 @@ test('Whole-Issue Planner allows explicitly unconstrained articles beside persis
   assert.equal(unconstrained?.sectionId, undefined);
   assert.notEqual(result.placements.find((item) => item.articleId === unconstrainedArticle.articleId)?.sectionId, 'saved-section-1');
 });
+
+test('Whole-Issue Planner editorialOverrides preserves unlocked order, single archetype pick, and distinct Turkish sectionLabels without locking', () => {
+  const corpus = buildTwentyArticleCorpus();
+  // Select two essays (same sectionRole) + one poetry + one editorial
+  const editorial = corpus[1]!;
+  const essay1 = corpus[5]!;
+  const essay2 = corpus[6]!;
+  const poetry = corpus[11]!;
+
+  const fallbackArchetypes = [
+    {
+      schemaVersion: '1.0.0' as const,
+      archetypeId: 'arch-essay-a',
+      label: 'Deneme Tek Sütun',
+      description: 'Test deneme arketipi A',
+      sourceEvidence: [{ issueId: 'issue-1', pageIndex: 1, sourceFileHash: 'a'.repeat(64) }],
+      contentRole: 'essay' as const,
+      expectedSlots: ['headline', 'byline', 'body'],
+      hardConstraints: [],
+      softConstraints: [],
+      adjustableGeometry: true,
+      confidence: null,
+      status: 'approved' as const,
+    },
+    {
+      schemaVersion: '1.0.0' as const,
+      archetypeId: 'arch-essay-b',
+      label: 'Deneme Çift Sütun',
+      description: 'Test deneme arketipi B',
+      sourceEvidence: [{ issueId: 'issue-1', pageIndex: 2, sourceFileHash: 'a'.repeat(64) }],
+      contentRole: 'essay' as const,
+      expectedSlots: ['headline', 'byline', 'body'],
+      hardConstraints: [],
+      softConstraints: [],
+      adjustableGeometry: true,
+      confidence: null,
+      status: 'approved' as const,
+    },
+    {
+      schemaVersion: '1.0.0' as const,
+      archetypeId: 'arch-poetry',
+      label: 'Şiir Açılış',
+      description: 'Test şiir arketipi',
+      sourceEvidence: [{ issueId: 'issue-1', pageIndex: 3, sourceFileHash: 'a'.repeat(64) }],
+      contentRole: 'poetry' as const,
+      expectedSlots: ['headline', 'byline', 'body'],
+      hardConstraints: [],
+      softConstraints: [],
+      adjustableGeometry: true,
+      confidence: null,
+      status: 'approved' as const,
+    },
+  ];
+
+  // Without editorialOverrides: canonical order places editorial before essay before poetry, and recommends up to 3 archetypes
+  const defaultResult = planWholeIssue({
+    planId: 'issue-default-baseline',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 64,
+    articles: [poetry, essay1, essay2, editorial],
+    fallbackArchetypes,
+    knownArchetypeIds: new Set(fallbackArchetypes.map((a) => a.archetypeId)),
+  });
+  assert.equal(defaultResult.placements[0]?.articleId, editorial.articleId);
+  assert.ok((defaultResult.placements.find((p) => p.articleId === essay1.articleId)?.archetypeCandidates.length ?? 0) > 1);
+
+  // With editorialOverrides: unlocked order puts poetry first, editorial last; distinct Turkish I/İ labels for same sectionRole; single-element archetype picks; all locked=false
+  const overrideResult = planWholeIssue({
+    planId: 'issue-editorial-overrides',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 64,
+    articles: [editorial, essay1, essay2, poetry],
+    fallbackArchetypes,
+    knownArchetypeIds: new Set(fallbackArchetypes.map((a) => a.archetypeId)),
+    editorialOverrides: [
+      { articleId: poetry.articleId, position: 1, sectionLabel: 'Şiir Seçkisi', archetypeCandidates: ['arch-poetry'] },
+      { articleId: essay1.articleId, position: 2, sectionLabel: 'Işık Dosyası', archetypeCandidates: ['arch-essay-b'] },
+      { articleId: essay2.articleId, position: 3, sectionLabel: 'İşık Dosyası', archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID] },
+      { articleId: editorial.articleId, position: 4, sectionLabel: 'Sunuş Notu', archetypeCandidates: ['arch-essay-a'] },
+    ],
+  });
+
+  assert.deepEqual(
+    overrideResult.placements.map((p) => p.articleId),
+    [poetry.articleId, essay1.articleId, essay2.articleId, editorial.articleId]
+  );
+  assert.deepEqual(
+    overrideResult.placements.map((p) => p.position),
+    [1, 2, 3, 4]
+  );
+  assert.deepEqual(
+    overrideResult.placements.map((p) => p.sectionLabel),
+    ['Şiir Seçkisi', 'Işık Dosyası', 'İşık Dosyası', 'Sunuş Notu']
+  );
+  assert.deepEqual(
+    overrideResult.placements.map((p) => p.archetypeCandidates),
+    [['arch-poetry'], ['arch-essay-b'], [UNASSIGNED_ARCHETYPE_ID], ['arch-essay-a']]
+  );
+  assert.ok(overrideResult.placements.every((p) => p.locked === false));
+  assert.ok(overrideResult.plan.articles.every((a) => a.locked === false));
+
+  // Turkish I/İ labels for the same sectionRole must produce distinct deterministic sectionIds
+  const essay1Placement = overrideResult.placements.find((p) => p.articleId === essay1.articleId)!;
+  const essay2Placement = overrideResult.placements.find((p) => p.articleId === essay2.articleId)!;
+  assert.notEqual(essay1Placement.sectionId, essay2Placement.sectionId);
+  assert.equal(essay1Placement.pageFitRecord.archetypeId, 'arch-essay-b');
+  assert.equal(essay2Placement.pageFitRecord.archetypeId, undefined);
+});
+
+test('Whole-Issue Planner editorialOverrides rejects unknown or rejected archetype IDs and invalid overrides', () => {
+  const article = buildTwentyArticleCorpus()[5]!;
+  assert.throws(() => planWholeIssue({
+    planId: 'issue-invalid-override-arch',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 64,
+    articles: [article],
+    knownArchetypeIds: new Set(['known-arch-1']),
+    editorialOverrides: [
+      { articleId: article.articleId, position: 1, sectionLabel: 'Deneme', archetypeCandidates: ['unknown-arch'] },
+    ],
+  }), /MISSING_OR_UNSUPPORTED_ARCHETYPE/);
+
+  assert.throws(() => planWholeIssue({
+    planId: 'issue-unknown-override-article',
+    projectId: 'proj-karabatak-88',
+    publicationId: 'pub-karabatak',
+    issueTitle: 'Karabatak Sayı 88',
+    issueNumber: '88',
+    targetPageBudget: 64,
+    articles: [article],
+    editorialOverrides: [
+      { articleId: 'nonexistent-article', position: 1 },
+    ],
+  }), /UNKNOWN_EDITORIAL_OVERRIDE/);
+});

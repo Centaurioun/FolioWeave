@@ -372,3 +372,175 @@ test('Story Flow analysis rejects stale report identity instead of serving it as
 
   assert.equal(response.status, 409);
 });
+
+test('continuation succeeds on UI-authored edited plans with custom unlocked order, single archetype pick, and distinct Turkish sectionLabels', async (t) => {
+  const context = await makeContext(t);
+  const secondImport = await context.repository.ingestBuffer(
+    context.project.projectId,
+    'second-article.docx',
+    await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+  assert.ok(secondImport.article);
+  const snapshot = context.repository.getWorkspaceSnapshot(context.project.projectId)!;
+  const firstArch = snapshot.archetypes[0];
+  assert.ok(firstArch);
+
+  // Build an IssuePlannerView-style edited plan: no sectionConstraints, manual unlocked order
+  // (second article first, bound article second), single-element archetypeCandidates, and two
+  // distinct Turkish sectionLabels on unlocked articles that share the same classified sectionRole.
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const computed = planWholeIssue({
+    planId: current.planId,
+    projectId: context.project.projectId,
+    publicationId: current.publicationId,
+    issueTitle: current.issueTitle,
+    issueNumber: current.issueNumber,
+    targetPageBudget: current.targetPageBudget,
+    articles: [secondImport.article, context.article],
+    fallbackArchetypes: snapshot.archetypes,
+    knownArticleIds: new Set(snapshot.articles.map((a) => a.articleId)),
+    knownArchetypeIds: new Set(snapshot.archetypes.map((a) => a.archetypeId)),
+    editorialOverrides: [
+      {
+        articleId: secondImport.article.articleId,
+        position: 1,
+        sectionLabel: 'Özel Dosya — İnceleme',
+        archetypeCandidates: [firstArch.archetypeId],
+      },
+      {
+        articleId: context.article.articleId,
+        position: 2,
+        sectionLabel: 'Deneme & Işık',
+        archetypeCandidates: [firstArch.archetypeId],
+      },
+    ],
+  });
+
+  const { sectionConstraints: _omittedSectionConstraints, ...currentWithoutSectionConstraints } = current;
+  const editedPlan: VersionedIssuePlan = {
+    ...currentWithoutSectionConstraints,
+    version: current.version + 1,
+    updatedAt: '2026-11-08T00:00:00.000Z',
+    articles: [
+      {
+        articleId: secondImport.article.articleId,
+        position: 1,
+        sectionLabel: 'Özel Dosya — İnceleme',
+        archetypeCandidates: [firstArch.archetypeId],
+        estimatedPages: computed.placements.find((p) => p.articleId === secondImport.article!.articleId)!.estimatedPages,
+        targetIssueFileId: null,
+        targetStoryId: null,
+        bindingStatus: 'unassigned',
+        locked: false,
+        reviewRequired: true,
+      },
+      {
+        articleId: context.article.articleId,
+        position: 2,
+        sectionLabel: 'Deneme & Işık',
+        archetypeCandidates: [firstArch.archetypeId],
+        estimatedPages: computed.placements.find((p) => p.articleId === context.article.articleId)!.estimatedPages,
+        targetIssueFileId: context.idml.fileId,
+        targetStoryId: context.storyId,
+        bindingStatus: 'confirmed',
+        locked: false,
+        reviewRequired: true,
+      },
+    ],
+  };
+  context.repository.saveIssuePlan(editedPlan);
+
+  // 1. Continuation succeeds with status: 'proposed' and preserves unlocked editorial plan read-only
+  const before = context.repository.getIssuePlan(editedPlan.planId);
+  const continuationRes = await postContinuation({ ...context, plan: editedPlan }, { expectedPlanVersion: editedPlan.version });
+  assert.equal(continuationRes.status, 200);
+  const continuationPayload = await continuationRes.json() as {
+    result: {
+      status: string;
+      alternatives: Array<{ kind: string; budgetImpact: { pageDelta: number; projectedTotalMaxPages: number; targetPageBudget: number } }>;
+      diagnostics: Array<{ code: string; message: string }>;
+    };
+  };
+  assert.equal(continuationPayload.result.status, 'proposed', JSON.stringify(continuationPayload.result.diagnostics));
+  assert.deepEqual(
+    continuationPayload.result.alternatives.map((a) => a.kind),
+    ['preserve-existing-threading', 'review-required-continuation-page']
+  );
+  assert.deepEqual(context.repository.getIssuePlan(editedPlan.planId), before);
+
+  // 2. Optimization preview agrees on order, section labels, and totalMaxPages through planWholeIssue
+  const previewRes = await fetch(
+    `${context.baseUrl}/api/projects/${encodeURIComponent(context.project.projectId)}/issue-plans/optimize-preview`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: context.baseUrl,
+        'X-FolioWeave-Local-Token': context.localToken,
+      },
+      body: JSON.stringify({
+        planId: editedPlan.planId,
+        expectedVersion: editedPlan.version,
+        issueTitle: editedPlan.issueTitle,
+        issueNumber: editedPlan.issueNumber,
+        targetPageBudget: editedPlan.targetPageBudget,
+        articles: editedPlan.articles,
+      }),
+    }
+  );
+  assert.equal(previewRes.status, 200);
+  const previewPayload = await previewRes.json() as {
+    placements: Array<{ articleId: string; position: number; sectionLabel: string; archetypeCandidates: string[]; locked: boolean }>;
+    budgetReport: { totalMaxPages: number };
+  };
+  assert.deepEqual(
+    previewPayload.placements.map((p) => ({
+      articleId: p.articleId,
+      position: p.position,
+      sectionLabel: p.sectionLabel,
+      archetypeCandidates: p.archetypeCandidates,
+      locked: p.locked,
+    })),
+    [
+      {
+        articleId: secondImport.article.articleId,
+        position: 1,
+        sectionLabel: 'Özel Dosya — İnceleme',
+        archetypeCandidates: [firstArch.archetypeId],
+        locked: false,
+      },
+      {
+        articleId: context.article.articleId,
+        position: 2,
+        sectionLabel: 'Deneme & Işık',
+        archetypeCandidates: [firstArch.archetypeId],
+        locked: false,
+      },
+    ]
+  );
+  assert.equal(
+    continuationPayload.result.alternatives[0].budgetImpact.projectedTotalMaxPages,
+    previewPayload.budgetReport.totalMaxPages
+  );
+
+  // 3. Tampering with estimatedPages.max on the edited plan still triggers whole-issue-schedule-mismatch
+  const tamperedPlan: VersionedIssuePlan = {
+    ...editedPlan,
+    version: editedPlan.version + 1,
+    articles: editedPlan.articles.map((item) =>
+      item.articleId === context.article.articleId
+        ? { ...item, estimatedPages: { ...item.estimatedPages, max: item.estimatedPages.max + 3 } }
+        : item
+    ),
+  };
+  context.repository.saveIssuePlan(tamperedPlan);
+  const tamperedRes = await postContinuation({ ...context, plan: tamperedPlan }, { expectedPlanVersion: tamperedPlan.version });
+  assert.equal(tamperedRes.status, 200);
+  const tamperedPayload = await tamperedRes.json() as {
+    result: { status: string; alternatives: unknown[]; diagnostics: Array<{ code: string }> };
+  };
+  assert.equal(tamperedPayload.result.status, 'refused');
+  assert.deepEqual(tamperedPayload.result.alternatives, []);
+  assert.ok(tamperedPayload.result.diagnostics.some((d) => d.code === 'whole-issue-schedule-mismatch'));
+});

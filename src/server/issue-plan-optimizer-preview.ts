@@ -13,6 +13,7 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
+  type EditorialArticleOverride,
   planWholeIssue,
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
@@ -325,6 +326,12 @@ export async function previewIssuePlanOptimization(
       ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
     }));
 
+  const editorialOverrides: EditorialArticleOverride[] = payload.articles.map((item) => ({
+    articleId: item.articleId,
+    ...(!item.locked ? { position: item.position, sectionLabel: item.sectionLabel } : {}),
+    ...(item.archetypeCandidates.length > 0 ? { archetypeCandidates: item.archetypeCandidates } : {}),
+  }));
+
   const knownArticleIds = new Set(snapshot.articles.map((article) => article.articleId));
   const knownArchetypeIds = new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId));
   const currentVersion = existingPlan?.version ?? 1;
@@ -347,6 +354,7 @@ export async function previewIssuePlanOptimization(
       knownArchetypeIds,
       inspectedIdmlByFileId,
       lockedArticles,
+      editorialOverrides,
       ...(hasSectionConstraints
         ? { sectionConstraints, sectionIdByArticleId }
         : {}),
