@@ -1,9 +1,19 @@
 import crypto from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { withStoreWriterLock, type StoreWriterLockErrorMessages } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+
+const APPROVAL_WRITER_LOCK_ERRORS: StoreWriterLockErrorMessages = {
+  unsafe: 'APPROVAL_WRITER_LOCK_UNSAFE',
+  unavailable: 'APPROVAL_WRITER_LOCK_UNAVAILABLE',
+  unreadable: 'APPROVAL_WRITER_LOCK_UNSAFE',
+  invalid: 'APPROVAL_WRITER_LOCK_INVALID',
+  unverifiable: 'APPROVAL_WRITER_LOCK_UNVERIFIABLE',
+  held: 'APPROVAL_WRITER_LOCK_HELD',
+  emptyTimeout: 'APPROVAL_WRITER_LOCK_HELD',
+};
 
 export interface ApprovalScope {
   projectId: string;
@@ -389,74 +399,21 @@ export class LocalApprovalStore {
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
-    assertWriterFenceToken(this.fenceToken);
-    const lockHandle = await this.acquireWriterLock();
-    try {
-      this.records = await this.readStore();
-      this.loaded = true;
-      return await action();
-    } finally {
-      await lockHandle.close().catch(() => undefined);
-      await rm(this.lockPath, { force: true }).catch(() => undefined);
-    }
-  }
-
-  private async acquireWriterLock() {
-    await mkdir(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
-    const deadline = Date.now() + this.lockTimeoutMs;
-    while (true) {
-      try {
-        const handle = await open(
-          this.lockPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-          0o600
-        );
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-          await handle.close().catch(() => undefined);
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        await handle.writeFile(`${process.pid}\n`);
-        await handle.sync();
-        return handle;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') {
-          if (error instanceof Error && error.message.startsWith('APPROVAL_WRITER_LOCK_')) throw error;
-          throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
-        }
-        const lockInfo = await lstat(this.lockPath).catch(() => null);
-        if (!lockInfo) continue;
-        if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        const rawPid = await readFile(this.lockPath, 'utf8').catch(() => '');
-        const ownerPid = Number(rawPid.trim());
-        if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-          throw new Error('APPROVAL_WRITER_LOCK_INVALID');
-        }
-        if (ownerPid > 0 && ownerPid !== process.pid) {
-          let alive = true;
-          try {
-            process.kill(ownerPid, 0);
-          } catch (probeError) {
-            if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-              alive = false;
-            } else {
-              throw new Error('APPROVAL_WRITER_LOCK_UNVERIFIABLE');
-            }
-          }
-          if (!alive) {
-            await rm(this.lockPath, { force: true }).catch(() => undefined);
-            continue;
-          }
-        }
-        if (Date.now() >= deadline) {
-          throw new Error('APPROVAL_WRITER_LOCK_HELD');
-        }
-        await new Promise((resolve) => setTimeout(resolve, 15));
-      }
-    }
+    return withStoreWriterLock(
+      {
+        lockPath: this.lockPath,
+        fenceToken: this.fenceToken,
+        lockTimeoutMs: this.lockTimeoutMs,
+        ensureParentDir: true,
+        waitWhileHeld: true,
+        errors: APPROVAL_WRITER_LOCK_ERRORS,
+      },
+      async () => {
+        this.records = await this.readStore();
+        this.loaded = true;
+        return action();
+      },
+    );
   }
 
   private async serialized<T>(action: () => Promise<T>): Promise<T> {
