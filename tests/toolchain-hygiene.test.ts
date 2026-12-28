@@ -321,4 +321,62 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
     readFileSync(join(repoRoot, 'packages/native-bridge/src/native-publishing-engine.ts'), 'utf8'),
   );
   assert.ok(engineLoc < 400, `Expected native-publishing-engine.ts < 400 LOC, got ${engineLoc}`);
+
+  for (const retiredPath of [
+    'src/components/DesignDnaAndQualityViews.tsx',
+    'src/hooks/useFolioWeaveWorkbench.ts',
+  ]) {
+    assert.equal(
+      retiredPath in OVERSIZED_MODULE_LOC_BASELINE,
+      false,
+      `${retiredPath} must be removed from the oversized baseline list`,
+    );
+  }
+
+  for (const splitModulePath of [
+    'src/components/DesignDnaAndQualityViews.tsx',
+    'src/components/DesignDnaView.tsx',
+    'src/components/DesignDnaReviewPanels.tsx',
+    'src/components/QualityControlView.tsx',
+    'src/components/ExportView.tsx',
+    'src/components/SettingsView.tsx',
+    'src/hooks/useFolioWeaveWorkbench.ts',
+    'src/hooks/workbench-helpers.ts',
+  ]) {
+    const moduleLoc = countSourceLines(readFileSync(join(repoRoot, splitModulePath), 'utf8'));
+    assert.ok(
+      moduleLoc <= PRODUCTION_MODULE_MAX_LOC,
+      `Expected ${splitModulePath} <= ${PRODUCTION_MODULE_MAX_LOC} LOC, got ${moduleLoc}`,
+    );
+  }
+});
+
+test('entry routes, split views, and Vite vendor chunking stay decoupled', () => {
+  const repoRoot = process.cwd();
+  const mainSource = readFileSync(join(repoRoot, 'src/main.tsx'), 'utf8');
+  assert.doesNotMatch(mainSource, /^\s*import\s+.*from\s+['"]\.\/App\.tsx['"]/m);
+  assert.doesNotMatch(mainSource, /^\s*import\s+.*from\s+['"]\.\/components\/LocalPairingPage\.tsx['"]/m);
+  assert.doesNotMatch(mainSource, /^\s*import\s+.*from\s+['"]\.\/components\/NativeDiscoveryOperatorConsole\.tsx['"]/m);
+  assert.match(mainSource, /import\(['"]\.\/App\.tsx['"]\)/);
+  assert.match(mainSource, /import\(['"]\.\/components\/LocalPairingPage\.tsx['"]\)/);
+  assert.match(mainSource, /import\(['"]\.\/components\/NativeDiscoveryOperatorConsole\.tsx['"]\)/);
+  assert.match(mainSource, /\blazy\s*\(/);
+  assert.match(mainSource, /<Suspense\b/);
+
+  const appSource = readFileSync(join(repoRoot, 'src/App.tsx'), 'utf8');
+  assert.doesNotMatch(appSource, /DesignDnaAndQualityViews\.tsx/);
+  assert.match(appSource, /import\(['"]\.\/components\/DesignDnaView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/QualityControlView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/ExportView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/SettingsView\.tsx['"]\)/);
+
+  const designDnaSource = readFileSync(join(repoRoot, 'src/components/DesignDnaView.tsx'), 'utf8');
+  assert.match(designDnaSource, /from\s+['"]\.\.\/hooks\/workbench-helpers\.ts['"]/);
+  assert.doesNotMatch(designDnaSource, /from\s+['"]\.\.\/hooks\/useFolioWeaveWorkbench\.ts['"]/);
+
+  const viteConfigSource = readFileSync(join(repoRoot, 'vite.config.ts'), 'utf8');
+  assert.match(viteConfigSource, /rollupOptions/);
+  assert.match(viteConfigSource, /manualChunks/);
+  assert.match(viteConfigSource, /vendor-react/);
+  assert.match(viteConfigSource, /vendor-icons/);
 });

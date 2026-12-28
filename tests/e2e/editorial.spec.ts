@@ -593,8 +593,9 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 
   await page.goto('/');
   await page.setViewportSize({ width: 375, height: 900 });
-  await page.keyboard.press('Tab');
   const skipLink = page.getByRole('link', { name: 'Ana içeriğe geç' });
+  await expect(skipLink).toBeAttached();
+  await page.keyboard.press('Tab');
   await expect(skipLink).toBeFocused();
   const focus = await skipLink.evaluate((element) => getComputedStyle(element).boxShadow);
   expect(focus).not.toBe('none');
