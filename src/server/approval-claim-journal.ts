@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { z } from 'zod';
@@ -37,6 +37,7 @@ import type { ApprovalScope, LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';
+import { withStoreWriterLock } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const ZERO_DIGEST = '0'.repeat(64);
@@ -1327,72 +1328,15 @@ export class ApprovalClaimJournal {
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
-    assertWriterFenceToken(this.fenceToken);
-    const lockPath = path.join(this.root, 'claims.writer-lock');
-    const lockHandle = await this.acquireWriterLock(lockPath);
-    try {
-      return await action();
-    } finally {
-      await lockHandle.close().catch(() => undefined);
-      await rm(lockPath, { force: true }).catch(() => undefined);
-    }
-  }
-
-  private async acquireWriterLock(lockPath: string) {
-    const deadline = Date.now() + this.lockTimeoutMs;
-    while (true) {
-      try {
-        const handle = await open(
-          lockPath,
-          constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-          0o600,
-        );
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-          await handle.close().catch(() => undefined);
-          throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-        }
-        await handle.writeFile(`${process.pid}\n`);
-        await handle.sync();
-        return handle;
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') {
-          if (error instanceof Error && error.message.startsWith('CLAIM_WRITER_LOCK_')) throw error;
-          throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
-        }
-        const lockInfo = await lstat(lockPath).catch(() => null);
-        if (!lockInfo) continue;
-        if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
-          throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-        }
-        const rawPid = await readFile(lockPath, 'utf8').catch(() => '');
-        const ownerPid = Number(rawPid.trim());
-        if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-          throw new Error('CLAIM_WRITER_LOCK_INVALID');
-        }
-        if (ownerPid > 0 && ownerPid !== process.pid) {
-          let alive = true;
-          try {
-            process.kill(ownerPid, 0);
-          } catch (probeError) {
-            if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-              alive = false;
-            } else {
-              throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
-            }
-          }
-          if (!alive) {
-            await rm(lockPath, { force: true }).catch(() => undefined);
-            continue;
-          }
-        }
-        if (Date.now() >= deadline) {
-          throw new Error('CLAIM_WRITER_LOCK_HELD');
-        }
-        await new Promise((resolve) => setTimeout(resolve, 15));
-      }
-    }
+    return withStoreWriterLock(
+      {
+        lockPath: path.join(this.root, 'claims.writer-lock'),
+        storeName: 'ApprovalClaimJournal',
+        fenceToken: this.fenceToken,
+        lockTimeoutMs: this.lockTimeoutMs,
+      },
+      async () => action(),
+    );
   }
 
   private async preserveTornTail(tail: Buffer): Promise<void> {

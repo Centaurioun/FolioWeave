@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import {
+  reconcileStaleStoreWriterLock,
+  StoreWriterLockConflictError,
+} from '../src/server/store-writer-lock.ts';
 
 const digest = (ch: string) => ch.repeat(64);
 const input = (overrides: Record<string, unknown> = {}) => ({
@@ -240,7 +244,7 @@ test('reload leaves its prior projection intact when staged replay fails', async
   assert.equal(await store.isPoisoned(), false);
 });
 
-test('reload preserves fail-closed active and stale writer lock handling', async (t) => {
+test('reload preserves fail-closed active and stale writer lock handling with explicit reconciliation', async (t) => {
   const { root, store } = await fixture(t);
   const job = await store.create(input());
   const lockPath = path.join(root, 'jobs.writer-lock');
@@ -250,9 +254,34 @@ test('reload preserves fail-closed active and stale writer lock handling', async
   await rm(lockPath);
 
   await writeFile(lockPath, '2147483647\n', { mode: 0o600 });
+  let conflictError: unknown;
+  await assert.rejects(store.reload(), (err) => {
+    conflictError = err;
+    assert.ok(err instanceof StoreWriterLockConflictError);
+    assert.equal(err.diagnostics.format, 'legacy-pid');
+    assert.equal(err.diagnostics.liveness, 'dead');
+    assert.equal(err.diagnostics.stale, true);
+    assert.equal(err.diagnostics.reconciliationRequired, true);
+    assert.equal(err.diagnostics.pid, 2147483647);
+    assert.equal(err.diagnostics.lockPath, lockPath);
+    assert.equal(typeof err.diagnostics.dev, 'number');
+    assert.equal(typeof err.diagnostics.ino, 'number');
+    return true;
+  });
+  // Fail-closed: stale lock must NOT be auto-unlinked on reload().
+  await access(lockPath);
+  const diagnostics = (conflictError as StoreWriterLockConflictError).diagnostics;
+  const reconciled = await reconcileStaleStoreWriterLock({
+    lockPath,
+    expectedIdentity: { dev: diagnostics.dev!, ino: diagnostics.ino! },
+    expectedLockId: null,
+    expectedPid: 2147483647,
+    storeName: 'NativeJobStore',
+  });
+  assert.equal(reconciled.status, 'removed');
   await store.reload();
   assert.equal((await store.get(job.jobId))?.state, 'queued');
-  await assert.rejects(import('node:fs/promises').then(({ access }) => access(lockPath)));
+  await assert.rejects(access(lockPath));
 });
 
 test('store rejects non-private roots and symlinked snapshot, journal and writer lock leaves', async (t) => {
