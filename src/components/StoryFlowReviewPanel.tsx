@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { IdmlInspectionReport, StructuredArticle, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
 import { api, StoryFlowAnalysisResponse, StoryFlowContinuationResponse } from '../lib/api.ts';
+import type { WorkspaceArticleBindingStatus } from './layout-workspace-binding.ts';
+
+export interface StoryFlowCandidateArticle {
+  articleId: string;
+  title?: string;
+}
 
 interface StoryFlowReviewPanelProps {
   projectId: string;
@@ -9,6 +15,9 @@ interface StoryFlowReviewPanelProps {
   sourceFile?: UploadedFileRecord;
   report?: IdmlInspectionReport;
   storyId?: string;
+  bindingStatus?: WorkspaceArticleBindingStatus;
+  candidateArticles?: StoryFlowCandidateArticle[];
+  onSelectCandidateArticle?: (articleId: string) => void;
 }
 
 type PanelStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -115,6 +124,9 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
   sourceFile,
   report,
   storyId,
+  bindingStatus,
+  candidateArticles = [],
+  onSelectCandidateArticle,
 }) => {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [analysisStatus, setAnalysisStatus] = useState<PanelStatus>('idle');
@@ -163,7 +175,8 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
     setPlanningError(null);
     setPlanningStatus('idle');
 
-    if (!plan || !article || !sourceFile || !report || !storyId || sourceFile.kind !== 'idml') {
+    const bindingBlocked = bindingStatus !== undefined && bindingStatus !== 'bound';
+    if (bindingBlocked || !plan || !article || !sourceFile || !report || !storyId || sourceFile.kind !== 'idml') {
       setAnalysisStatus('idle');
       return () => controller.abort();
     }
@@ -193,7 +206,7 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
       planningController.current?.abort();
       if (epoch.current === requestEpoch) epoch.current += 1;
     };
-  }, [identity, projectId, plan, article, sourceFile, report, storyId]);
+  }, [identity, projectId, plan, article, sourceFile, report, storyId, bindingStatus]);
 
   const bindingMatches = Boolean(
     currentAnalysis && planArticle && planArticle.bindingStatus === 'confirmed' &&
@@ -235,6 +248,93 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
     });
   };
 
+  const bindingBlocked = bindingStatus !== undefined && bindingStatus !== 'bound';
+  const showCandidateSwitcher =
+    bindingStatus === 'bound' &&
+    Boolean(article) &&
+    candidateArticles.length > 1 &&
+    Boolean(onSelectCandidateArticle);
+
+  const renderMissingContextDiagnostic = () => {
+    if (bindingStatus === 'unsafe-story') {
+      return (
+        <p className="text-xs text-[#92400E]" role="status">
+          Seçili Story etkin ve güvenli bir belge akışı hedefi değil (yetim, gizli çerçeve veya MasterSpread); Öykü Akışı incelemesi salt okunur bu bağlamda çalıştırılamaz.
+        </p>
+      );
+    }
+
+    if (bindingStatus === 'ambiguous') {
+      return (
+        <div className="space-y-2">
+          <p className="text-xs text-[#92400E]" role="status">
+            Bu Story güncel sayı planında birden fazla makaleyle eşleşiyor. İncelemek istediğiniz makaleyi seçin; bu seçim yalnızca çalışma alanı görünümünü günceller, sayı planını değiştirmez.
+          </p>
+          {candidateArticles.length > 0 && onSelectCandidateArticle && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="story-flow-candidate-article" className="text-xs font-medium text-[#1C1917]">
+                İncelenecek aday makale
+              </label>
+              <select
+                id="story-flow-candidate-article"
+                value=""
+                onChange={(event) => {
+                  if (event.target.value) onSelectCandidateArticle(event.target.value);
+                }}
+                className="w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917]"
+              >
+                <option value="">Bir makale seçin…</option>
+                {candidateArticles.map((candidate) => (
+                  <option key={candidate.articleId} value={candidate.articleId}>
+                    {candidate.title ? `${candidate.title} (${candidate.articleId})` : candidate.articleId}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (bindingStatus === 'unbound') {
+      return (
+        <p className="text-xs text-[#57534E]" role="status">
+          Seçili Story güncel sayı planında herhangi bir makaleyle eşleştirilmemiş; Öykü Akışı analizi için önce bir makale bağlantısı tanımlanmalıdır.
+        </p>
+      );
+    }
+
+    if (bindingStatus === 'no-story' || !storyId) {
+      return (
+        <p className="text-xs text-[#57534E]" role="status">
+          Öykü Akışı’nı incelemek için şemadan veya listeden etkin bir Story seçin.
+        </p>
+      );
+    }
+
+    if (!plan) {
+      return (
+        <p className="text-xs text-[#57534E]" role="status">
+          Öykü Akışı incelemesi için güncel bir sayı planı ve bağlı makale bağlamı gereklidir.
+        </p>
+      );
+    }
+
+    if (!article) {
+      return (
+        <p className="text-xs text-[#57534E]" role="status">
+          Seçili Story için eşleşen kaynak makale kaydı bulunamadı; Öykü Akışı incelemesi başlatılamadı.
+        </p>
+      );
+    }
+
+    return (
+      <p className="text-xs text-[#57534E]" role="status">
+        Öykü Akışı’nı incelemek için geçerli bir IDML kaynağı ve etkin Story seçin.
+      </p>
+    );
+  };
+
   return (
     <section aria-labelledby="story-flow-review-title" className="p-4 bg-white border border-[#D6CEBE] rounded-md space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -242,11 +342,33 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
           <h3 id="story-flow-review-title" className="text-sm font-semibold text-[#1C1917]">Öykü Akışı</h3>
           <p className="text-[11px] text-[#57534E] mt-1">Yalnızca kaynak IDML yapısı incelenir; metin veya InDesign belgesi değiştirilmez.</p>
         </div>
-        <button type="button" onClick={() => setRefreshNonce((value) => value + 1)} disabled={!plan || !article || !sourceFile || !storyId || analysisStatus === 'loading'} className="rounded border border-[#D6CEBE] px-2.5 py-1.5 text-xs text-[#9A3412] disabled:opacity-50">Akışı yeniden denetle</button>
+        <button type="button" onClick={() => setRefreshNonce((value) => value + 1)} disabled={bindingBlocked || !plan || !article || !sourceFile || !storyId || analysisStatus === 'loading'} className="rounded border border-[#D6CEBE] px-2.5 py-1.5 text-xs text-[#9A3412] disabled:opacity-50">Akışı yeniden denetle</button>
       </div>
 
-      {!storyId || !article || !plan || !sourceFile || !report ? (
-        <p className="text-xs text-[#57534E]" role="status">Sayı Planlayıcı’dan bir makale ve Story seçerek kaynak bağlamını açın.</p>
+      {showCandidateSwitcher && article && onSelectCandidateArticle && (
+        <div className="flex flex-col gap-1 rounded border border-[#E7E2D8] bg-[#FBF9F5] p-2.5">
+          <label htmlFor="story-flow-candidate-article" className="text-xs font-medium text-[#1C1917]">
+            Bu Story ile eşleşen aday makaleler (yalnızca inceleme bağlamı)
+          </label>
+          <select
+            id="story-flow-candidate-article"
+            value={article.articleId}
+            onChange={(event) => {
+              if (event.target.value) onSelectCandidateArticle(event.target.value);
+            }}
+            className="w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-1.5 text-xs text-[#1C1917]"
+          >
+            {candidateArticles.map((candidate) => (
+              <option key={candidate.articleId} value={candidate.articleId}>
+                {candidate.title ? `${candidate.title} (${candidate.articleId})` : candidate.articleId}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {bindingBlocked || !storyId || !article || !plan || !sourceFile || !report ? (
+        renderMissingContextDiagnostic()
       ) : analysisStatus === 'loading' || (analysisStatus === 'ready' && !currentAnalysis) ? (
         <p className="text-xs text-[#57534E]" role="status">Güncel Story zinciri sunucuda denetleniyor…</p>
       ) : analysisStatus === 'error' ? (

@@ -4,8 +4,14 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
-import { LayoutWorkspaceView, resolveSupportedWorkspaceArticleId } from '../src/components/LayoutWorkspaceView.tsx';
+import {
+  buildSemanticTestEditOperation,
+  LayoutWorkspaceView,
+  resolveSupportedWorkspaceArticleId,
+  resolveWorkspaceArticleBinding,
+} from '../src/components/LayoutWorkspaceView.tsx';
 import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
+import { StoryFlowReviewPanel } from '../src/components/StoryFlowReviewPanel.tsx';
 import type { IdmlInspectionReport } from '../packages/contracts/src/index.ts';
 
 const report = (findingTarget: string): IdmlInspectionReport => ({
@@ -116,4 +122,174 @@ test('issue-plan navigation appears only for an existing Story and spread target
   staleSpreadReport.stories[0] = { ...staleSpreadReport.stories[0], referencedByFrameIds: [], referencedOnSpreadIds: ['spread-deleted'] };
   const stale = renderToStaticMarkup(React.createElement(IssuePlannerView, { ...props, idmlReports: { 'synthetic-idml': staleSpreadReport } }));
   assert.doesNotMatch(stale, /Öykü akışını ve Story hedefini mizanpajda incele/);
+});
+
+test('resolveWorkspaceArticleBinding classifies bound, unbound, ambiguous, unsafe-story, and no-story states', () => {
+  const currentReport = report('frame-syn');
+  // Direct selection on a uniquely bound safe story auto-resolves to bound.
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding(undefined, 'synthetic-idml', 'story-syn', linkedPlan, currentReport),
+    { status: 'bound', articleId: 'article-syn', candidateArticleIds: ['article-syn'] },
+  );
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-syn', linkedPlan, currentReport), 'article-syn');
+
+  // Switching from another article to a uniquely bound safe story resolves to the target story's article.
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding('article-other', 'synthetic-idml', 'story-syn', linkedPlan, currentReport),
+    { status: 'bound', articleId: 'article-syn', candidateArticleIds: ['article-syn'] },
+  );
+
+  // Multiple planned articles targeting one safe story produce ambiguous with all candidates until disambiguated.
+  const ambiguousPlan = {
+    articles: [
+      { articleId: 'article-1', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn' },
+      { articleId: 'article-2', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn' },
+    ],
+  } as never;
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding(undefined, 'synthetic-idml', 'story-syn', ambiguousPlan, currentReport),
+    { status: 'ambiguous', candidateArticleIds: ['article-1', 'article-2'] },
+  );
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-syn', ambiguousPlan, currentReport), undefined);
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding('article-2', 'synthetic-idml', 'story-syn', ambiguousPlan, currentReport),
+    { status: 'bound', articleId: 'article-2', candidateArticleIds: ['article-1', 'article-2'] },
+  );
+  assert.equal(resolveSupportedWorkspaceArticleId('article-2', 'synthetic-idml', 'story-syn', ambiguousPlan, currentReport), 'article-2');
+
+  // Safe story with zero matching planned articles or missing plan produces unbound.
+  const emptyPlan = { articles: [] } as never;
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding(undefined, 'synthetic-idml', 'story-syn', emptyPlan, currentReport),
+    { status: 'unbound', candidateArticleIds: [] },
+  );
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding(undefined, 'synthetic-idml', 'story-syn', null, currentReport),
+    { status: 'unbound', candidateArticleIds: [] },
+  );
+
+  // Orphan, hidden-only, and master-spread-only stories always return unsafe-story with no candidates.
+  for (const storyContext of ['orphan', 'hidden-only', 'master-spread-only'] as const) {
+    const unsafeReport = {
+      ...currentReport,
+      stories: [{ ...currentReport.stories[0]!, isActive: false, storyContext, editSafety: 'unsupported-read-only' }],
+    } as IdmlInspectionReport;
+    assert.deepEqual(
+      resolveWorkspaceArticleBinding('article-1', 'synthetic-idml', 'story-syn', ambiguousPlan, unsafeReport),
+      { status: 'unsafe-story', candidateArticleIds: [] },
+      `${storyContext} story must never expose disambiguation candidates`,
+    );
+  }
+
+  // Missing story, mismatched file, or unknown story returns no-story.
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding('article-syn', 'synthetic-idml', undefined, linkedPlan, currentReport),
+    { status: 'no-story', candidateArticleIds: [] },
+  );
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding('article-syn', 'other-idml', 'story-syn', linkedPlan, currentReport),
+    { status: 'no-story', candidateArticleIds: [] },
+  );
+  assert.deepEqual(
+    resolveWorkspaceArticleBinding('article-syn', 'synthetic-idml', 'missing-story', linkedPlan, currentReport),
+    { status: 'no-story', candidateArticleIds: [] },
+  );
+});
+
+test('DesignerContextSummary surfaces unbound and ambiguous states without mislabeling unsafe stories', () => {
+  const unboundHtml = renderToStaticMarkup(React.createElement(DesignerContextSummary, {
+    fileName: 'synthetic.idml', spreadId: 'spread-syn', storyId: 'story-syn',
+    storyContext: 'document-active', storyEditSafety: 'safe-editable', bindingStatus: 'unbound', candidateArticleCount: 0,
+  }));
+  assert.match(unboundHtml, /Planlı makaleye bağlı değil/);
+
+  const ambiguousHtml = renderToStaticMarkup(React.createElement(DesignerContextSummary, {
+    fileName: 'synthetic.idml', spreadId: 'spread-syn', storyId: 'story-syn',
+    storyContext: 'document-active', storyEditSafety: 'safe-editable', bindingStatus: 'ambiguous', candidateArticleCount: 2,
+  }));
+  assert.match(ambiguousHtml, /Belirsiz \(2 aday makale\)/);
+
+  const unsafeHtml = renderToStaticMarkup(React.createElement(DesignerContextSummary, {
+    fileName: 'synthetic.idml', spreadId: 'spread-syn', storyId: 'orphan-story',
+    storyContext: 'orphan', storyEditSafety: 'unsupported-read-only', bindingStatus: 'ambiguous', candidateArticleCount: 2,
+  }));
+  assert.match(unsafeHtml, /Salt okunur; düzenleme hedefi değildir/);
+  assert.doesNotMatch(unsafeHtml, /aday makale/);
+});
+
+test('StoryFlowReviewPanel renders state-specific Turkish diagnostics and inline candidate picker', () => {
+  const unboundHtml = renderToStaticMarkup(React.createElement(StoryFlowReviewPanel, {
+    projectId: 'project-syn', storyId: 'story-syn', bindingStatus: 'unbound',
+  }));
+  assert.match(unboundHtml, /herhangi bir makaleyle eşleştirilmemiş/);
+  assert.doesNotMatch(unboundHtml, /Sayı Planlayıcı’dan bir makale ve Story seçerek/);
+
+  const unsafeHtml = renderToStaticMarkup(React.createElement(StoryFlowReviewPanel, {
+    projectId: 'project-syn', storyId: 'orphan-story', bindingStatus: 'unsafe-story',
+    candidateArticles: [{ articleId: 'article-1', title: 'Birinci' }],
+    onSelectCandidateArticle: () => {},
+  }));
+  assert.match(unsafeHtml, /etkin ve güvenli bir belge akışı hedefi değil/);
+  assert.doesNotMatch(unsafeHtml, /story-flow-candidate-article/);
+
+  const ambiguousHtml = renderToStaticMarkup(React.createElement(StoryFlowReviewPanel, {
+    projectId: 'project-syn', storyId: 'story-syn', bindingStatus: 'ambiguous',
+    candidateArticles: [
+      { articleId: 'article-1', title: 'Birinci Makale' },
+      { articleId: 'article-2', title: 'İkinci Makale' },
+    ],
+    onSelectCandidateArticle: () => {},
+  }));
+  assert.match(ambiguousHtml, /birden fazla makaleyle eşleşiyor/);
+  assert.match(ambiguousHtml, /for="story-flow-candidate-article"/);
+  assert.match(ambiguousHtml, /id="story-flow-candidate-article"/);
+  assert.match(ambiguousHtml, /Birinci Makale \(article-1\)/);
+  assert.match(ambiguousHtml, /İkinci Makale \(article-2\)/);
+
+  const noStoryHtml = renderToStaticMarkup(React.createElement(StoryFlowReviewPanel, {
+    projectId: 'project-syn', bindingStatus: 'no-story',
+  }));
+  assert.match(noStoryHtml, /etkin bir Story seçin/);
+});
+
+test('buildSemanticTestEditOperation binds sourceArticleId to resolved story article and omits it when unbound or unsafe', () => {
+  const currentReport = report('frame-syn');
+  const multiArticlePlan = {
+    articles: [
+      { articleId: 'article-first', targetIssueFileId: 'synthetic-idml', targetStoryId: 'other-story' },
+      { articleId: 'article-target', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-syn' },
+    ],
+  } as never;
+
+  const boundOp = buildSemanticTestEditOperation({
+    report: currentReport,
+    targetStoryId: 'story-syn',
+    selectedFrameId: 'frame-syn',
+    plan: multiArticlePlan,
+    bindingConfirmed: true,
+  });
+  assert.equal(boundOp.sourceArticleId, 'article-target');
+
+  const unboundOp = buildSemanticTestEditOperation({
+    report: currentReport,
+    targetStoryId: 'story-syn',
+    plan: { articles: [{ articleId: 'article-first', targetIssueFileId: 'synthetic-idml', targetStoryId: 'other-story' }] } as never,
+    bindingConfirmed: true,
+  });
+  assert.equal(unboundOp.sourceArticleId, undefined);
+  assert.equal('sourceArticleId' in unboundOp, false);
+
+  const orphanReport = {
+    ...currentReport,
+    stories: [{ ...currentReport.stories[0]!, isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only' }],
+  } as IdmlInspectionReport;
+  const unsafeOp = buildSemanticTestEditOperation({
+    report: orphanReport,
+    targetStoryId: 'story-syn',
+    explicitArticleId: 'article-target',
+    plan: multiArticlePlan,
+    bindingConfirmed: true,
+  });
+  assert.equal(unsafeOp.sourceArticleId, undefined);
+  assert.equal('sourceArticleId' in unsafeOp, false);
 });

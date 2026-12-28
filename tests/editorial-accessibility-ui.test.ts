@@ -7,6 +7,7 @@ import { EditorialComparisonView } from '../src/components/EditorialComparisonVi
 import { FileUploadButton } from '../src/components/FileUploadButton.tsx';
 import { QualityControlView } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { DEFAULT_GEOMETRY_LAYERS, StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
+import { StoryFlowReviewPanel } from '../src/components/StoryFlowReviewPanel.tsx';
 import App from '../src/App.tsx';
 import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';
 
@@ -101,4 +102,23 @@ test('QualityControlView renders honest neutral states on empty projects instead
   assert.doesNotMatch(emptyHtml, /%100 \(Sessiz silme yok\)/);
   assert.doesNotMatch(emptyHtml, /Tüm IDML paketleri hatasız doğrulandı/);
   assert.match(emptyHtml, /text-\[var\(--color-warning-text\)\]/);
+});
+
+test('StoryFlowReviewPanel exposes accessible status roles and labeled inline article picker on ambiguous bindings', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(StoryFlowReviewPanel, {
+      projectId: 'project-syn',
+      storyId: 'story-syn',
+      bindingStatus: 'ambiguous',
+      candidateArticles: [
+        { articleId: 'article-a', title: 'A Makalesi' },
+        { articleId: 'article-b', title: 'B Makalesi' },
+      ],
+      onSelectCandidateArticle: () => {},
+    }),
+  );
+  assert.match(html, /role="status"/);
+  assert.match(html, /<label[^>]*for="story-flow-candidate-article"[^>]*>İncelenecek aday makale<\/label>/);
+  assert.match(html, /<select[^>]*id="story-flow-candidate-article"/);
+  assert.match(html, /<button type="button" disabled=""[^>]*>Akışı yeniden denetle<\/button>/);
 });
