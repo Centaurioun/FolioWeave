@@ -5,6 +5,10 @@ interface ShutdownListener {
   close(callback: (error?: Error) => void): unknown;
 }
 
+export interface GracefulShutdownOptions {
+  readonly beforeLeaseRelease?: () => Promise<void>;
+}
+
 /** Stop request admission and keep the process alive until admitted writer work
  * has drained and the physical lease has been released. A stalled operation
  * intentionally keeps the lock and process alive rather than leaving a stale
@@ -13,7 +17,8 @@ export async function closeServerAndDrainWriter(
   listener: ShutdownListener,
   spa: { close: () => Promise<void> },
   lease: ProjectWriterLease,
-): Promise<{ spaError?: unknown }> {
+  options: GracefulShutdownOptions = {},
+): Promise<{ spaError?: unknown; cleanupError?: unknown }> {
   await new Promise<void>((resolve, reject) => {
     listener.close((error) => {
       if (!error) return resolve();
@@ -32,6 +37,15 @@ export async function closeServerAndDrainWriter(
     spaError = error;
   }
 
+  let cleanupError: unknown;
+  if (options.beforeLeaseRelease) {
+    try {
+      await options.beforeLeaseRelease();
+    } catch (error) {
+      cleanupError = error;
+    }
+  }
+
   // No timeout here: a timeout followed by process termination would strand
   // the exclusive lock while an admitted operation still owns its finalizer.
   try {
@@ -39,7 +53,10 @@ export async function closeServerAndDrainWriter(
   } catch (error) {
     throw new ServerShutdownPhaseError('writer-drain', error);
   }
-  return spaError === undefined ? {} : { spaError };
+  return {
+    ...(spaError !== undefined ? { spaError } : {}),
+    ...(cleanupError !== undefined ? { cleanupError } : {}),
+  };
 }
 
 export class ServerShutdownPhaseError extends Error {

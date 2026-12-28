@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
+import { createStandaloneAuxiliaryFsFallback, type FencedAuxiliaryFs } from './fenced-auxiliary-fs.ts';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const unsafe = (): never => { throw new Error('EXECUTION_INPUT_UNSAFE'); };
@@ -27,27 +28,23 @@ async function verifyFile(path: string, expected: string, size: number): Promise
 
 /** Materialize only server-resolved, digest-checked bytes. Never replace an existing input. */
 export async function materializeExecutionInput(
-  dataRoot: string, bytes: Buffer, sha256: string, extension: 'docx' | 'idml',
+  dataRoot: string,
+  bytes: Buffer,
+  sha256: string,
+  extension: 'docx' | 'idml',
+  options?: { readonly auxiliaryFs?: FencedAuxiliaryFs },
 ): Promise<string> {
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
       !['docx', 'idml'].includes(extension) || !Buffer.isBuffer(bytes) || hash(bytes) !== sha256) unsafe();
   await privateDirectory(dataRoot);
   const directory = join(dataRoot, 'execution-inputs-v1');
-  await mkdir(directory, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
-  await privateDirectory(directory);
   const target = join(directory, sha256 + '.' + extension);
-  const temporary = join(directory, '.input-' + randomUUID());
-  const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    try {
-      await file.writeFile(bytes);
-      await file.chmod(0o400);
-      await file.sync();
-    } finally { await file.close(); }
-    await link(temporary, target).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
-  } finally { await unlink(temporary); }
-  const dir = await open(directory, constants.O_RDONLY);
-  try { await dir.sync(); } finally { await dir.close(); }
+  const auxiliaryFs = options?.auxiliaryFs ?? createStandaloneAuxiliaryFsFallback();
+  await auxiliaryFs.publishImmutable(target, bytes, {
+    allowExisting: true,
+    requireCanonicalParent: true,
+    tempPrefix: '.input-',
+  });
   await verifyFile(target, sha256, bytes.length);
   return target;
 }

@@ -4,8 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { types as nodeTypes } from 'node:util';
-import { lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
-import { mkdir, lstat, readFile, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, lstat, readFile } from 'node:fs/promises';
 import express from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -81,6 +81,7 @@ import {
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
 import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { assertAuxiliaryFsFenceBinding, createFencedAuxiliaryFs, createOwnedTokenFileController, createReadOnlyAuxiliaryFs, type FencedAuxiliaryFs } from './src/server/fenced-auxiliary-fs.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { IdempotencyConflictError, NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { inspectIdmlBuffer } from './packages/idml-core/src/index.ts';
@@ -216,6 +217,7 @@ export interface AppServerOptions {
   claimJournal?: ApprovalClaimJournal;
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
+  auxiliaryFs?: FencedAuxiliaryFs;
   pairingSecret?: string;
   approvalHmacKey?: string;
   materializationWorkspace?: string;
@@ -383,9 +385,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
       : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
   }
-  if (!readOnly && !isProjectRepositoryBound(repository)) {
-    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
@@ -394,6 +393,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
+  const auxiliaryFs = writerFenceToken
+    ? (options.auxiliaryFs ? (assertAuxiliaryFsFenceBinding(options.auxiliaryFs, writerFenceToken), options.auxiliaryFs) : createFencedAuxiliaryFs(writerFenceToken))
+    : createReadOnlyAuxiliaryFs();
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
     ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
@@ -441,7 +443,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     now: options.now,
   });
   const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
-  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore);
+  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, { auxiliaryFs });
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
     jobs: jobStore,
@@ -455,6 +457,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+    auxiliaryFs,
   });
   if (!readOnly) {
     await nativeDiscovery.load();
@@ -722,7 +725,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (!isDiscoveryStatusReadRequest(req)) return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...operatorCapabilities });
     try { return res.json({ sessions: await nativeDiscovery.list(), ...operatorCapabilities }); }
-    catch { return res.status(503).json({ error: 'NATIVE_DISCOVERY_STATUS_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...operatorCapabilities }); }
+    catch (error) { if (isProjectWriterAuthorityError(error)) throw error; return res.status(503).json({ error: 'NATIVE_DISCOVERY_STATUS_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...operatorCapabilities }); }
   });
   app.options('/api/native-discovery/report', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -824,7 +827,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       return status ? res.json({ session: status, transportStatus: status.state === 'accepted-untrusted' ? 'observed' : 'not-observed',
         hostVersionEvidence: 'CLAIMED', nativeDocumentInspection: 'NOT PERFORMED', nativeProof: 'NOT AVAILABLE', ...discoveryDisabled })
         : res.status(404).json({ error: 'NATIVE_DISCOVERY_SESSION_NOT_FOUND', ...discoveryDisabled });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(503).json({ error: 'NATIVE_DISCOVERY_STATUS_UNAVAILABLE', reason: 'discovery-queue-or-store-unavailable', ...discoveryDisabled });
     }
   });
@@ -2331,8 +2335,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
           }
           const workspaceRoot = realpathSync(executionAuthorityRoot);
           const [docxPath, composedIdmlPath] = await Promise.all([
-            materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx'),
-            materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml'),
+            materializeExecutionInput(workspaceRoot, docx, native.nativeSourceDocxSha256, 'docx', { auxiliaryFs }),
+            materializeExecutionInput(workspaceRoot, composed, native.nativeComposedIdmlSha256, 'idml', { auxiliaryFs }),
           ]);
           const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
           const nativeAuthorityContract = {
@@ -3179,11 +3183,9 @@ async function startServer() {
   const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
+  const auxiliaryFs = createFencedAuxiliaryFs(getProjectWriterFenceToken(repository));
+  const tokenFile = createOwnedTokenFileController(auxiliaryFs, path.join(dataRoot, 'local-api-token'));
   let approvalKey: string | undefined;
-  const tokenFilePath = path.join(dataRoot, 'local-api-token');
-  const cleanupTokenFile = () => {
-    try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
-  };
   try {
     approvalKey = await loadNativeApprovalKey({ dataRoot });
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
@@ -3193,36 +3195,21 @@ async function startServer() {
     if (!Number.isInteger(port) || port < 1 || port > 65_535) {
       throw new Error(`Invalid PORT value: ${process.env.PORT}`);
     }
-    const app = await createAppServer({
-      dataRoot,
-      projectRepository: repository,
-      port,
-      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
-    });
-    const localApiToken = app.locals.localApiToken as string;
-    await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
+    const app = await createAppServer({ dataRoot, projectRepository: repository, port, auxiliaryFs, ...(approvalKey ? { approvalHmacKey: approvalKey } : {}) });
+    await tokenFile.write(app.locals.localApiToken as string);
 
     let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');
-      spa = await attachSpaFrontend(app, {
-        mode: 'vite',
-        createViteServer,
-      });
+      spa = await attachSpaFrontend(app, { mode: 'vite', createViteServer });
     } else {
-      spa = await attachSpaFrontend(app, {
-        mode: 'static',
-        distPath: path.resolve(process.cwd(), 'dist'),
-      });
+      spa = await attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
     }
 
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    const cleanup = () => {
-      cleanupTokenFile();
-      lease.releaseSync();
-    };
+    const cleanup = () => { tokenFile.cleanupSync(); lease.releaseSync(); };
     let shutdownStarted = false;
     let shutdownKeepAlive: NodeJS.Timeout | undefined;
     const shutdown = (signal: NodeJS.Signals) => {
@@ -3231,9 +3218,8 @@ async function startServer() {
       shutdownKeepAlive = setInterval(() => {
         console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
       }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+      void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: () => tokenFile.cleanup() }).then(({ spaError }) => {
         if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-        cleanupTokenFile();
         if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
         process.removeListener('SIGTERM', handleSignal);
         process.removeListener('SIGINT', handleInterrupt);
@@ -3247,10 +3233,9 @@ async function startServer() {
     const handleInterrupt = () => shutdown('SIGINT');
     process.on('SIGTERM', handleSignal);
     process.on('SIGINT', handleInterrupt);
-    listener.once('close', cleanupTokenFile);
     process.once('exit', cleanup);
   } catch (error) {
-    cleanupTokenFile();
+    await tokenFile.cleanup();
     lease.releaseSync();
     throw error;
   }
