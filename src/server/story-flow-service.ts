@@ -5,12 +5,11 @@ import {
   SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
   type IdmlInspectionReport,
-  type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../../packages/issue-planner/src/index.ts';
+import { projectWholeIssueScheduleFromPlan } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
 import { ProjectRepository } from './repository.ts';
 
@@ -193,7 +192,7 @@ export class StoryFlowReviewService {
     plan: VersionedIssuePlan,
     articles: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>['articles'],
     selectedIdmlReport: IdmlInspectionReport,
-  ): Promise<{ result?: ReturnType<typeof planWholeIssue>; reason: string }> {
+  ): Promise<{ result?: ReturnType<typeof projectWholeIssueScheduleFromPlan>; reason: string }> {
     if (plan.articles.length === 0 || plan.articles.length > 250) {
       return { reason: 'The current issue plan has no articles or exceeds the bounded schedule recomputation limit.' };
     }
@@ -234,82 +233,20 @@ export class StoryFlowReviewService {
       }
     }
 
-    const lockedArticles: LockedArticleConstraint[] = plan.articles.filter((item) => item.locked).map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
-    const baseInput = {
-      planId: plan.planId,
-      projectId: plan.projectId,
-      publicationId: plan.publicationId,
-      issueTitle: plan.issueTitle,
-      issueNumber: plan.issueNumber,
-      targetPageBudget: plan.targetPageBudget,
-      articles: planArticles as NonNullable<(typeof planArticles)[number]>[],
-      version: plan.version,
-      expectedVersion: plan.version,
-      existingPlanVersion: plan.version,
-      updatedAt: plan.updatedAt,
-      isSampleData: plan.isSampleData,
-      fallbackArchetypes: snapshot.archetypes,
-      knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
-      knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
-      inspectedIdmlByFileId: reports,
-      lockedArticles,
-      requireAllKnownArticles: false,
-    };
+    if (plan.sectionConstraints?.length && plan.sectionConstraints.some((constraint) =>
+      !plan.articles.some((item) => item.sectionId === constraint.sectionId)
+    )) {
+      return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
+    }
     try {
-      const hasPersistedConstraints = Boolean(plan.sectionConstraints?.length);
-      if (!hasPersistedConstraints) {
-        // Legacy plans retain the existing read-only reconstruction from saved labels
-        // and positions. These ephemeral mappings carry no locks or page budgets and
-        // are never written back as persisted editorial constraints.
-        const unsectioned = planWholeIssue(baseInput);
-        const labelsByRole = new Map<string, string>();
-        const orderByRole = new Map<string, number>();
-        for (const section of unsectioned.sections) {
-          const savedLabels = new Set(section.articleIds
-            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.sectionLabel)
-            .filter((label): label is string => Boolean(label)));
-          if (savedLabels.size !== 1) {
-            return { reason: `Section ${section.sectionId} has no single saved editorial label to recompute deterministically.` };
-          }
-          const label = [...savedLabels][0]!;
-          const priorLabel = labelsByRole.get(section.sectionRole);
-          if (priorLabel !== undefined && priorLabel !== label) {
-            return { reason: `The current legacy plan has multiple saved labels for section role ${section.sectionRole}; its schedule cannot be reconstructed deterministically.` };
-          }
-          labelsByRole.set(section.sectionRole, label);
-          const earliestPosition = Math.min(...section.articleIds
-            .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.position ?? Number.MAX_SAFE_INTEGER));
-          orderByRole.set(section.sectionRole, Math.max(0, earliestPosition - 1));
-        }
-        const legacyDisplayMappings = unsectioned.sections
-          .filter((section, index, values) => values.findIndex((candidate) => candidate.sectionRole === section.sectionRole) === index)
-          .map((section) => ({
-            sectionId: section.sectionId,
-            sectionLabel: labelsByRole.get(section.sectionRole)!,
-            sectionRole: section.sectionRole,
-            orderIndex: orderByRole.get(section.sectionRole)!,
-          }));
-        const result = planWholeIssue({ ...baseInput, sectionConstraints: legacyDisplayMappings });
-        return { result, reason: '' };
-      }
-
-      const sectionIdByArticleId = hasPersistedConstraints
-        ? new Map(plan.articles.map((item) => [item.articleId, item.sectionId]).filter((entry): entry is [string, string] => Boolean(entry[1])))
-        : undefined;
-      if (hasPersistedConstraints && plan.sectionConstraints!.some((constraint) =>
-        !plan.articles.some((item) => item.sectionId === constraint.sectionId)
-      )) {
-        return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
-      }
-      const result = planWholeIssue({
-        ...baseInput,
-        ...(hasPersistedConstraints ? { sectionConstraints: plan.sectionConstraints!, sectionIdByArticleId } : {}),
+      const result = projectWholeIssueScheduleFromPlan({
+        plan,
+        articles: planArticles as NonNullable<(typeof planArticles)[number]>[],
+        fallbackArchetypes: snapshot.archetypes,
+        knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
+        knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
+        inspectedIdmlByFileId: reports,
+        requireAllKnownArticles: false,
       });
       return { result, reason: '' };
     } catch {

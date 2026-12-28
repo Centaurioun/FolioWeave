@@ -32,6 +32,7 @@ import type {
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { StoryFlowContinuationBanner, type StoryFlowContinuationHandoffContext } from './StoryFlowContinuationBanner.tsx';
 
 type PendingReviewedTransition =
   | {
@@ -73,6 +74,8 @@ interface IssuePlannerViewProps {
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
+  continuationHandoff?: StoryFlowContinuationHandoffContext | null;
+  onDismissContinuationHandoff?: () => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
@@ -85,6 +88,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
+  continuationHandoff,
+  onDismissContinuationHandoff,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -742,6 +747,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       </div>
 
       {/* Feedback Banner */}
+      {continuationHandoff && continuationHandoff.planId === plan.planId && onDismissContinuationHandoff && (
+        <StoryFlowContinuationBanner context={continuationHandoff} onDismiss={onDismissContinuationHandoff} />
+      )}
       {saveMessage && (
         <div role="status" className="p-3.5 bg-white border border-[#16A34A] rounded-md text-xs text-[#137A3B] flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -1055,17 +1063,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
             <span>expectedVersion: {plan.version}</span>
           </div>
           <pre className="text-xs font-mono tabular-nums leading-relaxed">
-            {JSON.stringify(
-              {
-                ...plan,
-                issueTitle,
-                issueNumber,
-                targetPageBudget,
-                articles: items,
-              },
-              null,
-              2
-            )}
+            {JSON.stringify({ ...plan, issueTitle, issueNumber, targetPageBudget, articles: items }, null, 2)}
           </pre>
         </div>
       )}
@@ -1106,7 +1104,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                     : idmlReportList[0];
 
                   return (
-                    <tr key={item.articleId} className="hover:bg-[#FBF9F5]">
+                    <tr key={item.articleId} className={continuationHandoff?.planId === plan.planId && continuationHandoff.articleId === item.articleId ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7]' : 'hover:bg-[#FBF9F5]'}>
                       <td className="py-3 px-3 font-mono tabular-nums font-semibold text-[#1C1917] align-top whitespace-nowrap">
                         #{item.position}
                         {item.locked && <span className="ml-1.5 text-[#9A3412]">[Kilitli]</span>}

@@ -24,6 +24,7 @@ import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import type { StoryFlowContinuationHandoffContext } from './StoryFlowContinuationBanner.tsx';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
 
 type StructuralSpread = IdmlInspectionReport['spreads'][number];
@@ -289,6 +290,7 @@ interface LayoutWorkspaceViewProps {
   onComposeIssue?: (request: IssueCompositionRequest) => Promise<{ composition: IssueCompositionRecord; idmlDownloadUrl: string; qcDownloadUrl: string }>;
   workspaceSelection?: DesignerWorkspaceSelection | null;
   onWorkspaceSelectionChange?: (selection: DesignerWorkspaceSelection | null) => void;
+  onOpenIssuePlannerFromContinuation?: (context: StoryFlowContinuationHandoffContext) => void;
 }
 
 export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
@@ -309,6 +311,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   onComposeIssue,
   workspaceSelection,
   onWorkspaceSelectionChange,
+  onOpenIssuePlannerFromContinuation,
 }) => {
   const idmlFiles = useMemo(() => files.filter((f) => f.kind === 'idml'), [files]);
   const nonSampleIdmlSources = useMemo(() => idmlFiles.filter((file) => !file.isSampleData), [idmlFiles]);
@@ -855,6 +858,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}
+                  onHandoffToIssuePlanner={onOpenIssuePlannerFromContinuation}
                 />
               )}
 
