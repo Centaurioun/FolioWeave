@@ -5,7 +5,13 @@ import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, re
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
+import {
+  RestorePostPublishSyncError,
+  RestorePostPublishVerificationError,
+  acquireLocalDataLease,
+  createApplicationBackup as createApplicationBackupWithoutProjectLease,
+  restoreApplicationBackup,
+} from '../src/server/local-backup.ts';
 import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
@@ -1500,4 +1506,300 @@ test('application restore succeeds when all workspace files are blobless unsuppo
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
   await releaseLeasedTestProjectRepository(reopened);
+});
+
+test('restoreApplicationBackup returns restoreSeal receipt and delta-rehashes normalized files during restore', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-seal-receipt-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+
+  // Inject a materializations field into the bundle's artifact-manifest-v1.json (and update manifest)
+  // so verifyAndNormalizeApplicationPayload modifies it during restore and triggers delta-rehash.
+  const artifactManifestRel = 'artifacts-v1/artifact-manifest-v1.json';
+  const artifactManifestPath = path.join(bundle, 'payload', ...artifactManifestRel.split('/'));
+  const rawArtifacts = JSON.parse(await readFile(artifactManifestPath, 'utf8')) as {
+    schemaVersion: number;
+    artifacts: Array<Record<string, unknown>>;
+  };
+  rawArtifacts.artifacts[0]!.materializations = [];
+  const updatedArtifactBytes = Buffer.from(JSON.stringify(rawArtifacts));
+  await writeFile(artifactManifestPath, updatedArtifactBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(bundle, artifactManifestRel, updatedArtifactBytes);
+
+  const restored = path.join(root, 'restored');
+  const deltaPaths: string[] = [];
+  let sealingStarted = false;
+  let callbackDuringSealing = false;
+  const result = await restoreApplicationBackup(bundle, restored, {
+    onFileHashed: (event) => {
+      if (event.phase === 'delta-rehash') deltaPaths.push(event.path);
+      if (sealingStarted) callbackDuringSealing = true;
+    },
+    fault: (point) => {
+      if (point === 'before-pre-publish-seal') sealingStarted = true;
+    },
+  });
+
+  assert.equal(callbackDuringSealing, false);
+  assert.deepEqual(deltaPaths, [artifactManifestRel]);
+  assert.deepEqual(result.restoreSeal, {
+    sealedFileCount: result.fileCount + 1,
+    postRenameVerified: true,
+    restoreStateSealed: true,
+  });
+});
+
+test('restoreApplicationBackup fails closed on pre-publication mutation, inode swap, symlink/hardlink replacement, restore-state tampering, and pre-rename target collision', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-preseal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report } = await applicationBackupWithReport(root);
+  const blobRelPath = `artifacts-v1/objects/report/${report.artifactId}.blob`;
+
+  const findStagedDir = async (parentDir: string, targetName: string): Promise<string> => {
+    const stagedName = (await readdir(parentDir)).find((name) => name.startsWith(`.${targetName}.restore-`));
+    assert.ok(stagedName, 'expected staged application restore directory');
+    return path.join(parentDir, stagedName);
+  };
+
+  // 1. Same-size content mutation on a payload blob
+  {
+    const parentDir = path.join(root, 'case-content');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let mutated = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const staged = await findStagedDir(parentDir, 'restored');
+            const blobPath = path.join(staged, ...blobRelPath.split('/'));
+            const original = readFileSync(blobPath);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(blobPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /Application restore pre-publication seal failed/i,
+    );
+    assert.equal(mutated, true);
+    await assertRestoreFailureLeavesNoResidue(parentDir, target);
+  }
+
+  // 2. Atomic inode replacement with identical bytes
+  {
+    const parentDir = path.join(root, 'case-inode');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let replaced = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const staged = await findStagedDir(parentDir, 'restored');
+            const blobPath = path.join(staged, ...blobRelPath.split('/'));
+            const replacement = path.join(root, 'app-restore-inode.tmp');
+            writeFileSync(replacement, readFileSync(blobPath), { mode: 0o600 });
+            renameSync(replacement, blobPath);
+            replaced = true;
+          }
+        },
+      }),
+      /Application restore pre-publication seal failed/i,
+    );
+    assert.equal(replaced, true);
+    await assertRestoreFailureLeavesNoResidue(parentDir, target);
+  }
+
+  // 3. Symlink replacement
+  {
+    const parentDir = path.join(root, 'case-symlink');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    const outside = path.join(root, 'app-restore-outside.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const staged = await findStagedDir(parentDir, 'restored');
+            const blobPath = path.join(staged, ...blobRelPath.split('/'));
+            writeFileSync(outside, readFileSync(blobPath), { mode: 0o600 });
+            unlinkSync(blobPath);
+            symlinkSync(outside, blobPath);
+            replaced = true;
+          }
+        },
+      }),
+      /Application restore pre-publication seal failed/i,
+    );
+    assert.equal(replaced, true);
+    await assertRestoreFailureLeavesNoResidue(parentDir, target);
+  }
+
+  // 4. Hardlink replacement (nlink === 2)
+  {
+    const parentDir = path.join(root, 'case-hardlink');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    const outside = path.join(root, 'app-restore-hardlink.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const staged = await findStagedDir(parentDir, 'restored');
+            const blobPath = path.join(staged, ...blobRelPath.split('/'));
+            writeFileSync(outside, readFileSync(blobPath), { mode: 0o600 });
+            unlinkSync(blobPath);
+            linkSync(outside, blobPath);
+            replaced = true;
+          }
+        },
+      }),
+      /Application restore pre-publication seal failed/i,
+    );
+    assert.equal(replaced, true);
+    await assertRestoreFailureLeavesNoResidue(parentDir, target);
+  }
+
+  // 5. application-restore-state-v1.json tampering before pre-publication seal
+  {
+    const parentDir = path.join(root, 'case-restore-state');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let tampered = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-pre-publish-seal') {
+            const staged = await findStagedDir(parentDir, 'restored');
+            const markerPath = path.join(staged, 'application-restore-state-v1.json');
+            const original = readFileSync(markerPath, 'utf8');
+            const modified = original.replace('"authorizationResetRequired":true', '"authorizationResetRequired":false');
+            writeFileSync(markerPath, modified, { mode: 0o600 });
+            tampered = true;
+          }
+        },
+      }),
+      /Application restore pre-publication seal failed: application-restore-state-v1\.json/i,
+    );
+    assert.equal(tampered, true);
+    await assertRestoreFailureLeavesNoResidue(parentDir, target);
+  }
+
+  // 6. Pre-rename target collision (empty directory created immediately before rename)
+  {
+    const parentDir = path.join(root, 'case-collision');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let collidedIno = -1;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-publish-rename') {
+            await mkdir(target, { mode: 0o700 });
+            collidedIno = (await lstat(target)).ino;
+          }
+        },
+      }),
+      /already exists|changed/i,
+    );
+    assert.ok(collidedIno > 0);
+    assert.equal((await lstat(target)).ino, collidedIno);
+    assert.deepEqual(await readdir(target), []);
+    assert.deepEqual(await readdir(parentDir), ['restored']);
+  }
+});
+
+test('restoreApplicationBackup throws RestorePostPublishVerificationError without deleting target on post-rename blob, restore-state, or root mismatch', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-postrename-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report } = await applicationBackupWithReport(root);
+  const blobRelPath = `artifacts-v1/objects/report/${report.artifactId}.blob`;
+
+  // 1. Post-rename payload blob mutation
+  {
+    const parentDir = path.join(root, 'post-blob');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let caught: unknown;
+    try {
+      await restoreApplicationBackup(bundle, target, {
+        fault: (point) => {
+          if (point === 'after-publish-parent-sync-before-reseal') {
+            const publishedBlob = path.join(target, ...blobRelPath.split('/'));
+            const original = readFileSync(publishedBlob);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(publishedBlob, tampered, { mode: 0o600 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishVerificationError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishVerificationError);
+    assert.equal(caught.published, true);
+    assert.equal(caught.target, path.join(await realpath(parentDir), 'restored'));
+    assert.match(caught.message, /Application restore post-rename re-seal failed/i);
+    assert.equal((await lstat(target)).isDirectory(), true);
+    await assert.rejects(lstat(path.join(parentDir, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+  }
+
+  // 2. Post-rename application-restore-state-v1.json mutation
+  {
+    const parentDir = path.join(root, 'post-restore-state');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let caught: unknown;
+    try {
+      await restoreApplicationBackup(bundle, target, {
+        fault: (point) => {
+          if (point === 'after-publish-parent-sync-before-reseal') {
+            const markerPath = path.join(target, 'application-restore-state-v1.json');
+            const original = readFileSync(markerPath, 'utf8');
+            writeFileSync(markerPath, original.replace('"authorizationResetRequired":true', '"authorizationResetRequired":false'), { mode: 0o600 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishVerificationError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishVerificationError);
+    assert.equal(caught.published, true);
+    assert.match(caught.message, /Application restore post-rename re-seal failed: application-restore-state-v1\.json/i);
+    assert.equal((await lstat(target)).isDirectory(), true);
+    await assert.rejects(lstat(path.join(parentDir, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+  }
+
+  // 3. Post-rename root directory inode swap
+  {
+    const parentDir = path.join(root, 'post-root-swap');
+    await mkdir(parentDir, { mode: 0o700 });
+    const target = path.join(parentDir, 'restored');
+    let caught: unknown;
+    try {
+      await restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'after-publish-parent-sync-before-reseal') {
+            const parked = path.join(parentDir, 'parked-original');
+            renameSync(target, parked);
+            await mkdir(target, { mode: 0o700 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishVerificationError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishVerificationError);
+    assert.equal(caught.published, true);
+    assert.match(caught.message, /root identity or permissions changed/i);
+    assert.equal((await lstat(target)).isDirectory(), true);
+    await assert.rejects(lstat(path.join(parentDir, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+  }
 });
