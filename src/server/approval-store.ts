@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import {
+  inspectPidLockFile,
+  publishPidLockFile,
+  releaseWriterLock,
+  unlinkLockIfSameInode,
+  WriterLockUnsafeError,
+} from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export interface ApprovalScope {
@@ -396,8 +402,7 @@ export class LocalApprovalStore {
       this.loaded = true;
       return await action();
     } finally {
-      await lockHandle.close().catch(() => undefined);
-      await rm(this.lockPath, { force: true }).catch(() => undefined);
+      await releaseWriterLock(this.lockPath, lockHandle);
     }
   }
 
@@ -406,33 +411,21 @@ export class LocalApprovalStore {
     const deadline = Date.now() + this.lockTimeoutMs;
     while (true) {
       try {
-        const handle = await open(
-          this.lockPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-          0o600
-        );
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-          await handle.close().catch(() => undefined);
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        await handle.writeFile(`${process.pid}\n`);
-        await handle.sync();
-        return handle;
+        return await publishPidLockFile(this.lockPath);
       } catch (error) {
+        if (error instanceof WriterLockUnsafeError) throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== 'EEXIST') {
           if (error instanceof Error && error.message.startsWith('APPROVAL_WRITER_LOCK_')) throw error;
           throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
         }
-        const lockInfo = await lstat(this.lockPath).catch(() => null);
-        if (!lockInfo) continue;
-        if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        const rawPid = await readFile(this.lockPath, 'utf8').catch(() => '');
-        const ownerPid = Number(rawPid.trim());
-        if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
+        const inspected = await inspectPidLockFile(this.lockPath);
+        if (inspected.status === 'missing') continue;
+        if (inspected.status === 'unsafe') throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+        if (inspected.status === 'unreadable') throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
+        const trimmed = inspected.rawText.trim();
+        const ownerPid = Number(trimmed);
+        if (trimmed.length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
           throw new Error('APPROVAL_WRITER_LOCK_INVALID');
         }
         if (ownerPid > 0 && ownerPid !== process.pid) {
@@ -447,7 +440,7 @@ export class LocalApprovalStore {
             }
           }
           if (!alive) {
-            await rm(this.lockPath, { force: true }).catch(() => undefined);
+            await unlinkLockIfSameInode(this.lockPath, inspected).catch(() => false);
             continue;
           }
         }
