@@ -37,8 +37,40 @@ function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
 
 const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+const MAX_ARTIFACT_DIAGNOSTIC_IDS = 20;
 
 type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+function formatBoundedDiagnosticList(label: string, rawItems: readonly string[]): string | null {
+  if (rawItems.length === 0) return null;
+  const uniqueSorted = [...new Set(rawItems)].sort();
+  if (uniqueSorted.length <= MAX_ARTIFACT_DIAGNOSTIC_IDS) {
+    return `${label}=[${uniqueSorted.join(', ')}]`;
+  }
+  const shown = uniqueSorted.slice(0, MAX_ARTIFACT_DIAGNOSTIC_IDS).join(', ');
+  const remaining = uniqueSorted.length - MAX_ARTIFACT_DIAGNOSTIC_IDS;
+  return `${label}=[${shown}, +${remaining} more]`;
+}
+
+function formatArtifactIntegrityError(findings: {
+  orphanIds: readonly string[];
+  missingIds: readonly string[];
+  corruptIds: readonly string[];
+  unexpectedEntries: readonly string[];
+}): string {
+  const parts = [
+    formatBoundedDiagnosticList('orphan', findings.orphanIds),
+    formatBoundedDiagnosticList('missing', findings.missingIds),
+    formatBoundedDiagnosticList('corrupt', findings.corruptIds),
+    formatBoundedDiagnosticList('unexpected', findings.unexpectedEntries),
+  ].filter((part): part is string => part !== null);
+
+  const summary = parts.length > 0 ? ` (${parts.join('; ')})` : '';
+  const hint = findings.orphanIds.length > 0
+    ? '; quarantine orphan blobs offline with tools/local-artifact-remediate.ts quarantine-orphans <data-root> <new-quarantine-dir>'
+    : '';
+  return `Artifact backup failed integrity or orphan checks${summary}${hint}`;
+}
 
 export interface VerifiedFileDigest {
   sizeBytes: number;
@@ -645,23 +677,41 @@ export async function verifyAndNormalizeApplicationPayload(
   }
 
   const objectsRoot = await ensurePrivateDirectory(join(artifactRoot, 'objects'), 'artifact objects directory');
+  const orphanArtifactIds: string[] = [];
+  const unexpectedArtifactEntries: string[] = [];
+  const missingArtifactIds: string[] = [];
+  const corruptArtifactIds: string[] = [];
+  const missingArtifactIdSet = new Set<string>();
+
   for (const kind of ARTIFACT_KINDS) {
     const kindDir = await ensurePrivateDirectory(join(objectsRoot, kind), `artifact ${kind} directory`);
     const names = await readdir(kindDir);
     const expected = artifactsByKind.get(kind)!;
-    if (names.length !== expected.size) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
-    }
+    const presentIds = new Set<string>();
     for (const name of names) {
       const match = ARTIFACT_BLOB_NAME.exec(name);
-      if (!match || !expected.has(match[1]!)) {
-        throw new Error('Artifact backup failed integrity or orphan checks');
+      if (!match) {
+        unexpectedArtifactEntries.push(`objects/${kind}/${name}`);
+        continue;
+      }
+      const artifactId = match[1]!;
+      if (!expected.has(artifactId)) {
+        orphanArtifactIds.push(artifactId);
+        continue;
+      }
+      presentIds.add(artifactId);
+    }
+    for (const expectedId of expected.keys()) {
+      if (!presentIds.has(expectedId)) {
+        missingArtifactIds.push(expectedId);
+        missingArtifactIdSet.add(expectedId);
       }
     }
   }
 
   const sourceArtifacts = artifactsByKind.get('source')!;
   for (const artifact of artifactsById.values()) {
+    if (missingArtifactIdSet.has(artifact.artifactId)) continue;
     const relPath = `artifacts-v1/objects/${artifact.kind}/${artifact.artifactId}.blob`;
     const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
     let valid: boolean;
@@ -672,13 +722,35 @@ export async function verifyAndNormalizeApplicationPayload(
         label: relPath,
         onFileHashed: options.onFileHashed,
       });
-    } catch {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        missingArtifactIds.push(artifact.artifactId);
+        missingArtifactIdSet.add(artifact.artifactId);
+      } else {
+        corruptArtifactIds.push(artifact.artifactId);
+      }
+      continue;
     }
     if (!valid) {
-      throw new Error('Artifact backup failed integrity or orphan checks');
+      corruptArtifactIds.push(artifact.artifactId);
     }
+  }
 
+  if (
+    orphanArtifactIds.length > 0 ||
+    missingArtifactIds.length > 0 ||
+    corruptArtifactIds.length > 0 ||
+    unexpectedArtifactEntries.length > 0
+  ) {
+    throw new Error(formatArtifactIntegrityError({
+      orphanIds: orphanArtifactIds,
+      missingIds: missingArtifactIds,
+      corruptIds: corruptArtifactIds,
+      unexpectedEntries: unexpectedArtifactEntries,
+    }));
+  }
+
+  for (const artifact of artifactsById.values()) {
     if (!projectIds.has(artifact.projectId)) {
       throw new Error(`Artifact backup has a project reference outside the workspace: ${artifact.artifactId}`);
     }

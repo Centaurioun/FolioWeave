@@ -25,6 +25,22 @@ The observation compares root, manifest, managed-directory and object identities
 
 This observation command does not change the existing lease requirements for backup, restore, or other write-capable recovery operations. It is not an executable cleanup plan and does not authorize quarantine, replacement, or deletion. OS-managed access-time updates are outside the application's no-write guarantee.
 
+## Offline artifact remediation
+
+When an interrupted artifact write leaves unmanifested `.blob` files behind, `create-application` fails closed with `Artifact backup failed integrity or orphan checks` and prints a bounded sorted list of offending orphan, missing, and corrupt artifact IDs. Use the offline remediation CLI while the server is stopped to quarantine confirmed orphan blobs or reclaim eligible terminal derivative artifacts:
+
+```sh
+./node_modules/.bin/tsx tools/local-artifact-remediate.ts quarantine-orphans "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-quarantine-20261026"
+./node_modules/.bin/tsx tools/local-artifact-remediate.ts cleanup-derivatives "$FOLIOWEAVE_DATA_DIR"
+```
+
+After running `npm run build:server`, the bundled entrypoint is also available as `npm run artifact:remediate -- <subcommand> ...` (`node dist-server/local-artifact-remediate.js`).
+
+- **Lease requirement**: Both subcommands acquire the same exclusive process-level data-root lease (`acquireLocalDataLease`) used by the server and backup CLI. They refuse to run while the server holds the lease or if a stale lock is present, and never break or reclaim stale locks automatically.
+- **Independent verification (`quarantine-orphans`)**: Under the lease, `quarantine-orphans` independently re-reads `artifacts-v1/artifact-manifest-v1.json` and scans `objects/source`, `objects/derivative`, and `objects/report`. It never accepts prior JSON output from `tools/local-artifact-observation.ts` as authorization.
+- **Fail-closed safety & quarantine manifest**: Existing quarantine destinations, destinations overlapping `dataRoot`, symlinks, hard links (`nlink !== 1`), non-private permissions (`(mode & 0o077) !== 0`), and non-matching filenames are refused before any directory is created or any file is moved. Confirmed unmanifested `art_<uuid>.blob` files are never deleted in place; they are moved (atomic `rename` on the same volume, or verified copy-fsync-recheck-unlink on cross-volume `EXDEV`) into a new `0700` quarantine directory alongside a `0600` `quarantine-manifest-v1.json` recording each artifact's ID, kind, relative path, size, SHA-256 digest, and quarantine timestamp. Manifested artifacts remain untouched.
+- **Fail-closed derivative cleanup (`cleanup-derivatives`)**: Under the lease, `cleanup-derivatives` verifies `artifacts-v1` and `native-jobs-v1` (refusing if `jobs.writer-lock` is present), loads `NativeJobStore`, and runs `LocalArtifactStore.cleanupEligibleDerivatives()` with a read-only job state lookup. Only `cleanupEligible` derivatives whose authoritative job state is terminal (`succeeded` or `failed`) are removed; nonterminal (`queued`, `running`, `unknown-outcome`, `reconciliation-required`) or unknown job states are always retained.
+
 ## Durable-store policy
 
 | Store | Backup behavior | Reason / restore handling |
