@@ -1,9 +1,9 @@
 import { readDeliveryArchive, restoreDelivery, type PackageEntry } from './production/restore-delivery.ts';
 import { rm } from 'node:fs/promises';
 import JSZip from 'jszip';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { constants } from 'node:fs';
-import { open, realpath, writeFile } from 'node:fs/promises';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readBounded, sha256Hex, verifyArtifactDigestAndSize } from './production/delivery-files.ts';
+import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { NativePublishingEngineReceipt } from '../../packages/native-bridge/src/native-publishing-engine.ts';
@@ -58,11 +58,7 @@ const delivery = z.object({
 type DeliveryReceipt = z.infer<typeof delivery>;
 type Qualification = NonNullable<NativePublishingEngineReceipt['composedIdmlQualification']>;
 type QualifiedWithIssue = Qualification & { issueContinuity: NonNullable<Qualification['issueContinuity']> };
-type FileStat = Awaited<ReturnType<Awaited<ReturnType<typeof open>>['stat']>>;
 
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
 
 function computeReceiptMac(params: { key: string; body: string }): Buffer {
   return createHmac('sha256', params.key)
@@ -130,52 +126,6 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     JSON.stringify({ body, mac: computeReceiptMac({ key, body }).toString('hex') }),
     { flag: 'wx', mode: 0o600 },
   );
-}
-
-function isSafeNativeArtifactStat(params: { stat: FileStat; limit: number }): boolean {
-  const { stat, limit } = params;
-  if (!stat.isFile() || stat.nlink !== 1) return false;
-  return stat.uid === process.getuid?.() && stat.size <= limit;
-}
-
-async function readExactHandleBytes(params: {
-  handle: Awaited<ReturnType<typeof open>>;
-  size: number;
-}): Promise<Buffer> {
-  const data = Buffer.alloc(params.size);
-  let offset = 0;
-  while (offset < data.length) {
-    const { bytesRead } = await params.handle.read(data, offset, data.length - offset, offset);
-    if (!bytesRead) throw new Error('SHORT_NATIVE_READ');
-    offset += bytesRead;
-  }
-  return data;
-}
-
-async function readBounded(spec: { path: string; limit: number; captureTime?: (ms:number) => void }): Promise<Buffer> {
-  const handle = await open(spec.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await handle.stat();
-    if (!isSafeNativeArtifactStat({ stat, limit: spec.limit })) {
-      throw new Error('INVALID_NATIVE_ARTIFACT');
-    }
-    const data = await readExactHandleBytes({ handle, size: stat.size });
-    const after = await handle.stat();
-    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new Error('NATIVE_SIZE_CHANGED');
-    spec.captureTime?.(Math.round(stat.mtimeMs));
-    return data;
-  } finally {
-    await handle.close();
-  }
-}
-
-function verifyArtifactDigestAndSize(spec: { bytes: Buffer; sha256: string; size?: number }): void {
-  if (spec.size !== undefined && spec.bytes.length !== spec.size) {
-    throw new Error('NATIVE_ARTIFACT_CHANGED');
-  }
-  if (sha256Hex(spec.bytes) !== spec.sha256) {
-    throw new Error('NATIVE_ARTIFACT_CHANGED');
-  }
 }
 
 async function readVerifiedDeliveryReceipt(scope: {

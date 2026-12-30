@@ -49,3 +49,8 @@ Yer imi ve nesne açıklamalarını yalnız sıfır kaynak karakteri ve bağıms
 ### P27 ve P36 — Word klasörü
 
 MCP review_inbox_manuscripts veya CLI inbox manuscripts ile preview_inbox snapshot değerini ve nextOffset kullan. Her sayfada 8 kaynak döner. Ayrıntılar inspect_inbox_manuscript içinde. İlk engel sonraki engelleri dışlamaz.
+
+
+### P28 — geçmiş teslimin kurtarılması
+
+Yerel issue restore-reference - komutu ve girdileri docs/workflows/controlled-issue-production.md içinde. Yalnız güvenilir bağımsız klasör ve arşiv özetiyle çalışır. Yeni paketler için issue restore - geçerli.

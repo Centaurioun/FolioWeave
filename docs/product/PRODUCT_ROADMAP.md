@@ -74,3 +74,8 @@ Sırada şablon önizlemesi durdurulan 19 kaynak için engel nedenlerinin incele
 ### P27 ve P36 — Word klasörü
 
 Şablon önizlemesinde engel nedenlerini sınıflandır. Karmaşık yazı biçimleri veya semantik yer imlerini sessizce kaldırma.
+
+
+### P28 — geçmiş teslimin kurtarılması
+
+Yeni dizinde Adobe açılışı ve bağlantı kökü kanıtı hâlâ gerekli. Eski teslim için yeni yayın onayı üretme.

@@ -327,3 +327,51 @@ test('Word page preserves duplicates and malformed neighbours and rejects a stal
   await writeFile(join(root,'new.docx'),bytes);
   await assert.rejects(page(8),/INBOX_CHANGED/);
 });
+
+test('reference recovery binds two independent hashes and refuses unsafe or changed siblings',async t=>{
+  const {restoreReferenceCopy}=await import('../src/server/production/restore-reference.ts');
+  const {default:JSZip}=await import('jszip');
+  const root=await temp();
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const referenceRoot=join(root,'baseline');
+  const links=join(referenceRoot,'Links');
+  await mkdir(links,{recursive:true,mode:0o700});
+  const zip=new JSZip();
+  const expected=[];
+  for (const name of ['test.indd','proof.pdf','Links/art.psd','Links/vector.ai','Links/page.pdf']) {
+    const content='synthetic inventory only '+name;
+    await writeFile(join(referenceRoot,name),content);
+    zip.file(name,content,{createFolders:false});
+    expected.push({name,sizeBytes:content.length,sha256:digest(content)});
+  }
+  const manifest=JSON.stringify({printReady:false,fontsIncluded:false,expected});
+  const manifestFile=join(referenceRoot,'manifest.json');
+  await writeFile(manifestFile,manifest);
+  zip.file('manifest.json',manifest);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const path=join(root,'package.zip');
+  await writeFile(path,bytes);
+  const request={path,sha256:createHash('sha256').update(bytes).digest('hex'),referenceRoot,manifestSha256:digest(manifest)};
+  const result=await restoreReferenceCopy(request);
+  t.after(()=>rm(result.root,{recursive:true,force:true}));
+  assert.equal(result.verifiedEntries,6);
+  assert.equal(result.datedLinks,3);
+  assert.equal(result.nativeVerified,false);
+  assert.equal(result.relocationVerified,false);
+  assert.equal(result.printReady,false);
+  await assert.rejects(restoreReferenceCopy({...request,manifestSha256:digest('wrong')}),/MANIFEST_CHANGED/);
+  await assert.rejects(restoreReferenceCopy({...request,sha256:digest('wrong')}),/BYTES_CHANGED/);
+  await writeFile(path,bytes.subarray(0,-1));
+  await assert.rejects(restoreReferenceCopy(request),/BYTES_CHANGED/);
+  await writeFile(path,bytes);
+  await rename(links,join(root,'moved'));
+  await symlink(join(root,'moved'),links);
+  await assert.rejects(restoreReferenceCopy(request),/INVALID_REFERENCE_ROOT/);
+  await rm(links);
+  await rename(join(root,'moved'),links);
+  await writeFile(join(links,'art.psd'),'changed');
+  await assert.rejects(restoreReferenceCopy(request),/NATIVE_ARTIFACT_CHANGED/);
+  const invalid=manifest.replace('Links/art.psd','Links/../art.psd');
+  await writeFile(manifestFile,invalid);
+  await assert.rejects(restoreReferenceCopy({...request,manifestSha256:digest(invalid)}));
+});

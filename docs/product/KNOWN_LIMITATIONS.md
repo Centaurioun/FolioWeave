@@ -44,3 +44,8 @@ Sentetik tarayıcı onayı gerçek talep için yetki vermez. Yerel sunucunun ark
 ### P27 ve P36 — Word klasörü
 
 Özet tekrarı yayın kararı değildir. Aynı baytları içeren kaynaklar ayrı referanslarla listelenir. Bütün önizlemeler onaysızdır.
+
+
+### P28 — geçmiş teslimin kurtarılması
+
+Eski teslim için özgün tarihler ayrı güvenilir klasörden okunur. Kaynak olmadan Adobe açılışı ve başka bilgisayara taşıma kanıtlanmadı. Yeni paketlerin bağlantı kapsamı ayrıca sınırlıdır.

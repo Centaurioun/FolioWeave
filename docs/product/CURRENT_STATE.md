@@ -60,3 +60,8 @@ Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı test
 ### P27 ve P36 — Word klasörü
 
 144 kayıt, 138 farklı SHA-256. MCP 18 sayfada 144 referansı korudu. Tekil özetler üzerinden 65 önizleme, 54 yapısal inceleme, 18 ek engel ve bir boş kaynak bulundu.
+
+
+### P28 — geçmiş teslimin kurtarılması
+
+Gerçek arşiv ve başvuru dosyalarının doğrulanmış kopyalarından iki farklı köke çıkarma başarılı. Her kökte 87 ayrı dosya ve 84 bağlantı zamanı bağımsız ölçüldü. 1809 test ve lint geçti.

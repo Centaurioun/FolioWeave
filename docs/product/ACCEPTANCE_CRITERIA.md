@@ -68,3 +68,8 @@ V01 kapsamında kaynakta yazılmış açıklama benzeri metin korunuyor. Çeliş
 ### P27 ve P36 — Word klasörü
 
 V01 ve V13 için 144 kayıt üzerinden 68 önizleme, 56 yapı incelemesi, 10 özellik, 4 Word yapısı, 3 karmaşık yazı biçimi, 2 yer imi ve 1 boş kaynak. Sentetik bozuk komşu, aynı özet ve eski sayfa testi geçti.
+
+
+### P28 — geçmiş teslimin kurtarılması
+
+V08 yapısal kanıtı iki kökte sağlandı. Kesik ZIP, yanlış özet, değiştirilmiş kaynak, geçersiz yol ve sembolik klasör reddedildi. CodeScene üç teslim modülünde 8,41–9,68.
