@@ -45,3 +45,8 @@ Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı test
 ### P26.1 ve V06 — bağlantı karşılaştırması
 
 105 kayıt ve 84 farklı bağlantının adı, SHA-256 değeri ve tarihi yerel teslimle eşleşti. Başka bir kopyada bir eksik, bir yanlış dizin ve bir çakışma bulundu. Üçüncü kopyada 103 aynı, bir tarih farkı ve bir içerik farkı bulundu.
+
+
+### P36 ve P40 — boş pilotta onay erişimi
+
+İzole boş tarayıcı testi ve 35 standart Playwright testi geçti. Ön yüz derlendi, eski statik varlıklar ve çalışan sunucu korundu.

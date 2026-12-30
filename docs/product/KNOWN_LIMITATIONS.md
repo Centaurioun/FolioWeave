@@ -29,3 +29,8 @@ P39 recover-latest her çağrıda en fazla 12 nesli dener. nextCursor verilirse 
 ### P26.1 ve V06 — bağlantı karşılaştırması
 
 128 MiB üzerindeki adaylar ölçülmez. İçe aktarma sınırı değişmedi. Karşılaştırma aynı IDML özeti ve önceki ölçüm gerektirir. Başvuru değeri editör onayı veya dosya güvenilirliği kanıtı değildir.
+
+
+### P36 ve P40 — boş pilotta onay erişimi
+
+Sentetik tarayıcı onayı gerçek talep için yetki vermez. Yerel sunucunun arka ucu daha önceki derlemede. Eşleştirme bellekte tutulduğu için yeniden başlatılmadı.

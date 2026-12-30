@@ -47,7 +47,8 @@ export function LocalPairingPage() {
     </>}
     <p role="status" aria-live="polite">{message}</p>
     {paired && <div className="space-y-4">
-      <p>Proje ve dosya işlemleri ayrı onay gerektirir. Ana ekranda “Bekleyen önerileri getir” düğmesiyle talepleri inceleyebilirsiniz.</p>
+      <p>Proje ve dosya işlemleri ayrı onay gerektirir. Önerileri incelemek işlem başlatmaz.</p>
+      <a href="/#oneriler" className="block font-semibold underline">Bekleyen önerileri incele</a>
       <a className="inline-block rounded bg-stone-900 px-4 py-3 text-white" href="/">Çalışma alanına dön</a>
     </div>}
   </main>;

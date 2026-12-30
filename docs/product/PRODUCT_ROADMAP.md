@@ -59,3 +59,8 @@ P36 yeniden başlama, P38 sabit komşulu kıta boşlukları, P39 eski yedekleri 
 ### P26.1 ve V06 — bağlantı karşılaştırması
 
 Yapısal bağlantı taraması ile aday ölçümü hazır. Sonraki adım onaylı türevde gerçek Adobe bağlantı kökü ve yeniden açılma kontrolü.
+
+
+### P36 ve P40 — boş pilotta onay erişimi
+
+Sıradaki canlı adım proje onayından sonra dört kopyanın güncel kimlikleriyle içe aktarma teklifi.

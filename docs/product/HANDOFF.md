@@ -34,3 +34,8 @@ Sıradaki açık P36 kusuru, proje talebi beklerken next_issue_step aracının y
 ### P26.1 ve V06 — bağlantı karşılaştırması
 
 MCP inspect_inbox_links ve CLI inbox links için preview_inbox çıktısındaki IDML reference ve snapshot kullanılır. measure=true ile her sayfada en çok 12 çerçevenin benzersiz adayları okunur. Önceki güvenilir ölçümden frameRef, sha256 ve mtimeNs üçlülerini aynı sayfanın baseline dizisine ver. Eski proje isteği zaman aşımına uğradı. Eşleşme tek başına proje onayı sağlamaz.
+
+
+### P36 ve P40 — boş pilotta onay erişimi
+
+Eşleştirilmiş tarayıcıda /#oneriler yalnızca kartları okur. Eşleştirme bitince bu bağlantıya ulaşılabilir. Eski talep zaman aşımına uğrayınca örnek dışında proje olmadığı doğrulandı ve yeni talep gönderildi. Durumu get_proposal_status ile doğrula.

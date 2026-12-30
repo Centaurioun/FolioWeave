@@ -53,3 +53,8 @@ V12 sentetik kıta boşlukları ve elle düzeltmeler, V13 yerel MCP incelemesi, 
 ### P26.1 ve V06 — bağlantı karşılaştırması
 
 V06 için gerçek kopyalarda MCP üzerinden yanlış dizin, kayıp, çakışma, yalnızca tarih ve aynı tarihte içerik farkı ayrı sınandı. Adobe çalıştırılmadı.
+
+
+### P36 ve P40 — boş pilotta onay erişimi
+
+V13 için E2E_EMPTY_PILOT=1 ile sentetik boş depoda eşleştirmesiz erişim reddi, yalnızca okuma, kartın süre sonu ve ayrı kararla tek proje oluşturma doğrulandı.
