@@ -108,6 +108,18 @@ export function runTestProcess(command: string, args: string[], cwd: string): nu
   return result.status ?? 1;
 }
 
+type TestTierLauncher = (command: string, args: string[], cwd: string) => number;
+
+function runTestTier(
+  repositoryRoot: string,
+  baseArgs: readonly string[],
+  files: readonly string[],
+  launch: TestTierLauncher,
+): number {
+  if (files.length === 0) return 0;
+  return launch(process.execPath, [...baseArgs, '--test', ...files], repositoryRoot);
+}
+
 export function runDiscoveredTests(
   repositoryRoot: string,
   launch = runTestProcess,
@@ -118,41 +130,20 @@ export function runDiscoveredTests(
     return 1;
   }
   const { standard, isolated } = partitionUnitTestFiles(repositoryRoot, testFiles);
-  const concurrency = resolveTestConcurrency();
-  let exitCode = 0;
-
-  if (standard.length > 0) {
-    const status = launch(
-      process.execPath,
-      [
-        '--experimental-strip-types',
-        '--experimental-test-isolation=none',
-        `--test-concurrency=${concurrency}`,
-        '--test',
-        ...standard,
-      ],
-      repositoryRoot,
-    );
-    if (status !== 0 && exitCode === 0) exitCode = status;
-  }
-
-  if (isolated.length > 0) {
-    const status = launch(
-      process.execPath,
-      [
-        '--import',
-        'tsx',
-        '--experimental-test-isolation=process',
-        `--test-concurrency=${concurrency}`,
-        '--test',
-        ...isolated,
-      ],
-      repositoryRoot,
-    );
-    if (status !== 0 && exitCode === 0) exitCode = status;
-  }
-
-  return exitCode;
+  const concurrencyArg = `--test-concurrency=${resolveTestConcurrency()}`;
+  const standardExitCode = runTestTier(
+    repositoryRoot,
+    ['--experimental-strip-types', '--experimental-test-isolation=none', concurrencyArg],
+    standard,
+    launch,
+  );
+  const isolatedExitCode = runTestTier(
+    repositoryRoot,
+    ['--import', 'tsx', '--experimental-test-isolation=process', concurrencyArg],
+    isolated,
+    launch,
+  );
+  return standardExitCode !== 0 ? standardExitCode : isolatedExitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
