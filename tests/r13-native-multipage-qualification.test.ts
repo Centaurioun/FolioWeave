@@ -68,6 +68,7 @@ import {
   createMockExtendScriptHost,
   type MockExtendScriptFaultInjection,
 } from './helpers/extendscript-vm-harness.ts';
+import { createFakePopplerBinaries } from './helpers/fake-poppler-binaries.ts';
 
 
 // Validation-only cases receive a runner that fails closed if reached.
@@ -2375,40 +2376,15 @@ test('R15 Case 1: forged custom inspector or untrusted popplerSearchDirs claimin
 
   // 1d. Custom popplerSearchDirs pointing to fake pdfinfo/pdftotext binaries exiting 0 ALSO withholds AUTHENTICATED_POPPLER_BRAND
   const fakeBinDir = path.join(h.root, 'fake-poppler-ok');
-  await mkdir(fakeBinDir, { recursive: true, mode: 0o700 });
-  const fakePagesJsonPath = path.join(h.root, 'fake-pages.json');
-  await writeFile(
-    fakePagesJsonPath,
-    JSON.stringify([
+  await createFakePopplerBinaries({
+    binDir: fakeBinDir,
+    pagesJsonPath: path.join(h.root, 'fake-pages.json'),
+    pagesText: [
       expectedParagraphs.slice(0, 7).join('\n'),
       expectedParagraphs.slice(7, 14).join('\n'),
       expectedParagraphs.slice(14).join('\n'),
-    ]),
-    'utf8',
-  );
-  const fakePdfInfo = path.join(fakeBinDir, 'pdfinfo');
-  const fakePdfToText = path.join(fakeBinDir, 'pdftotext');
-  await writeFile(fakePdfInfo, '#!/bin/sh\necho "Pages:          3"\nexit 0\n', 'utf8');
-  await writeFile(
-    fakePdfToText,
-    [
-      `#!${process.execPath}`,
-      `const fs = require('node:fs');`,
-      `const pages = JSON.parse(fs.readFileSync(${JSON.stringify(fakePagesJsonPath)}, 'utf8'));`,
-      `const fIdx = process.argv.indexOf('-f');`,
-      `const lIdx = process.argv.indexOf('-l');`,
-      `if (fIdx >= 0 && lIdx >= 0) {`,
-      `  const first = Number.parseInt(process.argv[fIdx + 1], 10);`,
-      `  const last = Number.parseInt(process.argv[lIdx + 1], 10);`,
-      `  process.stdout.write(pages.slice(first - 1, last).join('\\f') + '\\f');`,
-      `} else {`,
-      `  process.stdout.write(pages.join('\\f') + '\\f');`,
-      `}`,
-    ].join('\n'),
-    'utf8',
-  );
-  await chmod(fakePdfInfo, 0o755);
-  await chmod(fakePdfToText, 0o755);
+    ],
+  });
 
   const untrustedDirReceipt = await exportNativePdfProof({
     runDir: tmpRunDir,
