@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
@@ -9,11 +9,26 @@ import {
   releaseWriterLock,
   unlinkLockIfSameInode,
   WriterLockUnsafeError,
+  type PublishedWriterLock,
 } from '../store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../writer-authority.ts';
 
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
+
+const IGNORABLE_DIR_SYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS']);
+
+function isPrivateRegularStat(stat: Stats): boolean {
+  return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0;
+}
+
+function isPrivateRegularLstat(stat: Stats): boolean {
+  return !stat.isSymbolicLink() && isPrivateRegularStat(stat);
+}
+
+function isSameInode(before: Stats, after: Stats): boolean {
+  return before.dev === after.dev && before.ino === after.ino;
+}
 
 export function isMissingFileError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
@@ -29,14 +44,13 @@ export async function ensurePrivateJournalRoot(root: string): Promise<void> {
 
 export async function readPrivateClaimJournalFile(filePath: string): Promise<Buffer> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+  if (!isPrivateRegularLstat(before)) {
     throw new Error(`Approval claim journal file is not private and regular: ${path.basename(filePath)}`);
   }
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 ||
-        before.dev !== after.dev || before.ino !== after.ino) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error(`Approval claim journal file changed during read: ${path.basename(filePath)}`);
     }
     return await handle.readFile();
@@ -52,7 +66,7 @@ export async function syncJournalDirectory(root: string): Promise<void> {
       await dir.sync();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS'].includes(String(code))) throw error;
+      if (!IGNORABLE_DIR_SYNC_CODES.has(String(code))) throw error;
     }
   } finally {
     await dir.close();
@@ -103,8 +117,7 @@ export async function quarantineAndTruncateTornTail(params: {
   const handle = await open(params.journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino ||
-        after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error('Approval claim journal changed before torn-tail recovery');
     }
     await handle.truncate(params.completeLength);
@@ -135,7 +148,36 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
-async function acquireClaimWriterLock(lockPath: string, lockTimeoutMs: number) {
+function isLockOwnerProcessAlive(ownerPid: number): boolean {
+  try {
+    process.kill(ownerPid, 0);
+    return true;
+  } catch (probeError) {
+    if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
+      return false;
+    }
+    throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
+  }
+}
+
+async function tryClearStaleLockFile(lockPath: string): Promise<boolean> {
+  const inspected = await inspectPidLockFile(lockPath);
+  if (inspected.status === 'missing') return true;
+  if (inspected.status === 'unsafe') throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
+  if (inspected.status === 'unreadable') throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
+  const trimmed = inspected.rawText.trim();
+  const ownerPid = Number(trimmed);
+  if (trimmed.length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
+    throw new Error('CLAIM_WRITER_LOCK_INVALID');
+  }
+  if (ownerPid > 0 && ownerPid !== process.pid && !isLockOwnerProcessAlive(ownerPid)) {
+    await unlinkLockIfSameInode(lockPath, inspected).catch(() => false);
+    return true;
+  }
+  return false;
+}
+
+async function acquireClaimWriterLock(lockPath: string, lockTimeoutMs: number): Promise<PublishedWriterLock> {
   const deadline = Date.now() + lockTimeoutMs;
   while (true) {
     try {
@@ -147,30 +189,8 @@ async function acquireClaimWriterLock(lockPath: string, lockTimeoutMs: number) {
         if (error instanceof Error && error.message.startsWith('CLAIM_WRITER_LOCK_')) throw error;
         throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
       }
-      const inspected = await inspectPidLockFile(lockPath);
-      if (inspected.status === 'missing') continue;
-      if (inspected.status === 'unsafe') throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-      if (inspected.status === 'unreadable') throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
-      const trimmed = inspected.rawText.trim();
-      const ownerPid = Number(trimmed);
-      if (trimmed.length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-        throw new Error('CLAIM_WRITER_LOCK_INVALID');
-      }
-      if (ownerPid > 0 && ownerPid !== process.pid) {
-        let alive = true;
-        try {
-          process.kill(ownerPid, 0);
-        } catch (probeError) {
-          if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-            alive = false;
-          } else {
-            throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
-          }
-        }
-        if (!alive) {
-          await unlinkLockIfSameInode(lockPath, inspected).catch(() => false);
-          continue;
-        }
+      if (await tryClearStaleLockFile(lockPath)) {
+        continue;
       }
       if (Date.now() >= deadline) {
         throw new Error('CLAIM_WRITER_LOCK_HELD');
