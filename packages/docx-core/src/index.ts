@@ -326,3 +326,5 @@ export function buildArticleEditorialLedger(article: StructuredArticle): {
     classificationReviewRequired: article.classificationReviewRequired,
   };
 }
+
+export { embeddedObjectLabel, unsupportedBlockLabel } from './r07/unsupported-accounting.ts';

@@ -58,3 +58,8 @@ V06 için gerçek kopyalarda MCP üzerinden yanlış dizin, kayıp, çakışma, 
 ### P36 ve P40 — boş pilotta onay erişimi
 
 V13 için E2E_EMPTY_PILOT=1 ile sentetik boş depoda eşleştirmesiz erişim reddi, yalnızca okuma, kartın süre sonu ve ayrı kararla tek proje oluşturma doğrulandı.
+
+
+### P27 ve V01 — açıklama etiketleri
+
+V01 kapsamında kaynakta yazılmış açıklama benzeri metin korunuyor. Çelişkili alternatif gösterim sentetik testinde konum bildiriliyor ve aktarım duruyor. 10 hedefli test ve tür denetimi geçti.

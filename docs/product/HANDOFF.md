@@ -39,3 +39,8 @@ MCP inspect_inbox_links ve CLI inbox links için preview_inbox çıktısındaki 
 ### P36 ve P40 — boş pilotta onay erişimi
 
 Eşleştirilmiş tarayıcıda /#oneriler yalnızca kartları okur. Eşleştirme bitince bu bağlantıya ulaşılabilir. Eski talep zaman aşımına uğrayınca örnek dışında proje olmadığı doğrulandı ve yeni talep gönderildi. Durumu get_proposal_status ile doğrula.
+
+
+### P27 ve V01 — açıklama etiketleri
+
+Yer imi ve nesne açıklamalarını yalnız sıfır kaynak karakteri ve bağımsız nesne kanıtı varsa tanı. Son hizalama farkı için alternate_content ve konumunu denetle. Onay engellerini koru.

@@ -9,6 +9,7 @@ const guidance: Record<ManuscriptIssue, string> = {
   identity_mismatch: 'Dosya ile kayıtlı yazı eşleşmiyor. Kaynağı doğrulamadan ilerlemeyin.',
   compiler_error: 'Word yapısı okunamadı. Özgün belgeyi koruyun ve ayrı bir kopyayı inceleyin.',
   empty_manuscript: 'Yerleştirilebilecek içerik bulunamadı.',
+  alternate_content: 'Word aynı öğe için alternatif gösterimler içeriyor. Kaynakta hangi metin veya görselin kullanılacağını doğrulayın.',
   paragraph_alignment: 'Kaynak ile içe aktarılan blokların sırası, sayısı veya metni farklı. İki sürümü karşılaştırın.',
   table: 'Tablolar otomatik yerleştirilemiyor. Hücreler için ayrı dizgi gerekiyor.',
   note: 'Dipnot veya sonnotların metne bağlanması gerekiyor.',

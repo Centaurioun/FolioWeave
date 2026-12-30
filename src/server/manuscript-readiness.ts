@@ -1,3 +1,4 @@
+import { embeddedObjectLabel, unsupportedBlockLabel } from '../../packages/docx-core/src/index.ts';
 import { createHash } from 'node:crypto';
 import {
   ManuscriptReadinessSchema,
@@ -140,9 +141,22 @@ function hasParagraphRevisions(block: DocxFidelityParagraphBlock): boolean {
   return block.revisions.length > 0 || block.runs.some((run) => run.revision != null);
 }
 
+// Display labels have no authored characters. Require independent compiler
+// evidence and keep the object on hold. Never strip labels from source text.
+function matchesObjectLabel(block: DocxFidelityParagraphBlock, segment: VisibleBlockContext['segment']) {
+  if (!segment || segment.charCount !== 0 || block.text !== '' || block.runs.length) return false;
+  if (block.media.length && segment.text === embeddedObjectLabel) return true;
+  const tag = segment.styleName;
+  return segment.role === 'unsupported' && segment.preservationStatus === 'unsupported' &&
+    !!tag && /^w:bookmark(Start|End)$/.test(tag) && block.unsupportedConstructs.includes(tag) &&
+    segment.unsupportedFormattingFlags.includes(tag) && segment.text === unsupportedBlockLabel(tag);
+}
+
 function recordParagraphIssues(ctx: VisibleBlockContext<DocxFidelityParagraphBlock>): void {
   const { block, segment, position, hasTrackedCoverage, issues } = ctx;
-  if (!segment || block.text !== segment.text) recordIssue(issues, 'paragraph_alignment', position);
+  if (block.text !== segment?.text && !matchesObjectLabel(block, segment)) {
+    recordIssue(issues, 'paragraph_alignment', position);
+  }
   for (const { key, issue } of PARAGRAPH_ARRAY_ISSUES) {
     if (block[key].length) recordIssue(issues, issue, position);
   }
@@ -197,6 +211,9 @@ function inspectCompiledBlocks(params: {
         : /^word\/footer\d*\.xml$/i.test(block.sourcePart) ? 'footer_text' : 'other_part_text';
       recordIssue(issues, code, position);
       continue;
+    }
+    if (block.unsupportedConstructs.some(c => /^(?:[^:]+:)?AlternateContent$/.test(c))) {
+      recordIssue(issues, 'alternate_content', position);
     }
     if (block.unsupportedConstructs.some(c => /^(?:unhandled-word-element:)?w:bookmark(Start|End)$/.test(c))) {
       recordIssue(issues, 'bookmark', position);

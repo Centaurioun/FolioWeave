@@ -50,3 +50,8 @@ Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı test
 ### P36 ve P40 — boş pilotta onay erişimi
 
 İzole boş tarayıcı testi ve 35 standart Playwright testi geçti. Ön yüz derlendi, eski statik varlıklar ve çalışan sunucu korundu.
+
+
+### P27 ve V01 — açıklama etiketleri
+
+144 kopyada 13 hizalama uyarısından 11 yer imi ve bir görsel eşleştirildi. Bir alternatif içerik farkı kaldı. 183 pilot paragraf eşleşti.

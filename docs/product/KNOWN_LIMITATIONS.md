@@ -34,3 +34,8 @@ P39 recover-latest her çağrıda en fazla 12 nesli dener. nextCursor verilirse 
 ### P36 ve P40 — boş pilotta onay erişimi
 
 Sentetik tarayıcı onayı gerçek talep için yetki vermez. Yerel sunucunun arka ucu daha önceki derlemede. Eşleştirme bellekte tutulduğu için yeniden başlatılmadı.
+
+
+### P27 ve V01 — açıklama etiketleri
+
+144 belgenin katı inceleme durumu değişmedi. 68 önizleme, 19 engel, 56 ayrı kapsam incelemesi ve bir boş kaynak var. Önizleme aktarım izni sağlamaz.

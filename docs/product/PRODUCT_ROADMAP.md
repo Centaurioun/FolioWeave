@@ -64,3 +64,8 @@ Yapısal bağlantı taraması ile aday ölçümü hazır. Sonraki adım onaylı 
 ### P36 ve P40 — boş pilotta onay erişimi
 
 Sıradaki canlı adım proje onayından sonra dört kopyanın güncel kimlikleriyle içe aktarma teklifi.
+
+
+### P27 ve V01 — açıklama etiketleri
+
+Sırada şablon önizlemesi durdurulan 19 kaynak için engel nedenlerinin incelenmesi var.

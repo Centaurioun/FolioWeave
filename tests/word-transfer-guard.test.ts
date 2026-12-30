@@ -90,3 +90,41 @@ test('tracked formatting holds the source even without visible inserted or delet
   assert.ok(result.issues.some(i=>i.code==='revision'));
   assert.equal(a.segments[0].text,'Özgün metin');
 });
+
+test('a body bookmark label stays blocked without claiming lost prose or consuming literal labels',async()=>{
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const literal='[Gömülü Nesne / Görsel Bloğu]';
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:bookmarkStart w:id="7" w:name="Name"/><w:r><w:t>İlk</w:t></w:r></w:p>
+    <w:bookmarkEnd w:id="7"/><w:p><w:r><w:t>${literal}</w:t></w:r></w:p>
+  </w:body></w:document>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'test.docx',articleId:'a',sourceFileId:'f'});
+  const inspect=()=>inspectManuscriptSource('f',article.sourceSha256,article,bytes);
+  const report=await inspect();
+  assert.equal(report.status,'blocked');
+  assert.ok(report.issues.some(i=>i.code==='bookmark'));
+  assert.ok(!report.issues.some(i=>i.code==='paragraph_alignment'));
+  assert.equal(article.segments[2].text,literal);
+  assert.equal(article.segments[2].charCount,literal.length);
+  article.segments[1].charCount=1;
+  assert.ok((await inspect()).issues.some(i=>i.code==='paragraph_alignment'));
+});
+
+test('conflicting Word alternatives remain blocked with the exact affected paragraph',async()=>{
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+    <w:p><w:r><w:t>Bir</w:t></w:r></w:p>
+    <w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>A</w:t></w:r></mc:Choice>
+      <mc:Fallback><w:r><w:t>B</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>
+  </w:body></w:document>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'alt.docx',articleId:'a',sourceFileId:'f'});
+  const report=await inspectManuscriptSource('f',article.sourceSha256,article,bytes);
+  assert.equal(report.status,'blocked');
+  assert.deepEqual(report.issues.find(i=>i.code==='alternate_content')?.firstSourcePositions,[2]);
+  assert.ok(report.issues.some(i=>i.code==='paragraph_alignment'));
+});

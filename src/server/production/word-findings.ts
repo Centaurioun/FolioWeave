@@ -2,7 +2,7 @@ import type { ManuscriptIssue, ManuscriptReadiness } from '../../../packages/con
 
 const groups = {
   source_unavailable:'source', identity_mismatch:'source', compiler_error:'source', empty_manuscript:'empty',
-  paragraph_alignment:'alignment', table:'tables', note:'notes', media:'images', hyperlink:'links',
+  paragraph_alignment:'alignment', alternate_content:'alternateContent', table:'tables', note:'notes', media:'images', hyperlink:'links',
   revision:'revisions', field:'fields', paragraph_property:'styles', run_property:'styles',
   unsupported_content:'unsupported', editorial_structure:'structure', review_required:'review',
   header_text:'headers', footer_text:'footers', other_part_text:'otherParts', bookmark:'bookmarks',
