@@ -58,6 +58,61 @@ export function dedupeSortedCoords(values: number[], eps = GEOMETRY_EPS): number
   return out;
 }
 
+function collectSlotAxes(params: {
+  safeBox: BoundsPt;
+  frameWidthPt: number;
+  frameHeightPt: number;
+  obstacles: readonly BoundsPt[];
+  gapPt: number;
+}): { xs: number[]; ys: number[]; maxLeft: number; maxTop: number } {
+  const { safeBox, frameWidthPt, frameHeightPt, obstacles, gapPt } = params;
+  const maxLeft = safeBox.right - frameWidthPt;
+  const maxTop = safeBox.bottom - frameHeightPt;
+  const rawXs: number[] = [safeBox.left];
+  const rawYs: number[] = [safeBox.top];
+  for (const obs of obstacles) {
+    rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
+    rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
+  }
+  const xs = dedupeSortedCoords(
+    rawXs.filter((x) => x >= safeBox.left - GEOMETRY_EPS && x <= maxLeft + GEOMETRY_EPS)
+  );
+  const ys = dedupeSortedCoords(
+    rawYs.filter((y) => y >= safeBox.top - GEOMETRY_EPS && y <= maxTop + GEOMETRY_EPS)
+  );
+  return { xs, ys, maxLeft, maxTop };
+}
+
+function collidesHorizontally(
+  left: number,
+  right: number,
+  yBandObstacles: readonly BoundsPt[]
+): boolean {
+  return yBandObstacles.some(
+    (obs) => left < obs.right - GEOMETRY_EPS && right > obs.left + GEOMETRY_EPS
+  );
+}
+
+function findNonCollidingSlotInRow(row: {
+  top: number;
+  bottom: number;
+  safeBox: BoundsPt;
+  frameWidthPt: number;
+  maxLeft: number;
+  xs: readonly number[];
+  yBandObstacles: readonly BoundsPt[];
+}): BoundsPt | null {
+  const { top, bottom, safeBox, frameWidthPt, maxLeft, xs, yBandObstacles } = row;
+  for (const x of xs) {
+    const left = Math.max(safeBox.left, Math.min(maxLeft, x));
+    const right = left + frameWidthPt;
+    const candidate: BoundsPt = { top, left, bottom, right };
+    if (!isInsideBounds(candidate, safeBox)) continue;
+    if (!collidesHorizontally(left, right, yBandObstacles)) return candidate;
+  }
+  return null;
+}
+
 /**
  * Deterministic top-to-bottom, left-to-right non-overlapping slot search
  * inside `safeBox`, respecting `obstacles` and `gapPt`.
@@ -76,22 +131,13 @@ export function findNonOverlappingSlotOnPage(
     return null;
   }
 
-  const maxLeft = safeBox.right - frameWidthPt;
-  const maxTop = safeBox.bottom - frameHeightPt;
-
-  const rawXs: number[] = [safeBox.left];
-  const rawYs: number[] = [safeBox.top];
-  for (const obs of obstacles) {
-    rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
-    rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
-  }
-
-  const xs = dedupeSortedCoords(
-    rawXs.filter((x) => x >= safeBox.left - GEOMETRY_EPS && x <= maxLeft + GEOMETRY_EPS)
-  );
-  const ys = dedupeSortedCoords(
-    rawYs.filter((y) => y >= safeBox.top - GEOMETRY_EPS && y <= maxTop + GEOMETRY_EPS)
-  );
+  const { xs, ys, maxLeft, maxTop } = collectSlotAxes({
+    safeBox,
+    frameWidthPt,
+    frameHeightPt,
+    obstacles,
+    gapPt,
+  });
 
   for (const y of ys) {
     const top = Math.max(safeBox.top, Math.min(maxTop, y));
@@ -99,31 +145,19 @@ export function findNonOverlappingSlotOnPage(
     if (top < safeBox.top - GEOMETRY_EPS || bottom > safeBox.bottom + GEOMETRY_EPS) {
       continue;
     }
-    const yBandObstacles: BoundsPt[] = [];
-    for (const obs of obstacles) {
-      if (top < obs.bottom - GEOMETRY_EPS && bottom > obs.top + GEOMETRY_EPS) {
-        yBandObstacles.push(obs);
-      }
-    }
-    for (const x of xs) {
-      const left = Math.max(safeBox.left, Math.min(maxLeft, x));
-      const right = left + frameWidthPt;
-      const candidate: BoundsPt = {
-        top,
-        left,
-        bottom,
-        right,
-      };
-      if (!isInsideBounds(candidate, safeBox)) continue;
-      let collides = false;
-      for (const obs of yBandObstacles) {
-        if (left < obs.right - GEOMETRY_EPS && right > obs.left + GEOMETRY_EPS) {
-          collides = true;
-          break;
-        }
-      }
-      if (!collides) return candidate;
-    }
+    const yBandObstacles = obstacles.filter(
+      (obs) => top < obs.bottom - GEOMETRY_EPS && bottom > obs.top + GEOMETRY_EPS
+    );
+    const slot = findNonCollidingSlotInRow({
+      top,
+      bottom,
+      safeBox,
+      frameWidthPt,
+      maxLeft,
+      xs,
+      yBandObstacles,
+    });
+    if (slot) return slot;
   }
 
   return null;
@@ -179,21 +213,25 @@ export function getPageBoundsForPage(workspace: LayoutWorkspaceState, pageIndex:
   return workspace.pageBoundsByPage.get(pageIndex) ?? workspace.defaultPageBounds;
 }
 
+function hasFinitePosition(geometry: LayoutFrameGeometry): boolean {
+  return (
+    geometry.topPt !== undefined &&
+    geometry.leftPt !== undefined &&
+    Number.isFinite(geometry.topPt) &&
+    Number.isFinite(geometry.leftPt)
+  );
+}
+
 export function getFrameBoundsOrFallback(
   workspace: LayoutWorkspaceState,
   f: ActiveFrameState
 ): BoundsPt {
-  if (
-    f.geometry.topPt !== undefined &&
-    f.geometry.leftPt !== undefined &&
-    Number.isFinite(f.geometry.topPt) &&
-    Number.isFinite(f.geometry.leftPt)
-  ) {
+  if (hasFinitePosition(f.geometry)) {
     return {
-      top: f.geometry.topPt,
-      left: f.geometry.leftPt,
-      bottom: f.geometry.topPt + f.geometry.heightPt,
-      right: f.geometry.leftPt + f.geometry.widthPt,
+      top: f.geometry.topPt!,
+      left: f.geometry.leftPt!,
+      bottom: f.geometry.topPt! + f.geometry.heightPt,
+      right: f.geometry.leftPt! + f.geometry.widthPt,
     };
   }
   const pageBounds = getPageBoundsForPage(workspace, f.geometry.pageIndex);
@@ -211,6 +249,59 @@ export function isFrameLocked(workspace: LayoutWorkspaceState, f: ActiveFrameSta
     workspace.lockedFrameSet.has(f.geometry.frameId) ||
     workspace.lockedPageSet.has(f.geometry.pageIndex)
   );
+}
+
+function resolveInitialFrameObstacleBounds(
+  frame: ActiveFrameState,
+  pageBoundsByPage: ReadonlyMap<number, BoundsPt>,
+  defaultPageBounds: BoundsPt,
+  margins: TypographyLockSpec['marginsPt']
+): BoundsPt {
+  const { geometry } = frame;
+  const hasTop = geometry.topPt !== undefined && Number.isFinite(geometry.topPt);
+  const hasLeft = geometry.leftPt !== undefined && Number.isFinite(geometry.leftPt);
+  const pageBounds = pageBoundsByPage.get(geometry.pageIndex) ?? defaultPageBounds;
+  const safeBox = getSafeEditorialBox(pageBounds, margins);
+  const top = hasTop ? geometry.topPt! : safeBox.top;
+  const left = hasLeft ? geometry.leftPt! : safeBox.left;
+  return {
+    top,
+    left,
+    bottom: top + geometry.heightPt,
+    right: left + geometry.widthPt,
+  };
+}
+
+function buildInitialObstacleRegistry(params: {
+  frames: readonly ActiveFrameState[];
+  input: SolveOverflowLayoutInput;
+  pageBoundsByPage: ReadonlyMap<number, BoundsPt>;
+  defaultPageBounds: BoundsPt;
+  margins: TypographyLockSpec['marginsPt'];
+}): {
+  obstaclesByPage: Map<number, BoundsPt[]>;
+  occupiedPageIndices: Set<number>;
+} {
+  const obstaclesByPage = new Map<number, BoundsPt[]>();
+  const occupiedPageIndices = new Set<number>();
+
+  for (const frame of params.frames) {
+    const bounds = resolveInitialFrameObstacleBounds(
+      frame,
+      params.pageBoundsByPage,
+      params.defaultPageBounds,
+      params.margins
+    );
+    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, frame.geometry.pageIndex, bounds);
+  }
+  for (const occ of params.input.occupiedFrames ?? []) {
+    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, occ.pageIndex, occ.boundsPt);
+  }
+  for (const region of params.input.reservedRegions ?? []) {
+    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, region.pageIndex, region.boundsPt);
+  }
+
+  return { obstaclesByPage, occupiedPageIndices };
 }
 
 /**
@@ -247,13 +338,6 @@ export function createLayoutWorkspace(
     ? templateCapResult.estimate
     : null;
 
-  const lockedPageSet = new Set(input.policy.lockedPageIndices ?? []);
-  const lockedFrameSet = new Set(input.policy.lockedFrameIds ?? []);
-  const continuationFrameGapPt =
-    input.continuationFrameGapPt ??
-    input.policy.continuationFrameGapPt ??
-    DEFAULT_CONTINUATION_FRAME_GAP_PT;
-
   const defaultPageBounds: BoundsPt = input.pageBoundsPt ?? {
     top: 0,
     left: 0,
@@ -268,37 +352,13 @@ export function createLayoutWorkspace(
     }
   }
 
-  const obstaclesByPage = new Map<number, BoundsPt[]>();
-  const occupiedPageIndices = new Set<number>();
-
-  for (const f of frames) {
-    const pageIndex = f.geometry.pageIndex;
-    const hasTop = f.geometry.topPt !== undefined && Number.isFinite(f.geometry.topPt);
-    const hasLeft = f.geometry.leftPt !== undefined && Number.isFinite(f.geometry.leftPt);
-    let top: number;
-    let left: number;
-    if (hasTop && hasLeft) {
-      top = f.geometry.topPt!;
-      left = f.geometry.leftPt!;
-    } else {
-      const pageBounds = pageBoundsByPage.get(pageIndex) ?? defaultPageBounds;
-      const safeBox = getSafeEditorialBox(pageBounds, snapshot.marginsPt);
-      top = hasTop ? f.geometry.topPt! : safeBox.top;
-      left = hasLeft ? f.geometry.leftPt! : safeBox.left;
-    }
-    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, pageIndex, {
-      top,
-      left,
-      bottom: top + f.geometry.heightPt,
-      right: left + f.geometry.widthPt,
-    });
-  }
-  for (const occ of input.occupiedFrames ?? []) {
-    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, occ.pageIndex, occ.boundsPt);
-  }
-  for (const region of input.reservedRegions ?? []) {
-    recordObstacleOnPage(obstaclesByPage, occupiedPageIndices, region.pageIndex, region.boundsPt);
-  }
+  const { obstaclesByPage, occupiedPageIndices } = buildInitialObstacleRegistry({
+    frames,
+    input,
+    pageBoundsByPage,
+    defaultPageBounds,
+    margins: snapshot.marginsPt,
+  });
 
   const initialMaxPageIndex = frames.reduce((max, f) => Math.max(max, f.geometry.pageIndex), 0);
   const baseTotalPages = Math.max(
@@ -313,11 +373,14 @@ export function createLayoutWorkspace(
     frames,
     generatedFrames: [],
     generatedPages: [],
-    lockedPageSet,
-    lockedFrameSet,
+    lockedPageSet: new Set(input.policy.lockedPageIndices ?? []),
+    lockedFrameSet: new Set(input.policy.lockedFrameIds ?? []),
     templateCapResult,
     templateCapacity,
-    continuationFrameGapPt,
+    continuationFrameGapPt:
+      input.continuationFrameGapPt ??
+      input.policy.continuationFrameGapPt ??
+      DEFAULT_CONTINUATION_FRAME_GAP_PT,
     defaultPageBounds,
     pageBoundsByPage,
     obstaclesByPage,
@@ -364,17 +427,23 @@ export function finalizeFrameAssignments(workspace: LayoutWorkspaceState): Frame
   });
 }
 
+interface GeneratedFrameRegistration {
+  frameId: string;
+  pageIndex: number;
+  pageId: string;
+  spreadId: string;
+  slot: BoundsPt;
+  pageBounds: BoundsPt;
+  generatedPageEntry?: OverflowLayoutResult['generatedPages'][number];
+}
+
 function registerGeneratedFrame(
   workspace: LayoutWorkspaceState,
-  frameId: string,
-  pageIndex: number,
-  pageId: string,
-  spreadId: string,
-  slot: BoundsPt,
-  pageBounds: BoundsPt,
-  generatedPageEntry?: OverflowLayoutResult['generatedPages'][number]
+  registration: GeneratedFrameRegistration
 ): boolean {
   const { input, snapshot, diagnostics } = workspace;
+  const { frameId, pageIndex, pageId, spreadId, slot, pageBounds, generatedPageEntry } =
+    registration;
   const newGeom: LayoutFrameGeometry = {
     frameId,
     pageIndex,
@@ -449,15 +518,14 @@ export function tryExpandFrameOnPage(
   workspace.generatedFrameCounter += 1;
   const idPrefix = input.generatedIdPrefix ?? 'cont';
   const frameId = `${idPrefix}-frame-${workspace.generatedFrameCounter}`;
-  const registered = registerGeneratedFrame(
-    workspace,
+  const registered = registerGeneratedFrame(workspace, {
     frameId,
     pageIndex,
     pageId,
     spreadId,
     slot,
-    pageBounds
-  );
+    pageBounds,
+  });
   return { expanded: registered, exhaustedOnPage: false };
 }
 
@@ -515,36 +583,72 @@ export function tryExpandPage(workspace: LayoutWorkspaceState): boolean {
   const spreadId = `${idPrefix}-spread-${workspace.generatedPageCounter}`;
   const frameId = `${idPrefix}-frame-${workspace.generatedFrameCounter}`;
 
-  return registerGeneratedFrame(workspace, frameId, pageIndex, pageId, spreadId, slot, pageBounds, {
+  return registerGeneratedFrame(workspace, {
+    frameId,
     pageIndex,
     pageId,
     spreadId,
-    widthPt: input.policy.templatePageGeometry.pageWidthPt,
-    heightPt: input.policy.templatePageGeometry.pageHeightPt,
+    slot,
+    pageBounds,
+    generatedPageEntry: {
+      pageIndex,
+      pageId,
+      spreadId,
+      widthPt: input.policy.templatePageGeometry.pageWidthPt,
+      heightPt: input.policy.templatePageGeometry.pageHeightPt,
+    },
+  });
+}
+
+function findNextPageFrameIndex(frames: readonly ActiveFrameState[], cursor: number): number {
+  const currentPageIndex = frames[cursor].geometry.pageIndex;
+  for (let i = cursor + 1; i < frames.length; i++) {
+    if (frames[i].geometry.pageIndex > currentPageIndex) return i;
+  }
+  return -1;
+}
+
+function pushSamePageExhaustedDiagnostic(
+  workspace: LayoutWorkspaceState,
+  current: ActiveFrameState,
+  nextPageIndex: number | null
+): void {
+  const isWarning = nextPageIndex !== null;
+  workspace.diagnostics.push({
+    code: 'SAME_PAGE_CAPACITY_EXHAUSTED',
+    severity: isWarning ? 'warning' : 'error',
+    message: isWarning
+      ? `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}; continuing onto generated page ${nextPageIndex + 1}.`
+      : `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}, and new-page expansion is disallowed or exhausted.`,
+    storyId: workspace.input.storyId,
+    frameId: current.geometry.frameId,
+    pageIndex: current.geometry.pageIndex,
+    suggestedAction: isWarning
+      ? 'Review continuation page placement or free space on the originating page if same-page flow is preferred.'
+      : 'Enable allowPageExpansion within Design DNA limits or free reserved/occupied space on the page.',
+    blockedByConstraint: 'same-page-collision-bounds',
   });
 }
 
 export function advanceFrame(workspace: LayoutWorkspaceState, requireNewPage: boolean): boolean {
-  const { frames, input, diagnostics } = workspace;
+  const { frames } = workspace;
   const current = frames[workspace.frameCursor];
   if (requireNewPage) {
-    for (let i = workspace.frameCursor + 1; i < frames.length; i++) {
-      if (frames[i].geometry.pageIndex > current.geometry.pageIndex) {
-        workspace.frameCursor = i;
-        return true;
-      }
-    }
-    if (tryExpandPage(workspace)) {
-      workspace.frameCursor = frames.length - 1;
+    const nextPageIdx = findNextPageFrameIndex(frames, workspace.frameCursor);
+    if (nextPageIdx !== -1) {
+      workspace.frameCursor = nextPageIdx;
       return true;
     }
-    return false;
+    if (!tryExpandPage(workspace)) return false;
+    workspace.frameCursor = frames.length - 1;
+    return true;
   }
 
   if (workspace.frameCursor + 1 < frames.length) {
     workspace.frameCursor += 1;
     return true;
   }
+
   const frameExpansion = tryExpandFrameOnPage(
     workspace,
     current.geometry.pageIndex,
@@ -555,64 +659,109 @@ export function advanceFrame(workspace: LayoutWorkspaceState, requireNewPage: bo
     workspace.frameCursor = frames.length - 1;
     return true;
   }
+
   if (tryExpandPage(workspace)) {
+    const newPageIndex = frames[frames.length - 1].geometry.pageIndex;
     if (frameExpansion.exhaustedOnPage) {
-      diagnostics.push({
-        code: 'SAME_PAGE_CAPACITY_EXHAUSTED',
-        severity: 'warning',
-        message: `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}; continuing onto generated page ${frames[frames.length - 1].geometry.pageIndex + 1}.`,
-        storyId: input.storyId,
-        frameId: current.geometry.frameId,
-        pageIndex: current.geometry.pageIndex,
-        suggestedAction:
-          'Review continuation page placement or free space on the originating page if same-page flow is preferred.',
-        blockedByConstraint: 'same-page-collision-bounds',
-      });
+      pushSamePageExhaustedDiagnostic(workspace, current, newPageIndex);
     }
     workspace.frameCursor = frames.length - 1;
     return true;
   }
+
   if (frameExpansion.exhaustedOnPage) {
-    diagnostics.push({
-      code: 'SAME_PAGE_CAPACITY_EXHAUSTED',
-      severity: 'error',
-      message: `No non-overlapping in-bounds slot remains on page ${current.geometry.pageIndex + 1}, and new-page expansion is disallowed or exhausted.`,
-      storyId: input.storyId,
-      frameId: current.geometry.frameId,
-      pageIndex: current.geometry.pageIndex,
-      suggestedAction:
-        'Enable allowPageExpansion within Design DNA limits or free reserved/occupied space on the page.',
-      blockedByConstraint: 'same-page-collision-bounds',
-    });
+    pushSamePageExhaustedDiagnostic(workspace, current, null);
   }
   return false;
 }
 
-function pushExpansionDiagnostic(
+interface ExpansionDiagnosticSpec {
+  code: OverflowDiagnosticCode;
+  message: string;
+  suggestedAction: string;
+  blockedByConstraint: string;
+}
+
+interface ExpansionFailureContext {
+  currentFrame: ActiveFrameState;
+  block: EditorialFlowBlock;
+  requiredLines: number;
+  remainingChars: number;
+  requireNewPage: boolean;
+}
+
+function selectExpansionFailureSpec(
   workspace: LayoutWorkspaceState,
-  currentFrame: ActiveFrameState,
-  block: EditorialFlowBlock,
-  requiredLines: number,
-  remainingChars: number,
-  code: OverflowDiagnosticCode,
-  message: string,
-  suggestedAction: string,
-  blockedByConstraint: string
-): void {
-  workspace.diagnostics.push({
-    code,
-    severity: 'error',
-    message,
-    storyId: workspace.input.storyId,
-    frameId: currentFrame.geometry.frameId,
-    pageIndex: currentFrame.geometry.pageIndex,
-    blockId: block.sourceBlockId,
-    requiredLines,
-    capacityLines: currentFrame.capacity.totalLines,
-    remainingChars,
-    suggestedAction,
-    blockedByConstraint,
-  });
+  ctx: ExpansionFailureContext
+): ExpansionDiagnosticSpec {
+  const { input } = workspace;
+  const { currentFrame, block, remainingChars, requireNewPage } = ctx;
+  const locked = isFrameLocked(workspace, currentFrame);
+  const noExpansionAllowed = !input.policy.allowFrameExpansion && !input.policy.allowPageExpansion;
+
+  if (locked && noExpansionAllowed) {
+    return {
+      code: 'LOCKED_FRAME_OVERFLOW',
+      message: `Frame "${currentFrame.geometry.frameId}" on page ${currentFrame.geometry.pageIndex + 1} is locked and cannot accept remaining block "${block.sourceBlockId}".`,
+      suggestedAction: 'Unlock the frame/page or provide an unlocked continuation frame.',
+      blockedByConstraint: 'locked-frame',
+    };
+  }
+
+  if (requireNewPage) {
+    if (!input.policy.allowPageExpansion) {
+      return {
+        code: 'PAGE_EXPANSION_DISALLOWED',
+        message: `Block "${block.sourceBlockId}" requires a continuation page, but allowPageExpansion is false.`,
+        suggestedAction:
+          'Enable allowPageExpansion or reduce editorial scope through approved editorial review.',
+        blockedByConstraint: 'allowPageExpansion=false',
+      };
+    }
+    return {
+      code: 'PAGE_BUDGET_EXHAUSTED',
+      message: `Block "${block.sourceBlockId}" requires a continuation page, but page budget/limit is exhausted (pages=${workspace.totalPagesAvailable}, targetPageBudget=${input.policy.targetPageBudget}, generatedPages=${workspace.generatedPages.length}/${input.policy.maxContinuationPages}).`,
+      suggestedAction:
+        'Increase targetPageBudget / maxContinuationPages within Design DNA limits or seek editorial approval.',
+      blockedByConstraint: 'page-budget',
+    };
+  }
+
+  if (locked) {
+    return {
+      code: 'LOCKED_FRAME_OVERFLOW',
+      message: `Frame "${currentFrame.geometry.frameId}" on locked page ${currentFrame.geometry.pageIndex + 1} overflowed on block "${block.sourceBlockId}".`,
+      suggestedAction:
+        'Allow page expansion onto an unlocked continuation page or unlock the current page.',
+      blockedByConstraint: 'locked-page',
+    };
+  }
+
+  if (noExpansionAllowed) {
+    return {
+      code: 'FRAME_EXPANSION_DISALLOWED',
+      message: `Frame "${currentFrame.geometry.frameId}" ran out of capacity on block "${block.sourceBlockId}" and expansion is disallowed.`,
+      suggestedAction:
+        'Enable allowFrameExpansion or allowPageExpansion within template constraints.',
+      blockedByConstraint: 'expansion-disallowed',
+    };
+  }
+
+  if (input.policy.allowPageExpansion) {
+    return {
+      code: 'PAGE_BUDGET_EXHAUSTED',
+      message: `Capacity exhausted on block "${block.sourceBlockId}" after reaching expansion limits (pages=${workspace.totalPagesAvailable}/${input.policy.targetPageBudget}, generatedPages=${workspace.generatedPages.length}/${input.policy.maxContinuationPages}, generatedFrames=${workspace.generatedFrames.length}/${input.policy.maxContinuationFrames}).`,
+      suggestedAction: 'Increase targetPageBudget or maxContinuationPages within Design DNA limits.',
+      blockedByConstraint: 'page-budget',
+    };
+  }
+
+  return {
+    code: 'OVERSET_CAPACITY_EXHAUSTED',
+    message: `Frame capacity exhausted on block "${block.sourceBlockId}" (${remainingChars} chars remaining).`,
+    suggestedAction: 'Increase maxContinuationFrames, allow page expansion, or review editorial length.',
+    blockedByConstraint: 'frame-capacity',
+  };
 }
 
 export function emitExpansionFailureDiagnostic(
@@ -623,92 +772,22 @@ export function emitExpansionFailureDiagnostic(
   remainingChars: number,
   requireNewPage: boolean
 ): void {
-  const { input } = workspace;
-  const push = (
-    code: OverflowDiagnosticCode,
-    message: string,
-    suggestedAction: string,
-    blockedByConstraint: string
-  ) =>
-    pushExpansionDiagnostic(
-      workspace,
-      currentFrame,
-      block,
-      requiredLines,
-      remainingChars,
-      code,
-      message,
-      suggestedAction,
-      blockedByConstraint
-    );
-
-  if (
-    isFrameLocked(workspace, currentFrame) &&
-    !input.policy.allowPageExpansion &&
-    !input.policy.allowFrameExpansion
-  ) {
-    push(
-      'LOCKED_FRAME_OVERFLOW',
-      `Frame "${currentFrame.geometry.frameId}" on page ${currentFrame.geometry.pageIndex + 1} is locked and cannot accept remaining block "${block.sourceBlockId}".`,
-      'Unlock the frame/page or provide an unlocked continuation frame.',
-      'locked-frame'
-    );
-    return;
-  }
-
-  if (requireNewPage) {
-    if (!input.policy.allowPageExpansion) {
-      push(
-        'PAGE_EXPANSION_DISALLOWED',
-        `Block "${block.sourceBlockId}" requires a continuation page, but allowPageExpansion is false.`,
-        'Enable allowPageExpansion or reduce editorial scope through approved editorial review.',
-        'allowPageExpansion=false'
-      );
-      return;
-    }
-    push(
-      'PAGE_BUDGET_EXHAUSTED',
-      `Block "${block.sourceBlockId}" requires a continuation page, but page budget/limit is exhausted (pages=${workspace.totalPagesAvailable}, targetPageBudget=${input.policy.targetPageBudget}, generatedPages=${workspace.generatedPages.length}/${input.policy.maxContinuationPages}).`,
-      'Increase targetPageBudget / maxContinuationPages within Design DNA limits or seek editorial approval.',
-      'page-budget'
-    );
-    return;
-  }
-
-  if (isFrameLocked(workspace, currentFrame)) {
-    push(
-      'LOCKED_FRAME_OVERFLOW',
-      `Frame "${currentFrame.geometry.frameId}" on locked page ${currentFrame.geometry.pageIndex + 1} overflowed on block "${block.sourceBlockId}".`,
-      'Allow page expansion onto an unlocked continuation page or unlock the current page.',
-      'locked-page'
-    );
-    return;
-  }
-
-  if (!input.policy.allowFrameExpansion && !input.policy.allowPageExpansion) {
-    push(
-      'FRAME_EXPANSION_DISALLOWED',
-      `Frame "${currentFrame.geometry.frameId}" ran out of capacity on block "${block.sourceBlockId}" and expansion is disallowed.`,
-      'Enable allowFrameExpansion or allowPageExpansion within template constraints.',
-      'expansion-disallowed'
-    );
-    return;
-  }
-
-  if (input.policy.allowPageExpansion) {
-    push(
-      'PAGE_BUDGET_EXHAUSTED',
-      `Capacity exhausted on block "${block.sourceBlockId}" after reaching expansion limits (pages=${workspace.totalPagesAvailable}/${input.policy.targetPageBudget}, generatedPages=${workspace.generatedPages.length}/${input.policy.maxContinuationPages}, generatedFrames=${workspace.generatedFrames.length}/${input.policy.maxContinuationFrames}).`,
-      'Increase targetPageBudget or maxContinuationPages within Design DNA limits.',
-      'page-budget'
-    );
-    return;
-  }
-
-  push(
-    'OVERSET_CAPACITY_EXHAUSTED',
-    `Frame capacity exhausted on block "${block.sourceBlockId}" (${remainingChars} chars remaining).`,
-    'Increase maxContinuationFrames, allow page expansion, or review editorial length.',
-    'frame-capacity'
-  );
+  const spec = selectExpansionFailureSpec(workspace, {
+    currentFrame,
+    block,
+    requiredLines,
+    remainingChars,
+    requireNewPage,
+  });
+  workspace.diagnostics.push({
+    ...spec,
+    severity: 'error',
+    storyId: workspace.input.storyId,
+    frameId: currentFrame.geometry.frameId,
+    pageIndex: currentFrame.geometry.pageIndex,
+    blockId: block.sourceBlockId,
+    requiredLines,
+    capacityLines: currentFrame.capacity.totalLines,
+    remainingChars,
+  });
 }

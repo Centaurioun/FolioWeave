@@ -1,17 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import { api, type CompiledManuscriptResponse } from '../../lib/api.ts';
-import { useComposerProfileState } from '../ComposerProfileSelectorCard.tsx';
+import { useComposerProfileState, useComposerProfileSync } from '../ComposerProfileSelectorCard.tsx';
 import {
   type CompiledManuscriptCompositionContract,
   type ContentSegment,
   type IdmlStoryRecord,
   type IdmlStyleRecord,
   type IssueCompositionRequest,
+  type IssuePlanArticleItem,
   type StructuredArticle,
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
 import {
+  type ArticleRoleSummary,
   type BlockDirectEmphasisKey,
   buildProposalInputsKey,
   clearArticleCharacterStyleOverride,
@@ -66,268 +68,213 @@ export interface UseIssueComposerDraftParams {
   disabled: boolean;
 }
 
-export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
-  const {
-    projectId,
-    plan,
-    idmlSources,
-    sourceIdmlFileId,
-    articles,
-    activeStories,
-    styles,
-    confirmed,
-    onConfirmationChange,
-    onCompose,
-    onPlanUpdated,
-    preferredProfileId,
-    handoffArticleId,
-    handoffNonce = 0,
-    status,
-    disabled,
-  } = params;
+type CompiledFetchOutcome = {
+  cacheKey: string;
+  compiled: CompiledManuscriptResponse | null;
+  error: string | null;
+};
 
-  const activeEditableStories = useMemo(() => getActiveEditableStories(activeStories), [activeStories]);
-  const activeEditableStoryIds = useMemo(
-    () => new Set(activeEditableStories.map((story) => story.storyId)),
-    [activeEditableStories]
-  );
+function compiledCacheKey(projectId: string, article: StructuredArticle): string {
+  return `${projectId}:${article.articleId}:${article.sourceSha256}`;
+}
 
-  const plannedArticleIds = useMemo(
-    () => new Set(plan.articles.map((item) => item.articleId)),
-    [plan.articles]
-  );
-  const planByArticleId = useMemo(
-    () => new Map(plan.articles.map((item) => [item.articleId, item])),
-    [plan.articles]
-  );
-  const articlesById = useMemo(
-    () => new Map(articles.map((article) => [article.articleId, article])),
-    [articles]
-  );
-  const storiesById = useMemo(
-    () => new Map(activeStories.map((story) => [story.storyId, story])),
-    [activeStories]
-  );
-  const stylesById = useMemo(
-    () => new Map(styles.map((style) => [style.styleId, style])),
-    [styles]
-  );
-  const paragraphStyles = useMemo(
-    () => styles.filter((style) => style.kind === 'paragraph'),
-    [styles]
-  );
-  const characterStyles = useMemo(
-    () => styles.filter((style) => style.kind === 'character'),
-    [styles]
-  );
-  const plannedNonSampleArticles = useMemo(
-    () => articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)),
-    [articles, plannedArticleIds]
-  );
+async function fetchCompiledArticleReport(
+  projectId: string,
+  article: StructuredArticle
+): Promise<CompiledFetchOutcome> {
+  const cacheKey = compiledCacheKey(projectId, article);
+  try {
+    const compiled = await api.getCompiledManuscript(projectId, article.articleId);
+    return { cacheKey, compiled, error: null };
+  } catch (err) {
+    return {
+      cacheKey,
+      compiled: null,
+      error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
+    };
+  }
+}
 
-  const [mode, setMode] = useState<ComposerMode>('issue');
-  const profileState = useComposerProfileState({ projectId, plan, sourceIdmlFileId, onPlanUpdated });
-  const { selectedProfileId, setSelectedProfileId, isOverflowDnaV3, isOverflowV1, activeProfileRef } = profileState;
-  const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
-    getInitialSelectedArticleIds(articles, plan)
-  );
-  const [viewArticleId, setViewArticleId] = useState<string>(() => selectedArticleIds[0] ?? '');
-  const [articleMappings, setArticleMappings] = useState<ComposerArticleMappings>(() =>
-    seedArticleMappings({
-      selectedArticleIds,
-      plan,
-      sourceIdmlFileId,
-      activeEditableStoryIds,
-    })
-  );
-  const [issueEmphasisPalette, setIssueEmphasisPalette] = useState<IssueEmphasisPaletteState>(() =>
-    createEmptyIssueEmphasisPalette()
-  );
+function mergeCompiledReports(
+  previous: Record<string, CompiledManuscriptResponse>,
+  results: readonly CompiledFetchOutcome[]
+): Record<string, CompiledManuscriptResponse> {
+  let changed = false;
+  const next = { ...previous };
+  for (const item of results) {
+    if (item.compiled) {
+      next[item.cacheKey] = item.compiled;
+      changed = true;
+    }
+  }
+  return changed ? next : previous;
+}
 
-  // Column 1 block inspection filters & pagination
-  const [blockSearch, setBlockSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<string>('all');
-  const [blockedOnly, setBlockedOnly] = useState(false);
-  const [visibleBlockCount, setVisibleBlockCount] = useState(COMPOSER_BLOCKS_PER_PAGE);
-  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<InspectedSourceBlockState | null>(null);
+function mergeCompiledErrors(
+  previous: Record<string, string>,
+  results: readonly CompiledFetchOutcome[]
+): Record<string, string> {
+  const next = { ...previous };
+  for (const item of results) {
+    if (item.compiled) delete next[item.cacheKey];
+    else if (item.error) next[item.cacheKey] = item.error;
+  }
+  return next;
+}
 
-  // Column 3 collapsible per-article block inspector pagination
-  const [expandedArticleBlocks, setExpandedArticleBlocks] = useState<Record<string, number>>({});
-
-  // Compiled manuscript & loss accounting reports cache
-  const [compiledReportsByKey, setCompiledReportsByKey] = useState<Record<string, CompiledManuscriptResponse>>({});
+function useCompiledManuscriptCache(projectId: string, selectedArticles: StructuredArticle[]) {
+  const [compiledReportsByKey, setCompiledReportsByKey] = useState<
+    Record<string, CompiledManuscriptResponse>
+  >({});
   const [compiledErrorsByKey, setCompiledErrorsByKey] = useState<Record<string, string>>({});
 
-  // Keep selectedArticleIds constrained to non-sample planned articles when plan or articles update.
-  useEffect(() => {
-    const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
-    setSelectedArticleIds((previous) => {
-      const filtered = previous.filter((articleId) => allowed.has(articleId));
-      return filtered.length === previous.length ? previous : filtered;
-    });
-  }, [plannedNonSampleArticles]);
-
-  // Seed newly selected articles or prune stories that are no longer active/editable.
-  useEffect(() => {
-    setArticleMappings((previous) => {
-      if (!needsArticleMappingReseed(selectedArticleIds, previous, activeEditableStoryIds)) {
-        return previous;
-      }
-      return seedArticleMappings({
-        selectedArticleIds,
-        plan,
-        sourceIdmlFileId,
-        activeEditableStoryIds,
-        existingMappings: previous,
-      });
-    });
-  }, [selectedArticleIds, plan, sourceIdmlFileId, activeEditableStoryIds]);
-
-  const sourceIdml = useMemo(
-    () => idmlSources.find((file) => file.fileId === sourceIdmlFileId),
-    [idmlSources, sourceIdmlFileId]
-  );
-
-  const selectedArticles = useMemo(
-    () =>
-      selectedArticleIds
-        .map((id) => articlesById.get(id))
-        .filter((article): article is StructuredArticle => Boolean(article)),
-    [selectedArticleIds, articlesById]
-  );
-
   const selectedArticleKeys = useMemo(
-    () =>
-      selectedArticles
-        .map((article) => `${projectId}:${article.articleId}:${article.sourceSha256}`)
-        .join('|'),
+    () => selectedArticles.map((article) => compiledCacheKey(projectId, article)).join('|'),
     [projectId, selectedArticles]
   );
 
   useEffect(() => {
     let cancelled = false;
     const missing = selectedArticles.filter(
-      (article) => !compiledReportsByKey[`${projectId}:${article.articleId}:${article.sourceSha256}`]
+      (article) => !compiledReportsByKey[compiledCacheKey(projectId, article)]
     );
     if (missing.length === 0) return;
-    void Promise.all(
-      missing.map(async (article) => {
-        const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
-        try {
-          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
-          return { cacheKey, compiled, error: null as string | null };
-        } catch (err) {
-          return {
-            cacheKey,
-            compiled: null as CompiledManuscriptResponse | null,
-            error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
-          };
-        }
-      })
-    ).then((results) => {
-      if (cancelled) return;
-      setCompiledReportsByKey((previous) => {
-        let changed = false;
-        const next = { ...previous };
-        for (const item of results) {
-          if (item.compiled) {
-            next[item.cacheKey] = item.compiled;
-            changed = true;
-          }
-        }
-        return changed ? next : previous;
-      });
-      setCompiledErrorsByKey((previous) => {
-        const next = { ...previous };
-        for (const item of results) {
-          if (item.compiled) {
-            delete next[item.cacheKey];
-          } else if (item.error) {
-            next[item.cacheKey] = item.error;
-          }
-        }
-        return next;
-      });
-    });
+    void Promise.all(missing.map((article) => fetchCompiledArticleReport(projectId, article))).then(
+      (results) => {
+        if (cancelled) return;
+        setCompiledReportsByKey((previous) => mergeCompiledReports(previous, results));
+        setCompiledErrorsByKey((previous) => mergeCompiledErrors(previous, results));
+      }
+    );
     return () => {
       cancelled = true;
     };
   }, [projectId, selectedArticleKeys]);
 
-  const currentArticle = useMemo(
-    () => selectedArticles.find((article) => article.articleId === viewArticleId) ?? selectedArticles[0],
-    [selectedArticles, viewArticleId]
-  );
+  return { compiledReportsByKey, compiledErrorsByKey };
+}
 
+function useComposerIndexes(params: Pick<
+  UseIssueComposerDraftParams,
+  'plan' | 'idmlSources' | 'sourceIdmlFileId' | 'articles' | 'activeStories' | 'styles'
+>) {
+  const { plan, idmlSources, sourceIdmlFileId, articles, activeStories, styles } = params;
+  const activeEditableStories = useMemo(() => getActiveEditableStories(activeStories), [activeStories]);
+  const activeEditableStoryIds = useMemo(
+    () => new Set(activeEditableStories.map((story) => story.storyId)),
+    [activeEditableStories]
+  );
+  const plannedArticleIds = useMemo(() => new Set(plan.articles.map((item) => item.articleId)), [plan.articles]);
+  const planByArticleId = useMemo(
+    () => new Map(plan.articles.map((item) => [item.articleId, item])),
+    [plan.articles]
+  );
+  const articlesById = useMemo(() => new Map(articles.map((article) => [article.articleId, article])), [articles]);
+  const storiesById = useMemo(() => new Map(activeStories.map((story) => [story.storyId, story])), [activeStories]);
+  const stylesById = useMemo(() => new Map(styles.map((style) => [style.styleId, style])), [styles]);
+  const paragraphStyles = useMemo(() => styles.filter((style) => style.kind === 'paragraph'), [styles]);
+  const characterStyles = useMemo(() => styles.filter((style) => style.kind === 'character'), [styles]);
+  const plannedNonSampleArticles = useMemo(
+    () => articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)),
+    [articles, plannedArticleIds]
+  );
+  const sourceIdml = useMemo(
+    () => idmlSources.find((file) => file.fileId === sourceIdmlFileId),
+    [idmlSources, sourceIdmlFileId]
+  );
+  return {
+    activeEditableStories,
+    activeEditableStoryIds,
+    planByArticleId,
+    articlesById,
+    storiesById,
+    stylesById,
+    paragraphStyles,
+    characterStyles,
+    plannedNonSampleArticles,
+    sourceIdml,
+  };
+}
+
+function useArticleBlockSummaries(
+  selectedArticles: StructuredArticle[],
+  allowStructuredTablesAndEndnotes: boolean
+) {
   const sortedBlocksByArticleId = useMemo(() => {
     const map = new Map<string, ContentSegment[]>();
     for (const article of selectedArticles) {
-      map.set(
-        article.articleId,
-        [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex)
-      );
+      map.set(article.articleId, [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex));
     }
     return map;
   }, [selectedArticles]);
-
-  // Apply StoryFlowReviewPanel handoff when triggered by editor.
-  useEffect(() => {
-    if (!handoffNonce) return;
-    if (preferredProfileId) {
-      setSelectedProfileId(preferredProfileId);
-    }
-    if (handoffArticleId && plannedNonSampleArticles.some((article) => article.articleId === handoffArticleId)) {
-      setSelectedArticleIds((previous) =>
-        previous.includes(handoffArticleId) ? previous : [handoffArticleId, ...previous]
-      );
-      setViewArticleId(handoffArticleId);
-    }
-  }, [handoffNonce, preferredProfileId, handoffArticleId, plannedNonSampleArticles, setSelectedProfileId]);
-
-  useEffect(() => {
-    if (isOverflowV1 && mode !== 'single') {
-      setMode('single');
-      setSelectedArticleIds((ids) => ids.slice(0, 1));
-    }
-  }, [isOverflowV1, mode]);
 
   const roleSummariesByArticleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeArticleRoles>>();
     for (const article of selectedArticles) {
       const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleRoles(blocks, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 }));
+      map.set(article.articleId, summarizeArticleRoles(blocks, { allowStructuredTablesAndEndnotes }));
     }
     return map;
-  }, [selectedArticles, sortedBlocksByArticleId, isOverflowDnaV3]);
+  }, [selectedArticles, sortedBlocksByArticleId, allowStructuredTablesAndEndnotes]);
 
   const styleGroupsByArticleId = useMemo(() => {
     const map = new Map<string, ReturnType<typeof summarizeArticleStyleGroups>>();
     for (const article of selectedArticles) {
       const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleStyleGroups(blocks, { allowStructuredTablesAndEndnotes: isOverflowDnaV3 }));
+      map.set(article.articleId, summarizeArticleStyleGroups(blocks, { allowStructuredTablesAndEndnotes }));
     }
     return map;
-  }, [selectedArticles, sortedBlocksByArticleId, isOverflowDnaV3]);
+  }, [selectedArticles, sortedBlocksByArticleId, allowStructuredTablesAndEndnotes]);
 
-  const currentBlocks = useMemo(
-    () => (currentArticle ? sortedBlocksByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, sortedBlocksByArticleId]
-  );
+  return { sortedBlocksByArticleId, roleSummariesByArticleId, styleGroupsByArticleId };
+}
 
-  const currentRoleSummaries = useMemo(
-    () => (currentArticle ? roleSummariesByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, roleSummariesByArticleId]
-  );
+interface BlockInspectionContext {
+  projectId: string;
+  sourceIdmlFileId: string;
+  articleId: string | undefined;
+  blockSearch: string;
+  roleFilter: string;
+  blockedOnly: boolean;
+}
 
-  const currentStyleGroups = useMemo(
-    () => (currentArticle ? styleGroupsByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, styleGroupsByArticleId]
+function isMatchingInspectedBlock(
+  inspected: InspectedSourceBlockState | null,
+  ctx: BlockInspectionContext
+): inspected is InspectedSourceBlockState {
+  if (!inspected) return false;
+  if (inspected.projectId !== ctx.projectId || inspected.sourceIdmlFileId !== ctx.sourceIdmlFileId) return false;
+  if (inspected.articleId !== ctx.articleId) return false;
+  return (
+    inspected.blockSearch === ctx.blockSearch &&
+    inspected.roleFilter === ctx.roleFilter &&
+    inspected.blockedOnly === ctx.blockedOnly
   );
+}
 
-  const currentBlockedCount = useMemo(
-    () => currentRoleSummaries.reduce((sum, item) => sum + item.blockedCount, 0),
-    [currentRoleSummaries]
-  );
+interface UseBlockInspectionParams {
+  projectId: string;
+  sourceIdmlFileId: string;
+  currentArticle: StructuredArticle | undefined;
+  currentBlocks: ContentSegment[];
+  currentRoleSummaries: ArticleRoleSummary[];
+  allowStructuredTablesAndEndnotes: boolean;
+}
+
+function useComposerBlockInspection(params: UseBlockInspectionParams) {
+  const {
+    projectId,
+    sourceIdmlFileId,
+    currentArticle,
+    currentBlocks,
+    currentRoleSummaries,
+    allowStructuredTablesAndEndnotes,
+  } = params;
+  const [blockSearch, setBlockSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [blockedOnly, setBlockedOnly] = useState(false);
+  const [visibleBlockCount, setVisibleBlockCount] = useState(COMPOSER_BLOCKS_PER_PAGE);
+  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<InspectedSourceBlockState | null>(null);
 
   const filteredCurrentBlocks = useMemo(
     () =>
@@ -335,25 +282,35 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
         searchQuery: blockSearch,
         roleFilter,
         blockedOnly,
-        allowStructuredTablesAndEndnotes: isOverflowDnaV3,
+        allowStructuredTablesAndEndnotes,
       }),
-    [currentBlocks, blockSearch, roleFilter, blockedOnly, isOverflowDnaV3]
+    [currentBlocks, blockSearch, roleFilter, blockedOnly, allowStructuredTablesAndEndnotes]
   );
-
   const visibleCurrentBlocks = useMemo(
     () => filteredCurrentBlocks.slice(0, visibleBlockCount),
     [filteredCurrentBlocks, visibleBlockCount]
   );
+  const matchesInspected = isMatchingInspectedBlock(inspectedSourceBlock, {
+    projectId,
+    sourceIdmlFileId,
+    articleId: currentArticle?.articleId,
+    blockSearch,
+    roleFilter,
+    blockedOnly,
+  });
+  const inspectedBlock = matchesInspected
+    ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
+    : null;
 
-  const inspectedBlock =
-    inspectedSourceBlock?.projectId === projectId &&
-    inspectedSourceBlock.sourceIdmlFileId === sourceIdmlFileId &&
-    inspectedSourceBlock.articleId === currentArticle?.articleId &&
-    inspectedSourceBlock.blockSearch === blockSearch &&
-    inspectedSourceBlock.roleFilter === roleFilter &&
-    inspectedSourceBlock.blockedOnly === blockedOnly
-      ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
-      : null;
+  useEffect(() => {
+    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
+  }, [currentArticle?.articleId, blockSearch, roleFilter, blockedOnly]);
+
+  useEffect(() => {
+    if (roleFilter !== 'all' && !currentRoleSummaries.some((summary) => summary.role === roleFilter)) {
+      setRoleFilter('all');
+    }
+  }, [currentRoleSummaries, roleFilter]);
 
   const openBlockForInspection = (sourceBlockId: string) => {
     setInspectedSourceBlock({
@@ -367,108 +324,46 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
     });
   };
 
-  const closeBlockInspection = () => setInspectedSourceBlock(null);
-  const loadMoreVisibleBlocks = () => setVisibleBlockCount((count) => count + COMPOSER_BLOCKS_PER_PAGE);
+  return {
+    blockSearch,
+    setBlockSearch,
+    roleFilter,
+    setRoleFilter,
+    blockedOnly,
+    setBlockedOnly,
+    filteredCurrentBlocks,
+    visibleCurrentBlocks,
+    inspectedBlock,
+    openBlockForInspection,
+    closeBlockInspection: () => setInspectedSourceBlock(null),
+    loadMoreVisibleBlocks: () => setVisibleBlockCount((count) => count + COMPOSER_BLOCKS_PER_PAGE),
+  };
+}
 
-  // Reset pagination when switching active article or changing Column 1 filters.
-  useEffect(() => {
-    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
-  }, [currentArticle?.articleId, blockSearch, roleFilter, blockedOnly]);
+function attachCompiledReadiness(
+  item: ReturnType<typeof evaluateArticleReadiness>[number],
+  projectId: string,
+  compiledReportsByKey: Record<string, CompiledManuscriptResponse>,
+  compiledErrorsByKey: Record<string, string>
+): ArticleReadinessWithCompiled {
+  const cacheKey = compiledCacheKey(projectId, item.article);
+  const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
+  const compiledError = compiledErrorsByKey[cacheKey] ?? null;
+  const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
+  return {
+    ...item,
+    compiledEntry,
+    compiledError,
+    lossReportUnsupported,
+    ready: item.ready && !lossReportUnsupported && Boolean(compiledEntry),
+  };
+}
 
-  // Reset roleFilter if the active article does not contain the currently selected role.
-  useEffect(() => {
-    if (roleFilter !== 'all' && !currentRoleSummaries.some((summary) => summary.role === roleFilter)) {
-      setRoleFilter('all');
-    }
-  }, [currentRoleSummaries, roleFilter]);
-
-  const otherArticleStoryIds = useMemo(
-    () => computeOtherArticleStoryIds(selectedArticleIds, currentArticle?.articleId, articleMappings),
-    [selectedArticleIds, currentArticle?.articleId, articleMappings]
-  );
-
-  const availableStoriesForCurrentArticle = useMemo(
-    () => activeEditableStories.filter((story) => !otherArticleStoryIds.has(story.storyId)),
-    [activeEditableStories, otherArticleStoryIds]
-  );
-
-  const compiledContractsByArticleId = useMemo(() => {
-    const map = new Map<string, CompiledManuscriptCompositionContract | null>();
-    for (const article of selectedArticles) {
-      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
-      map.set(article.articleId, compiledReportsByKey[cacheKey]?.contract ?? null);
-    }
-    return map;
-  }, [selectedArticles, projectId, compiledReportsByKey]);
-
-  const issueEmphasisRequirements = useMemo(
-    () =>
-      summarizeIssueEmphasisRequirements({
-        selectedArticles,
-        sortedBlocksByArticleId,
-        styleGroupsByArticleId,
-        compiledContractsByArticleId,
-      }),
-    [selectedArticles, sortedBlocksByArticleId, styleGroupsByArticleId, compiledContractsByArticleId]
-  );
-
-  const articleReadiness: ArticleReadinessWithCompiled[] = useMemo(
-    () =>
-      evaluateArticleReadiness({
-        selectedArticles,
-        sortedBlocksByArticleId,
-        roleSummariesByArticleId,
-        styleGroupsByArticleId,
-        compiledContractsByArticleId,
-        issueEmphasisPalette,
-        articleMappings,
-        activeEditableStoryIds,
-        allowStructuredTablesAndEndnotes: isOverflowDnaV3,
-      }).map((item) => {
-        const cacheKey = `${projectId}:${item.article.articleId}:${item.article.sourceSha256}`;
-        const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
-        const compiledError = compiledErrorsByKey[cacheKey] ?? null;
-        const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
-        return {
-          ...item,
-          compiledEntry,
-          compiledError,
-          lossReportUnsupported,
-          ready: item.ready && !lossReportUnsupported && Boolean(compiledEntry),
-        };
-      }),
-    [
-      selectedArticles,
-      sortedBlocksByArticleId,
-      roleSummariesByArticleId,
-      styleGroupsByArticleId,
-      compiledContractsByArticleId,
-      issueEmphasisPalette,
-      articleMappings,
-      activeEditableStoryIds,
-      projectId,
-      compiledReportsByKey,
-      compiledErrorsByKey,
-      isOverflowDnaV3,
-    ]
-  );
-
-  const totalSelectedBlocks = useMemo(
-    () => articleReadiness.reduce((sum, item) => sum + item.blocks.length, 0),
-    [articleReadiness]
-  );
-
-  const readyArticleCount = useMemo(
-    () => articleReadiness.filter((item) => item.ready).length,
-    [articleReadiness]
-  );
-
-  const allTargetsDistinct = useMemo(
-    () => new Set(articleReadiness.map((item) => item.targetStoryId).filter(Boolean)).size === articleReadiness.length,
-    [articleReadiness]
-  );
-
-  const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
+function summarizeReadinessTotals(articleReadiness: readonly ArticleReadinessWithCompiled[]) {
+  const totalSelectedBlocks = articleReadiness.reduce((sum, item) => sum + item.blocks.length, 0);
+  const readyArticleCount = articleReadiness.filter((item) => item.ready).length;
+  const distinctTargets = new Set(articleReadiness.map((item) => item.targetStoryId).filter(Boolean)).size;
+  const allTargetsDistinct = distinctTargets === articleReadiness.length;
   const allLossReportsLoaded =
     articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
   const allReady =
@@ -476,21 +371,305 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
     readyArticleCount === articleReadiness.length &&
     allTargetsDistinct &&
     allLossReportsLoaded;
-  const busy = status === 'loading';
+  return { totalSelectedBlocks, readyArticleCount, allTargetsDistinct, allReady };
+}
 
-  const proposalInputsKey = useMemo(
+interface UseArticleReadinessParams {
+  projectId: string;
+  selectedArticles: StructuredArticle[];
+  sortedBlocksByArticleId: Map<string, ContentSegment[]>;
+  roleSummariesByArticleId: Map<string, ReturnType<typeof summarizeArticleRoles>>;
+  styleGroupsByArticleId: Map<string, ReturnType<typeof summarizeArticleStyleGroups>>;
+  issueEmphasisPalette: IssueEmphasisPaletteState;
+  articleMappings: ComposerArticleMappings;
+  activeEditableStoryIds: ReadonlySet<string>;
+  compiledReportsByKey: Record<string, CompiledManuscriptResponse>;
+  compiledErrorsByKey: Record<string, string>;
+  allowStructuredTablesAndEndnotes: boolean;
+}
+
+function useArticleReadinessState(params: UseArticleReadinessParams) {
+  const compiledContractsByArticleId = useMemo(() => {
+    const map = new Map<string, CompiledManuscriptCompositionContract | null>();
+    for (const article of params.selectedArticles) {
+      const entry = params.compiledReportsByKey[compiledCacheKey(params.projectId, article)];
+      map.set(article.articleId, entry?.contract ?? null);
+    }
+    return map;
+  }, [params.selectedArticles, params.projectId, params.compiledReportsByKey]);
+
+  const issueEmphasisRequirements = useMemo(
+    () =>
+      summarizeIssueEmphasisRequirements({
+        selectedArticles: params.selectedArticles,
+        sortedBlocksByArticleId: params.sortedBlocksByArticleId,
+        styleGroupsByArticleId: params.styleGroupsByArticleId,
+        compiledContractsByArticleId,
+      }),
+    [
+      params.selectedArticles,
+      params.sortedBlocksByArticleId,
+      params.styleGroupsByArticleId,
+      compiledContractsByArticleId,
+    ]
+  );
+
+  const articleReadiness = useMemo(
+    () =>
+      evaluateArticleReadiness({
+        selectedArticles: params.selectedArticles,
+        sortedBlocksByArticleId: params.sortedBlocksByArticleId,
+        roleSummariesByArticleId: params.roleSummariesByArticleId,
+        styleGroupsByArticleId: params.styleGroupsByArticleId,
+        compiledContractsByArticleId,
+        issueEmphasisPalette: params.issueEmphasisPalette,
+        articleMappings: params.articleMappings,
+        activeEditableStoryIds: params.activeEditableStoryIds,
+        allowStructuredTablesAndEndnotes: params.allowStructuredTablesAndEndnotes,
+      }).map((item) =>
+        attachCompiledReadiness(item, params.projectId, params.compiledReportsByKey, params.compiledErrorsByKey)
+      ),
+    [params, compiledContractsByArticleId]
+  );
+
+  const totals = useMemo(() => summarizeReadinessTotals(articleReadiness), [articleReadiness]);
+  return { compiledContractsByArticleId, issueEmphasisRequirements, articleReadiness, ...totals };
+}
+
+interface EmphasisMutationContext {
+  issueEmphasisPalette: IssueEmphasisPaletteState;
+  setArticleMappings: Dispatch<SetStateAction<ComposerArticleMappings>>;
+  setIssueEmphasisPalette: Dispatch<SetStateAction<IssueEmphasisPaletteState>>;
+}
+
+function createDirectEmphasisHandlers(ctx: EmphasisMutationContext) {
+  return {
+    updateIssueDirectEmphasis: (key: BlockDirectEmphasisKey, value: string) => {
+      ctx.setIssueEmphasisPalette((previous) => ({
+        ...previous,
+        direct: { ...previous.direct, [key]: value || null },
+      }));
+    },
+    toggleArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, enabled: boolean) => {
+      ctx.setArticleMappings((previous) =>
+        enabled
+          ? setArticleDirectEmphasisOverride(previous, articleId, key, ctx.issueEmphasisPalette.direct[key] ?? null)
+          : clearArticleDirectEmphasisOverride(previous, articleId, key)
+      );
+    },
+    updateArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, value: string) => {
+      ctx.setArticleMappings((previous) =>
+        setArticleDirectEmphasisOverride(previous, articleId, key, value || null)
+      );
+    },
+  };
+}
+
+function createCharacterStyleEmphasisHandlers(ctx: EmphasisMutationContext) {
+  return {
+    updateIssueCharacterStyleEmphasis: (styleName: string, value: string) => {
+      ctx.setIssueEmphasisPalette((previous) => ({
+        ...previous,
+        characterStyles: { ...previous.characterStyles, [styleName]: value || null },
+      }));
+    },
+    toggleArticleCharacterStyleOverride: (articleId: string, styleName: string, enabled: boolean) => {
+      ctx.setArticleMappings((previous) =>
+        enabled
+          ? setArticleCharacterStyleOverride(
+              previous,
+              articleId,
+              styleName,
+              ctx.issueEmphasisPalette.characterStyles[styleName] ?? null
+            )
+          : clearArticleCharacterStyleOverride(previous, articleId, styleName)
+      );
+    },
+    updateArticleCharacterStyleOverride: (articleId: string, styleName: string, value: string) => {
+      ctx.setArticleMappings((previous) =>
+        setArticleCharacterStyleOverride(previous, articleId, styleName, value || null)
+      );
+    },
+  };
+}
+
+function createEmphasisMutationHandlers(ctx: EmphasisMutationContext) {
+  return {
+    ...createDirectEmphasisHandlers(ctx),
+    ...createCharacterStyleEmphasisHandlers(ctx),
+  };
+}
+
+interface SelectionMutationContext {
+  selectedArticleIds: string[];
+  viewArticleId: string;
+  planByArticleId: ReadonlyMap<string, IssuePlanArticleItem>;
+  setMode: Dispatch<SetStateAction<ComposerMode>>;
+  setSelectedArticleIds: Dispatch<SetStateAction<string[]>>;
+  setViewArticleId: Dispatch<SetStateAction<string>>;
+  setArticleMappings: Dispatch<SetStateAction<ComposerArticleMappings>>;
+  setExpandedArticleBlocks: Dispatch<SetStateAction<Record<string, number>>>;
+}
+
+function createSelectionMutationHandlers(ctx: SelectionMutationContext) {
+  return {
+    selectMode: (nextMode: ComposerMode) => {
+      ctx.setMode(nextMode);
+      if (nextMode === 'single') ctx.setSelectedArticleIds((ids) => ids.slice(0, 1));
+    },
+    updateArticleStory: (articleId: string, targetStoryId: string) => {
+      ctx.setArticleMappings((previous) =>
+        applyArticleStoryUpdate(previous, articleId, targetStoryId, ctx.planByArticleId)
+      );
+    },
+    updateRoleStyle: (
+      articleId: string,
+      role: string,
+      field: 'paragraphStyleId' | 'characterStyleId',
+      value: string
+    ) => {
+      ctx.setArticleMappings((previous) => applyRoleStyleUpdate(previous, articleId, role, field, value));
+    },
+    toggleArticle: (articleId: string, checked: boolean) => {
+      const next = checked
+        ? ctx.selectedArticleIds.includes(articleId)
+          ? ctx.selectedArticleIds
+          : [...ctx.selectedArticleIds, articleId]
+        : ctx.selectedArticleIds.filter((id) => id !== articleId);
+      ctx.setSelectedArticleIds(next);
+      if (!next.includes(ctx.viewArticleId)) ctx.setViewArticleId(next[0] ?? '');
+    },
+    toggleExpandedArticleBlocks: (articleId: string) => {
+      ctx.setExpandedArticleBlocks((previous) => toggleExpandedArticleLimit(previous, articleId));
+    },
+    loadMoreExpandedArticleBlocks: (articleId: string) => {
+      ctx.setExpandedArticleBlocks((previous) => incrementExpandedArticleLimit(previous, articleId));
+    },
+  };
+}
+
+function useArticleSelectionSync(params: {
+  plannedNonSampleArticles: StructuredArticle[];
+  selectedArticleIds: string[];
+  plan: VersionedIssuePlan;
+  sourceIdmlFileId: string;
+  activeEditableStoryIds: ReadonlySet<string>;
+  setSelectedArticleIds: Dispatch<SetStateAction<string[]>>;
+  setArticleMappings: Dispatch<SetStateAction<ComposerArticleMappings>>;
+}) {
+  const {
+    plannedNonSampleArticles,
+    selectedArticleIds,
+    plan,
+    sourceIdmlFileId,
+    activeEditableStoryIds,
+    setSelectedArticleIds,
+    setArticleMappings,
+  } = params;
+
+  useEffect(() => {
+    const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
+    setSelectedArticleIds((previous) => {
+      const filtered = previous.filter((articleId) => allowed.has(articleId));
+      return filtered.length === previous.length ? previous : filtered;
+    });
+  }, [plannedNonSampleArticles, setSelectedArticleIds]);
+
+  useEffect(() => {
+    setArticleMappings((previous) => {
+      if (!needsArticleMappingReseed(selectedArticleIds, previous, activeEditableStoryIds)) {
+        return previous;
+      }
+      return seedArticleMappings({
+        selectedArticleIds,
+        plan,
+        sourceIdmlFileId,
+        activeEditableStoryIds,
+        existingMappings: previous,
+      });
+    });
+  }, [selectedArticleIds, plan, sourceIdmlFileId, activeEditableStoryIds, setArticleMappings]);
+}
+
+function lookupMapArray<T>(id: string | undefined, map: ReadonlyMap<string, T[]>): T[] {
+  if (!id) return [];
+  return map.get(id) ?? [];
+}
+
+function useCurrentArticleContext(params: {
+  selectedArticles: StructuredArticle[];
+  selectedArticleIds: string[];
+  viewArticleId: string;
+  activeEditableStories: IdmlStoryRecord[];
+  articleMappings: ComposerArticleMappings;
+  summaries: ReturnType<typeof useArticleBlockSummaries>;
+}) {
+  const { selectedArticles, selectedArticleIds, viewArticleId, activeEditableStories, articleMappings, summaries } =
+    params;
+  const currentArticle = useMemo(
+    () => selectedArticles.find((article) => article.articleId === viewArticleId) ?? selectedArticles[0],
+    [selectedArticles, viewArticleId]
+  );
+  const currentId = currentArticle?.articleId;
+  const currentBlocks = useMemo(
+    () => lookupMapArray(currentId, summaries.sortedBlocksByArticleId),
+    [currentId, summaries.sortedBlocksByArticleId]
+  );
+  const currentRoleSummaries = useMemo(
+    () => lookupMapArray(currentId, summaries.roleSummariesByArticleId),
+    [currentId, summaries.roleSummariesByArticleId]
+  );
+  const currentStyleGroups = useMemo(
+    () => lookupMapArray(currentId, summaries.styleGroupsByArticleId),
+    [currentId, summaries.styleGroupsByArticleId]
+  );
+  const currentBlockedCount = useMemo(
+    () => currentRoleSummaries.reduce((sum, item) => sum + item.blockedCount, 0),
+    [currentRoleSummaries]
+  );
+  const otherArticleStoryIds = useMemo(
+    () => computeOtherArticleStoryIds(selectedArticleIds, currentId, articleMappings),
+    [selectedArticleIds, currentId, articleMappings]
+  );
+  const availableStoriesForCurrentArticle = useMemo(
+    () => activeEditableStories.filter((story) => !otherArticleStoryIds.has(story.storyId)),
+    [activeEditableStories, otherArticleStoryIds]
+  );
+  return {
+    currentArticle,
+    currentBlocks,
+    currentRoleSummaries,
+    currentStyleGroups,
+    currentBlockedCount,
+    availableStoriesForCurrentArticle,
+  };
+}
+
+function useComposerProposalKey(params: {
+  mode: ComposerMode;
+  selectedProfileId: string;
+  activeProfileSha: string | null;
+  selectedArticleIds: string[];
+  sourceIdmlFileId: string;
+  sourceHash: string | undefined;
+  projectId: string;
+  plan: VersionedIssuePlan;
+  articleReadiness: ArticleReadinessWithCompiled[];
+  articleMappings: ComposerArticleMappings;
+}) {
+  return useMemo(
     () =>
       buildProposalInputsKey({
-        mode,
-        selectedProfileId,
-        activeProfileSha: activeProfileRef?.profileContentSha256 ?? null,
-        selectedArticleIds,
-        sourceIdmlFileId,
-        sourceHash: sourceIdml?.sha256,
-        projectId,
-        planId: plan.planId,
-        planVersion: plan.version,
-        articles: articleReadiness.map(
+        mode: params.mode,
+        selectedProfileId: params.selectedProfileId,
+        activeProfileSha: params.activeProfileSha,
+        selectedArticleIds: params.selectedArticleIds,
+        sourceIdmlFileId: params.sourceIdmlFileId,
+        sourceHash: params.sourceHash,
+        projectId: params.projectId,
+        planId: params.plan.planId,
+        planVersion: params.plan.version,
+        articles: params.articleReadiness.map(
           ({ article, compiledEntry, blocks, styleGroups, targetStoryId, resolvedEmphasis }) => ({
             article,
             lossReportDigest: compiledEntry?.lossReportDigest ?? null,
@@ -500,233 +679,293 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
             resolvedEmphasis,
           })
         ),
-        articleMappings,
+        articleMappings: params.articleMappings,
       }),
-    [
-      mode,
-      selectedProfileId,
-      activeProfileRef?.profileContentSha256,
-      selectedArticleIds,
-      sourceIdmlFileId,
-      sourceIdml?.sha256,
-      projectId,
-      plan.planId,
-      plan.version,
-      articleReadiness,
-      articleMappings,
-    ]
+    [params]
   );
+}
 
+function resolveCurrentTargetStoryId(
+  mapping: ComposerArticleMappings[string] | undefined,
+  activeEditableStoryIds: ReadonlySet<string>
+): string {
+  const mappedStoryId = mapping?.targetStoryId;
+  if (!mappedStoryId || !activeEditableStoryIds.has(mappedStoryId)) return '';
+  return mappedStoryId;
+}
+
+function deriveCurrentArticleStatus(params: {
+  currentArticle: StructuredArticle | undefined;
+  articleMappings: ComposerArticleMappings;
+  articleReadiness: readonly ArticleReadinessWithCompiled[];
+  issueEmphasisRequirements: ReturnType<typeof summarizeIssueEmphasisRequirements>;
+  activeEditableStoryIds: ReadonlySet<string>;
+}) {
+  const { currentArticle, articleMappings, articleReadiness, issueEmphasisRequirements, activeEditableStoryIds } =
+    params;
+  const currentId = currentArticle?.articleId;
+  const currentArticleMapping = currentId ? articleMappings[currentId] : undefined;
+  const currentArticleReadiness = currentId
+    ? articleReadiness.find((item) => item.article.articleId === currentId)
+    : undefined;
+  const currentArticleEmphasisRequirements = currentId
+    ? issueEmphasisRequirements.byArticleId.get(currentId)
+    : undefined;
+  const hasIssueEmphasisRequirements =
+    issueEmphasisRequirements.directEmphasisKeys.length > 0 ||
+    issueEmphasisRequirements.characterStyles.length > 0;
+  return {
+    currentArticleMapping,
+    currentArticleReadiness,
+    currentArticleEmphasisRequirements,
+    hasIssueEmphasisRequirements,
+    currentTargetStoryId: resolveCurrentTargetStoryId(currentArticleMapping, activeEditableStoryIds),
+  };
+}
+
+function useComposerCoreState(params: {
+  articles: StructuredArticle[];
+  plan: VersionedIssuePlan;
+  sourceIdmlFileId: string;
+  activeEditableStoryIds: ReadonlySet<string>;
+}) {
+  const [mode, setMode] = useState<ComposerMode>('issue');
+  const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
+    getInitialSelectedArticleIds(params.articles, params.plan)
+  );
+  const [viewArticleId, setViewArticleId] = useState<string>(() => selectedArticleIds[0] ?? '');
+  const [articleMappings, setArticleMappings] = useState<ComposerArticleMappings>(() =>
+    seedArticleMappings({
+      selectedArticleIds,
+      plan: params.plan,
+      sourceIdmlFileId: params.sourceIdmlFileId,
+      activeEditableStoryIds: params.activeEditableStoryIds,
+    })
+  );
+  const [issueEmphasisPalette, setIssueEmphasisPalette] = useState<IssueEmphasisPaletteState>(() =>
+    createEmptyIssueEmphasisPalette()
+  );
+  const [expandedArticleBlocks, setExpandedArticleBlocks] = useState<Record<string, number>>({});
+  return {
+    mode,
+    setMode,
+    selectedArticleIds,
+    setSelectedArticleIds,
+    viewArticleId,
+    setViewArticleId,
+    articleMappings,
+    setArticleMappings,
+    issueEmphasisPalette,
+    setIssueEmphasisPalette,
+    expandedArticleBlocks,
+    setExpandedArticleBlocks,
+  };
+}
+
+function useComposerDraftOrchestration(
+  params: UseIssueComposerDraftParams,
+  indexes: ReturnType<typeof useComposerIndexes>,
+  core: ReturnType<typeof useComposerCoreState>,
+  allowStructuredTablesAndEndnotes: boolean
+) {
+  const selectedArticles = useMemo(
+    () =>
+      core.selectedArticleIds
+        .map((id) => indexes.articlesById.get(id))
+        .filter((article): article is StructuredArticle => Boolean(article)),
+    [core.selectedArticleIds, indexes.articlesById]
+  );
+  const cache = useCompiledManuscriptCache(params.projectId, selectedArticles);
+  const summaries = useArticleBlockSummaries(selectedArticles, allowStructuredTablesAndEndnotes);
+  const current = useCurrentArticleContext({
+    selectedArticles,
+    selectedArticleIds: core.selectedArticleIds,
+    viewArticleId: core.viewArticleId,
+    activeEditableStories: indexes.activeEditableStories,
+    articleMappings: core.articleMappings,
+    summaries,
+  });
+  const inspection = useComposerBlockInspection({
+    projectId: params.projectId,
+    sourceIdmlFileId: params.sourceIdmlFileId,
+    currentArticle: current.currentArticle,
+    currentBlocks: current.currentBlocks,
+    currentRoleSummaries: current.currentRoleSummaries,
+    allowStructuredTablesAndEndnotes,
+  });
+  const readiness = useArticleReadinessState({
+    projectId: params.projectId,
+    selectedArticles,
+    ...summaries,
+    issueEmphasisPalette: core.issueEmphasisPalette,
+    articleMappings: core.articleMappings,
+    activeEditableStoryIds: indexes.activeEditableStoryIds,
+    ...cache,
+    allowStructuredTablesAndEndnotes,
+  });
+  return { selectedArticles, current, inspection, readiness };
+}
+
+function buildComposerDraftReturn(parts: {
+  indexes: ReturnType<typeof useComposerIndexes>;
+  core: ReturnType<typeof useComposerCoreState>;
+  orchestration: ReturnType<typeof useComposerDraftOrchestration>;
+  confirmation: ReturnType<typeof useProposalConfirmation>;
+  profileState: ReturnType<typeof useComposerProfileState>;
+  modeCountValid: boolean;
+  busy: boolean;
+}) {
+  const { indexes, core, orchestration, confirmation, profileState, modeCountValid, busy } = parts;
+  const { selectedArticles, current, inspection, readiness } = orchestration;
+  const emphasisMutations = createEmphasisMutationHandlers({
+    issueEmphasisPalette: core.issueEmphasisPalette,
+    setArticleMappings: core.setArticleMappings,
+    setIssueEmphasisPalette: core.setIssueEmphasisPalette,
+  });
+  const selectionMutations = createSelectionMutationHandlers({
+    selectedArticleIds: core.selectedArticleIds,
+    viewArticleId: core.viewArticleId,
+    planByArticleId: indexes.planByArticleId,
+    setMode: core.setMode,
+    setSelectedArticleIds: core.setSelectedArticleIds,
+    setViewArticleId: core.setViewArticleId,
+    setArticleMappings: core.setArticleMappings,
+    setExpandedArticleBlocks: core.setExpandedArticleBlocks,
+  });
+  const derivedStatus = deriveCurrentArticleStatus({
+    currentArticle: current.currentArticle,
+    articleMappings: core.articleMappings,
+    articleReadiness: readiness.articleReadiness,
+    issueEmphasisRequirements: readiness.issueEmphasisRequirements,
+    activeEditableStoryIds: indexes.activeEditableStoryIds,
+  });
+  return {
+    activeEditableStories: indexes.activeEditableStories,
+    planByArticleId: indexes.planByArticleId,
+    storiesById: indexes.storiesById,
+    stylesById: indexes.stylesById,
+    paragraphStyles: indexes.paragraphStyles,
+    characterStyles: indexes.characterStyles,
+    plannedNonSampleArticles: indexes.plannedNonSampleArticles,
+    mode: core.mode,
+    selectedArticleIds: core.selectedArticleIds,
+    articleMappings: core.articleMappings,
+    issueEmphasisPalette: core.issueEmphasisPalette,
+    expandedArticleBlocks: core.expandedArticleBlocks,
+    proposalDigest: confirmation.proposalDigest,
+    digestPending: confirmation.digestPending,
+    sourceIdml: indexes.sourceIdml,
+    selectedArticles,
+    setViewArticleId: core.setViewArticleId,
+    ...current,
+    ...inspection,
+    issueEmphasisRequirements: readiness.issueEmphasisRequirements,
+    articleReadiness: readiness.articleReadiness,
+    totalSelectedBlocks: readiness.totalSelectedBlocks,
+    readyArticleCount: readiness.readyArticleCount,
+    allTargetsDistinct: readiness.allTargetsDistinct,
+    modeCountValid,
+    allReady: readiness.allReady,
+    busy,
+    canCompose: confirmation.canCompose,
+    ...emphasisMutations,
+    ...selectionMutations,
+    handleConfirm: confirmation.handleConfirm,
+    buildProposal: confirmation.buildProposal,
+    ...derivedStatus,
+    profileState,
+    isOverflowDnaV3: profileState.isOverflowDnaV3,
+  };
+}
+
+export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
+  const {
+    projectId,
+    plan,
+    sourceIdmlFileId,
+    articles,
+    confirmed,
+    onConfirmationChange,
+    onCompose,
+    onPlanUpdated,
+    preferredProfileId,
+    handoffArticleId,
+    handoffNonce = 0,
+    status,
+    disabled,
+  } = params;
+  const indexes = useComposerIndexes(params);
+  const core = useComposerCoreState({
+    articles,
+    plan,
+    sourceIdmlFileId,
+    activeEditableStoryIds: indexes.activeEditableStoryIds,
+  });
+  const profileState = useComposerProfileState({ projectId, plan, sourceIdmlFileId, onPlanUpdated });
+  useComposerProfileSync({
+    handoffNonce,
+    preferredProfileId,
+    handoffArticleId,
+    plannedNonSampleArticles: indexes.plannedNonSampleArticles,
+    isOverflowV1: profileState.isOverflowV1,
+    mode: core.mode,
+    setMode: core.setMode,
+    setSelectedProfileId: profileState.setSelectedProfileId,
+    setSelectedArticleIds: core.setSelectedArticleIds,
+    setViewArticleId: core.setViewArticleId,
+  });
+  useArticleSelectionSync({
+    plannedNonSampleArticles: indexes.plannedNonSampleArticles,
+    selectedArticleIds: core.selectedArticleIds,
+    plan,
+    sourceIdmlFileId,
+    activeEditableStoryIds: indexes.activeEditableStoryIds,
+    setSelectedArticleIds: core.setSelectedArticleIds,
+    setArticleMappings: core.setArticleMappings,
+  });
+  const orchestration = useComposerDraftOrchestration(params, indexes, core, profileState.isOverflowDnaV3);
+  const modeCountValid =
+    core.mode === 'single' ? orchestration.selectedArticles.length === 1 : orchestration.selectedArticles.length >= 2;
+  const busy = status === 'loading';
+  const proposalInputsKey = useComposerProposalKey({
+    mode: core.mode,
+    selectedProfileId: profileState.selectedProfileId,
+    activeProfileSha: profileState.activeProfileRef?.profileContentSha256 ?? null,
+    selectedArticleIds: core.selectedArticleIds,
+    sourceIdmlFileId,
+    sourceHash: indexes.sourceIdml?.sha256,
+    projectId,
+    plan,
+    articleReadiness: orchestration.readiness.articleReadiness,
+    articleMappings: core.articleMappings,
+  });
   const confirmation = useProposalConfirmation({
     projectId,
     plan,
-    sourceIdml,
-    mode,
-    articleReadiness,
-    articleMappings,
-    issueEmphasisPalette,
-    compiledContractsByArticleId,
+    sourceIdml: indexes.sourceIdml,
+    mode: core.mode,
+    articleReadiness: orchestration.readiness.articleReadiness,
+    articleMappings: core.articleMappings,
+    issueEmphasisPalette: core.issueEmphasisPalette,
+    compiledContractsByArticleId: orchestration.readiness.compiledContractsByArticleId,
     proposalInputsKey,
     ensurePlanBoundForSigning: profileState.ensurePlanBoundForSigning,
     requestProfileOptions: profileState.requestProfileOptions,
     modeCountValid,
-    allReady,
+    allReady: orchestration.readiness.allReady,
     confirmed,
     onConfirmationChange,
     onCompose,
     busy,
     disabled,
   });
-
-  const selectMode = (nextMode: ComposerMode) => {
-    setMode(nextMode);
-    if (nextMode === 'single') {
-      setSelectedArticleIds((ids) => ids.slice(0, 1));
-    }
-  };
-
-  const updateArticleStory = (articleId: string, targetStoryId: string) => {
-    setArticleMappings((previous) =>
-      applyArticleStoryUpdate(previous, articleId, targetStoryId, planByArticleId)
-    );
-  };
-
-  const updateIssueDirectEmphasis = (key: BlockDirectEmphasisKey, value: string) => {
-    setIssueEmphasisPalette((previous) => ({
-      ...previous,
-      direct: { ...previous.direct, [key]: value || null },
-    }));
-  };
-
-  const updateIssueCharacterStyleEmphasis = (styleName: string, value: string) => {
-    setIssueEmphasisPalette((previous) => ({
-      ...previous,
-      characterStyles: { ...previous.characterStyles, [styleName]: value || null },
-    }));
-  };
-
-  const toggleArticleDirectEmphasisOverride = (
-    articleId: string,
-    key: BlockDirectEmphasisKey,
-    enabled: boolean
-  ) => {
-    setArticleMappings((previous) =>
-      enabled
-        ? setArticleDirectEmphasisOverride(previous, articleId, key, issueEmphasisPalette.direct[key] ?? null)
-        : clearArticleDirectEmphasisOverride(previous, articleId, key)
-    );
-  };
-
-  const updateArticleDirectEmphasisOverride = (
-    articleId: string,
-    key: BlockDirectEmphasisKey,
-    value: string
-  ) => {
-    setArticleMappings((previous) =>
-      setArticleDirectEmphasisOverride(previous, articleId, key, value || null)
-    );
-  };
-
-  const toggleArticleCharacterStyleOverride = (
-    articleId: string,
-    styleName: string,
-    enabled: boolean
-  ) => {
-    setArticleMappings((previous) =>
-      enabled
-        ? setArticleCharacterStyleOverride(
-            previous,
-            articleId,
-            styleName,
-            issueEmphasisPalette.characterStyles[styleName] ?? null
-          )
-        : clearArticleCharacterStyleOverride(previous, articleId, styleName)
-    );
-  };
-
-  const updateArticleCharacterStyleOverride = (
-    articleId: string,
-    styleName: string,
-    value: string
-  ) => {
-    setArticleMappings((previous) =>
-      setArticleCharacterStyleOverride(previous, articleId, styleName, value || null)
-    );
-  };
-
-  const updateRoleStyle = (
-    articleId: string,
-    role: string,
-    field: 'paragraphStyleId' | 'characterStyleId',
-    value: string
-  ) => {
-    setArticleMappings((previous) => applyRoleStyleUpdate(previous, articleId, role, field, value));
-  };
-
-  const toggleArticle = (articleId: string, checked: boolean) => {
-    const next = checked
-      ? selectedArticleIds.includes(articleId)
-        ? selectedArticleIds
-        : [...selectedArticleIds, articleId]
-      : selectedArticleIds.filter((id) => id !== articleId);
-    setSelectedArticleIds(next);
-    if (!next.includes(viewArticleId)) {
-      setViewArticleId(next[0] ?? '');
-    }
-  };
-
-  const toggleExpandedArticleBlocks = (articleId: string) => {
-    setExpandedArticleBlocks((previous) => toggleExpandedArticleLimit(previous, articleId));
-  };
-
-  const loadMoreExpandedArticleBlocks = (articleId: string) => {
-    setExpandedArticleBlocks((previous) => incrementExpandedArticleLimit(previous, articleId));
-  };
-
-  const currentArticleMapping = currentArticle ? articleMappings[currentArticle.articleId] : undefined;
-  const currentArticleReadiness = useMemo(
-    () =>
-      currentArticle
-        ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
-        : undefined,
-    [articleReadiness, currentArticle]
-  );
-  const currentArticleEmphasisRequirements = currentArticle
-    ? issueEmphasisRequirements.byArticleId.get(currentArticle.articleId)
-    : undefined;
-  const hasIssueEmphasisRequirements =
-    issueEmphasisRequirements.directEmphasisKeys.length > 0 ||
-    issueEmphasisRequirements.characterStyles.length > 0;
-  const currentTargetStoryId =
-    currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
-      ? currentArticleMapping.targetStoryId
-      : '';
-
-  return {
-    activeEditableStories,
-    planByArticleId,
-    storiesById,
-    stylesById,
-    paragraphStyles,
-    characterStyles,
-    plannedNonSampleArticles,
-    mode,
-    selectedArticleIds,
-    articleMappings,
-    issueEmphasisPalette,
-    blockSearch,
-    setBlockSearch,
-    roleFilter,
-    setRoleFilter,
-    blockedOnly,
-    setBlockedOnly,
-    expandedArticleBlocks,
-    proposalDigest: confirmation.proposalDigest,
-    digestPending: confirmation.digestPending,
-    sourceIdml,
-    selectedArticles,
-    currentArticle,
-    setViewArticleId,
-    currentBlocks,
-    currentRoleSummaries,
-    currentStyleGroups,
-    currentBlockedCount,
-    filteredCurrentBlocks,
-    visibleCurrentBlocks,
-    inspectedBlock,
-    openBlockForInspection,
-    closeBlockInspection,
-    loadMoreVisibleBlocks,
-    availableStoriesForCurrentArticle,
-    issueEmphasisRequirements,
-    articleReadiness,
-    totalSelectedBlocks,
-    readyArticleCount,
-    allTargetsDistinct,
-    modeCountValid,
-    allReady,
-    busy,
-    canCompose: confirmation.canCompose,
-    selectMode,
-    updateArticleStory,
-    updateIssueDirectEmphasis,
-    updateIssueCharacterStyleEmphasis,
-    toggleArticleDirectEmphasisOverride,
-    updateArticleDirectEmphasisOverride,
-    toggleArticleCharacterStyleOverride,
-    updateArticleCharacterStyleOverride,
-    updateRoleStyle,
-    toggleArticle,
-    toggleExpandedArticleBlocks,
-    loadMoreExpandedArticleBlocks,
-    handleConfirm: confirmation.handleConfirm,
-    buildProposal: confirmation.buildProposal,
-    currentArticleMapping,
-    currentArticleReadiness,
-    currentArticleEmphasisRequirements,
-    hasIssueEmphasisRequirements,
-    currentTargetStoryId,
+  return buildComposerDraftReturn({
+    indexes,
+    core,
+    orchestration,
+    confirmation,
     profileState,
-    isOverflowDnaV3,
-  };
+    modeCountValid,
+    busy,
+  });
 }

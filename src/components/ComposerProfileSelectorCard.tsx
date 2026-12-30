@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import type { VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import React, { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import type { StructuredArticle, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import type { ComposerMode } from './r26/composerTypes.ts';
 import {
   api,
   type CompositionProfileCatalogEntryDto,
@@ -134,6 +135,60 @@ export function useComposerProfileState(input: {
 }
 
 export type ComposerProfileState = ReturnType<typeof useComposerProfileState>;
+
+export function useComposerProfileSync(params: {
+  handoffNonce: number;
+  preferredProfileId?: string | null;
+  handoffArticleId?: string | null;
+  plannedNonSampleArticles: StructuredArticle[];
+  isOverflowV1: boolean;
+  mode: ComposerMode;
+  setMode: Dispatch<SetStateAction<ComposerMode>>;
+  setSelectedProfileId: Dispatch<SetStateAction<string>>;
+  setSelectedArticleIds: Dispatch<SetStateAction<string[]>>;
+  setViewArticleId: Dispatch<SetStateAction<string>>;
+}) {
+  const {
+    handoffNonce,
+    preferredProfileId,
+    handoffArticleId,
+    plannedNonSampleArticles,
+    isOverflowV1,
+    mode,
+    setMode,
+    setSelectedProfileId,
+    setSelectedArticleIds,
+    setViewArticleId,
+  } = params;
+
+  useEffect(() => {
+    if (!handoffNonce) return;
+    if (preferredProfileId) {
+      setSelectedProfileId(preferredProfileId);
+    }
+    if (handoffArticleId && plannedNonSampleArticles.some((article) => article.articleId === handoffArticleId)) {
+      setSelectedArticleIds((previous) =>
+        previous.includes(handoffArticleId) ? previous : [handoffArticleId, ...previous]
+      );
+      setViewArticleId(handoffArticleId);
+    }
+  }, [
+    handoffNonce,
+    preferredProfileId,
+    handoffArticleId,
+    plannedNonSampleArticles,
+    setSelectedProfileId,
+    setSelectedArticleIds,
+    setViewArticleId,
+  ]);
+
+  useEffect(() => {
+    if (isOverflowV1 && mode !== 'single') {
+      setMode('single');
+      setSelectedArticleIds((ids) => ids.slice(0, 1));
+    }
+  }, [isOverflowV1, mode, setMode, setSelectedArticleIds]);
+}
 
 export interface ComposerProfileSelectorCardProps {
   inputClass: string;

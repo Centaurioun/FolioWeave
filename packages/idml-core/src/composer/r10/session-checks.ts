@@ -30,27 +30,22 @@ export function normalizeParagraphs(
   return normalizeComposedParagraphs(request);
 }
 
+function isUnsafeStoryId(id: unknown): boolean {
+  if (typeof id !== 'string' || !id) return true;
+  return id.includes('/') || id.includes('\\') || id.includes('\0');
+}
+
 export function validateComposeStoriesRequest(request: ComposeIdmlStoriesRequest): string[] {
-  if (
-    !request ||
-    !Buffer.isBuffer(request.source) ||
-    !Array.isArray(request.replacements) ||
-    request.replacements.length === 0
-  ) {
+  const hasReplacements =
+    Boolean(request) &&
+    Buffer.isBuffer(request.source) &&
+    Array.isArray(request.replacements) &&
+    request.replacements.length > 0;
+  if (!hasReplacements) {
     throw new Error('At least one Story replacement is required.');
   }
   const ids = request.replacements.map((item) => item?.storyId);
-  if (
-    ids.some(
-      (id) =>
-        typeof id !== 'string' ||
-        !id ||
-        id.includes('/') ||
-        id.includes('\\') ||
-        id.includes('\0'),
-    ) ||
-    new Set(ids).size !== ids.length
-  ) {
+  if (ids.some(isUnsafeStoryId) || new Set(ids).size !== ids.length) {
     throw new Error('Duplicate or unsafe Story target.');
   }
   return ids;
@@ -73,6 +68,15 @@ export async function resolveSourceArchiveSession(
   });
 }
 
+function assertCharacterStyleId(
+  styleId: string | undefined,
+  validCharacterStyles: ReadonlySet<string>,
+): void {
+  if (styleId && !validCharacterStyles.has(styleId)) {
+    throw new Error(`Character style ID does not resolve to a document character style: ${styleId}`);
+  }
+}
+
 function validateParagraphStyleBindings(
   paragraphs: ComposeIdmlParagraph[],
   sourceSession: ValidatedArchiveSession,
@@ -83,20 +87,9 @@ function validateParagraphStyleBindings(
         `Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`,
       );
     }
-    if (
-      paragraph.characterStyleId &&
-      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
-    ) {
-      throw new Error(
-        `Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`,
-      );
-    }
+    assertCharacterStyleId(paragraph.characterStyleId, sourceSession.characterStyleIds);
     for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
-        throw new Error(
-          `Character style ID does not resolve to a document character style: ${run.characterStyleId}`,
-        );
-      }
+      assertCharacterStyleId(run.characterStyleId, sourceSession.characterStyleIds);
     }
   }
 }

@@ -5,7 +5,6 @@ import {
 } from '../../xml-security-gate.ts';
 import type { ComposeIdmlParagraph } from '../index.ts';
 import { normalizeComposedParagraphs } from '../story-xml-structured.ts';
-import { extractTableRowsFromXmlNode } from '../multi-article-overflow.ts';
 import {
   buildNativeFrameGeometry,
   formatBounds,
@@ -17,6 +16,15 @@ import type {
   OrderedXmlNode,
   SpreadFrameUpdate,
 } from './types.ts';
+import {
+  assertRoundTripParagraphMatches,
+  extractParagraphStyleRange,
+  findDesignMapSpreadInsertIndex,
+  findElementByTag,
+  finishExtractedParagraph,
+  patchSpreadTextFrames,
+  type ExtractedStoryParagraph,
+} from './neon106/xml-emission-helpers.ts';
 
 const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
@@ -39,6 +47,37 @@ const orderedBuilder = new XMLBuilder({
   suppressEmptyNode: true,
 });
 
+const NAMED_XML_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+};
+
+const NON_ELEMENT_NODE_KEYS = new Set([':@', '#text', '__cdata', '__comment']);
+
+interface PendingExtractedParagraph {
+  text: string;
+  paragraphStyleId: string;
+  characterStyleId?: string;
+  characterRuns: NonNullable<ComposeIdmlParagraph['characterRuns']>;
+  tableRows?: string[][];
+}
+
+interface ParagraphExtractionCursor {
+  pending: PendingExtractedParagraph | null;
+  previousRangeEndedWithBreak: boolean;
+  paragraphs: ExtractedStoryParagraph[];
+}
+
+function validateXmlOrThrow(xml: string, errorPrefix: string): void {
+  const validation = XMLValidator.validate(xml, { allowBooleanAttributes: false });
+  if (validation !== true) {
+    throw new Error(`${errorPrefix}: ${validation.err.msg}`);
+  }
+}
+
 export function escapeXml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -52,11 +91,8 @@ export function unescapeXmlEntities(value: string): string {
   return value.replace(
     /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
     (match, entity: string) => {
-      if (entity === 'lt') return '<';
-      if (entity === 'gt') return '>';
-      if (entity === 'quot') return '"';
-      if (entity === 'apos') return "'";
-      if (entity === 'amp') return '&';
+      const named = NAMED_XML_ENTITIES[entity];
+      if (named !== undefined) return named;
       if (entity.startsWith('#x')) {
         const cp = Number.parseInt(entity.slice(2), 16);
         return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
@@ -66,13 +102,13 @@ export function unescapeXmlEntities(value: string): string {
         return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
       }
       return match;
-    }
+    },
   );
 }
 
 export function getOrderedTagName(node: OrderedXmlNode): string | null {
   for (const key of Object.keys(node)) {
-    if (key !== ':@' && key !== '#text' && key !== '__cdata' && key !== '__comment') {
+    if (!NON_ELEMENT_NODE_KEYS.has(key)) {
       return key;
     }
   }
@@ -108,6 +144,23 @@ export function buildPathGeometry(bounds: GeometricBoundsTuple): OrderedXmlNode 
   };
 }
 
+function upsertPathGeometryInProperties(
+  propertyNode: OrderedXmlNode,
+  pathBounds: GeometricBoundsTuple,
+): void {
+  const propertyTag = getOrderedTagName(propertyNode)!;
+  const propertyChildren = getOrderedChildren(propertyNode, propertyTag);
+  const geometryIndexes = propertyChildren.flatMap((child, index) => {
+    const tag = getOrderedTagName(child);
+    return tag !== null && getLocalName(tag) === 'PathGeometry' ? [index] : [];
+  });
+  if (geometryIndexes.length > 1) throw new Error('TextFrame has ambiguous PathGeometry nodes.');
+  const geometryNode = buildPathGeometry(pathBounds);
+  if (geometryIndexes.length === 1) propertyChildren[geometryIndexes[0]!] = geometryNode;
+  else propertyChildren.push(geometryNode);
+  propertyNode[propertyTag] = propertyChildren;
+}
+
 export function replacePathGeometry(frameNode: OrderedXmlNode, geometry: NativeFrameGeometry): void {
   const frameTag = getOrderedTagName(frameNode);
   if (!frameTag) throw new Error('TextFrame XML node has no element tag.');
@@ -125,17 +178,7 @@ export function replacePathGeometry(frameNode: OrderedXmlNode, geometry: NativeF
   if (properties.length === 0) {
     frameChildren.push({ Properties: [buildPathGeometry(geometry.pathBounds)] });
   } else {
-    const propertyNode = properties[0]!;
-    const propertyTag = getOrderedTagName(propertyNode)!;
-    const propertyChildren = getOrderedChildren(propertyNode, propertyTag);
-    const geometryIndexes = propertyChildren.flatMap((child, index) => {
-      const tag = getOrderedTagName(child);
-      return tag !== null && getLocalName(tag) === 'PathGeometry' ? [index] : [];
-    });
-    if (geometryIndexes.length > 1) throw new Error('TextFrame has ambiguous PathGeometry nodes.');
-    if (geometryIndexes.length === 1) propertyChildren[geometryIndexes[0]!] = buildPathGeometry(geometry.pathBounds);
-    else propertyChildren.push(buildPathGeometry(geometry.pathBounds));
-    propertyNode[propertyTag] = propertyChildren;
+    upsertPathGeometryInProperties(properties[0]!, geometry.pathBounds);
   }
   frameNode[frameTag] = frameChildren;
 }
@@ -143,9 +186,55 @@ export function replacePathGeometry(frameNode: OrderedXmlNode, geometry: NativeF
 export function normalizeParagraphs(
   paragraphs: Array<string | ComposeIdmlParagraph>,
   paragraphStyleId?: string,
-  characterStyleId?: string
+  characterStyleId?: string,
 ): ComposeIdmlParagraph[] {
   return normalizeComposedParagraphs({ paragraphs, paragraphStyleId, characterStyleId });
+}
+
+function collectParagraphStyleRanges(storyNode: OrderedXmlNode): OrderedXmlNode[] {
+  const storyTag = getOrderedTagName(storyNode)!;
+  return getOrderedChildren(storyNode, storyTag).filter((child) => {
+    const tag = getOrderedTagName(child);
+    return tag !== null && getLocalName(tag) === 'ParagraphStyleRange';
+  });
+}
+
+function preparePendingParagraphForRange(
+  cursor: ParagraphExtractionCursor,
+  pStyle: string,
+  rangeIndex: number,
+): PendingExtractedParagraph {
+  if (!cursor.pending || cursor.previousRangeEndedWithBreak) {
+    return { text: '', paragraphStyleId: pStyle, characterRuns: [] };
+  }
+  if (rangeIndex > 0) {
+    throw new Error('ParagraphStyleRange boundary is missing the preceding IDML paragraph <Br/> terminator.');
+  }
+  if (cursor.pending.paragraphStyleId !== pStyle) {
+    throw new Error('ParagraphStyleRange style changed before an IDML paragraph <Br/> terminator.');
+  }
+  return cursor.pending;
+}
+
+function processParagraphStyleRangeNode(
+  cursor: ParagraphExtractionCursor,
+  child: OrderedXmlNode,
+  rangeIndex: number,
+): void {
+  const childTag = getOrderedTagName(child);
+  if (!childTag) return;
+  const pStyle = unescapeXmlEntities(child[':@']?.['@_AppliedParagraphStyle'] ?? '');
+  const pending = preparePendingParagraphForRange(cursor, pStyle, rangeIndex);
+  const step = extractParagraphStyleRange({
+    child,
+    childTag,
+    pStyle,
+    pending,
+    paragraphs: cursor.paragraphs,
+  });
+  cursor.pending = step.pending;
+  cursor.previousRangeEndedWithBreak = step.endedWithBreak;
+  if (!step.endedWithBreak) cursor.pending.paragraphStyleId = pStyle;
 }
 
 /**
@@ -153,179 +242,42 @@ export function normalizeParagraphs(
  * string without normalizing Unicode codepoints (no NFC/NFD rewriting) and
  * without trimming whitespace.
  */
-export function extractStoryParagraphsFromXml(storyXml: string): Array<{
-  text: string;
-  paragraphStyleId: string;
-  characterStyleId?: string;
-  characterRuns?: ComposeIdmlParagraph['characterRuns'];
-  tableRows?: string[][];
-}> {
+export function extractStoryParagraphsFromXml(storyXml: string): ExtractedStoryParagraph[] {
   assertXmlSafeNoEntities(storyXml, 'Story.xml');
   const ast = orderedParser.parse<OrderedXmlNode[]>(storyXml, 'Story.xml');
-
-  const findStory = (nodes: OrderedXmlNode[]): OrderedXmlNode | null => {
-    for (const node of nodes) {
-      const tag = getOrderedTagName(node);
-      if (!tag || tag.startsWith('?')) continue;
-      if (tag === 'Story') return node;
-      const nested = findStory(getOrderedChildren(node, tag));
-      if (nested) return nested;
-    }
-    return null;
-  };
-
-  const storyNode = findStory(ast);
+  const storyNode = findElementByTag(ast, 'Story');
   if (!storyNode) {
     throw new Error('Story node missing from Story XML.');
   }
-  const storyTag = getOrderedTagName(storyNode)!;
-  type ExtractedParagraph = {
-    text: string;
-    paragraphStyleId: string;
-    characterStyleId?: string;
-    characterRuns?: ComposeIdmlParagraph['characterRuns'];
-    tableRows?: string[][];
+  const styleRanges = collectParagraphStyleRanges(storyNode);
+  const cursor: ParagraphExtractionCursor = {
+    pending: null,
+    previousRangeEndedWithBreak: true,
+    paragraphs: [],
   };
-  const paragraphs: ExtractedParagraph[] = [];
-  const styleRanges = getOrderedChildren(storyNode, storyTag).filter((child) => {
-    const tag = getOrderedTagName(child);
-    return tag !== null && getLocalName(tag) === 'ParagraphStyleRange';
-  });
-  let pending: (Omit<ExtractedParagraph, 'characterRuns'> & {
-    characterRuns: NonNullable<ComposeIdmlParagraph['characterRuns']>;
-  }) | null = null;
-  const finishParagraph = (paragraph: NonNullable<typeof pending>) => {
-    const { characterRuns, ...base } = paragraph;
-    paragraphs.push({
-      ...base,
-      ...(characterRuns.length > 1 ? { characterRuns } : {}),
-    });
-  };
-  let previousRangeEndedWithBreak = true;
 
   for (let rangeIndex = 0; rangeIndex < styleRanges.length; rangeIndex++) {
-    const child = styleRanges[rangeIndex]!;
-    const childTag = getOrderedTagName(child);
-    if (!childTag) continue;
-    const pStyle = unescapeXmlEntities(child[':@']?.['@_AppliedParagraphStyle'] ?? '');
-    if (!previousRangeEndedWithBreak && pending && rangeIndex > 0) {
-      throw new Error('ParagraphStyleRange boundary is missing the preceding IDML paragraph <Br/> terminator.');
-    }
-    if (!pending || previousRangeEndedWithBreak) {
-      pending = { text: '', paragraphStyleId: pStyle, characterRuns: [] };
-    } else if (pending.paragraphStyleId !== pStyle) {
-      throw new Error('ParagraphStyleRange style changed before an IDML paragraph <Br/> terminator.');
-    }
-    let rangeEndedWithBreak = false;
-
-    for (const cr of getOrderedChildren(child, childTag)) {
-      const crTag = getOrderedTagName(cr);
-      if (!crTag || getLocalName(crTag) !== 'CharacterStyleRange') continue;
-      const cStyle = cr[':@']?.['@_AppliedCharacterStyle'];
-      for (const contentNode of getOrderedChildren(cr, crTag)) {
-        const contentTag = getOrderedTagName(contentNode);
-        if (!contentTag) continue;
-        const local = getLocalName(contentTag);
-        if (local === 'Content') {
-          for (const inner of getOrderedChildren(contentNode, contentTag)) {
-            if ('#text' in inner && typeof inner['#text'] === 'string') {
-              const decodedText = unescapeXmlEntities(inner['#text']);
-              pending.text += decodedText;
-              const decodedStyle = cStyle ? unescapeXmlEntities(cStyle) : undefined;
-              if (pending.characterStyleId === undefined && decodedStyle) pending.characterStyleId = decodedStyle;
-              const lastRun = pending.characterRuns[pending.characterRuns.length - 1];
-              if (lastRun && lastRun.characterStyleId === decodedStyle) lastRun.text += decodedText;
-              else pending.characterRuns.push({
-                text: decodedText,
-                ...(decodedStyle ? { characterStyleId: decodedStyle } : {}),
-              });
-              if (pending.characterRuns.length === 1 && !decodedStyle && pending.characterStyleId) {
-                pending.characterRuns[0]!.characterStyleId = pending.characterStyleId;
-              }
-              rangeEndedWithBreak = false;
-            }
-          }
-        } else if (local === 'Table') {
-          const decodedStyle = cStyle ? unescapeXmlEntities(cStyle) : undefined;
-          if (pending.characterStyleId === undefined && decodedStyle) pending.characterStyleId = decodedStyle;
-          const { tableRows, tableFlattened } = extractTableRowsFromXmlNode({
-            contentNode,
-            contentTag,
-            getOrderedChildren,
-            getOrderedTagName,
-            getLocalName,
-            unescapeXmlEntities,
-          });
-          pending.text += tableFlattened;
-          pending.tableRows = tableRows;
-          rangeEndedWithBreak = false;
-        } else if (local === 'Br') {
-          finishParagraph(pending);
-          pending = { text: '', paragraphStyleId: pStyle, characterRuns: [] };
-          rangeEndedWithBreak = true;
-        }
-      }
-    }
-    previousRangeEndedWithBreak = rangeEndedWithBreak;
-    if (!rangeEndedWithBreak) pending.paragraphStyleId = pStyle;
+    processParagraphStyleRangeNode(cursor, styleRanges[rangeIndex]!, rangeIndex);
   }
-
-  if (pending && styleRanges.length > 0) finishParagraph(pending);
-
-  return paragraphs;
+  if (cursor.pending && styleRanges.length > 0) {
+    finishExtractedParagraph(cursor.pending, cursor.paragraphs);
+  }
+  return cursor.paragraphs;
 }
 
 export function verifyStoryRoundTrip(
   updatedStoryXml: string,
-  paragraphs: ComposeIdmlParagraph[]
+  paragraphs: ComposeIdmlParagraph[],
 ): ReturnType<typeof extractStoryParagraphsFromXml> {
   const extractedParagraphs = extractStoryParagraphsFromXml(updatedStoryXml);
   if (extractedParagraphs.length !== paragraphs.length) {
     throw new Error(
-      `Story round-trip paragraph count mismatch: expected ${paragraphs.length}, got ${extractedParagraphs.length}.`
+      `Story round-trip paragraph count mismatch: expected ${paragraphs.length}, got ${extractedParagraphs.length}.`,
     );
   }
-  const compact = (runs: Array<{ text: string; characterStyleId?: string }>) =>
-    runs.reduce<Array<{ text: string; characterStyleId?: string }>>((out, run) => {
-      const last = out[out.length - 1];
-      if (last && last.characterStyleId === run.characterStyleId) last.text += run.text;
-      else out.push({ ...run });
-      return out;
-    }, []);
-
   for (let i = 0; i < paragraphs.length; i++) {
-    const expectedText = paragraphs[i]!.text.replace(/\r\n?|\n/g, '\u2028');
-    if (extractedParagraphs[i]!.text !== expectedText) {
-      throw new Error(`Story round-trip text mismatch at paragraph ${i}.`);
-    }
-    if (extractedParagraphs[i]!.paragraphStyleId !== paragraphs[i]!.paragraphStyleId) {
-      throw new Error(
-        `Paragraph style substitution detected at paragraph ${i}: expected "${paragraphs[i]!.paragraphStyleId}", got "${extractedParagraphs[i]!.paragraphStyleId}".`
-      );
-    }
-    if (
-      paragraphs[i]!.characterStyleId !== undefined &&
-      extractedParagraphs[i]!.characterStyleId !== paragraphs[i]!.characterStyleId
-    ) {
-      throw new Error(
-        `Character style substitution detected at paragraph ${i}: expected "${paragraphs[i]!.characterStyleId}", got "${extractedParagraphs[i]!.characterStyleId}".`
-      );
-    }
-    if (paragraphs[i]!.characterRuns) {
-      const expectedRuns = paragraphs[i]!.characterRuns!.map((run) => ({
-        text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-        characterStyleId: run.characterStyleId ?? paragraphs[i]!.characterStyleId,
-      }));
-      const actualRuns = extractedParagraphs[i]!.characterRuns ?? [{
-        text: extractedParagraphs[i]!.text,
-        characterStyleId: extractedParagraphs[i]!.characterStyleId,
-      }];
-      if (JSON.stringify(compact(expectedRuns)) !== JSON.stringify(compact(actualRuns))) {
-        throw new Error(`Character-style run substitution detected at paragraph ${i}.`);
-      }
-    }
+    assertRoundTripParagraphMatches(paragraphs[i]!, extractedParagraphs[i]!, i);
   }
-
   return extractedParagraphs;
 }
 
@@ -345,9 +297,7 @@ export function buildTextFrameNode(
     TextFrame: [
       {
         TextFramePreference: [],
-        ':@': {
-          '@_TextColumnCount': String(columnCount),
-        },
+        ':@': { '@_TextColumnCount': String(columnCount) },
       },
     ],
     ':@': {
@@ -383,24 +333,18 @@ export function buildNewSpreadXml(
   spreadId: string,
   domVersion: string,
   pageNodes: OrderedXmlNode[],
-  frameNodes: OrderedXmlNode[]
+  frameNodes: OrderedXmlNode[],
 ): string {
   const spreadAst: OrderedXmlNode[] = [
     {
       '?xml': [],
-      ':@': {
-        '@_version': '1.0',
-        '@_encoding': 'UTF-8',
-        '@_standalone': 'yes',
-      },
+      ':@': { '@_version': '1.0', '@_encoding': 'UTF-8', '@_standalone': 'yes' },
     },
     {
       'idPkg:Spread': [
         {
           Spread: [...pageNodes, ...frameNodes],
-          ':@': {
-            '@_Self': escapeXml(spreadId),
-          },
+          ':@': { '@_Self': escapeXml(spreadId) },
         },
       ],
       ':@': {
@@ -410,152 +354,130 @@ export function buildNewSpreadXml(
     },
   ];
   const xml = orderedBuilder.build(spreadAst);
-  const validation = XMLValidator.validate(xml, { allowBooleanAttributes: false });
-  if (validation !== true) {
-    throw new Error(`Generated Spread XML failed validation: ${validation.err.msg}`);
-  }
+  validateXmlOrThrow(xml, 'Generated Spread XML failed validation');
   return xml;
+}
+
+function assertAllFrameUpdatesApplied(
+  updateMap: ReadonlyMap<string, SpreadFrameUpdate>,
+  appliedIds: ReadonlySet<string>,
+): void {
+  for (const frameId of updateMap.keys()) {
+    if (!appliedIds.has(frameId)) {
+      throw new Error(`Failed to locate existing TextFrame "${frameId}" in Spread XML.`);
+    }
+  }
+}
+
+function appendSpreadChildren(
+  spreadNode: OrderedXmlNode,
+  newPages: OrderedXmlNode[],
+  newFrames: OrderedXmlNode[],
+): void {
+  if (newPages.length === 0 && newFrames.length === 0) return;
+  const spreadTag = getOrderedTagName(spreadNode)!;
+  spreadNode[spreadTag] = [...getOrderedChildren(spreadNode, spreadTag), ...newPages, ...newFrames];
 }
 
 export function updateSpreadXml(
   sourceXml: string,
   updates: SpreadFrameUpdate[],
   newPages: OrderedXmlNode[],
-  newFrames: OrderedXmlNode[]
+  newFrames: OrderedXmlNode[],
 ): string {
   assertXmlSafeNoEntities(sourceXml, 'Spread.xml');
-  const validation = XMLValidator.validate(sourceXml, { allowBooleanAttributes: false });
-  if (validation !== true) {
-    throw new Error(`Source Spread XML is malformed: ${validation.err.msg}`);
-  }
+  validateXmlOrThrow(sourceXml, 'Source Spread XML is malformed');
   const ast = orderedParser.parse<OrderedXmlNode[]>(sourceXml, 'Spread.xml');
   const updateMap = new Map(updates.map((u) => [u.frameId, u]));
   const appliedIds = new Set<string>();
 
-  const findSpreadNode = (nodes: OrderedXmlNode[]): OrderedXmlNode | null => {
-    for (const node of nodes) {
-      const tag = getOrderedTagName(node);
-      if (!tag || tag.startsWith('?')) continue;
-      if (tag === 'Spread') return node;
-      const nested = findSpreadNode(getOrderedChildren(node, tag));
-      if (nested) return nested;
-    }
-    return null;
-  };
-
-  const patchFrames = (nodes: OrderedXmlNode[]): void => {
-    for (const node of nodes) {
-      const tag = getOrderedTagName(node);
-      if (!tag || tag.startsWith('?')) continue;
-      if (getLocalName(tag) === 'TextFrame') {
-        const selfId = node[':@']?.['@_Self'];
-        if (selfId && updateMap.has(selfId)) {
-          const upd = updateMap.get(selfId)!;
-          node[':@'] = {
-            ...(node[':@'] ?? {}),
-            '@_PreviousTextFrame': escapeXml(upd.prevFrameId),
-            '@_NextTextFrame': escapeXml(upd.nextFrameId),
-          };
-          if (upd.geometry) replacePathGeometry(node, upd.geometry);
-          appliedIds.add(selfId);
-        }
-      }
-      patchFrames(getOrderedChildren(node, tag));
-    }
-  };
-
-  const spreadNode = findSpreadNode(ast);
+  const spreadNode = findElementByTag(ast, 'Spread');
   if (!spreadNode) {
     throw new Error('Spread element missing from Spread XML.');
   }
-  patchFrames(ast);
-
-  for (const frameId of updateMap.keys()) {
-    if (!appliedIds.has(frameId)) {
-      throw new Error(`Failed to locate existing TextFrame "${frameId}" in Spread XML.`);
-    }
-  }
-
-  if (newPages.length > 0 || newFrames.length > 0) {
-    const spreadTag = getOrderedTagName(spreadNode)!;
-    const children = getOrderedChildren(spreadNode, spreadTag);
-    spreadNode[spreadTag] = [...children, ...newPages, ...newFrames];
-  }
+  patchSpreadTextFrames(ast, updateMap, appliedIds);
+  assertAllFrameUpdatesApplied(updateMap, appliedIds);
+  appendSpreadChildren(spreadNode, newPages, newFrames);
 
   const built = orderedBuilder.build(ast);
-  const builtValidation = XMLValidator.validate(built, { allowBooleanAttributes: false });
-  if (builtValidation !== true) {
-    throw new Error(`Updated Spread XML failed validation: ${builtValidation.err.msg}`);
-  }
+  validateXmlOrThrow(built, 'Updated Spread XML failed validation');
   return built;
 }
 
 function extractRegisteredSpreadPaths(children: OrderedXmlNode[]): Set<string> {
   const registered = new Set<string>();
   for (const child of children) {
-    if (getOrderedTagName(child) === 'idPkg:Spread') {
-      const src = child[':@']?.['@_src'];
-      if (typeof src === 'string' && src.length > 0) {
-        registered.add(unescapeXmlEntities(src));
-      }
+    if (getOrderedTagName(child) !== 'idPkg:Spread') continue;
+    const src = child[':@']?.['@_src'];
+    if (typeof src === 'string' && src.length > 0) {
+      registered.add(unescapeXmlEntities(src));
     }
   }
   return registered;
 }
 
-export function registerSpreadsInDesignMap(
-  designMapXml: string,
-  addedSpreadPaths: string[],
-  existingTargetSpreadPaths: string[]
-): { xml: string; domVersion: string } {
-  assertXmlSafeNoEntities(designMapXml, 'designmap.xml');
-  const validation = XMLValidator.validate(designMapXml, { allowBooleanAttributes: false });
-  if (validation !== true) {
-    throw new Error(`designmap.xml is malformed: ${validation.err.msg}`);
+function assertSpreadsRegistered(
+  registered: ReadonlySet<string>,
+  requiredPaths: readonly string[],
+  errorBuilder: (spreadPath: string) => string,
+): void {
+  for (const requiredPath of requiredPaths) {
+    if (!registered.has(requiredPath)) {
+      throw new Error(errorBuilder(requiredPath));
+    }
   }
-  const ast = orderedParser.parse<OrderedXmlNode[]>(designMapXml, 'designmap.xml');
+}
+
+function findDocumentRootOrThrow(ast: OrderedXmlNode[]): OrderedXmlNode {
   const docNode = ast.find((n) => getOrderedTagName(n) === 'Document');
   if (!docNode) {
     throw new Error('Document root element missing from designmap.xml.');
   }
+  return docNode;
+}
+
+function verifyOutputDesignMapRegistrations(
+  builtXml: string,
+  expectedPaths: readonly string[],
+): void {
+  const outAst = orderedParser.parse<OrderedXmlNode[]>(builtXml, 'designmap.xml');
+  const outDocNode = outAst.find((n) => getOrderedTagName(n) === 'Document');
+  const outRegistered = outDocNode
+    ? extractRegisteredSpreadPaths(getOrderedChildren(outDocNode, 'Document'))
+    : new Set<string>();
+  assertSpreadsRegistered(
+    outRegistered,
+    expectedPaths,
+    (p) => `Output designmap.xml is missing <idPkg:Spread src="${p}"/> registration.`,
+  );
+}
+
+export function registerSpreadsInDesignMap(
+  designMapXml: string,
+  addedSpreadPaths: string[],
+  existingTargetSpreadPaths: string[],
+): { xml: string; domVersion: string } {
+  assertXmlSafeNoEntities(designMapXml, 'designmap.xml');
+  validateXmlOrThrow(designMapXml, 'designmap.xml is malformed');
+  const ast = orderedParser.parse<OrderedXmlNode[]>(designMapXml, 'designmap.xml');
+  const docNode = findDocumentRootOrThrow(ast);
   const domVersion = docNode[':@']?.['@_DOMVersion'] ?? '19.0';
   const children = getOrderedChildren(docNode, 'Document');
-  const registeredSpreads = extractRegisteredSpreadPaths(children);
-
-  for (const existingPath of existingTargetSpreadPaths) {
-    if (!registeredSpreads.has(existingPath)) {
-      throw new Error(
-        `Target spread "${existingPath}" is not registered via <idPkg:Spread src="..."/> in designmap.xml.`
-      );
-    }
-  }
+  assertSpreadsRegistered(
+    extractRegisteredSpreadPaths(children),
+    existingTargetSpreadPaths,
+    (p) => `Target spread "${p}" is not registered via <idPkg:Spread src="..."/> in designmap.xml.`,
+  );
 
   if (addedSpreadPaths.length === 0) {
     return { xml: designMapXml, domVersion };
   }
 
-  let lastSpreadIdx = -1;
-  let firstStoryIdx = -1;
-  for (let i = 0; i < children.length; i++) {
-    const tag = getOrderedTagName(children[i]!);
-    if (tag === 'idPkg:Spread') lastSpreadIdx = i;
-    if (tag === 'idPkg:Story' && firstStoryIdx === -1) firstStoryIdx = i;
-  }
-
-  const insertAt =
-    lastSpreadIdx >= 0
-      ? lastSpreadIdx + 1
-      : firstStoryIdx >= 0
-      ? firstStoryIdx
-      : children.length;
-
+  const insertAt = findDesignMapSpreadInsertIndex(children);
   const newSpreadRefs: OrderedXmlNode[] = addedSpreadPaths.map((spreadPath) => ({
     'idPkg:Spread': [],
-    ':@': {
-      '@_src': escapeXml(spreadPath),
-    },
+    ':@': { '@_src': escapeXml(spreadPath) },
   }));
-
   docNode['Document'] = [
     ...children.slice(0, insertAt),
     ...newSpreadRefs,
@@ -563,23 +485,7 @@ export function registerSpreadsInDesignMap(
   ];
 
   const built = orderedBuilder.build(ast);
-  const builtValidation = XMLValidator.validate(built, { allowBooleanAttributes: false });
-  if (builtValidation !== true) {
-    throw new Error(`Updated designmap.xml failed validation: ${builtValidation.err.msg}`);
-  }
-
-  const outAst = orderedParser.parse<OrderedXmlNode[]>(built, 'designmap.xml');
-  const outDocNode = outAst.find((n) => getOrderedTagName(n) === 'Document');
-  const outRegistered = outDocNode
-    ? extractRegisteredSpreadPaths(getOrderedChildren(outDocNode, 'Document'))
-    : new Set<string>();
-  for (const requiredPath of [...existingTargetSpreadPaths, ...addedSpreadPaths]) {
-    if (!outRegistered.has(requiredPath)) {
-      throw new Error(
-        `Output designmap.xml is missing <idPkg:Spread src="${requiredPath}"/> registration.`
-      );
-    }
-  }
-
+  validateXmlOrThrow(built, 'Updated designmap.xml failed validation');
+  verifyOutputDesignMapRegistrations(built, [...existingTargetSpreadPaths, ...addedSpreadPaths]);
   return { xml: built, domVersion };
 }
