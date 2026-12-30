@@ -10,6 +10,7 @@ import {
 } from './packages/renderer-contracts/src/index.ts';
 import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
+import { startHostMcpIpc, type HostMcpIpcHandle } from './src/server/mcp/host-ipc.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import { composeOverflowSafeV1 } from './src/server/overflow-composition-profile.ts';
 import { LocalApprovalStore, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
@@ -516,6 +517,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
   const agentProposalsEnabled = !readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  app.locals.agentProposalsEnabled = agentProposalsEnabled;
 
   const routeContext: ServerRouteContext = {
     app,
@@ -650,6 +652,7 @@ async function startServer() {
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
   let approvalKey: string | undefined;
+  let mcpIpc: HostMcpIpcHandle | undefined;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   const cleanupTokenFile = () => {
     try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
@@ -671,6 +674,13 @@ async function startServer() {
     });
     const localApiToken = app.locals.localApiToken as string;
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
+    mcpIpc = await startHostMcpIpc({
+      dataRoot,
+      repository,
+      agentProposalsEnabled: Boolean(app.locals.agentProposalsEnabled),
+      inboxDir: process.env.FOLIOWEAVE_INBOX_DIR,
+      socketPath: process.env.FOLIOWEAVE_MCP_SOCKET_PATH || undefined,
+    });
 
     let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
@@ -701,7 +711,7 @@ async function startServer() {
       shutdownKeepAlive = setInterval(() => {
         console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
       }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+      void Promise.resolve(mcpIpc?.close().catch(() => {})).then(() => closeServerAndDrainWriter(listener, spa, lease)).then(({ spaError }) => {
         if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
         cleanupTokenFile();
         if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
@@ -720,6 +730,7 @@ async function startServer() {
     listener.once('close', cleanupTokenFile);
     process.once('exit', cleanup);
   } catch (error) {
+    await mcpIpc?.close().catch(() => {});
     cleanupTokenFile();
     lease.releaseSync();
     throw error;

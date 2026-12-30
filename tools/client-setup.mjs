@@ -69,11 +69,29 @@ function isOverlappingDirectory(first, second) {
   return second.startsWith(first + sep);
 }
 
+async function resolvePrivateSocketPath(workspace) {
+  const configured = process.env.FOLIOWEAVE_MCP_SOCKET_PATH;
+  if (!configured) {
+    return join(workspace, 'mcp.sock');
+  }
+  const socketPath = resolve(configured);
+  if (CONTROL_CHAR_PATTERN.test(socketPath) || Buffer.byteLength(socketPath, 'utf8') > 100) {
+    throw new Error(DIR_PERMISSION_ERROR);
+  }
+  const socketDir = await directory(dirname(socketPath), true);
+  return join(socketDir, socketPath.slice(dirname(socketPath).length + 1));
+}
+
 async function buildClientEnv(workspace, mode) {
+  const socketPath = await resolvePrivateSocketPath(workspace);
   const env = {
     FOLIOWEAVE_DATA_DIR: workspace,
     FOLIOWEAVE_AGENT_PROPOSALS: mode === 'proposals' ? '1' : '0',
+    FOLIOWEAVE_MCP_TRANSPORT: 'host-ipc',
   };
+  if (process.env.FOLIOWEAVE_MCP_SOCKET_PATH) {
+    env.FOLIOWEAVE_MCP_SOCKET_PATH = socketPath;
+  }
   if (!process.env.FOLIOWEAVE_INBOX_DIR) return env;
   const inbox = await directory(process.env.FOLIOWEAVE_INBOX_DIR, false);
   if (isOverlappingDirectory(inbox, workspace)) {
@@ -94,6 +112,8 @@ async function writeCliSetup(env, mode) {
     args: [executable],
     env,
     unset: env.FOLIOWEAVE_INBOX_DIR ? [] : ['FOLIOWEAVE_INBOX_DIR'],
+    transport: 'host-ipc',
+    hostRequired: true,
     input: 'stdin-json',
     firstCommands: [['doctor'], ['guide'], ['tools']],
     editorPairingRequired: mode === 'proposals',

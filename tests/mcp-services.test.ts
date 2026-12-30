@@ -89,16 +89,57 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   repo.getProjectOverview = original;
 }));
 
-test('oversized and invalid repository output records fail closed', async () => withRepository(async (repo) => {
+test('oversized and invalid repository output records fail closed with structured errors', async () => withRepository(async (repo) => {
   const { client } = await connected(repo);
   const original = repo.listProjects.bind(repo);
+  const originalOverview = repo.getProjectOverview.bind(repo);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
-  assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
+  const badList = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(badList.isError, true);
+  assert.deepEqual(JSON.parse((badList.content as Array<{ text: string }>)[0].text), { error: 'INVALID_PROJECTION' });
+
+  // Byte cap enforcement on list_projects (> 32,768 bytes with <= 100 projects)
+  repo.listProjects = (() =>
+    Array.from({ length: 80 }, (_, idx) => ({
+      projectId: `proj-${idx}`,
+      name: 'N'.repeat(200),
+      publicationTitle: 'T'.repeat(400),
+      createdAt: '2026-12-30T00:00:00.000Z',
+      isSampleData: false,
+    }))
+  ) as typeof repo.listProjects;
+  const oversizedList = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(oversizedList.isError, true);
+  const oversizedListPayload = JSON.parse((oversizedList.content as Array<{ text: string }>)[0].text) as { error: string; maxBytes: number };
+  assert.equal(oversizedListPayload.error, 'RESULT_TOO_LARGE');
+  assert.equal(oversizedListPayload.maxBytes, 32_768);
+
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
-  const base = repo.getProjectOverview(project.projectId)!;
+  const base = originalOverview(project.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
   repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
-  assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  const badOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(badOverview.isError, true);
+  assert.deepEqual(JSON.parse((badOverview.content as Array<{ text: string }>)[0].text), { error: 'INVALID_PROJECTION' });
+
+  // Byte cap enforcement on get_project_overview (> 32,768 bytes within array limits)
+  const validLongPlan = {
+    ...base.issuePlans[0]!,
+    issueTitle: 'I'.repeat(500),
+  };
+  const validFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'parsed', proofKind: 'none', isSampleData: false };
+  repo.getProjectOverview = (() => ({
+    ...base,
+    files: Array(MCP_OUTPUT_LIMITS.filesPerProject).fill(validFile),
+    issuePlans: Array(MCP_OUTPUT_LIMITS.plansPerProject).fill(validLongPlan),
+  })) as typeof repo.getProjectOverview;
+  const oversizedOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(oversizedOverview.isError, true);
+  const oversizedOverviewPayload = JSON.parse((oversizedOverview.content as Array<{ text: string }>)[0].text) as { error: string; maxBytes: number };
+  assert.equal(oversizedOverviewPayload.error, 'RESULT_TOO_LARGE');
+  assert.equal(oversizedOverviewPayload.maxBytes, 32_768);
+
   repo.listProjects = original;
+  repo.getProjectOverview = originalOverview;
 }));

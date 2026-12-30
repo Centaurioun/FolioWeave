@@ -1,4 +1,5 @@
 import {
+  McpCapabilityScope,
   READ_MAX_BYTES, READ_MAX_PROJECTS, READ_SCHEMA_VERSION, ReadBindingSchema,
   ReadIdentitySchema, ReadRequestSchema, ReadResultSchema, ProjectProjectionSchema,
   JobProjectionSchema, ReadId,
@@ -79,7 +80,8 @@ function boundedIdentity(value: unknown): boolean {
   const v = value as Partial<ReadIdentity>;
   return Array.isArray(v.capabilities) && v.capabilities.length <= 4 &&
     Array.isArray(v.projectIds) && v.projectIds.length <= MAX_GRANTS &&
-    Array.isArray(v.jobIds) && v.jobIds.length <= MAX_GRANTS;
+    Array.isArray(v.jobIds) && v.jobIds.length <= MAX_GRANTS &&
+    (v.scopes === undefined || (Array.isArray(v.scopes) && v.scopes.length <= McpCapabilityScope.options.length));
 }
 
 function boundedSnapshot(value: unknown): boolean {
@@ -133,7 +135,8 @@ export function createReadQueryService(options: {
       if (!identity.success) return fail('UNAUTHENTICATED');
       const actor = identity.data;
       if (!sameBinding(actor.binding, binding)) return fail('IDENTITY_MISMATCH');
-      if (!unique(actor.capabilities) || !unique(actor.projectIds) || !unique(actor.jobIds)) {
+      if (!unique(actor.capabilities) || !unique(actor.projectIds) || !unique(actor.jobIds) ||
+          (actor.scopes !== undefined && !unique(actor.scopes))) {
         return fail('UNAUTHENTICATED');
       }
       if (!actor.capabilities.includes(input.data.kind)) return fail('FORBIDDEN');
@@ -167,7 +170,8 @@ export function createReadQueryService(options: {
       const renewed = current.data;
       if (!sameBinding(renewed.binding, actor.binding) || renewed.actorId !== actor.actorId ||
           !sameGrants(actor.capabilities, renewed.capabilities) ||
-          !sameGrants(actor.projectIds, renewed.projectIds) || !sameGrants(actor.jobIds, renewed.jobIds)) {
+          !sameGrants(actor.projectIds, renewed.projectIds) || !sameGrants(actor.jobIds, renewed.jobIds) ||
+          !sameGrants(actor.scopes ?? [], renewed.scopes ?? [])) {
         return fail('IDENTITY_MISMATCH');
       }
       if (rawSnapshot == null) return fail('UNAVAILABLE');

@@ -143,8 +143,11 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
           },
         }),
       };
-      const host = await createReadOnlyMcpHostSession({ authority, credential: initialCredential,
-        binding, source: options.source, work: sourceWork, transport: createReadIpcRpcTransport(channel) });
+      const transport = createReadIpcRpcTransport(channel);
+      const host = options.createSession
+        ? await options.createSession({ authority, credential: initialCredential, binding, transport })
+        : await createReadOnlyMcpHostSession({ authority, credential: initialCredential,
+          binding, source: options.source, work: sourceWork, transport });
       if (socket.destroyed || closing) { await host.close(); return; }
       session = host;
       sessions.add(host);

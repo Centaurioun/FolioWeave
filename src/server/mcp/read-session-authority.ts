@@ -35,6 +35,9 @@ export function createReadSessionAuthority(options: { binding: ReadBinding; now?
     if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > maxTtlMs) throw new Error('Invalid session lifetime');
     const validated = ReadIdentitySchema.parse(identity);
     if (!isDeepStrictEqual(validated.binding, binding)) throw new Error('Session binding mismatch');
+    if (validated.scopes && new Set(validated.scopes).size !== validated.scopes.length) {
+      throw new Error('Duplicate session capability scopes');
+    }
     const expiresAt = currentTime() + ttlMs;
     if (!Number.isSafeInteger(expiresAt)) throw new Error('Invalid session expiry');
     let credential: string;

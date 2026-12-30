@@ -30,4 +30,10 @@ export type ReadIpcHostOptions = {
   socketPath: string; binding: ReadBinding;
   authority: ReturnType<typeof createReadSessionAuthority>; source: ReadSnapshotSource;
   resolveSession(sessionId: string): ReadIpcSession | null | Promise<ReadIpcSession | null>;
+  createSession?: (params: {
+    authority: ReturnType<typeof createReadSessionAuthority>;
+    credential: string;
+    binding: ReadBinding;
+    transport: Transport;
+  }) => Promise<{ close(): Promise<void> }>;
 };

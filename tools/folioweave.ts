@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
 import { controlledIssue, produceIssue } from './controlled-issue.ts';
-import { McpPreflightError, startStdioMcpServer } from '../src/server/mcp/stdio.ts';
+import { HostMcpClientError, loadHostMcpClientConfig } from '../src/server/mcp/ipc-client-config.ts';
+import { connectReadIpc } from '../src/server/mcp/read-ipc-auth.ts';
+import { createReadIpcRpcTransport } from '../src/server/mcp/read-ipc-frames.ts';
+import { McpPreflightError, preflightMcpDataDir } from '../src/server/mcp/stdio.ts';
 
 const aliases = new Map(Object.entries({
   'guide':'get_production_guide', 'issue history':'get_issue_run_history','issue recipe':'inspect_issue_run',
@@ -82,23 +84,31 @@ async function main(args: string[]) {
   }
   const params = await input(rest[0]);
   if (Object.hasOwn(params,'grant') && rest[0]!=='-') throw new Error('PROOF_GRANT_REQUIRES_STDIN');
-  const [local, host] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'folioweave-cli', version: '1.0.0' });
-  const session = await startStdioMcpServer({ transport: host }).catch(error=>{
-    if (mode!=='doctor') throw error;
-    const code = error instanceof McpPreflightError ? error.code : 'MCP_INIT_FAILED';
-    print({ok:false,workspace:false,code,node:process.versions.node,macOS:process.platform==='darwin',
-      inDesignAvailability:'not-probed',proposalsRequested:process.env.FOLIOWEAVE_AGENT_PROPOSALS==='1',
-      inboxConfigured:Boolean(process.env.FOLIOWEAVE_INBOX_DIR),
-      next:code==='WORKSPACE_NOT_INITIALIZED'?'Open FolioWeave locally to initialize the selected workspace.':
-        'Check the absolute workspace path, ownership, permissions and inbox configuration. No workspace was created.'});
-    process.exitCode=2;
+  const channel = await (async () => {
+    const preflight = preflightMcpDataDir();
+    const ipcConfig = loadHostMcpClientConfig({ canonicalDataDir: preflight.canonicalDataDir });
+    try {
+      return await connectReadIpc(ipcConfig);
+    } catch {
+      throw new HostMcpClientError('HOST_OFFLINE', 'Failed to authenticate with the local FolioWeave host.');
+    }
+  })().catch(error => {
+    if (mode !== 'doctor') throw error;
+    const code = error instanceof McpPreflightError || error instanceof HostMcpClientError ? error.code : 'MCP_INIT_FAILED';
+    print({ ok: false, workspace: false, hostConnected: false, code, node: process.versions.node, macOS: process.platform === 'darwin',
+      inDesignAvailability: 'not-probed', proposalsRequested: process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1',
+      inboxConfigured: Boolean(process.env.FOLIOWEAVE_INBOX_DIR),
+      next: code === 'HOST_OFFLINE' ? 'Start the local FolioWeave host before running CLI commands.' :
+        code === 'HOST_PROPOSALS_DISABLED' ? 'Enable paired editor mode and FOLIOWEAVE_AGENT_PROPOSALS=1 on the local FolioWeave host.' :
+        'Check the absolute workspace path, ownership, 0o700 permissions, and host IPC configuration. No workspace was created.' });
+    process.exitCode = 2;
     return null;
   });
-  if (!session) return;
-  const {server}=session;
+  if (!channel) return;
+  const transport = createReadIpcRpcTransport(channel);
   try {
-    await client.connect(local);
+    await client.connect(transport);
     const catalog: Awaited<ReturnType<typeof client.listTools>>["tools"] = [];
     let cursor: string | undefined;
     do {
@@ -133,7 +143,7 @@ async function main(args: string[]) {
       print({ tool: tool.name, ok: !result.isError, data });
     } else print(result);
   } finally {
-    await Promise.allSettled([client.close(), server.close()]);
+    await Promise.allSettled([client.close(), transport.close()]);
   }
 }
 main(process.argv.slice(2)).catch(error => {

@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync,realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {spawnSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {createLeasedTestProjectRepository,releaseLeasedTestProjectRepository} from './helpers/project-repository.ts';
 import {buildSyntheticDocxBuffer,buildSyntheticIdmlBuffer} from '../packages/fixtures/src/index.ts';
 import {shareProof,revokeProof,requestProof} from '../src/server/production/proof-channel.ts';
@@ -46,31 +46,41 @@ test('Temporary editor proof access denies pages, other workspaces and revoked g
 });
 
 test('CLI issue produce via MCP queues one proposal and a retry preserves editor authority',async t=>{
+  const {startHostMcpIpc}=await import('../src/server/mcp/host-ipc.ts');
   const root=realpathSync(mkdtempSync(join(tmpdir(),'fw-recipe-')));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const repo=await createLeasedTestProjectRepository(root);
-  const recipe=await (async()=>{
-    try {
-      await repo.ensureInitialized();
-      const {projectId}=repo.createProject({name:'Pilot',publicationTitle:'Demo'});
-      const {file:word}=await repo.ingestBuffer(projectId,'story.docx',await buildSyntheticDocxBuffer('simple-article'),false);
-      const {file:idml}=await repo.ingestBuffer(projectId,'template.idml',await buildSyntheticIdmlBuffer('two-stories-with-orphan'),false);
-      return {requestKey:randomUUID(),layout:{layoutFileId:idml.fileId,layoutSha256:idml.sha256},
-        source:{kind:'new',projectId,issueTitle:'Pilot',issueNumber:'12',targetPageBudget:16,
-          manuscripts:[{fileId:word.fileId,sourceSha256:word.sha256,section:'News'}]}};
-    } finally {await releaseLeasedTestProjectRepository(repo);}
-  })();
-  function run(){
-    const result=spawnSync(process.execPath,['--import','tsx','tools/folioweave.ts','issue','produce','-'],{
-      input:JSON.stringify({recipe}),encoding:'utf8',timeout:20000,env:{...process.env,FOLIOWEAVE_DATA_DIR:root,FOLIOWEAVE_AGENT_PROPOSALS:'1'}});
-    assert.equal(result.status,0,result.stdout+result.stderr);
-    return JSON.parse(result.stdout).data;
+  t.after(()=>releaseLeasedTestProjectRepository(repo));
+  await repo.ensureInitialized();
+  const {projectId}=repo.createProject({name:'Pilot',publicationTitle:'Demo'});
+  const {file:word}=await repo.ingestBuffer(projectId,'story.docx',await buildSyntheticDocxBuffer('simple-article'),false);
+  const {file:idml}=await repo.ingestBuffer(projectId,'template.idml',await buildSyntheticIdmlBuffer('two-stories-with-orphan'),false);
+  const recipe={requestKey:randomUUID(),layout:{layoutFileId:idml.fileId,layoutSha256:idml.sha256},
+    source:{kind:'new',projectId,issueTitle:'Pilot',issueNumber:'12',targetPageBudget:16,
+      manuscripts:[{fileId:word.fileId,sourceSha256:word.sha256,section:'News'}]}};
+  const hostIpc=await startHostMcpIpc({dataRoot:root,repository:repo,agentProposalsEnabled:true});
+  t.after(()=>hostIpc.close());
+  async function run(){
+    const child=spawn(process.execPath,['--import','tsx','tools/folioweave.ts','issue','produce','-'],{
+      env:{...process.env,FOLIOWEAVE_DATA_DIR:root,FOLIOWEAVE_AGENT_PROPOSALS:'1'},stdio:['pipe','pipe','pipe']});
+    let stdout='';
+    let stderr='';
+    child.stdout.on('data',(chunk:Buffer)=>{stdout+=chunk.toString('utf8');});
+    child.stderr.on('data',(chunk:Buffer)=>{stderr+=chunk.toString('utf8');});
+    child.stdin.end(JSON.stringify({recipe}));
+    const status=await new Promise<number|null>((resolve,reject)=>{
+      const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('CLI timed out'));},20000);
+      child.on('error',(err)=>{clearTimeout(timer);reject(err);});
+      child.on('close',(code)=>{clearTimeout(timer);resolve(code);});
+    });
+    assert.equal(status,0,stdout+stderr);
+    return JSON.parse(stdout).data;
   }
-  const first=run();
+  const first=await run();
   assert.equal(first.receipt.state,'pending');
   assert.equal(first.stage,'create_issue');
   assert.equal(first.publicationApproved,false);
-  const again=run();
+  const again=await run();
   assert.equal(again.proposed,0);
   assert.equal(again.view.requestId,first.receipt.requestId);
   assert.equal(again.view.reason,'await-editor');

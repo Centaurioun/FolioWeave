@@ -10,6 +10,67 @@ const Label = z.string().min(1).max(256);
 const Version = z.string().min(1).max(128);
 export const ReadKind = z.enum(['system_status', 'list_projects', 'get_project_overview', 'get_job_status']);
 export type ReadKind = z.infer<typeof ReadKind>;
+export const McpCapabilityScope = z.enum([
+  'core_read',
+  'manuscripts_read',
+  'publication_design_read',
+  'issue_planning_read',
+  'editorial_diagnostics_read',
+  'agent_proposals_read',
+  'style_history_read',
+  'issue_workflow_read',
+  'production_read',
+  'composition_read',
+  'image_planning_read',
+  'inbox_read',
+  'proposal_write',
+]);
+export type McpCapabilityScope = z.infer<typeof McpCapabilityScope>;
+export const ALL_READ_SCOPES: readonly McpCapabilityScope[] = Object.freeze([
+  'core_read',
+  'manuscripts_read',
+  'publication_design_read',
+  'issue_planning_read',
+  'editorial_diagnostics_read',
+  'agent_proposals_read',
+  'style_history_read',
+  'issue_workflow_read',
+  'production_read',
+  'composition_read',
+  'image_planning_read',
+  'inbox_read',
+]);
+export const ALL_PROPOSAL_SCOPES: readonly McpCapabilityScope[] = Object.freeze([
+  ...ALL_READ_SCOPES,
+  'proposal_write',
+]);
+export const PROPOSAL_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  // src/server/mcp/agent-proposals.ts (4)
+  'propose_profile_template',
+  'propose_reference_era',
+  'propose_project',
+  'propose_issue',
+  // src/server/mcp/production-runs.ts (5)
+  'start_imported_issue',
+  'start_issue_run',
+  'adjust_issue_run',
+  'run_controlled_issue',
+  'advance_issue_run',
+  // src/server/mcp/production-drafts.ts (4)
+  'propose_revision_reuse',
+  'propose_ordered_bindings',
+  'propose_styled_issue',
+  'propose_issue_images',
+  // src/server/mcp/composition.ts (4)
+  'propose_continuation_draft',
+  'propose_issue_revision',
+  'propose_story_bindings',
+  'propose_idml_composition',
+  // src/server/mcp/image-planning.ts (1)
+  'propose_image_plan',
+  // src/server/mcp/inbox.ts (1)
+  'propose_inbox_import',
+]);
 export const ReadRequestSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('system_status') }).strict(),
   z.object({ kind: z.literal('list_projects') }).strict(),
@@ -33,6 +94,7 @@ export const ReadIdentitySchema = z.object({
   binding: ReadBindingSchema, actorId: ReadId,
   capabilities: boundedGrants(ReadKind, ReadKind.options.length),
   projectIds: boundedGrants(ReadId, READ_MAX_GRANTS), jobIds: boundedGrants(ReadId, READ_MAX_GRANTS),
+  scopes: boundedGrants(McpCapabilityScope, McpCapabilityScope.options.length).optional(),
 }).strict();
 export type ReadIdentity = z.infer<typeof ReadIdentitySchema>;
 

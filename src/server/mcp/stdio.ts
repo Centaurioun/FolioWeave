@@ -1,23 +1,18 @@
-import { registerProduction } from './production.ts';
-import { registerStyleHistory } from './style-history.ts';
-import { registerIssueWorkflow } from './issue-workflow.ts';
-import { registerImagePlanning } from './image-planning.ts';
-import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
-import { registerComposition } from './composition.ts';
 import { accessSync, constants as fsConstants, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
-import { registerIssuePlanning } from './issue-planning.ts';
-import { registerPublicationDesign } from './publication-design.ts';
-import { registerAgentProposals } from './agent-proposals.ts';
-import { registerInbox } from './inbox.ts';
-import { registerManuscriptTools } from './manuscripts.ts';
-import { createFolioWeaveMcpServer } from './server.ts';
+import {
+  HostMcpClientError,
+  loadHostMcpClientConfig,
+  type HostMcpClientErrorCode,
+} from './ipc-client-config.ts';
+import { connectReadIpc } from './read-ipc-auth.ts';
+import { forwardReadIpcStdio } from './read-ipc-bridge.ts';
+import { createReadIpcRpcTransport } from './read-ipc-frames.ts';
+import type { ReadIpcClientConfig, ReadIpcFrameChannel } from './read-ipc-contract.ts';
 
 export type McpPreflightErrorCode =
   | 'DATA_DIR_MALFORMED'
@@ -27,7 +22,9 @@ export type McpPreflightErrorCode =
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
   | 'DATA_DIR_NOT_WRITABLE'
-  | 'WORKSPACE_NOT_INITIALIZED';
+  | 'DATA_DIR_PERMISSIONS_UNSAFE'
+  | 'WORKSPACE_NOT_INITIALIZED'
+  | HostMcpClientErrorCode;
 
 export type McpDataDirSource = 'env' | 'default';
 
@@ -53,8 +50,17 @@ export interface ValidatedMcpDataDir {
 }
 
 export interface StartStdioMcpServerOptions extends PreflightMcpDataDirOptions {
+  input?: Readable;
+  output?: Writable;
   transport?: Transport;
   createTransport?: () => Transport;
+}
+
+export interface StartedStdioMcpBridge {
+  preflight: ValidatedMcpDataDir;
+  ipcConfig: ReadIpcClientConfig;
+  close(): Promise<void>;
+  done: Promise<void>;
 }
 
 export class McpPreflightError extends Error {
@@ -151,6 +157,9 @@ function assertWritableOwnedDirectory(dirPath: string, stat: Stats, source: McpD
   }
   if ((stat.mode & 0o700) !== 0o700) {
     throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions: ${dirPath}`, source);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError('DATA_DIR_PERMISSIONS_UNSAFE', `${label} must not grant group or world permissions (0o077): ${dirPath}`, source);
   }
   try {
     accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
@@ -288,57 +297,105 @@ export function formatPreflightError(error: unknown): McpStdioErrorPayload {
       source: error.source,
     };
   }
+  if (error instanceof HostMcpClientError) {
+    return {
+      error: 'MCP_STDIO_PREFLIGHT_FAILED',
+      code: error.code,
+      message: error.message,
+      envVar: 'FOLIOWEAVE_DATA_DIR',
+    };
+  }
   return {
     error: 'MCP_STDIO_PREFLIGHT_FAILED',
     code: 'MCP_INIT_FAILED',
-    message: error instanceof Error ? error.message : String(error),
+    message: 'MCP bridge initialization failed.',
     envVar: 'FOLIOWEAVE_DATA_DIR',
   };
 }
 
+async function bridgeTransportToIpcChannel(
+  transport: Transport,
+  channel: ReadIpcFrameChannel,
+): Promise<{ close(): Promise<void>; done: Promise<void> }> {
+  const ipcTransport = createReadIpcRpcTransport(channel);
+  let closed = false;
+  let resolveDone!: () => void;
+  const done = new Promise<void>(resolve => { resolveDone = resolve; });
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await Promise.allSettled([transport.close(), ipcTransport.close()]);
+    resolveDone();
+  };
+
+  transport.onmessage = message => {
+    void ipcTransport.send(message).catch(() => { void close(); });
+  };
+  ipcTransport.onmessage = message => {
+    void transport.send(message).catch(() => { void close(); });
+  };
+  transport.onclose = () => { void close(); };
+  ipcTransport.onclose = () => { void close(); };
+  transport.onerror = () => { void close(); };
+  ipcTransport.onerror = () => { void close(); };
+
+  await ipcTransport.start();
+  try {
+    await transport.start();
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { close, done };
+}
+
 export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
-): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
+): Promise<StartedStdioMcpBridge> {
   const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
+  let ipcConfig: ReadIpcClientConfig;
   try {
-    await repository.ensureInitialized();
+    ipcConfig = loadHostMcpClientConfig({
+      canonicalDataDir: preflight.canonicalDataDir,
+      env: options.env,
+    });
   } catch (error) {
-    if (error instanceof WorkspaceNotInitializedError) {
-      throw new McpPreflightError('WORKSPACE_NOT_INITIALIZED', error.message, preflight.source);
+    if (error instanceof HostMcpClientError) {
+      throw new McpPreflightError(error.code, error.message, preflight.source);
     }
     throw error;
   }
-  // Pin the operator-selected root even when the process environment changes.
-  const rootIdentity = lstatSync(preflight.projectsRoot);
-  let loading: Promise<ProjectRepository> | undefined;
-  async function openSnapshot() {
-    const fresh = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: preflight.canonicalDataDir } });
-    const identity = lstatSync(fresh.projectsRoot);
-    if (fresh.projectsRoot !== preflight.projectsRoot || identity.dev !== rootIdentity.dev ||
-        identity.ino !== rootIdentity.ino) throw new Error('WORKSPACE_REPLACED');
-    const latest = new ProjectRepository(fresh.projectsRoot, undefined, { accessMode: 'read-only' });
-    await latest.ensureInitialized();
-    return latest;
+
+  let channel: ReadIpcFrameChannel;
+  try {
+    channel = await connectReadIpc(ipcConfig);
+  } catch {
+    throw new McpPreflightError(
+      'HOST_OFFLINE',
+      'Failed to authenticate with the local FolioWeave host over Unix IPC.',
+      preflight.source,
+    );
   }
-  const read = () => loading ??= openSnapshot().finally(() => { loading = undefined; });
-  const server = createFolioWeaveMcpServer(repository, read);
-  registerManuscriptTools(server, read);
-  registerPublicationDesign(server, read);
-  registerIssuePlanning(server, read);
-  registerEditorialDiagnostics(server, read);
-  const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
-  const submit = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS === '1'
-    ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
-  if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
-  registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
-  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
-  registerComposition(server, read, submit);
-  registerImagePlanning(server, read, submit);
-  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
-  const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
-  await server.connect(transport);
-  return { server, repository, preflight };
+
+  const customTransport = options.transport ?? (options.createTransport ? options.createTransport() : undefined);
+  if (customTransport) {
+    const bridged = await bridgeTransportToIpcChannel(customTransport, channel);
+    return { preflight, ipcConfig, close: bridged.close, done: bridged.done };
+  }
+
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const done = forwardReadIpcStdio(channel, input, output).catch(() => {});
+  return {
+    preflight,
+    ipcConfig,
+    async close() {
+      channel.close();
+      await done;
+    },
+    done,
+  };
 }
 
 function isDirectRun(): boolean {
@@ -352,9 +409,11 @@ function isDirectRun(): boolean {
 }
 
 if (isDirectRun() && !['folioweave.js','folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
-  startStdioMcpServer().catch((error: unknown) => {
-    const payload = formatPreflightError(error);
-    process.stderr.write(`${JSON.stringify(payload)}\n`);
-    process.exit(1);
-  });
+  startStdioMcpServer()
+    .then(bridge => bridge.done)
+    .catch((error: unknown) => {
+      const payload = formatPreflightError(error);
+      process.stderr.write(`${JSON.stringify(payload)}\n`);
+      process.exit(1);
+    });
 }
