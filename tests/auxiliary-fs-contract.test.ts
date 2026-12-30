@@ -66,11 +66,15 @@ test('server.ts binds a single FencedAuxiliaryFs to all three auxiliary componen
   assert.match(code, /assertAuxiliaryFsFenceBinding\(/);
   assert.match(code, /new NativeDerivativeMaterializer\([^)]*\{\s*auxiliaryFs\s*\}/);
   assert.match(code, /new NativeDiscoverySessionStore\([^;]*\bauxiliaryFs\b/s);
-  assert.match(code, /materializeExecutionInput\([^)]*,\s*\{\s*auxiliaryFs\s*\}\s*\)/);
+  assert.match(code, /const routeContext:\s*ServerRouteContext\s*=\s*\{[^;]*\bauxiliaryFs\b/s);
   assert.match(code, /createOwnedTokenFileController\(\s*auxiliaryFs\b/);
   assert.match(code, /closeServerAndDrainWriter\([^)]*beforeLeaseRelease:/);
 
   // local-api-token must never be written or unlinked with raw fs APIs in server.ts
   assert.equal(/\bwriteFile(?:Sync)?\b/.test(code), false, 'server.ts must not call raw writeFile/writeFileSync');
   assert.equal(/\bunlink(?:Sync)?\b/.test(code), false, 'server.ts must not call raw unlink/unlinkSync');
+
+  const execRoutesRaw = await readFile(path.join(REPO_ROOT, 'r01/execution-authority-domain-routes.ts'), 'utf8');
+  const execRoutesCode = stripCommentsAndStrings(execRoutesRaw);
+  assert.match(execRoutesCode, /materializeExecutionInput\([^)]*,\s*\{\s*auxiliaryFs\s*\}\s*\)/);
 });
