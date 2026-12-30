@@ -22,11 +22,9 @@ import {
 } from '../packages/renderer-contracts/src/index.ts';
 import {
   QualityControlView,
-  summarizeDocxAccountability,
-} from '../src/components/QualityControlView.tsx';
-import {
   getRenderStatusPresentation,
-} from '../src/components/ExportView.tsx';
+  summarizeDocxAccountability,
+} from '../src/components/DesignDnaAndQualityViews.tsx';
 import { JobProgressPanel } from '../src/components/JobProgressPanel.tsx';
 
 function makeArticle(

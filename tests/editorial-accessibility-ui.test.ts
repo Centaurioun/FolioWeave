@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { EditorialComparisonView } from '../src/components/EditorialComparisonView.tsx';
 import { FileUploadButton } from '../src/components/FileUploadButton.tsx';
-import { QualityControlView } from '../src/components/QualityControlView.tsx';
+import { QualityControlView } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { DEFAULT_GEOMETRY_LAYERS, StructuralGeometryInspector } from '../src/components/StructuralGeometryInspector.tsx';
 import App from '../src/App.tsx';
 import type { IdmlInspectionReport, UploadedFileRecord } from '../packages/contracts/src/index.ts';

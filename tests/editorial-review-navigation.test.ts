@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/QualityControlView.tsx';
+import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/components/DesignDnaAndQualityViews.tsx';
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
 import { LayoutWorkspaceView, resolveSupportedWorkspaceArticleId } from '../src/components/LayoutWorkspaceView.tsx';
 import { DesignerContextSummary } from '../src/components/DesignerContextSummary.tsx';
