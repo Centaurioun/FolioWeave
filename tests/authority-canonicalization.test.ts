@@ -29,28 +29,37 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 
 const PAIRING_SECRET = 'canonicalization-test-pairing-secret-0123456789abcdef';
 const HMAC_KEY = 'canonicalization-test-hmac-key-0123456789abcdef';
 
+const serverTokens = new Map<string, string>();
+
 async function startServer(t: test.TestContext, options: Parameters<typeof createAppServer>[0]) {
   const app = await createAppServer(options);
   const server: Server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return `http://127.0.0.1:${address.port}`;
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  serverTokens.set(baseUrl, String(app.locals.localApiToken));
+  t.after(() => {
+    serverTokens.delete(baseUrl);
+    return new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  });
+  return baseUrl;
 }
 
 async function postRaw(baseUrl: string, route: string, rawJson: string, cookie?: string) {
+  const localApiToken = serverTokens.get(baseUrl);
   const response = await fetch(`${baseUrl}${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: rawJson,
@@ -59,11 +68,13 @@ async function postRaw(baseUrl: string, route: string, rawJson: string, cookie?:
 }
 
 async function postRawBytes(baseUrl: string, route: string, rawBytes: Buffer, cookie?: string, contentType = 'application/json') {
+  const localApiToken = serverTokens.get(baseUrl);
   const response = await fetch(`${baseUrl}${route}`, {
     method: 'POST',
     headers: {
       'Content-Type': contentType,
       Origin: baseUrl,
+      ...(localApiToken ? { 'X-FolioWeave-Local-Token': localApiToken } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
     },
     body: new Uint8Array(rawBytes),
@@ -97,7 +108,8 @@ async function createApprovalHarness(t: test.TestContext) {
   mkdirSync(authorityRoot, { mode: 0o700 });
   provisionExecutionAuthority(['--data-root', authorityRoot, '--confirm-initialize-execution-authority']);
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const project = repository.listProjects()[0]!;
   const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
@@ -266,8 +278,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
   // 1. Duplicate raw JSON key at top level
   const dupTopRaw = `{"scopeRequest":${JSON.stringify(baseScopeRequest)},"scopeRequest":${JSON.stringify(baseScopeRequest)}}`;
   const dupTop = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', dupTopRaw, h.cookie);
-  assert.equal(dupTop.response.status, 409);
-  assert.equal(dupTop.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(dupTop.response.status, 422);
+  assert.equal(dupTop.body.error, 'ERR_CANONICALIZATION_DUPLICATE_RAW_KEY');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 2. Duplicate raw JSON key nested in scopeRequest
@@ -276,8 +288,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
     `"compositionId":"comp-0","compositionId":"comp-1"`,
   );
   const dupNested = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', dupNestedRaw, h.cookie);
-  assert.equal(dupNested.response.status, 409);
-  assert.equal(dupNested.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(dupNested.response.status, 422);
+  assert.equal(dupNested.body.error, 'ERR_CANONICALIZATION_DUPLICATE_RAW_KEY');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 3. Decomposed Unicode (NFD) string in scopeRequest
@@ -287,15 +299,15 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
     JSON.stringify({ scopeRequest: { ...baseScopeRequest, compositionId: 'comp-cafe\u0301' } }),
     h.cookie,
   );
-  assert.equal(nfdRes.response.status, 409);
-  assert.equal(nfdRes.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(nfdRes.response.status, 422);
+  assert.equal(nfdRes.body.error, 'ERR_CANONICALIZATION_NON_NFC_STRING');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 4. Negative zero (-0) in scopeRequest
   const negZeroRaw = `{"scopeRequest":{"compositionId":"comp-1","fileId":${JSON.stringify(h.file.fileId)},"planId":${JSON.stringify(h.plan.planId)},"expectedVersion":-0,"operation":${JSON.stringify(h.operation)}}}`;
   const negZeroRes = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', negZeroRaw, h.cookie);
-  assert.equal(negZeroRes.response.status, 409);
-  assert.equal(negZeroRes.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+  assert.equal(negZeroRes.response.status, 422);
+  assert.equal(negZeroRes.body.error, 'ERR_CANONICALIZATION_NEGATIVE_ZERO');
   assert.equal(countSqliteRuns(h.authorityRoot), 0);
 
   // 5. Forbidden keys (__proto__, constructor, prototype) in scopeRequest
@@ -305,8 +317,8 @@ test('POST /api/operations/execution-authority/create-run fails closed on duplic
       `"compositionId":"comp-1","${forbiddenKey}":{"polluted":true}`,
     );
     const res = await postRaw(h.baseUrl, '/api/operations/execution-authority/create-run', forbiddenRaw, h.cookie);
-    assert.equal(res.response.status, 409, `Expected 409 for forbidden key ${forbiddenKey}`);
-    assert.equal(res.body.error, 'EXECUTION_AUTHORITY_INVALID_SCOPE');
+    assert.equal(res.response.status, 422, `Expected 422 for forbidden key ${forbiddenKey}`);
+    assert.equal(res.body.error, 'ERR_CANONICALIZATION_FORBIDDEN_KEY');
     assert.equal(countSqliteRuns(h.authorityRoot), 0);
   }
 });

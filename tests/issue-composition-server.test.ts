@@ -13,12 +13,18 @@ import {
   IssueCompositionRecordV2Schema,
   SCHEMA_VERSION,
 } from '../packages/contracts/src/index.ts';
-import { analyzeStoryFlows, solveOverflowLayout, type EditorialFlowBlock } from '../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/composer/multi-frame.ts';
-import { buildDocxContentLedger } from '../packages/docx-core/src/content-ledger.ts';
+import {
+  buildDocxContentLedger,
+  compileDocxFidelity,
+  projectDocxLedgerParagraphs,
+} from '../packages/docx-core/src/index.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
 import { OVERFLOW_SAFE_V1_PROFILE_CONTENT, OVERFLOW_SAFE_V1_PROFILE_REF } from '../src/server/overflow-composition-profile.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ApprovalClaimJournal, sha256Utf8NfcJson } from '../src/server/approval-claim-journal.ts';
@@ -26,12 +32,25 @@ import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { createAppServer } from '../server.ts';
 
+const tokensByOrigin = new Map<string, string>();
+const rawFetch = globalThis.fetch;
+function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+  const token = tokensByOrigin.get(url.origin);
+  if (!token) return rawFetch(input, init);
+  const headers = new Headers(init?.headers);
+  if (!headers.has('X-FolioWeave-Local-Token')) headers.set('X-FolioWeave-Local-Token', token);
+  return rawFetch(input, { ...init, headers });
+}
+
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  return { server, baseUrl: `http://127.0.0.1:${address.port}` };
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  tokensByOrigin.set(baseUrl, String(app.locals.localApiToken));
+  return { server, baseUrl };
 }
 
 async function uniqueDocx(index: number): Promise<Buffer> {
@@ -48,24 +67,6 @@ async function uniqueDocx(index: number): Promise<Buffer> {
 const PAIRING_SECRET = 'synthetic-native-publish-pairing-secret';
 const APPROVAL_KEY = 'synthetic-native-publish-hmac-key-32-bytes-minimum';
 
-function mapLedgerBlock(block: Awaited<ReturnType<typeof buildDocxContentLedger>>['blocks'][number]): EditorialFlowBlock {
-  const style = (block.styleName ?? '').toLowerCase();
-  let role: EditorialFlowBlock['role'] = 'body';
-  let headingLevel: number | null = null;
-  if (block.kind !== 'paragraph' || block.classification === 'unsupported') role = 'unsupported';
-  else if (style === 'title' || style === 'baslik' || style === 'headline') { role = 'headline'; headingLevel = 1; }
-  else if (style === 'subtitle' || style === 'altbaslik' || style === 'deck') { role = 'subtitle'; headingLevel = 2; }
-  else if (style.includes('byline') || style.includes('author') || style.includes('yazar')) role = 'byline';
-  else if (style.includes('lead') || style.includes('spot')) role = 'lead';
-  else if (style.includes('quote') || style.includes('alinti') || style.includes('pullquote')) role = 'pullQuote';
-  else {
-    const match = style.match(/heading\s*([1-6])/i) || style.match(/^h([1-6])$/i);
-    if (match) { role = 'heading'; headingLevel = Number(match[1]); }
-  }
-  return { sourceBlockId: block.id, orderIndex: block.sourceOrder, role, text: block.text,
-    styleName: block.styleName ?? null, headingLevel };
-}
-
 async function syntheticOverflowLayout(input: {
   report: Awaited<ReturnType<typeof inspectIdmlBuffer>>;
   storyId: string; sourceSha256: string; planVersion: number; docx: Buffer; articleId: string; sourceFileId: string;
@@ -74,7 +75,7 @@ async function syntheticOverflowLayout(input: {
   const ledger = await buildDocxContentLedger(input.docx, {
     articleId: input.articleId, sourceFileId: input.sourceFileId, fileName: 'composition-source.docx',
   });
-  const blocks = ledger.blocks.map(mapLedgerBlock);
+  const blocks = projectDocxLedgerParagraphs(ledger.blocks).flowBlocks;
   const activeFrames = report.textFrames.filter(frame => frame.parentStoryId === storyId && frame.isVisible && frame.spreadType === 'document-spread');
   if (activeFrames.length !== 1) throw new Error('Expected one synthetic source frame');
   const initialFrame = activeFrames[0]!;
@@ -157,11 +158,11 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-three-article-composition-api-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
   const executionAuthorityRoot = await initializeAuthority(root);
-  const projectRoot = path.join(root, 'projects');
+  const dataRoot = path.join(root, 'runtime');
+  const projectRoot = path.join(dataRoot, 'projects-v1');
   const artifactRoot = path.join(root, 'artifacts');
   const jobRoot = path.join(root, 'jobs');
-  const dataRoot = path.join(root, 'runtime');
-  const repository = new ProjectRepository(projectRoot);
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic Composer', publicationTitle: 'Synthetic Review' });
   const sourceIdml = await buildSyntheticIdmlBuffer('three-active-stories');
@@ -202,11 +203,18 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   };
   repository.saveIssuePlan(plan);
 
+  const lossDigests = await Promise.all(imported.map(async (item, i) => {
+    const compiled = await compileDocxFidelity(sourceDocxBytes[i]!, {
+      articleId: item.article!.articleId, sourceFileId: item.file.fileId, fileName: 'composition-source.docx',
+    });
+    return computeDocxLossReportDigest(compiled.lossReport);
+  }));
   const articles = imported.map((item, i) => ({
     articleId: item.article!.articleId,
     docxFileId: item.file.fileId,
     docxSha256: item.file.sha256,
     targetStoryId: stories[i]!.storyId,
+    lossReportDigest: lossDigests[i]!,
     roleStyleMappings: [...new Set(item.article!.segments.map((segment) => segment.role))].map((role) => ({
       role,
       paragraphStyleId: paragraphStyles.get(({ headline: 'Baslik_Ana', subtitle: 'Spot_Giris', pullQuote: 'Soru_Etiketi' } as Record<string, string>)[role] ?? 'Govde_Metin')!,
@@ -317,7 +325,8 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.deepEqual(qcJson.structuralValidationReport.verifiedStories, stories.map((item) => item.storyId));
   assert.equal(qcJson.structuralValidationReport.sourceBytesPreserved, true);
 
-  const reopened = new ProjectRepository(projectRoot);
+  await releaseLeasedTestProjectRepository(repository);
+  const reopened = await createLeasedTestProjectRepository(dataRoot);
   await reopened.ensureInitialized();
   const saved = reopened.getIssueComposition(body.composition.compositionId);
   assert.ok(saved && 'lifecycleStatus' in saved && saved.lifecycleStatus === 'completed');
@@ -388,7 +397,8 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
 
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-r24-overflow-route-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
-  const repository = new ProjectRepository(path.join(root, 'projects'));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic R24', publicationTitle: 'Synthetic R24' });
   const layout = await repository.ingestBuffer(project.projectId, 'r24-base.idml', pair.baseIdmlBuffer, false);
@@ -425,6 +435,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   const roles = [...new Set(docx.article.segments.map((segment) => segment.role))];
   const roleStyleMappings = roles.map((role) => ({ role, paragraphStyleId: styleForRole(role) }));
   for (const mapping of roleStyleMappings) assert.ok(paragraphStyles.has(mapping.paragraphStyleId), `style ${mapping.paragraphStyleId} must resolve`);
+  const compiledOverflow = await compileDocxFidelity(pair.docxBuffer, {
+    articleId: docx.article.articleId, sourceFileId: docx.file.fileId, fileName: 'composition-source.docx',
+  });
   const unsigned = {
     schemaVersion: SCHEMA_VERSION,
     projectId: project.projectId,
@@ -440,6 +453,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
       docxFileId: docx.file.fileId,
       docxSha256: docx.file.sha256,
       targetStoryId: pair.targetStoryId,
+      lossReportDigest: computeDocxLossReportDigest(compiledOverflow.lossReport),
       roleStyleMappings,
       blocks: docx.article.segments.map((segment, orderIndex) => ({
         sourceBlockId: segment.sourceBlockId,
@@ -483,7 +497,7 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     jobStore: jobs,
     approvalStore: approvals,
     claimJournal,
-    executionAuthorityRoot, dataRoot: path.join(root, 'runtime'), pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
+    executionAuthorityRoot, dataRoot, pairingSecret: PAIRING_SECRET, approvalHmacKey: APPROVAL_KEY,
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((error) => error ? reject(error) : resolve())));

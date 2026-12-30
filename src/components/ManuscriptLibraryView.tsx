@@ -1,3 +1,6 @@
+import { WordObjectReview } from './WordObjectReview.tsx';
+import { ManuscriptRevisionPanel } from './ManuscriptRevisionPanel.tsx';
+import { IssueFolderImport, type ImportFolder } from './IssueFolderImport.tsx';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -5,14 +8,17 @@ import {
   FileText,
   Search,
   Sparkles,
-  Upload,
 } from 'lucide-react';
+import { ManuscriptReadinessPanel } from './ManuscriptReadinessPanel.tsx';
+import { FileUploadButton } from './FileUploadButton.tsx';
 import {
   AIArticleProposal,
   StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 
 interface ManuscriptLibraryViewProps {
+  projectId?: string | null;
+  onImportFolder?: ImportFolder;
   articles: StructuredArticle[];
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
@@ -26,6 +32,8 @@ interface ManuscriptLibraryViewProps {
 }
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
+  projectId,
+  onImportFolder,
   articles,
   selectedArticleId,
   onSelectArticle,
@@ -80,23 +88,12 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
-            <Upload className="w-3.5 h-3.5" />
-            <span>DOCX Yazması Yükle</span>
-            <input
-              type="file"
-              accept=".docx"
-              className="hidden"
-              disabled={isBusy}
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) {
-                  void onUploadDocx(f);
-                  e.target.value = '';
-                }
-              }}
-            />
-          </label>
+          <FileUploadButton
+            label="DOCX Yazması Yükle"
+            accept=".docx"
+            disabled={isBusy}
+            onSelectFile={onUploadDocx}
+          />
 
           <button
             type="button"
@@ -108,6 +105,20 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
           </button>
         </div>
       </div>
+
+      {projectId && onImportFolder && (
+        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy} />
+      )}
+
+      {projectId && currentArticle && (
+        <ManuscriptReadinessPanel
+          key={JSON.stringify([projectId, articles.map(a => [a.sourceFileId, a.sourceSha256])])}
+          projectId={projectId} articles={articles} current={currentArticle}
+        />
+      )}
+
+      {projectId && currentArticle && <WordObjectReview key={projectId + currentArticle.sourceFileId}
+        projectId={projectId} article={currentArticle} />}
 
       {/* Main Split Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -216,6 +227,13 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </div>
               </div>
 
+              {projectId && articles.length > 1 && (
+                <ManuscriptRevisionPanel
+                  key={JSON.stringify([projectId, currentArticle.articleId, articles.map(a => a.sourceSha256)])}
+                  projectId={projectId} original={currentArticle} articles={articles}
+                />
+              )}
+
               {/* AI Proposal Box if requested */}
               {currentProposal && (
                 <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
@@ -248,7 +266,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 </div>
                 <div>
                   <span className="text-[#625C56] block">İnceleme Gerektiren</span>
-                  <span className="text-base font-semibold font-mono tabular-nums text-[#D97706]">
+                  <span className="text-base font-semibold font-mono tabular-nums text-[var(--color-warning-text)]">
                     {currentArticle.lossAccounting.reviewRequiredBlocks} blok
                   </span>
                 </div>
@@ -362,7 +380,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                             <CheckCircle2 className="w-3 h-3" /> Korundu
                           </span>
                         ) : (
-                          <span className="text-[#D97706] inline-flex items-center gap-1">
+                          <span className="text-[var(--color-warning-text)] inline-flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" /> {seg.preservationStatus}
                           </span>
                         )}

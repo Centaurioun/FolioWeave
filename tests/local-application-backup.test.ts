@@ -1,21 +1,43 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { linkSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { acquireLocalDataLease, createApplicationBackup, restoreApplicationBackup } from '../src/server/local-backup.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
+import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
-import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
+const repositoriesByDataRoot = new Map<string, ProjectRepository>();
+
+async function releaseWorkspace(dataRoot: string): Promise<void> {
+  const repository = repositoriesByDataRoot.get(dataRoot);
+  if (!repository) return;
+  repositoriesByDataRoot.delete(dataRoot);
+  await releaseLeasedTestProjectRepository(repository);
+}
+
+async function createApplicationBackup(
+  dataRoot: string,
+  destination: string,
+  options?: Parameters<typeof createApplicationBackupWithoutProjectLease>[2],
+) {
+  await releaseWorkspace(dataRoot);
+  return createApplicationBackupWithoutProjectLease(dataRoot, destination, options);
+}
+
 async function workspace(dataRoot: string) {
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  repositoriesByDataRoot.set(dataRoot, repository);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Synthetic', publicationTitle: 'Test Journal' });
   return { repository, project };
@@ -132,7 +154,9 @@ test('application backup includes durable content and restores uncertain jobs on
     assert.equal((await readFile(payloadPath)).includes(Buffer.from(ticket.credential)), false, `excluded session credential must not appear in ${item.path}`);
   }
 
-  await restoreApplicationBackup(bundle, target);
+  const restored = await restoreApplicationBackup(bundle, target, { maxDryRunBlobBytes: 0 });
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.executed, false);
+  assert.equal(restored.projectStoreVerification?.repositoryDryRun.skippedReason, 'blob-bytes-exceed-threshold');
   const externalApprovalPath = path.join(root, 'external-approvals.json');
   const externalApprovals = new LocalApprovalStore(externalApprovalPath);
   await externalApprovals.load();
@@ -157,7 +181,7 @@ test('application backup includes durable content and restores uncertain jobs on
   assert.deepEqual(await restoredArtifacts.read(source.artifactId), Buffer.from('synthetic source'));
   assert.deepEqual(await restoredArtifacts.read(derivative.artifactId), Buffer.from('synthetic derivative'));
   assert.equal((await restoredArtifacts.get(derivative.artifactId))?.materializations, undefined);
-  const restoredRepository = new ProjectRepository(path.join(target, 'projects-v1'));
+  const restoredRepository = await createLeasedTestProjectRepository(target);
   await restoredRepository.ensureInitialized();
   assert.deepEqual(restoredRepository.getFileBuffer(sourceFile.file.fileId), docx);
   const restoredPlan = restoredRepository.getIssuePlan(issuePlan.planId)!;
@@ -182,6 +206,7 @@ test('application backup requires the exclusive offline lease and refuses existi
   await workspace(dataRoot);
   await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
   const serverLease = await acquireLocalDataLease(dataRoot);
   await assert.rejects(createApplicationBackup(dataRoot, bundle), /lease|in use|offline/i);
   await serverLease.release();
@@ -394,4 +419,1085 @@ test('application backup refuses a terminal job with a missing result artifact',
   await jobs.transition(job.jobId, 'running');
   await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: ['art_00000000-0000-0000-0000-000000000000'] });
   await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'backup')), /result artifact lineage is inconsistent/);
+});
+
+test('createApplicationBackup verifies persisted payload bytes and delta-rehashes only normalization-modified and newly added files', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-delta-hash-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { repository, project } = await workspace(dataRoot);
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const sourceFile = await repository.ingestBuffer(project.projectId, 'delta-test.docx', docx, false);
+
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic delta source blob') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const queued = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'delta-queued', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const doneJob = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'delta-done', requestDigest: hash('b'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const derivative = await artifacts.putDerivative({
+    projectId: project.projectId, sourceArtifactId: source.artifactId, jobId: doneJob.jobId,
+    bytes: Buffer.from('synthetic delta derivative blob'),
+  });
+  await jobs.transition(doneJob.jobId, 'running');
+  await jobs.transition(doneJob.jobId, 'succeeded', { resultArtifactIds: [derivative.artifactId] });
+  await artifacts.recordMaterialization({
+    materializationId: 'mat_12345678-1234-1234-1234-123456789012',
+    projectId: project.projectId, sourceArtifactId: source.artifactId, derivativeArtifactId: derivative.artifactId,
+    jobId: doneJob.jobId, fileName: '12345678-1234-1234-1234-123456789012.idml', format: 'idml',
+    sourceSha256: source.sha256, sha256: derivative.sha256, sizeBytes: derivative.sizeBytes,
+    device: 1, inode: 1, linkCount: 1, createdAt: new Date().toISOString(), state: 'ready', cleanupEligible: false,
+  });
+
+  // Append a torn trailing line to jobs.journal so recovery also produces a newly added recovery-tail file.
+  const journalPath = path.join(dataRoot, 'native-jobs-v1', 'jobs.journal');
+  const existingJournal = await readFile(journalPath);
+  await writeFile(journalPath, Buffer.concat([existingJournal, Buffer.from('{"torn":true')]), { mode: 0o600 });
+
+  const backupEvents: Array<{ path: string; phase: string }> = [];
+  const backup = await createApplicationBackup(dataRoot, bundle, {
+    onFileHashed: (event) => backupEvents.push(event),
+  });
+
+  // Every payload file is hashed during transfer and re-verified from persisted bytes at the verification boundary.
+  const transferBlobs = backupEvents.filter((event) => event.phase === 'transfer' && event.path.endsWith('.blob'));
+  const verifyBlobs = backupEvents.filter((event) => event.phase === 'verify' && event.path.endsWith('.blob'));
+  assert.ok(transferBlobs.length >= 3);
+  assert.deepEqual(verifyBlobs.map((event) => event.path).sort(), transferBlobs.map((event) => event.path).sort());
+  assert.ok(verifyBlobs.some((event) => event.path === `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`));
+  assert.ok(verifyBlobs.some((event) => event.path === `artifacts-v1/objects/source/${source.artifactId}.blob`));
+  assert.ok(verifyBlobs.some((event) => event.path === `artifacts-v1/objects/derivative/${derivative.artifactId}.blob`));
+  assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'projects-v1/workspace-v1.json'));
+  assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'artifacts-v1/artifact-manifest-v1.json'));
+  assert.ok(backupEvents.some((event) => event.phase === 'verify' && event.path === 'native-jobs-v1/jobs.journal'));
+
+  // Only normalization-modified and newly added files are re-hashed in delta-rehash phase (never unchanged blobs).
+  const deltaPaths = backupEvents.filter((event) => event.phase === 'delta-rehash').map((event) => event.path).sort();
+  assert.equal(deltaPaths.some((p) => p.endsWith('.blob')), false, 'unchanged .blob files must not be delta-rehashed');
+  assert.ok(deltaPaths.includes('artifacts-v1/artifact-manifest-v1.json'));
+  assert.ok(deltaPaths.includes('native-jobs-v1/jobs.journal'));
+  const addedRecoveryTail = deltaPaths.find((p) => p.startsWith('native-jobs-v1/jobs.recovery-tail.'));
+  assert.ok(addedRecoveryTail, 'expected newly added recovery-tail file to be delta-rehashed');
+  assert.equal(deltaPaths.length, 3);
+
+  // Every manifest entry must match the exact persisted bytes on disk (blobs, manifests, normalized & added job files).
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as { files: Array<{ path: string; sizeBytes: number; sha256: string }> };
+  assert.ok(manifest.files.some((entry) => entry.path === addedRecoveryTail));
+  for (const entry of manifest.files) {
+    const persisted = await readFile(path.join(bundle, 'payload', ...entry.path.split('/')));
+    assert.equal(persisted.length, entry.sizeBytes, `size mismatch for ${entry.path}`);
+    assert.equal(createHash('sha256').update(persisted).digest('hex'), entry.sha256, `sha256 mismatch for ${entry.path}`);
+  }
+
+  // Restore streams payload files and verifies persisted staged bytes before publication.
+  const restoreEvents: Array<{ path: string; phase: string }> = [];
+  await restoreApplicationBackup(bundle, restored, {
+    onFileHashed: (event) => restoreEvents.push(event),
+  });
+  const restoreVerifyBlobs = restoreEvents.filter((event) => event.phase === 'verify' && event.path.endsWith('.blob'));
+  assert.equal(restoreVerifyBlobs.length, transferBlobs.length);
+  const restoredJobs = new NativeJobStore(path.join(restored, 'native-jobs-v1'));
+  await restoredJobs.load();
+  assert.equal((await restoredJobs.get(queued.jobId))?.state, 'failed');
+});
+
+test('verifyAndNormalizeApplicationPayload enforces parity with LocalArtifactStore for corrupt manifests, hash mismatches, foreign references, and orphan blobs', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-verifier-parity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { repository, project: projectA } = await workspace(dataRoot);
+  const projectB = repository.createProject({ name: 'Second Project', publicationTitle: 'Journal B' });
+
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const sourceA = await artifacts.putSource({ projectId: projectA.projectId, bytes: Buffer.from('source A bytes') });
+  const sourceB = await artifacts.putSource({ projectId: projectB.projectId, bytes: Buffer.from('source B bytes') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const jobA = await jobs.create({
+    projectId: projectA.projectId, idempotencyKey: 'parity-job-a', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'doc-a', sourceArtifactId: sourceA.artifactId, sourceSha256: sourceA.sha256,
+    issuePlanId: 'plan-a', issuePlanVersion: 1,
+  });
+  const derivativeA = await artifacts.putDerivative({
+    projectId: projectA.projectId, sourceArtifactId: sourceA.artifactId, jobId: jobA.jobId,
+    bytes: Buffer.from('derivative A bytes'),
+  });
+  await jobs.transition(jobA.jobId, 'running');
+  await jobs.transition(jobA.jobId, 'succeeded', { resultArtifactIds: [derivativeA.artifactId] });
+
+  const clonePayload = async (name: string): Promise<string> => {
+    const dest = path.join(root, name);
+    await mkdir(dest, { mode: 0o700 });
+    for (const store of ['projects-v1', 'artifacts-v1', 'native-jobs-v1']) {
+      await cp(path.join(dataRoot, store), path.join(dest, store), { recursive: true });
+    }
+    const tighten = async (dir: string): Promise<void> => {
+      await chmod(dir, 0o700);
+      for (const entry of await readdir(dir)) {
+        const full = path.join(dir, entry);
+        const st = await lstat(full);
+        if (st.isDirectory()) await tighten(full);
+        else await chmod(full, 0o600);
+      }
+    };
+    await tighten(dest);
+    return dest;
+  };
+
+  // Standalone verification on valid payload hashes all blobs via streaming and returns empty delta when already normalized.
+  const validCopy = await clonePayload('valid-standalone');
+  const hashedStandalone: string[] = [];
+  const delta = await verifyAndNormalizeApplicationPayload(validCopy, {
+    onFileHashed: (relPath) => hashedStandalone.push(relPath),
+  });
+  assert.deepEqual(delta, { modifiedPaths: [], addedPaths: [] });
+  assert.ok(hashedStandalone.includes(`artifacts-v1/objects/source/${sourceA.artifactId}.blob`));
+  assert.ok(hashedStandalone.includes(`artifacts-v1/objects/derivative/${derivativeA.artifactId}.blob`));
+
+  // 1. Corrupted artifact manifest (duplicate artifactId)
+  const dupManifestCopy = await clonePayload('dup-artifact-manifest');
+  const dupManifestPath = path.join(dupManifestCopy, 'artifacts-v1', 'artifact-manifest-v1.json');
+  const parsedManifest = JSON.parse(await readFile(dupManifestPath, 'utf8')) as { schemaVersion: number; artifacts: Array<Record<string, unknown>> };
+  parsedManifest.artifacts.push({ ...parsedManifest.artifacts[0]! });
+  await writeFile(dupManifestPath, JSON.stringify(parsedManifest), { mode: 0o600 });
+  await assert.rejects(new LocalArtifactStore(path.join(dupManifestCopy, 'artifacts-v1')).load(), /duplicate artifact identity/i);
+  await assert.rejects(verifyAndNormalizeApplicationPayload(dupManifestCopy), /Artifact backup manifest is invalid/i);
+
+  // 2. Mismatched artifact blob SHA-256 hash
+  const corruptBlobCopy = await clonePayload('corrupt-artifact-blob');
+  const sourceBlobPath = path.join(corruptBlobCopy, 'artifacts-v1', 'objects', 'source', `${sourceA.artifactId}.blob`);
+  await writeFile(sourceBlobPath, Buffer.alloc(sourceA.sizeBytes, 0x5a), { mode: 0o600 });
+  const storeForCorrupt = new LocalArtifactStore(path.join(corruptBlobCopy, 'artifacts-v1'));
+  await storeForCorrupt.load();
+  assert.deepEqual((await storeForCorrupt.audit()).corruptArtifactIds, [sourceA.artifactId]);
+  await assert.rejects(verifyAndNormalizeApplicationPayload(corruptBlobCopy), /Artifact backup failed integrity or orphan checks/i);
+
+  // 3. Orphan artifact blob
+  const orphanCopy = await clonePayload('orphan-artifact-blob');
+  const orphanId = `art_${randomUUID()}`;
+  await writeFile(path.join(orphanCopy, 'artifacts-v1', 'objects', 'source', `${orphanId}.blob`), Buffer.from('orphan'), { mode: 0o600 });
+  const storeForOrphan = new LocalArtifactStore(path.join(orphanCopy, 'artifacts-v1'));
+  await storeForOrphan.load();
+  assert.deepEqual((await storeForOrphan.audit()).orphanFileIds, [orphanId]);
+  await assert.rejects(verifyAndNormalizeApplicationPayload(orphanCopy), /Artifact backup failed integrity or orphan checks/i);
+
+  // 4. Foreign project reference on artifact
+  const foreignProjectCopy = await clonePayload('foreign-artifact-project');
+  const foreignProjectManifestPath = path.join(foreignProjectCopy, 'artifacts-v1', 'artifact-manifest-v1.json');
+  const foreignProjectManifest = JSON.parse(await readFile(foreignProjectManifestPath, 'utf8')) as { schemaVersion: number; artifacts: Array<{ artifactId: string; projectId: string }> };
+  foreignProjectManifest.artifacts.find((a) => a.artifactId === sourceB.artifactId)!.projectId = 'project-outside-workspace';
+  await writeFile(foreignProjectManifestPath, JSON.stringify(foreignProjectManifest), { mode: 0o600 });
+  await assert.rejects(verifyAndNormalizeApplicationPayload(foreignProjectCopy), /project reference outside the workspace/i);
+
+  // 5. Foreign source lineage on derivative artifact (derivative in projectA referencing source in projectB)
+  const foreignLineageCopy = await clonePayload('foreign-artifact-lineage');
+  const foreignLineageManifestPath = path.join(foreignLineageCopy, 'artifacts-v1', 'artifact-manifest-v1.json');
+  const foreignLineageManifest = JSON.parse(await readFile(foreignLineageManifestPath, 'utf8')) as { schemaVersion: number; artifacts: Array<{ artifactId: string; sourceArtifactId?: string }> };
+  foreignLineageManifest.artifacts.find((a) => a.artifactId === derivativeA.artifactId)!.sourceArtifactId = sourceB.artifactId;
+  await writeFile(foreignLineageManifestPath, JSON.stringify(foreignLineageManifest), { mode: 0o600 });
+  await assert.rejects(verifyAndNormalizeApplicationPayload(foreignLineageCopy), /missing or foreign source lineage/i);
+});
+
+test('application restore cleans up completely on injected rename failure and retries cleanly', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-rename-fault-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report, reportBytes } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+
+  let checkedPreRenameState = false;
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'before-publish-rename') {
+          await assert.rejects(lstat(target), { code: 'ENOENT' });
+          const stagedName = (await readdir(root)).find((name) => name.startsWith('.restored.restore-'));
+          assert.ok(stagedName, 'expected staged directory before rename');
+          assert.equal((await lstat(path.join(root, stagedName))).mode & 0o777, 0o700);
+          checkedPreRenameState = true;
+          throw new Error('Simulated application rename failure');
+        }
+      },
+    }),
+    /Simulated application rename failure/,
+  );
+  assert.equal(checkedPreRenameState, true);
+  await assertRestoreFailureLeavesNoResidue(root, target);
+
+  // Immediate retry succeeds without manual cleanup
+  await restoreApplicationBackup(bundle, target);
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  const restored = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restored.load();
+  assert.deepEqual(await restored.read(report.artifactId), reportBytes);
+});
+
+test('application restore reports post-rename parent sync failure explicitly without deleting published target', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-sync-fault-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle, report, reportBytes } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+
+  let caught: unknown;
+  try {
+    await restoreApplicationBackup(bundle, target, {
+      fault: (point) => {
+        if (point === 'after-publish-rename-before-parent-sync') {
+          throw new Error('Simulated application parent sync EIO');
+        }
+      },
+    });
+    assert.fail('expected RestorePostPublishSyncError');
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof RestorePostPublishSyncError);
+  assert.equal(caught.published, true);
+  assert.equal(caught.target, path.join(await realpath(root), 'restored'));
+  assert.equal(caught.parent, await realpath(root));
+  assert.match(caught.message, /Simulated application parent sync EIO/);
+
+  // Published target remains intact, no staging directory or stale lease lock remains
+  assert.equal((await lstat(target)).mode & 0o777, 0o700);
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(root, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+  const restored = new LocalArtifactStore(path.join(target, 'artifacts-v1'));
+  await restored.load();
+  assert.deepEqual(await restored.read(report.artifactId), reportBytes);
+  await assert.rejects(restoreApplicationBackup(bundle, target), /exist/i);
+});
+
+test('application restore detects pre-lease target creation under the lease before staging', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-prelease-target-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const target = path.join(root, 'restored');
+  const sentinel = path.join(target, 'created-before-lease.txt');
+
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'before-acquire-lease') {
+          await mkdir(target, { mode: 0o755 });
+          await chmod(target, 0o755);
+          await writeFile(sentinel, 'preserve-existing', { mode: 0o600 });
+        }
+      },
+    }),
+    /already exist/i,
+  );
+  assert.equal((await lstat(target)).mode & 0o777, 0o755);
+  assert.equal(await readFile(sentinel, 'utf8'), 'preserve-existing');
+  const entries = await readdir(root);
+  assert.equal(entries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(root, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+});
+
+test('application restore rejects parent path symlink swap before publishing', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-parent-swap-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { bundle } = await applicationBackupWithReport(root);
+  const restoreParent = path.join(root, 'parent');
+  const movedParent = path.join(root, 'parent-moved');
+  await mkdir(restoreParent, { mode: 0o700 });
+  const target = path.join(restoreParent, 'restored');
+
+  await assert.rejects(
+    restoreApplicationBackup(bundle, target, {
+      fault: async (point) => {
+        if (point === 'after-acquire-lease-before-stage') {
+          await rename(restoreParent, movedParent);
+          await symlink(movedParent, restoreParent);
+        }
+      },
+    }),
+    /changed or already exists/i,
+  );
+  await assert.rejects(lstat(path.join(movedParent, 'restored')), { code: 'ENOENT' });
+  const movedEntries = await readdir(movedParent);
+  assert.equal(movedEntries.some((entry) => entry.startsWith('.restored.restore-')), false);
+  await assert.rejects(lstat(path.join(movedParent, '.restored.folioweave-active.lock')), { code: 'ENOENT' });
+});
+
+test('createApplicationBackup fails closed when an output artifact blob is mutated with the same size after transfer hashing and before verification', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-same-size-blob-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source payload bytes') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  const targetRelPath = `artifacts-v1/objects/source/${source.artifactId}.blob`;
+  let mutated = false;
+  let sameSize = false;
+
+  await assert.rejects(
+    createApplicationBackup(dataRoot, bundle, {
+      onFileHashed: (event) => {
+        if (event.phase === 'transfer' && event.path === targetRelPath && !mutated) {
+          const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+          const original = readFileSync(copiedPath);
+          const tampered = Buffer.from(original);
+          tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+          sameSize = tampered.length === original.length;
+          writeFileSync(copiedPath, tampered, { mode: 0o600 });
+          mutated = true;
+        }
+      },
+    }),
+    /Artifact backup failed integrity or orphan checks/i,
+  );
+
+  assert.equal(mutated, true);
+  assert.equal(sameSize, true);
+  await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('createApplicationBackup fails closed on same-size post-transfer mutation across project blobs, manifests, and native job data', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-same-size-all-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { repository, project } = await workspace(dataRoot);
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const sourceFile = await repository.ingestBuffer(project.projectId, 'same-size.docx', docx, false);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic source bytes') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const job = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'same-size-job', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  await jobs.transition(job.jobId, 'running');
+  await jobs.transition(job.jobId, 'succeeded');
+
+  const cases: Array<{ name: string; relPath: string; mutate: (original: Buffer) => Buffer; expectedError: RegExp }> = [
+    {
+      name: 'project-blob',
+      relPath: `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`,
+      mutate: (original) => {
+        const tampered = Buffer.from(original);
+        tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+        return tampered;
+      },
+      expectedError: /Persisted source integrity check failed/i,
+    },
+    {
+      name: 'workspace-manifest',
+      relPath: 'projects-v1/workspace-v1.json',
+      mutate: (original) => {
+        const text = original.toString('utf8');
+        assert.ok(text.includes('"Synthetic"'));
+        return Buffer.from(text.replace('"Synthetic"', '"Synthetik"'), 'utf8');
+      },
+      expectedError: /Persisted workspace manifest integrity check failed/i,
+    },
+    {
+      name: 'artifact-manifest',
+      relPath: 'artifacts-v1/artifact-manifest-v1.json',
+      mutate: (original) => {
+        const text = original.toString('utf8');
+        const idx = text.lastIndexOf('}');
+        assert.ok(idx > 0);
+        // Replace a harmless character inside a JSON string? Or flip a byte in createdAt?
+        // Replace the trailing millisecond digit in createdAt (keeps valid ISO datetime and exact byte length).
+        const replaced = text.replace(/(\d)Z"/, (_m, digit: string) => `${digit === '0' ? '1' : '0'}Z"`);
+        assert.notEqual(replaced, text);
+        return Buffer.from(replaced, 'utf8');
+      },
+      expectedError: /Artifact backup manifest integrity check failed/i,
+    },
+    {
+      name: 'native-jobs-journal',
+      relPath: 'native-jobs-v1/jobs.journal',
+      mutate: (original) => {
+        const text = original.toString('utf8');
+        assert.ok(text.includes('synthetic-doc'));
+        return Buffer.from(text.replace('synthetic-doc', 'synthetik-doc'), 'utf8');
+      },
+      expectedError: /Native job backup integrity check failed/i,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const bundle = path.join(root, `bundle-${testCase.name}`);
+    let mutated = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'transfer' && event.path === testCase.relPath && !mutated) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = testCase.mutate(original);
+            assert.equal(tampered.length, original.length, `expected same-size mutation for ${testCase.name}`);
+            assert.notEqual(Buffer.compare(tampered, original), 0, `expected content change for ${testCase.name}`);
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      testCase.expectedError,
+    );
+    assert.equal(mutated, true, `expected mutation hook to run for ${testCase.name}`);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+});
+
+test('createApplicationBackup fails closed on same-size post-verification mutation before manifest publication across all payload file categories', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-post-verify-mutation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { repository, project } = await workspace(dataRoot);
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const sourceFile = await repository.ingestBuffer(project.projectId, 'post-verify.docx', docx, false);
+
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic post-verify source blob') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const job = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'post-verify-job', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const derivative = await artifacts.putDerivative({
+    projectId: project.projectId, sourceArtifactId: source.artifactId, jobId: job.jobId,
+    bytes: Buffer.from('synthetic post-verify derivative blob'),
+  });
+  const report = await artifacts.putReport({
+    projectId: project.projectId, sourceArtifactId: source.artifactId, jobId: job.jobId,
+    bytes: Buffer.from('synthetic post-verify report blob'),
+  });
+  await jobs.transition(job.jobId, 'running');
+  await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: [derivative.artifactId] });
+  const existingRecoveryTail = 'jobs.recovery-tail.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  await writeFile(path.join(dataRoot, 'native-jobs-v1', existingRecoveryTail), Buffer.from('existing recovery sidecar'), { mode: 0o600 });
+
+  const flipFirstByte = (original: Buffer): Buffer => {
+    const tampered = Buffer.from(original);
+    tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+    return tampered;
+  };
+
+  const cases: Array<{ name: string; relPath: string; mutate: (original: Buffer) => Buffer; expectedError: RegExp }> = [
+    { name: 'project-source-blob', relPath: `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-source-blob', relPath: `artifacts-v1/objects/source/${source.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-derivative-blob', relPath: `artifacts-v1/objects/derivative/${derivative.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    { name: 'artifact-report-blob', relPath: `artifacts-v1/objects/report/${report.artifactId}.blob`, mutate: flipFirstByte, expectedError: /final pre-publication integrity check failed/i },
+    {
+      name: 'workspace-manifest',
+      relPath: 'projects-v1/workspace-v1.json',
+      mutate: (original) => Buffer.from(original.toString('utf8').replace('"Synthetic"', '"Synthetik"'), 'utf8'),
+      expectedError: /final pre-publication integrity check failed/i,
+    },
+    {
+      name: 'artifact-manifest',
+      relPath: 'artifacts-v1/artifact-manifest-v1.json',
+      mutate: (original) => {
+        const text = original.toString('utf8');
+        const replaced = text.replace(/(\d)Z"/, (_m, digit: string) => `${digit === '0' ? '1' : '0'}Z"`);
+        assert.notEqual(replaced, text);
+        return Buffer.from(replaced, 'utf8');
+      },
+      expectedError: /final pre-publication integrity check failed/i,
+    },
+    {
+      name: 'native-jobs-journal',
+      relPath: 'native-jobs-v1/jobs.journal',
+      mutate: (original) => Buffer.from(original.toString('utf8').replace('synthetic-doc', 'synthetik-doc'), 'utf8'),
+      expectedError: /Native job journal.*digest mismatch|final pre-publication integrity check failed/i,
+    },
+    {
+      name: 'native-jobs-recovery-tail',
+      relPath: `native-jobs-v1/${existingRecoveryTail}`,
+      mutate: flipFirstByte,
+      expectedError: /final pre-publication integrity check failed/i,
+    },
+  ];
+
+  for (const testCase of cases) {
+    const bundle = path.join(root, `bundle-${testCase.name}`);
+    let mutated = false;
+    let sameSize = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === testCase.relPath && !mutated) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = testCase.mutate(original);
+            sameSize = tampered.length === original.length;
+            assert.equal(sameSize, true, `expected same-size mutation for ${testCase.name}`);
+            assert.notEqual(Buffer.compare(tampered, original), 0, `expected content change for ${testCase.name}`);
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      testCase.expectedError,
+    );
+    assert.equal(mutated, true, `expected verify mutation hook to run for ${testCase.name}`);
+    assert.equal(sameSize, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+});
+
+test('createApplicationBackup fails closed on same-size post-delta-rehash mutation of normalized and newly added files', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-post-delta-mutation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('delta source bytes') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'delta-queued', requestDigest: hash('a'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const doneJob = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'delta-done', requestDigest: hash('b'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const derivative = await artifacts.putDerivative({
+    projectId: project.projectId, sourceArtifactId: source.artifactId, jobId: doneJob.jobId,
+    bytes: Buffer.from('delta derivative bytes'),
+  });
+  await jobs.transition(doneJob.jobId, 'running');
+  await jobs.transition(doneJob.jobId, 'succeeded', { resultArtifactIds: [derivative.artifactId] });
+  await artifacts.recordMaterialization({
+    materializationId: 'mat_12345678-1234-1234-1234-123456789012',
+    projectId: project.projectId, sourceArtifactId: source.artifactId, derivativeArtifactId: derivative.artifactId,
+    jobId: doneJob.jobId, fileName: '12345678-1234-1234-1234-123456789012.idml', format: 'idml',
+    sourceSha256: source.sha256, sha256: derivative.sha256, sizeBytes: derivative.sizeBytes,
+    device: 1, inode: 1, linkCount: 1, createdAt: new Date().toISOString(), state: 'ready', cleanupEligible: false,
+  });
+  const journalPath = path.join(dataRoot, 'native-jobs-v1', 'jobs.journal');
+  await writeFile(journalPath, Buffer.concat([await readFile(journalPath), Buffer.from('{"torn":true')]), { mode: 0o600 });
+
+  const targets: Array<{ name: string; matches: (relPath: string) => boolean }> = [
+    { name: 'normalized-artifact-manifest', matches: (p) => p === 'artifacts-v1/artifact-manifest-v1.json' },
+    { name: 'normalized-jobs-journal', matches: (p) => p === 'native-jobs-v1/jobs.journal' },
+    { name: 'added-recovery-tail', matches: (p) => p.startsWith('native-jobs-v1/jobs.recovery-tail.') },
+  ];
+
+  for (const target of targets) {
+    const bundle = path.join(root, `bundle-${target.name}`);
+    let mutated = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'delta-rehash' && target.matches(event.path) && !mutated) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            assert.equal(tampered.length, original.length);
+            writeFileSync(copiedPath, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true, `expected delta-rehash mutation hook to run for ${target.name}`);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+});
+
+test('createApplicationBackup fails closed on post-verification filename, inode, symlink, and hardlink replacement', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-fs-replace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { repository, project } = await workspace(dataRoot);
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const sourceFile = await repository.ingestBuffer(project.projectId, 'replace-test.docx', docx, false);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic replace source') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  const targetRelPath = `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`;
+
+  // 1. Atomic inode replacement with modified same-size bytes (rename over path)
+  {
+    const bundle = path.join(root, 'bundle-inode-modified');
+    let replaced = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === targetRelPath && !replaced) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const tampered = Buffer.from(original);
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            const replacement = path.join(root, 'inode-modified.tmp');
+            writeFileSync(replacement, tampered, { mode: 0o600 });
+            renameSync(replacement, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 2. Atomic inode replacement with identical bytes (rename over path changes inode)
+  {
+    const bundle = path.join(root, 'bundle-inode-identical');
+    let replaced = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === targetRelPath && !replaced) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const original = readFileSync(copiedPath);
+            const replacement = path.join(root, 'inode-identical.tmp');
+            writeFileSync(replacement, original, { mode: 0o600 });
+            renameSync(replacement, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 3. Symlink replacement pointing to an external file with identical bytes
+  {
+    const bundle = path.join(root, 'bundle-symlink-replace');
+    const outside = path.join(root, 'outside-identical.blob');
+    let replaced = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === targetRelPath && !replaced) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            writeFileSync(outside, readFileSync(copiedPath), { mode: 0o600 });
+            unlinkSync(copiedPath);
+            symlinkSync(outside, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|symlink|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 4. Hardlink replacement (nlink === 2) with identical bytes
+  {
+    const bundle = path.join(root, 'bundle-hardlink-replace');
+    const outsideHardlink = path.join(root, 'outside-hardlink.blob');
+    let replaced = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === targetRelPath && !replaced) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            writeFileSync(outsideHardlink, readFileSync(copiedPath), { mode: 0o600 });
+            unlinkSync(copiedPath);
+            linkSync(outsideHardlink, copiedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|hard.?link|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+
+  // 5. Filename replacement (rename target file to another filename under source-bytes)
+  {
+    const bundle = path.join(root, 'bundle-filename-replace');
+    let replaced = false;
+    await assert.rejects(
+      createApplicationBackup(dataRoot, bundle, {
+        onFileHashed: (event) => {
+          if (event.phase === 'verify' && event.path === targetRelPath && !replaced) {
+            const copiedPath = path.join(bundle, 'payload', ...event.path.split('/'));
+            const renamedPath = path.join(path.dirname(copiedPath), 'file-deadbeef.blob');
+            renameSync(copiedPath, renamedPath);
+            replaced = true;
+          }
+        },
+      }),
+      /untracked|changed unexpectedly|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(path.join(bundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  }
+});
+
+test('createApplicationBackup and restoreApplicationBackup stream multi-chunk non-aligned payloads accurately and fail closed on mid-stream byte limits', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-multichunk-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  // 2 full 64 KiB chunks + 137-byte partial trailing chunk exercises multi-chunk streaming and partial final reads/writes.
+  const multiChunkBytes = Buffer.alloc(STREAM_CHUNK_BYTES * 2 + 137);
+  for (let i = 0; i < multiChunkBytes.length; i += 1) {
+    multiChunkBytes[i] = (i * 31 + 7) & 0xff;
+  }
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: multiChunkBytes });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+
+  const backup = await createApplicationBackup(dataRoot, bundle);
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
+    files: Array<{ path: string; sizeBytes: number; sha256: string }>;
+  };
+  const blobEntry = manifest.files.find((entry) => entry.path === `artifacts-v1/objects/source/${source.artifactId}.blob`);
+  assert.ok(blobEntry);
+  assert.equal(blobEntry.sizeBytes, multiChunkBytes.length);
+  assert.equal(blobEntry.sha256, createHash('sha256').update(multiChunkBytes).digest('hex'));
+
+  await restoreApplicationBackup(bundle, restored);
+  const restoredArtifacts = new LocalArtifactStore(path.join(restored, 'artifacts-v1'));
+  await restoredArtifacts.load();
+  assert.deepEqual(await restoredArtifacts.read(source.artifactId), multiChunkBytes);
+
+  // Mid-stream byte limit failure leaves no completion manifest and cannot be restored.
+  const boundedBundle = path.join(root, 'bundle-bounded');
+  await assert.rejects(
+    createApplicationBackup(dataRoot, boundedBundle, { maxBytes: STREAM_CHUNK_BYTES + 1024 }),
+    /limit/i,
+  );
+  await assert.rejects(lstat(path.join(boundedBundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+  await assert.rejects(restoreApplicationBackup(boundedBundle, path.join(root, 'restore-bounded')), /manifest|incomplete|unsafe/i);
+});
+
+test('application backup and restore support unsupported INDD, rejected uploads, retained legacy blobs, issuePlanTransitions, and designDnaStates', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-contract-parity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  await repository.ingestBuffer(project.projectId, 'issue.idml', idml, false);
+  const docxIngest = await repository.ingestBuffer(project.projectId, 'article.docx', docx, false);
+  const inddBytes = Buffer.from('synthetic-app-indd-binary');
+  const inddIngest = await repository.ingestBuffer(project.projectId, 'layout.indd', inddBytes, false);
+  assert.equal(inddIngest.file.status, 'unsupported');
+
+  const malformedIdmlBytes = Buffer.from('malformed-app-idml');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.idml', malformedIdmlBytes, false));
+  const malformedDocxBytes = Buffer.from('malformed-app-docx');
+  await assert.rejects(repository.ingestBuffer(project.projectId, 'bad.docx', malformedDocxBytes, false));
+
+  const rejectedDocx = repository.getWorkspaceSnapshot(project.projectId)!.files.find(
+    (file) => file.status === 'rejected' && file.kind === 'docx',
+  )!;
+  const rejectedIdml = repository.getWorkspaceSnapshot(project.projectId)!.files.find(
+    (file) => file.status === 'rejected' && file.kind === 'idml',
+  )!;
+
+  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const nextPlan = {
+    ...initialPlan,
+    version: initialPlan.version + 1,
+    articles: [{
+      articleId: docxIngest.article!.articleId,
+      position: 1,
+      sectionId: 'sec-app-parity',
+      sectionLabel: 'App Parity Section',
+      archetypeCandidates: ['unassigned'],
+      estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+      bindingStatus: 'unassigned' as const,
+      locked: false,
+      reviewRequired: true,
+    }],
+    sectionConstraints: [{ sectionId: 'sec-app-parity', sectionLabel: 'App Parity Section', locked: false, orderIndex: 0 }],
+  };
+  repository.saveIssuePlan(nextPlan, {
+    transitionId: 'app-trans-1',
+    planId: nextPlan.planId,
+    projectId: project.projectId,
+    priorVersion: initialPlan.version,
+    nextVersion: nextPlan.version,
+    transitionType: 'reassign-membership',
+    affectedSectionIds: ['sec-app-parity'],
+    reason: 'App backup parity check',
+    recordedAt: new Date().toISOString(),
+  });
+  assert.ok(repository.getDesignDnaSummary(project.projectId));
+
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  // Add an optional retained legacy .blob for the rejected DOCX only; leave INDD and rejected IDML blobless.
+  const retainedLegacyPath = path.join(dataRoot, 'projects-v1', 'source-bytes', `${rejectedDocx.fileId}.blob`);
+  await writeFile(retainedLegacyPath, malformedDocxBytes, { mode: 0o600 });
+
+  const backup = await createApplicationBackup(dataRoot, bundle);
+  const manifest = JSON.parse(await readFile(backup.manifestPath, 'utf8')) as {
+    files: Array<{ path: string }>;
+  };
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${inddIngest.file.fileId}.blob`), false);
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedIdml.fileId}.blob`), false);
+  assert.equal(manifest.files.some((item) => item.path === `projects-v1/source-bytes/${rejectedDocx.fileId}.blob`), true);
+
+  const dryRunEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, restored, {
+    onRepositoryDryRun: (result) => dryRunEvents.push(result),
+  });
+  assert.equal(dryRunEvents.length, 1);
+  assert.equal(dryRunEvents[0]!.executed, true);
+  const restoredRepo = await createLeasedTestProjectRepository(restored);
+  await restoredRepo.ensureInitialized();
+  const snapshot = restoredRepo.getWorkspaceSnapshot(project.projectId)!;
+  assert.equal(snapshot.files.find((f) => f.fileId === inddIngest.file.fileId)?.status, 'unsupported');
+  assert.equal(snapshot.files.filter((f) => f.status === 'rejected').length, 2);
+  assert.equal(restoredRepo.listIssuePlanTransitions(nextPlan.planId)[0]?.transitionId, 'app-trans-1');
+  assert.ok(restoredRepo.getDesignDnaSummary(project.projectId));
+  assert.deepEqual(
+    await readFile(path.join(restored, 'projects-v1', 'source-bytes', `${rejectedDocx.fileId}.blob`)),
+    malformedDocxBytes,
+  );
+  await releaseLeasedTestProjectRepository(restoredRepo);
+
+  // Restore above maxDryRunBlobBytes skips dry-run without failing.
+  const skippedEvents: RepositoryDryRunResult[] = [];
+  await restoreApplicationBackup(bundle, path.join(root, 'restored-over-threshold'), {
+    maxDryRunBlobBytes: 1,
+    onRepositoryDryRun: (result) => skippedEvents.push(result),
+  });
+  assert.equal(skippedEvents.length, 1);
+  assert.equal(skippedEvents[0]!.executed, false);
+  assert.equal(skippedEvents[0]!.skippedReason, 'blob-bytes-exceed-threshold');
+
+  // Tampering the retained legacy blob inside the bundle (even with updated application manifest) must fail restore.
+  const tamperedBundle = path.join(root, 'bundle-tampered-legacy');
+  await cp(bundle, tamperedBundle, { recursive: true });
+  await chmod(tamperedBundle, 0o700);
+  const tamperedBlobRelPath = `projects-v1/source-bytes/${rejectedDocx.fileId}.blob`;
+  const tamperedBlobBytes = Buffer.from(malformedDocxBytes);
+  tamperedBlobBytes[0] = (tamperedBlobBytes[0]! ^ 0xff) & 0xff;
+  await writeFile(path.join(tamperedBundle, 'payload', ...tamperedBlobRelPath.split('/')), tamperedBlobBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(tamperedBundle, tamperedBlobRelPath, tamperedBlobBytes);
+  const tamperedTarget = path.join(root, 'restored-tampered-legacy');
+  await assert.rejects(restoreApplicationBackup(tamperedBundle, tamperedTarget), /Persisted source integrity check failed/i);
+  await assertRestoreFailureLeavesNoResidue(root, tamperedTarget);
+
+  // Tampering the retained legacy blob in source dataRoot must fail createApplicationBackup.
+  await writeFile(retainedLegacyPath, tamperedBlobBytes, { mode: 0o600 });
+  const failedBundle = path.join(root, 'bundle-failed-legacy');
+  await assert.rejects(createApplicationBackup(dataRoot, failedBundle), /Persisted source integrity check failed/i);
+  await assert.rejects(lstat(path.join(failedBundle, 'application-backup-manifest-v1.json')), { code: 'ENOENT' });
+});
+
+test('application restore rejects corrupt issuePlanTransitions and designDnaStates before publication', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-corrupt-dna-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const secondProject = repository.createProject({ name: 'Second Project', publicationTitle: 'Second Journal' });
+  const idml = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  await repository.ingestBuffer(project.projectId, 'issue.idml', idml, false);
+  const docxIngest = await repository.ingestBuffer(project.projectId, 'article.docx', docx, false);
+  const planA = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const planB = repository.getWorkspaceSnapshot(secondProject.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan(
+    {
+      ...planA,
+      version: planA.version + 1,
+      articles: [{
+        articleId: docxIngest.article!.articleId,
+        position: 1,
+        sectionId: 'sec-dna',
+        sectionLabel: 'DNA Section',
+        archetypeCandidates: ['unassigned'],
+        estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+        bindingStatus: 'unassigned' as const,
+        locked: false,
+        reviewRequired: true,
+      }],
+      sectionConstraints: [{ sectionId: 'sec-dna', sectionLabel: 'DNA Section', locked: false, orderIndex: 0 }],
+    },
+    {
+      transitionId: 'app-corrupt-trans-1',
+      planId: planA.planId,
+      projectId: project.projectId,
+      priorVersion: planA.version,
+      nextVersion: planA.version + 1,
+      transitionType: 'reassign-membership',
+      affectedSectionIds: ['sec-dna'],
+      reason: 'Initial valid transition',
+      recordedAt: new Date().toISOString(),
+    },
+  );
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  await createApplicationBackup(dataRoot, bundle);
+
+  const cloneBundleWithMutatedWorkspace = async (
+    name: string,
+    mutate: (raw: Record<string, unknown>) => void,
+  ): Promise<string> => {
+    const dest = path.join(root, name);
+    await cp(bundle, dest, { recursive: true });
+    await chmod(dest, 0o700);
+    const workspaceRelPath = 'projects-v1/workspace-v1.json';
+    const workspacePath = path.join(dest, 'payload', ...workspaceRelPath.split('/'));
+    const raw = JSON.parse(await readFile(workspacePath, 'utf8')) as Record<string, unknown>;
+    mutate(raw);
+    const mutatedBytes = Buffer.from(JSON.stringify(raw));
+    await writeFile(workspacePath, mutatedBytes, { mode: 0o600 });
+    await updateApplicationBackupFileEntry(dest, workspaceRelPath, mutatedBytes);
+    return dest;
+  };
+
+  // 1. Cross-project issuePlanTransitions plan reference
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-bad-transition', (raw) => {
+      const transitions = raw.issuePlanTransitions as Array<{ planId: string }>;
+      transitions[0]!.planId = planB.planId;
+    });
+    const target = path.join(root, 'restore-bad-transition');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /transition reference is invalid/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 2. Duplicate Design DNA project key
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-dup-dna', (raw) => {
+      const states = raw.designDnaStates as Array<[string, unknown]>;
+      states.push(states[0]!);
+    });
+    const target = path.join(root, 'restore-dup-dna');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /duplicate project key/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 3. Design DNA publication mismatch
+  {
+    const badBundle = await cloneBundleWithMutatedWorkspace('bundle-bad-dna-pub', (raw) => {
+      const states = raw.designDnaStates as Array<[string, { library: { publicationName: string } }]>;
+      states[0]![1].library.publicationName = 'Corrupt Publication';
+    });
+    const target = path.join(root, 'restore-bad-dna-pub');
+    await assert.rejects(restoreApplicationBackup(badBundle, target), /PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH/i);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+});
+
+test('application restore succeeds when all workspace files are blobless unsupported/rejected records', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-only-blobless-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const unsupported = await repository.ingestBuffer(project.projectId, 'only.indd', Buffer.from('indd-only'), false);
+  assert.equal(unsupported.file.status, 'unsupported');
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await releaseWorkspace(dataRoot);
+
+  // Strip seeded sample files and blobs to simulate a workspace whose only file record is blobless.
+  const wsPath = path.join(dataRoot, 'projects-v1', 'workspace-v1.json');
+  const ws = JSON.parse(await readFile(wsPath, 'utf8')) as {
+    projects: Array<{ projectId: string }>;
+    files: Array<{ fileId: string }>;
+    idmlReports: unknown[];
+    articles: unknown[];
+    issuePlans: unknown[];
+    designProfiles: unknown[];
+    issueCompositions: unknown[];
+    designDnaStates?: unknown[];
+  };
+  ws.projects = ws.projects.filter((p) => p.projectId === project.projectId);
+  ws.files = ws.files.filter((f) => f.fileId === unsupported.file.fileId);
+  ws.idmlReports = [];
+  ws.articles = [];
+  ws.issuePlans = [];
+  ws.designProfiles = [];
+  ws.issueCompositions = [];
+  ws.designDnaStates = [];
+  await writeFile(wsPath, JSON.stringify(ws), { mode: 0o600 });
+  const sourceDir = path.join(dataRoot, 'projects-v1', 'source-bytes');
+  await rm(sourceDir, { recursive: true });
+
+  const readOnlyVerification = await verifyProjectStore(path.join(dataRoot, 'projects-v1'), { dryRunRepositoryLoad: true });
+  assert.equal(readOnlyVerification.verifiedBlobTotalBytes, 0);
+  assert.deepEqual(readOnlyVerification.dryRun, {
+    executed: false,
+    skippedReason: 'source-bytes-directory-missing',
+    totalBlobBytes: 0,
+    maxBlobBytes: 64 * 1024 * 1024,
+  });
+  await assert.rejects(lstat(sourceDir), { code: 'ENOENT' });
+  await assert.rejects(
+    verifyProjectStore(path.join(dataRoot, 'projects-v1'), {
+      verifiedDigests: new Map([[`source-bytes/${unsupported.file.fileId}.blob`, {
+        sizeBytes: 9,
+        sha256: 'a'.repeat(64),
+      }]]),
+      dryRunRepositoryLoad: true,
+    }),
+    /Persisted source integrity check failed/i,
+  );
+
+  await createApplicationBackup(dataRoot, bundle);
+  const restoreResult = await restoreApplicationBackup(bundle, restored);
+  assert.equal(restoreResult.projectStoreVerification?.repositoryDryRun.executed, true);
+  assert.ok((await lstat(path.join(restored, 'projects-v1', 'source-bytes'))).isDirectory());
+  const reopened = await createLeasedTestProjectRepository(restored);
+  await reopened.ensureInitialized();
+  assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
+  await releaseLeasedTestProjectRepository(reopened);
 });

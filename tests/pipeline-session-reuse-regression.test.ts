@@ -1,0 +1,813 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import JSZip from 'jszip';
+import { XMLParser } from 'fast-xml-parser';
+import {
+  inspectIdmlArchiveSession,
+  inspectIdmlBuffer,
+  withIdmlArchiveSessionScope,
+  zipArchiveReaderHooks,
+} from '../packages/idml-core/src/index.ts';
+import {
+  composeIdmlStories,
+  composeIdmlStoriesWithSessions,
+  composeMultiFrameIdmlPackage,
+} from '../packages/idml-core/src/composer/index.ts';
+import {
+  buildDocxContentLedger,
+  compileDocxFidelity,
+  parseDocxBuffer,
+} from '../packages/docx-core/src/index.ts';
+import {
+  buildSyntheticDocxBuffer,
+  buildSyntheticIdmlBuffer,
+} from '../packages/fixtures/src/index.ts';
+import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
+import { buildIssueProductionOutput } from '../src/server/production-output.ts';
+import {
+  digestIssueCompositionProposal,
+  SCHEMA_VERSION,
+  type IssueCompositionRequest,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
+} from '../packages/contracts/src/index.ts';
+import { computeDocxLossReportDigest } from '../src/server/compiled-manuscript-composition.ts';
+import {
+  composeOverflowSafeV1,
+  OVERFLOW_SAFE_V1_PROFILE_REF,
+} from '../src/server/overflow-composition-profile.ts';
+
+function sha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+async function assertSourceRelativeIdmlEntryFidelity(
+  sourceBytes: Buffer,
+  outputBytes: Buffer,
+  options: { readonly allowedChangedPaths: ReadonlySet<string>; readonly allowLayoutSpreadChanges: boolean },
+): Promise<number> {
+  const [sourceZip, outputZip] = await Promise.all([
+    JSZip.loadAsync(sourceBytes),
+    JSZip.loadAsync(outputBytes),
+  ]);
+  const isAllowedLayoutPath = (path: string): boolean =>
+    options.allowLayoutSpreadChanges &&
+    (path === 'designmap.xml' || (path.startsWith('Spreads/') && path.toLowerCase().endsWith('.xml')));
+  const sourcePaths = new Set(Object.entries(sourceZip.files).filter(([, file]) => !file.dir).map(([path]) => path));
+  let unchangedEntryCount = 0;
+
+  for (const path of sourcePaths) {
+    const sourceFile = sourceZip.file(path);
+    const outputFile = outputZip.file(path);
+    assert.ok(sourceFile, `Expected source ZIP entry ${path}`);
+    assert.ok(outputFile, `Expected composed output to retain source entry ${path}`);
+    const [sourceEntryBytes, outputEntryBytes] = await Promise.all([
+      sourceFile.async('nodebuffer'),
+      outputFile.async('nodebuffer'),
+    ]);
+    if (sourceEntryBytes.equals(outputEntryBytes)) {
+      unchangedEntryCount += 1;
+      continue;
+    }
+    assert.ok(
+      options.allowedChangedPaths.has(path) || isAllowedLayoutPath(path),
+      `Unexpected source-relative byte change in ${path}`,
+    );
+  }
+
+  for (const [path, outputFile] of Object.entries(outputZip.files)) {
+    if (!outputFile.dir && !sourcePaths.has(path)) {
+      assert.ok(isAllowedLayoutPath(path), `Unexpected ZIP entry added to composed output: ${path}`);
+    }
+  }
+  return unchangedEntryCount;
+}
+
+/**
+ * Parses the raw ZIP Central Directory and returns compression method per entry path.
+ * Method 0 = STORE, Method 8 = DEFLATE.
+ */
+function readZipCompressionMethods(zipBuffer: Buffer): Map<string, number> {
+  const minEocdOffset = Math.max(0, zipBuffer.byteLength - 65557);
+  let eocdOffset = -1;
+  for (let i = zipBuffer.byteLength - 22; i >= minEocdOffset; i--) {
+    if (zipBuffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  assert.notEqual(eocdOffset, -1, 'EOCD signature not found in ZIP');
+
+  const totalEntries = zipBuffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBuffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBuffer.readUInt32LE(eocdOffset + 16);
+
+  const methods = new Map<string, number>();
+  let offset = cdOffset;
+  for (let i = 0; i < totalEntries && offset + 46 <= cdOffset + cdSize; i++) {
+    assert.equal(zipBuffer.readUInt32LE(offset), 0x02014b50, 'Central directory signature mismatch');
+    const compressionMethod = zipBuffer.readUInt16LE(offset + 10);
+    const nameLen = zipBuffer.readUInt16LE(offset + 28);
+    const extraLen = zipBuffer.readUInt16LE(offset + 30);
+    const commentLen = zipBuffer.readUInt16LE(offset + 32);
+    const name = zipBuffer.toString('utf8', offset + 46, offset + 46 + nameLen);
+    methods.set(name, compressionMethod);
+    offset += 46 + nameLen + extraLen + commentLen;
+  }
+  return methods;
+}
+
+test('combined composeIdmlStoriesWithSessions + validateIssueCompositionOutput performs 1 source and 1 output decompression', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const replacements = [
+    {
+      storyId: 'u320',
+      paragraphs: [
+        {
+          text: 'Iğdır ve İstanbul ekseninde Türkçe başlık: ŞĞÜÖÇİ şğüöçı',
+          paragraphStyleId: 'ParagraphStyle/Baslik_Ana',
+        },
+        {
+          text: 'İkinci paragraf sınırları ve içerik bütünlüğü korunur.',
+          paragraphStyleId: 'ParagraphStyle/Govde_Metin',
+        },
+      ],
+    },
+  ];
+
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({
+      source,
+      replacements,
+    });
+    const qc = await validateIssueCompositionOutput(source, result.buffer, replacements, {
+      sourceSession,
+      outputSession,
+    });
+
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions (1 source + 1 output), got ${archiveLoadCalls}`);
+    assert.equal(qc.status, 'passed');
+    assert.equal(qc.sourceSha256, sha256(source));
+    assert.equal(qc.outputSha256, sha256(result.buffer));
+    assert.deepEqual(qc.verifiedStories, ['u320']);
+
+    // Standalone 3-arg validateIssueCompositionOutput should perform at most 2 decompressions (1 source + 1 output)
+    archiveLoadCalls = 0;
+    const standaloneQc = await validateIssueCompositionOutput(source, result.buffer, replacements);
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in standalone QC, got ${archiveLoadCalls}`);
+    assert.deepEqual(standaloneQc, qc);
+
+    // Determinism: calling composeIdmlStories again produces byte-identical IDML buffer
+    const second = await composeIdmlStories({ source, replacements });
+    assert.equal(second.buffer.equals(result.buffer), true);
+    assert.equal(second.outputSha256, result.outputSha256);
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});
+
+test('composeMultiFrameIdmlPackage performs 1 source and 1 output decompression and reuses spread page transforms', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  const sourceReport = await inspectIdmlBuffer(source, { fileId: 'mf-check', fileName: 'minimal.idml' });
+  const targetStory = sourceReport.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
+  const existingFrameId = targetStory.referencedByFrameIds[0]!;
+  const existingFrame = sourceReport.textFrames.find((f) => f.frameId === existingFrameId)!;
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    const composed = await composeMultiFrameIdmlPackage({
+      source,
+      storyId: targetStory.storyId,
+      paragraphs: [
+        { text: 'Çoklu çerçeve başlık: Çağdaş Tipografi', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
+        { text: 'İkinci çerçeveye akan gövde metni: şğüöçı İ.', paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
+      ],
+      frames: [
+        {
+          frameId: existingFrame.frameId,
+          spreadId: existingFrame.spreadId,
+          pageId: existingFrame.pageId!,
+          geometricBounds: [48, 36, 760, 553],
+        },
+        {
+          frameId: 'tf_cont_2',
+          spreadId: 'u_sp_extra_1',
+          pageId: 'u_pg_extra_1',
+          pageName: 'E1',
+          pageBounds: [0, 0, 841.89, 595.28],
+          geometricBounds: [48, 36, 760, 553],
+        },
+      ],
+    });
+
+    assert.equal(archiveLoadCalls, 2, `Expected 2 ZIP decompressions in multi-frame compose, got ${archiveLoadCalls}`);
+    assert.equal(composed.storyFlowStatus, 'verified-structural-chain');
+    assert.deepEqual(composed.orderedFrameIds, [existingFrame.frameId, 'tf_cont_2']);
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});
+
+test('compileDocxFidelity performs 1 DOCX ZIP unpack and 1 word/document.xml parse while preserving IR and tables', async () => {
+  const docxBuffer = await buildSyntheticDocxBuffer('complex-article');
+  const standaloneLedger = await buildDocxContentLedger(docxBuffer, {
+    articleId: 'art-1',
+    sourceFileId: 'file-1',
+    fileName: 'complex.docx',
+  });
+
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const originalParse = XMLParser.prototype.parse;
+  let archiveLoadCalls = 0;
+  let documentXmlParseCalls = 0;
+
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  XMLParser.prototype.parse = function (xmlData: string | Buffer, ...rest: unknown[]) {
+    const text = typeof xmlData === 'string' ? xmlData : xmlData.toString('utf8');
+    if (text.includes('<w:document') || text.includes('<w:body')) {
+      documentXmlParseCalls++;
+    }
+    return (originalParse as (data: string | Buffer, ...args: unknown[]) => unknown).call(this, xmlData, ...rest);
+  };
+
+  try {
+    const compiled = await compileDocxFidelity(docxBuffer, {
+      articleId: 'art-1',
+      sourceFileId: 'file-1',
+      fileName: 'complex.docx',
+    });
+
+    assert.equal(archiveLoadCalls, 1, `Expected 1 DOCX ZIP unpack, got ${archiveLoadCalls}`);
+    assert.equal(documentXmlParseCalls, 1, `Expected 1 word/document.xml parse, got ${documentXmlParseCalls}`);
+    assert.equal(compiled.ir.source.sha256, standaloneLedger.fingerprints.sourceBytesSha256);
+    assert.equal(compiled.ir.fingerprints.sourceBytesSha256, standaloneLedger.fingerprints.sourceBytesSha256);
+    assert.equal(compiled.ir.fingerprints.sourceTextSha256, standaloneLedger.fingerprints.sourceTextSha256);
+    assert.equal(compiled.ir.blocks.length, standaloneLedger.blocks.length);
+
+    // Verify block ordering and table XML extraction are preserved
+    for (let i = 0; i < compiled.ir.blocks.length; i++) {
+      assert.equal(compiled.ir.blocks[i]!.sourceOrder, standaloneLedger.blocks[i]!.sourceOrder);
+    }
+    const tableBlocks = compiled.ir.blocks.filter((b) => b.kind === 'table');
+    assert.ok(tableBlocks.length > 0, 'Expected at least one table block in complex-article fixture');
+    for (const tbl of tableBlocks) {
+      assert.ok(tbl.table.rows.length > 0, 'Expected parsed table rows');
+    }
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+    XMLParser.prototype.parse = originalParse;
+  }
+});
+
+test('buildIssueProductionOutput stores nested IDML/DOCX with STORE, compresses JSON with DEFLATE, preserves SHA-256 and determinism', async () => {
+  const layoutBytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const docxA = await buildSyntheticDocxBuffer('simple-article');
+  const docxB = await buildSyntheticDocxBuffer('complex-article');
+
+  const projectId = 'proj-store-test';
+  const layoutFileId = 'layout-file-1';
+  const layoutReport = await inspectIdmlBuffer(layoutBytes, {
+    fileId: layoutFileId,
+    fileName: 'issue.idml',
+    isSampleData: true,
+  });
+  const layoutFile: UploadedFileRecord = {
+    fileId: layoutFileId,
+    projectId,
+    originalName: 'issue.idml',
+    sanitizedName: 'issue.idml',
+    kind: 'idml',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+    sizeBytes: layoutBytes.byteLength,
+    sha256: sha256(layoutBytes),
+    uploadedAt: '2026-01-01T00:00:00.000Z',
+    status: 'parsed',
+    isSampleData: true,
+    proofKind: 'approximate-idml-preview',
+  };
+
+  const articleA = await parseDocxBuffer(docxA, {
+    articleId: 'art-a',
+    sourceFileId: 'docx-file-a',
+    fileName: 'a.docx',
+    isSampleData: true,
+  });
+  const articleB = await parseDocxBuffer(docxB, {
+    articleId: 'art-b',
+    sourceFileId: 'docx-file-b',
+    fileName: 'b.docx',
+    isSampleData: true,
+  });
+
+  const plan: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION,
+    planId: 'plan-store-test',
+    projectId,
+    publicationId: 'pub-store-test',
+    issueTitle: 'Store Compression Test Issue',
+    issueNumber: 'SAYI-42',
+    version: 1,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    status: 'approved',
+    targetPageBudget: 2,
+    createdBy: 'user-authored',
+    nativeLayoutVerified: false,
+    isSampleData: true,
+    articles: [
+      {
+        articleId: articleA.articleId,
+        position: 1,
+        sectionLabel: 'Kapak',
+        archetypeCandidates: ['essay'],
+        estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' },
+        locked: false,
+        reviewRequired: false,
+        targetIssueFileId: layoutFileId,
+        targetStoryId: 'u201',
+        bindingStatus: 'confirmed',
+      },
+      {
+        articleId: articleB.articleId,
+        position: 2,
+        sectionLabel: 'Dosya',
+        archetypeCandidates: ['essay'],
+        estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' },
+        locked: false,
+        reviewRequired: false,
+        targetIssueFileId: layoutFileId,
+        targetStoryId: 'u201',
+        bindingStatus: 'confirmed',
+      },
+    ],
+  };
+
+  const sourceDocxBytesByFileId = new Map<string, Buffer>([
+    ['docx-file-a', docxA],
+    ['docx-file-b', docxB],
+  ]);
+
+  const first = await buildIssueProductionOutput({
+    projectId,
+    plan,
+    layoutFile,
+    layoutBytes,
+    layoutReport,
+    articles: [articleA, articleB],
+    sourceDocxBytesByFileId,
+  });
+  const second = await buildIssueProductionOutput({
+    projectId,
+    plan,
+    layoutFile,
+    layoutBytes,
+    layoutReport,
+    articles: [articleA, articleB],
+    sourceDocxBytesByFileId,
+  });
+
+  // Byte-deterministic across repeated runs
+  assert.equal(first.bytes.equals(second.bytes), true);
+  assert.equal(first.sha256, second.sha256);
+
+  // Verify ZIP compression methods directly from Central Directory
+  const methods = readZipCompressionMethods(first.bytes);
+  assert.equal(methods.get('sources/layout.idml'), 0, 'sources/layout.idml must use STORE (method 0)');
+  assert.equal(methods.get('manifest.json'), 8, 'manifest.json must use DEFLATE (method 8)');
+
+  const docxPaths = [...methods.keys()].filter((p) => p.startsWith('sources/article-') && p.endsWith('.docx'));
+  assert.equal(docxPaths.length, 2);
+  for (const p of docxPaths) {
+    assert.equal(methods.get(p), 0, `${p} must use STORE (method 0)`);
+  }
+
+  const editorialPaths = [...methods.keys()].filter((p) => p.startsWith('editorial/') && p.endsWith('.json'));
+  assert.equal(editorialPaths.length, 2);
+  for (const p of editorialPaths) {
+    assert.equal(methods.get(p), 8, `${p} must use DEFLATE (method 8)`);
+  }
+
+  // Verify exact uncompressed payload bytes & SHA-256 hashes
+  const unzipped = await JSZip.loadAsync(first.bytes);
+  const extractedLayout = await unzipped.file('sources/layout.idml')!.async('nodebuffer');
+  assert.equal(extractedLayout.equals(layoutBytes), true);
+  assert.equal(sha256(extractedLayout), layoutFile.sha256);
+
+  const extractedDocxHashes = new Set<string>();
+  for (const p of docxPaths) {
+    const buf = await unzipped.file(p)!.async('nodebuffer');
+    extractedDocxHashes.add(sha256(buf));
+  }
+  assert.equal(extractedDocxHashes.has(sha256(docxA)), true);
+  assert.equal(extractedDocxHashes.has(sha256(docxB)), true);
+});
+
+test('security invariants: .rels XXE, orphan story uc29, and mismatched ValidatedArchiveSession fail closed', async () => {
+  const source = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+
+  // 1. Orphan story uc29 guard
+  await assert.rejects(
+    composeIdmlStories({
+      source,
+      replacements: [
+        {
+          storyId: 'uc29',
+          paragraphs: [{ text: 'Yetim öyküye yazılamaz', paragraphStyleId: 'ParagraphStyle/Govde_Metin' }],
+        },
+      ],
+    }),
+    /not an active editable document Story/
+  );
+
+  // 2. .rels entry containing <!ENTITY must fail closed in inspectIdmlArchiveSession and QC
+  const zip = await JSZip.loadAsync(source);
+  zip.file(
+    'META-INF/evil.rels',
+    '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Relationships/>'
+  );
+  const evilIdml = await zip.generateAsync({ type: 'nodebuffer' });
+  await assert.rejects(
+    inspectIdmlArchiveSession(evilIdml, { fileId: 'evil', fileName: 'evil.idml' }),
+    /GUVENLIK_IHLALI_XXE/
+  );
+
+  // 3. Mismatched ValidatedArchiveSession SHA-256 fails closed in composeIdmlStories and QC
+  const session = await inspectIdmlArchiveSession(source, { fileId: 'src', fileName: 'source.idml' });
+  const composed = await composeIdmlStories({
+    source,
+    replacements: [
+      {
+        storyId: 'u320',
+        paragraphs: [{ text: 'Farklı içerik', paragraphStyleId: 'ParagraphStyle/Govde_Metin' }],
+      },
+    ],
+  });
+
+  await assert.rejects(
+    composeIdmlStories({
+      source: composed.buffer,
+      sourceSession: session,
+      replacements: [
+        {
+          storyId: 'u320',
+          paragraphs: [{ text: 'Test', paragraphStyleId: 'ParagraphStyle/Govde_Metin' }],
+        },
+      ],
+    }),
+    /ARCHIVE_SESSION_SHA256_MISMATCH/
+  );
+
+  await assert.rejects(
+    validateIssueCompositionOutput(
+      source,
+      composed.buffer,
+      [{ storyId: 'u320', paragraphs: [{ text: 'Farklı içerik', paragraphStyleId: 'ParagraphStyle/Govde_Metin' }] }],
+      { sourceSession: session, outputSession: session }
+    ),
+    /QC_OUTPUT_SESSION_SHA256_MISMATCH/
+  );
+});
+
+test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls via withIdmlArchiveSessionScope and preserves output SHA-256 and unchangedEntryCount', async () => {
+  const sourceIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const docxZip = new JSZip();
+  docxZip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  docxZip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  docxZip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">İstanbul ve Iğdır Baskı Disiplini: ŞĞÜÖÇİ şğüöçı</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">Hazırlayan: Deniz Kaya</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t xml:space="preserve">İstek kapsamlı IDML oturum önbelleği, aynı kaynak ve çıktı arşivlerinin gereksiz yere yeniden açılmasını önlerken deterministik bayt bütünlüğünü korur.</w:t></w:r></w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`
+  );
+  const sourceDocxBytes = await docxZip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(sourceDocxBytes, {
+    articleId: 'art-overflow-scope-1',
+    sourceFileId: 'file-docx-scope-1',
+    fileName: 'overflow-scope.docx',
+  });
+  const compiled = await compileDocxFidelity(sourceDocxBytes, {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    fileName: 'composition-source.docx',
+  });
+
+  const styleForRole = (role: string): string => {
+    if (role === 'headline' || role === 'heading') return 'ParagraphStyle/Baslik_Ana';
+    if (role === 'subtitle' || role === 'byline' || role === 'lead' || role === 'pullQuote') {
+      return 'ParagraphStyle/Spot_Giris';
+    }
+    return 'ParagraphStyle/Govde_Metin';
+  };
+  const roles = [...new Set(article.segments.map((segment) => segment.role))];
+  const unsignedRequest = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: 'proj-overflow-scope-test',
+    idmlSourceFileId: 'file-idml-scope-base',
+    idmlSourceSha256: sha256(sourceIdmlBytes),
+    planId: 'plan-overflow-scope-test',
+    planVersion: 1,
+    mode: 'single' as const,
+    producer: 'overflow-safe-v1' as const,
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    articles: [
+      {
+        articleId: article.articleId,
+        docxFileId: article.sourceFileId,
+        docxSha256: article.sourceSha256,
+        targetStoryId: 'u201',
+        lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
+        roleStyleMappings: roles.map((role) => ({
+          role,
+          paragraphStyleId: styleForRole(role),
+        })),
+        blocks: article.segments.map((segment, orderIndex) => ({
+          sourceBlockId: segment.sourceBlockId,
+          orderIndex,
+          role: segment.role,
+          preservationStatus: segment.preservationStatus,
+        })),
+      },
+    ],
+    idempotencyKey: 'overflow-scope-regression-1',
+  };
+  const request: IssueCompositionRequest = {
+    ...unsignedRequest,
+    proposalDigest: await digestIssueCompositionProposal(unsignedRequest),
+  };
+
+  const sourceIdmlSha256 = sha256(sourceIdmlBytes);
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  const loadedIdmlHashes: string[] = [];
+
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    const [buffer, limits] = args;
+    if (limits.archiveLabel === 'IDML') {
+      loadedIdmlHashes.push(sha256(buffer));
+    }
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    const first = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+
+    assert.equal(
+      loadedIdmlHashes.length,
+      2,
+      `Expected exactly 2 IDML zipArchiveReaderHooks.readZipArchive calls (1 source + 1 output), got ${loadedIdmlHashes.length}`
+    );
+    assert.deepEqual(loadedIdmlHashes, [sourceIdmlSha256, first.outputSha256]);
+    assert.equal(first.structuralValidationReport.status, 'passed');
+    assert.equal(first.structuralValidationReport.nativeLayoutVerified, false);
+
+    // Determinism & scope cleanup: a second call performs its own 2 IDML decompressions and produces identical bytes
+    loadedIdmlHashes.length = 0;
+    const second = await composeOverflowSafeV1({
+      request,
+      sourceIdmlBytes,
+      article,
+      sourceDocxBytes,
+    });
+    assert.equal(loadedIdmlHashes.length, 2, `Expected 2 fresh IDML decompressions in second scope, got ${loadedIdmlHashes.length}`);
+    assert.equal(second.buffer.equals(first.buffer), true);
+    assert.equal(second.outputSha256, first.outputSha256);
+    assert.equal(
+      second.structuralValidationReport.unchangedEntryCount,
+      first.structuralValidationReport.unchangedEntryCount
+    );
+
+    // Verify unchangedEntryCount matches standalone validateIssueCompositionOutput
+    const standaloneQc = await validateIssueCompositionOutput(
+      sourceIdmlBytes,
+      first.buffer,
+      [
+        {
+          storyId: 'u201',
+          paragraphs: article.segments.map((segment) => ({
+            text: segment.text,
+            paragraphStyleId: styleForRole(segment.role),
+          })),
+        },
+      ],
+      { allowLayoutSpreadChanges: true }
+    );
+    assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
+
+    // Independently read each raw ZIP entry and compare uncompressed payload bytes against the source.
+    const independentlyCountedUnchangedEntries = await assertSourceRelativeIdmlEntryFidelity(
+      sourceIdmlBytes,
+      first.buffer,
+      { allowedChangedPaths: new Set(['Stories/Story_u201.xml']), allowLayoutSpreadChanges: true },
+    );
+    assert.equal(first.structuralValidationReport.unchangedEntryCount, independentlyCountedUnchangedEntries);
+
+    // Red control: the independent oracle must fail when one allowed-to-remain-unchanged entry is altered.
+    const sourceZip = await JSZip.loadAsync(sourceIdmlBytes);
+    const nonTargetPath = Object.entries(sourceZip.files).find(([path, file]) =>
+      !file.dir && path !== 'Stories/Story_u201.xml' && path !== 'designmap.xml' &&
+      !(path.startsWith('Spreads/') && path.toLowerCase().endsWith('.xml')),
+    )?.[0];
+    assert.ok(nonTargetPath, 'Expected a non-target, non-layout source entry for the fidelity canary');
+    const outputZip = await JSZip.loadAsync(first.buffer);
+    const nonTargetOutput = outputZip.file(nonTargetPath);
+    assert.ok(nonTargetOutput, `Expected composed output to retain ${nonTargetPath}`);
+    const mutatedBytes = Buffer.from(await nonTargetOutput.async('nodebuffer'));
+    assert.ok(mutatedBytes.length > 0, `Expected non-empty synthetic entry ${nonTargetPath}`);
+    mutatedBytes[0] = mutatedBytes[0]! ^ 0xff;
+    outputZip.file(nonTargetPath, mutatedBytes);
+    const deliberatelyMutatedOutput = await outputZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      assertSourceRelativeIdmlEntryFidelity(
+        sourceIdmlBytes,
+        deliberatelyMutatedOutput,
+        { allowedChangedPaths: new Set(['Stories/Story_u201.xml']), allowLayoutSpreadChanges: true },
+      ),
+      /Unexpected source-relative byte change/,
+    );
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});
+
+test('withIdmlArchiveSessionScope isolates concurrent scopes, clears on resolve/reject, and keys by exact SHA-256 and ZipSecurityLimits', async () => {
+  const source = await buildSyntheticIdmlBuffer('minimal-valid');
+  // Create a 1-byte distinct valid IDML (mutating a non-structural story XML comment)
+  const mutatedZip = await JSZip.loadAsync(source);
+  const storyPath = Object.keys(mutatedZip.files).find((name) => name.startsWith('Stories/') && name.endsWith('.xml'))!;
+  const storyText = await mutatedZip.file(storyPath)!.async('string');
+  mutatedZip.file(storyPath, `${storyText} `);
+  const mutatedSource = await mutatedZip.generateAsync({ type: 'nodebuffer' });
+  assert.notEqual(sha256(source), sha256(mutatedSource));
+
+  const originalReadZipArchive = zipArchiveReaderHooks.readZipArchive;
+  let archiveLoadCalls = 0;
+  zipArchiveReaderHooks.readZipArchive = ((...args: Parameters<typeof originalReadZipArchive>) => {
+    archiveLoadCalls++;
+    return originalReadZipArchive(...args);
+  }) as typeof originalReadZipArchive;
+
+  try {
+    // 1. Outside any scope, there is zero global caching
+    archiveLoadCalls = 0;
+    await inspectIdmlArchiveSession(source, { fileId: 'unscoped-1', fileName: 'a.idml' });
+    await inspectIdmlArchiveSession(source, { fileId: 'unscoped-2', fileName: 'b.idml' });
+    assert.equal(archiveLoadCalls, 2, 'Outside withIdmlArchiveSessionScope, each call must decompress independently');
+
+    // 2. Inside a scope, repeated calls with matching SHA-256 & limits hit cache while preserving report metadata
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      const s1 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
+      const s2 = await inspectIdmlArchiveSession(source, { fileId: 'scoped-1', fileName: 'first.idml', isSampleData: false });
+      const r3 = await inspectIdmlBuffer(source, { fileId: 'scoped-3', fileName: 'third.idml', isSampleData: true });
+      assert.equal(archiveLoadCalls, 1, 'Expected single zipArchiveReaderHooks.readZipArchive within scope for identical buffer & limits');
+      assert.notEqual(s1, s2, 'Cache hits must return isolated session projections');
+      assert.notEqual(
+        s1.entries.get('designmap.xml')?.buffer,
+        s2.entries.get('designmap.xml')?.buffer,
+        'Cache hits must not share mutable ZIP entry buffers with consumers'
+      );
+      assert.equal(
+        s1.entries.get('designmap.xml')?.buffer.equals(s2.entries.get('designmap.xml')?.buffer ?? Buffer.alloc(0)),
+        true,
+        'Isolated cache projections must retain the validated ZIP entry bytes'
+      );
+      assert.equal(r3.fileId, 'scoped-3');
+      assert.equal(r3.fileName, 'third.idml');
+      assert.equal(r3.isSampleData, true);
+      assert.equal(s1.report.fileId, 'scoped-1', 'Cached session report must not be mutated in place');
+    });
+
+    // 3. After scope resolves, cached sessions are discarded
+    archiveLoadCalls = 0;
+    await inspectIdmlArchiveSession(source, { fileId: 'post-resolve', fileName: 'post.idml' });
+    assert.equal(archiveLoadCalls, 1, 'Session must be discarded once withIdmlArchiveSessionScope resolves');
+
+    // 4. After scope rejects, cached sessions are discarded
+    archiveLoadCalls = 0;
+    await assert.rejects(
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'reject-1', fileName: 'reject.idml' });
+        assert.equal(archiveLoadCalls, 1);
+        throw new Error('SIMULATED_SCOPE_FAILURE');
+      }),
+      /SIMULATED_SCOPE_FAILURE/
+    );
+    await withIdmlArchiveSessionScope(async () => {
+      await inspectIdmlArchiveSession(source, { fileId: 'after-reject', fileName: 'after-reject.idml' });
+    });
+    assert.equal(archiveLoadCalls, 2, 'Session must be discarded when withIdmlArchiveSessionScope rejects');
+
+    // 5. Concurrent async scopes remain strictly isolated
+    archiveLoadCalls = 0;
+    await Promise.all([
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-a-1', fileName: 'a.idml' });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-a-2', fileName: 'a.idml' });
+      }),
+      withIdmlArchiveSessionScope(async () => {
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-b-1', fileName: 'b.idml' });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await inspectIdmlArchiveSession(source, { fileId: 'conc-b-2', fileName: 'b.idml' });
+      }),
+    ]);
+    assert.equal(archiveLoadCalls, 2, 'Two concurrent scopes must each perform 1 isolated archive read (2 total)');
+
+    // 6. Distinct buffer bytes force fresh validation within the same scope
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      const s1 = await inspectIdmlArchiveSession(source, { fileId: 'orig', fileName: 'orig.idml' });
+      const s2 = await inspectIdmlArchiveSession(mutatedSource, { fileId: 'mut', fileName: 'mut.idml' });
+      assert.equal(archiveLoadCalls, 2, 'Any byte change must produce a new SHA-256 cache key');
+      assert.notEqual(s1.sha256, s2.sha256);
+    });
+
+    // 7. Stricter ZipSecurityLimits never reuse a session validated under looser limits
+    archiveLoadCalls = 0;
+    await withIdmlArchiveSessionScope(async () => {
+      await inspectIdmlArchiveSession(source, { fileId: 'loose', fileName: 'loose.idml' });
+      assert.equal(archiveLoadCalls, 1);
+
+      // Different valid limits must miss cache and re-validate
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'different-valid',
+        fileName: 'different.idml',
+        maxEntries: 500,
+      });
+      assert.equal(archiveLoadCalls, 2, 'Different ZipSecurityLimits must not reuse a cached session');
+
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key',
+        fileName: 'third.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 3, 'A scope may validate a third archive key without caching it');
+      await inspectIdmlArchiveSession(source, {
+        fileId: 'third-cache-key-again',
+        fileName: 'third-again.idml',
+        maxEntries: 499,
+      });
+      assert.equal(archiveLoadCalls, 4, 'The two-session cache cap must not retain a third key');
+
+      // Stricter limit that violates archive size/entry count must fail closed (never reuse looser cached session)
+      await assert.rejects(
+        inspectIdmlArchiveSession(source, {
+          fileId: 'strict-entries',
+          fileName: 'strict.idml',
+          maxEntries: 1,
+        }),
+        /GIRIS_SINIRI_ASILDI/
+      );
+      await assert.rejects(
+        inspectIdmlArchiveSession(source, {
+          fileId: 'strict-uncompressed',
+          fileName: 'strict.idml',
+          maxUncompressedBytes: 64,
+        }),
+        /GIRIS_ACILMIS_BOYUT_ASILDI|TOPLAM_ACILMIS_BOYUT_ASILDI/
+      );
+    });
+  } finally {
+    zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
+  }
+});

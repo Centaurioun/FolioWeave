@@ -1,68 +1,140 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, lstatSync, fstatSync, fsyncSync, chmodSync, existsSync, unlinkSync } from 'node:fs';
+import { constants as fsConstants, openSync, closeSync, writeFileSync, renameSync, lstatSync, fsyncSync, existsSync, unlinkSync } from 'node:fs';
 import {
   DesignProfile,
-  DesignProfileSchema,
   IdmlInspectionReport,
-  IdmlInspectionReportSchema,
   IssueCompositionRecord,
-  IssueCompositionRecordSchema,
-  IssueCompositionRecordV2Schema,
-  LegacyIssueCompositionRecordSchema,
+  IssuePlanTransitionAuditRecord,
   LayoutArchetype,
   ProjectRecord,
-  ProjectRecordSchema,
-  SCHEMA_VERSION,
   StructuredArticle,
-  StructuredArticleSchema,
   UploadedFileRecord,
-  UploadedFileRecordSchema,
   VersionedIssuePlan,
-  VersionedIssuePlanSchema,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
-import { deriveArchetypesFromIdml, estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
-  getSampleArchetypes,
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
+import {
+  EditorialOverrideTrace,
+  type DesignDnaConstraintBundle,
+} from '../../packages/design-dna/src/index.ts';
+import {
+  AutoDesignDnaExtractionStatus,
+  PersistedProjectDesignDnaState,
+  ProjectDesignDnaSummary,
+  buildProjectDesignDnaSummary,
+} from './design-dna-state.ts';
+import { type PersistedWorkspace } from './project-store-contract.ts';
+import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
+import {
+  getProjectArchetypesProjection,
+  getProjectMetadataSummaryProjection,
+  getProjectOverviewProjection,
+  getProjectValidationContextProjection,
+  getProjectWorkspaceSnapshotProjection,
+  type DerivedArchetypeCacheEntry,
+  type ProjectProjectionState,
+  type ProjectWorkspaceSnapshot,
+} from './r06/project-projections.ts';
 
-export interface ProjectWorkspaceSnapshot {
-  project: ProjectRecord;
-  files: UploadedFileRecord[];
-  idmlReports: Record<string, IdmlInspectionReport>;
-  articles: StructuredArticle[];
-  issuePlans: VersionedIssuePlan[];
-  issueCompositions: IssueCompositionRecord[];
-  designProfile: DesignProfile;
-  archetypes: LayoutArchetype[];
-}
+import {
+  findCompositionRecordByJobId,
+  findCompositionRecordByRequestDigest,
+  listPlanTransitionRecords,
+  listProjectIssueCompositions,
+  validateIssueCompositionWrite,
+  validateIssuePlanWrite,
+  type PlanStorageReadView,
+} from './r06/plan-storage.ts';
 
-export function sanitizeFilename(rawName: string): string {
-  const base = rawName.split(/[/\\]/).pop() || 'unnamed-file';
-  return base.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
-}
+import {
+  buildDesignDnaReviewResponse,
+  buildProjectDesignDnaBundleView,
+  getProjectDesignDnaProjectionView,
+  getProjectDesignDnaSummaryView,
+  getProjectDesignProfileForEraView,
+  prepareDesignDnaArchetypeReview,
+  prepareDesignDnaExtraction,
+  prepareDesignDnaOverride,
+  prepareDesignDnaRuleReview,
+  type DesignDnaExtractionOptions,
+  type DesignDnaOverrideInput,
+  type DesignDnaReviewInput,
+  type DesignStateReadView,
+} from './r06/design-state.ts';
 
-interface PersistedWorkspace {
-  schemaVersion: 1;
-  projects: ProjectRecord[];
-  files: UploadedFileRecord[];
-  idmlReports: Array<[string, IdmlInspectionReport]>;
-  articles: Array<[string, StructuredArticle]>;
-  issuePlans: Array<[string, VersionedIssuePlan]>;
-  designProfiles: Array<[string, DesignProfile]>;
-  issueCompositions: Array<[string, IssueCompositionRecord]>;
-}
+import {
+  WorkspaceNotInitializedError,
+  buildCleanProjectRecords,
+  buildDemoSeedPlan,
+  ensureWritablePrivateDirectory,
+  loadPersistedWorkspaceFromDisk,
+  reconcileSourceStorageDirectoryState,
+  requireExistingPrivateDirectory,
+  sanitizeFilename,
+  validateIncomingSourceFile,
+  type ProjectRepositoryFaultStage,
+  type SourceStorageAccountingSnapshot,
+  type SourceStorageAccountingUnreliableReason,
+} from './r06/source-storage.ts';
 
-const SOURCE_FILE_ID = /^file-[a-f0-9]{8}$/;
+export { sanitizeFilename, WorkspaceNotInitializedError };
+export type {
+  ProjectRepositoryFaultStage,
+  ProjectWorkspaceSnapshot,
+  SourceStorageAccountingSnapshot,
+  SourceStorageAccountingUnreliableReason,
+};
+
 const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_WORKSPACE_STORED_FILES = 256;
+const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
 
+export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
+
+export interface ProjectRepositoryOptions {
+  accessMode?: ProjectRepositoryAccessMode;
+}
+
+export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {
+  maxStoredFiles?: number;
+  maxStoredBytes?: number;
+  maxManifestBytes?: number;
+}
+
+interface IncomingFileMetadata {
+  fileId: string;
+  projectId: string;
+  originalName: string;
+  sanitizedName: string;
+  sizeBytes: number;
+  sha256: string;
+  uploadedAt: string;
+  isSampleData: boolean;
+}
+
+/**
+ * Local durable project repository (`projects-v1`).
+ *
+ * Writer concurrency model: single-process, single-`ProjectRepository`-instance writer ownership
+ * per `dataRoot`. Concurrent `ingestBuffer()` calls on the same instance serialize at startup via
+ * `initializationPromise` and execute quota checks, blob writes, manifest persistence, and
+ * incremental byte accounting inside non-yielding synchronous critical sections. Cross-process
+ * concurrent writes to the same `dataRoot` are not coordinated by a filesystem lock and are not
+ * claimed to enforce cross-process storage quotas.
+ *
+ * Read-only consumers (such as the STDIO MCP facade) MUST open the repository with
+ * `{ accessMode: 'read-only' }`, which loads an already-initialized workspace without creating
+ * directories, repairing permissions, seeding sample data, or persisting manifests, and rejects
+ * all write operations with `REPOSITORY_READ_ONLY`.
+ */
 export class ProjectRepository {
   private projects = new Map<string, ProjectRecord>();
   private files = new Map<string, UploadedFileRecord>();
@@ -72,28 +144,69 @@ export class ProjectRepository {
   private issuePlans = new Map<string, VersionedIssuePlan>();
   private designProfiles = new Map<string, DesignProfile>();
   private issueCompositions = new Map<string, IssueCompositionRecord>();
-  private derivedArchetypeCache = new Map<string, { sha256: string; archetypes: LayoutArchetype[] }>();
+  private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
+  private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
+  private derivedArchetypeCache = new Map<string, DerivedArchetypeCacheEntry>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
+  private activeBlobBytes = 0;
+  private committedActiveBlobBytes = 0;
+  private retainedLegacyBlobBytes = 0;
+  private retainedLegacyBlobCount = 0;
+  private unreferencedBlobBytes = 0;
+  private unreferencedBlobCount = 0;
+  private accountingReliable = false;
+  private accountingUnreliableReason: SourceStorageAccountingUnreliableReason | null = null;
   private persistenceUncertain = false;
   private initialized = false;
   private initializing = false;
   private initializationPromise: Promise<void> | null = null;
   private dataRoot: string;
+  private readonly maxStoredFiles: number;
+  private readonly maxStoredBytes: number;
+  private readonly maxManifestBytes: number;
+  private readonly accessModeValue: ProjectRepositoryAccessMode;
 
   constructor(
     dataRoot = path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1'),
-    private readonly fault?: (stage: 'manifest-write' | 'manifest-rename' | 'manifest-directory-fsync') => void,
+    private readonly fault?: (stage: ProjectRepositoryFaultStage) => void,
+    limits: ProjectRepositoryLimits = {},
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
+    this.maxStoredFiles = limits.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
+    this.maxStoredBytes = limits.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
+    if (
+      limits.maxManifestBytes !== undefined &&
+      (!Number.isSafeInteger(limits.maxManifestBytes) ||
+        limits.maxManifestBytes <= 0 ||
+        limits.maxManifestBytes > MAX_WORKSPACE_MANIFEST_BYTES)
+    ) {
+      throw new Error(
+        `Invalid maxManifestBytes limit: must be a positive integer <= ${MAX_WORKSPACE_MANIFEST_BYTES}`,
+      );
+    }
+    this.maxManifestBytes = limits.maxManifestBytes ?? MAX_WORKSPACE_MANIFEST_BYTES;
+    this.accessModeValue = limits.accessMode ?? 'read-write';
   }
 
   get isInitialized(): boolean {
     return this.initialized;
   }
 
+  get accessMode(): ProjectRepositoryAccessMode {
+    return this.accessModeValue;
+  }
+
+  get isReadOnly(): boolean {
+    return this.accessModeValue === 'read-only';
+  }
+
+  /** Internal authority binding target; this path does not itself grant write access. */
+  writerAuthorityDataRoot(): string { return this.dataRoot; }
+
   configureDataRoot(root: string): void {
+    assertProjectRepositoryStoreRoot(this, root);
     if (this.initialized) {
       if (path.resolve(root) !== this.dataRoot) throw new Error('Project data root cannot change after repository initialization');
       return;
@@ -103,109 +216,95 @@ export class ProjectRepository {
   }
 
   async ensureInitialized(): Promise<void> {
+    if (this.isReadOnly) return this.ensureInitializedInternal();
+    return withProjectWriterOperation(this, () => this.ensureInitializedInternal());
+  }
+
+  private async ensureInitializedInternal(): Promise<void> {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
+    // An unbound instance may read an existing workspace without repairs or writes.
+    // Creating a workspace or seeding its initial data requires the server lease.
+    const unbound = !this.isReadOnly && !isProjectRepositoryBound(this);
+    if (unbound && !existsSync(path.join(this.dataRoot, 'workspace-v1.json'))) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
     this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace().finally(() => {
+    this.initializationPromise = this.initializeWorkspace(this.isReadOnly || unbound).finally(() => {
       this.initializing = false;
     });
     return this.initializationPromise;
   }
 
-  private async initializeWorkspace(): Promise<void> {
+  private loadPersistedWorkspace(
+    blobsDir: string,
+    manifestPath: string,
+    validateBlobsDirBeforeReading?: () => void,
+  ): PersistedWorkspace {
+    const { validated, loadedBuffers } = loadPersistedWorkspaceFromDisk(
+      blobsDir,
+      manifestPath,
+      this.maxManifestBytes,
+      validateBlobsDirBeforeReading,
+    );
+    for (const [id, project] of validated.projectsById) this.projects.set(id, project);
+    for (const [id, file] of validated.filesById) this.files.set(id, file);
+    for (const [id, bytes] of loadedBuffers) this.fileBuffers.set(id, bytes);
+    for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
+    for (const [id, value] of validated.articlesById) this.articles.set(id, value);
+    for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
+    for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
+    for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
+    this.issuePlanTransitions = [...validated.issuePlanTransitions];
+    for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
+    return validated.workspace;
+  }
+
+  private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
-    mkdirSync(this.dataRoot, { recursive: true, mode: 0o700 });
-    const rootStat = lstatSync(this.dataRoot);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
-    if ((rootStat.mode & 0o077) !== 0) chmodSync(this.dataRoot, 0o700);
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
-    mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
-    const blobStat = lstatSync(blobsDir);
-    if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-    if ((blobStat.mode & 0o077) !== 0) chmodSync(blobsDir, 0o700);
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    if (readOnly) {
+      requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+      requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
+    } else {
+      this.assertWritable();
+      ensureWritablePrivateDirectory(this.dataRoot, 'project persistence root');
+      ensureWritablePrivateDirectory(blobsDir, 'project source storage directory');
+    }
     try {
-      const manifestStat = lstatSync(manifestPath);
-      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted project manifest');
-      }
-      if (manifestStat.size > MAX_WORKSPACE_MANIFEST_BYTES) throw new Error('Persisted project manifest exceeds the supported size limit');
-      const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      let manifestBytes: string;
-      try { manifestBytes = readFileSync(manifestFd, 'utf8'); } finally { closeSync(manifestFd); }
-      const raw = JSON.parse(manifestBytes) as Partial<PersistedWorkspace>;
-      if (raw.schemaVersion !== 1 || !Array.isArray(raw.projects) || !Array.isArray(raw.files) ||
-          !Array.isArray(raw.idmlReports) || !Array.isArray(raw.articles) || !Array.isArray(raw.issuePlans) || !Array.isArray(raw.designProfiles)) {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const parsed: PersistedWorkspace = {
-        schemaVersion: 1,
-        projects: raw.projects.map((value) => ProjectRecordSchema.parse(value)),
-        files: raw.files.map((value) => UploadedFileRecordSchema.parse(value)),
-        idmlReports: raw.idmlReports.map(([id, value]) => [id, IdmlInspectionReportSchema.parse(value)]),
-        articles: raw.articles.map(([id, value]) => [id, StructuredArticleSchema.parse(value)]),
-        issuePlans: raw.issuePlans.map(([id, value]) => [id, VersionedIssuePlanSchema.parse(value)]),
-        designProfiles: raw.designProfiles.map(([id, value]) => [id, DesignProfileSchema.parse(value)]),
-        issueCompositions: (raw.issueCompositions ?? []).map(([id, value]) => [id, IssueCompositionRecordSchema.parse(value)]),
-      };
-      const projectIds = new Set(parsed.projects.map((project) => project.projectId));
-      const filesById = new Map<string, UploadedFileRecord>();
-      if (projectIds.size !== parsed.projects.length) throw new Error('Persisted project manifest contains duplicate project IDs');
-      for (const project of parsed.projects) this.projects.set(project.projectId, project);
-      for (const file of parsed.files) {
-        if (!SOURCE_FILE_ID.test(file.fileId) || !projectIds.has(file.projectId) || filesById.has(file.fileId)) {
-          throw new Error('Persisted source file identity or project reference is invalid');
-        }
-        filesById.set(file.fileId, file);
-        this.files.set(file.fileId, file);
-        const blobPath = path.join(blobsDir, `${file.fileId}.blob`);
-        const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        let bytes: Buffer;
-        try {
-          const st = fstatSync(blobFd);
-          if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) throw new Error('Unsafe persisted source file');
-          bytes = readFileSync(blobFd);
-        } finally { closeSync(blobFd); }
-        if (bytes.length !== file.sizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
-          throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-        }
-        this.fileBuffers.set(file.fileId, bytes);
-      }
-      for (const [id, value] of parsed.idmlReports) {
-        const source = filesById.get(id);
-        if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) throw new Error('Persisted IDML report reference is invalid');
-        this.idmlReports.set(id, value);
-      }
-      for (const [id, value] of parsed.articles) {
-        const source = filesById.get(value.sourceFileId);
-        if (id !== value.articleId || source?.kind !== 'docx' || source.sha256 !== value.sourceSha256) throw new Error('Persisted DOCX article reference is invalid');
-        this.articles.set(id, value);
-      }
-      for (const [id, value] of parsed.issuePlans) {
-        if (id !== value.planId || !projectIds.has(value.projectId)) throw new Error('Persisted issue plan reference is invalid');
-        for (const item of value.articles) {
-          const article = this.articles.get(item.articleId);
-          if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign or missing article');
-          if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) throw new Error('Persisted issue plan contains a foreign layout target');
-        }
-        this.issuePlans.set(id, value);
-      }
-      for (const [id, value] of parsed.designProfiles) {
-        if (!projectIds.has(id) || value.profileId.length === 0) throw new Error('Persisted design profile reference is invalid');
-        this.designProfiles.set(id, value);
-      }
-      for (const [id, value] of parsed.issueCompositions) {
-        if (id !== value.compositionId || !projectIds.has(value.projectId)) throw new Error('Persisted composition reference is invalid');
-        this.issueCompositions.set(id, value);
-      }
+      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
+      this.reconcileSourceStorageDirectory();
       this.initialized = true;
       this.rememberCommittedWorkspace(parsed);
       return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) throw error;
+      if (readOnly) {
+        this.resetUninitializedState();
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath)) {
+          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+        }
+        throw error;
+      }
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) {
+        this.resetUninitializedState();
+        throw error;
+      }
     }
 
+    if (readOnly) {
+      this.resetUninitializedState();
+      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+    }
+
+    this.reconcileSourceStorageDirectory();
+    await this.seedDemoWorkspace();
+    this.initialized = true;
+    this.persist();
+  }
+
+  private async seedDemoWorkspace(): Promise<void> {
     const demoProjectId = 'project-demo-mizan';
     const now = new Date().toISOString();
 
@@ -222,15 +321,15 @@ export class ProjectRepository {
 
     // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
     const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    await this.ingestBuffer(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
 
     // 2. Seed real parsed synthetic IDML #2 (threaded-story)
     const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-    await this.ingestBuffer(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
 
     // 3. Seed real parsed synthetic DOCX #1 (simple-article)
     const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBuffer(
+    const resDocx1 = await this.ingestBufferInternal(
       demoProjectId,
        'makale01_anadolu_brutalizm.docx',
       docxBuf1,
@@ -239,7 +338,7 @@ export class ProjectRepository {
 
     // 4. Seed real parsed synthetic DOCX #2 (complex-article)
     const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBuffer(
+    const resDocx2 = await this.ingestBufferInternal(
       demoProjectId,
       'makale02_kursun_hurufat_soylesi.docx',
       docxBuf2,
@@ -248,63 +347,46 @@ export class ProjectRepository {
 
     // 5. Seed real sample source proof PDF
     const pdfBuf = buildSampleSourceProofPdfBuffer();
-    await this.ingestBuffer(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
+    await this.ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
 
     // 6. Seed initial sample Issue Plan
-    const archetypes = getSampleArchetypes();
-    const art1 = resDocx1.article!;
-    const art2 = resDocx2.article!;
     const idmlFile1 = Array.from(this.files.values()).find(
       (f) => f.projectId === demoProjectId && f.originalName.includes('yetim_oykulu')
     );
-
-    const demoPlan: VersionedIssuePlan = {
-      schemaVersion: SCHEMA_VERSION,
-      planId: 'plan-demo-01',
-      projectId: demoProjectId,
-      publicationId: 'pub-demo-mizan',
-      issueTitle: 'Sayı 49 — Kıyı, Beton ve Tipografik Bellek (ÖRNEK VERİ)',
-      issueNumber: '49',
-      version: 1,
-      updatedAt: now,
-      status: 'proposed',
-      targetPageBudget: 64,
-      articles: [
-        {
-          articleId: art1.articleId,
-          position: 1,
-          sectionLabel: 'Mimari Dosya',
-          archetypeCandidates: ['sample-essay-two-col'],
-          estimatedPages: estimateHeuristicPageRange(art1, archetypes[1]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
-          targetStoryId: 'u320',
-          bindingStatus: 'inferred',
-          locked: false,
-          reviewRequired: true,
-          notes: 'Örnek veri — u320 aktif gövde öyküsüne aday eşleştirme.',
-        },
-        {
-          articleId: art2.articleId,
-          position: 2,
-          sectionLabel: 'Matbaa Tarihi Söyleşisi',
-          archetypeCandidates: ['sample-interview-opener', 'sample-dossier-table-spread'],
-          estimatedPages: estimateHeuristicPageRange(art2, archetypes[0]),
-          targetIssueFileId: idmlFile1?.fileId ?? null,
-          targetStoryId: 'u310',
-          bindingStatus: 'inferred',
-          locked: false,
-          reviewRequired: true,
-          notes: 'Tablo ve dipnot içerdiği için tasarımcı incelemesi zorunludur.',
-        },
-      ],
-      createdBy: 'sample-seed',
-      nativeLayoutVerified: false,
-      isSampleData: true,
-    };
-
+    const demoPlan = buildDemoSeedPlan(demoProjectId, now, resDocx1.article!, resDocx2.article!, idmlFile1);
     this.issuePlans.set(demoPlan.planId, demoPlan);
-    this.initialized = true;
-    this.persist();
+  }
+
+  private resetUninitializedState(): void {
+    this.projects.clear();
+    this.files.clear();
+    this.fileBuffers.clear();
+    this.idmlReports.clear();
+    this.articles.clear();
+    this.issuePlans.clear();
+    this.designProfiles.clear();
+    this.issueCompositions.clear();
+    this.issuePlanTransitions = [];
+    this.designDnaStates.clear();
+    this.derivedArchetypeCache.clear();
+    this.committedWorkspace = null;
+    this.committedFileBuffers.clear();
+    this.activeBlobBytes = 0;
+    this.committedActiveBlobBytes = 0;
+    this.retainedLegacyBlobBytes = 0;
+    this.retainedLegacyBlobCount = 0;
+    this.unreferencedBlobBytes = 0;
+    this.unreferencedBlobCount = 0;
+    this.accountingReliable = false;
+    this.accountingUnreliableReason = null;
+    this.initialized = false;
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly) {
+      throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
+    }
+    assertProjectRepositoryWritable(this);
   }
 
   listProjects(): ProjectRecord[] {
@@ -319,28 +401,22 @@ export class ProjectRepository {
     return this.projects.get(projectId);
   }
 
-  private getDerivedArchetypesForReport(report: IdmlInspectionReport): LayoutArchetype[] {
-    const cached = this.derivedArchetypeCache.get(report.fileId);
-    if (cached && cached.sha256 === report.sha256) {
-      return cached.archetypes;
-    }
-    const archetypes = deriveArchetypesFromIdml(report);
-    this.derivedArchetypeCache.set(report.fileId, { sha256: report.sha256, archetypes });
-    return archetypes;
+  private getProjectionState(): ProjectProjectionState {
+    return {
+      projects: this.projects,
+      files: this.files,
+      idmlReports: this.idmlReports,
+      articles: this.articles,
+      issuePlans: this.issuePlans,
+      designProfiles: this.designProfiles,
+      issueCompositions: this.issueCompositions,
+      designDnaStates: this.designDnaStates,
+      derivedArchetypeCache: this.derivedArchetypeCache,
+    };
   }
 
   getProjectArchetypes(projectId: string): LayoutArchetype[] {
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) return [];
-    const derived: LayoutArchetype[] = [];
-    for (const file of this.files.values()) {
-      if (file.projectId !== projectId) continue;
-      const report = this.idmlReports.get(file.fileId);
-      if (report) {
-        derived.push(...this.getDerivedArchetypesForReport(report));
-      }
-    }
-    return [...designProfile.archetypes, ...derived];
+    return getProjectArchetypesProjection(this.getProjectionState(), projectId);
   }
 
   getProjectOverview(projectId: string): {
@@ -349,47 +425,12 @@ export class ProjectRepository {
     issuePlans: VersionedIssuePlan[];
     counts: { idmlReports: number; articles: number; compositions: number };
   } | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-    const files: UploadedFileRecord[] = [];
-    const fileIds = new Set<string>();
-    let idmlReports = 0;
-    for (const file of this.files.values()) {
-      if (file.projectId !== projectId) continue;
-      files.push(file);
-      fileIds.add(file.fileId);
-      if (this.idmlReports.has(file.fileId)) idmlReports++;
-    }
-    let articles = 0;
-    for (const article of this.articles.values()) {
-      if (fileIds.has(article.sourceFileId)) articles++;
-    }
-    const issuePlans = Array.from(this.issuePlans.values()).filter((p) => p.projectId === projectId);
-    let compositions = 0;
-    for (const record of this.issueCompositions.values()) {
-      if (record.projectId === projectId) compositions++;
-    }
-    return {
-      project,
-      files,
-      issuePlans,
-      counts: { idmlReports, articles, compositions },
-    };
+    return getProjectOverviewProjection(this.getProjectionState(), projectId);
   }
 
   /** Read only the metadata needed by scoped query clients from an initialized owner. */
   getProjectMetadataSummary(projectId: string) {
-    if (!this.initialized) return null;
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-    let fileCount = 0;
-    let issuePlanCount = 0;
-    for (const file of this.files.values()) if (file.projectId === projectId) fileCount++;
-    for (const plan of this.issuePlans.values()) if (plan.projectId === projectId) issuePlanCount++;
-    return {
-      projectId: project.projectId, name: project.name, publicationTitle: project.publicationTitle,
-      createdAt: project.createdAt, isSampleData: project.isSampleData, fileCount, issuePlanCount,
-    };
+    return getProjectMetadataSummaryProjection(this.getProjectionState(), this.initialized, projectId);
   }
 
   createProject(input: {
@@ -397,104 +438,62 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): ProjectRecord {
-    const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
-    const now = new Date().toISOString();
-    const record: ProjectRecord = {
-      projectId,
-      name: input.name.trim(),
-      publicationTitle: input.publicationTitle.trim(),
-      issnOrCode: input.issnOrCode?.trim() || undefined,
-      createdAt: now,
-      isSampleData: false,
-    };
-    this.projects.set(projectId, record);
-
-    // Initialize genuinely empty design profile for clean user projects (zero sample-data contamination)
-    const emptyCleanProfile: DesignProfile = {
-      schemaVersion: SCHEMA_VERSION,
-      profileId: `profile-${projectId}`,
-      version: '0.0.0-empty',
-      publicationName: record.publicationTitle,
-      issueLineageCount: 0,
-      pageDimensionsMm: null,
-      globalTokens: {
-        fontFamilies: [],
-        primaryBodySizePt: null,
-        primaryLeadingPt: null,
-        swatches: [],
-        columnGrid: 'Henüz ölçülmedi — gerçek .idml arşivi içe aktarıldığında ve Faz B Tasarım DNA analizi çalıştırıldığında oluşturulur.',
-      },
-      rules: [],
-      archetypes: [],
-      isSampleData: false,
-    };
-    this.designProfiles.set(projectId, emptyCleanProfile);
-
-    const initialPlan: VersionedIssuePlan = {
-      schemaVersion: SCHEMA_VERSION,
-      planId: `plan-${projectId}-01`,
-      projectId,
-      publicationId: `pub-${projectId}`,
-      issueTitle: `${record.publicationTitle} — Yeni Sayı Taslağı`,
-      issueNumber: '1',
-      version: 1,
-      updatedAt: now,
-      status: 'proposed',
-      targetPageBudget: 48,
-      articles: [],
-      createdBy: 'user-authored',
-      nativeLayoutVerified: false,
-      isSampleData: false,
-    };
+    this.assertWritable();
+    const { record, emptyCleanProfile, initialPlan } = buildCleanProjectRecords(input);
+    this.projects.set(record.projectId, record);
+    this.designProfiles.set(record.projectId, emptyCleanProfile);
     this.issuePlans.set(initialPlan.planId, initialPlan);
-
     this.persist();
-
     return record;
   }
 
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
-    const project = this.projects.get(projectId);
-    if (!project) return null;
-
-    const files = Array.from(this.files.values()).filter((f) => f.projectId === projectId);
-    const idmlReports: Record<string, IdmlInspectionReport> = {};
-    for (const f of files) {
-      const rep = this.idmlReports.get(f.fileId);
-      if (rep) idmlReports[f.fileId] = rep;
-    }
-
-    const fileIds = new Set(files.map((f) => f.fileId));
-    const articles = Array.from(this.articles.values()).filter((a) =>
-      fileIds.has(a.sourceFileId)
+    if (!this.projects.has(projectId)) return null;
+    return getProjectWorkspaceSnapshotProjection(
+      this.getProjectionState(),
+      projectId,
+      this.listIssueCompositions(projectId),
     );
-    const issuePlans = Array.from(this.issuePlans.values()).filter(
-      (p) => p.projectId === projectId
-    );
-    const issueCompositions = this.listIssueCompositions(projectId);
-    const designProfile = this.designProfiles.get(projectId);
-    if (!designProfile) {
-      throw new Error(`TASARIM_PROFILI_BULUNAMADI: "${projectId}" projesi için profil kaydı mevcut değil.`);
-    }
+  }
 
-    const derivedArchetypes = Object.values(idmlReports).flatMap((report) =>
-      this.getDerivedArchetypesForReport(report)
-    );
-    const workspaceDesignProfile: DesignProfile = {
-      ...designProfile,
-      archetypes: [...designProfile.archetypes, ...derivedArchetypes],
-    };
-
+  /**
+   * Returns a path-free aggregate view of physical regular `.blob` byte accounting and logical
+   * active file count for this repository instance.
+   */
+  getSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    const reliable = this.initialized && this.accountingReliable && !this.persistenceUncertain;
+    const unreliableReason: SourceStorageAccountingUnreliableReason | null = !this.initialized
+      ? 'REPOSITORY_NOT_INITIALIZED'
+      : this.persistenceUncertain
+        ? 'PERSISTENCE_STATE_UNCERTAIN'
+        : this.accountingUnreliableReason;
     return {
-      project,
-      files,
-      idmlReports,
-      articles,
-      issuePlans,
-      issueCompositions,
-      designProfile: workspaceDesignProfile,
-      archetypes: workspaceDesignProfile.archetypes,
+      activeBytes: this.activeBlobBytes,
+      retainedLegacyBytes: this.retainedLegacyBlobBytes,
+      unreferencedBytes: this.unreferencedBlobBytes,
+      totalAccountedBytes,
+      activeFileCount: this.fileBuffers.size,
+      retainedLegacyBlobCount: this.retainedLegacyBlobCount,
+      unreferencedBlobCount: this.unreferencedBlobCount,
+      maxStoredFiles: this.maxStoredFiles,
+      maxStoredBytes: this.maxStoredBytes,
+      reliable,
+      unreliableReason,
+      writerConcurrencyModel: 'single-process-single-repository-instance',
     };
+  }
+
+  /**
+   * Non-destructively reconciles `source-bytes/` regular `.blob` file lengths against the
+   * repository's manifest and active in-memory buffers without modifying historical files.
+   */
+  reconcileSourceStorageAccounting(): SourceStorageAccountingSnapshot {
+    if (!this.initialized) {
+      return this.getSourceStorageAccounting();
+    }
+    this.reconcileSourceStorageDirectory();
+    return this.getSourceStorageAccounting();
   }
 
   async ingestBuffer(
@@ -506,215 +505,241 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
-    if (!this.initialized && !this.initializing) await this.ensureInitialized();
+    const ingest = async () => {
+      this.assertWritable();
+      if (!this.initialized) await this.ensureInitialized();
+      return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+    };
+    if (this.isReadOnly) return ingest();
+    return withProjectWriterOperation(this, ingest);
+  }
+
+  private async ingestBufferInternal(
+    projectId: string,
+    originalName: string,
+    buffer: Buffer,
+    isSampleData: boolean,
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport?: IdmlInspectionReport;
+    article?: StructuredArticle;
+    designDnaExtraction?: AutoDesignDnaExtractionStatus;
+  }> {
+    this.assertWritable();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
 
-    const sanitizedName = sanitizeFilename(originalName);
-    const lower = sanitizedName.toLowerCase();
-    if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
-      throw new Error(
-        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`
-      );
-    }
-    if (lower.endsWith('.pdf') && buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
-      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-    }
+    const { sanitizedName, lower } = validateIncomingSourceFile(originalName, buffer);
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
     const uploadedAt = new Date().toISOString();
+    const meta: IncomingFileMetadata = {
+      fileId,
+      projectId,
+      originalName,
+      sanitizedName,
+      sizeBytes: buffer.byteLength,
+      sha256,
+      uploadedAt,
+      isSampleData,
+    };
 
-    // Persist the original bytes under a generated immutable name before recording metadata.
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const fd = openSync(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-    try { writeFileSync(fd, buffer); fsyncSync(fd); } finally { closeSync(fd); }
-    const blobsDirectoryFd = openSync(path.dirname(blobPath), fsConstants.O_RDONLY);
-    try { fsyncSync(blobsDirectoryFd); } finally { closeSync(blobsDirectoryFd); }
-    this.fileBuffers.set(fileId, Buffer.from(buffer));
-
-    // Reject native binary .indd / .indt with honest message (Rule 6)
+    // Reject native binary .indd / .indt with honest message (Rule 6) without storing unused binary blobs.
     if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'unsupported',
-        mimeType: 'application/x-indesign',
-        sizeBytes: buffer.byteLength,
-        sha256,
-        uploadedAt,
-        status: 'unsupported',
-        proofKind: 'none',
-        statusMessage:
-          'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
-        isSampleData,
-      };
-      this.files.set(fileId, record);
-      this.persist();
-      return { file: record };
+      return this.ingestUnsupportedBinary(meta);
     }
-
     if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
-      try {
-        const report = await inspectIdmlBuffer(buffer, {
-          fileId,
-          fileName: sanitizedName,
-          isSampleData,
-        });
-        const record: UploadedFileRecord = {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          kind: 'idml',
-          mimeType: 'application/vnd.adobe.indesign-idml-package',
-          sizeBytes: buffer.byteLength,
-          sha256,
-          uploadedAt,
-          status: report.status,
-          proofKind: 'approximate-idml-preview',
-          statusMessage:
-            report.findings.length > 0
-              ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
-              : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
-          isSampleData,
-        };
-        this.files.set(fileId, record);
-        this.idmlReports.set(fileId, report);
-        this.persist();
-        return { file: record, idmlReport: report };
-      } catch (err) {
-        const record: UploadedFileRecord = {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          kind: 'idml',
-          mimeType: 'application/octet-stream',
-          sizeBytes: buffer.byteLength,
-          sha256,
-          uploadedAt,
-          status: 'rejected',
-          proofKind: 'none',
-          statusMessage: (err as Error).message,
-          isSampleData,
-        };
-        this.files.set(fileId, record);
-        this.persist();
-        throw err;
-      }
+      return this.ingestIdmlBuffer(meta, buffer);
     }
-
     if (lower.endsWith('.docx')) {
-      try {
-        const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-        const article = await parseDocxBuffer(buffer, {
-          articleId,
-          sourceFileId: fileId,
-          fileName: sanitizedName,
-          isSampleData,
-        });
-        const record: UploadedFileRecord = {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          kind: 'docx',
-          mimeType:
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          sizeBytes: buffer.byteLength,
-          sha256,
-          uploadedAt,
-          status:
-            article.lossAccounting.unsupportedBlocks > 0
-              ? 'partially-parsed'
-              : 'parsed',
-          proofKind: 'none',
-          statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
-          isSampleData,
-        };
-        this.files.set(fileId, record);
-        this.articles.set(articleId, article);
-        this.persist();
-        return { file: record, article };
-      } catch (err) {
-        const record: UploadedFileRecord = {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          kind: 'docx',
-          mimeType: 'application/octet-stream',
-          sizeBytes: buffer.byteLength,
-          sha256,
-          uploadedAt,
-          status: 'rejected',
-          proofKind: 'none',
-          statusMessage: (err as Error).message,
-          isSampleData,
-        };
-        this.files.set(fileId, record);
-        this.persist();
-        throw err;
-      }
+      return this.ingestDocxBuffer(meta, buffer);
     }
-
     if (lower.endsWith('.pdf')) {
-      // Sniff %PDF- header
-      const header = buffer.slice(0, 5).toString('ascii');
-      if (header !== '%PDF-') {
-        throw new Error(
-          'GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.'
-        );
-      }
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'pdf',
-        mimeType: 'application/pdf',
-        sizeBytes: buffer.byteLength,
-        sha256,
-        uploadedAt,
-        status: 'parsed',
-        proofKind: 'source-proof-pdf',
-        statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-        isSampleData,
-      };
-      this.files.set(fileId, record);
-      this.persist();
-      return { file: record };
+      return this.ingestPdfBuffer(meta, buffer);
     }
-
     if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-      const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'image',
-        mimeType,
-        sizeBytes: buffer.byteLength,
-        sha256,
-        uploadedAt,
-        status: 'parsed',
-        proofKind: 'none',
-        statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-        isSampleData,
-      };
-      this.files.set(fileId, record);
-      this.persist();
-      return { file: record };
+      return this.ingestImageBuffer(meta, buffer, lower);
     }
 
     throw new Error(
       `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`
     );
+  }
+
+  private ingestUnsupportedBinary(meta: IncomingFileMetadata): { file: UploadedFileRecord } {
+    const record: UploadedFileRecord = {
+      ...meta,
+      kind: 'unsupported',
+      mimeType: 'application/x-indesign',
+      status: 'unsupported',
+      proofKind: 'none',
+      statusMessage:
+        'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
+    };
+    this.files.set(meta.fileId, record);
+    this.persist();
+    return { file: record };
+  }
+
+  private async ingestIdmlBuffer(
+    meta: IncomingFileMetadata,
+    buffer: Buffer,
+  ): Promise<{
+    file: UploadedFileRecord;
+    idmlReport: IdmlInspectionReport;
+    designDnaExtraction: AutoDesignDnaExtractionStatus;
+  }> {
+    let report: IdmlInspectionReport;
+    try {
+      report = await inspectIdmlBuffer(buffer, {
+        fileId: meta.fileId,
+        fileName: meta.sanitizedName,
+        isSampleData: meta.isSampleData,
+      });
+    } catch (err) {
+      const record: UploadedFileRecord = {
+        ...meta,
+        kind: 'idml',
+        mimeType: 'application/octet-stream',
+        status: 'rejected',
+        proofKind: 'none',
+        statusMessage: (err as Error).message,
+      };
+      this.files.set(meta.fileId, record);
+      this.persist();
+      throw err;
+    }
+
+    const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
+    const record: UploadedFileRecord = {
+      ...meta,
+      kind: 'idml',
+      mimeType: 'application/vnd.adobe.indesign-idml-package',
+      status: report.status,
+      proofKind: 'approximate-structural-idml',
+      statusMessage:
+        report.findings.length > 0
+          ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
+          : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
+    };
+    this.files.set(meta.fileId, record);
+    this.idmlReports.set(meta.fileId, report);
+    this.persistWithBlobCleanup(blobPath, byteLength);
+    const designDnaExtraction = this.maybeAutoExtractDesignDna(meta.projectId, meta.isSampleData, report);
+    return { file: record, idmlReport: report, designDnaExtraction };
+  }
+
+  private maybeAutoExtractDesignDna(
+    projectId: string,
+    isSampleData: boolean,
+    report: IdmlInspectionReport,
+  ): AutoDesignDnaExtractionStatus {
+    const ownerProject = this.projects.get(projectId);
+    if (
+      isSampleData ||
+      !ownerProject ||
+      ownerProject.isSampleData ||
+      this.designDnaStates.get(projectId)?.activeEraId.startsWith('fwref-') ||
+      !report.spreads.some((spread) => spread.spreadType === 'document-spread')
+    ) {
+      return { status: 'skipped' };
+    }
+    try {
+      const extracted = this.extractDesignDna(projectId);
+      return {
+        status: 'completed',
+        stateVersion: extracted.designDna.stateVersion,
+      };
+    } catch (extractionError) {
+      return {
+        status: 'failed',
+        retryable: !this.persistenceUncertain,
+        error: (extractionError as Error).message,
+      };
+    }
+  }
+
+  private async ingestDocxBuffer(
+    meta: IncomingFileMetadata,
+    buffer: Buffer,
+  ): Promise<{ file: UploadedFileRecord; article: StructuredArticle }> {
+    const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
+    let article: StructuredArticle;
+    try {
+      article = await parseDocxBuffer(buffer, {
+        articleId,
+        sourceFileId: meta.fileId,
+        fileName: meta.sanitizedName,
+        isSampleData: meta.isSampleData,
+      });
+    } catch (err) {
+      const record: UploadedFileRecord = {
+        ...meta,
+        kind: 'docx',
+        mimeType: 'application/octet-stream',
+        status: 'rejected',
+        proofKind: 'none',
+        statusMessage: (err as Error).message,
+      };
+      this.files.set(meta.fileId, record);
+      this.persist();
+      throw err;
+    }
+
+    const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
+    const record: UploadedFileRecord = {
+      ...meta,
+      kind: 'docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+      proofKind: 'none',
+      statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
+    };
+    this.files.set(meta.fileId, record);
+    this.articles.set(articleId, article);
+    this.persistWithBlobCleanup(blobPath, byteLength);
+    return { file: record, article };
+  }
+
+  private ingestPdfBuffer(
+    meta: IncomingFileMetadata,
+    buffer: Buffer,
+  ): { file: UploadedFileRecord } {
+    const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
+    const record: UploadedFileRecord = {
+      ...meta,
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      status: 'parsed',
+      proofKind: 'source-proof-pdf',
+      statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
+    };
+    this.files.set(meta.fileId, record);
+    this.persistWithBlobCleanup(blobPath, byteLength);
+    return { file: record };
+  }
+
+  private ingestImageBuffer(
+    meta: IncomingFileMetadata,
+    buffer: Buffer,
+    lower: string,
+  ): { file: UploadedFileRecord } {
+    const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
+    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const record: UploadedFileRecord = {
+      ...meta,
+      kind: 'image',
+      mimeType,
+      status: 'parsed',
+      proofKind: 'none',
+      statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
+    };
+    this.files.set(meta.fileId, record);
+    this.persistWithBlobCleanup(blobPath, byteLength);
+    return { file: record };
   }
 
   getFile(fileId: string): UploadedFileRecord | undefined {
@@ -745,107 +770,171 @@ export class ProjectRepository {
     return this.issueCompositions.get(compositionId);
   }
 
+  private getPlanStorageReadView(): PlanStorageReadView {
+    return {
+      projects: this.projects,
+      files: this.files,
+      articles: this.articles,
+      issuePlans: this.issuePlans,
+      issueCompositions: this.issueCompositions,
+    };
+  }
+
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
-    return [...this.issueCompositions.values()].filter((record) => record.projectId === projectId);
+    return listProjectIssueCompositions(this.issueCompositions, projectId);
   }
 
   findCompositionByRequestDigest(projectId: string, requestDigest: string): IssueCompositionRecord | undefined {
-    return [...this.issueCompositions.values()].find((record) => record.projectId === projectId && record.requestDigest === requestDigest);
+    return findCompositionRecordByRequestDigest(this.issueCompositions, projectId, requestDigest);
   }
 
   findCompositionByJobId(jobId: string): IssueCompositionRecord | undefined {
-    return [...this.issueCompositions.values()].find((record) => record.jobId === jobId);
+    return findCompositionRecordByJobId(this.issueCompositions, jobId);
   }
 
   saveIssueComposition(record: IssueCompositionRecord): void {
-    const parsed = IssueCompositionRecordSchema.parse(record);
-    const project = this.projects.get(parsed.projectId);
-    if (!project || project.isSampleData) throw new Error('COMPOSITION_PROJECT_NOT_WRITABLE');
-    const v2 = IssueCompositionRecordV2Schema.safeParse(parsed);
-    if (v2.success) {
-      const value = v2.data;
-      const sourceLayout = this.files.get(value.idmlSourceFileId);
-      const plan = this.issuePlans.get(value.planId);
-      if (sourceLayout?.projectId !== value.projectId || sourceLayout.kind !== 'idml' || sourceLayout.sha256 !== value.idmlSourceSha256 ||
-          plan?.projectId !== value.projectId || plan.version !== value.planVersion) throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
-      for (const item of value.articles) {
-        const sourceArticle = this.articles.get(item.articleId);
-        const sourceDocx = this.files.get(item.docxFileId);
-        if (!sourceArticle || sourceArticle.sourceSha256 !== item.docxSha256 || sourceArticle.sourceFileId !== item.docxFileId ||
-            sourceDocx?.projectId !== value.projectId || sourceDocx.kind !== 'docx' || sourceDocx.sha256 !== item.docxSha256) {
-          throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
-        }
-      }
-    } else {
-      const legacy = LegacyIssueCompositionRecordSchema.parse(parsed);
-      const sourceLayout = this.files.get(legacy.sourceIdmlFileId);
-      const sourceArticle = this.articles.get(legacy.articleId);
-      const sourceDocx = this.files.get(legacy.sourceDocxFileId);
-      if (sourceLayout?.projectId !== legacy.projectId || sourceLayout.sha256 !== legacy.sourceIdmlSha256 ||
-          sourceArticle?.sourceSha256 !== legacy.sourceDocxSha256 || sourceArticle.sourceFileId !== legacy.sourceDocxFileId ||
-          sourceDocx?.projectId !== legacy.projectId || sourceDocx.sha256 !== legacy.sourceDocxSha256) throw new Error('COMPOSITION_SOURCE_IDENTITY_MISMATCH');
-    }
-    const existing = this.issueCompositions.get(parsed.compositionId);
-    const byJob = [...this.issueCompositions.values()].find((entry) => entry.jobId === parsed.jobId);
-    const byDigest = [...this.issueCompositions.values()].find((entry) => entry.projectId === parsed.projectId && entry.requestDigest === parsed.requestDigest);
-    if ((existing && (existing.requestDigest !== parsed.requestDigest || existing.jobId !== parsed.jobId)) ||
-        (byJob && byJob.compositionId !== parsed.compositionId) ||
-        (byDigest && (byDigest.jobId !== parsed.jobId || byDigest.compositionId !== parsed.compositionId))) {
-      throw new Error('COMPOSITION_IDEMPOTENCY_RECORD_CONFLICT');
-    }
-    const existingV2 = existing ? IssueCompositionRecordV2Schema.safeParse(existing) : undefined;
-    if (existing && existingV2?.success && v2.success) {
-      if (!sameCompositionIdentity(existingV2.data, v2.data) || !canAdvanceComposition(existingV2.data.lifecycleStatus, v2.data.lifecycleStatus)) {
-        throw new Error('COMPOSITION_LIFECYCLE_TRANSITION_INVALID');
-      }
-      if ((existingV2.data.producerBinding && JSON.stringify(existingV2.data.producerBinding) !== JSON.stringify(v2.data.producerBinding)) ||
-          (existingV2.data.refusalCode && existingV2.data.refusalCode !== v2.data.refusalCode)) {
-        throw new Error('COMPOSITION_PRODUCER_OR_REFUSAL_BINDING_IMMUTABLE');
-      }
-      if ((existingV2.data.derivativeArtifactId && existingV2.data.derivativeArtifactId !== v2.data.derivativeArtifactId) ||
-          (existingV2.data.qcArtifactId && existingV2.data.qcArtifactId !== v2.data.qcArtifactId) ||
-          (existingV2.data.derivativeSha256 && existingV2.data.derivativeSha256 !== v2.data.derivativeSha256)) {
-        throw new Error('COMPOSITION_ARTIFACT_IDENTITY_CHANGED');
-      }
-    } else if (existing && !v2.success) {
-      if (JSON.stringify(existing) !== JSON.stringify(parsed)) throw new Error('LEGACY_COMPOSITION_RECORD_IMMUTABLE');
-      return;
-    }
-    this.issueCompositions.set(parsed.compositionId, parsed);
+    this.assertWritable();
+    const outcome = validateIssueCompositionWrite(this.getPlanStorageReadView(), record);
+    if (outcome.action === 'noop') return;
+    this.issueCompositions.set(outcome.record.compositionId, outcome.record);
     this.persist();
   }
 
-  saveIssuePlan(plan: VersionedIssuePlan): void {
-    // Validate the persisted contract before mutating repository state. In particular,
-    // section identity and membership must survive both the in-memory and manifest paths.
-    const parsed = VersionedIssuePlanSchema.parse(plan);
-    const existing = this.issuePlans.get(parsed.planId);
-    if (existing && existing.projectId !== parsed.projectId) throw new Error('SAYI_PLANI_PROJE_KIMLIGI_DEGISIMI_REDDEDILDI');
-    if (existing && parsed.version !== existing.version + 1) throw new Error('SAYI_PLANI_SURUM_ARTISI_GECERSIZ');
-    if (!existing && parsed.version !== 1) throw new Error('SAYI_PLANI_ILK_SURUMU_GECERSIZ');
-    const sectionIds = new Set((parsed.sectionConstraints ?? []).map((section) => section.sectionId));
-    for (const item of parsed.articles) {
-      if (item.sectionId !== undefined && !sectionIds.has(item.sectionId)) {
-        throw new Error(`SAYI_PLANI_BOLUM_KIMLIGI_BULUNAMADI:${item.sectionId}`);
-      }
+  listIssuePlanTransitions(planId: string): IssuePlanTransitionAuditRecord[] {
+    return listPlanTransitionRecords(this.issuePlanTransitions, planId);
+  }
+
+  saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): void {
+    this.assertWritable();
+    const validated = validateIssuePlanWrite(this.getPlanStorageReadView(), plan, transitionRecord);
+    this.issuePlans.set(validated.plan.planId, validated.plan);
+    if (validated.transition) {
+      this.issuePlanTransitions.push(validated.transition);
     }
-    this.issuePlans.set(parsed.planId, parsed);
     this.persist();
   }
 
   getValidationContextForProject(projectId: string) {
-    const snap = this.getWorkspaceSnapshot(projectId);
-    if (!snap) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}"`);
-    }
+    return getProjectValidationContextProjection(this.getWorkspaceSnapshot(projectId), projectId);
+  }
+
+  private getDesignStateReadView(): DesignStateReadView {
     return {
-      knownArticleIds: new Set(snap.articles.map((a) => a.articleId)),
-      knownArchetypeIds: new Set(snap.archetypes.map((a) => a.archetypeId)),
-      inspectedIdmlByFileId: new Map(Object.entries(snap.idmlReports)),
+      projects: this.projects,
+      files: this.files,
+      fileBuffers: this.fileBuffers,
+      idmlReports: this.idmlReports,
+      articles: this.articles,
+      designProfiles: this.designProfiles,
+      designDnaStates: this.designDnaStates,
+    };
+  }
+
+  getDesignDnaSummary(projectId: string, eraId?: string): ProjectDesignDnaSummary | null {
+    return getProjectDesignDnaSummaryView(this.getDesignStateReadView(), projectId, eraId);
+  }
+
+  /** Returns an era projection from one captured Design DNA state. */
+  getDesignDnaProjection(projectId: string, eraId?: string): {
+    eraFound: boolean;
+    designDna: ProjectDesignDnaSummary | null;
+    designProfile: DesignProfile | null;
+  } | null {
+    return getProjectDesignDnaProjectionView(this.getDesignStateReadView(), projectId, eraId);
+  }
+
+  /** Strictly read-only: projects an era-scoped DesignProfile without mutating state.activeEraId or persisted profile. */
+  getDesignProfileForEra(projectId: string, eraId?: string): DesignProfile | null {
+    return getProjectDesignProfileForEraView(this.getDesignStateReadView(), projectId, eraId);
+  }
+
+  /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
+  buildProjectDesignDnaBundle(projectId: string, eraId?: string): DesignDnaConstraintBundle | null {
+    return buildProjectDesignDnaBundleView(this.getDesignStateReadView(), projectId, eraId);
+  }
+
+  extractDesignDna(
+    projectId: string,
+    options?: DesignDnaExtractionOptions,
+  ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateReadView(), projectId, options);
+    this.designDnaStates.set(projectId, state);
+    this.designProfiles.set(projectId, designProfile);
+    this.persist();
+
+    return {
+      designProfile,
+      designDna: buildProjectDesignDnaSummary(state),
+    };
+  }
+
+  reviewDesignDnaRule(
+    projectId: string,
+    ruleId: string,
+    input: DesignDnaReviewInput,
+  ) {
+    const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(
+      this.getDesignStateReadView(),
+      projectId,
+      ruleId,
+      input,
+    );
+    this.designDnaStates.set(projectId, nextState);
+    this.designProfiles.set(projectId, nextProfile);
+    this.persist();
+
+    return {
+      rule: updatedRule,
+      ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
+    };
+  }
+
+  reviewDesignDnaArchetype(
+    projectId: string,
+    archetypeId: string,
+    input: DesignDnaReviewInput,
+  ) {
+    const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
+      this.getDesignStateReadView(),
+      projectId,
+      archetypeId,
+      input,
+    );
+    this.designDnaStates.set(projectId, nextState);
+    this.designProfiles.set(projectId, nextProfile);
+    this.persist();
+
+    return {
+      archetype: updatedArchetype,
+      ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
+    };
+  }
+
+  recordDesignDnaOverride(
+    projectId: string,
+    input: DesignDnaOverrideInput,
+  ): {
+    trace: EditorialOverrideTrace;
+    chainVerification: { valid: true; count: number } | { valid: false; error: string };
+    designDna: ProjectDesignDnaSummary;
+  } {
+    const { nextState, trace, chainVerification } = prepareDesignDnaOverride(
+      this.getDesignStateReadView(),
+      projectId,
+      input,
+    );
+    this.designDnaStates.set(projectId, nextState);
+    this.persist();
+
+    return {
+      trace,
+      chainVerification,
+      designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
     };
   }
 
   private persist(): void {
+    this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
@@ -860,7 +949,16 @@ export class ProjectRepository {
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
+      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
+      designDnaStates: [...this.designDnaStates.entries()],
     };
+    const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
+    if (serializedManifest.byteLength > this.maxManifestBytes) {
+      this.restoreCommittedWorkspace();
+      throw new Error(
+        `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
+      );
+    }
     const target = path.join(this.dataRoot, 'workspace-v1.json');
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
     let renamed = false;
@@ -868,7 +966,7 @@ export class ProjectRepository {
       this.fault?.('manifest-write');
       const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
       try {
-        writeFileSync(fd, JSON.stringify(workspace));
+        writeFileSync(fd, serializedManifest);
         fsyncSync(fd);
       } finally { closeSync(fd); }
       this.fault?.('manifest-rename');
@@ -888,9 +986,136 @@ export class ProjectRepository {
     }
   }
 
+  private reconcileSourceStorageDirectory(): void {
+    const blobsDir = path.join(this.dataRoot, 'source-bytes');
+    const result = reconcileSourceStorageDirectoryState(blobsDir, this.files, this.fileBuffers);
+    if (!result) {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'SOURCE_STORAGE_DIRECTORY_UNREADABLE';
+      return;
+    }
+    this.activeBlobBytes = result.activeBlobBytes;
+    this.retainedLegacyBlobBytes = result.retainedLegacyBlobBytes;
+    this.retainedLegacyBlobCount = result.retainedLegacyBlobCount;
+    this.unreferencedBlobBytes = result.unreferencedBlobBytes;
+    this.unreferencedBlobCount = result.unreferencedBlobCount;
+    this.accountingReliable = result.accountingReliable;
+    this.accountingUnreliableReason = result.accountingUnreliableReason;
+  }
+
+  private assertWorkspaceQuota(incomingBytes: number): void {
+    if (this.persistenceUncertain) {
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    if (!this.accountingReliable) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (${this.accountingUnreliableReason ?? 'UNKNOWN'}); yeni depolama artıran yazmalar durduruldu.`
+      );
+    }
+    if (this.fileBuffers.size + 1 > this.maxStoredFiles) {
+      throw new Error(
+        `CALISMA_ALANI_DOSYA_LIMITI_ASILDI: Çalışma alanında en fazla ${this.maxStoredFiles} kaynak dosya saklanabilir.`
+      );
+    }
+    const totalAccountedBytes = this.activeBlobBytes + this.retainedLegacyBlobBytes + this.unreferencedBlobBytes;
+    if (
+      !Number.isSafeInteger(totalAccountedBytes) ||
+      !Number.isSafeInteger(incomingBytes) ||
+      incomingBytes < 0 ||
+      totalAccountedBytes > Number.MAX_SAFE_INTEGER - incomingBytes
+    ) {
+      this.accountingReliable = false;
+      this.accountingUnreliableReason = 'STORAGE_ACCOUNTING_OVERFLOW';
+      throw new Error(
+        'CALISMA_ALANI_DEPOLAMA_MUHASEBESI_GUVENILIR_DEGIL: Kaynak depolama muhasebesi doğrulanamadı (STORAGE_ACCOUNTING_OVERFLOW); yeni depolama artıran yazmalar durduruldu.'
+      );
+    }
+    if (totalAccountedBytes + incomingBytes > this.maxStoredBytes) {
+      throw new Error(
+        `CALISMA_ALANI_DEPOLAMA_LIMITI_ASILDI: Çalışma alanı depolama kotası (${this.maxStoredBytes} bayt) aşıldı.`
+      );
+    }
+  }
+
+  private persistAcceptedBlob(fileId: string, buffer: Buffer): { blobPath: string; byteLength: number } {
+    this.assertWritable();
+    this.assertWorkspaceQuota(buffer.byteLength);
+    const immutableBytes = Buffer.from(buffer);
+    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
+    let fd: number | null = null;
+    let fileCreated = false;
+    try {
+      fd = openSync(blobPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      fileCreated = true;
+      writeFileSync(fd, immutableBytes);
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+      const blobsDirectoryFd = openSync(path.dirname(blobPath), fsConstants.O_RDONLY);
+      try { fsyncSync(blobsDirectoryFd); } finally { closeSync(blobsDirectoryFd); }
+    } catch (error) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore close error */ }
+      }
+      if (fileCreated) {
+        this.cleanupOrRetainUnreferencedBlob(blobPath, immutableBytes.byteLength);
+      }
+      throw error;
+    }
+    this.fileBuffers.set(fileId, immutableBytes);
+    this.activeBlobBytes += immutableBytes.byteLength;
+    return { blobPath, byteLength: immutableBytes.byteLength };
+  }
+
+  private cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): void {
+    this.assertWritable();
+    try {
+      this.fault?.('blob-cleanup');
+      unlinkSync(blobPath);
+      return;
+    } catch (cleanupError) {
+      if ((cleanupError as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+    }
+    let retainedBytes = fallbackBytes;
+    try {
+      const st = lstatSync(blobPath);
+      if (st.isFile() && !st.isSymbolicLink() && Number.isSafeInteger(st.size) && st.size >= 0) {
+        retainedBytes = Math.max(st.size, fallbackBytes);
+      }
+    } catch {
+      // Retain conservative fallbackBytes when stat cannot confirm length.
+    }
+    this.unreferencedBlobBytes += retainedBytes;
+    this.unreferencedBlobCount += 1;
+  }
+
+  private persistWithBlobCleanup(blobPath: string, blobSizeBytes: number): void {
+    try {
+      this.persist();
+    } catch (error) {
+      if (this.persistenceUncertain) {
+        // Post-rename durability is uncertain: preserve the .blob on disk and retain its
+        // physical bytes in accounting since activeBlobBytes was rolled back.
+        this.unreferencedBlobBytes += blobSizeBytes;
+        this.unreferencedBlobCount += 1;
+      } else {
+        this.cleanupOrRetainUnreferencedBlob(blobPath, blobSizeBytes);
+      }
+      throw error;
+    }
+  }
+
   private rememberCommittedWorkspace(workspace: PersistedWorkspace): void {
     this.committedWorkspace = structuredClone(workspace);
-    this.committedFileBuffers = new Map([...this.fileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
+    const nextCommittedBuffers = new Map<string, Buffer>();
+    for (const [id, bytes] of this.fileBuffers.entries()) {
+      const existingCommitted = this.committedFileBuffers.get(id);
+      nextCommittedBuffers.set(id, existingCommitted ?? Buffer.from(bytes));
+    }
+    this.committedFileBuffers = nextCommittedBuffers;
+    this.committedActiveBlobBytes = this.activeBlobBytes;
   }
 
   private restoreCommittedWorkspace(): void {
@@ -898,12 +1123,17 @@ export class ProjectRepository {
     const state = this.committedWorkspace;
     this.projects = new Map(state.projects.map((value) => [value.projectId, value]));
     this.files = new Map(state.files.map((value) => [value.fileId, value]));
-    this.fileBuffers = new Map([...this.committedFileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]));
+    this.fileBuffers = new Map(
+      [...this.committedFileBuffers.entries()].map(([id, bytes]) => [id, Buffer.from(bytes)]),
+    );
+    this.activeBlobBytes = this.committedActiveBlobBytes;
     this.idmlReports = new Map(state.idmlReports);
     this.articles = new Map(state.articles);
     this.issuePlans = new Map(state.issuePlans);
     this.designProfiles = new Map(state.designProfiles);
     this.issueCompositions = new Map(state.issueCompositions ?? []);
+    this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
+    this.designDnaStates = new Map(state.designDnaStates ?? []);
     this.derivedArchetypeCache.clear();
   }
 }
@@ -915,24 +1145,3 @@ const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
     : path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1');
 
 export const projectRepository = new ProjectRepository(defaultProjectRoot);
-
-type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
-function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
-  return a.compositionId === b.compositionId && a.jobId === b.jobId && a.projectId === b.projectId &&
-    a.planId === b.planId && a.planVersion === b.planVersion && a.idmlSourceFileId === b.idmlSourceFileId &&
-    a.idmlSourceSha256 === b.idmlSourceSha256 && JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
-    a.requestDigest === b.requestDigest;
-}
-
-function canAdvanceComposition(from: CompositionV2['lifecycleStatus'], to: CompositionV2['lifecycleStatus']): boolean {
-  if (from === to) return true;
-  const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
-    queued: ['running', 'reconciliation-required', 'failed'],
-    running: ['artifacts-published', 'reconciliation-required', 'failed'],
-    'artifacts-published': ['completed', 'reconciliation-required'],
-    'reconciliation-required': ['artifacts-published', 'completed', 'failed'],
-    completed: [],
-    failed: [],
-  };
-  return transitions[from].includes(to);
-}

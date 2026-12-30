@@ -1,5 +1,6 @@
 import {
   SCHEMA_VERSION,
+  normalizeStyleName,
   type ArticleClassificationEvidence,
   type ArticleClassificationField,
   type ArticleClassificationReport,
@@ -15,16 +16,16 @@ import {
 import type { ContentLedgerBlock, DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 
 const ROLE_STYLE_PATTERNS: Array<{ role: ArticleRole; pattern: RegExp }> = [
-  { role: 'headline', pattern: /^(?:title|headline|baslik|başlık)$/u },
-  { role: 'subtitle', pattern: /^(?:subtitle|altbaslik|altbaşlık|deck|dek|spot)$/u },
-  { role: 'byline', pattern: /(?:byline|author|yazar|hazirlayan|hazırlayan)/u },
-  { role: 'pullQuote', pattern: /(?:pullquote|pull.?quote|alinti|alıntı)/u },
-  { role: 'caption', pattern: /(?:caption|cutline|resimalti|resim.?alt|figure|fotograf.?alti|fotoğraf.?altı)/u },
-  { role: 'lead', pattern: /(?:^|[^a-z])(?:lead|opening|kicker|ustbaslik|üstbaşlık|giris|giriş|spot)(?:$|[^a-z])/u },
-  { role: 'heading', pattern: /^(?:heading\s*[1-6]|h[1-6]|ara.?baslik|ara.?başlık)$/u },
-  { role: 'body', pattern: /(?:body|gövde|metin|text)/u },
+  { role: 'headline', pattern: /^(?:title|headline|ana ?baslik|baslik)$/u },
+  { role: 'subtitle', pattern: /^(?:subtitle|alt ?baslik|deck|dek|spot)$/u },
+  { role: 'byline', pattern: /(?:byline|author|yazar|imza|hazirlayan)/u },
+  { role: 'pullQuote', pattern: /(?:pullquote|pull ?quote|alinti)/u },
+  { role: 'caption', pattern: /(?:caption|cutline|resim ?alti|resim ?alt|alt ?yazi|figure|fotograf ?alti)/u },
+  { role: 'lead', pattern: /(?:^|[^a-z])(?:lead|opening|kicker|ust ?baslik|giris|spot)(?:$|[^a-z])/u },
+  { role: 'heading', pattern: /^(?:heading\s*[1-6]|h[1-6]|ara ?baslik)$/u },
+  { role: 'body', pattern: /(?:body|govde|metin|text)/u },
   { role: 'table', pattern: /(?:table|tablo)/u },
-  { role: 'reference', pattern: /(?:kaynak(?:ca|ça|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|citation|reference(?:s)?)/u },
+  { role: 'reference', pattern: /(?:kaynak(?:ca|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|citation|reference(?:s)?)/u },
 ];
 
 const STANDARD_BODY_STYLES = new Set([
@@ -36,22 +37,94 @@ const STANDARD_BODY_STYLES = new Set([
   'default paragraph font',
   'text',
   'govde',
-  'gövde',
   'govde metni',
-  'gövde metni',
   'metin',
   'paragraf',
   'duz metin',
-  'düz metin',
 ]);
 
 const NON_SPEAKER_PREFIX = /^(?:not|kaynak|uyari|uyarı|bolum|bölüm|tablo|sekil|şekil|resim|dipnot|ornek|örnek|madde|ek|soru|cevap|önemli|onemli|sonuc|sonuç|özet|ozet|giris|giriş|amaç|amac|kapsam|yöntem|yontem|tartışma|tartisma|açıklama|aciklama|dikkat|bilgi|hatırlatma|hatirlatma|tanım|tanim)\s*[\d.:-]/iu;
 
 const REFERENCE_HEADING_REGEX = /^(?:kaynak(?:ça|ca|lar)?|referans(?:lar)?|bibliyo(?:grafya)?|references?|bibliography|notlar ve kaynaklar)\s*:?$/iu;
-const REFERENCE_ENTRY_REGEX = /^(?:\[\d+\]|\(\d+\)|\d+\.|\*|\u2022)\s+\S/u;
+
+const EXPLICIT_SECTION_MARKER_RULES: ReadonlyArray<{
+  pattern: RegExp;
+  role: EditorialSectionRole;
+  basis: string;
+  rationale: string;
+}> = [
+  {
+    pattern: /^(?:sunuş|editörden|başyazı|sunus)$/u,
+    role: 'editorial',
+    basis: 'first segment carries explicit editorial section marker',
+    rationale: 'Initial segment identifies editorial/sunuş section.',
+  },
+  {
+    pattern: /^(?:dosya|özel dosya|odak)$/u,
+    role: 'focus',
+    basis: 'first segment carries explicit focus/dossier section marker',
+    rationale: 'Initial segment identifies dossier/focus section.',
+  },
+  {
+    pattern: /^(?:söyleşi|röportaj|mülakat)$/u,
+    role: 'interview',
+    basis: 'first segment carries explicit interview section marker',
+    rationale: 'Initial segment identifies interview section.',
+  },
+  {
+    pattern: /^(?:şiir|siir)$/u,
+    role: 'poetry',
+    basis: 'first segment carries explicit poetry section marker',
+    rationale: 'Initial segment identifies poetry section.',
+  },
+  {
+    pattern: /^(?:kitaplık|kitaplik|kitap eleştirisi|eleştiri|kitap incelemesi)$/u,
+    role: 'critique',
+    basis: 'first segment carries explicit critique/review section marker',
+    rationale: 'Initial segment identifies review/critique section.',
+  },
+  {
+    pattern: /^(?:haber|haberler|aktüel|aktuel)$/u,
+    role: 'news',
+    basis: 'first segment carries explicit news section marker',
+    rationale: 'Initial segment identifies news section.',
+  },
+  {
+    pattern: /^(?:kültür sanat|kultur sanat|sanat)$/u,
+    role: 'arts',
+    basis: 'first segment carries explicit arts section marker',
+    rationale: 'Initial segment identifies arts section.',
+  },
+  {
+    pattern: /^(?:künye|kunye)$/u,
+    role: 'colophon',
+    basis: 'first segment carries explicit colophon section marker',
+    rationale: 'Initial segment identifies colophon section.',
+  },
+  {
+    pattern: /^(?:içindekiler|icindekiler)$/u,
+    role: 'contents',
+    basis: 'first segment carries explicit contents section marker',
+    rationale: 'Initial segment identifies contents section.',
+  },
+  {
+    pattern: /^(?:deneme)$/u,
+    role: 'essay',
+    basis: 'first segment carries explicit essay section marker',
+    rationale: 'Initial segment identifies essay section.',
+  },
+];
+
+const EDITORIAL_TYPE_TO_SECTION_ROLE: Readonly<Record<string, EditorialSectionRole>> = {
+  interview: 'interview',
+  poetry: 'poetry',
+  review: 'critique',
+  dossier: 'focus',
+  essay: 'essay',
+};
 
 function normalizedStyle(value: string | null | undefined): string {
-  return (value ?? '').toLocaleLowerCase('tr-TR').trim().replace(/[\s_-]+/gu, ' ');
+  return normalizeStyleName(value);
 }
 
 function explicitStyleRole(styleName: string | null | undefined): ArticleRole | null {
@@ -110,6 +183,83 @@ function field<T>(
   return { value, status, confidence, evidence, rationale };
 }
 
+interface SpecializedArticleTypeMatch {
+  role: EditorialContentRole;
+  matched: StructuredArticle['segments'];
+  rationale: string;
+  confidence: number;
+}
+
+function matchSpecializedArticleType(
+  article: StructuredArticle,
+  body: StructuredArticle['segments'],
+  speakerLines: StructuredArticle['segments'],
+  allText: string,
+  titleAndSubtitleLower: string,
+  hasInterviewMarker: boolean,
+  isDialogueInterview: boolean
+): SpecializedArticleTypeMatch | null {
+  if (isDialogueInterview) {
+    return {
+      role: 'interview',
+      matched: speakerLines,
+      rationale: 'At least two source body blocks contain validated speaker-label dialogue structure.',
+      confidence: 0.9,
+    };
+  }
+  if (hasInterviewMarker) {
+    return {
+      role: 'interview',
+      matched: article.segments.filter((segment) =>
+        /söyleşi|röportaj|mülakat/u.test(segment.text.toLocaleLowerCase('tr-TR'))
+      ),
+      rationale: 'Article title, subtitle or opening segment carries explicit interview marker.',
+      confidence: 0.85,
+    };
+  }
+  if (body.length >= 4 && body.every((segment) => segment.wordCount > 0 && segment.wordCount <= 14)) {
+    return {
+      role: 'poetry',
+      matched: body,
+      rationale: 'All four or more body/lead blocks are short stanzas (at most 14 words), matching poetry structure.',
+      confidence: 0.85,
+    };
+  }
+  if (/kitap incelemesi|kitap eleştirisi|kitap değerlendirmesi|kitap tanıtımı/u.test(titleAndSubtitleLower)) {
+    return {
+      role: 'review',
+      matched: article.segments.filter((segment) =>
+        /kitap incelemesi|kitap eleştirisi|kitap değerlendirmesi|kitap tanıtımı/u.test(
+          segment.text.toLocaleLowerCase('tr-TR')
+        )
+      ),
+      rationale: 'Article title or subtitle explicitly identifies as a book review/critique.',
+      confidence: 0.9,
+    };
+  }
+  if (/ISBN\s*(?:-?\d){10,13}/i.test(allText) && /inceleme|kitap|yazar|baskı|sayfa/u.test(titleAndSubtitleLower)) {
+    return {
+      role: 'review',
+      matched: article.segments.filter(
+        (segment) => /ISBN/i.test(segment.text) || /kitap/u.test(segment.text.toLocaleLowerCase('tr-TR'))
+      ),
+      rationale: 'Document contains standard ISBN metadata and book review markers in opening section.',
+      confidence: 0.85,
+    };
+  }
+  if (/dosya|özel bölüm|özel dosya/u.test(titleAndSubtitleLower)) {
+    return {
+      role: 'dossier',
+      matched: article.segments.filter((segment) =>
+        /dosya|özel bölüm|özel dosya/u.test(segment.text.toLocaleLowerCase('tr-TR'))
+      ),
+      rationale: 'Title or opening section identifies as a special focus dossier.',
+      confidence: 0.85,
+    };
+  }
+  return null;
+}
+
 function inferArticleType(
   article: StructuredArticle,
   headlineExplicit: boolean
@@ -139,64 +289,30 @@ function inferArticleType(
   ].join(' ');
   const titleAndSubtitleLower = titleAndSubtitle.toLocaleLowerCase('tr-TR');
 
-  let role: EditorialContentRole | null = null;
-  let matched: typeof article.segments = [];
-  let rationale = '';
-  let ruleStatus: ArticleClassificationStatus = 'uncertain';
-  let confidence: number | null = 0.65;
-
   const hasInterviewMarker = /söyleşi|röportaj|mülakat/u.test(titleAndSubtitleLower);
   const isDialogueInterview =
     (speakerLines.length >= 2 && distinctSpeakers.size >= 2) ||
     (speakerLines.length >= 2 && hasInterviewMarker);
 
-  if (isDialogueInterview) {
-    role = 'interview';
-    matched = speakerLines;
-    rationale = 'At least two source body blocks contain validated speaker-label dialogue structure.';
-    ruleStatus = 'classified';
-    confidence = 0.9;
-  } else if (hasInterviewMarker) {
-    role = 'interview';
-    matched = article.segments.filter((segment) => /söyleşi|röportaj|mülakat/u.test(segment.text.toLocaleLowerCase('tr-TR')));
-    rationale = 'Article title, subtitle or opening segment carries explicit interview marker.';
-    ruleStatus = 'classified';
-    confidence = 0.85;
-  } else if (body.length >= 4 && body.every((segment) => segment.wordCount > 0 && segment.wordCount <= 14)) {
-    role = 'poetry';
-    matched = body;
-    rationale = 'All four or more body/lead blocks are short stanzas (at most 14 words), matching poetry structure.';
-    ruleStatus = 'classified';
-    confidence = 0.85;
-  } else if (/kitap incelemesi|kitap eleştirisi|kitap değerlendirmesi|kitap tanıtımı/u.test(titleAndSubtitleLower)) {
-    role = 'review';
-    matched = article.segments.filter((segment) =>
-      /kitap incelemesi|kitap eleştirisi|kitap değerlendirmesi|kitap tanıtımı/u.test(segment.text.toLocaleLowerCase('tr-TR'))
-    );
-    rationale = 'Article title or subtitle explicitly identifies as a book review/critique.';
-    ruleStatus = 'classified';
-    confidence = 0.9;
-  } else if (/ISBN\s*(?:-?\d){10,13}/i.test(allText) && /inceleme|kitap|yazar|baskı|sayfa/u.test(titleAndSubtitleLower)) {
-    role = 'review';
-    matched = article.segments.filter((segment) => /ISBN/i.test(segment.text) || /kitap/u.test(segment.text.toLocaleLowerCase('tr-TR')));
-    rationale = 'Document contains standard ISBN metadata and book review markers in opening section.';
-    ruleStatus = 'classified';
-    confidence = 0.85;
-  } else if (/dosya|özel bölüm|özel dosya/u.test(titleAndSubtitleLower)) {
-    role = 'dossier';
-    matched = article.segments.filter((segment) => /dosya|özel bölüm|özel dosya/u.test(segment.text.toLocaleLowerCase('tr-TR')));
-    rationale = 'Title or opening section identifies as a special focus dossier.';
-    ruleStatus = 'classified';
-    confidence = 0.85;
-  }
+  const specialized = matchSpecializedArticleType(
+    article,
+    body,
+    speakerLines,
+    allText,
+    titleAndSubtitleLower,
+    hasInterviewMarker,
+    isDialogueInterview
+  );
 
-  if (role) {
+  if (specialized) {
     return field(
-      role,
-      ruleStatus,
-      confidence,
-      matched.map((segment) => sourceEvidence(segment, undefined, `deterministic type candidate rule: ${rationale}`)),
-      rationale
+      specialized.role,
+      'classified',
+      specialized.confidence,
+      specialized.matched.map((segment) =>
+        sourceEvidence(segment, undefined, `deterministic type candidate rule: ${specialized.rationale}`)
+      ),
+      specialized.rationale
     );
   }
 
@@ -238,52 +354,32 @@ function inferSectionRole(
   const firstSegments = article.segments.slice(0, 3);
   for (const seg of firstSegments) {
     const text = seg.text.toLocaleLowerCase('tr-TR').trim();
-    if (/^(?:sunuş|editörden|başyazı|sunus)$/u.test(text)) {
-      return field('editorial', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit editorial section marker')], 'Initial segment identifies editorial/sunuş section.');
-    }
-    if (/^(?:dosya|özel dosya|odak)$/u.test(text)) {
-      return field('focus', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit focus/dossier section marker')], 'Initial segment identifies dossier/focus section.');
-    }
-    if (/^(?:söyleşi|röportaj|mülakat)$/u.test(text)) {
-      return field('interview', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit interview section marker')], 'Initial segment identifies interview section.');
-    }
-    if (/^(?:şiir|siir)$/u.test(text)) {
-      return field('poetry', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit poetry section marker')], 'Initial segment identifies poetry section.');
-    }
-    if (/^(?:kitaplık|kitaplik|kitap eleştirisi|eleştiri|kitap incelemesi)$/u.test(text)) {
-      return field('critique', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit critique/review section marker')], 'Initial segment identifies review/critique section.');
-    }
-    if (/^(?:haber|haberler|aktüel|aktuel)$/u.test(text)) {
-      return field('news', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit news section marker')], 'Initial segment identifies news section.');
-    }
-    if (/^(?:kültür sanat|kultur sanat|sanat)$/u.test(text)) {
-      return field('arts', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit arts section marker')], 'Initial segment identifies arts section.');
-    }
-    if (/^(?:künye|kunye)$/u.test(text)) {
-      return field('colophon', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit colophon section marker')], 'Initial segment identifies colophon section.');
-    }
-    if (/^(?:içindekiler|icindekiler)$/u.test(text)) {
-      return field('contents', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit contents section marker')], 'Initial segment identifies contents section.');
-    }
-    if (/^(?:deneme)$/u.test(text)) {
-      return field('essay', 'classified', 0.95, [sourceEvidence(seg, undefined, 'first segment carries explicit essay section marker')], 'Initial segment identifies essay section.');
+    const matchedRule = EXPLICIT_SECTION_MARKER_RULES.find((rule) => rule.pattern.test(text));
+    if (matchedRule) {
+      return field(
+        matchedRule.role,
+        'classified',
+        0.95,
+        [sourceEvidence(seg, undefined, matchedRule.basis)],
+        matchedRule.rationale
+      );
     }
   }
 
   // Derive from classified article type
-  if (inferredType.status === 'classified' && inferredType.value) {
-    const typeValue = inferredType.value;
-    const mapping: Record<string, EditorialSectionRole> = {
-      interview: 'interview',
-      poetry: 'poetry',
-      review: 'critique',
-      dossier: 'focus',
-      essay: 'essay',
-    };
-    if (typeValue in mapping) {
-      const mappedRole = mapping[typeValue];
-      return field(mappedRole, 'classified', 0.85, inferredType.evidence, `Section role aligned with classified editorial type '${typeValue}'.`);
-    }
+  if (
+    inferredType.status === 'classified' &&
+    inferredType.value &&
+    Object.prototype.hasOwnProperty.call(EDITORIAL_TYPE_TO_SECTION_ROLE, inferredType.value)
+  ) {
+    const mappedRole = EDITORIAL_TYPE_TO_SECTION_ROLE[inferredType.value];
+    return field(
+      mappedRole,
+      'classified',
+      0.85,
+      inferredType.evidence,
+      `Section role aligned with classified editorial type '${inferredType.value}'.`
+    );
   }
 
   // Fallback candidate
@@ -460,6 +556,62 @@ export function extractManuscriptMetrics(
   return classifyArticleStructure(input as StructuredArticle).manuscriptMetrics;
 }
 
+function resolveSegmentSemanticRole(
+  segment: StructuredArticle['segments'][number],
+  isReferenceHeading: boolean,
+  inReferenceSection: boolean,
+  explicit: ArticleRole | null
+): ArticleRole | null {
+  if (segment.footnoteId !== null && segment.footnoteId !== undefined) return 'footnote';
+  if (segment.endnoteId !== null && segment.endnoteId !== undefined) return 'endnote';
+  if (segment.tableMetadata !== null && segment.tableMetadata !== undefined) return 'table';
+  if (segment.role === 'unsupported') return 'unsupported';
+  if (isReferenceHeading) return explicit ?? 'heading';
+  if (inReferenceSection) return 'reference';
+  if (explicit) return explicit;
+  if (isStandardBodyStyle(segment.styleName)) return 'body';
+  return null;
+}
+
+function evaluateRefusalReasons(
+  article: StructuredArticle,
+  imageRecords: readonly ArticleImageClassification[],
+  headlineField: ArticleClassificationField<string>,
+  articleTypeField: ArticleClassificationField<string>,
+  bodyField: ArticleClassificationField<string[]>
+): string[] {
+  const refusalReasons: string[] = [];
+  if (article.segments.some((s) => s.preservationStatus === 'unsupported' || s.role === 'unsupported')) {
+    refusalReasons.push('Article contains unsupported content segments.');
+  }
+  if ((article.lossAccounting?.unsupportedBlocks ?? 0) > 0) {
+    refusalReasons.push('Loss accounting reports unsupported blocks detected in source manuscript.');
+  }
+  if (
+    (article.lossAccounting?.trackedInsertionsCount ?? 0) > 0 ||
+    (article.lossAccounting?.trackedDeletionsCount ?? 0) > 0
+  ) {
+    refusalReasons.push('Manuscript contains uncommitted tracked changes or revision marks.');
+  }
+  if (imageRecords.some((img) => img.relationship === 'ambiguous')) {
+    refusalReasons.push('One or more embedded images have ambiguous source block projections.');
+  }
+  if (headlineField.status === 'not-found') {
+    refusalReasons.push('Headline is missing from the source manuscript.');
+  } else if (headlineField.status === 'uncertain') {
+    refusalReasons.push('Headline could not be deterministically classified from explicit styles.');
+  }
+  if (articleTypeField.status === 'not-found' || articleTypeField.status === 'uncertain') {
+    refusalReasons.push('Editorial article type is uncertain and requires editorial review.');
+  }
+  if (bodyField.status === 'not-found') {
+    refusalReasons.push('Body prose is missing from the source manuscript.');
+  } else if (bodyField.status === 'uncertain') {
+    refusalReasons.push('Body prose styling is uncertain.');
+  }
+  return refusalReasons;
+}
+
 /** Build an evidence-backed, additive classification view without mutating source article data. */
 export function classifyArticleStructure(
   article: StructuredArticle,
@@ -477,31 +629,12 @@ export function classifyArticleStructure(
   const roles: ArticleRoleAssignment[] = article.segments.map((segment) => {
     const textTrim = segment.text.trim();
     const isReferenceHeading = REFERENCE_HEADING_REGEX.test(textTrim.toLocaleLowerCase('tr-TR'));
-    if (isReferenceHeading || explicitStyleRole(segment.styleName) === 'reference') {
+    const explicit = explicitStyleRole(segment.styleName);
+    if (isReferenceHeading || explicit === 'reference') {
       inReferenceSection = true;
     }
 
-    const explicit = explicitStyleRole(segment.styleName);
-    let semanticRole: ArticleRole | null = null;
-
-    if (segment.footnoteId !== null && segment.footnoteId !== undefined) {
-      semanticRole = 'footnote';
-    } else if (segment.endnoteId !== null && segment.endnoteId !== undefined) {
-      semanticRole = 'endnote';
-    } else if (segment.tableMetadata !== null && segment.tableMetadata !== undefined) {
-      semanticRole = 'table';
-    } else if (segment.role === 'unsupported') {
-      semanticRole = 'unsupported';
-    } else if (isReferenceHeading) {
-      semanticRole = explicit ?? 'heading';
-    } else if (inReferenceSection) {
-      semanticRole = 'reference';
-    } else if (explicit) {
-      semanticRole = explicit;
-    } else if (isStandardBodyStyle(segment.styleName)) {
-      semanticRole = 'body';
-    }
-
+    const semanticRole = resolveSegmentSemanticRole(segment, isReferenceHeading, inReferenceSection, explicit);
     const roleName = semanticRole ?? (segment.role as ArticleRole);
     const isExplicitlyClassified = Boolean(semanticRole);
     const status: ArticleClassificationStatus =
@@ -624,14 +757,19 @@ export function classifyArticleStructure(
     }
   }
 
+  const segmentOrderById = new Map<string, number>();
+  for (const segment of article.segments) {
+    if (!segmentOrderById.has(segment.sourceBlockId)) {
+      segmentOrderById.set(segment.sourceBlockId, segment.orderIndex);
+    }
+  }
+
   for (const image of imageRecords) {
     const sources = targetSources.get(normalizeWordMediaTarget(image.targetPath));
     if (!sources) continue;
     image.sourceBlockIds = [...sources.sourceBlockIds].sort((left, right) => {
-      const leftOrder =
-        article.segments.find((segment) => segment.sourceBlockId === left)?.orderIndex ?? Number.MAX_SAFE_INTEGER;
-      const rightOrder =
-        article.segments.find((segment) => segment.sourceBlockId === right)?.orderIndex ?? Number.MAX_SAFE_INTEGER;
+      const leftOrder = segmentOrderById.get(left) ?? Number.MAX_SAFE_INTEGER;
+      const rightOrder = segmentOrderById.get(right) ?? Number.MAX_SAFE_INTEGER;
       return leftOrder - rightOrder || left.localeCompare(right);
     });
     const rel =
@@ -745,35 +883,13 @@ export function classifyArticleStructure(
   );
 
   // Review & Refusal Evaluation
-  const refusalReasons: string[] = [];
-  if (article.segments.some((s) => s.preservationStatus === 'unsupported' || s.role === 'unsupported')) {
-    refusalReasons.push('Article contains unsupported content segments.');
-  }
-  if ((article.lossAccounting?.unsupportedBlocks ?? 0) > 0) {
-    refusalReasons.push('Loss accounting reports unsupported blocks detected in source manuscript.');
-  }
-  if (
-    (article.lossAccounting?.trackedInsertionsCount ?? 0) > 0 ||
-    (article.lossAccounting?.trackedDeletionsCount ?? 0) > 0
-  ) {
-    refusalReasons.push('Manuscript contains uncommitted tracked changes or revision marks.');
-  }
-  if (imageRecords.some((img) => img.relationship === 'ambiguous')) {
-    refusalReasons.push('One or more embedded images have ambiguous source block projections.');
-  }
-  if (headlineField.status === 'not-found') {
-    refusalReasons.push('Headline is missing from the source manuscript.');
-  } else if (headlineField.status === 'uncertain') {
-    refusalReasons.push('Headline could not be deterministically classified from explicit styles.');
-  }
-  if (articleTypeField.status === 'not-found' || articleTypeField.status === 'uncertain') {
-    refusalReasons.push('Editorial article type is uncertain and requires editorial review.');
-  }
-  if (bodyField.status === 'not-found') {
-    refusalReasons.push('Body prose is missing from the source manuscript.');
-  } else if (bodyField.status === 'uncertain') {
-    refusalReasons.push('Body prose styling is uncertain.');
-  }
+  const refusalReasons = evaluateRefusalReasons(
+    article,
+    imageRecords,
+    headlineField,
+    articleTypeField,
+    bodyField
+  );
 
   const reviewRequired = refusalReasons.length > 0;
 
