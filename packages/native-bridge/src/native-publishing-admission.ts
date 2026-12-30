@@ -118,6 +118,10 @@ export type PostDispatchBarrierRecorder = (params: {
   readonly recordMetadata?: Parameters<DurableRecoveryStore['recordTransition']>[2];
 }) => Promise<PostDispatchBarrierDiagnostics>;
 
+function formatErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function createPostDispatchBarrierRecorder(context: {
   readonly jobId: string;
   readonly lock: Awaited<ReturnType<typeof acquireDurableHostLock>>;
@@ -150,7 +154,7 @@ export function createPostDispatchBarrierRecorder(context: {
     } catch (escalationErr) {
       return {
         escalated: false,
-        error: escalationErr instanceof Error ? escalationErr.message : String(escalationErr),
+        error: formatErrorMessage(escalationErr),
       };
     }
   };
@@ -162,7 +166,7 @@ export function createPostDispatchBarrierRecorder(context: {
       await recoveryStore.recordTransition(jobId, 'UNKNOWN_RECOVERY_BARRIER', params.recordMetadata);
       recoveryBarrierPersisted = true;
     } catch (storeErr) {
-      recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
+      recoveryBarrierError = formatErrorMessage(storeErr);
     }
 
     let unknownOutcomeNotified = false;
@@ -176,7 +180,7 @@ export function createPostDispatchBarrierRecorder(context: {
         });
         unknownOutcomeNotified = true;
       } catch (hookErr) {
-        unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
+        unknownOutcomeHookError = formatErrorMessage(hookErr);
       }
     }
 
@@ -224,6 +228,26 @@ export function assertValidJobLifecycleHooks(
   }
 }
 
+function isValidDispatchTransitionReceiptFields(
+  r: Record<string, unknown>,
+  expectedJobId: string,
+  expectedHostLockId: string,
+): boolean {
+  if (r.jobId !== expectedJobId || r.previousState !== 'queued' || r.nextState !== 'running') {
+    return false;
+  }
+  if (typeof r.jobVersion !== 'number' || !Number.isSafeInteger(r.jobVersion) || r.jobVersion < 2) {
+    return false;
+  }
+  if (typeof r.transitionDigest !== 'string' || !/^[a-f0-9]{64}$/.test(r.transitionDigest)) {
+    return false;
+  }
+  if (r.hostLockId !== expectedHostLockId) {
+    return false;
+  }
+  return typeof r.committedAt === 'string' && Number.isFinite(Date.parse(r.committedAt));
+}
+
 export function assertValidDispatchTransitionReceipt(
   receipt: unknown,
   expectedJobId: string,
@@ -235,19 +259,7 @@ export function assertValidDispatchTransitionReceipt(
     );
   }
   const r = receipt as Record<string, unknown>;
-  if (
-    r.jobId !== expectedJobId ||
-    r.previousState !== 'queued' ||
-    r.nextState !== 'running' ||
-    typeof r.jobVersion !== 'number' ||
-    !Number.isSafeInteger(r.jobVersion) ||
-    r.jobVersion < 2 ||
-    typeof r.transitionDigest !== 'string' ||
-    !/^[a-f0-9]{64}$/.test(r.transitionDigest) ||
-    r.hostLockId !== expectedHostLockId ||
-    typeof r.committedAt !== 'string' ||
-    !Number.isFinite(Date.parse(r.committedAt))
-  ) {
+  if (!isValidDispatchTransitionReceiptFields(r, expectedJobId, expectedHostLockId)) {
     throw new Error(
       'ERR_DURABLE_JOB_LIFECYCLE_RECEIPT_INVALID: onBeforeDispatch returned an invalid or scope-mismatched transition receipt',
     );
@@ -276,6 +288,14 @@ export interface NativePublishingEngineOptions {
 }
 
 export interface NativePublishingRequest extends PlacementGuardFields {
+  readonly trackingConsent?: import('./controlled-fit.ts').TrackingConsent;
+  readonly issueImages?: import('./issue-images.ts').NativeImages;
+  readonly issueTextChecks?: readonly {
+    readonly storyId: string;
+    readonly position: number;
+    readonly paragraphsSha256: string;
+    readonly sourceSha256: string;
+  }[];
   readonly jobId: string;
   readonly docxPath: string;
   readonly targetStoryId: string;
@@ -389,51 +409,86 @@ export type VerifyNativePublishingApproval = (
   composedIdmlSha256: string | null,
 ) => boolean;
 
-export function verifyNativePublishingApprovalWithKey(
-  approval: NativePublishingApproval | undefined,
+function matchesNativeAuthorityContractConstants(contract: {
+  readonly contractId: string;
+  readonly contractVersion: number;
+  readonly schemaFingerprint: string;
+}): boolean {
+  return (
+    contract.contractId === NATIVE_AUTHORITY_CONTRACT_ID &&
+    contract.contractVersion === NATIVE_AUTHORITY_CONTRACT_VERSION &&
+    contract.schemaFingerprint === NATIVE_AUTHORITY_SCHEMA_FINGERPRINT
+  );
+}
+
+function matchesApprovalCoreScope(
+  approval: NativePublishingApproval,
   request: NativePublishingRequest,
   sourceDocxSha256: string,
   templateInddSha256: string | null,
   outputScope: string,
   approvedPdfExportPreset: string,
   composedIdmlSha256: string | null,
-  key: string | undefined,
 ): boolean {
-  if (!key || !approval) return false;
   const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
   if (
     approval.jobId !== request.jobId ||
     typeof approval.actorId !== 'string' ||
     approval.actorId.trim().length === 0 ||
     approval.operationId !== request.approvedOperationId ||
-    approval.operation !== 'native-publish' ||
+    approval.operation !== 'native-publish'
+  ) {
+    return false;
+  }
+  if (
     approval.sourceDocxSha256 !== sourceDocxSha256 ||
     !/^[a-f0-9]{64}$/i.test(approval.sourceIdmlSha256) ||
     (request.admissionClaim !== undefined && approval.sourceIdmlSha256 !== request.admissionClaim.sourceSha256) ||
     approval.templateInddSha256 !== templateInddSha256 ||
-    (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256 ||
+    (approval.composedIdmlSha256 ?? null) !== composedIdmlSha256
+  ) {
+    return false;
+  }
+  if (
     approval.documentFingerprint !== fingerprint ||
     approval.targetStoryId !== request.targetStoryId ||
     approval.expectedVersion !== request.expectedVersion ||
     approval.planVersion !== request.currentPlanVersion ||
     approval.outputScope !== outputScope ||
     (approval.pdfExportPreset ?? DEFAULT_PDF_EXPORT_PRESET) !== approvedPdfExportPreset
-    || (approval.producerBindingSha256 ?? null) !== (request.admissionClaim?.nativePublishScope?.producerBindingSha256 ?? null)
-    || (approval.producer ?? 'existing-story-v1') !== (request.admissionClaim?.nativePublishScope?.producer ?? 'existing-story-v1')
   ) {
     return false;
   }
-  if (approval.nativeAuthorityContract !== undefined) {
-    if (approval.nativeAuthorityContract.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
-        approval.nativeAuthorityContract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
-        approval.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT ||
-        !request.admissionClaim?.nativePublishScope?.nativeAuthorityContract ||
-        approval.nativeAuthorityContract.contractId !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.contractId ||
-        approval.nativeAuthorityContract.contractVersion !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.contractVersion ||
-        approval.nativeAuthorityContract.schemaFingerprint !== request.admissionClaim.nativePublishScope.nativeAuthorityContract.schemaFingerprint) return false;
+  const claimScope = request.admissionClaim?.nativePublishScope;
+  return (
+    (approval.producerBindingSha256 ?? null) === (claimScope?.producerBindingSha256 ?? null) &&
+    (approval.producer ?? 'existing-story-v1') === (claimScope?.producer ?? 'existing-story-v1')
+  );
+}
+
+function hasMatchingApprovalAuthorityContract(
+  approval: NativePublishingApproval,
+  request: NativePublishingRequest,
+): boolean {
+  const contract = approval.nativeAuthorityContract;
+  if (contract === undefined) return true;
+  const claimContract = request.admissionClaim?.nativePublishScope?.nativeAuthorityContract;
+  if (!claimContract || !matchesNativeAuthorityContractConstants(contract)) {
+    return false;
   }
+  return (
+    contract.contractId === claimContract.contractId &&
+    contract.contractVersion === claimContract.contractVersion &&
+    contract.schemaFingerprint === claimContract.schemaFingerprint
+  );
+}
+
+function hasValidApprovalAuthority(
+  approval: NativePublishingApproval,
+  request: NativePublishingRequest,
+): boolean {
   if (request.admissionClaim) {
-    if (!isValidNativeProducerAuthorityPair({
+    return isValidNativeProducerAuthorityPair({
       approval: {
         contract: approval.nativeAuthorityContract,
         producer: approval.producer,
@@ -444,26 +499,31 @@ export function verifyNativePublishingApprovalWithKey(
         producer: request.admissionClaim.nativePublishScope?.producer,
         producerBindingSha256: request.admissionClaim.nativePublishScope?.producerBindingSha256,
       },
-    })) return false;
-  } else if (!isValidNativeProducerAuthority({
+    });
+  }
+  return isValidNativeProducerAuthority({
     contract: approval.nativeAuthorityContract,
     producer: approval.producer,
     producerBindingSha256: approval.producerBindingSha256,
     allowLegacyV1: true,
-  })) return false;
-  const approvedAtMs = Date.parse(approval.approvedAt);
-  const expiresAtMs = Date.parse(approval.expiresAt);
+  });
+}
+
+function isWithinApprovalValidityWindow(approvedAt: string, expiresAt: string): boolean {
+  const approvedAtMs = Date.parse(approvedAt);
+  const expiresAtMs = Date.parse(expiresAt);
   const nowMs = Date.now();
-  if (
-    !Number.isFinite(approvedAtMs) ||
-    !Number.isFinite(expiresAtMs) ||
-    expiresAtMs <= approvedAtMs ||
-    expiresAtMs - approvedAtMs > MAX_APPROVAL_LIFETIME_MS ||
-    nowMs < approvedAtMs ||
-    nowMs >= expiresAtMs
-  ) {
-    return false;
-  }
+  return (
+    Number.isFinite(approvedAtMs) &&
+    Number.isFinite(expiresAtMs) &&
+    expiresAtMs > approvedAtMs &&
+    expiresAtMs - approvedAtMs <= MAX_APPROVAL_LIFETIME_MS &&
+    nowMs >= approvedAtMs &&
+    nowMs < expiresAtMs
+  );
+}
+
+function hasValidApprovalHmacSignature(approval: NativePublishingApproval, key: string): boolean {
   if (typeof approval.signature !== 'string' || !/^[0-9a-f]{64}$/i.test(approval.signature)) {
     return false;
   }
@@ -476,6 +536,36 @@ export function verifyNativePublishingApprovalWithKey(
   const expected = Buffer.from(createHmac('sha256', key).update(payload).digest('hex'), 'hex');
   const supplied = Buffer.from(approval.signature, 'hex');
   return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+export function verifyNativePublishingApprovalWithKey(
+  approval: NativePublishingApproval | undefined,
+  request: NativePublishingRequest,
+  sourceDocxSha256: string,
+  templateInddSha256: string | null,
+  outputScope: string,
+  approvedPdfExportPreset: string,
+  composedIdmlSha256: string | null,
+  key: string | undefined,
+): boolean {
+  if (!key || !approval) return false;
+  if (
+    !matchesApprovalCoreScope(
+      approval,
+      request,
+      sourceDocxSha256,
+      templateInddSha256,
+      outputScope,
+      approvedPdfExportPreset,
+      composedIdmlSha256,
+    )
+  ) {
+    return false;
+  }
+  if (!hasMatchingApprovalAuthorityContract(approval, request)) return false;
+  if (!hasValidApprovalAuthority(approval, request)) return false;
+  if (!isWithinApprovalValidityWindow(approval.approvedAt, approval.expiresAt)) return false;
+  return hasValidApprovalHmacSignature(approval, key);
 }
 
 export function verifyNativePublishingApproval(
@@ -499,6 +589,83 @@ export function verifyNativePublishingApproval(
   );
 }
 
+function hasRequiredAdmissionClaimFields(binding: AdmissionClaimBinding): boolean {
+  return (
+    binding.state === 'job_admitted' &&
+    Boolean(binding.claimId) &&
+    Boolean(binding.approvalId) &&
+    Boolean(binding.requestDigest) &&
+    Boolean(binding.bindingDigest) &&
+    Boolean(binding.operationDigest) &&
+    Boolean(binding.resolvedTargetDigest) &&
+    Boolean(binding.sourceArtifactId)
+  );
+}
+
+function matchesAdmissionClaimContext(
+  binding: AdmissionClaimBinding,
+  context: AdmissionClaimVerificationContext,
+): boolean {
+  if (
+    binding.jobId !== context.jobId ||
+    binding.actorId !== context.actorId ||
+    binding.operationId !== context.operationId ||
+    !binding.sourceSha256
+  ) {
+    return false;
+  }
+  if (
+    context.composedIdmlSha256 !== undefined &&
+    context.composedIdmlSha256 !== null &&
+    binding.composedIdmlSha256 !== context.composedIdmlSha256
+  ) {
+    return false;
+  }
+  if (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) {
+    return false;
+  }
+  return (
+    binding.documentFingerprint === context.documentFingerprint &&
+    binding.targetStoryId === context.targetStoryId &&
+    binding.expectedVersion === context.expectedVersion &&
+    binding.planVersion === context.planVersion &&
+    binding.outputScope === context.outputScope
+  );
+}
+
+function matchesNativePublishClaimScope(
+  binding: AdmissionClaimBinding,
+  context: AdmissionClaimVerificationContext,
+  approval: NativePublishingApproval,
+): boolean {
+  const nativeScope = binding.nativePublishScope;
+  if (!nativeScope) return false;
+  const producer = nativeScope.producer ?? 'existing-story-v1';
+  if (
+    nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
+    nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
+    (nativeScope.producerBindingSha256 ?? null) !== (approval.producerBindingSha256 ?? null) ||
+    producer !== (approval.producer ?? 'existing-story-v1')
+  ) {
+    return false;
+  }
+  if (producer === 'overflow-safe-v1' || producer === 'overflow-safe-v2') {
+    if (
+      !nativeScope.nativeAuthorityContract ||
+      !matchesNativeAuthorityContractConstants(nativeScope.nativeAuthorityContract) ||
+      !/^[a-f0-9]{64}$/.test(nativeScope.producerBindingSha256 ?? '')
+    ) {
+      return false;
+    }
+  } else if (producer === 'existing-story-v1' && nativeScope.producerBindingSha256 !== undefined) {
+    return false;
+  }
+  return (
+    nativeScope.runId === path.basename(context.outputScope) &&
+    nativeScope.pdfExportPreset === approval.pdfExportPreset
+  );
+}
+
 export async function verifyAdmissionClaimBinding(
   binding: AdmissionClaimBinding | undefined,
   verifier: AdmissionClaimVerifier | undefined,
@@ -510,53 +677,14 @@ export async function verifyAdmissionClaimBinding(
       'ERR_ADMISSION_CLAIM_REQUIRED: live native execution requires a verified server-issued AdmissionClaimBinding and verifier',
     );
   }
-  if (
-    binding.state !== 'job_admitted' ||
-    !binding.claimId ||
-    !binding.approvalId ||
-    !binding.requestDigest ||
-    !binding.bindingDigest ||
-    !binding.operationDigest ||
-    !binding.resolvedTargetDigest ||
-    !binding.sourceArtifactId
-  ) {
+  if (!hasRequiredAdmissionClaimFields(binding)) {
     throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim is missing required digest fields or is not in job_admitted state');
   }
-  if (
-    binding.jobId !== context.jobId ||
-    binding.actorId !== context.actorId ||
-    binding.operationId !== context.operationId ||
-    !binding.sourceSha256 ||
-    (context.composedIdmlSha256 !== undefined &&
-      context.composedIdmlSha256 !== null &&
-      binding.composedIdmlSha256 !== context.composedIdmlSha256) ||
-    (binding.sourceDocxSha256 !== undefined && binding.sourceDocxSha256 !== context.sourceDocxSha256) ||
-    binding.documentFingerprint !== context.documentFingerprint ||
-    binding.targetStoryId !== context.targetStoryId ||
-    binding.expectedVersion !== context.expectedVersion ||
-    binding.planVersion !== context.planVersion ||
-    binding.outputScope !== context.outputScope
-  ) {
+  if (!matchesAdmissionClaimContext(binding, context)) {
     throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: admission claim binding does not match invocation scope');
   }
   if (approval.operation === 'native-publish') {
-    const nativeScope = binding.nativePublishScope;
-    const producer = nativeScope?.producer ?? 'existing-story-v1';
-    if (
-      !nativeScope ||
-      nativeScope.sourceDocxSha256 !== context.sourceDocxSha256 ||
-      nativeScope.composedIdmlSha256 !== context.composedIdmlSha256 ||
-      (nativeScope.producerBindingSha256 ?? null) !== (approval.producerBindingSha256 ?? null) ||
-      producer !== (approval.producer ?? 'existing-story-v1') ||
-      ((producer === 'overflow-safe-v1' || producer === 'overflow-safe-v2') && (!nativeScope.nativeAuthorityContract ||
-        nativeScope.nativeAuthorityContract.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
-        nativeScope.nativeAuthorityContract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
-        nativeScope.nativeAuthorityContract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT ||
-        !/^[a-f0-9]{64}$/.test(nativeScope.producerBindingSha256 ?? ''))) ||
-      (producer === 'existing-story-v1' && nativeScope.producerBindingSha256 !== undefined) ||
-      nativeScope.runId !== path.basename(context.outputScope) ||
-      nativeScope.pdfExportPreset !== approval.pdfExportPreset
-    ) {
+    if (!matchesNativePublishClaimScope(binding, context, approval)) {
       throw new Error('ERR_ADMISSION_CLAIM_MISMATCH: native publishing scope does not match signed invocation');
     }
   } else if (binding.nativePublishScope !== undefined) {
