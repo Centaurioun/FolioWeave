@@ -591,15 +591,15 @@ async function dispatchNativeDeliveryResponse(params: {
 
 function respondWithProofPage(params: Parameters<typeof dispatchNativeDeliveryResponse>[0]) {
   const { input, result, sessionStillValid, res } = params;
-    if (!result.file || !input.page) return res.status(400).json({ error: 'INVALID_PROOF_PAGE' });
-    return sendDeliveryPage({
-      res,
-      file: result.file,
-      receipt: result.receipt,
-      page: input.page,
-      scale: input.scale,
-      sessionStillValid,
-    });
+  if (!result.file || !input.page) return res.status(400).json({ error: 'INVALID_PROOF_PAGE' });
+  return sendDeliveryPage({
+    res,
+    file: result.file,
+    receipt: result.receipt,
+    page: input.page,
+    scale: input.scale,
+    sessionStillValid,
+  });
 }
 
 async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {

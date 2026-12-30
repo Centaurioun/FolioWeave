@@ -47,31 +47,40 @@ async function replayLayoutChange(root: string, receipt: ProposalReceipt, versio
   };
 }
 
+async function readAppliedAdjustment(
+  scope: { root: string; selection: RunSelectionData; planId: string },
+  stage: RunStep,
+  history: HistoryEntry[],
+): Promise<ProposalReceipt | undefined> {
+  const receipt = await lookupPastStep(scope.root, scope.selection, stage);
+  if (!receipt) return;
+  history.push({ stage, state: receipt.state, requestId: receipt.requestId });
+  if (isTerminalIgnoredState(receipt.state)) return;
+  if (!isValidPriorAppliedStep(receipt, scope.selection.projectId, scope.planId, stage)) {
+    throw new IssueError('RESOLVE_PREVIOUS_STEP_FIRST');
+  }
+  return receipt;
+}
+
 export async function replayAdjustmentHistory<TImages>(ctx: {
   root: string;
   selection: RunSelectionData;
   planId: string;
   initial: { base: string | undefined; version: number; layout: LayoutRef | undefined; images: TImages | undefined };
 }): Promise<ReplayedRunState<TImages>> {
-  const { root, selection, planId } = ctx;
+  const { root } = ctx;
   let { base, version, layout, images } = ctx.initial;
   const history: HistoryEntry[] = [];
 
   for (const stage of RUN_STEPS) {
-    const receipt = await lookupPastStep(root, selection, stage);
+    const receipt = await readAppliedAdjustment(ctx, stage, history);
     if (!receipt) continue;
-    history.push({ stage, state: receipt.state, requestId: receipt.requestId });
-    if (isTerminalIgnoredState(receipt.state)) continue;
-    if (!isValidPriorAppliedStep(receipt, selection.projectId, planId, stage)) {
-      throw new IssueError('RESOLVE_PREVIOUS_STEP_FIRST');
-    }
     if (stage === 'create_issue') base = receipt.planId;
-    if (stage === 'bind_stories' || stage === 'plan_images') {
-      const next = await replayLayoutChange(root, receipt, version);
-      version = next.version;
-      layout = next.layout;
-      if (next.imagesApplied) images = undefined;
-    }
+    if (stage !== 'bind_stories' && stage !== 'plan_images') continue;
+    const next = await replayLayoutChange(root, receipt, version);
+    version = next.version;
+    layout = next.layout;
+    if (next.imagesApplied) images = undefined;
   }
   return { base, version, layout, images, history };
 }

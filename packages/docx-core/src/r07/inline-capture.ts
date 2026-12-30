@@ -131,12 +131,10 @@ function inspectSingleParagraphProperty(
   acc: ParagraphExtraction,
 ): void {
   const tag = getTagName(child);
-  if (matchesTag(tag, 'pStyle')) {
-    acc.styleVal = getAttr(child, 'val') || acc.styleVal;
-    return;
-  }
-  if (matchesTag(tag, 'jc')) {
-    acc.alignment = getAttr(child, 'val') || acc.alignment;
+  const isStyle = matchesTag(tag, 'pStyle');
+  if (isStyle || matchesTag(tag, 'jc')) {
+    const value = getAttr(child, 'val');
+    if (value) acc[isStyle ? 'styleVal' : 'alignment'] = value;
     return;
   }
   if (matchesTag(tag, 'rPr')) {
