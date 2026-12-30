@@ -1,3 +1,5 @@
+import { parseSafeXml } from '../../packages/idml-core/src/xml-security-gate.ts';
+import { reconcileEditorialContent } from './editorial-reconciliation.ts';
 import crypto from 'node:crypto';
 import {
   buildDocxContentLedger,
@@ -115,6 +117,8 @@ export function assertCompiledBlocksMatchProjection(
 }
 
 export interface OverflowSafeCompositionResult {
+  editorialReconciliation: ReturnType<typeof reconcileEditorialContent>;
+  overflowLayoutJson: string;
   buffer: Buffer;
   outputSha256: string;
   sourceTextHash: string;
@@ -247,24 +251,54 @@ export async function composeOverflowSafeV1(input: {
   if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
   const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
-  if (story.length !== 1 || activeFrames.length !== 1) throw new CompositionRefusalError('OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME');
-  const initialFrame = activeFrames[0]!;
-  if (!initialFrame.bounds || !initialFrame.pageId || !initialFrame.spreadId) throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-  const spread = report.spreads.find((candidate) => candidate.spreadId === initialFrame.spreadId);
-  const page = spread?.pages.find((candidate) => candidate.pageId === initialFrame.pageId);
-  if (!page?.rawBounds) throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  const frameWidthPt = Number((initialFrame.bounds.right - initialFrame.bounds.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds.bottom - initialFrame.bounds.top).toFixed(4));
-  const pageWidthPt = Number((page.rawBounds.right - page.rawBounds.left).toFixed(4));
-  const pageHeightPt = Number((page.rawBounds.bottom - page.rawBounds.top).toFixed(4));
+  const sourceChain = analyzeStoryFlows(report).find(f => f.storyId === item.targetStoryId);
+  if (story.length !== 1 || !sourceChain || sourceChain.status !== 'verified-structural-chain' ||
+      !activeFrames.length || activeFrames.length !== sourceChain.orderedFrameIds.length ||
+      activeFrames.length !== story[0].referencedByFrameIds.length) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+  const mapXml = sourceSession.entries.get('designmap.xml');
+  if (!mapXml) throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
+  const doc = parseSafeXml<Array<{ Document?: Array<{ 'idPkg:Spread'?: unknown; ':@'?: Record<string,string> }> }>>(
+    mapXml.buffer, 'designmap.xml', { preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: '@_' });
+  const registered = doc.flatMap(root => root.Document ?? []).filter(n => n['idPkg:Spread'] !== undefined)
+    .map(n => n[':@']?.['@_src']);
+  const spreads = report.spreads.filter(s => s.spreadType === 'document-spread');
+  if (!registered.length || registered.length !== spreads.length || new Set(registered).size !== registered.length) {
+    throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
+  }
+  const pages = registered.flatMap(path => {
+    const spread = spreads.find(s => s.filePath === path);
+    if (!spread) throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
+    return spread.pages.map(page => ({ page, spreadId: spread.spreadId }));
+  });
+  if (pages.length !== report.counts.pages || new Set(pages.map(entry => entry.page.pageId)).size !== pages.length) {
+    throw new CompositionRefusalError('OVERFLOW_PAGE_ORDER_UNAVAILABLE');
+  }
+  let previousPage = -1;
+  const initialFrames = sourceChain.orderedFrameIds.map(frameId => {
+    const frame = activeFrames.find(f => f.frameId === frameId);
+    const pageIndex = pages.findIndex(p => p.page.pageId === frame?.pageId && p.spreadId === frame?.spreadId);
+    const page = pages[pageIndex]?.page;
+    const box = frame?.worldBounds, origin = page?.worldBounds;
+    if (!frame?.pageId || !frame.parentStoryResolved || frame.nestingDepth || frame.resolutionConfidence !== 'exact' ||
+        pageIndex < previousPage || !page || !box || !origin || box.bottom <= box.top || box.right <= box.left ||
+        origin.bottom <= origin.top || origin.right <= origin.left) {
+      throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+    }
+    previousPage = pageIndex;
+    return { frameId, pageIndex, pageId: frame.pageId, spreadId: frame.spreadId,
+      widthPt: box.right - box.left, heightPt: box.bottom - box.top, columnCount: frame.columnCount ?? 1,
+      columnGutterPt: profile.geometry.columnGutterPt, topPt: box.top - origin.top, leftPt: box.left - origin.left,
+      pageBoundsPt: { top: 0, left: 0, bottom: origin.bottom - origin.top, right: origin.right - origin.left } };
+  });
+  const initialFrame = initialFrames[0]!;
+  const frameWidthPt = initialFrame.widthPt, frameHeightPt = initialFrame.heightPt;
+  const pageWidthPt = initialFrame.pageBoundsPt.right, pageHeightPt = initialFrame.pageBoundsPt.bottom;
   const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
-    initialFrames: [{ frameId: initialFrame.frameId, pageIndex: 0, pageId: initialFrame.pageId, spreadId: initialFrame.spreadId,
-      widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: initialFrame.columnCount ?? 1,
-      columnGutterPt: profile.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
-      pageBoundsPt: page.rawBounds }],
-    typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+    initialFrames, typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: initialFrame.pageBoundsPt,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
     policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
       maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,
@@ -276,7 +310,8 @@ export async function composeOverflowSafeV1(input: {
     throw new CompositionRefusalError(`OVERFLOW_LAYOUT_REFUSED:${layout.diagnostics.map((entry) => entry.code).join(',') || layout.status}`);
   }
   const sourceFlow = analyzeStoryFlows(report).find((entry) => entry.storyId === item.targetStoryId);
-  if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain' || sourceFlow.orderedFrameIds.length !== 1 || sourceFlow.pageIds.length !== 1) {
+  if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain' || sourceFlow.orderedFrameIds.length !== initialFrames.length ||
+      initialFrames.some((frame, i) => layout.binding.orderedFrameIds[i] !== frame.frameId)) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
   }
   const paragraphStyleIds = new Set(
@@ -324,6 +359,7 @@ export async function composeOverflowSafeV1(input: {
   const outStory = outputReport.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
   const outputFlow = analyzeStoryFlows(outputReport).find((entry) => entry.storyId === item.targetStoryId);
   if (outStory.length !== 1 || !outputFlow || outputFlow.status !== 'verified-structural-chain' ||
+      initialFrames.some((frame, i) => outputFlow.orderedFrameIds[i] !== frame.frameId) ||
       outputFlow.orderedFrameIds.length !== layout.totalFramesUsed || outputFlow.pageIds.length !== layout.totalPagesUsed) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
@@ -376,6 +412,8 @@ export async function composeOverflowSafeV1(input: {
     totalPagesUsed: layout.totalPagesUsed, totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount,
   };
   return {
+    editorialReconciliation: reconcileEditorialContent([compiled], outputSession),
+    overflowLayoutJson: JSON.stringify(layout),
     buffer: composed.buffer, outputSha256: composed.outputSha256,
     sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
     typographyHash: layout.binding.typographyHash, overflowLayoutSha256,
