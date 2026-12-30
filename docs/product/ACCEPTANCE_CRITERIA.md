@@ -38,3 +38,8 @@ V01 güncellemesi. 17 dosyada altbilgi, 3 dosyada üstbilgi, 101 dosyada yer imi
 ### P29–P31 • profil ve seçim
 
 V09–V10 için 110 hedefli sentetik test ve tip denetimi geçti. İlk MCP testi pilot ortam değişkenlerini devraldı. Bunlar ayrıştırılınca salt okunur araç kontrolü geçti. 86–88 kaynak envanterinde IDML yok. 88 için iki farklı INDD özeti var.
+
+
+### P32–P35 ve P37 • ölçüm
+
+V05–V07 ve V11 sentetik denetimler. Kabul edilmiş yerel Adobe koşusu yok. Birbirine geçen yazı aralıkları incelemeye ayrılır.

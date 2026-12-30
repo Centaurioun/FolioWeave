@@ -1377,12 +1377,17 @@
       if (typeof previous!==typeof value || previous===value) return false;
       edits.push({obj:obj,key:key,previous:previous});
       obj[key]=value;
+      if (obj[key]!==value) throw new Error("flow-property-rejected");
       return true;
     }
     function restore() {
       guard();
       for (var r=edits.length-1;r>=0;r--) edits[r].obj[edits[r].key]=edits[r].previous;
       doc.recompose();
+      guard();
+      for (var c=0;c<edits.length;c++) {
+        if (edits[c].obj[edits[c].key]!==edits[c].previous) throw new Error("flow-property-restore-failed");
+      }
       for (var w=0;w<work.length;w++) if (String(work[w].story.contents)!==work[w].text ||
         work[w].story.overflows!==work[w].overflow) throw new Error("flow-restore");
     }
@@ -1449,7 +1454,7 @@
       for (var k = 0; k < t.frameIds.length; k++) {
         var frame = story.textContainers[k];
         if (numericId(frame.id) !== t.frameIds[k] || frame.locked !== false || frame.itemLayer.locked !== false ||
-            frame.itemLayer.visible !== true) throw new Error("fit-frame-locked-or-changed");
+            frame.visible !== true || frame.itemLayer.visible !== true) throw new Error("fit-frame-locked-or-changed");
       }
       for (var d = 0; d < edits.length; d++) if (edits[d].id === t.storyId) throw new Error("fit-duplicate");
       edits.push({ id: t.storyId, story: story, position: t.position, original: String(story.contents) });

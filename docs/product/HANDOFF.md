@@ -19,3 +19,8 @@ Gerektiğinde [amaç](PRODUCT_VISION.md), [mimari](ARCHITECTURE_DECISIONS.md), [
 ### P29–P31 • profil ve seçim
 
 P26–P28 açık. P29–P31 için e74d176f üzerine ilk korumalar eklendi. Sıradaki bağımsız iş P32 bölüm sırası ve sayfa maliyetleri.
+
+
+### P32–P35 ve P37 • ölçüm
+
+Sıradaki açık P36 kusuru, proje talebi beklerken next_issue_step aracının yeni proje önermesi.

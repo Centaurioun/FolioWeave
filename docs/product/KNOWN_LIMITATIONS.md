@@ -14,3 +14,8 @@ Yan parça metni ve yer imleri artık ayrı uyarı verir. Bu metinler için akta
 ### P29–P31 • profil ve seçim
 
 Eski profile dayalı planlar yeni profil özeti olmadan yeniden onay ister. Gerçek INDD → IDML dışa aktarma köprüsü ve hangi 88. sayı sürümünün kullanılacağı açık. 89 eşlemelerini referans alma.
+
+
+### P32–P35 ve P37 • ölçüm
+
+Yapısal boşluk maliyetleri dizgi kanıtı değildir. Bir fiziksel sayfayı paylaşan yazılar mümkün. Yayın kararı editörde kalır.

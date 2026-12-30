@@ -44,3 +44,8 @@ P27 kapsamında üstbilgi, altbilgi ve yer imi grupları geldi. Sonraki kontrol 
 ### P29–P31 • profil ve seçim
 
 P29 referans değişimi denetimi, P30 rol ve kalıntı özeti, P31 eşitlik ve çakışma denetimi uygulandı. Gerçek geçmiş sayı dönüşümü ve editörle aile incelemesi açık.
+
+
+### P32–P35 ve P37 • ölçüm
+
+P32 plan maliyetleri, P33 geri alınan özellik doğrulaması, P34 bağlantı ve çözünürlük uyarıları, P35 makale aralıkları, P37 prova uyarıları için ilk ekler.

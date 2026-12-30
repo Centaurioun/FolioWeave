@@ -153,7 +153,7 @@ test('P20 actual host tracking handler rolls back the synthetic document before 
     contents: 'ABC',
     characters: { length: 3 },
     paragraphs: { length: 1 },
-    textContainers: [{ id: 9, locked: false, itemLayer: { locked: false, visible: true } }],
+    textContainers: [{ id: 9, visible: true, locked: false, itemLayer: { locked: false, visible: true } }],
   };
   const history: number[] = [];
   const doc = {
@@ -283,4 +283,22 @@ test('P17 compares returned IDML by cell and note location, refuses unsupported 
   assert.deepEqual(check(story.replace('Not', 'not')).firstDifferences, [1]);
   assert.throws(() => check(story.replace('<Footnote>', '<Rectangle/><Footnote>')));
   assert.throws(() => check('<!DOCTYPE root>' + story));
+});
+
+test('paragraph flow cannot report rollback if the host silently refused a property restore',()=>{
+  const js=readFileSync('tools/native-inspector/extendscript/folioweave-host-runtime.jsx','utf8');
+  const handler=js.slice(js.indexOf('function handleParagraphFlow('),js.indexOf('function handleBoundedTracking('));
+  let balanced=false;
+  const prefs={textColumnCount:2,get verticalBalanceColumns(){return balanced;},
+    set verticalBalanceColumns(value:boolean){if (value) balanced=true;}};
+  const frame={id:5,visible:true,locked:false,itemLayer:{visible:true,locked:false},textFramePreferences:prefs};
+  const story={id:4,contents:'Unaffected',overflows:false,textContainers:[frame],paragraphs:{length:1,item:()=>({lines:[]})}};
+  let attempts=0;
+  const doc={id:1,isValid:true,saved:false,stories:[story],recompose(){story.overflows=++attempts===1;}};
+  const execute=runInNewContext(handler+'\nhandleParagraphFlow',{app:{documents:[doc]},
+    findExactTargetDocument:()=>doc,isSafeInt:Number.isSafeInteger,numericId:String,
+    readCollection:(items:unknown)=>items,getModalState:()=>false},{timeout:1000});
+  assert.throws(()=>execute({expectedNativeDocumentId:1,targets:[{storyId:'4',frameIds:['5'],paragraphs:1,headings:[]}]}),
+    /flow-property-restore-failed/);
+  assert.equal(story.contents,'Unaffected');
 });

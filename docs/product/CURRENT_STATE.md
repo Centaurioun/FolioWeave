@@ -28,3 +28,8 @@ Yeniden açılan INDD için dış bağlantıların kök sayımları ve eksik fon
 ### P29–P31 • profil ve seçim
 
 Profil özeti yayın kimliği, dönem, sürüm, kural ve gerçek referans baytlarını bağlar. Şablon seçiminde ortak Story ve puan eşitliği editöre döner. Pilot hâlâ 735673b6 üretim derlemesiyle çalışıyor.
+
+
+### P32–P35 ve P37 • ölçüm
+
+Bölüm sırası, sayfa maliyetleri, taşma geri alımı ve görsel kanıt denetimleri eklendi. Tip kontrolü ve 36 hedefli test geçti.
