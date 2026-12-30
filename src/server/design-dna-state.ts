@@ -1,3 +1,4 @@
+import {inferSlotFromParagraphStyle} from './design-slot-mapping.ts';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -34,21 +35,26 @@ import {
   rankArchetypesForContent,
   scoreCandidateArchetype,
   synthesizeDesignRules,
-  toOfflinePlanningLibrary,
   validateDesignDnaConstraintBundle,
   type DesignDnaConstraintBundle,
   type DesignDnaRoleStyleMapping,
   type ExtractedPublicationFeatures,
 } from '../../packages/design-dna/src/index.ts';
-import {
-  LiveDesignDnaAdapter,
-  isVerifiedRealProvenance,
-} from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import { isVerifiedRealProvenance } from '../../packages/issue-planner/src/design-dna-adapter.ts';
 import { deriveEraRoleStyleMappings } from './design-dna-planning-helpers.ts';
+export {
+  createProjectDesignDnaPlanningContext,
+  type ProjectDesignDnaPlanningContext,
+} from './design-dna-planning-helpers.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
+const ReferenceSet = z.object({
+  eraId: z.string().regex(/^fwref-[a-f0-9]{24}$/), label: z.string().min(1).max(120),
+  hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(2).max(6),
+}).strict();
 export const PersistedProjectDesignDnaStateSchema = z.object({
+  referenceSets: z.array(ReferenceSet).optional(),
   schemaVersion: z.literal(SCHEMA_VERSION),
   stateVersion: z.number().int().positive().default(1),
   activeEraId: z.string().min(1),
@@ -66,6 +72,111 @@ export type AutoDesignDnaExtractionStatus =
 
 export function expectedDesignDnaLibraryId(projectId: string): string {
   return `lib-${projectId}`;
+}
+
+function assertOwnedSourceHash(
+  ownedIdmlSha256s: ReadonlySet<string>,
+  hash: string,
+  errorMessage: string
+): void {
+  if (!ownedIdmlSha256s.has(hash.toLowerCase())) {
+    throw new Error(errorMessage);
+  }
+}
+
+function validateReferenceSets(
+  projectId: string,
+  referenceSets: PersistedProjectDesignDnaState['referenceSets'],
+  ownedIdmlSha256s: ReadonlySet<string>
+): void {
+  const selected = new Set<string>();
+  for (const set of referenceSets ?? []) {
+    const digest = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([projectId, [...set.hashes].sort()]))
+      .digest('hex');
+    const hasDuplicateHashes = new Set(set.hashes).size !== set.hashes.length;
+    const hasUnownedHash = set.hashes.some((h) => !ownedIdmlSha256s.has(h));
+    if (
+      set.eraId !== 'fwref-' + digest.slice(0, 24) ||
+      selected.has(set.eraId) ||
+      hasDuplicateHashes ||
+      hasUnownedHash
+    ) {
+      throw new Error('INVALID_PUBLICATION_REFERENCE_SET');
+    }
+    selected.add(set.eraId);
+  }
+}
+
+function validateEraProvenance(
+  projectId: string,
+  publicationName: string,
+  eras: ReadonlyArray<DesignEra>,
+  ownedIdmlSha256s: ReadonlySet<string>
+): void {
+  const seenEraIds = new Set<string>();
+  for (const era of eras) {
+    if (seenEraIds.has(era.eraId)) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_DUPLICATE_ERA: Duplicate era "${era.eraId}" in project "${projectId}".`
+      );
+    }
+    seenEraIds.add(era.eraId);
+    if (era.publicationName !== publicationName) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Era "${era.eraId}" publication "${era.publicationName}" does not match owning project "${projectId}" publication "${publicationName}".`
+      );
+    }
+    if (era.contributingIssueHashes.length === 0) {
+      throw new Error(
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" in project "${projectId}" has no contributing issue hashes.`
+      );
+    }
+    for (const hash of era.contributingIssueHashes) {
+      assertOwnedSourceHash(
+        ownedIdmlSha256s,
+        hash,
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" references source hash "${hash}" not owned by project "${projectId}".`
+      );
+    }
+  }
+}
+
+function validateLibraryProvenance(
+  projectId: string,
+  library: ArchetypeLibrary,
+  ownedIdmlSha256s: ReadonlySet<string>
+): void {
+  for (const archetype of library.archetypes) {
+    assertOwnedSourceHash(
+      ownedIdmlSha256s,
+      archetype.provenance.sourceSha256,
+      `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" references source hash "${archetype.provenance.sourceSha256}" not owned by project "${projectId}".`
+    );
+    for (const sec of archetype.secondaryEvidence ?? []) {
+      assertOwnedSourceHash(
+        ownedIdmlSha256s,
+        sec.sourceSha256,
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" secondary evidence references source hash "${sec.sourceSha256}" not owned by project "${projectId}".`
+      );
+    }
+  }
+
+  for (const rule of library.rules) {
+    assertOwnedSourceHash(
+      ownedIdmlSha256s,
+      rule.provenance.sourceSha256,
+      `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" references source hash "${rule.provenance.sourceSha256}" not owned by project "${projectId}".`
+    );
+    for (const src of rule.supportingSources ?? []) {
+      assertOwnedSourceHash(
+        ownedIdmlSha256s,
+        src.sourceFileHash,
+        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" supporting source references hash "${src.sourceFileHash}" not owned by project "${projectId}".`
+      );
+    }
+  }
 }
 
 /**
@@ -108,67 +219,11 @@ export function validatePersistedProjectDesignDnaState(params: {
     );
   }
 
+  validateReferenceSets(projectId, state.referenceSets, ownedIdmlSha256s);
   // Validate library internal consistency (duplicate IDs / schema invariants)
   ArchetypeLibraryStore.fromJSON(state.library);
-
-  const seenEraIds = new Set<string>();
-  for (const era of state.eras) {
-    if (seenEraIds.has(era.eraId)) {
-      throw new Error(
-        `PERSISTED_DESIGN_DNA_DUPLICATE_ERA: Duplicate era "${era.eraId}" in project "${projectId}".`
-      );
-    }
-    seenEraIds.add(era.eraId);
-    if (era.publicationName !== publicationName) {
-      throw new Error(
-        `PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Era "${era.eraId}" publication "${era.publicationName}" does not match owning project "${projectId}" publication "${publicationName}".`
-      );
-    }
-    if (era.contributingIssueHashes.length === 0) {
-      throw new Error(
-        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" in project "${projectId}" has no contributing issue hashes.`
-      );
-    }
-    for (const hash of era.contributingIssueHashes) {
-      if (!ownedIdmlSha256s.has(hash.toLowerCase())) {
-        throw new Error(
-          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Era "${era.eraId}" references source hash "${hash}" not owned by project "${projectId}".`
-        );
-      }
-    }
-  }
-
-  for (const archetype of state.library.archetypes) {
-    const primaryHash = archetype.provenance.sourceSha256.toLowerCase();
-    if (!ownedIdmlSha256s.has(primaryHash)) {
-      throw new Error(
-        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" references source hash "${archetype.provenance.sourceSha256}" not owned by project "${projectId}".`
-      );
-    }
-    for (const sec of archetype.secondaryEvidence ?? []) {
-      if (!ownedIdmlSha256s.has(sec.sourceSha256.toLowerCase())) {
-        throw new Error(
-          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Archetype "${archetype.archetypeId}" secondary evidence references source hash "${sec.sourceSha256}" not owned by project "${projectId}".`
-        );
-      }
-    }
-  }
-
-  for (const rule of state.library.rules) {
-    const primaryHash = rule.provenance.sourceSha256.toLowerCase();
-    if (!ownedIdmlSha256s.has(primaryHash)) {
-      throw new Error(
-        `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" references source hash "${rule.provenance.sourceSha256}" not owned by project "${projectId}".`
-      );
-    }
-    for (const src of rule.supportingSources ?? []) {
-      if (!ownedIdmlSha256s.has(src.sourceFileHash.toLowerCase())) {
-        throw new Error(
-          `PERSISTED_DESIGN_DNA_PROVENANCE_MISMATCH: Rule "${rule.ruleId}" supporting source references hash "${src.sourceFileHash}" not owned by project "${projectId}".`
-        );
-      }
-    }
-  }
+  validateEraProvenance(projectId, publicationName, state.eras, ownedIdmlSha256s);
+  validateLibraryProvenance(projectId, state.library, ownedIdmlSha256s);
 
   // Verify override trace hash chain on load
   EditorialOverrideTraceLedger.fromJSON(state.overrideTraces);
@@ -191,6 +246,7 @@ export function assertDesignDnaStateVersion(
 }
 
 export interface ProjectDesignDnaSummary {
+  referenceSets?: PersistedProjectDesignDnaState['referenceSets'];
   stateVersion: number;
   activeEraId: string;
   availableEraIds?: string[];
@@ -299,24 +355,16 @@ const DESIGN_DNA_SLOT_TO_EXPECTED_SLOT: Record<ArchetypeSlot['role'], string> = 
   'table-zone': 'table',
 };
 
-function normalizeSlotName(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
-}
-
 function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype): LayoutArchetype {
   const slotSet = new Set<string>();
   for (const slot of arch.slots) {
     slotSet.add(DESIGN_DNA_SLOT_TO_EXPECTED_SLOT[slot.role]);
   }
   for (const styleName of arch.typography.appliedParagraphStyles) {
-    const normalized = normalizeSlotName(styleName);
-    if (/headline|title|başlık|baslik/.test(normalized)) slotSet.add('headline');
-    else if (/subtitle|dek|spot|altbaşlık|altbaslik/.test(normalized)) slotSet.add('subtitle');
-    else if (/byline|author|yazar/.test(normalized)) slotSet.add('byline');
-    else if (/quote|alıntı|alinti/.test(normalized)) slotSet.add('pullQuote');
-    else if (/caption|altyazı|altyazi/.test(normalized)) slotSet.add('caption');
-    else if (/heading|arabaşlık|arabaslik/.test(normalized)) slotSet.add('heading');
-    else if (/body|text|metin|gövde|govde/.test(normalized)) slotSet.add('body');
+    const inferredSlot = inferSlotFromParagraphStyle(styleName);
+    if (inferredSlot) {
+      slotSet.add(inferredSlot);
+    }
   }
   const hasTextSlot = Array.from(slotSet).some((slot) => slot !== 'image');
   if (
@@ -376,6 +424,111 @@ function mapRichArchetypeToProfileArchetype(arch: ProvenanceRichLayoutArchetype)
   };
 }
 
+type BaselineMarginsMm = DesignEra['baselineGeometry']['defaultMarginsMm'];
+
+interface ObservedBaselineMeasurements {
+  widthMm: number | null;
+  heightMm: number | null;
+  defaultColumns: number | null;
+  defaultMarginsMm: BaselineMarginsMm | null;
+  observedFonts: string[];
+  bodySizePt: number | null;
+  leadingPt: number | null;
+}
+
+function extractObservedBaselineMeasurements(
+  featuresList: ExtractedPublicationFeatures[],
+  reports: IdmlInspectionReport[]
+): ObservedBaselineMeasurements {
+  const widthMm = firstObservedNumber([
+    ...featuresList.map((f) => f.aggregateBaselineGeometry.trimWidthMm),
+    ...featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.widthMm))),
+  ]);
+  const heightMm = firstObservedNumber([
+    ...featuresList.map((f) => f.aggregateBaselineGeometry.trimHeightMm),
+    ...featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.heightMm))),
+  ]);
+  const defaultColumns = firstObservedNumber([
+    ...featuresList.map((f) => f.aggregateBaselineGeometry.defaultColumns),
+    ...featuresList.flatMap((f) => f.spreads.map((s) => s.grid.columnCount)),
+  ]);
+  const defaultMarginsMm =
+    featuresList.find((f) => f.aggregateBaselineGeometry.defaultMarginsMm !== null)
+      ?.aggregateBaselineGeometry.defaultMarginsMm ??
+    featuresList
+      .flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.marginsMm)))
+      .find((m): m is NonNullable<typeof m> => m !== null) ??
+    null;
+  const observedFonts = collectFontFamilies(featuresList, reports);
+  const bodySizePt = firstObservedNumber([
+    ...featuresList.map((f) => f.aggregateBaselineTypography.primaryBodySizePt),
+    ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyPointSizePt)),
+    ...reports.flatMap((r) => r.styles.map((s) => s.pointSize)),
+  ]);
+  const leadingPt = firstObservedNumber([
+    ...featuresList.map((f) => f.aggregateBaselineTypography.primaryLeadingPt),
+    ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyLeadingPt)),
+    ...reports.flatMap((r) =>
+      r.styles.map((s) => (s.leading ? Number.parseFloat(s.leading) : null))
+    ),
+  ]);
+
+  return {
+    widthMm,
+    heightMm,
+    defaultColumns,
+    defaultMarginsMm,
+    observedFonts,
+    bodySizePt,
+    leadingPt,
+  };
+}
+
+function formatColumnGrid(
+  columns: number | null,
+  margins: BaselineMarginsMm | null
+): string | null {
+  const gridParts: string[] = [];
+  if (columns !== null) {
+    gridParts.push(`${Math.round(columns)} sütun`);
+  }
+  if (margins) {
+    gridParts.push(
+      `marj (üst ${margins.top} / alt ${margins.bottom} / iç ${margins.inside} / dış ${margins.outside} mm)`
+    );
+  }
+  return gridParts.length > 0 ? gridParts.join(' · ') : null;
+}
+
+function preserveApprovedOrRejectedReview<
+  T extends {
+    designEraId: string;
+    status: ProvenanceRichLayoutArchetype['status'];
+    provenance: ProvenanceRichLayoutArchetype['provenance'];
+  },
+>(existing: T | undefined, candidate: T, eraId: string): T {
+  if (
+    !existing ||
+    existing.designEraId !== eraId ||
+    existing.provenance.sourceSha256.toLowerCase() !==
+      candidate.provenance.sourceSha256.toLowerCase() ||
+    (existing.status !== 'approved' && existing.status !== 'rejected')
+  ) {
+    return candidate;
+  }
+
+  return {
+    ...candidate,
+    status: existing.status,
+    provenance: {
+      ...candidate.provenance,
+      reviewLifecycleStatus: existing.provenance.reviewLifecycleStatus,
+      reviewedBy: existing.provenance.reviewedBy,
+      reviewNote: existing.provenance.reviewNote,
+    },
+  };
+}
+
 export function syncDesignProfileFromLibrary(params: {
   existingProfile: DesignProfile;
   state: PersistedProjectDesignDnaState;
@@ -397,67 +550,23 @@ export function syncDesignProfileFromLibrary(params: {
 
   if (params.featuresList && params.featuresList.length > 0 && params.reports) {
     issueLineageCount = params.featuresList.length;
+    const observed = extractObservedBaselineMeasurements(params.featuresList, params.reports);
 
-    const widthMm = firstObservedNumber([
-      ...params.featuresList.map((f) => f.aggregateBaselineGeometry.trimWidthMm),
-      ...params.featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.widthMm))),
-    ]);
-    const heightMm = firstObservedNumber([
-      ...params.featuresList.map((f) => f.aggregateBaselineGeometry.trimHeightMm),
-      ...params.featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.heightMm))),
-    ]);
-    if (widthMm !== null && heightMm !== null) {
-      pageDimensionsMm = { width: widthMm, height: heightMm };
+    if (observed.widthMm !== null && observed.heightMm !== null) {
+      pageDimensionsMm = { width: observed.widthMm, height: observed.heightMm };
     }
-
-    const observedFonts = collectFontFamilies(params.featuresList, params.reports);
-    if (observedFonts.length > 0) {
-      fontFamilies = observedFonts;
+    if (observed.observedFonts.length > 0) {
+      fontFamilies = observed.observedFonts;
     }
-
-    const bodySize = firstObservedNumber([
-      ...params.featuresList.map((f) => f.aggregateBaselineTypography.primaryBodySizePt),
-      ...params.featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyPointSizePt)),
-      ...params.reports.flatMap((r) => r.styles.map((s) => s.pointSize)),
-    ]);
-    if (bodySize !== null) {
-      primaryBodySizePt = bodySize;
+    if (observed.bodySizePt !== null) {
+      primaryBodySizePt = observed.bodySizePt;
     }
-
-    const bodyLeading = firstObservedNumber([
-      ...params.featuresList.map((f) => f.aggregateBaselineTypography.primaryLeadingPt),
-      ...params.featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyLeadingPt)),
-      ...params.reports.flatMap((r) =>
-        r.styles.map((s) => (s.leading ? Number.parseFloat(s.leading) : null))
-      ),
-    ]);
-    if (bodyLeading !== null) {
-      primaryLeadingPt = bodyLeading;
+    if (observed.leadingPt !== null) {
+      primaryLeadingPt = observed.leadingPt;
     }
-
-    const columns = firstObservedNumber([
-      ...params.featuresList.map((f) => f.aggregateBaselineGeometry.defaultColumns),
-      ...params.featuresList.flatMap((f) => f.spreads.map((s) => s.grid.columnCount)),
-    ]);
-    const margins =
-      params.featuresList.find((f) => f.aggregateBaselineGeometry.defaultMarginsMm !== null)
-        ?.aggregateBaselineGeometry.defaultMarginsMm ??
-      params.featuresList
-        .flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.marginsMm)))
-        .find((m): m is NonNullable<typeof m> => m !== null) ??
-      null;
-
-    const gridParts: string[] = [];
-    if (columns !== null) {
-      gridParts.push(`${Math.round(columns)} sütun`);
-    }
-    if (margins) {
-      gridParts.push(
-        `marj (üst ${margins.top} / alt ${margins.bottom} / iç ${margins.inside} / dış ${margins.outside} mm)`
-      );
-    }
-    if (gridParts.length > 0) {
-      columnGrid = gridParts.join(' · ');
+    const formattedGrid = formatColumnGrid(observed.defaultColumns, observed.defaultMarginsMm);
+    if (formattedGrid !== null) {
+      columnGrid = formattedGrid;
     }
   } else {
     const targetEra = params.state.eras.find((era) => era.eraId === targetEraId);
@@ -475,8 +584,11 @@ export function syncDesignProfileFromLibrary(params: {
           targetEra.baselineTypography.primaryHeadlineFontFamily,
         ]);
       }
-      const margins = targetEra.baselineGeometry.defaultMarginsMm;
-      columnGrid = `${Math.round(targetEra.baselineGeometry.defaultColumns)} sütun · marj (üst ${margins.top} / alt ${margins.bottom} / iç ${margins.inside} / dış ${margins.outside} mm)`;
+      columnGrid =
+        formatColumnGrid(
+          targetEra.baselineGeometry.defaultColumns,
+          targetEra.baselineGeometry.defaultMarginsMm
+        ) ?? columnGrid;
     }
   }
 
@@ -555,28 +667,11 @@ export function extractProjectDesignDna(params: {
           ? candidate.archetypeId
           : `${candidate.archetypeId}_${eraId.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
       const existing = store.getArchetype(scopedId);
-      const preservedReview =
-        existing &&
-        existing.designEraId === eraId &&
-        existing.provenance.sourceSha256.toLowerCase() ===
-          candidate.provenance.sourceSha256.toLowerCase() &&
-        (existing.status === 'approved' || existing.status === 'rejected')
-          ? {
-              status: existing.status,
-              provenance: {
-                ...candidate.provenance,
-                reviewLifecycleStatus: existing.provenance.reviewLifecycleStatus,
-                reviewedBy: existing.provenance.reviewedBy,
-                reviewNote: existing.provenance.reviewNote,
-              },
-            }
-          : {};
-
-      const toRegister: ProvenanceRichLayoutArchetype = {
-        ...candidate,
-        archetypeId: scopedId,
-        ...preservedReview,
-      };
+      const toRegister = preserveApprovedOrRejectedReview(
+        existing,
+        { ...candidate, archetypeId: scopedId },
+        eraId
+      );
       store.registerArchetype(toRegister, extractedAt);
       eraArchetypeIds.push(scopedId);
     }
@@ -589,81 +684,34 @@ export function extractProjectDesignDna(params: {
   );
   for (const rule of synthesizedRules) {
     const existing = store.getRule(rule.ruleId);
-    const preservedReview =
-      existing &&
-      existing.designEraId === eraId &&
-      existing.provenance.sourceSha256.toLowerCase() ===
-        rule.provenance.sourceSha256.toLowerCase() &&
-      (existing.status === 'approved' || existing.status === 'rejected')
-        ? {
-            status: existing.status,
-            provenance: {
-              ...rule.provenance,
-              reviewLifecycleStatus: existing.provenance.reviewLifecycleStatus,
-              reviewedBy: existing.provenance.reviewedBy,
-              reviewNote: existing.provenance.reviewNote,
-            },
-          }
-        : {};
-    store.registerRule({ ...rule, ...preservedReview }, extractedAt);
+    store.registerRule(preserveApprovedOrRejectedReview(existing, rule, eraId), extractedAt);
   }
 
   // Construct or update DesignEra metadata when all required baseline measurements are genuinely observed
   const existingEras = params.existingState?.eras ?? [];
   const nextEras = existingEras.filter((era) => era.eraId !== eraId);
 
-  const widthMm = firstObservedNumber([
-    ...featuresList.map((f) => f.aggregateBaselineGeometry.trimWidthMm),
-    ...featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.widthMm))),
-  ]);
-  const heightMm = firstObservedNumber([
-    ...featuresList.map((f) => f.aggregateBaselineGeometry.trimHeightMm),
-    ...featuresList.flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.heightMm))),
-  ]);
-  const defaultColumns = firstObservedNumber([
-    ...featuresList.map((f) => f.aggregateBaselineGeometry.defaultColumns),
-    ...featuresList.flatMap((f) => f.spreads.map((s) => s.grid.columnCount)),
-  ]);
-  const defaultMarginsMm =
-    featuresList.find((f) => f.aggregateBaselineGeometry.defaultMarginsMm !== null)
-      ?.aggregateBaselineGeometry.defaultMarginsMm ??
-    featuresList
-      .flatMap((f) => f.spreads.flatMap((s) => s.pages.map((p) => p.marginsMm)))
-      .find((m): m is NonNullable<typeof m> => m !== null) ??
-    null;
-  const observedFonts = collectFontFamilies(featuresList, sortedReports);
+  const observed = extractObservedBaselineMeasurements(featuresList, sortedReports);
   const bodyFont = firstObservedString([
     ...featuresList.map((f) => f.aggregateBaselineTypography.primaryBodyFontFamily),
     ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyFontFamily)),
-    observedFonts[0],
+    observed.observedFonts[0],
   ]);
   const headingFont = firstObservedString([
     ...featuresList.map((f) => f.aggregateBaselineTypography.primaryHeadlineFontFamily),
     ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryHeadingFontFamily)),
     bodyFont,
   ]);
-  const bodySizePt = firstObservedNumber([
-    ...featuresList.map((f) => f.aggregateBaselineTypography.primaryBodySizePt),
-    ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyPointSizePt)),
-    ...sortedReports.flatMap((r) => r.styles.map((s) => s.pointSize)),
-  ]);
-  const leadingPt = firstObservedNumber([
-    ...featuresList.map((f) => f.aggregateBaselineTypography.primaryLeadingPt),
-    ...featuresList.flatMap((f) => f.spreads.map((s) => s.typography.primaryBodyLeadingPt)),
-    ...sortedReports.flatMap((r) =>
-      r.styles.map((s) => (s.leading ? Number.parseFloat(s.leading) : null))
-    ),
-  ]);
 
   if (
-    widthMm !== null &&
-    heightMm !== null &&
-    defaultColumns !== null &&
-    defaultMarginsMm !== null &&
+    observed.widthMm !== null &&
+    observed.heightMm !== null &&
+    observed.defaultColumns !== null &&
+    observed.defaultMarginsMm !== null &&
     bodyFont !== null &&
     headingFont !== null &&
-    bodySizePt !== null &&
-    leadingPt !== null
+    observed.bodySizePt !== null &&
+    observed.leadingPt !== null
   ) {
     const era = DesignEraSchema.parse({
       schemaVersion: SCHEMA_VERSION,
@@ -675,15 +723,15 @@ export function extractProjectDesignDna(params: {
       issueCount: sortedReports.length,
       contributingIssueHashes,
       baselineGeometry: {
-        trimWidthMm: widthMm,
-        trimHeightMm: heightMm,
-        defaultColumns: Math.max(1, Math.min(6, Math.round(defaultColumns))),
-        defaultMarginsMm,
+        trimWidthMm: observed.widthMm,
+        trimHeightMm: observed.heightMm,
+        defaultColumns: Math.max(1, Math.min(6, Math.round(observed.defaultColumns))),
+        defaultMarginsMm: observed.defaultMarginsMm,
       },
       baselineTypography: {
         primaryBodyFontFamily: bodyFont,
-        primaryBodySizePt: bodySizePt,
-        primaryLeadingPt: leadingPt,
+        primaryBodySizePt: observed.bodySizePt,
+        primaryLeadingPt: observed.leadingPt,
         primaryHeadlineFontFamily: headingFont,
       },
       archetypeIds: uniqueSorted(eraArchetypeIds),
@@ -694,6 +742,7 @@ export function extractProjectDesignDna(params: {
 
   const nextState: PersistedProjectDesignDnaState = PersistedProjectDesignDnaStateSchema.parse({
     schemaVersion: SCHEMA_VERSION,
+    ...(params.existingState?.referenceSets ? { referenceSets: params.existingState.referenceSets } : {}),
     stateVersion: (params.existingState?.stateVersion ?? 0) + 1,
     activeEraId: eraId,
     eras: nextEras.sort((a, b) => a.eraId.localeCompare(b.eraId)),
@@ -725,6 +774,7 @@ export function buildProjectDesignDnaSummary(
   const availableEraIds = uniqueSorted([
     state.activeEraId,
     activeEraId,
+    ...(state.referenceSets ?? []).map(set => set.eraId),
     ...state.eras.map((era) => era.eraId),
     ...allArchetypes.map((arch) => arch.designEraId),
     ...allRules.map((rule) => rule.designEraId),
@@ -749,6 +799,7 @@ export function buildProjectDesignDnaSummary(
     stateVersion: state.stateVersion,
     activeEraId,
     availableEraIds,
+    referenceSets: state.referenceSets,
     eras: state.eras,
     driftReports,
     archetypes: eraArchetypes,
@@ -822,28 +873,6 @@ export function buildProjectDesignDnaConstraintBundle(params: {
     throw new Error(`DESIGN_DNA_BUNDLE_INVALID: ${validated.errors.join(' | ')}`);
   }
   return validated.bundle;
-}
-
-export interface ProjectDesignDnaPlanningContext {
-  designDnaProvider: LiveDesignDnaAdapter;
-  targetDesignEraId: string;
-}
-
-/**
- * Pure read-only helper that projects a validated `DesignDnaConstraintBundle`
- * into a `LiveDesignDnaAdapter` and its active `targetDesignEraId` for server
- * issue planners. Returns `null` when no bundle exists (e.g. sample projects or
- * projects without extracted IDML reports) so callers fall back cleanly.
- */
-export function createProjectDesignDnaPlanningContext(
-  bundle: DesignDnaConstraintBundle | null | undefined
-): ProjectDesignDnaPlanningContext | null {
-  if (!bundle) return null;
-  const library = toOfflinePlanningLibrary(bundle);
-  return {
-    designDnaProvider: new LiveDesignDnaAdapter(library),
-    targetDesignEraId: bundle.designEraId,
-  };
 }
 
 export function appendProjectEditorialOverride(params: {

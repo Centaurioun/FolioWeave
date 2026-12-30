@@ -6,7 +6,12 @@ import {
   type IdmlInspectionReport,
   type ProvenanceRichLayoutArchetype,
 } from '../../packages/contracts/src/index.ts';
-import type { DesignDnaRoleStyleMapping } from '../../packages/design-dna/src/index.ts';
+import {
+  toOfflinePlanningLibrary,
+  type DesignDnaConstraintBundle,
+  type DesignDnaRoleStyleMapping,
+} from '../../packages/design-dna/src/index.ts';
+import { LiveDesignDnaAdapter } from '../../packages/issue-planner/src/design-dna-adapter.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from '../../packages/issue-planner/src/index.ts';
 import type { ProjectRepository } from './repository.ts';
 
@@ -174,4 +179,26 @@ export function findCrossEraArchetypeViolation(
     }
   }
   return null;
+}
+
+export interface ProjectDesignDnaPlanningContext {
+  designDnaProvider: LiveDesignDnaAdapter;
+  targetDesignEraId: string;
+}
+
+/**
+ * Pure read-only helper that projects a validated `DesignDnaConstraintBundle`
+ * into a `LiveDesignDnaAdapter` and its active `targetDesignEraId` for server
+ * issue planners. Returns `null` when no bundle exists (e.g. sample projects or
+ * projects without extracted IDML reports) so callers fall back cleanly.
+ */
+export function createProjectDesignDnaPlanningContext(
+  bundle: DesignDnaConstraintBundle | null | undefined
+): ProjectDesignDnaPlanningContext | null {
+  if (!bundle) return null;
+  const library = toOfflinePlanningLibrary(bundle);
+  return {
+    designDnaProvider: new LiveDesignDnaAdapter(library),
+    targetDesignEraId: bundle.designEraId,
+  };
 }
