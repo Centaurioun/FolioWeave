@@ -1,3 +1,4 @@
+import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
 import { retouchedLayout } from '../production/retouched-layout.ts';
 import { RunSelection } from '../production/run.ts';
@@ -626,6 +627,25 @@ export function registerProduction(
   registerScheduleTools(server, read, settings);
   registerRevisionPreviewTools(server, read);
   const proof = createProofRequester(read, settings);
+  server.registerTool('review_measured_overflow',{
+    description:'Read overset positions under a temporary monitor grant. Preview a bounded last-story continuation only when eligible. Reconcile unknown jobs before any new action. Never dispatches or approves.',
+    annotations:readHints,
+    inputSchema:ProofSelection.extend({policy:PagePolicy,count:TailPages.shape.count.default(1)}),
+  },async ({policy,count,...selection})=>{
+    try {
+      const status=await proof(selection,'status');
+      const repo=await read();
+      const plan=issue(repo,selection);
+      const review=overflowReview(status.data,plan.articles.map(a=>a.position),policy,count);
+      if (!review.candidatePages) return bounded({...review,next:'editor-review'});
+      const {grant,...identity}=selection;
+      const tail=await tailPages(settings.root,repo,{...identity,count});
+      if (tail.kind!=='preview' || tail.position!==review.affected[0]) throw new IssueError('OVERSET_SCOPE_CHANGED');
+      const blocked=policy.reservedPages.some(page=>page>tail.currentPages && page<=tail.newPages);
+      if (blocked) return bounded({...review,candidatePages:0,next:'editor-review',reason:'RESERVED_PAGE'});
+      return bounded({...review,tail,next:review.requiresReconciliation?'reconcile-in-editor':'paired-editor-tail-review'});
+    } catch(e) {return failure(e);}
+  });
   registerProofSummaryTools(server, proof);
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);

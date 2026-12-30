@@ -46,16 +46,16 @@ export function RetouchedRevision({plan,files,disabled}:{plan:VersionedIssuePlan
   }
   return <details className="w-full border-t py-2">
     <summary>Elle düzenlenen sayıya Word değişikliklerini uygula</summary>
-    <p>InDesign’dan dışa aktardığınız IDML dosyasını bu yayına ekleyin. Yalnızca aynı konumda kalan, tek biçimli paragrafların metni değiştirilir. Çakışmalarda işlem durur.</p>
+    <p>InDesign’dan dışa aktardığınız IDML dosyasını bu yayına ekleyin. Tek biçimli paragraflardaki değişiklikleri, eklemeleri, silmeleri ve taşımaları inceleyin. Çakışmalarda işlem durur.</p>
     <fieldset disabled={busy||disabled}>
       <label>Düzenlenen IDML <select value={id} onChange={e=>{select(e.target.value);setPreview(undefined);setMessage('');}}>
         <option value="">Dosya seçin</option>
         {candidates.map(f=><option value={f.fileId} key={f.fileId}>{f.sanitizedName} · {f.sha256.slice(0,8)}</option>)}
       </select></label>
       {preview && <>
-        <p>{preview.edits.length} paragraf güncellenecek. Word’den farklı {preview.preserved.length} paragraf düzenlendiği gibi kalacak.</p>
-        <ul className="max-h-48 overflow-auto">{preview.edits.map(row=><li key={row.position+'-'+row.paragraph}>
-          {row.position}. yazı · {row.paragraph}. paragraf · {row.before} → {row.after} karakter
+        <p>{preview.edits.length} değişiklik uygulanacak. Word’den farklı {preview.preserved.length} paragraf düzenlendiği gibi kalacak.</p>
+        <ul className="max-h-48 overflow-auto">{preview.edits.map((row,index)=><li key={row.position+'-'+row.paragraph+'-'+index}>
+          {row.fromParagraph ? row.fromParagraph+'. paragraftan taşındı' : !row.before ? 'Ekleme' : !row.after ? 'Silme' : 'Metin değişikliği'} · {row.position}. yazı · {row.paragraph}. paragraf · {row.before} → {row.after} karakter
           <div className="whitespace-pre-wrap break-words">Önce <del><bdi>{row.previousText}</bdi></del></div>
           <div className="whitespace-pre-wrap break-words">Sonra <ins><bdi>{row.revisedText}</bdi></ins></div>
         </li>)}</ul>

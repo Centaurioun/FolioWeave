@@ -50,6 +50,7 @@ interface ControlledIssueLoopParams {
   read: () => Promise<ProjectRepository>;
   submit: ReturnType<typeof registerAgentProposals>;
   selection: z.infer<typeof RunSelection>;
+  expectedFirstDigest?:string;
   allowedStages: ReadonlyArray<'create_issue' | 'bind_stories' | 'plan_images' | 'compose_idml'>;
   waitSeconds: number;
   maxProposals: number;
@@ -362,7 +363,7 @@ async function advanceAwaitingEditorStep(
       setTimeout(resolve, Math.min(2000, Math.max(0, end - Date.now())))
     );
     if (Date.now() >= end) {
-      return { kind: 'finish', view: { reason: 'refresh-editor-decision', requestId: view.requestId } };
+      return { kind: 'finish', view: { ...view, reason: 'refresh-editor-decision', requestId: view.requestId } };
     }
     return { kind: 'continue', step };
   }
@@ -380,6 +381,9 @@ async function advanceProposalStep(
   end: number
 ): Promise<LoopStepOutcome> {
   const { key, action, expectedDigest } = step.proposal;
+  if (!proposed.size && params.expectedFirstDigest && expectedDigest!==params.expectedFirstDigest) {
+    return {kind:'finish',view:{reason:'step-changed',next:'resume_issue_run'}};
+  }
   const canSubmit = isProposalAllowedToSubmit({
     actionKind: action.kind,
     proposed,
@@ -420,6 +424,10 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
       ...selection,
       view,
       submitted: [...proposed],
+      proposed: proposed.size,
+      allowedStages: params.allowedStages,
+      remainingProposals: params.maxProposals-proposed.size,
+      resumeSelection: selection,
       resume: 'resume_issue_run',
       editorApprovalRequired: true,
       publicationApproved: false,

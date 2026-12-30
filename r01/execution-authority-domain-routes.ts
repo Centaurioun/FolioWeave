@@ -1,3 +1,4 @@
+import { MeasuredOverflow } from '../packages/native-bridge/src/controlled-fit.ts';
 import path from 'node:path';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
@@ -84,7 +85,7 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
   registerTailAndRetouchRoutes(ctx);
   registerNativeReadinessRoute(ctx);
 
-  const productionFailures = new Map<string, string>();
+  const productionFailures = new Map<string, string | MeasuredOverflow>();
   registerNativeProofAndDeliveryRoutes(ctx, productionFailures);
 
   registerExecutionAuthorityRoutes(app, {
