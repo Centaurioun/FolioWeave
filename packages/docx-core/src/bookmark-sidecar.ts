@@ -128,26 +128,21 @@ function computeSidecarIntegrityHash(
   return sha256Hex(JSON.stringify(payload));
 }
 
-/**
- * Builds a deterministic `FW-03-004` bookmark-map sidecar tracking DOCX
- * bookmarks, citations, footnotes, endnotes, and hyperlink anchors ->
- * `sourceBlockId` and linkage status. Fails closed on duplicate IDs, dangling
- * references, missing source blocks, and round-trip ordering violations.
- */
-export function buildBookmarkMapSidecar(
-  input: BuildBookmarkMapSidecarInput,
-): BookmarkMapSidecar {
-  const { ledger } = input;
-  const sourceBlockOrder = ledger.blocks.map((b) => b.id);
-  const blockOrderById = new Map<string, number>();
-  for (const b of ledger.blocks) {
-    blockOrderById.set(b.id, b.sourceOrder);
+function countIds<T>(items: readonly T[], getId: (item: T) => string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const id = getId(item);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
   }
+  return counts;
+}
 
-  const entries: BookmarkMapEntry[] = [];
-  const issues: BookmarkSidecarIssue[] = [];
-
-  // 1. Validate source block ordering (and optional expected round-trip order).
+function validateSourceBlockOrdering(
+  ledger: DocxContentLedger,
+  sourceBlockOrder: readonly string[],
+  expectedSourceBlockOrder: readonly string[] | undefined,
+  issues: BookmarkSidecarIssue[],
+): void {
   for (let i = 0; i < ledger.blocks.length; i++) {
     const b = ledger.blocks[i]!;
     if (b.sourceOrder !== i) {
@@ -160,29 +155,28 @@ export function buildBookmarkMapSidecar(
       });
     }
   }
-  if (input.expectedSourceBlockOrder) {
-    const expected = input.expectedSourceBlockOrder;
-    const sameLength = expected.length === sourceBlockOrder.length;
-    const sameOrder = sameLength && expected.every((id, idx) => sourceBlockOrder[idx] === id);
-    if (!sameOrder) {
-      issues.push({
-        code: 'ordering-violation',
-        severity: 'error',
-        entryId: 'source-block-order',
-        sourceBlockId: null,
-        message: `Round-trip block order mismatch: expected [${expected.join(', ')}], got [${sourceBlockOrder.join(', ')}].`,
-      });
-    }
+  if (!expectedSourceBlockOrder) return;
+  const sameLength = expectedSourceBlockOrder.length === sourceBlockOrder.length;
+  const sameOrder = sameLength && expectedSourceBlockOrder.every((id, idx) => sourceBlockOrder[idx] === id);
+  if (!sameOrder) {
+    issues.push({
+      code: 'ordering-violation',
+      severity: 'error',
+      entryId: 'source-block-order',
+      sourceBlockId: null,
+      message: `Round-trip block order mismatch: expected [${expectedSourceBlockOrder.join(', ')}], got [${sourceBlockOrder.join(', ')}].`,
+    });
   }
+}
 
-  // 2. Register explicit bookmarks and check duplicates & target block existence.
-  const bookmarkCounts = new Map<string, number>();
-  for (const bm of input.bookmarks ?? []) {
-    bookmarkCounts.set(bm.bookmarkId, (bookmarkCounts.get(bm.bookmarkId) ?? 0) + 1);
-  }
-  const referencedBookmarkIds = new Set<string>();
-
-  for (const bm of input.bookmarks ?? []) {
+function registerExplicitBookmarks(
+  bookmarks: readonly BookmarkDeclarationInput[],
+  bookmarkCounts: ReadonlyMap<string, number>,
+  blockOrderById: ReadonlyMap<string, number>,
+  entries: BookmarkMapEntry[],
+  issues: BookmarkSidecarIssue[],
+): void {
+  for (const bm of bookmarks) {
     const dup = (bookmarkCounts.get(bm.bookmarkId) ?? 0) > 1;
     const expectedOrder = blockOrderById.get(bm.sourceBlockId);
     const missingBlock = expectedOrder === undefined;
@@ -231,8 +225,15 @@ export function buildBookmarkMapSidecar(
       linkageStatus,
     });
   }
+}
 
-  // 3. Collect field references (REF / HYPERLINK \l anchor) from ledger paragraphs.
+function collectFieldAnchorEntries(
+  ledger: DocxContentLedger,
+  bookmarkCounts: ReadonlyMap<string, number>,
+  referencedBookmarkIds: Set<string>,
+  entries: BookmarkMapEntry[],
+  issues: BookmarkSidecarIssue[],
+): void {
   for (const block of ledger.blocks) {
     for (const field of block.fieldReferences ?? []) {
       const prep = prepareDocxFieldReference(
@@ -312,13 +313,18 @@ export function buildBookmarkMapSidecar(
       }
     }
   }
+}
 
-  // 4. Register explicit citations and check duplicates & dangling targets.
-  const citationCounts = new Map<string, number>();
-  for (const cit of input.citations ?? []) {
-    citationCounts.set(cit.citationId, (citationCounts.get(cit.citationId) ?? 0) + 1);
-  }
-  for (const cit of input.citations ?? []) {
+function registerExplicitCitations(
+  citations: readonly CitationDeclarationInput[],
+  blockOrderById: ReadonlyMap<string, number>,
+  bookmarkCounts: ReadonlyMap<string, number>,
+  referencedBookmarkIds: Set<string>,
+  entries: BookmarkMapEntry[],
+  issues: BookmarkSidecarIssue[],
+): void {
+  const citationCounts = countIds(citations, (cit) => cit.citationId);
+  for (const cit of citations) {
     const dup = (citationCounts.get(cit.citationId) ?? 0) > 1;
     const expectedOrder = blockOrderById.get(cit.sourceBlockId);
     const missingBlock = expectedOrder === undefined;
@@ -388,15 +394,13 @@ export function buildBookmarkMapSidecar(
       linkageStatus,
     });
   }
+}
 
-  // Mark unreferenced bookmarks (non-fatal warning so no bookmark is silently dropped).
-  for (const entry of entries) {
-    if (entry.kind === 'bookmark' && entry.linkageStatus === 'resolved' && !referencedBookmarkIds.has(entry.id)) {
-      entry.linkageStatus = 'unreferenced';
-    }
-  }
-
-  // 5. Integrate footnotes & endnotes using existing prepareDocxNotePlacement.
+function integrateNoteEntriesAndIssues(
+  ledger: DocxContentLedger,
+  entries: BookmarkMapEntry[],
+  issues: BookmarkSidecarIssue[],
+): void {
   const notePrep = prepareDocxNotePlacement(ledger);
   for (const ref of notePrep.references) {
     const linkageStatus: BookmarkLinkageStatus =
@@ -457,6 +461,58 @@ export function buildBookmarkMapSidecar(
       });
     }
   }
+}
+
+/**
+ * Builds a deterministic `FW-03-004` bookmark-map sidecar tracking DOCX
+ * bookmarks, citations, footnotes, endnotes, and hyperlink anchors ->
+ * `sourceBlockId` and linkage status. Fails closed on duplicate IDs, dangling
+ * references, missing source blocks, and round-trip ordering violations.
+ */
+export function buildBookmarkMapSidecar(
+  input: BuildBookmarkMapSidecarInput,
+): BookmarkMapSidecar {
+  const { ledger } = input;
+  const sourceBlockOrder = ledger.blocks.map((b) => b.id);
+  const blockOrderById = new Map<string, number>();
+  for (const b of ledger.blocks) {
+    blockOrderById.set(b.id, b.sourceOrder);
+  }
+
+  const entries: BookmarkMapEntry[] = [];
+  const issues: BookmarkSidecarIssue[] = [];
+
+  // 1. Validate source block ordering (and optional expected round-trip order).
+  validateSourceBlockOrdering(ledger, sourceBlockOrder, input.expectedSourceBlockOrder, issues);
+
+  // 2. Register explicit bookmarks and check duplicates & target block existence.
+  const bookmarks = input.bookmarks ?? [];
+  const bookmarkCounts = countIds(bookmarks, (bm) => bm.bookmarkId);
+  const referencedBookmarkIds = new Set<string>();
+  registerExplicitBookmarks(bookmarks, bookmarkCounts, blockOrderById, entries, issues);
+
+  // 3. Collect field references (REF / HYPERLINK \l anchor) from ledger paragraphs.
+  collectFieldAnchorEntries(ledger, bookmarkCounts, referencedBookmarkIds, entries, issues);
+
+  // 4. Register explicit citations and check duplicates & dangling targets.
+  registerExplicitCitations(
+    input.citations ?? [],
+    blockOrderById,
+    bookmarkCounts,
+    referencedBookmarkIds,
+    entries,
+    issues,
+  );
+
+  // Mark unreferenced bookmarks (non-fatal warning so no bookmark is silently dropped).
+  for (const entry of entries) {
+    if (entry.kind === 'bookmark' && entry.linkageStatus === 'resolved' && !referencedBookmarkIds.has(entry.id)) {
+      entry.linkageStatus = 'unreferenced';
+    }
+  }
+
+  // 5. Integrate footnotes & endnotes using existing prepareDocxNotePlacement.
+  integrateNoteEntriesAndIssues(ledger, entries, issues);
 
   entries.sort((a, b) => a.sourceOrder - b.sourceOrder || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
 

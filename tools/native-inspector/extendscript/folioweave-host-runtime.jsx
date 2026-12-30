@@ -1088,7 +1088,7 @@
       var pg = pages[pgi];
       pageRecords.push({
         id: numericId(pg.id),
-        index: isSafeInt(pg.index) && pg.index >= 0 ? pg.index : pgi,
+        index: pgi,
         name: null,
         bounds: roundBounds(pg.bounds),
         appliedMasterId: refId(pg.appliedMaster)
@@ -1301,6 +1301,9 @@
       }
     });
 
+    if (typeof doc.recompose !== "function") throw new Error("recomposition-unavailable");
+    doc.recompose();
+    if (typeof story.overflows !== "boolean") throw new Error("story-overset-unmeasured");
     var readBackText = story.contents;
     var overflows = Boolean(story.overflows === true);
 
@@ -1342,6 +1345,7 @@
     writeHeartbeat(heartbeatPath, "saving-indd-derivative", { path: expectedOutputPath });
 
     var outFile = new File(expectedOutputPath);
+    if (outFile.exists || !/\.indd$/i.test(expectedOutputPath)) throw new Error("new-indd-output-required");
     doc.save(outFile);
 
     if (doc.saved !== true || doc.modified !== false) {
@@ -1382,18 +1386,14 @@
       preset = app.pdfExportPresets.itemByName(presetName);
     } catch (_ePreset) {}
 
-    if (!preset || !preset.isValid) {
-      if (app.pdfExportPresets && app.pdfExportPresets.length > 0) {
-        preset = app.pdfExportPresets.item(0);
-        presetName = preset.name;
-      } else {
-        throw new Error("pdf-export-preset-not-found:" + presetName);
-      }
+    if (!preset || !preset.isValid || String(preset.name) !== String(presetName)) {
+      throw new Error("approved-pdf-preset-unavailable");
     }
 
     writeHeartbeat(heartbeatPath, "exporting-pdf-proof", { preset: presetName, path: expectedOutputPath });
 
     var pdfFile = new File(expectedOutputPath);
+    if (pdfFile.exists || !/\.pdf$/i.test(expectedOutputPath)) throw new Error("new-proof-output-required");
     var format = (typeof ExportFormat !== "undefined" && ExportFormat.PDF_TYPE) ? ExportFormat.PDF_TYPE : 1952412773;
     doc.exportFile(format, pdfFile, false, preset);
 
@@ -1481,6 +1481,263 @@
     };
   }
 
+  function handleIssueImages(params, heartbeatPath) {
+    var docs = app.documents, apply = params.apply === true;
+    if (docs.length !== 1 || getModalState() !== false || !isArray(params.items) ||
+        !params.items.length || params.items.length > 100 || (!apply && !params.expectedPath)) {
+      throw new Error("image-scope-invalid");
+    }
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath, apply);
+    if ((apply && doc.saved !== false) || (!apply && (!doc.saved || doc.modified))) throw new Error("image-document-state");
+    var dir = new Folder(params.directory);
+    if (!dir.exists || dir.alias || dir.name !== "Links" || dir.fsName !== params.directory) throw new Error("image-directory-invalid");
+    var units = app.scriptPreferences.measurementUnit;
+    var work = [], frames = [], used = {};
+    function near(a, b) { return isFiniteNum(a) && isFiniteNum(b) && Math.abs(a - b) <= 0.25; }
+    function relativeBounds(frame, page) {
+      var b = roundBounds(frame.geometricBounds), p = roundBounds(page.bounds);
+      if (!b || !p) throw new Error("image-bounds-unavailable");
+      return [b[0]-p[0], b[1]-p[1], b[2]-p[0], b[3]-p[1]];
+    }
+    function aligned(frame, page, row) {
+      var rect = relativeBounds(frame, page);
+      for (var k = 0; k < 4; k++) if (!near(rect[k], row.rect[k])) return false;
+      return true;
+    }
+    try {
+      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+      var budget = { totalItems: 0 };
+      var pages = readCollection(doc.pages, "image-page", budget);
+      var groups = {};
+      for (var i = 0; i < params.items.length; i++) {
+        var row = params.items[i], page = pages[row.pageIndex];
+        if (!page || !/^[a-f0-9]{64}$/.test(row.sha256) ||
+            (row.name !== "fw-" + row.sha256 + ".png" && row.name !== "fw-" + row.sha256 + ".jpg") ||
+            (row.fit !== "cover" && row.fit !== "contain")) throw new Error("image-row-invalid");
+        var file = new File(dir.fsName + "/" + row.name);
+        if (!file.exists || file.alias || file.parent.fsName !== dir.fsName) throw new Error("image-file-unavailable");
+        var key = "p" + row.pageIndex;
+        if (!groups[key]) groups[key] = readCollection(page.rectangles, "image-rectangle", budget);
+        var candidates = groups[key], target = null;
+        for (var j = 0; j < candidates.length; j++) {
+          var frame = candidates[j];
+          if (!aligned(frame, page, row)) continue;
+          if (apply && row.emptyGraphicRectangle === true) {
+            if (row.originalName !== "empty-frame" || frame.graphics.length !== 0 ||
+                frame.allPageItems.length !== 0 || frame.contentType !== ContentType.GRAPHIC_TYPE) continue;
+          } else {
+            if (frame.graphics.length !== 1 || frame.images.length !== 1) continue;
+            var link = frame.images.item(0).itemLink;
+            if (!link || !link.isValid || link.name !== (apply ? row.originalName : row.name)) continue;
+          }
+          if (target || frame.locked || !frame.visible || frame.nonprinting || !frame.itemLayer.visible ||
+              frame.itemLayer.locked || frame.itemLayer.printable === false || frame.absoluteRotationAngle !== 0 ||
+              frame.absoluteShearAngle !== 0 || frame.parentPage.id !== page.id) throw new Error("image-frame-unsafe");
+          target = frame;
+        }
+        if (!target || used["f" + target.id]) throw new Error("image-frame-ambiguous");
+        used["f" + target.id] = true;
+        work.push({ frame: target, row: row, page: page, file: file });
+      }
+      for (var n = 0; n < work.length; n++) {
+        var task = work[n], box = task.frame, item = task.row;
+        if (docs.length !== 1 || getModalState() !== false || !doc.isValid ||
+            String(doc.id) !== String(params.expectedNativeDocumentId) || !aligned(box, task.page, item)) {
+          throw new Error("image-target-changed");
+        }
+        if (apply) {
+          writeHeartbeat(heartbeatPath, "placing-image", { index: n });
+          if (item.emptyGraphicRectangle === true) {
+            if (box.graphics.length || box.allPageItems.length || box.contentType !== ContentType.GRAPHIC_TYPE)
+              throw new Error("image-frame-occupied");
+            box.place(task.file, false);
+            if (box.images.length !== 1 || box.graphics.length !== 1) throw new Error("image-place-failed");
+          } else box.images.item(0).itemLink.relink(task.file);
+          if (box.images.item(0).itemLink.status === LinkStatus.LINK_OUT_OF_DATE) box.images.item(0).itemLink.update();
+          box.fit(item.fit === "cover" ? FitOptions.FILL_PROPORTIONALLY : FitOptions.PROPORTIONALLY);
+          box.fit(FitOptions.CENTER_CONTENT);
+        }
+        var image = box.images.item(0), current = image.itemLink;
+        if (!current.isValid || current.status !== LinkStatus.NORMAL || new File(current.filePath).fsName !== task.file.fsName ||
+            !aligned(box, task.page, item) || image.absoluteRotationAngle !== 0 || image.absoluteShearAngle !== 0 ||
+            image.absoluteHorizontalScale <= 0 || image.absoluteVerticalScale <= 0 ||
+            !near(image.absoluteHorizontalScale, image.absoluteVerticalScale)) throw new Error("image-placement-changed");
+        var b = relativeBounds(box, task.page), g = relativeBounds(image, task.page);
+        var dx = g[3] - g[1] - (b[3] - b[1]), dy = g[2] - g[0] - (b[2] - b[0]);
+        if (!near((b[0]+b[2])/2, (g[0]+g[2])/2) || !near((b[1]+b[3])/2, (g[1]+g[3])/2) ||
+            (!near(dx,0) && !near(dy,0)) || (item.fit === "cover" ? dx < -0.25 || dy < -0.25 : dx > 0.25 || dy > 0.25)) {
+          throw new Error("image-fit-mismatch");
+        }
+        frames.push({ frameRef: item.frameRef, sha256: item.sha256, pageIndex: item.pageIndex, bounds: b, graphic: g });
+      }
+      if (!apply && doc.modified) throw new Error("image-inspection-mutated-document");
+      return { ok: true, operation: "issue-images", documentId: numericId(doc.id), applied: apply, frames: frames };
+    } finally {
+      app.scriptPreferences.measurementUnit = units;
+    }
+  }
+
+  function readUniformTracking(story) {
+    try {
+      var ranges = story.textStyleRanges;
+      if (!ranges || !ranges.length || ranges.length > 4096) return null;
+      var value = ranges[0].tracking;
+      if (!isFiniteNum(value)) return null;
+      for (var i = 1; i < ranges.length; i++) if (ranges[i].tracking !== value) return null;
+      return value;
+    } catch (_noTracking) { return null; }
+  }
+
+  // Runs only on the unsaved working copy. Never edit contents or a named style.
+  function handleParagraphFlow(params) {
+    var docs = app.documents, targets = params.targets;
+    if (!targets || !targets.length || targets.length > 100 || docs.length !== 1 ||
+        !isSafeInt(params.expectedNativeDocumentId)) throw new Error("flow-scope");
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
+    function guard() {
+      if (!doc.isValid || doc.saved !== false || docs.length !== 1 || docs[0].id !== doc.id ||
+          doc.id !== params.expectedNativeDocumentId || getModalState() !== false) throw new Error("flow-working-copy");
+    }
+    guard();
+    var stories = readCollection(doc.stories, "story", {totalItems:0});
+    var work = [], edits = [], balanced = 0, keeps = 0, count = 0, seen = {};
+    for (var i=0;i<targets.length;i++) {
+      var t=targets[i], s=null;
+      for (var j=0;j<stories.length;j++) if (numericId(stories[j].id)===t.storyId) s=stories[j];
+      if (!s || seen["s"+s.id] || !t.frameIds.length || s.textContainers.length!==t.frameIds.length ||
+          s.paragraphs.length!==t.paragraphs || (count+=t.paragraphs)>5000) throw new Error("flow-identity");
+      seen["s"+s.id]=true;
+      for (var f=0;f<t.frameIds.length;f++) {
+        var frame=s.textContainers[f];
+        if (numericId(frame.id)!==t.frameIds[f] || frame.locked!==false || frame.itemLayer.locked!==false ||
+            frame.itemLayer.visible!==true || frame.visible!==true) throw new Error("flow-frame");
+      }
+      work.push({story:s,target:t,text:String(s.contents),overflow:s.overflows});
+    }
+    function change(obj,key,value) {
+      var previous=obj[key];
+      if (typeof previous!==typeof value || previous===value) return false;
+      edits.push({obj:obj,key:key,previous:previous});
+      obj[key]=value;
+      return true;
+    }
+    function restore() {
+      guard();
+      for (var r=edits.length-1;r>=0;r--) edits[r].obj[edits[r].key]=edits[r].previous;
+      doc.recompose();
+      for (var w=0;w<work.length;w++) if (String(work[w].story.contents)!==work[w].text ||
+        work[w].story.overflows!==work[w].overflow) throw new Error("flow-restore");
+    }
+    try {
+      for (var a=0;a<work.length;a++) {
+        guard();
+        var entry=work[a], story=entry.story;
+        if (entry.overflow!==false) continue;
+        var last=story.textContainers[story.textContainers.length-1].textFramePreferences;
+        if (last.textColumnCount>1 && change(last,"verticalBalanceColumns",true)) balanced++;
+        var headings={};
+        for (var h=0;h<entry.target.headings.length;h++) headings["p"+entry.target.headings[h]]=true;
+        for (var p=0;p<entry.target.paragraphs;p++) {
+          var para=story.paragraphs.item(p);
+          if (headings["p"+p]) {
+            if (para.keepWithNext===0 && change(para,"keepWithNext",1)) keeps++;
+          } else if (para.lines.length>=4 && para.keepAllLinesTogether===false && para.keepLinesTogether===false) {
+            if (change(para,"keepLinesTogether",true)) {
+              if (para.keepFirstLines<2) change(para,"keepFirstLines",2);
+              if (para.keepLastLines<2) change(para,"keepLastLines",2);
+              keeps++;
+            }
+          }
+        }
+      }
+      doc.recompose();
+      guard();
+      for (var k=0;k<work.length;k++) if (String(work[k].story.contents)!==work[k].text ||
+          work[k].story.overflows!==work[k].overflow) throw new Error("flow-rejected");
+    } catch (failure) {
+      restore();
+      return {ok:true,operation:"paragraph-flow",documentId:String(doc.id),balanced:0,keeps:0,rolledBack:true};
+    }
+    return {ok:true,operation:"paragraph-flow",documentId:String(doc.id),balanced:balanced,keeps:keeps,rolledBack:false};
+  }
+  function handleBoundedTracking(params) {
+    var docs = app.documents;
+    var max = params.maximum;
+    var targets = params.targets;
+    if ((max !== 5 && max !== 10) || !targets || !isSafeInt(targets.length) ||
+        targets.length < 1 || targets.length > 8 || getModalState() !== false ||
+        !docs || docs.length !== 1 || !isSafeInt(params.expectedNativeDocumentId)) throw new Error("fit-scope-invalid");
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
+    var docId = numericId(doc.id);
+    function guard() {
+      if (docId !== String(params.expectedNativeDocumentId) || doc.saved !== false ||
+          docs.length !== 1 || numericId(docs[0].id) !== docId || getModalState() !== false) {
+        throw new Error("fit-working-copy-required");
+      }
+    }
+    guard();
+    var edits = [];
+    var results = [];
+    var stories = readCollection(doc.stories, "story", { totalItems: 0 });
+    for (var i = 0; i < targets.length; i++) {
+      var t = targets[i], story = null;
+      for (var j = 0; j < stories.length; j++) {
+        if (numericId(stories[j].id) === t.storyId) story = stories[j];
+      }
+      if (!story || !isSafeInt(t.position) || t.position < 1 || story.overflows !== true ||
+          readUniformTracking(story) !== 0 || story.characters.length !== t.characters ||
+          story.paragraphs.length !== t.paragraphs || !t.frameIds || !t.frameIds.length ||
+          story.textContainers.length !== t.frameIds.length) throw new Error("fit-story-changed");
+      for (var k = 0; k < t.frameIds.length; k++) {
+        var frame = story.textContainers[k];
+        if (numericId(frame.id) !== t.frameIds[k] || frame.locked !== false || frame.itemLayer.locked !== false ||
+            frame.itemLayer.visible !== true) throw new Error("fit-frame-locked-or-changed");
+      }
+      for (var d = 0; d < edits.length; d++) if (edits[d].id === t.storyId) throw new Error("fit-duplicate");
+      edits.push({ id: t.storyId, story: story, position: t.position, original: String(story.contents) });
+    }
+    var touched = 0;
+    try {
+      for (var a = 0; a < edits.length; a++) {
+        var edit = edits[a], value = 0;
+        if (edit.story.overflows !== true) throw new Error("fit-reflow-changed");
+        while (edit.story.overflows === true && value > -max) {
+          guard();
+          value -= 5;
+          touched = a + 1;
+          edit.story.texts[0].tracking = value;
+          doc.recompose();
+          guard();
+          if (readUniformTracking(edit.story) !== value || String(edit.story.contents) !== edit.original) {
+            throw new Error("fit-content-or-format-changed");
+          }
+        }
+        if (edit.story.overflows !== false) throw new Error("fit-limit-reached");
+        results.push({ position: edit.position, tracking: value, attempts: -value / 5 });
+      }
+      for (var b = 0; b < edits.length; b++) {
+        if (edits[b].story.overflows !== false || String(edits[b].story.contents) !== edits[b].original) {
+          throw new Error("fit-final-recompose-failed");
+        }
+      }
+      return { ok: true, operation: "fit-overset-tracking", documentId: docId, changes: results };
+    } catch (failure) {
+      guard();
+      for (var r = touched - 1; r >= 0; r--) edits[r].story.texts[0].tracking = 0;
+      doc.recompose();
+      guard();
+      for (var v = 0; v < touched; v++) {
+        if (readUniformTracking(edits[v].story) !== 0 || String(edits[v].story.contents) !== edits[v].original ||
+            edits[v].story.overflows !== true) throw new Error("fit-restore-failed");
+      }
+      if (failure && failure.message === "fit-limit-reached") {
+        return { ok:true, operation:"fit-limit-restored", documentId:docId,
+          position:edits[touched - 1].position, maximum:max };
+      }
+      throw failure;
+    }
+  }
+
   function handleInspectComposedDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-inspect-composed-params");
     if (getModalState() !== false) throw new Error("host-in-modal-state");
@@ -1513,6 +1770,15 @@
       throw new Error("expected-path-required");
     }
 
+    var recomposed = false;
+    if (allowUnsaved && params.recomposeBeforeSave === true) {
+      if (doc.saved === true || typeof doc.recompose !== "function") throw new Error("working-copy-recomposition-unavailable");
+      doc.recompose();
+      if (numericId(doc.id) !== id || docs.length !== 1 || getModalState() !== false) {
+        throw new Error("document-changed-during-recomposition");
+      }
+      recomposed = true;
+    }
     var includeStoryContents = params.includeStoryContents !== false;
     var paths = resolveDocumentFilePaths(doc);
     var budget = { totalItems: 0 };
@@ -1558,7 +1824,7 @@
       }
       pageRecords.push({
         id: pgId,
-        index: isSafeInt(pg.index) && pg.index >= 0 ? pg.index : pgi,
+        index: pgi,
         name: boundedText(pg.name),
         spreadId: pgSpreadId,
         bounds: roundBounds(pg.bounds)
@@ -1624,6 +1890,9 @@
         overset: frameOverset,
         columnCount: safeColumnCount(frame),
         characterCount: safeLength(frameChars),
+        lineCount: (function () {
+          try { return safeLength(frame.lines); } catch (_noLines) { return null; }
+        }()),
         contentsPreview: boundedTextSafe(frameContentsVal, 120)
       });
     }
@@ -1714,7 +1983,7 @@
         try {
           rawStoryText = isNothing(story.contents) ? "" : String(story.contents);
         } catch (_eSct) {
-          rawStoryText = "";
+          throw new Error("story-content-unreadable");
         }
         totalStoryChars += rawStoryText.length;
         if (totalStoryChars > MAX_STORY_CHARS) {
@@ -1731,6 +2000,7 @@
         frameIds: sFrameIds,
         containerFrameIds: sContainerIds,
         overset: sOverset,
+        uniformTracking: readUniformTracking(story),
         characterCount: safeLength(sChars),
         paragraphCount: paragraphs.length,
         paragraphs: paragraphRecords,
@@ -1781,9 +2051,47 @@
       }
     } catch (_eUnits) {}
 
+    var rasterEvidence = null;
+    try {
+      var graphics = readCollection(doc.allGraphics, "placed-graphic", budget);
+      var measuredGraphics = [];
+      for (var gi = 0; gi < graphics.length; gi++) {
+        var graphic = graphics[gi];
+        var effective = null;
+        var graphicPage = null;
+        var graphicBounds = null;
+        try {
+          var pair = graphic.effectivePpi;
+          if (pair && pair.length === 2 && typeof pair[0] === "number" && typeof pair[1] === "number" &&
+              isFinite(pair[0]) && isFinite(pair[1]) && pair[0] > 0 && pair[1] > 0) {
+            effective = [pair[0], pair[1]];
+          }
+        } catch (_nonRaster) {}
+        try { graphicPage = refId(graphic.parent.parentPage); } catch (_unpagedGraphic) {}
+        try { graphicBounds = roundBounds(graphic.geometricBounds); } catch (_noGraphicBounds) {}
+        measuredGraphics.push({ pageId: graphicPage, effectivePpi: effective, bounds: graphicBounds });
+      }
+      rasterEvidence = measuredGraphics;
+    } catch (_graphicsUnavailable) { rasterEvidence = null; }
+    var checkedLinks = readCollection(doc.links, "link", budget);
+    var linkSummary = { total: checkedLinks.length, normal: 0, embedded: 0, missing: 0, modified: 0, unknown: 0 };
+    for (var li = 0; li < checkedLinks.length; li++) {
+      try {
+        var linkState = checkedLinks[li].status;
+        if (typeof linkState === "undefined" || linkState === null) linkSummary.unknown++;
+        else if (linkState === LinkStatus.NORMAL) linkSummary.normal++;
+        else if (linkState === LinkStatus.LINK_EMBEDDED) linkSummary.embedded++;
+        else if (linkState === LinkStatus.LINK_MISSING) linkSummary.missing++;
+        else if (linkState === LinkStatus.LINK_OUT_OF_DATE) linkSummary.modified++;
+        else linkSummary.unknown++;
+      } catch (_linkFailure) { linkSummary.unknown++; }
+    }
     var result = {
       ok: true,
       operation: "inspect-composed-document",
+      linkSummary: linkSummary,
+      graphicMeasurements: rasterEvidence,
+      recomposed: recomposed,
       capturedAt: isoNow(),
       document: {
         id: id,
@@ -1903,6 +2211,9 @@
         if (getModalState() !== false) throw new Error("host-in-modal-state-or-unknown");
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
+        if (op === "issue-images") return handleIssueImages(params, heartbeatPath);
+        if (op === "paragraph-flow") return handleParagraphFlow(params);
+        if (op === "fit-overset-tracking") return handleBoundedTracking(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
         if (op === "close-synthetic-fixture") return handleCloseSyntheticFixture(params);
         if (op === "place-docx-target-story") return handlePlaceDocxTargetStory(params, heartbeatPath);

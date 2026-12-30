@@ -537,6 +537,7 @@ test('folioweave-host-runtime.jsx executes place-docx-target-story without globa
     fullName: new InMemoryFile('/tmp/manuscript.indd'),
     saved: true,
     modified: false,
+    recompose() {},
     textPreferences: { typographersQuotes: true },
     stories: {
       length: 1,
