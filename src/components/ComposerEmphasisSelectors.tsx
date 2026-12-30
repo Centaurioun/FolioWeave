@@ -105,7 +105,7 @@ export function ComposerStyleGroupEmphasisSelectors({
 export interface ComposerArticleEmphasisSummaryTableProps {
   emphasisRequirements: ArticleEmphasisRequirements;
   sanitizedEmphasis: CompositionEmphasisStyleMappings | undefined;
-  stylesById: Map<string, IdmlStyleRecord>;
+  stylesById: ReadonlyMap<string, IdmlStyleRecord>;
 }
 
 export function ComposerArticleEmphasisSummaryTable({
@@ -164,7 +164,7 @@ export interface ComposerStyleGroupReviewTableProps {
   styleGroups: ArticleStyleGroupSummary[];
   articleMapping: ArticleComposerMappingState | undefined;
   resolvedEmphasis: ResolvedArticleEmphasisState;
-  stylesById: Map<string, IdmlStyleRecord>;
+  stylesById: ReadonlyMap<string, IdmlStyleRecord>;
 }
 
 export function ComposerStyleGroupReviewTable({

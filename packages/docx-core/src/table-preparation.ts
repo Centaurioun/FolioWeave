@@ -1,282 +1,363 @@
 import { XMLValidator } from 'fast-xml-parser';
-import type { ContentLedgerCell, ContentLedgerTable } from './content-ledger.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import type { ContentLedgerTable } from './content-ledger.ts';
+import {
+  children,
+  consumeNode,
+  getRootTableInspection,
+  is,
+  unique,
+  type ResourceBudget,
+  type RootTableInspection,
+  type XmlNode,
+} from './table-xml.ts';
+import {
+  assemblePreparedCell,
+  collectRawCellContents,
+  extractLedgerNestedTables,
+  processAllCellContents,
+  verifyCellConsistencyAndOrder,
+} from './w02-table-review/cell-content-and-notes.ts';
+import {
+  inspectRowChildren,
+  inspectRowProperties,
+  inspectTableChildren,
+  inspectTableProperties,
+  readCellMergeProperties,
+  readDeclaredGridColumns,
+  resolveCellMergeOrigin,
+} from './w02-table-review/properties-and-merges.ts';
+import {
+  createCellBuildState,
+  createRowMergeTracker,
+  createTableAccumulator,
+  createUnsupportedTable,
+  MAX_TABLE_CELLS,
+  MAX_TABLE_NESTING_DEPTH,
+  MAX_TABLE_ROWS,
+  MAX_TABLE_XML_BYTES,
+  recordCellIssue,
+  type BuildTableInternalResult,
+  type CellBuildContext,
+  type PreparedDocxTable,
+  type PreparedDocxTableCell,
+  type RowBuildContext,
+  type RowMergeTracker,
+  type TableAccumulator,
+  type TableBuildContext,
+} from './w02-table-review/types.ts';
 
-type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
-type MergeState = 'none' | 'restart' | 'continue';
-const MAX_TABLE_NESTING_DEPTH = 16;
+export type {
+  PreparedDocxCellSourceMapEntry,
+  PreparedDocxTable,
+  PreparedDocxTableCell,
+  PreparedDocxTableNoteRef,
+  PreparedDocxTableParagraphSource,
+} from './w02-table-review/types.ts';
 
-export interface PreparedDocxTableCell {
-  sourceOrder: number;
-  gridStart: number;
-  gridSpan: number;
-  horizontalMerge: MergeState;
-  verticalMerge: MergeState;
-  text: string;
-  contents: Array<{ kind: 'paragraph' | 'table'; sourceOrder: number }>;
-  nestedTables: PreparedDocxTable[];
+function buildEmptyInternalResult(reasons: string[]): BuildTableInternalResult {
+  return {
+    table: createUnsupportedTable(reasons),
+    computedTableText: '',
+    observedMerges: new Set<string>(),
+    observedNotes: new Set<string>(),
+    hasVerifiedNotes: false,
+  };
 }
 
-export interface PreparedDocxTable {
-  classification: 'preparation-ready' | 'review-required' | 'unsupported';
-  nativePlacement: 'blocked-goal-a';
-  rows: Array<{ sourceOrder: number; cells: PreparedDocxTableCell[] }>;
-  unsupportedConstructs: string[];
-}
+function processSingleCell(
+  cellCtx: CellBuildContext,
+  rowCells: PreparedDocxTableCell[],
+): { computedCellText: string; gridSpan: number } {
+  const cellState = createCellBuildState();
+  const { ledgerCell, cellPath, gridCursor, tableAcc, rowMerge } = cellCtx;
 
-function nodeTag(node: XmlNode): string | null {
-  return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null;
-}
-
-function children(node: XmlNode): XmlNode[] {
-  const name = nodeTag(node);
-  if (!name) return [];
-  const value = node[name];
-  return Array.isArray(value) ? value as XmlNode[] : [];
-}
-
-function is(node: XmlNode, localName: string): boolean {
-  const name = nodeTag(node);
-  return name === localName || name?.endsWith(`:${localName}`) === true;
-}
-
-function attr(node: XmlNode, localName: string): string | null {
-  for (const [name, value] of Object.entries(node[':@'] ?? {})) {
-    if (name === `@_${localName}` || name.endsWith(`:${localName}`)) return String(value);
+  if (ledgerCell.sourceOrder !== cellCtx.cellIndex) {
+    recordCellIssue(tableAcc, cellState, `table-cell-order-mismatch:${cellPath}`);
   }
-  return null;
+
+  const props = readCellMergeProperties(cellCtx, cellState);
+  const mergeOriginCellPath = resolveCellMergeOrigin(cellCtx, cellState, props);
+  const rawContents = collectRawCellContents(cellCtx, cellState);
+
+  if (rawContents.length !== ledgerCell.contents.length) {
+    recordCellIssue(tableAcc, cellState, `table-cell-content-shape-mismatch:${cellPath}`);
+  }
+
+  const nestedTables = extractLedgerNestedTables(ledgerCell);
+  const rawNestedCount = rawContents.filter((item) => is(item, 'tbl')).length;
+  if (rawNestedCount !== nestedTables.length) {
+    recordCellIssue(tableAcc, cellState, `nested-table-shape-mismatch:${cellPath}`);
+  }
+
+  processAllCellContents({
+    rawContents,
+    cellCtx,
+    cellState,
+    nestedTables,
+    buildNested: buildPreparedTable,
+  });
+  const { computedCellText, contents } = verifyCellConsistencyAndOrder({
+    cellCtx,
+    cellState,
+    props,
+    rawNestedCount,
+    nestedTables,
+  });
+  const { cell, mapEntry } = assemblePreparedCell({
+    cellCtx,
+    cellState,
+    props,
+    mergeOriginCellPath,
+    contents,
+  });
+
+  if (props.vMerge === 'restart') {
+    rowMerge.nextVerticalMerges.set(gridCursor, {
+      gridSpan: props.gridSpan,
+      originCellPath: cellPath,
+      originCell: cell,
+      originMapEntry: mapEntry,
+    });
+  }
+
+  rowCells.push(cell);
+  tableAcc.cellSourceMap.push(mapEntry);
+  return { computedCellText, gridSpan: props.gridSpan };
 }
 
-function unique(values: string[]): string[] { return [...new Set(values)]; }
+function recordRowGridWidth(rowPath: string, gridCursor: number, tableAcc: TableAccumulator): void {
+  if (tableAcc.declaredGridCols !== null && gridCursor !== tableAcc.declaredGridCols) {
+    tableAcc.localUnsupported.push(`table-grid-column-count-mismatch:${rowPath}`);
+  } else if (tableAcc.expectedRowGridWidth === null) {
+    tableAcc.expectedRowGridWidth = gridCursor;
+  } else if (gridCursor !== tableAcc.expectedRowGridWidth) {
+    tableAcc.localUnsupported.push(`inconsistent-row-grid-width:${rowPath}`);
+  }
+}
 
-function acceptedText(nodes: XmlNode[]): string {
-  let text = '';
-  for (const node of nodes) {
-    if ('#text' in node) {
-      text += String(node['#text'] ?? '');
+function processRowCells(
+  xmlCells: XmlNode[],
+  ledgerRow: ContentLedgerTable['rows'][number],
+  rowCtx: RowBuildContext,
+  rowMerge: RowMergeTracker,
+): { cells: PreparedDocxTableCell[]; computedCellTexts: string[]; gridCursor: number } {
+  const { rowIndex, rowPath, tableCtx, tableAcc } = rowCtx;
+  const cells: PreparedDocxTableCell[] = [];
+  const computedCellTexts: string[] = [];
+  let gridCursor = 0;
+
+  for (let cellIndex = 0; cellIndex < xmlCells.length; cellIndex++) {
+    if (tableCtx.budget.exceeded) break;
+    tableCtx.budget.totalCells += 1;
+    const cellPath = `${rowPath}c${cellIndex}`;
+    if (tableCtx.budget.totalCells > MAX_TABLE_CELLS) {
+      tableAcc.localUnsupported.push(`table-cell-limit-exceeded:${cellPath}`);
+      break;
+    }
+    const ledgerCell = ledgerRow.cells[cellIndex];
+    if (!ledgerCell) {
+      tableAcc.localUnsupported.push(`table-cell-missing-ledger:${cellPath}`);
       continue;
     }
-    if (is(node, 'del') || is(node, 'moveFrom') || is(node, 'delText')) continue;
-    if (is(node, 't')) text += acceptedText(children(node));
-    else if (is(node, 'tab')) text += '\t';
-    else if (is(node, 'br') || is(node, 'cr')) text += '\n';
-    else text += acceptedText(children(node));
+    const outcome = processSingleCell(
+      {
+        cellNode: xmlCells[cellIndex],
+        ledgerCell,
+        rowIndex,
+        cellIndex,
+        cellPath,
+        cellCoordinates: [...tableCtx.parentCoordinates, rowIndex, cellIndex],
+        gridCursor,
+        tableCtx,
+        tableAcc,
+        rowMerge,
+      },
+      cells,
+    );
+    computedCellTexts.push(outcome.computedCellText);
+    gridCursor += outcome.gridSpan;
   }
-  return text;
+
+  return { cells, computedCellTexts, gridCursor };
 }
 
-function acceptedCellText(cell: XmlNode, path: string, unsupported: string[], depth: number): string {
-  if (depth > MAX_TABLE_NESTING_DEPTH) {
-    unsupported.push(`table-text-nesting-depth-exceeded:${path}`);
-    return '';
+function processTableRow(rowCtx: RowBuildContext): void {
+  const { rowNode, rowIndex, rowPath, tableCtx, tableAcc } = rowCtx;
+  inspectRowChildren(rowCtx);
+  inspectRowProperties(rowCtx);
+  if (tableCtx.budget.exceeded) return;
+
+  const xmlCells = children(rowNode).filter((item) => is(item, 'tc'));
+  if (xmlCells.length === 0) {
+    tableAcc.localUnsupported.push(`empty-table-row-without-cells:${rowPath}`);
   }
-  const parts: string[] = [];
-  let nestedIndex = 0;
-  for (const child of children(cell)) {
-    if (is(child, 'p')) parts.push(acceptedText(children(child)));
-    else if (is(child, 'tbl')) parts.push(acceptedTableText(child, `${path}:tbl${nestedIndex++}`, unsupported, depth + 1));
-    else if (!is(child, 'tcPr')) unsupported.push(`table-cell-child-unsupported:${nodeTag(child) ?? 'unknown'}`);
+  const ledgerRow = tableCtx.ledger.rows[rowIndex];
+  if (!ledgerRow) {
+    tableAcc.localUnsupported.push(`table-row-missing-ledger:${rowPath}`);
+    return;
   }
-  return parts.join('\n');
+  if (xmlCells.length !== ledgerRow.cells.length) {
+    tableAcc.localUnsupported.push(`table-cell-shape-mismatch:${rowPath}`);
+  }
+  if (ledgerRow.sourceOrder !== rowIndex) {
+    tableAcc.localUnsupported.push(`table-row-order-mismatch:${rowPath}`);
+  }
+
+  const rowMerge = createRowMergeTracker();
+  const { cells, computedCellTexts, gridCursor } = processRowCells(xmlCells, ledgerRow, rowCtx, rowMerge);
+
+  if (ledgerRow.cells.length > xmlCells.length) {
+    tableAcc.localUnsupported.push(`table-cell-missing-xml:${rowPath}`);
+  }
+  recordRowGridWidth(rowPath, gridCursor, tableAcc);
+  tableAcc.rows.push({ sourceOrder: rowIndex, cells });
+  tableAcc.computedRowTexts.push(computedCellTexts.join('\t'));
+  tableAcc.priorVerticalMerges = rowMerge.nextVerticalMerges;
 }
 
-function acceptedTableText(table: XmlNode, path: string, unsupported: string[], depth: number): string {
-  if (depth > MAX_TABLE_NESTING_DEPTH) {
-    unsupported.push(`table-text-nesting-depth-exceeded:${path}`);
-    return '';
+function reconcileSingleLedgerFinding(finding: string, acc: TableAccumulator): void {
+  if (finding.startsWith('merged-or-spanned-table-cell:')) {
+    const kind = finding.split(':').at(-1);
+    if (!kind || !acc.observedMerges.has(kind)) {
+      acc.localUnsupported.push(`unresolved-ledger-merge-construct:${finding}`);
+    }
+    return;
   }
-  return children(table).filter((row) => is(row, 'tr')).map((row, rowIndex) =>
-    children(row).filter((cell) => is(cell, 'tc')).map((cell, cellIndex) =>
-      acceptedCellText(cell, `${path}:r${rowIndex}c${cellIndex}`, unsupported, depth)
-    ).join('\t')
-  ).join('\n');
+  if (finding === 'footnote-reference' || finding === 'endnote-reference') {
+    if (!acc.observedNotes.has(finding)) {
+      acc.localUnsupported.push(`unresolved-ledger-note-construct:${finding}`);
+    }
+    return;
+  }
+  acc.localUnsupported.push(`ledger:${finding}`);
 }
 
-function getTableNode(xml: string): XmlNode | null {
-  const roots = parseSafeDocxXml<XmlNode[]>(xml, 'word/document.xml#table');
-  for (const root of roots) {
-    if (is(root, 'tbl')) return root;
-    const nestedRoot = children(root).find((child) => is(child, 'tbl'));
-    if (nestedRoot) return nestedRoot;
+function reconcileLedgerConstructs(ctx: TableBuildContext, acc: TableAccumulator): void {
+  for (const finding of ctx.ledger.unsupportedConstructs) {
+    reconcileSingleLedgerFinding(finding, acc);
   }
-  return null;
+  if (ctx.ledger.classification === 'unsupported' && ctx.ledger.unsupportedConstructs.length === 0) {
+    acc.localUnsupported.push(`ledger-unsupported-classification-unexplained:${ctx.path}`);
+  }
 }
 
-function mergeProperties(cell: XmlNode, path: string, unsupported: string[]): { gridSpan: number; hMerge: MergeState; vMerge: MergeState } {
-  const tcPr = children(cell).find((child) => is(child, 'tcPr'));
-  const properties = tcPr ? children(tcPr) : [];
-  const read = (name: 'gridSpan' | 'hMerge' | 'vMerge'): XmlNode[] => properties.filter((property) => is(property, name));
-  let gridSpan = 1;
-  const spans = read('gridSpan');
-  if (spans.length > 1) unsupported.push(`duplicate-grid-span:${path}`);
-  if (spans.length) {
-    const raw = attr(spans[0], 'val');
-    const value = raw === null ? NaN : Number(raw);
-    if (!Number.isSafeInteger(value) || value < 1) unsupported.push(`invalid-grid-span:${path}`);
-    else gridSpan = value;
+function resolveTableClassification(
+  findings: string[],
+  ctx: TableBuildContext,
+  acc: TableAccumulator,
+): PreparedDocxTable['classification'] {
+  if (findings.length > 0) return 'unsupported';
+  if (acc.hasVerifiedNotes || ctx.ledger.classification === 'review-required') {
+    return 'review-required';
   }
-  const getMerge = (name: 'hMerge' | 'vMerge'): MergeState => {
-    const nodes = read(name);
-    if (nodes.length > 1) unsupported.push(`duplicate-${name}:${path}`);
-    if (!nodes.length) return 'none';
-    const value = attr(nodes[0], 'val');
-    if (value === 'restart') return 'restart';
-    if (value === null || value === '' || value === 'continue') return 'continue';
-    unsupported.push(`invalid-${name}:${path}:${value}`);
-    return 'none';
-  };
-  return { gridSpan, hMerge: getMerge('hMerge'), vMerge: getMerge('vMerge') };
+  return 'preparation-ready';
 }
 
-function buildPreparedTable(
-  tableNode: XmlNode,
-  ledger: ContentLedgerTable,
-  path: string,
-  unsupported: string[],
-  depth: number,
-): PreparedDocxTable {
-  if (depth > MAX_TABLE_NESTING_DEPTH) {
-    unsupported.push(`table-nesting-depth-exceeded:${path}`);
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: [`table-nesting-depth-exceeded:${path}`] };
+function buildPreparedTable(ctx: TableBuildContext): BuildTableInternalResult {
+  if (ctx.depth > MAX_TABLE_NESTING_DEPTH) {
+    return buildEmptyInternalResult([
+      `table-text-nesting-depth-exceeded:${ctx.path}`,
+      `table-nesting-depth-exceeded:${ctx.path}`,
+    ]);
   }
 
-  const xmlRows = children(tableNode).filter((item) => is(item, 'tr'));
-  const observedMerges = new Set<string>();
-  if (xmlRows.length !== ledger.rows.length) unsupported.push(`table-row-shape-mismatch:${path}`);
-  const rows: PreparedDocxTable['rows'] = [];
-  let priorVerticalMerges = new Map<number, number>();
+  const acc = createTableAccumulator();
+  if (!consumeNode(ctx.budget, ctx.path, acc.localUnsupported)) {
+    return buildEmptyInternalResult(unique(acc.localUnsupported));
+  }
+
+  inspectTableChildren(ctx, acc);
+  inspectTableProperties(ctx, acc);
+  acc.declaredGridCols = readDeclaredGridColumns(ctx, acc);
+  acc.expectedRowGridWidth = acc.declaredGridCols;
+
+  const xmlRows = children(ctx.tableNode).filter((item) => is(item, 'tr'));
+  if (xmlRows.length !== ctx.ledger.rows.length) {
+    acc.localUnsupported.push(`table-row-shape-mismatch:${ctx.path}`);
+  }
 
   for (let rowIndex = 0; rowIndex < xmlRows.length; rowIndex++) {
-    const xmlCells = children(xmlRows[rowIndex]).filter((item) => is(item, 'tc'));
-    const ledgerRow = ledger.rows[rowIndex];
-    if (!ledgerRow) {
-      unsupported.push(`table-row-missing-ledger:${path}:r${rowIndex}`);
-      continue;
+    if (ctx.budget.exceeded) break;
+    ctx.budget.totalRows += 1;
+    if (ctx.budget.totalRows > MAX_TABLE_ROWS) {
+      acc.localUnsupported.push(`table-row-limit-exceeded:${ctx.path}:r${rowIndex}`);
+      break;
     }
-    if (xmlCells.length !== ledgerRow.cells.length) unsupported.push(`table-cell-shape-mismatch:${path}:r${rowIndex}`);
-    if (ledgerRow.sourceOrder !== rowIndex) unsupported.push(`table-row-order-mismatch:${path}:r${rowIndex}`);
-
-    const cells: PreparedDocxTableCell[] = [];
-    let gridCursor = 0;
-    let previousHorizontalMerge: MergeState = 'none';
-    const nextVerticalMerges = new Map<number, number>();
-    for (let cellIndex = 0; cellIndex < xmlCells.length; cellIndex++) {
-      const ledgerCell = ledgerRow.cells[cellIndex];
-      if (!ledgerCell) {
-        unsupported.push(`table-cell-missing-ledger:${path}:r${rowIndex}c${cellIndex}`);
-        continue;
-      }
-      if (ledgerCell.sourceOrder !== cellIndex) unsupported.push(`table-cell-order-mismatch:${path}:r${rowIndex}c${cellIndex}`);
-      const cellPath = `${path}:r${rowIndex}c${cellIndex}`;
-      if (acceptedCellText(xmlCells[cellIndex], cellPath, unsupported, depth) !== ledgerCell.text) unsupported.push(`table-cell-text-mismatch:${cellPath}`);
-      const properties = mergeProperties(xmlCells[cellIndex], cellPath, unsupported);
-      if (properties.gridSpan > 1) observedMerges.add('gridSpan');
-      if (properties.hMerge !== 'none') observedMerges.add('hMerge');
-      if (properties.vMerge !== 'none') observedMerges.add('vMerge');
-      if (properties.vMerge === 'continue' && priorVerticalMerges.get(gridCursor) !== properties.gridSpan) {
-        unsupported.push(`invalid-vertical-merge-continuation:r${rowIndex}c${cellIndex}`);
-      }
-      if (properties.vMerge === 'restart' || (properties.vMerge === 'continue' && priorVerticalMerges.get(gridCursor) === properties.gridSpan)) {
-        nextVerticalMerges.set(gridCursor, properties.gridSpan);
-      }
-      if (properties.hMerge === 'continue' && previousHorizontalMerge !== 'restart' && previousHorizontalMerge !== 'continue') {
-        unsupported.push(`invalid-horizontal-merge-continuation:r${rowIndex}c${cellIndex}`);
-      }
-      previousHorizontalMerge = properties.hMerge;
-
-      const rawContents = children(xmlCells[cellIndex]).filter((item) => is(item, 'p') || is(item, 'tbl'));
-      for (const child of children(xmlCells[cellIndex])) {
-        if (!is(child, 'p') && !is(child, 'tbl') && !is(child, 'tcPr')) {
-          unsupported.push(`table-cell-child-unsupported:${nodeTag(child) ?? 'unknown'}`);
-        }
-      }
-      if (rawContents.length !== ledgerCell.contents.length) unsupported.push(`table-cell-content-shape-mismatch:${cellPath}`);
-      for (let contentIndex = 0; contentIndex < Math.max(rawContents.length, ledgerCell.contents.length); contentIndex++) {
-        const xmlContent = rawContents[contentIndex];
-        const ledgerContent = ledgerCell.contents[contentIndex];
-        if (!xmlContent || !ledgerContent) continue;
-        const xmlKind = is(xmlContent, 'p') ? 'paragraph' : 'table';
-        if (ledgerContent.sourceOrder !== contentIndex || ledgerContent.kind !== xmlKind) {
-          unsupported.push(`table-cell-content-order-mismatch:${cellPath}`);
-          continue;
-        }
-        if (xmlKind === 'paragraph' && ledgerContent.kind === 'paragraph'
-          && acceptedText(children(xmlContent)) !== ledgerContent.paragraph.text) {
-          unsupported.push(`table-cell-paragraph-text-mismatch:${cellPath}:content${contentIndex}`);
-        }
-      }
-
-      const rawNested = children(xmlCells[cellIndex]).filter((item) => is(item, 'tbl'));
-      const ledgerNested = ledgerCell.contents.filter((content) => content.kind === 'table').map((content) => content.table);
-      const nestedTables = ledgerNested.length ? ledgerNested : ledgerCell.nestedTables;
-      if (rawNested.length !== nestedTables.length) unsupported.push(`nested-table-shape-mismatch:${cellPath}`);
-      const preparedNested = rawNested.flatMap((nestedNode, index) => {
-        const nestedLedger = nestedTables[index];
-        return nestedLedger ? [buildPreparedTable(nestedNode, nestedLedger, `${cellPath}:tbl${index}`, unsupported, depth + 1)] : [];
-      });
-      const contents = ledgerCell.contents.map((content, contentIndex) => {
-        if (content.sourceOrder !== contentIndex) unsupported.push(`table-cell-content-order-mismatch:${cellPath}`);
-        return { kind: content.kind, sourceOrder: content.sourceOrder };
-      });
-      if (!contents.length && (ledgerCell.paragraphs.length || nestedTables.length)) {
-        unsupported.push(`table-content-order-unavailable:${cellPath}`);
-      }
-      cells.push({
-        sourceOrder: ledgerCell.sourceOrder,
-        gridStart: gridCursor,
-        gridSpan: properties.gridSpan,
-        horizontalMerge: properties.hMerge,
-        verticalMerge: properties.vMerge,
-        text: ledgerCell.text,
-        contents,
-        nestedTables: preparedNested,
-      });
-      gridCursor += properties.gridSpan;
-    }
-    if (ledgerRow.cells.length > xmlCells.length) unsupported.push(`table-cell-missing-xml:${path}:r${rowIndex}`);
-    rows.push({ sourceOrder: rowIndex, cells });
-    priorVerticalMerges = nextVerticalMerges;
+    processTableRow({
+      rowNode: xmlRows[rowIndex],
+      rowIndex,
+      rowPath: `${ctx.path}:r${rowIndex}`,
+      tableCtx: ctx,
+      tableAcc: acc,
+    });
   }
 
-  const nonMergeLedgerFindings = ledger.unsupportedConstructs.filter((item) => !item.startsWith('merged-or-spanned-table-cell:'));
-  unsupported.push(...nonMergeLedgerFindings.map((item) => `ledger:${item}`));
-  if (ledger.classification === 'unsupported' && ledger.unsupportedConstructs.length === 0) {
-    unsupported.push(`ledger-unsupported-classification-unexplained:${path}`);
+  reconcileLedgerConstructs(ctx, acc);
+  const findings = unique(acc.localUnsupported);
+
+  return {
+    table: {
+      classification: resolveTableClassification(findings, ctx, acc),
+      nativePlacement: 'blocked-goal-a',
+      rows: acc.rows,
+      unsupportedConstructs: findings,
+      gridColumnCount: acc.expectedRowGridWidth ?? 0,
+      cellSourceMap: acc.cellSourceMap,
+    },
+    computedTableText: acc.computedRowTexts.join('\n'),
+    observedMerges: acc.observedMerges,
+    observedNotes: acc.observedNotes,
+    hasVerifiedNotes: acc.hasVerifiedNotes,
+  };
+}
+
+function validateRootTableXml(tableXml: string): { tableNode: XmlNode } | { failureCode: string } {
+  if (Buffer.byteLength(tableXml, 'utf8') > MAX_TABLE_XML_BYTES) {
+    return { failureCode: 'table-xml-size-limit-exceeded' };
   }
-  for (const finding of ledger.unsupportedConstructs.filter((item) => item.startsWith('merged-or-spanned-table-cell:'))) {
-    const kind = finding.split(':').at(-1);
-    if (kind && !observedMerges.has(kind)) unsupported.push(`unresolved-ledger-merge-construct:${finding}`);
+  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(tableXml)) {
+    return { failureCode: 'unsafe-xml-declaration' };
   }
-  return { classification: 'preparation-ready', nativePlacement: 'blocked-goal-a', rows, unsupportedConstructs: [] };
+  if (XMLValidator.validate(tableXml) !== true) {
+    return { failureCode: 'malformed-table-xml' };
+  }
+  let inspection: RootTableInspection;
+  try {
+    inspection = getRootTableInspection(tableXml);
+  } catch {
+    return { failureCode: 'table-xml-parser-refused' };
+  }
+  if (inspection.tables.length === 0) return { failureCode: 'table-xml-root-missing' };
+  if (inspection.tables.length > 1) return { failureCode: 'multiple-root-tables-unsupported' };
+  if (inspection.hasUnexpectedSiblings) return { failureCode: 'unexpected-sibling-content-outside-table' };
+  return { tableNode: inspection.tables[0] };
 }
 
 /**
- * Maps Word table merge declarations onto the Content Ledger's ordered cell tree.
+ * Maps Word table merge declarations, empty cells, nested tables, multiple paragraphs,
+ * and cell-local note references onto the Content Ledger's ordered cell tree.
  * This is structural preparation only; native placement still requires Goal A.
  */
 export function prepareDocxTablePlacement(tableXml: string, ledger: ContentLedgerTable): PreparedDocxTable {
-  const unsupported: string[] = [];
-  if (tableXml.length > 16 * 1024 * 1024) {
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['table-xml-size-limit-exceeded'] };
+  const validated = validateRootTableXml(tableXml);
+  if ('failureCode' in validated) {
+    return createUnsupportedTable([validated.failureCode]);
   }
-  if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(tableXml)) {
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['unsafe-xml-declaration'] };
-  }
-  if (XMLValidator.validate(tableXml) !== true) {
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['malformed-table-xml'] };
-  }
-  let tableNode: XmlNode | null;
-  try {
-    tableNode = getTableNode(tableXml);
-  } catch {
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['table-xml-parser-refused'] };
-  }
-  if (!tableNode) {
-    return { classification: 'unsupported', nativePlacement: 'blocked-goal-a', rows: [], unsupportedConstructs: ['table-xml-root-missing'] };
-  }
-  const result = buildPreparedTable(tableNode, ledger, 'table', unsupported, 0);
-  const findings = unique(unsupported);
-  if (findings.length) return { ...result, classification: 'unsupported', unsupportedConstructs: findings };
-  if (ledger.classification === 'review-required') return { ...result, classification: 'review-required' };
-  return result;
+
+  const budget: ResourceBudget = {
+    nodesVisited: 0,
+    exceeded: false,
+    totalRows: 0,
+    totalCells: 0,
+    seenNoteKeys: new Set<string>(),
+  };
+  const result = buildPreparedTable({
+    tableNode: validated.tableNode,
+    ledger,
+    path: 'table',
+    parentCoordinates: [],
+    depth: 0,
+    budget,
+  });
+  return result.table;
 }
