@@ -2,6 +2,7 @@ import type {
   DesignDnaDiagnosticReason,
   DesignDnaRecommendation,
   EditorialSectionRole,
+  IssueSectionConstraint,
   LayoutArchetype,
 } from '../../contracts/src/index.ts';
 import { type DesignDnaProvider, isVerifiedRealProvenance } from './design-dna-adapter.ts';
@@ -104,6 +105,30 @@ export function buildDeterministicEditorialSectionId(
 
   assignedIdsByKey.set(key, candidate);
   return candidate;
+}
+
+export function resolveEditorialOverrideSection(options: {
+  sectionLabel: string;
+  validRole: EditorialSectionRole;
+  sectionConstraints: readonly IssueSectionConstraint[];
+  editorialSectionIdsByKey?: Map<string, string>;
+  reservedSectionIds?: ReadonlySet<string>;
+}): { sectionId: string; sectionLabel: string; sectionRole: EditorialSectionRole } {
+  const { sectionLabel, validRole, sectionConstraints, editorialSectionIdsByKey, reservedSectionIds } = options;
+  const matchedConstraint = sectionConstraints.find(
+    (s) => s.sectionLabel === sectionLabel || s.sectionId === sectionLabel
+  );
+  if (matchedConstraint) {
+    return {
+      sectionId: matchedConstraint.sectionId,
+      sectionLabel: matchedConstraint.sectionLabel,
+      sectionRole: (matchedConstraint.sectionRole ?? validRole) as EditorialSectionRole,
+    };
+  }
+  const sectionId = editorialSectionIdsByKey
+    ? buildDeterministicEditorialSectionId(validRole, sectionLabel, editorialSectionIdsByKey, reservedSectionIds)
+    : `sec-${validRole}-${sectionLabel.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/\s+/gu, '-')}`;
+  return { sectionId, sectionLabel, sectionRole: validRole };
 }
 
 export interface ResolvedEditorialArchetypeSelection {

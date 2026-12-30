@@ -30,10 +30,10 @@ import {
   OfflineFallbackDesignDnaProvider,
 } from './design-dna-adapter.ts';
 import {
-  buildDeterministicEditorialSectionId,
   type EditorialArticleOverride,
   indexEditorialOverrides,
   resolveEditorialOverrideArchetype,
+  resolveEditorialOverrideSection,
 } from './editorial-overrides.ts';
 import { recommendArchetypes, UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 
@@ -114,6 +114,64 @@ export interface WholeIssuePlanningInput {
   claimedEvidenceClassification?: string;
 }
 
+interface ResolvedSectionAssignment {
+  sectionId: string;
+  sectionLabel: string;
+  sectionRole: EditorialSectionRole;
+}
+
+interface ArticleArchetypeResolution {
+  archetypeCandidates: string[];
+  bindingStatus: 'unassigned' | 'inferred' | 'confirmed';
+  primaryDnaRec?: DesignDnaRecommendation;
+  matchedFallbackArch?: LayoutArchetype;
+  noMatchDiagnostics: DesignDnaDiagnosticReason[];
+  provenanceVerified: boolean;
+  notes: string;
+}
+
+interface UnscheduledEntry {
+  article: StructuredArticle;
+  classification: ArticleClassificationReport;
+  sectionId: string;
+  sectionLabel: string;
+  sectionRole: EditorialSectionRole;
+  sectionSortKey: number;
+  articleLock?: LockedArticleConstraint;
+  editorialOverride?: EditorialArticleOverride;
+  originalIndex: number;
+  placement: PlannedArticlePlacement;
+}
+
+function resolvePersistedSectionAssignment(
+  classification: ArticleClassificationReport,
+  article: StructuredArticle,
+  articleLock: LockedArticleConstraint | undefined,
+  persistedSectionId: string,
+  sectionConstraintById?: ReadonlyMap<string, IssueSectionConstraint>
+): ResolvedSectionAssignment {
+  const constraint = sectionConstraintById?.get(persistedSectionId);
+  if (!constraint) {
+    throw new Error(
+      `UNKNOWN_SECTION_MEMBERSHIP: Article ${article.articleId} references missing section ${persistedSectionId}.`
+    );
+  }
+  if (
+    articleLock?.lockedSectionLabel &&
+    articleLock.lockedSectionLabel !== constraint.sectionLabel &&
+    articleLock.lockedSectionLabel !== constraint.sectionId
+  ) {
+    throw new Error(
+      `LOCKED_SECTION_IDENTITY_LABEL_CONFLICT: Article ${article.articleId} has a locked legacy label that conflicts with section ${persistedSectionId}.`
+    );
+  }
+  const role = (constraint.sectionRole ?? classification.sectionRole?.value ?? 'general') as EditorialSectionRole;
+  if (!CANONICAL_SECTION_ORDER.includes(role)) {
+    throw new Error(`INVALID_SECTION_ROLE: Section ${persistedSectionId} has an unsupported editorial role.`);
+  }
+  return { sectionId: persistedSectionId, sectionLabel: constraint.sectionLabel, sectionRole: role };
+}
+
 function resolveSectionRoleAndLabel(
   classification: ArticleClassificationReport,
   article: StructuredArticle,
@@ -124,22 +182,17 @@ function resolveSectionRoleAndLabel(
   editorialOverride?: EditorialArticleOverride,
   editorialSectionIdsByKey?: Map<string, string>,
   reservedSectionIds?: ReadonlySet<string>
-): {
-  sectionId: string;
-  sectionLabel: string;
-  sectionRole: EditorialSectionRole;
-} {
+): ResolvedSectionAssignment {
   if (sectionIdByArticleId) {
     const persistedSectionId = sectionIdByArticleId.get(article.articleId);
     if (persistedSectionId !== undefined) {
-      const constraint = sectionConstraintById?.get(persistedSectionId);
-      if (!constraint) throw new Error(`UNKNOWN_SECTION_MEMBERSHIP: Article ${article.articleId} references missing section ${persistedSectionId}.`);
-      if (articleLock?.lockedSectionLabel && articleLock.lockedSectionLabel !== constraint.sectionLabel && articleLock.lockedSectionLabel !== constraint.sectionId) {
-        throw new Error(`LOCKED_SECTION_IDENTITY_LABEL_CONFLICT: Article ${article.articleId} has a locked legacy label that conflicts with section ${persistedSectionId}.`);
-      }
-      const role = (constraint.sectionRole ?? classification.sectionRole?.value ?? 'general') as EditorialSectionRole;
-      if (!CANONICAL_SECTION_ORDER.includes(role)) throw new Error(`INVALID_SECTION_ROLE: Section ${persistedSectionId} has an unsupported editorial role.`);
-      return { sectionId: persistedSectionId, sectionLabel: constraint.sectionLabel, sectionRole: role };
+      return resolvePersistedSectionAssignment(
+        classification,
+        article,
+        articleLock,
+        persistedSectionId,
+        sectionConstraintById
+      );
     }
 
     // Partial section constraint plans may include articles that are deliberately unconstrained.
@@ -171,7 +224,9 @@ function resolveSectionRoleAndLabel(
       (classification.sectionRole?.value as EditorialSectionRole | undefined) ??
       'general') as EditorialSectionRole;
     return {
-      sectionId: matchedConstraint?.sectionId ?? `sec-${role}-${articleLock.lockedSectionLabel.toLocaleLowerCase('tr-TR').replace(/\s+/gu, '-')}`,
+      sectionId:
+        matchedConstraint?.sectionId ??
+        `sec-${role}-${articleLock.lockedSectionLabel.toLocaleLowerCase('tr-TR').replace(/\s+/gu, '-')}`,
       sectionLabel: matchedConstraint?.sectionLabel ?? articleLock.lockedSectionLabel,
       sectionRole: role,
     };
@@ -185,31 +240,13 @@ function resolveSectionRoleAndLabel(
 
   // 2b. If article has a non-locking editorial sectionLabel override, preserve it with a deterministic per-label sectionId
   if (editorialOverride?.sectionLabel) {
-    const matchedConstraint = sectionConstraints.find(
-      (s) =>
-        s.sectionLabel === editorialOverride.sectionLabel ||
-        s.sectionId === editorialOverride.sectionLabel
-    );
-    if (matchedConstraint) {
-      return {
-        sectionId: matchedConstraint.sectionId,
-        sectionLabel: matchedConstraint.sectionLabel,
-        sectionRole: (matchedConstraint.sectionRole ?? validRole) as EditorialSectionRole,
-      };
-    }
-    const sectionId = editorialSectionIdsByKey
-      ? buildDeterministicEditorialSectionId(
-          validRole,
-          editorialOverride.sectionLabel,
-          editorialSectionIdsByKey,
-          reservedSectionIds
-        )
-      : `sec-${validRole}-${editorialOverride.sectionLabel.normalize('NFC').toLocaleLowerCase('tr-TR').replace(/\s+/gu, '-')}`;
-    return {
-      sectionId,
+    return resolveEditorialOverrideSection({
       sectionLabel: editorialOverride.sectionLabel,
-      sectionRole: validRole,
-    };
+      validRole,
+      sectionConstraints,
+      editorialSectionIdsByKey,
+      reservedSectionIds,
+    });
   }
 
   // 3. Check if caller provided a sectionConstraint for this role
@@ -223,12 +260,244 @@ function resolveSectionRoleAndLabel(
   }
 
   // Default section ID and label
-  const _ = article;
   return {
     sectionId: `sec-${validRole}`,
     sectionLabel: DEFAULT_TURKISH_SECTION_LABELS[validRole] ?? 'Genel Yazılar',
     sectionRole: validRole,
   };
+}
+
+function resolveArticleArchetypeBinding(
+  article: StructuredArticle,
+  classification: ArticleClassificationReport,
+  effectiveContentRole: EditorialContentRole,
+  articleLock: LockedArticleConstraint | undefined,
+  designDna: DesignDnaProvider,
+  targetEraId: string,
+  fallbackArchetypes?: readonly LayoutArchetype[],
+  editorialOverride?: EditorialArticleOverride,
+  knownArchetypeIds?: ReadonlySet<string>
+): ArticleArchetypeResolution {
+  // 1. Explicit lockedArchetypeId
+  if (articleLock?.lockedArchetypeId) {
+    const lockedArchId = articleLock.lockedArchetypeId;
+    if (designDna.isAvailable()) {
+      designDna.assertEraCompatibility(targetEraId, [lockedArchId]);
+      const dnaArch = designDna.getArchetype(lockedArchId);
+      if (!dnaArch) {
+        return {
+          archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+          bindingStatus: 'unassigned',
+          noMatchDiagnostics: [],
+          provenanceVerified: false,
+          notes: '',
+        };
+      }
+      const provenanceVerified = isVerifiedRealProvenance(dnaArch.provenance, dnaArch.status);
+      const primaryDnaRec: DesignDnaRecommendation = {
+        archetypeId: dnaArch.archetypeId,
+        label: dnaArch.label,
+        pageCount: dnaArch.pageCount,
+        heuristicAffinityScore: 1.0,
+        sourceIssueId: dnaArch.provenance.issueId,
+        ...(dnaArch.provenance.sourceSha256 ? { sourceSha256: dnaArch.provenance.sourceSha256 } : {}),
+        designEraId: dnaArch.designEraId,
+        reviewLifecycleStatus: dnaArch.provenance.reviewLifecycleStatus,
+        factorRationales: ['Kilitli makale arketip ataması.'],
+      };
+      return {
+        archetypeCandidates: [lockedArchId],
+        bindingStatus:
+          dnaArch.provenance.reviewLifecycleStatus === 'approved' && provenanceVerified
+            ? 'confirmed'
+            : 'inferred',
+        primaryDnaRec,
+        noMatchDiagnostics: [],
+        provenanceVerified,
+        notes: `Kilitli arketip ataması (${lockedArchId}).`,
+      };
+    }
+
+    if (fallbackArchetypes) {
+      const matchedFallbackArch = fallbackArchetypes.find((a) => a.archetypeId === lockedArchId);
+      if (!matchedFallbackArch || matchedFallbackArch.status === 'rejected') {
+        throw new Error(
+          `MISSING_OR_UNSUPPORTED_ARCHETYPE: Kilitli "${lockedArchId}" arketipi bulunamadı veya reddedilmiş.`
+        );
+      }
+      // Declared source metadata is not an artifact verification receipt.
+      return {
+        archetypeCandidates: [lockedArchId],
+        bindingStatus: 'inferred',
+        matchedFallbackArch,
+        noMatchDiagnostics: [],
+        provenanceVerified: false,
+        notes: `Kilitli arketip ataması (${lockedArchId}).`,
+      };
+    }
+
+    return {
+      archetypeCandidates: [lockedArchId],
+      bindingStatus: 'inferred',
+      noMatchDiagnostics: [],
+      provenanceVerified: false,
+      notes: `Kilitli arketip ataması (${lockedArchId}).`,
+    };
+  }
+
+  // 1b. Non-locking editorial archetype override
+  if (editorialOverride?.archetypeCandidates) {
+    return resolveEditorialOverrideArchetype({
+      candidates: editorialOverride.archetypeCandidates,
+      designDna,
+      targetEraId,
+      fallbackArchetypes,
+      knownArchetypeIds,
+    });
+  }
+
+  // 2. Active Design DNA provider
+  if (designDna.isAvailable()) {
+    const retrieval = designDna.retrieveArchetypes(
+      targetEraId,
+      effectiveContentRole,
+      classification.manuscriptMetrics
+    );
+    if (retrieval.status === 'matched' && retrieval.recommendations.length > 0) {
+      const primaryDnaRec = retrieval.recommendations[0];
+      const provenanceVerified = isVerifiedRealProvenance({
+        issueId: primaryDnaRec.sourceIssueId,
+        sourceSha256: primaryDnaRec.sourceSha256,
+        reviewLifecycleStatus: primaryDnaRec.reviewLifecycleStatus,
+      });
+      const isApproved = primaryDnaRec.reviewLifecycleStatus === 'approved' && provenanceVerified;
+      return {
+        archetypeCandidates: retrieval.recommendations.slice(0, 3).map((r) => r.archetypeId),
+        bindingStatus: isApproved ? 'confirmed' : 'inferred',
+        primaryDnaRec,
+        noMatchDiagnostics: [],
+        provenanceVerified,
+        notes: `Design DNA eşleşmesi (${primaryDnaRec.archetypeId}, durum=${primaryDnaRec.reviewLifecycleStatus}, kalibre edilmemiş sezgisel uyum=${primaryDnaRec.heuristicAffinityScore}).`,
+      };
+    }
+    const codes = retrieval.diagnosticReasons.map((d) => d.code).join(', ');
+    return {
+      archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+      bindingStatus: 'unassigned',
+      noMatchDiagnostics: retrieval.diagnosticReasons,
+      provenanceVerified: false,
+      notes: `Design DNA eşleşmesi bulunamadı (no-match: ${codes || 'NONE'}). Tasarımcı incelemesi gerekiyor.`,
+    };
+  }
+
+  // 3. Fallback template pool
+  if (fallbackArchetypes && fallbackArchetypes.length > 0) {
+    const recs = recommendArchetypes(article, fallbackArchetypes, 3);
+    if (recs.length > 0 && recs[0].score > 0) {
+      const top = recs[0];
+      const matchedFallbackArch = fallbackArchetypes.find((a) => a.archetypeId === top.archetypeId);
+      // Proposal generation cannot confirm a persisted Story binding.
+      return {
+        archetypeCandidates: recs.map((r) => r.archetypeId),
+        bindingStatus: 'inferred',
+        matchedFallbackArch,
+        noMatchDiagnostics: [],
+        provenanceVerified: false,
+        notes: top.rationale,
+      };
+    }
+    return {
+      archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+      bindingStatus: 'unassigned',
+      noMatchDiagnostics: [
+        {
+          code: 'ROLE_MISMATCH_ALL',
+          message: 'Yedek şablon havuzunda makale yapısıyla eşleşen arketip bulunamadı.',
+        },
+      ],
+      provenanceVerified: false,
+      notes: 'Arketip eşleşmesi bulunamadı (no-match: ROLE_MISMATCH_ALL).',
+    };
+  }
+
+  // 4. Offline no-pool fallback
+  const fallbackResult = designDna.retrieveArchetypes(
+    targetEraId,
+    effectiveContentRole,
+    classification.manuscriptMetrics
+  );
+  return {
+    archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+    bindingStatus: 'unassigned',
+    noMatchDiagnostics: fallbackResult.diagnosticReasons,
+    provenanceVerified: false,
+    notes: 'Onaylı arketip havuzu bağlı değil; sezgisel sayfa aralığı ile taslak oluşturuldu.',
+  };
+}
+
+function orderUnscheduledEntries(
+  unscheduledEntries: readonly UnscheduledEntry[],
+  sectionConstraintById: ReadonlyMap<string, IssueSectionConstraint>
+): UnscheduledEntry[] {
+  const unlockedOrSectionSorted = [...unscheduledEntries].sort((a, b) => {
+    const aEditorialPos = a.editorialOverride?.position;
+    const bEditorialPos = b.editorialOverride?.position;
+    if (aEditorialPos !== undefined && bEditorialPos !== undefined && aEditorialPos !== bEditorialPos) {
+      return aEditorialPos - bEditorialPos;
+    }
+    const aSecStart = sectionConstraintById.get(a.sectionId)?.lockedStartPage;
+    const bSecStart = sectionConstraintById.get(b.sectionId)?.lockedStartPage;
+    if (aSecStart !== undefined && bSecStart !== undefined && aSecStart !== bSecStart) {
+      return aSecStart - bSecStart;
+    }
+    if (a.sectionSortKey !== b.sectionSortKey) {
+      return a.sectionSortKey - b.sectionSortKey;
+    }
+    if (a.sectionId !== b.sectionId) {
+      return a.sectionId.localeCompare(b.sectionId);
+    }
+    const aArtStart = a.articleLock?.lockedStartPage;
+    const bArtStart = b.articleLock?.lockedStartPage;
+    if (aArtStart !== undefined && bArtStart !== undefined && aArtStart !== bArtStart) {
+      return aArtStart - bArtStart;
+    }
+    if (a.originalIndex !== b.originalIndex) {
+      return a.originalIndex - b.originalIndex;
+    }
+    return a.article.articleId.localeCompare(b.article.articleId);
+  });
+
+  // Apply explicit lockedPosition anchoring if any articles specify lockedPosition
+  const finalOrderedEntries: UnscheduledEntry[] = new Array(unscheduledEntries.length);
+  const pinnedEntries: UnscheduledEntry[] = [];
+  const floatingEntries: UnscheduledEntry[] = [];
+
+  for (const entry of unlockedOrSectionSorted) {
+    const pos = entry.articleLock?.lockedPosition;
+    if (pos !== undefined && pos >= 1 && pos <= unscheduledEntries.length) {
+      pinnedEntries.push(entry);
+    } else {
+      floatingEntries.push(entry);
+    }
+  }
+
+  for (const pinned of pinnedEntries) {
+    const targetIdx = pinned.articleLock!.lockedPosition! - 1;
+    if (!finalOrderedEntries[targetIdx]) {
+      finalOrderedEntries[targetIdx] = pinned;
+    } else {
+      floatingEntries.unshift(pinned);
+    }
+  }
+
+  let floatCursor = 0;
+  for (let idx = 0; idx < finalOrderedEntries.length; idx++) {
+    if (!finalOrderedEntries[idx]) {
+      finalOrderedEntries[idx] = floatingEntries[floatCursor++];
+    }
+  }
+
+  return finalOrderedEntries;
 }
 
 /**
@@ -316,19 +585,6 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
   }
 
   // Step 2: Build initial unscheduled placements with section assignments, archetype matching, and page-fit measurement
-  interface UnscheduledEntry {
-    article: StructuredArticle;
-    classification: ArticleClassificationReport;
-    sectionId: string;
-    sectionLabel: string;
-    sectionRole: EditorialSectionRole;
-    sectionSortKey: number;
-    articleLock?: LockedArticleConstraint;
-    editorialOverride?: EditorialArticleOverride;
-    originalIndex: number;
-    placement: PlannedArticlePlacement;
-  }
-
   const unscheduledEntries: UnscheduledEntry[] = [];
 
   for (let i = 0; i < input.articles.length; i++) {
@@ -367,128 +623,25 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
         : article.editorialType
     ) as EditorialContentRole;
 
-    let archetypeCandidates: string[] = [UNASSIGNED_ARCHETYPE_ID];
-    let bindingStatus: 'unassigned' | 'inferred' | 'confirmed' = 'unassigned';
-    let primaryDnaRec: DesignDnaRecommendation | undefined;
-    let matchedFallbackArch: LayoutArchetype | undefined;
-    let noMatchDiagnostics: DesignDnaDiagnosticReason[] = [];
-    let provenanceVerified = false;
-    let notes = '';
-
-    // Check if article has an explicit lockedArchetypeId
-    if (articleLock?.lockedArchetypeId) {
-      const lockedArchId = articleLock.lockedArchetypeId;
-      if (designDna.isAvailable()) {
-        designDna.assertEraCompatibility(targetEraId, [lockedArchId]);
-        const dnaArch = designDna.getArchetype(lockedArchId);
-        if (dnaArch) {
-          provenanceVerified = isVerifiedRealProvenance(dnaArch.provenance, dnaArch.status);
-          primaryDnaRec = {
-            archetypeId: dnaArch.archetypeId,
-            label: dnaArch.label,
-            pageCount: dnaArch.pageCount,
-            heuristicAffinityScore: 1.0,
-            sourceIssueId: dnaArch.provenance.issueId,
-            ...(dnaArch.provenance.sourceSha256 ? { sourceSha256: dnaArch.provenance.sourceSha256 } : {}),
-            designEraId: dnaArch.designEraId,
-            reviewLifecycleStatus: dnaArch.provenance.reviewLifecycleStatus,
-            factorRationales: ['Kilitli makale arketip ataması.'],
-          };
-          archetypeCandidates = [lockedArchId];
-          bindingStatus =
-            dnaArch.provenance.reviewLifecycleStatus === 'approved' && provenanceVerified
-              ? 'confirmed'
-              : 'inferred';
-          notes = `Kilitli arketip ataması (${lockedArchId}).`;
-        }
-      } else if (input.fallbackArchetypes) {
-        matchedFallbackArch = input.fallbackArchetypes.find((a) => a.archetypeId === lockedArchId);
-        if (!matchedFallbackArch || matchedFallbackArch.status === 'rejected') {
-          throw new Error(
-            `MISSING_OR_UNSUPPORTED_ARCHETYPE: Kilitli "${lockedArchId}" arketipi bulunamadı veya reddedilmiş.`
-          );
-        }
-        archetypeCandidates = [lockedArchId];
-        provenanceVerified = false; // Declared source metadata is not an artifact verification receipt.
-        bindingStatus = provenanceVerified ? 'confirmed' : 'inferred';
-        notes = `Kilitli arketip ataması (${lockedArchId}).`;
-      } else {
-        archetypeCandidates = [lockedArchId];
-        bindingStatus = 'inferred';
-        notes = `Kilitli arketip ataması (${lockedArchId}).`;
-      }
-    } else if (editorialOverride?.archetypeCandidates) {
-      const resolvedOverride = resolveEditorialOverrideArchetype({
-        candidates: editorialOverride.archetypeCandidates,
-        designDna,
-        targetEraId,
-        fallbackArchetypes: input.fallbackArchetypes,
-        knownArchetypeIds: input.knownArchetypeIds,
-      });
-      archetypeCandidates = resolvedOverride.archetypeCandidates;
-      bindingStatus = resolvedOverride.bindingStatus;
-      primaryDnaRec = resolvedOverride.primaryDnaRec;
-      matchedFallbackArch = resolvedOverride.matchedFallbackArch;
-      noMatchDiagnostics = resolvedOverride.noMatchDiagnostics;
-      provenanceVerified = resolvedOverride.provenanceVerified;
-      notes = resolvedOverride.notes;
-    } else if (designDna.isAvailable()) {
-      const retrieval = designDna.retrieveArchetypes(
-        targetEraId,
-        effectiveContentRole,
-        classification.manuscriptMetrics
-      );
-      if (retrieval.status === 'matched' && retrieval.recommendations.length > 0) {
-        primaryDnaRec = retrieval.recommendations[0];
-        archetypeCandidates = retrieval.recommendations.slice(0, 3).map((r) => r.archetypeId);
-        provenanceVerified = isVerifiedRealProvenance({
-          issueId: primaryDnaRec.sourceIssueId,
-          sourceSha256: primaryDnaRec.sourceSha256,
-          reviewLifecycleStatus: primaryDnaRec.reviewLifecycleStatus,
-        });
-        const isApproved = primaryDnaRec.reviewLifecycleStatus === 'approved' && provenanceVerified;
-        bindingStatus = isApproved ? 'confirmed' : 'inferred';
-        notes = `Design DNA eşleşmesi (${primaryDnaRec.archetypeId}, durum=${primaryDnaRec.reviewLifecycleStatus}, kalibre edilmemiş sezgisel uyum=${primaryDnaRec.heuristicAffinityScore}).`;
-      } else {
-        noMatchDiagnostics = retrieval.diagnosticReasons;
-        archetypeCandidates = [UNASSIGNED_ARCHETYPE_ID];
-        bindingStatus = 'unassigned';
-        const codes = noMatchDiagnostics.map((d) => d.code).join(', ');
-        notes = `Design DNA eşleşmesi bulunamadı (no-match: ${codes || 'NONE'}). Tasarımcı incelemesi gerekiyor.`;
-      }
-    } else if (input.fallbackArchetypes && input.fallbackArchetypes.length > 0) {
-      const recs = recommendArchetypes(article, input.fallbackArchetypes, 3);
-      if (recs.length > 0 && recs[0].score > 0) {
-        const top = recs[0];
-        matchedFallbackArch = input.fallbackArchetypes.find(
-          (a) => a.archetypeId === top.archetypeId
-        );
-        archetypeCandidates = recs.map((r) => r.archetypeId);
-        provenanceVerified = false; // Proposal generation cannot confirm a persisted Story binding.
-        bindingStatus = provenanceVerified ? 'confirmed' : 'inferred';
-        notes = top.rationale;
-      } else {
-        noMatchDiagnostics = [
-          {
-            code: 'ROLE_MISMATCH_ALL',
-            message: 'Yedek şablon havuzunda makale yapısıyla eşleşen arketip bulunamadı.',
-          },
-        ];
-        archetypeCandidates = [UNASSIGNED_ARCHETYPE_ID];
-        bindingStatus = 'unassigned';
-        notes = 'Arketip eşleşmesi bulunamadı (no-match: ROLE_MISMATCH_ALL).';
-      }
-    } else {
-      const fallbackResult = designDna.retrieveArchetypes(
-        targetEraId,
-        effectiveContentRole,
-        classification.manuscriptMetrics
-      );
-      noMatchDiagnostics = fallbackResult.diagnosticReasons;
-      archetypeCandidates = [UNASSIGNED_ARCHETYPE_ID];
-      bindingStatus = 'unassigned';
-      notes = 'Onaylı arketip havuzu bağlı değil; sezgisel sayfa aralığı ile taslak oluşturuldu.';
-    }
+    const {
+      archetypeCandidates,
+      bindingStatus,
+      primaryDnaRec,
+      matchedFallbackArch,
+      noMatchDiagnostics,
+      provenanceVerified,
+      notes,
+    } = resolveArticleArchetypeBinding(
+      article,
+      classification,
+      effectiveContentRole,
+      articleLock,
+      designDna,
+      targetEraId,
+      input.fallbackArchetypes,
+      editorialOverride,
+      input.knownArchetypeIds
+    );
 
     const pageFitRecord = pageFitAdapter.measureArticleFit({
       articleId: article.articleId,
@@ -550,63 +703,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
   }
 
   // Step 3: Deterministic ordering (Editorial position override -> Section order -> lockedStartPage -> originalIndex -> articleId)
-  const unlockedOrSectionSorted = [...unscheduledEntries].sort((a, b) => {
-    const aEditorialPos = a.editorialOverride?.position;
-    const bEditorialPos = b.editorialOverride?.position;
-    if (aEditorialPos !== undefined && bEditorialPos !== undefined && aEditorialPos !== bEditorialPos) {
-      return aEditorialPos - bEditorialPos;
-    }
-    const aSecStart = sectionConstraintById.get(a.sectionId)?.lockedStartPage;
-    const bSecStart = sectionConstraintById.get(b.sectionId)?.lockedStartPage;
-    if (aSecStart !== undefined && bSecStart !== undefined && aSecStart !== bSecStart) {
-      return aSecStart - bSecStart;
-    }
-    if (a.sectionSortKey !== b.sectionSortKey) {
-      return a.sectionSortKey - b.sectionSortKey;
-    }
-    if (a.sectionId !== b.sectionId) {
-      return a.sectionId.localeCompare(b.sectionId);
-    }
-    const aArtStart = a.articleLock?.lockedStartPage;
-    const bArtStart = b.articleLock?.lockedStartPage;
-    if (aArtStart !== undefined && bArtStart !== undefined && aArtStart !== bArtStart) {
-      return aArtStart - bArtStart;
-    }
-    if (a.originalIndex !== b.originalIndex) {
-      return a.originalIndex - b.originalIndex;
-    }
-    return a.article.articleId.localeCompare(b.article.articleId);
-  });
-
-  // Apply explicit lockedPosition anchoring if any articles specify lockedPosition
-  const finalOrderedEntries: UnscheduledEntry[] = new Array(unscheduledEntries.length);
-  const pinnedEntries = unlockedOrSectionSorted.filter(
-    (e) =>
-      e.articleLock?.lockedPosition !== undefined &&
-      e.articleLock.lockedPosition >= 1 &&
-      e.articleLock.lockedPosition <= unscheduledEntries.length
-  );
-  const floatingEntries = unlockedOrSectionSorted.filter(
-    (e) =>
-      e.articleLock?.lockedPosition === undefined ||
-      e.articleLock.lockedPosition < 1 ||
-      e.articleLock.lockedPosition > unscheduledEntries.length
-  );
-
-  for (const pinned of pinnedEntries) {
-    const targetIdx = pinned.articleLock!.lockedPosition! - 1;
-    if (!finalOrderedEntries[targetIdx]) {
-      finalOrderedEntries[targetIdx] = pinned;
-    } else {
-      floatingEntries.unshift(pinned);
-    }
-  }
-  let floatCursor = 0;
-  for (let idx = 0; idx < finalOrderedEntries.length; idx++) {
-    if (!finalOrderedEntries[idx]) {
-      finalOrderedEntries[idx] = floatingEntries[floatCursor++];
-    }
-  }
+  const finalOrderedEntries = orderUnscheduledEntries(unscheduledEntries, sectionConstraintById);
 
   // Step 4: Compute page schedule & build primary VersionedIssuePlan
   const initialPlacements = finalOrderedEntries.map((e, idx) => ({
