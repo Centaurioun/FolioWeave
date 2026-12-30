@@ -17,6 +17,14 @@ The legacy `create` and `restore` operations continue to handle one `ProjectRepo
 
 The running server holds an exclusive process-level lease for its configured data root. Backup and restore acquire that same lease and fail while the server is active. An existing lease is never reclaimed automatically after a crash; an operator must inspect the process and lock before removing a stale lock. This makes the supported workflow intentionally offline-only. The lease is local-filesystem coordination, not a distributed lock for network filesystems or external writers.
 
+## Read-only artifact observation
+
+`tsx tools/local-artifact-observation.ts <absolute-artifacts-v1-root>` performs a strictly read-only observation of the artifact manifest and its source, derivative, and report object directories. It does not acquire the application-data lease, initialize or repair a store, create a manifest, quarantine files, delete objects, or change permissions. Its read-only filesystem port contains only `lstat`, streaming directory enumeration, and read-only `open` operations. The command prints deterministic finding arrays to stdout and exits with status 2 when it cannot establish a stable observation.
+
+The observation compares root, manifest, managed-directory and object identities while it reads. `stable` means the supported checks detected no change during that pass; it does not provide linearizable snapshot isolation. Concurrent writes may still evade detection on portable filesystems. Unstable or incomplete observations must not be used as reliable recovery plans. Any future remediation must independently acquire the applicable authority and repeat manifest-membership and device/inode checks against current state.
+
+This observation command does not change the existing lease requirements for backup, restore, or other write-capable recovery operations. It is not an executable cleanup plan and does not authorize quarantine, replacement, or deletion. OS-managed access-time updates are outside the application's no-write guarantee.
+
 ## Durable-store policy
 
 | Store | Backup behavior | Reason / restore handling |
