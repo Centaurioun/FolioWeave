@@ -1,0 +1,4 @@
+interface:
+  display_name: "FolioWeave Editorial QC"
+  short_description: "Review editorial fidelity and proof evidence"
+  default_prompt: "Use $folioweave-editorial-qc to check the latest draft."
