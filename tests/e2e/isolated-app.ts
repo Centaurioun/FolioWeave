@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
@@ -37,6 +37,11 @@ async function start() {
       pairingSecret: 'e2e-only-synthetic-local-pairing-secret-123456',
       nativeDiscoveryEnabled: true,
       approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
+    });
+    app.get('/tests/e2e/composer-context-harness.html', (_request, response) => {
+      const html = readFileSync(path.resolve('tests/e2e/composer-context-harness.html'), 'utf8');
+      const token = app.locals.localApiToken as string;
+      response.type('html').send(html.replace('<head>', `<head><meta name="folioweave-local-token" content="${token}" />`));
     });
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
