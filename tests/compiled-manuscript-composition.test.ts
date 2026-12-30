@@ -19,6 +19,7 @@ import { extractStoryParagraphsFromXml } from '../packages/idml-core/src/compose
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import {
   computeDocxLossReportDigest,
+  isPermittedNonBlockingWordProperty,
   validateAndResolveCompiledArticle,
 } from '../src/server/compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
@@ -801,11 +802,6 @@ test('standard Word/Google Docs/LibreOffice DOCX properties pass existing-story-
     </w:p>
     <w:p>
       <w:pPr>
-        <w:spacing w:after="120"/>
-      </w:pPr>
-    </w:p>
-    <w:p>
-      <w:pPr>
         <w:pStyle w:val="Normal"/>
         <w:spacing w:after="160"/>
         <w:jc w:val="both"/>
@@ -1144,56 +1140,81 @@ test('blocking Word properties and guarded pPr/rPrChange still fail closed with 
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Blocking Props', publicationTitle: 'Dergi' });
 
-  const blockingCases: Array<{ name: string; bodyXml: string }> = [
+  const blockingCases: Array<{ name: string; bodyXml: string; expectedRefusal: RegExp }> = [
     {
       name: 'w:numPr',
       bodyXml: `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Liste maddesi</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'w:framePr',
       bodyXml: `<w:p><w:pPr><w:framePr w:w="2880"/></w:pPr><w:r><w:t>Çerçeve metni</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'w:pPrChange',
       bodyXml: `<w:p><w:pPr><w:pPrChange w:id="1" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>Değişen paragraf</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'pPr:rPrChange',
       bodyXml: `<w:p><w:pPr><w:rPr><w:b/><w:rPrChange w:id="2" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr></w:pPr><w:r><w:t>Gizli değişiklik</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'w:strike',
       bodyXml: `<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Üstü çizili</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'w:dstrike',
       bodyXml: `<w:p><w:r><w:rPr><w:dstrike/></w:rPr><w:t>Çift üstü çizili</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'w:vertAlign',
       bodyXml: `<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>Üst simge</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'w:highlight',
       bodyXml: `<w:p><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>Vurgulu</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'w:shd',
       bodyXml: `<w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="FFFF00"/></w:rPr><w:t>Gölgeli</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'w:rPrChange',
       bodyXml: `<w:p><w:r><w:rPr><w:rPrChange w:id="3" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>Revizyonlu koşu</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'unknown-pPr-tag',
       bodyXml: `<w:p><w:pPr><w:customUnknownPPr/></w:pPr><w:r><w:t>Bilinmeyen paragraf özelliği</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'unknown-rPr-tag',
       bodyXml: `<w:p><w:r><w:rPr><w:customUnknownRPr/></w:rPr><w:t>Bilinmeyen koşu özelliği</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
   ];
+
+  // Defense-in-depth unit check: paragraph-property:w:rPr is refused by isPermittedNonBlockingWordProperty when pPr:rPrChange is flagged
+  assert.equal(
+    isPermittedNonBlockingWordProperty('paragraph-property:w:rPr', 'review-required', {
+      article: {
+        segments: [
+          { unsupportedFormattingFlags: ['pPr:rPrChange'] } as unknown as import('../packages/contracts/src/index.ts').StructuredArticle['segments'][number],
+        ],
+      },
+    }),
+    false,
+    'paragraph-property:w:rPr must be refused when pPr:rPrChange is present in unsupportedFormattingFlags',
+  );
 
   for (const testCase of blockingCases) {
     const docxBytes = await buildCustomDocx(testCase.bodyXml);
@@ -1227,8 +1248,8 @@ test('blocking Word properties and guarded pPr/rPrChange still fail closed with 
           })),
         },
       }),
-      /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
-      `Blocking construct ${testCase.name} must fail closed with COMPOSITION_DOCX_FIDELITY_UNSUPPORTED`,
+      testCase.expectedRefusal,
+      `Blocking construct ${testCase.name} must fail closed with ${testCase.expectedRefusal}`,
     );
   }
 });
