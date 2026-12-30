@@ -1,5 +1,4 @@
 import {
-  AIArticleProposal,
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
@@ -30,8 +29,8 @@ import {
 import { apiFetch } from './local-api-token.ts';
 import {
   AI_SUGGESTION_CLIENT_TIMEOUT_MS,
-  type AiSuggestionRequestOptions,
-  postAiSuggestionRequest,
+  suggestArticleOffline,
+  suggestArticleWithAI,
 } from './ai-suggestion-client.ts';
 
 export { AI_SUGGESTION_CLIENT_TIMEOUT_MS };
@@ -509,37 +508,8 @@ export const api = {
     return apiFetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  suggestArticleWithAI(
-    payload: {
-      projectId: string;
-      articleId: string;
-      grant: string;
-    },
-    options: AiSuggestionRequestOptions = {}
-  ): Promise<{ proposal: AIArticleProposal }> {
-    return postAiSuggestionRequest(
-      '/api/ai/suggest-article',
-      payload,
-      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
-      options
-    );
-  },
-
-  suggestArticleOffline(
-    payload: {
-      projectId: string;
-      articleId: string;
-      fallbackReason?: string;
-    },
-    options: AiSuggestionRequestOptions = {}
-  ): Promise<{ proposal: AIArticleProposal }> {
-    return postAiSuggestionRequest(
-      '/api/ai/suggest-article-offline',
-      payload,
-      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
-      options
-    );
-  },
+  suggestArticleWithAI,
+  suggestArticleOffline,
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
     const disclosure = await apiFetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));

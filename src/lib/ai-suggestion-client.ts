@@ -1,3 +1,4 @@
+import type { AIArticleProposal } from '../../packages/contracts/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
 
 export const AI_SUGGESTION_CLIENT_TIMEOUT_MS = 20_000;
@@ -5,6 +6,26 @@ export const AI_SUGGESTION_CLIENT_TIMEOUT_MS = 20_000;
 export interface AiSuggestionRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+
+export interface SuggestArticleWithAIPayload {
+  projectId: string;
+  articleId: string;
+  grant: string;
+}
+
+export interface SuggestArticleOfflinePayload {
+  projectId: string;
+  articleId: string;
+  fallbackReason?: string;
+}
+
+async function parseSuggestionResponse(res: Response): Promise<{ proposal: AIArticleProposal }> {
+  const data = (await res.json().catch(() => ({}))) as { proposal?: AIArticleProposal; error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
+  }
+  return data as { proposal: AIArticleProposal };
 }
 
 function resolveClientTimeoutMs(timeoutMs?: number): number {
@@ -40,12 +61,11 @@ function linkCallerSignal(
   return () => callerSignal.removeEventListener('abort', onAbort);
 }
 
-export async function postAiSuggestionRequest<T>(
+async function postAiSuggestionRequest(
   url: string,
   payload: unknown,
-  parseResponse: (response: Response) => Promise<T>,
   options: AiSuggestionRequestOptions = {}
-): Promise<T> {
+): Promise<{ proposal: AIArticleProposal }> {
   const timeoutMs = resolveClientTimeoutMs(options.timeoutMs);
   const controller = new AbortController();
   const unlinkCallerSignal = linkCallerSignal(controller, options.signal);
@@ -63,7 +83,7 @@ export async function postAiSuggestionRequest<T>(
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
-    return await parseResponse(response);
+    return await parseSuggestionResponse(response);
   } catch (error) {
     return mapAiRequestError(error, timedOut, options.signal);
   } finally {
@@ -71,3 +91,15 @@ export async function postAiSuggestionRequest<T>(
     unlinkCallerSignal();
   }
 }
+
+export const suggestArticleWithAI = (
+  payload: SuggestArticleWithAIPayload,
+  options: AiSuggestionRequestOptions = {}
+): Promise<{ proposal: AIArticleProposal }> =>
+  postAiSuggestionRequest('/api/ai/suggest-article', payload, options);
+
+export const suggestArticleOffline = (
+  payload: SuggestArticleOfflinePayload,
+  options: AiSuggestionRequestOptions = {}
+): Promise<{ proposal: AIArticleProposal }> =>
+  postAiSuggestionRequest('/api/ai/suggest-article-offline', payload, options);
