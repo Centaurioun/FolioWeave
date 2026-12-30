@@ -317,7 +317,8 @@ test('resolvePreferredProjectId, resolveSafeDesignerSelection, and buildProducti
   assert.equal(steps.length, 4);
   assert.equal(steps[0]?.ready, true);
   assert.equal(steps[2]?.detail, '1 makale · v3');
-  assert.equal(steps[3]?.detail, 'approved');
+  assert.equal(steps[3]?.detail, 'Güncel çıktı bekleniyor');
+  assert.equal(steps[3]?.ready,false);
 });
 
 test('resolveSafeDesignerSelection resolves unique bound articles from activeIssuePlan and fails closed on unsafe or ambiguous targets', () => {

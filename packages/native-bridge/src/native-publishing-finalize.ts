@@ -44,6 +44,7 @@ export interface ComposedIdmlQualificationSummary {
   readonly workingCopyPath: string;
   readonly workingCopySha256: string;
   readonly storyOverwriteBypassed: true;
+  readonly issueContinuity?: import('./native-publishing-stages.ts').PublishingStageMutableState['issueContinuity'];
   readonly preSaveMapping: IdmlToNativeIdentityMapping;
   readonly postReopenMapping: IdmlToNativeIdentityMapping;
   readonly preSaveTextFidelity: NativeStoryTextFidelityResult;
@@ -119,6 +120,45 @@ export interface NativePublishingEngineReceipt {
   readonly capturedAt: string;
 }
 
+function resolveSafeCloseTarget(params: {
+  readonly state: PublishingStageMutableState;
+  readonly nativeDocId: number;
+  readonly composedIdmlMode: boolean;
+  readonly workingInddPath: string | null;
+}): {
+  readonly nativeDocumentId: number;
+  readonly expectedPath: string | undefined;
+  readonly allowUnsaved: boolean;
+} {
+  const { state, nativeDocId, composedIdmlMode, workingInddPath } = params;
+  if (state.reopenedHandleRef.current) {
+    return {
+      nativeDocumentId: state.reopenedHandleRef.current.nativeDocumentId,
+      expectedPath: state.reopenedHandleRef.current.filePath,
+      allowUnsaved: false,
+    };
+  }
+  if (state.derivativeReceipt) {
+    return {
+      nativeDocumentId: nativeDocId,
+      expectedPath: state.derivativeReceipt.derivativeInddPath,
+      allowUnsaved: false,
+    };
+  }
+  if (composedIdmlMode) {
+    return {
+      nativeDocumentId: nativeDocId,
+      expectedPath: undefined,
+      allowUnsaved: true,
+    };
+  }
+  return {
+    nativeDocumentId: nativeDocId,
+    expectedPath: workingInddPath ?? undefined,
+    allowUnsaved: false,
+  };
+}
+
 export async function runSafeCloseCleanupStage(params: {
   readonly lock: AcquiredDurableHostLock;
   readonly runner: AppleEventScriptRunner;
@@ -150,29 +190,12 @@ export async function runSafeCloseCleanupStage(params: {
   let closeError: unknown = null;
   let postCloseCount = 0;
   try {
-    const closeTarget = state.reopenedHandleRef.current
-      ? {
-          nativeDocumentId: state.reopenedHandleRef.current.nativeDocumentId,
-          expectedPath: state.reopenedHandleRef.current.filePath,
-          allowUnsaved: false,
-        }
-      : state.derivativeReceipt
-      ? {
-          nativeDocumentId: nativeDocId,
-          expectedPath: state.derivativeReceipt.derivativeInddPath,
-          allowUnsaved: false,
-        }
-      : composedIdmlMode
-      ? {
-          nativeDocumentId: nativeDocId,
-          expectedPath: undefined,
-          allowUnsaved: true,
-        }
-      : {
-          nativeDocumentId: nativeDocId,
-          expectedPath: workingInddPath ?? undefined,
-          allowUnsaved: false,
-        };
+    const closeTarget = resolveSafeCloseTarget({
+      state,
+      nativeDocId,
+      composedIdmlMode,
+      workingInddPath,
+    });
     const closeReceipt = await safeCloseTargetDocument({
       runDir,
       stepName: 'safe-close-target-document',
@@ -205,6 +228,76 @@ export async function runSafeCloseCleanupStage(params: {
     throw closeError;
   }
   return { postCloseCount, closeMs };
+}
+
+async function verifyPostCloseFileDigest(params: {
+  readonly filePath: string;
+  readonly beforeSha256: string;
+  readonly target: 'template-indd' | 'source-docx' | 'composed-idml';
+  readonly catchReasonPrefix: string;
+  readonly mutationReason: string;
+  readonly buildMutationMessage: (afterSha256: string) => string;
+  readonly includeMutationArtifactMetadata: boolean;
+  readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
+  readonly nativeDocId: number;
+  readonly workingInddPath: string;
+  readonly destinationInddPath?: string;
+  readonly destinationPdfPath?: string;
+}): Promise<FileDigestAndStat> {
+  let statAfter: FileDigestAndStat;
+  try {
+    statAfter = await verifyAndHashRegularFile(params.filePath);
+  } catch (verifyErr) {
+    await params.recordPostDispatchBarrier({
+      primaryError: verifyErr,
+      reason: `${params.catchReasonPrefix}: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+      stage: 'source-immutability-check',
+      recordMetadata: {
+        nativeDocId: params.nativeDocId,
+        workingInddPath: params.workingInddPath,
+        destinationInddPath: params.destinationInddPath,
+        destinationPdfPath: params.destinationPdfPath,
+        details: {
+          error: String(verifyErr),
+          step: 'source-immutability-check',
+          target: params.target,
+          beforeSha256: params.beforeSha256,
+        },
+      },
+    });
+    throw verifyErr;
+  }
+  if (statAfter.sha256 !== params.beforeSha256) {
+    const primaryError = new Error(params.buildMutationMessage(statAfter.sha256));
+    await params.recordPostDispatchBarrier({
+      primaryError,
+      reason: params.mutationReason,
+      stage: 'source-immutability-check',
+      recordMetadata: params.includeMutationArtifactMetadata
+        ? {
+            nativeDocId: params.nativeDocId,
+            workingInddPath: params.workingInddPath,
+            destinationInddPath: params.destinationInddPath,
+            destinationPdfPath: params.destinationPdfPath,
+            details: {
+              error: params.mutationReason,
+              step: 'source-immutability-check',
+              beforeSha256: params.beforeSha256,
+              afterSha256: statAfter.sha256,
+            },
+          }
+        : {
+            nativeDocId: params.nativeDocId,
+            workingInddPath: params.workingInddPath,
+            details: {
+              error: params.mutationReason,
+              step: 'source-immutability-check',
+            },
+          },
+    });
+    throw primaryError;
+  }
+  return statAfter;
 }
 
 export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
@@ -241,133 +334,56 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
 
   // Verify original template / composed IDML / source DOCX bytes after close
   if (templateStatBefore && request.templateInddPath) {
-    let templateStatAfter: FileDigestAndStat;
-    try {
-      templateStatAfter = await verifyAndHashRegularFile(request.templateInddPath);
-    } catch (verifyErr) {
-      await recordPostDispatchBarrier({
-        primaryError: verifyErr,
-        reason: `Post-close template integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: workingInddPath ?? plannedWorkingInddPath,
-          destinationInddPath,
-          destinationPdfPath,
-          details: {
-            error: String(verifyErr),
-            step: 'source-immutability-check',
-            target: 'template-indd',
-            beforeSha256: templateStatBefore.sha256,
-          },
-        },
-      });
-      throw verifyErr;
-    }
-    if (templateStatAfter.sha256 !== templateStatBefore.sha256) {
-      const primaryError = new Error(
+    await verifyPostCloseFileDigest({
+      filePath: request.templateInddPath,
+      beforeSha256: templateStatBefore.sha256,
+      target: 'template-indd',
+      catchReasonPrefix: 'Post-close template integrity check failed',
+      mutationReason: 'Source template mutated during run.',
+      buildMutationMessage: () =>
         `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
-      );
-      await recordPostDispatchBarrier({
-        primaryError,
-        reason: 'Source template mutated during run.',
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: workingInddPath ?? plannedWorkingInddPath,
-          destinationInddPath,
-          destinationPdfPath,
-          details: {
-            error: 'Source template mutated during run.',
-            step: 'source-immutability-check',
-            beforeSha256: templateStatBefore.sha256,
-            afterSha256: templateStatAfter.sha256,
-          },
-        },
-      });
-      throw primaryError;
-    }
+      includeMutationArtifactMetadata: true,
+      recordPostDispatchBarrier,
+      nativeDocId,
+      workingInddPath: workingInddPath ?? plannedWorkingInddPath,
+      destinationInddPath,
+      destinationPdfPath,
+    });
   }
 
   let docxStatAfter: FileDigestAndStat | null = null;
   let composedStatAfter: FileDigestAndStat | null = null;
   if (composedIdmlStatBefore && request.composedIdmlPath) {
-    try {
-      docxStatAfter = await verifyAndHashRegularFile(request.docxPath);
-    } catch (verifyErr) {
-      await recordPostDispatchBarrier({
-        primaryError: verifyErr,
-        reason: `Post-close source DOCX integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: plannedWorkingIdmlPath,
-          destinationInddPath,
-          destinationPdfPath,
-          details: {
-            error: String(verifyErr),
-            step: 'source-immutability-check',
-            target: 'source-docx',
-            beforeSha256: docxStat.sha256,
-          },
-        },
-      });
-      throw verifyErr;
-    }
-    if (docxStatAfter.sha256 !== docxStat.sha256) {
-      const primaryError = new Error(
-        `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${docxStatAfter.sha256})`,
-      );
-      await recordPostDispatchBarrier({
-        primaryError,
-        reason: 'Source DOCX mutated during composed IDML run.',
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: plannedWorkingIdmlPath,
-          details: { error: 'Source DOCX mutated during composed IDML run.', step: 'source-immutability-check' },
-        },
-      });
-      throw primaryError;
-    }
-    try {
-      composedStatAfter = await verifyAndHashRegularFile(request.composedIdmlPath);
-    } catch (verifyErr) {
-      await recordPostDispatchBarrier({
-        primaryError: verifyErr,
-        reason: `Post-close composed IDML integrity check failed: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: plannedWorkingIdmlPath,
-          destinationInddPath,
-          destinationPdfPath,
-          details: {
-            error: String(verifyErr),
-            step: 'source-immutability-check',
-            target: 'composed-idml',
-            beforeSha256: composedIdmlStatBefore.sha256,
-          },
-        },
-      });
-      throw verifyErr;
-    }
-    if (composedStatAfter.sha256 !== composedIdmlStatBefore.sha256) {
-      const primaryError = new Error(
-        `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${composedStatAfter.sha256})`,
-      );
-      await recordPostDispatchBarrier({
-        primaryError,
-        reason: 'Composed IDML mutated during run.',
-        stage: 'source-immutability-check',
-        recordMetadata: {
-          nativeDocId,
-          workingInddPath: plannedWorkingIdmlPath,
-          details: { error: 'Composed IDML mutated during run.', step: 'source-immutability-check' },
-        },
-      });
-      throw primaryError;
-    }
+    docxStatAfter = await verifyPostCloseFileDigest({
+      filePath: request.docxPath,
+      beforeSha256: docxStat.sha256,
+      target: 'source-docx',
+      catchReasonPrefix: 'Post-close source DOCX integrity check failed',
+      mutationReason: 'Source DOCX mutated during composed IDML run.',
+      buildMutationMessage: (afterSha256) =>
+        `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${afterSha256})`,
+      includeMutationArtifactMetadata: false,
+      recordPostDispatchBarrier,
+      nativeDocId,
+      workingInddPath: plannedWorkingIdmlPath,
+      destinationInddPath,
+      destinationPdfPath,
+    });
+    composedStatAfter = await verifyPostCloseFileDigest({
+      filePath: request.composedIdmlPath,
+      beforeSha256: composedIdmlStatBefore.sha256,
+      target: 'composed-idml',
+      catchReasonPrefix: 'Post-close composed IDML integrity check failed',
+      mutationReason: 'Composed IDML mutated during run.',
+      buildMutationMessage: (afterSha256) =>
+        `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${afterSha256})`,
+      includeMutationArtifactMetadata: false,
+      recordPostDispatchBarrier,
+      nativeDocId,
+      workingInddPath: plannedWorkingIdmlPath,
+      destinationInddPath,
+      destinationPdfPath,
+    });
   }
 
   if (postCloseCount !== 0) {
@@ -386,6 +402,105 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
   }
 
   return { docxStatAfter, composedStatAfter };
+}
+
+function isComposedIdmlStateComplete(params: {
+  readonly composedIdmlStatBefore: FileDigestAndStat | null;
+  readonly composedPreDispatch: ComposedIdmlPreDispatchResult | null;
+  readonly workingIdmlCopyStat: FileDigestAndStat | null;
+  readonly docxStatAfter: FileDigestAndStat | null;
+  readonly composedStatAfter: FileDigestAndStat | null;
+  readonly state: PublishingStageMutableState;
+}): boolean {
+  const { composedIdmlStatBefore, composedPreDispatch, workingIdmlCopyStat, docxStatAfter, composedStatAfter, state } = params;
+  return (
+    composedIdmlStatBefore !== null &&
+    composedPreDispatch !== null &&
+    workingIdmlCopyStat !== null &&
+    state.preSaveMapping !== null &&
+    state.postReopenMapping !== null &&
+    state.preSaveTextFidelity !== null &&
+    state.postReopenTextFidelity !== null &&
+    state.preSaveTypography !== null &&
+    state.postReopenTypography !== null &&
+    docxStatAfter !== null &&
+    composedStatAfter !== null
+  );
+}
+
+function buildComposedIdmlQualificationSummary(params: {
+  readonly composedMode: 'live-qualification' | 'synthetic-harness';
+  readonly composedIdmlStatBefore: FileDigestAndStat;
+  readonly composedStatAfter: FileDigestAndStat;
+  readonly docxStat: FileDigestAndStat;
+  readonly docxStatAfter: FileDigestAndStat;
+  readonly workingIdmlCopyStat: FileDigestAndStat;
+  readonly state: PublishingStageMutableState;
+}): ComposedIdmlQualificationSummary {
+  const {
+    composedMode,
+    composedIdmlStatBefore,
+    composedStatAfter,
+    docxStat,
+    docxStatAfter,
+    workingIdmlCopyStat,
+    state,
+  } = params;
+  const pdfReceipt = state.pdfReceipt!;
+  return {
+    qualificationEvidenceMode:
+      composedMode === 'live-qualification'
+        ? 'live-poppler-verified'
+        : 'synthetic-harness-non-qualification',
+    liveQualificationAccepted: composedMode === 'live-qualification',
+    composedIdmlPath: composedIdmlStatBefore.canonicalPath,
+    composedIdmlSha256Before: composedIdmlStatBefore.sha256,
+    composedIdmlSha256After: composedStatAfter.sha256,
+    sourceDocxSha256Before: docxStat.sha256,
+    sourceDocxSha256After: docxStatAfter.sha256,
+    workingCopyPath: workingIdmlCopyStat.canonicalPath,
+    workingCopySha256: workingIdmlCopyStat.sha256,
+    storyOverwriteBypassed: true,
+    ...(state.issueContinuity ? { issueContinuity: state.issueContinuity } : {}),
+    preSaveMapping: state.preSaveMapping!,
+    postReopenMapping: state.postReopenMapping!,
+    preSaveTextFidelity: state.preSaveTextFidelity!,
+    postReopenTextFidelity: state.postReopenTextFidelity!,
+    preSaveTypography: state.preSaveTypography!,
+    postReopenTypography: state.postReopenTypography!,
+    pdfPageCount: pdfReceipt.pageCount ?? pdfReceipt.pdfInspection?.pageCount ?? 0,
+    pdfTextStatus: pdfReceipt.pdfTextStatus,
+    ...(pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
+    ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
+  };
+}
+
+function buildPlacementReceiptSummary(params: {
+  readonly composedReady: boolean;
+  readonly effectiveStoryId: string;
+  readonly composedPreDispatch: ComposedIdmlPreDispatchResult | null;
+  readonly state: PublishingStageMutableState;
+}): NativePublishingEngineReceipt['placement'] {
+  const { composedReady, effectiveStoryId, composedPreDispatch, state } = params;
+  if (composedReady) {
+    return {
+      targetStoryId: effectiveStoryId,
+      placedBlockCount: composedPreDispatch!.expectedBlocks.length,
+      placedCharacterCount: state.postReopenTextFidelity!.characterCount,
+      placedParagraphCount: state.postReopenTextFidelity!.paragraphCount,
+      textMatchVerified: true,
+      overflows: false,
+    };
+  }
+  const placementReceipt = state.placementReceipt!;
+  return {
+    targetStoryId: placementReceipt.targetStoryId,
+    placedBlockCount: placementReceipt.placedBlockCount,
+    placedCharacterCount: placementReceipt.placedCharacterCount,
+    placedParagraphCount: placementReceipt.placedParagraphCount,
+    textMatchVerified: placementReceipt.textMatchVerified,
+    overflows: placementReceipt.overflows,
+  };
 }
 
 export async function assembleProvenanceReceiptAndFinalize(params: {
@@ -445,29 +560,19 @@ export async function assembleProvenanceReceiptAndFinalize(params: {
     placementReceipt,
     derivativeReceipt,
     pdfReceipt,
-    preSaveMapping,
-    postReopenMapping,
-    preSaveTextFidelity,
-    postReopenTextFidelity,
-    preSaveTypography,
-    postReopenTypography,
     placementMs,
     derivativeSaveMs,
     pdfExportMs,
   } = state;
 
-  const composedReady =
-    composedIdmlStatBefore !== null &&
-    composedPreDispatch !== null &&
-    workingIdmlCopyStat !== null &&
-    preSaveMapping !== null &&
-    postReopenMapping !== null &&
-    preSaveTextFidelity !== null &&
-    postReopenTextFidelity !== null &&
-    preSaveTypography !== null &&
-    postReopenTypography !== null &&
-    docxStatAfter !== null &&
-    composedStatAfter !== null;
+  const composedReady = isComposedIdmlStateComplete({
+    composedIdmlStatBefore,
+    composedPreDispatch,
+    workingIdmlCopyStat,
+    docxStatAfter,
+    composedStatAfter,
+    state,
+  });
 
   if ((!composedIdmlStatBefore && !placementReceipt) || (composedIdmlStatBefore && !composedReady) || !derivativeReceipt || !pdfReceipt) {
     throw new Error('Publishing pipeline did not complete all stages.');
@@ -494,31 +599,15 @@ export async function assembleProvenanceReceiptAndFinalize(params: {
     .digest('hex');
 
   const composedIdmlQualification: ComposedIdmlQualificationSummary | undefined = composedReady
-    ? {
-        qualificationEvidenceMode:
-          composedMode === 'live-qualification'
-            ? 'live-poppler-verified'
-            : 'synthetic-harness-non-qualification',
-        liveQualificationAccepted: composedMode === 'live-qualification',
-        composedIdmlPath: composedIdmlStatBefore!.canonicalPath,
-        composedIdmlSha256Before: composedIdmlStatBefore!.sha256,
-        composedIdmlSha256After: composedStatAfter!.sha256,
-        sourceDocxSha256Before: docxStat.sha256,
-        sourceDocxSha256After: docxStatAfter!.sha256,
-        workingCopyPath: workingIdmlCopyStat!.canonicalPath,
-        workingCopySha256: workingIdmlCopyStat!.sha256,
-        storyOverwriteBypassed: true,
-        preSaveMapping: preSaveMapping!,
-        postReopenMapping: postReopenMapping!,
-        preSaveTextFidelity: preSaveTextFidelity!,
-        postReopenTextFidelity: postReopenTextFidelity!,
-        preSaveTypography: preSaveTypography!,
-        postReopenTypography: postReopenTypography!,
-        pdfPageCount: pdfReceipt.pageCount ?? pdfReceipt.pdfInspection?.pageCount ?? 0,
-        pdfTextStatus: pdfReceipt.pdfTextStatus,
-        ...(pdfReceipt.extractorTrust !== undefined ? { extractorTrust: pdfReceipt.extractorTrust } : {}),
-        ...(pdfReceipt.pdfInspection !== undefined ? { pdfInspection: pdfReceipt.pdfInspection } : {}),
-      }
+    ? buildComposedIdmlQualificationSummary({
+        composedMode,
+        composedIdmlStatBefore: composedIdmlStatBefore!,
+        composedStatAfter: composedStatAfter!,
+        docxStat,
+        docxStatAfter: docxStatAfter!,
+        workingIdmlCopyStat: workingIdmlCopyStat!,
+        state,
+      })
     : undefined;
 
   const receipt: NativePublishingEngineReceipt = {
@@ -537,23 +626,12 @@ export async function assembleProvenanceReceiptAndFinalize(params: {
       sha256: docxStat.sha256,
       sizeBytes: docxStat.sizeBytes,
     },
-    placement: composedReady
-      ? {
-          targetStoryId: effectiveStoryId,
-          placedBlockCount: composedPreDispatch!.expectedBlocks.length,
-          placedCharacterCount: postReopenTextFidelity!.characterCount,
-          placedParagraphCount: postReopenTextFidelity!.paragraphCount,
-          textMatchVerified: true,
-          overflows: false,
-        }
-      : {
-          targetStoryId: placementReceipt!.targetStoryId,
-          placedBlockCount: placementReceipt!.placedBlockCount,
-          placedCharacterCount: placementReceipt!.placedCharacterCount,
-          placedParagraphCount: placementReceipt!.placedParagraphCount,
-          textMatchVerified: placementReceipt!.textMatchVerified,
-          overflows: placementReceipt!.overflows,
-        },
+    placement: buildPlacementReceiptSummary({
+      composedReady,
+      effectiveStoryId,
+      composedPreDispatch,
+      state,
+    }),
     derivativeIndd: {
       path: derivativeReceipt.derivativeInddPath,
       sha256: derivativeReceipt.derivativeSha256,
