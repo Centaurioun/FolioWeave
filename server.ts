@@ -20,7 +20,7 @@ import {
 } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
+import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation, type WriterFenceToken } from './src/server/writer-authority.ts';
 import { assertAuxiliaryFsFenceBinding, createFencedAuxiliaryFs, createOwnedTokenFileController, createReadOnlyAuxiliaryFs, type FencedAuxiliaryFs } from './src/server/fenced-auxiliary-fs.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import { NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
@@ -176,9 +176,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
-  const auxiliaryFs = writerFenceToken
-    ? (options.auxiliaryFs ? (assertAuxiliaryFsFenceBinding(options.auxiliaryFs, writerFenceToken), options.auxiliaryFs) : createFencedAuxiliaryFs(writerFenceToken))
-    : createReadOnlyAuxiliaryFs();
+  const auxiliaryFs = resolveAuxiliaryFs(writerFenceToken, options.auxiliaryFs);
   const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...(options.now ? { now: options.now } : {}),
     ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
@@ -648,6 +646,56 @@ export async function attachSpaFrontend(
   return { close: async () => {} };
 }
 
+function resolveAuxiliaryFs(
+  writerFenceToken: WriterFenceToken | undefined,
+  provided?: FencedAuxiliaryFs,
+): FencedAuxiliaryFs {
+  if (!writerFenceToken) return createReadOnlyAuxiliaryFs();
+  if (!provided) return createFencedAuxiliaryFs(writerFenceToken);
+  assertAuxiliaryFsFenceBinding(provided, writerFenceToken);
+  return provided;
+}
+
+function resolveServerPort(rawPort: string | undefined): number {
+  const port = rawPort ? Number(rawPort) : 3000;
+  const inRange = port >= 1 && port <= 65_535;
+  if (!Number.isInteger(port) || !inRange) {
+    throw new Error(`Invalid PORT value: ${rawPort}`);
+  }
+  return port;
+}
+
+function registerServerShutdownHandlers(
+  listener: ReturnType<typeof listenLocalOnly>,
+  spa: { close: () => Promise<void> },
+  lease: Awaited<ReturnType<typeof acquireProjectWriterLease>>,
+  tokenFile: ReturnType<typeof createOwnedTokenFileController>,
+): void {
+  let shutdownStarted = false;
+  const handleSignal = () => shutdown('SIGTERM');
+  const handleInterrupt = () => shutdown('SIGINT');
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    const shutdownKeepAlive = setInterval(() => {
+      console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
+    }, 30_000);
+    void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: () => tokenFile.cleanup() }).then(({ spaError }) => {
+      clearInterval(shutdownKeepAlive);
+      if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+      process.removeListener('SIGTERM', handleSignal);
+      process.removeListener('SIGINT', handleInterrupt);
+      process.kill(process.pid, signal);
+    }, (error) => {
+      const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+      console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
+    });
+  };
+  process.on('SIGTERM', handleSignal);
+  process.on('SIGINT', handleInterrupt);
+  process.once('exit', () => { tokenFile.cleanupSync(); lease.releaseSync(); });
+}
+
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
   const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
@@ -661,10 +709,7 @@ async function startServer() {
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
       process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     }
-    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
-    }
+    const port = resolveServerPort(process.env.PORT);
     const app = await createAppServer({ dataRoot, projectRepository: repository, port, auxiliaryFs, ...(approvalKey ? { approvalHmacKey: approvalKey } : {}) });
     await tokenFile.write(app.locals.localApiToken as string);
 
@@ -679,31 +724,7 @@ async function startServer() {
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    const cleanup = () => { tokenFile.cleanupSync(); lease.releaseSync(); };
-    let shutdownStarted = false;
-    let shutdownKeepAlive: NodeJS.Timeout | undefined;
-    const shutdown = (signal: NodeJS.Signals) => {
-      if (shutdownStarted) return;
-      shutdownStarted = true;
-      shutdownKeepAlive = setInterval(() => {
-        console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
-      }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: () => tokenFile.cleanup() }).then(({ spaError }) => {
-        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
-      });
-    };
-    const handleSignal = () => shutdown('SIGTERM');
-    const handleInterrupt = () => shutdown('SIGINT');
-    process.on('SIGTERM', handleSignal);
-    process.on('SIGINT', handleInterrupt);
-    process.once('exit', cleanup);
+    registerServerShutdownHandlers(listener, spa, lease, tokenFile);
   } catch (error) {
     await tokenFile.cleanup();
     lease.releaseSync();
