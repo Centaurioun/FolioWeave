@@ -1,3 +1,73 @@
+const expectedReadOnlyTools = [
+  'compare_design_eras',
+  'compare_issue_schedules',
+  'compare_layout_references',
+  'compare_manuscript_versions',
+  'compare_native_pages',
+  'compare_publication_templates',
+  'compare_returned_idml',
+  'get_delivery_package',
+  'get_issue_content_ledger',
+  'get_issue_progress',
+  'get_manuscript_findings',
+  'get_native_proof_summary',
+  'get_native_run_status',
+  'get_page_preview',
+  'get_pending_decisions',
+  'get_production_guide',
+  'get_project_overview',
+  'get_publication_design',
+  'get_spread_preview',
+  'inspect_design_recurrence',
+  'inspect_image_plan',
+  'inspect_issue_page_order',
+  'inspect_layout_dependencies',
+  'inspect_layout_targets',
+  'inspect_manuscript',
+  'inspect_manuscript_styles',
+  'inspect_production_readiness',
+  'inspect_profile_matches',
+  'inspect_template_remainders',
+  'inspect_word_objects',
+  'list_image_replacement_options',
+  'list_issue_outputs',
+  'list_issue_plans',
+  'list_layout_references',
+  'list_manuscripts',
+  'list_project_page',
+  'list_projects',
+  'list_proof_spreads',
+  'next_issue_step',
+  'plan_controlled_fit',
+  'plan_issue_pages',
+  'prepare_issue',
+  'preview_idml_composition',
+  'preview_image_plan',
+  'preview_issue_budget',
+  'preview_issue_images',
+  'preview_issue_media',
+  'preview_issue_revision',
+  'preview_issue_styles',
+  'preview_ordered_bindings',
+  'preview_retouch_revision',
+  'preview_revision_impact',
+  'preview_revision_reuse',
+  'preview_story_continuation',
+  'preview_tail_pages',
+  'preview_word_transfer',
+  'production_doctor',
+  'rank_image_frames',
+  'rank_issue_templates',
+  'recommend_issue_template',
+  'reconcile_issue_text',
+  'review_issue_manuscripts',
+  'review_issue_mappings',
+  'review_issue_sources',
+  'review_native_proof',
+  'review_section_pages',
+  'suggest_article_layouts',
+  'suggest_story_allocation',
+];
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -243,7 +313,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   });
 
   const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
-  assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+  assert.deepEqual(tools, expectedReadOnlyTools);
 
   const listed = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(listed.isError, undefined);
@@ -359,7 +429,7 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   await client.connect(transport);
   try {
     const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
-    assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+    assert.deepEqual(tools, expectedReadOnlyTools);
 
     const listResponse = await client.callTool({ name: 'list_projects', arguments: {} });
     assert.equal(listResponse.isError, undefined);
@@ -556,7 +626,7 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
 
   // Existing MCP tool admission policy remains unchanged
   const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
-  assert.deepEqual(tools, ['get_project_overview', 'list_projects']);
+  assert.deepEqual(tools, expectedReadOnlyTools);
   assert.equal((await client.callTool({ name: 'run_command', arguments: { command: 'pwd' } })).isError, true);
 
   const listed = await client.callTool({ name: 'list_projects', arguments: {} });
