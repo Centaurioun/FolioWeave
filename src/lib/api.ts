@@ -28,6 +28,12 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
+import {
+  clearProjectSnapshotCache,
+  fetchProjectSnapshot,
+} from './project-snapshot-cache.ts';
+
+export { clearProjectSnapshotCache };
 
 export interface EditorialOverrideTraceDto {
   schemaVersion: string;
@@ -230,20 +236,6 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
-type CompactWorkspaceSnapshot = Omit<WorkspaceSnapshot, 'archetypes'> & {
-  archetypes?: LayoutArchetype[];
-};
-
-const snapshotEtagCache = new Map<string, { etag: string; snapshot: WorkspaceSnapshot }>();
-
-export function clearProjectSnapshotCache(projectId?: string): void {
-  if (projectId !== undefined) {
-    snapshotEtagCache.delete(projectId);
-    return;
-  }
-  snapshotEtagCache.clear();
-}
-
 export interface IssuePlanOptimizePreviewPayload {
   planId?: string;
   expectedVersion?: number;
@@ -293,33 +285,8 @@ export const api = {
     }).then((r) => handleJson<{ project: ProjectRecord }>(r));
   },
 
-  async getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
-    const cached = snapshotEtagCache.get(projectId);
-    const headers: Record<string, string> = {};
-    if (cached?.etag) {
-      headers['If-None-Match'] = cached.etag;
-    }
-    const response = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}?projection=compact`, {
-      headers,
-      signal,
-    });
-    if (response.status === 304 && cached) {
-      const nextEtag = response.headers.get('etag');
-      if (nextEtag && nextEtag !== cached.etag && !signal?.aborted) {
-        snapshotEtagCache.set(projectId, { etag: nextEtag, snapshot: cached.snapshot });
-      }
-      return cached.snapshot;
-    }
-    const payload = await handleJson<CompactWorkspaceSnapshot>(response);
-    const snapshot: WorkspaceSnapshot = {
-      ...payload,
-      archetypes: payload.archetypes ?? payload.designProfile?.archetypes ?? [],
-    };
-    const etag = response.headers.get('etag');
-    if (etag && !signal?.aborted) {
-      snapshotEtagCache.set(projectId, { etag, snapshot });
-    }
-    return snapshot;
+  getProjectSnapshot(projectId: string, signal?: AbortSignal): Promise<WorkspaceSnapshot> {
+    return fetchProjectSnapshot(projectId, handleJson, signal);
   },
 
   getCompiledManuscript(

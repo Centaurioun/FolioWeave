@@ -214,6 +214,176 @@ function rawGet(baseUrl: string, reqPath: string, headers: Record<string, string
   });
 }
 
+async function buildDocxFixtures(count: number): Promise<Buffer[]> {
+  const docxBuffers: Buffer[] = [];
+  for (let i = 1; i <= count; i++) {
+    docxBuffers.push(await build40ParagraphSyntheticDocx(i));
+  }
+  return docxBuffers;
+}
+
+async function ingestProjectFixture(
+  repo: ProjectRepository,
+  projectIndex: number,
+  idmlA: Buffer,
+  idmlB: Buffer,
+  docxBuffers: Buffer[]
+): Promise<string> {
+  const project = repo.createProject({
+    name: `Bench Issue ${projectIndex}`,
+    publicationTitle: `Dergi ${projectIndex}`,
+  });
+  await repo.ingestBuffer(project.projectId, `issue_${projectIndex}_a.idml`, idmlA, true);
+  await repo.ingestBuffer(project.projectId, `issue_${projectIndex}_b.idml`, idmlB, true);
+  for (let i = 0; i < docxBuffers.length; i++) {
+    await repo.ingestBuffer(
+      project.projectId,
+      `issue_${projectIndex}_art_${i + 1}.docx`,
+      docxBuffers[i]!,
+      true
+    );
+  }
+  return project.projectId;
+}
+
+async function seedBenchmarkRepository(repo: ProjectRepository, projectCount: number): Promise<string> {
+  const idmlA = await build48SpreadSyntheticIdml('a');
+  const idmlB = await build48SpreadSyntheticIdml('b');
+  const docxBuffers = await buildDocxFixtures(20);
+  const projectIds: string[] = [];
+  for (let p = 1; p <= projectCount; p++) {
+    const projectId = await ingestProjectFixture(repo, p, idmlA, idmlB, docxBuffers);
+    projectIds.push(projectId);
+  }
+  return projectIds[0]!;
+}
+
+function measureSnapshotBuilds(repo: ProjectRepository, targetProjectId: string) {
+  const tColdStart = performance.now();
+  const coldSnapshot = repo.getWorkspaceSnapshot(targetProjectId)!;
+  const coldMs = round2(performance.now() - tColdStart);
+
+  const warmSamples: number[] = [];
+  for (let i = 0; i < 10; i++) {
+    const t0 = performance.now();
+    repo.getWorkspaceSnapshot(targetProjectId);
+    warmSamples.push(performance.now() - t0);
+  }
+
+  return {
+    coldSnapshot,
+    snapshotBuild: {
+      coldMs,
+      warm: summarize(warmSamples),
+    },
+  };
+}
+
+function measurePayloadCompression(coldSnapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>) {
+  const fullJson = Buffer.from(JSON.stringify(coldSnapshot), 'utf8');
+  const { archetypes: _omitted, ...compactPayload } = coldSnapshot;
+  const compactJson = Buffer.from(JSON.stringify(compactPayload), 'utf8');
+  const fullGzip = gzipSync(fullJson);
+  const compactGzip = gzipSync(compactJson);
+  const compactBrotli = brotliCompressSync(compactJson, {
+    params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+  });
+
+  return {
+    rawFullBytes: fullJson.byteLength,
+    rawCompactBytes: compactJson.byteLength,
+    fullGzipBytes: fullGzip.byteLength,
+    compactGzipBytes: compactGzip.byteLength,
+    compactBrotliBytes: compactBrotli.byteLength,
+    gzipReductionVsRawFullPct: round2((1 - compactGzip.byteLength / fullJson.byteLength) * 100),
+    brotliReductionVsRawFullPct: round2((1 - compactBrotli.byteLength / fullJson.byteLength) * 100),
+  };
+}
+
+async function measure304Latency(
+  baseUrl: string,
+  targetProjectId: string,
+  etag: string,
+  authHeaders: Record<string, string>
+): Promise<LatencyStats> {
+  const samples: number[] = [];
+  for (let i = 0; i < 15; i++) {
+    const res = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, {
+      'Accept-Encoding': 'gzip',
+      'If-None-Match': etag,
+      ...authHeaders,
+    });
+    if (res.status !== 304) {
+      throw new Error(`Expected 304 Not Modified, got ${res.status}`);
+    }
+    samples.push(res.elapsedMs);
+  }
+  return summarize(samples);
+}
+
+async function measureHttpEndpoints(
+  root: string,
+  repo: ProjectRepository,
+  targetProjectId: string
+) {
+  const artifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
+  await artifacts.load();
+  const jobs = new NativeJobStore(path.join(root, 'jobs'));
+  const app = await createAppServer({
+    projectRepository: repo,
+    artifactStore: artifacts,
+    jobStore: jobs,
+    dataRoot: path.join(root, 'data'),
+  });
+  const server = http.createServer(app as unknown as http.RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind benchmark server');
+  }
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const authHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+
+  try {
+    const httpFull = await rawGet(baseUrl, `/api/projects/${targetProjectId}`, {
+      'Accept-Encoding': 'identity',
+      ...authHeaders,
+    });
+    const httpCompactGzip = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, {
+      'Accept-Encoding': 'gzip',
+      ...authHeaders,
+    });
+    const httpCompactBr = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, {
+      'Accept-Encoding': 'br',
+      ...authHeaders,
+    });
+    const etag = String(httpCompactGzip.headers['etag'] ?? '');
+    const etag304Latency = await measure304Latency(baseUrl, targetProjectId, etag, authHeaders);
+
+    return {
+      fullUncompressedBytes: httpFull.bytes,
+      compactGzipBytes: httpCompactGzip.bytes,
+      compactBrotliBytes: httpCompactBr.bytes,
+      etag304Latency,
+    };
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+}
+
+async function releaseBenchmarkRoot(
+  lease: Awaited<ReturnType<typeof acquireProjectWriterLease>>,
+  root: string
+): Promise<void> {
+  try {
+    await lease.release();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function benchmarkFixture(name: string, projectCount: number) {
   const root = mkdtempSync(path.join(os.tmpdir(), `fw-snapshot-bench-${name}-`));
   const lease = await acquireProjectWriterLease(root, {
@@ -225,119 +395,24 @@ async function benchmarkFixture(name: string, projectCount: number) {
     bindProjectRepository(lease, repo);
     await repo.ensureInitialized();
 
-    const idmlA = await build48SpreadSyntheticIdml('a');
-    const idmlB = await build48SpreadSyntheticIdml('b');
-    const docxBuffers: Buffer[] = [];
-    for (let i = 1; i <= 20; i++) {
-      docxBuffers.push(await build40ParagraphSyntheticDocx(i));
-    }
+    const targetProjectId = await seedBenchmarkRepository(repo, projectCount);
+    const { coldSnapshot, snapshotBuild } = measureSnapshotBuilds(repo, targetProjectId);
+    const payloadBytes = measurePayloadCompression(coldSnapshot);
+    const httpMetrics = await measureHttpEndpoints(root, repo, targetProjectId);
 
-    const projectIds: string[] = [];
-    for (let p = 1; p <= projectCount; p++) {
-      const project = repo.createProject({ name: `Bench Issue ${p}`, publicationTitle: `Dergi ${p}` });
-      projectIds.push(project.projectId);
-      await repo.ingestBuffer(project.projectId, `issue_${p}_a.idml`, idmlA, true);
-      await repo.ingestBuffer(project.projectId, `issue_${p}_b.idml`, idmlB, true);
-      for (let i = 0; i < docxBuffers.length; i++) {
-        await repo.ingestBuffer(project.projectId, `issue_${p}_art_${i + 1}.docx`, docxBuffers[i]!, true);
-      }
-    }
-
-    const targetProjectId = projectIds[0]!;
-
-    // Cold getWorkspaceSnapshot (archetype cache miss)
-    const tColdStart = performance.now();
-    const coldSnapshot = repo.getWorkspaceSnapshot(targetProjectId)!;
-    const coldSnapshotBuildMs = round2(performance.now() - tColdStart);
-
-    // Warm getWorkspaceSnapshot (archetype cache hit)
-    const warmSamples: number[] = [];
-    for (let i = 0; i < 10; i++) {
-      const t0 = performance.now();
-      repo.getWorkspaceSnapshot(targetProjectId);
-      warmSamples.push(performance.now() - t0);
-    }
-
-    const fullJson = Buffer.from(JSON.stringify(coldSnapshot), 'utf8');
-    const { archetypes: _omitted, ...compactPayload } = coldSnapshot;
-    const compactJson = Buffer.from(JSON.stringify(compactPayload), 'utf8');
-    const fullGzip = gzipSync(fullJson);
-    const compactGzip = gzipSync(compactJson);
-    const compactBrotli = brotliCompressSync(compactJson, {
-      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
-    });
-
-    // End-to-end HTTP measurement
-    const artifacts = new LocalArtifactStore(path.join(root, 'artifacts'));
-    await artifacts.load();
-    const jobs = new NativeJobStore(path.join(root, 'jobs'));
-    const app = await createAppServer({
-      projectRepository: repo,
-      artifactStore: artifacts,
-      jobStore: jobs,
-      dataRoot: path.join(root, 'data'),
-    });
-    const server = http.createServer(app as unknown as http.RequestListener);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('Failed to bind benchmark server');
-    const baseUrl = `http://127.0.0.1:${address.port}`;
-    const localApiToken = String(app.locals.localApiToken);
-    const authHeaders = { 'X-FolioWeave-Local-Token': localApiToken };
-
-    try {
-      const httpFull = await rawGet(baseUrl, `/api/projects/${targetProjectId}`, { 'Accept-Encoding': 'identity', ...authHeaders });
-      const httpCompactGzip = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'gzip', ...authHeaders });
-      const httpCompactBr = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, { 'Accept-Encoding': 'br', ...authHeaders });
-      const etag = String(httpCompactGzip.headers['etag'] ?? '');
-
-      const http304Samples: number[] = [];
-      for (let i = 0; i < 15; i++) {
-        const res = await rawGet(baseUrl, `/api/projects/${targetProjectId}?projection=compact`, {
-          'Accept-Encoding': 'gzip',
-          'If-None-Match': etag,
-          ...authHeaders,
-        });
-        if (res.status !== 304) throw new Error(`Expected 304 Not Modified, got ${res.status}`);
-        http304Samples.push(res.elapsedMs);
-      }
-
-      return {
-        fixture: name,
-        projectCount,
-        idmlsPerProject: 2,
-        spreadsPerIdml: 48,
-        docxPerProject: 20,
-        paragraphsPerDocx: 40,
-        snapshotBuild: {
-          coldMs: coldSnapshotBuildMs,
-          warm: summarize(warmSamples),
-        },
-        payloadBytes: {
-          rawFullBytes: fullJson.byteLength,
-          rawCompactBytes: compactJson.byteLength,
-          fullGzipBytes: fullGzip.byteLength,
-          compactGzipBytes: compactGzip.byteLength,
-          compactBrotliBytes: compactBrotli.byteLength,
-          gzipReductionVsRawFullPct: round2((1 - compactGzip.byteLength / fullJson.byteLength) * 100),
-          brotliReductionVsRawFullPct: round2((1 - compactBrotli.byteLength / fullJson.byteLength) * 100),
-        },
-        http: {
-          fullUncompressedBytes: httpFull.bytes,
-          compactGzipBytes: httpCompactGzip.bytes,
-          compactBrotliBytes: httpCompactBr.bytes,
-          etag304Latency: summarize(http304Samples),
-        },
-      };
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-    }
+    return {
+      fixture: name,
+      projectCount,
+      idmlsPerProject: 2,
+      spreadsPerIdml: 48,
+      docxPerProject: 20,
+      paragraphsPerDocx: 40,
+      snapshotBuild,
+      payloadBytes,
+      http: httpMetrics,
+    };
   } finally {
-    try {
-      await lease.release();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    await releaseBenchmarkRoot(lease, root);
   }
 }
 
