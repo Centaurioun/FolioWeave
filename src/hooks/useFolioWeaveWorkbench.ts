@@ -1,333 +1,86 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import type {
-  AIArticleProposal,
-  DesignProfile,
-  EditOperation,
-  IssueCompositionRequest,
-  IssuePlanArticleItem,
-  ProjectRecord,
-  ReviewedSectionTransition,
-  UploadedFileRecord,
-  VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AIArticleProposal } from '../../packages/contracts/src/index.ts';
+import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+import { api, type WorkspaceSnapshot } from '../lib/api.ts';
 import {
-  api,
-  type HealthResponse,
-  type IssuePlanOptimizePreviewPayload,
-  type ProjectDesignDnaSummaryDto,
-  type WorkspaceSnapshot,
-} from '../lib/api.ts';
-import type { CreateIssuePlanRequestPayload } from '../lib/issuePlanCloning.ts';
+  evaluateHashChangeTransition,
+  formatWorkbenchHashState,
+  readInitialWorkbenchHashState,
+  type WorkbenchHashState,
+} from '../lib/workbenchIssuePlanState.ts';
 import {
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  type NavSectionId,
+  type StatusBannerState,
+} from './r27/workbenchMetadata.ts';
+import {
+  createEmptyWorkspaceFileSelection,
+  reconcileWorkspaceFileSelection,
+  resolveSafeDesignerSelection,
+} from './r27/workspaceSelection.ts';
+import { useProjectLoader } from './r27/useProjectLoader.ts';
+import { useDesignDnaLifecycle } from './r27/useDesignDnaLifecycle.ts';
+import { useWorkbenchOperations } from './r27/useWorkbenchOperations.ts';
+
+export {
   ACTIVE_PROJECT_STORAGE_KEY,
+  buildProductionSteps,
   DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
   DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
   DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
-  DIRTY_PLAN_SWITCH_BLOCKED_MESSAGE,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
   NAV_SECTIONS,
   SYNTHETIC_FIXTURES,
   TOP_NAV_LINKS,
-  buildProductionSteps,
-  createEmptyWorkspaceFileSelection,
-  evaluateHashChangeTransition,
-  evaluateIssuePlanSwitch,
-  evaluateNavigationRequest,
-  evaluateProjectSwitch,
-  formatWorkbenchHashState,
-  parseWorkbenchHashState,
-  readInitialWorkbenchHashState,
-  reconcileWorkspaceFileSelection,
-  resolveActiveIssuePlan,
-  resolveArchiveFileSelection,
-  resolvePreferredProjectId,
-  resolveSafeDesignerSelection,
-  type HashChangeTransitionResult,
-  type IssuePlanSwitchResult,
+  type NavigationTransitionResult,
   type NavSectionId,
   type NavSectionMeta,
-  type NavigationTransitionResult,
   type ProductionStepItem,
   type ProjectSwitchResult,
   type StatusBannerState,
   type SyntheticFixtureMeta,
   type TopNavLinkMeta,
-  type WorkbenchHashState,
-  type WorkspaceFileSelection,
-} from '../lib/workbenchIssuePlanState.ts';
-import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
+} from './r27/workbenchMetadata.ts';
 
 export {
-  ACTIVE_PROJECT_STORAGE_KEY,
-  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
-  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
-  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
-  DIRTY_PLAN_SWITCH_BLOCKED_MESSAGE,
-  NAV_SECTIONS,
-  SYNTHETIC_FIXTURES,
-  TOP_NAV_LINKS,
-  buildProductionSteps,
   createEmptyWorkspaceFileSelection,
-  evaluateHashChangeTransition,
-  evaluateIssuePlanSwitch,
-  evaluateNavigationRequest,
-  evaluateProjectSwitch,
-  formatWorkbenchHashState,
-  parseWorkbenchHashState,
-  readInitialWorkbenchHashState,
   reconcileWorkspaceFileSelection,
-  resolveActiveIssuePlan,
   resolveArchiveFileSelection,
   resolvePreferredProjectId,
   resolveSafeDesignerSelection,
-};
-export type {
-  HashChangeTransitionResult,
-  IssuePlanSwitchResult,
-  NavSectionId,
-  NavSectionMeta,
-  NavigationTransitionResult,
-  ProductionStepItem,
-  ProjectSwitchResult,
-  StatusBannerState,
-  SyntheticFixtureMeta,
-  TopNavLinkMeta,
-  WorkbenchHashState,
-  WorkspaceFileSelection,
-};
+  workspaceSnapshotForProject,
+  type WorkspaceFileSelection,
+} from './r27/workspaceSelection.ts';
 
-export interface WorkspaceSessionToken {
-  readonly sessionId: number;
-  readonly projectId: string;
-}
+export {
+  createWorkspaceSessionController,
+  type WorkspaceOperationHandle,
+  type WorkspaceRefreshHandle,
+  type WorkspaceSessionController,
+  type WorkspaceSessionToken,
+} from './r27/workspaceSessionController.ts';
 
-export interface WorkspaceOperationHandle {
-  readonly operationId: number;
-  readonly session: WorkspaceSessionToken;
-  readonly isCurrent: () => boolean;
-  readonly finish: () => void;
-}
+export {
+  resolveViewedDesignDna,
+  validateNewDesignEraInput,
+  type ViewedDesignDnaState,
+} from './r27/useDesignDnaLifecycle.ts';
 
-export interface WorkspaceRefreshHandle {
-  readonly refreshId: number;
-  readonly session: WorkspaceSessionToken;
-  readonly isCurrent: () => boolean;
-  readonly finish: () => void;
-}
-
-export interface WorkspaceSessionController {
-  readonly getCurrentSession: () => WorkspaceSessionToken;
-  readonly isSessionCurrent: (session: WorkspaceSessionToken) => boolean;
-  readonly isBusy: () => boolean;
-  readonly activateProject: (projectId: string) => WorkspaceSessionToken;
-  readonly beginOperation: (options?: {
-    trackBusy?: boolean;
-    session?: WorkspaceSessionToken;
-  }) => WorkspaceOperationHandle;
-  readonly beginSnapshotRefresh: (
-    projectId: string,
-    options?: {
-      trackBusy?: boolean;
-      boundSession?: WorkspaceSessionToken;
-    }
-  ) => WorkspaceRefreshHandle | null;
-}
-
-export function createWorkspaceSessionController(
-  initialProjectId = '',
-  onBusyChange?: (isBusy: boolean) => void
-): WorkspaceSessionController {
-  let currentSession: WorkspaceSessionToken = {
-    sessionId: 1,
-    projectId: initialProjectId,
-  };
-  let nextOperationId = 0;
-  let latestRefreshId = 0;
-  const activeBusyOps = new Set<number>();
-
-  const notifyBusy = () => {
-    onBusyChange?.(activeBusyOps.size > 0);
-  };
-
-  const isSessionCurrent = (session: WorkspaceSessionToken): boolean =>
-    session.sessionId === currentSession.sessionId &&
-    session.projectId === currentSession.projectId;
-
-  const activateProject = (projectId: string): WorkspaceSessionToken => {
-    const wasBusy = activeBusyOps.size > 0;
-    currentSession = {
-      sessionId: currentSession.sessionId + 1,
-      projectId,
-    };
-    activeBusyOps.clear();
-    if (wasBusy) {
-      notifyBusy();
-    }
-    return currentSession;
-  };
-
-  const beginOperation = (options?: {
-    trackBusy?: boolean;
-    session?: WorkspaceSessionToken;
-  }): WorkspaceOperationHandle => {
-    const session = options?.session ?? currentSession;
-    const trackBusy = options?.trackBusy ?? false;
-    const operationId = ++nextOperationId;
-    let finished = false;
-
-    if (trackBusy && isSessionCurrent(session)) {
-      activeBusyOps.add(operationId);
-      notifyBusy();
-    }
-
-    return {
-      operationId,
-      session,
-      isCurrent: () => isSessionCurrent(session),
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        if (!trackBusy) return;
-        if (activeBusyOps.delete(operationId) && isSessionCurrent(session)) {
-          notifyBusy();
-        }
-      },
-    };
-  };
-
-  const beginSnapshotRefresh = (
-    projectId: string,
-    options?: {
-      trackBusy?: boolean;
-      boundSession?: WorkspaceSessionToken;
-    }
-  ): WorkspaceRefreshHandle | null => {
-    const session = options?.boundSession ?? currentSession;
-    if (!isSessionCurrent(session) || session.projectId !== projectId) {
-      return null;
-    }
-    const refreshId = ++nextOperationId;
-    latestRefreshId = refreshId;
-    const trackBusy = options?.trackBusy ?? Boolean(projectId);
-    let finished = false;
-
-    if (trackBusy) {
-      activeBusyOps.add(refreshId);
-      notifyBusy();
-    }
-
-    return {
-      refreshId,
-      session,
-      isCurrent: () => isSessionCurrent(session) && latestRefreshId === refreshId,
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        if (!trackBusy) return;
-        if (activeBusyOps.delete(refreshId) && isSessionCurrent(session)) {
-          notifyBusy();
-        }
-      },
-    };
-  };
-
-  return {
-    getCurrentSession: () => currentSession,
-    isSessionCurrent,
-    isBusy: () => activeBusyOps.size > 0,
-    activateProject,
-    beginOperation,
-    beginSnapshotRefresh,
-  };
-}
-
-function readStoredProjectId(): string {
-  try {
-    return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export function workspaceSnapshotForProject(
-  snapshot: WorkspaceSnapshot | null,
-  projectId: string
-): WorkspaceSnapshot | null {
-  return snapshot?.project.projectId === projectId ? snapshot : null;
-}
-
-export interface ViewedDesignDnaState {
-  projectId: string;
-  eraId: string;
-  designProfile: DesignProfile;
-  designDna: ProjectDesignDnaSummaryDto | null;
-}
-
-export function resolveViewedDesignDna(params: {
-  snapshot: WorkspaceSnapshot | null;
-  selectedProjectId: string;
-  selectedDesignEraId: string;
-  viewedState: ViewedDesignDnaState | null;
-}): {
-  effectiveEraId: string;
-  designProfile: DesignProfile | null;
-  designDna: ProjectDesignDnaSummaryDto | undefined;
-  matchesSelectedEra: boolean;
-} {
-  const { snapshot } = params;
-  if (!snapshot) {
-    return {
-      effectiveEraId: params.selectedDesignEraId.trim() || 'era-2026-default',
-      designProfile: null,
-      designDna: undefined,
-      matchesSelectedEra: false,
-    };
-  }
-  const snapshotEraId = snapshot.designDna?.activeEraId ?? 'era-2026-default';
-  const effectiveEraId = params.selectedDesignEraId.trim() || snapshotEraId;
-  if (
-    params.viewedState &&
-    params.viewedState.projectId === params.selectedProjectId &&
-    params.viewedState.eraId === effectiveEraId
-  ) {
-    return {
-      effectiveEraId,
-      designProfile: params.viewedState.designProfile,
-      designDna: params.viewedState.designDna ?? snapshot.designDna,
-      matchesSelectedEra:
-        !params.viewedState.designDna ||
-        params.viewedState.designDna.activeEraId === effectiveEraId,
-    };
-  }
-  return {
-    effectiveEraId,
-    designProfile: snapshot.designProfile,
-    designDna: snapshot.designDna,
-    matchesSelectedEra: !snapshot.designDna || snapshot.designDna.activeEraId === effectiveEraId,
-  };
-}
-
-export function validateNewDesignEraInput(input: {
-  eraId: string;
-  eraLabel: string;
-}):
-  | { valid: true; eraId: string; eraLabel: string }
-  | { valid: false; error: string } {
-  const eraId = input.eraId.trim();
-  const eraLabel = input.eraLabel.trim();
-  if (!eraId) {
-    return { valid: false, error: 'Lütfen geçerli bir dönem kimliği (eraId) girin.' };
-  }
-  if (eraId.length > 80) {
-    return { valid: false, error: 'Dönem kimliği en fazla 80 karakter olabilir.' };
-  }
-  if (!eraLabel) {
-    return { valid: false, error: 'Lütfen dönem için açıklayıcı bir etiket girin.' };
-  }
-  if (eraLabel.length > 120) {
-    return { valid: false, error: 'Dönem etiketi en fazla 120 karakter olabilir.' };
-  }
-  return { valid: true, eraId, eraLabel };
-}
+export {
+  DIRTY_PLAN_SWITCH_BLOCKED_MESSAGE,
+  evaluateHashChangeTransition,
+  evaluateIssuePlanSwitch,
+  formatWorkbenchHashState,
+  parseWorkbenchHashState,
+  readInitialWorkbenchHashState,
+  resolveActiveIssuePlan,
+  type HashChangeTransitionResult,
+  type IssuePlanSwitchResult,
+  type WorkbenchHashState,
+} from '../lib/workbenchIssuePlanState.ts';
 
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const initialHashRef = useRef<WorkbenchHashState | null>(null);
@@ -341,35 +94,13 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     () => initialHashRef.current?.planId ?? null
   );
   const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(readStoredProjectId);
-  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
-  const activeSnapshot = workspaceSnapshotForProject(snapshot, selectedProjectId);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
   const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
   const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
   const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
-  const [selectedDesignEraId, setSelectedDesignEraId] = useState<string>('');
-  const [viewedDesignDnaState, setViewedDesignDnaState] = useState<ViewedDesignDnaState | null>(null);
-  const [isLoadingDesignEra, setIsLoadingDesignEra] = useState<boolean>(false);
-  const [designEraError, setDesignEraError] = useState<string | null>(null);
-  const [designDnaActionError, setDesignDnaActionError] = useState<string | null>(null);
-
-  // UI states
-  const [isBusy, setIsBusy] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
-  const sessionControllerRef = useRef<WorkspaceSessionController | null>(null);
-  const snapshotRequestRef = useRef<AbortController | null>(null);
-  const designDnaRequestRef = useRef<AbortController | null>(null);
-  const designDnaRequestSeqRef = useRef<number>(0);
-  const selectedDesignEraIdRef = useRef<string>('');
-  if (sessionControllerRef.current === null) {
-    sessionControllerRef.current = createWorkspaceSessionController(selectedProjectId, setIsBusy);
-  }
-  const sessionController = sessionControllerRef.current;
 
   // New project form state
   const [showNewProjectForm, setShowNewProjectForm] = useState(false);
@@ -377,23 +108,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
   const [newPubTitle, setNewPubTitle] = useState('');
   const [newIssn, setNewIssn] = useState('');
 
-  const requestNavigation = useCallback(
-    (destination: NavSectionId): boolean => {
-      const outcome = evaluateNavigationRequest({
-        activeNav,
-        destination,
-        hasUnsavedIssuePlanChanges,
-      });
-      if (!outcome.allowed) {
-        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
-        return false;
-      }
-      setStatusBanner(null);
-      setActiveNav(outcome.nextNav);
-      return true;
-    },
-    [activeNav, hasUnsavedIssuePlanChanges]
-  );
+  const resetDesignDnaRef = useRef<() => void>(() => {});
 
   const resetProjectSelectionState = useCallback(() => {
     const empty = createEmptyWorkspaceFileSelection();
@@ -402,336 +117,103 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setSelectedPdfFileId(empty.selectedPdfFileId);
     setSelectedArticleId(null);
     setDesignerSelection(null);
-    designDnaRequestRef.current?.abort();
-    designDnaRequestRef.current = null;
-    designDnaRequestSeqRef.current += 1;
-    selectedDesignEraIdRef.current = '';
-    setSelectedDesignEraId('');
-    setViewedDesignDnaState(null);
-    setIsLoadingDesignEra(false);
-    setDesignEraError(null);
-    setDesignDnaActionError(null);
+    resetDesignDnaRef.current();
   }, []);
 
-  const selectArchiveFile = useCallback(
-    (fileId: string) => {
-      const files = activeSnapshot?.files ?? [];
-      const target = files.find((file) => file.fileId === fileId);
-      setSelectedFileId(fileId);
-      if (target?.kind === 'idml') {
-        setSelectedIdmlFileId(target.fileId);
-      } else if (target?.kind === 'pdf') {
-        setSelectedPdfFileId(target.fileId);
-      }
-    },
-    [activeSnapshot]
-  );
+  const handleResetProjectState = useCallback(() => {
+    setAiProposals({});
+    resetProjectSelectionState();
+  }, [resetProjectSelectionState]);
 
-  const selectIdmlFile = useCallback((fileId: string) => {
-    setSelectedIdmlFileId(fileId);
-    if (fileId) {
-      setSelectedFileId(fileId);
-    }
+  const handleSnapshotLoaded = useCallback((snap: WorkspaceSnapshot) => {
+    setSelectedFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: current,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: '',
+      }).selectedFileId
+    );
+    setSelectedIdmlFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: null,
+        selectedIdmlFileId: current,
+        selectedPdfFileId: '',
+      }).selectedIdmlFileId
+    );
+    setSelectedPdfFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: null,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: current,
+      }).selectedPdfFileId
+    );
+    setSelectedArticleId((current) =>
+      current && snap.articles.some((article) => article.articleId === current)
+        ? current
+        : (snap.articles[0]?.articleId ?? null)
+    );
+    setDesignerSelection((current) =>
+      current ? resolveSafeDesignerSelection(snap, current) : null
+    );
   }, []);
 
-  const selectPdfFile = useCallback((fileId: string) => {
-    setSelectedPdfFileId(fileId);
-    if (fileId) {
-      setSelectedFileId(fileId);
-    }
-  }, []);
+  const {
+    health,
+    projects,
+    selectedProjectId,
+    activeSnapshot,
+    isBusy,
+    sessionController,
+    activateProjectSession,
+    refreshWorkspace,
+  } = useProjectLoader({
+    apiClient,
+    setStatusBanner,
+    onResetProjectState: handleResetProjectState,
+    onResetSelectionOnly: resetProjectSelectionState,
+    onSnapshotLoaded: handleSnapshotLoaded,
+  });
 
-  const activateProjectSession = useCallback(
-    (nextProjectId: string) => {
-      snapshotRequestRef.current?.abort();
-      snapshotRequestRef.current = null;
-      sessionController.activateProject(nextProjectId);
-      setSnapshot(null);
-      setAiProposals({});
-      resetProjectSelectionState();
-      setSelectedProjectId(nextProjectId);
-    },
-    [resetProjectSelectionState, sessionController]
-  );
+  const designDna = useDesignDnaLifecycle({
+    apiClient,
+    sessionController,
+    selectedProjectId,
+    activeSnapshot,
+    refreshWorkspace,
+    setStatusBanner,
+  });
+  resetDesignDnaRef.current = designDna.resetDesignDnaState;
 
-  const selectProject = useCallback(
-    (nextProjectId: string): boolean => {
-      const outcome = evaluateProjectSwitch({
-        activeNav,
-        nextProjectId,
-        hasUnsavedIssuePlanChanges,
-      });
-      if (!outcome.allowed) {
-        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
-        return false;
-      }
-      if (outcome.nextProjectId !== selectedProjectId) {
-        resetProjectSelectionState();
-        setSelectedPlanId(null);
-        setStatusBanner(null);
-        activateProjectSession(outcome.nextProjectId);
-      }
-      return true;
-    },
-    [
-      activateProjectSession,
-      activeNav,
-      hasUnsavedIssuePlanChanges,
-      resetProjectSelectionState,
-      selectedProjectId,
-    ]
-  );
+  const operations = useWorkbenchOperations({
+    apiClient,
+    sessionController,
+    selectedProjectId,
+    activeSnapshot,
+    health,
+    isBusy,
+    hasUnsavedIssuePlanChanges,
+    refreshWorkspace,
+    resetProjectSelectionState,
+    activateProjectSession,
+    setStatusBanner,
+    setSelectedFileId,
+    setSelectedIdmlFileId,
+    setSelectedPdfFileId,
+    setSelectedArticleId,
+    setDesignerSelection,
+    setAiProposals,
+    newProjName,
+    newPubTitle,
+    newIssn,
+    setNewProjName,
+    setNewPubTitle,
+    setNewIssn,
+    setShowNewProjectForm,
+    selectedPlanId,
+    onSelectedPlanIdChange: setSelectedPlanId,
+  });
 
-  const openNewProjectPanel = useCallback(
-    (mode: 'toggle' | 'open') => {
-      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-        requestNavigation('kontrol-merkezi');
-        return;
-      }
-      requestNavigation('kontrol-merkezi');
-      if (mode === 'toggle') {
-        setShowNewProjectForm((v) => !v);
-      } else {
-        setShowNewProjectForm(true);
-      }
-    },
-    [activeNav, hasUnsavedIssuePlanChanges, requestNavigation]
-  );
-
-  const refreshWorkspace = useCallback(
-    async (projectId: string, boundSession?: WorkspaceSessionToken): Promise<boolean> => {
-      const refresh = sessionController.beginSnapshotRefresh(projectId, {
-        trackBusy: Boolean(projectId),
-        boundSession,
-      });
-      if (!refresh) return false;
-
-      snapshotRequestRef.current?.abort();
-      const requestController = new AbortController();
-      snapshotRequestRef.current = requestController;
-
-      if (!projectId) {
-        try {
-          const [healthData, projList] = await Promise.all([
-            apiClient.getHealth(requestController.signal),
-            apiClient.listProjects(requestController.signal),
-          ]);
-          if (!refresh.isCurrent()) return false;
-          setHealth(healthData);
-          setProjects(projList.projects);
-          setSnapshot(null);
-          resetProjectSelectionState();
-          let preferred: string | null = null;
-          try {
-            preferred = window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
-          } catch {
-            preferred = null;
-          }
-          const resolvedProjectId = resolvePreferredProjectId(
-            projList.projects,
-            sessionController.getCurrentSession().projectId,
-            preferred
-          );
-          if (resolvedProjectId !== sessionController.getCurrentSession().projectId) {
-            activateProjectSession(resolvedProjectId);
-          }
-          return true;
-        } catch (err) {
-          if (!refresh.isCurrent() || requestController.signal.aborted) return false;
-          setStatusBanner({ type: 'error', text: (err as Error).message });
-          return false;
-        } finally {
-          if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
-          refresh.finish();
-        }
-      }
-
-      try {
-        const [healthData, projList] = await Promise.all([
-          apiClient.getHealth(requestController.signal),
-          apiClient.listProjects(requestController.signal),
-        ]);
-        if (!refresh.isCurrent()) return false;
-        setHealth(healthData);
-        setProjects(projList.projects);
-        if (!projList.projects.some((project) => project.projectId === projectId)) {
-          setSnapshot(null);
-          resetProjectSelectionState();
-          activateProjectSession(projList.projects[0]?.projectId ?? '');
-          return false;
-        }
-        const snap = await apiClient.getProjectSnapshot(projectId, requestController.signal);
-        if (!refresh.isCurrent()) return false;
-        setSnapshot(snap);
-        setSelectedFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: current,
-            selectedIdmlFileId: '',
-            selectedPdfFileId: '',
-          }).selectedFileId
-        );
-        setSelectedIdmlFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: null,
-            selectedIdmlFileId: current,
-            selectedPdfFileId: '',
-          }).selectedIdmlFileId
-        );
-        setSelectedPdfFileId((current) =>
-          reconcileWorkspaceFileSelection(snap.files, {
-            selectedFileId: null,
-            selectedIdmlFileId: '',
-            selectedPdfFileId: current,
-          }).selectedPdfFileId
-        );
-        setSelectedArticleId((current) =>
-          current && snap.articles.some((article) => article.articleId === current)
-            ? current
-            : (snap.articles[0]?.articleId ?? null)
-        );
-        setDesignerSelection((current) =>
-          current ? resolveSafeDesignerSelection(snap, current) : null
-        );
-        return true;
-      } catch (err) {
-        if (!refresh.isCurrent() || requestController.signal.aborted) return false;
-        setStatusBanner({
-          type: 'error',
-          text: (err as Error).message,
-        });
-        return false;
-      } finally {
-        if (snapshotRequestRef.current === requestController) snapshotRequestRef.current = null;
-        refresh.finish();
-      }
-    },
-    [activateProjectSession, apiClient, resetProjectSelectionState, sessionController]
-  );
-
-  useEffect(() => {
-    void refreshWorkspace(selectedProjectId);
-  }, [refreshWorkspace, selectedProjectId]);
-
-  useEffect(() => {
-    if (!selectedProjectId) return;
-    try {
-      window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, selectedProjectId);
-    } catch {
-      // The application remains usable when browser storage is unavailable.
-    }
-  }, [selectedProjectId]);
-
-  const applyIngestedFileResult = useCallback(
-    async (
-      op: WorkspaceOperationHandle,
-      res: { file: UploadedFileRecord; article?: { articleId: string } },
-      banner: StatusBannerState
-    ) => {
-      if (!op.isCurrent()) return;
-      const refreshed = await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent() || !refreshed) return;
-      setSelectedFileId(res.file.fileId);
-      if (res.file.kind === 'idml') {
-        setSelectedIdmlFileId(res.file.fileId);
-      } else if (res.file.kind === 'pdf') {
-        setSelectedPdfFileId(res.file.fileId);
-      }
-      if (res.article) {
-        setSelectedArticleId(res.article.articleId);
-      }
-      setStatusBanner(banner);
-    },
-    [refreshWorkspace]
-  );
-
-  const handleIngestedFileFailure = useCallback(
-    async (op: WorkspaceOperationHandle, errorText: string) => {
-      if (!op.isCurrent()) return;
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'error',
-        text: errorText,
-      });
-    },
-    [refreshWorkspace]
-  );
-
-  const handleUploadFile = async (file: File) => {
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    try {
-      const res = await apiClient.uploadFile(op.session.projectId, file);
-      await applyIngestedFileResult(op, res, {
-        type: res.file.status === 'unsupported' ? 'info' : 'success',
-        text: `"${res.file.originalName}" işlendi (${res.file.status}): ${res.file.statusMessage ?? ''}`,
-      });
-    } catch (err) {
-      await handleIngestedFileFailure(op, `Dosya Reddedildi: ${(err as Error).message}`);
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleLoadFixture = async (fixtureKey: string) => {
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    try {
-      const res = await apiClient.loadSyntheticFixture(op.session.projectId, fixtureKey);
-      await applyIngestedFileResult(op, res, {
-        type: 'success',
-        text: `Sentetik test fikstürü "${fixtureKey}" gerçek sunucu ayrıştırıcısından geçirildi (SHA-256: ${res.file.sha256.slice(0, 10)}…).`,
-      });
-    } catch (err) {
-      await handleIngestedFileFailure(
-        op,
-        `Beklenen Güvenlik/Yapı Reddi (${fixtureKey}): ${(err as Error).message}`
-      );
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleCreateProject = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newProjName.trim() || !newPubTitle.trim()) {
-      setStatusBanner({
-        type: 'error',
-        text: 'Yeni proje oluşturmak için Proje Adı ve Dergi/Yayın Adı alanları zorunludur.',
-      });
-      return;
-    }
-    const op = sessionController.beginOperation({ trackBusy: true });
-    try {
-      const res = await apiClient.createProject({
-        name: newProjName,
-        publicationTitle: newPubTitle,
-        issnOrCode: newIssn,
-      });
-      if (!op.isCurrent()) return;
-      setNewProjName('');
-      setNewPubTitle('');
-      setNewIssn('');
-      setShowNewProjectForm(false);
-      resetProjectSelectionState();
-      setSelectedPlanId(null);
-      activateProjectSession(res.project.projectId);
-      setStatusBanner({
-        type: 'success',
-        text: `"${res.project.name}" oluşturuldu (Örnek veriden bağımsız temiz çalışma alanı).`,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'error',
-        text: (err as Error).message,
-      });
-    } finally {
-      op.finish();
-    }
-  };
-
-  const activeIssuePlan = resolveActiveIssuePlan(activeSnapshot?.issuePlans, selectedPlanId);
+  const activeIssuePlan = operations.activeIssuePlan;
 
   useEffect(() => {
     if (!activeSnapshot) return;
@@ -780,18 +262,22 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         setActiveNav(outcome.nextNav);
       }
       if (outcome.nextPlanId !== selectedPlanId) {
-        setSelectedPlanId(outcome.nextPlanId);
+        if (outcome.nextPlanId) {
+          operations.selectIssuePlan(outcome.nextPlanId);
+        } else {
+          setSelectedPlanId(null);
+        }
       }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [activeIssuePlan?.planId, activeNav, hasUnsavedIssuePlanChanges, selectedPlanId]);
+  }, [activeIssuePlan?.planId, activeNav, hasUnsavedIssuePlanChanges, operations, selectedPlanId]);
 
-  const selectIssuePlan = useCallback(
-    (nextPlanId: string): boolean => {
-      const outcome = evaluateIssuePlanSwitch({
-        currentPlanId: activeIssuePlan?.planId ?? selectedPlanId,
-        nextPlanId,
+  const requestNavigation = useCallback(
+    (destination: NavSectionId): boolean => {
+      const outcome = evaluateNavigationRequest({
+        activeNav,
+        destination,
         hasUnsavedIssuePlanChanges,
       });
       if (!outcome.allowed) {
@@ -799,116 +285,83 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
         return false;
       }
       setStatusBanner(null);
-      setSelectedPlanId(outcome.nextPlanId);
+      setActiveNav(outcome.nextNav);
       return true;
     },
-    [activeIssuePlan?.planId, hasUnsavedIssuePlanChanges, selectedPlanId]
+    [activeNav, hasUnsavedIssuePlanChanges]
   );
 
-  const handleCreateIssuePlan = async (payload: CreateIssuePlanRequestPayload) => {
-    const op = sessionController.beginOperation({ trackBusy: true });
-    try {
-      const res = await apiClient.createIssuePlan(payload);
-      if (op.isCurrent()) {
-        setStatusBanner(null);
-        await refreshWorkspace(op.session.projectId, op.session);
-        if (op.isCurrent()) {
-          setSelectedPlanId(res.plan.planId);
-        }
+  const selectArchiveFile = useCallback(
+    (fileId: string) => {
+      const files = activeSnapshot?.files ?? [];
+      const target = files.find((file) => file.fileId === fileId);
+      setSelectedFileId(fileId);
+      if (target?.kind === 'idml') {
+        setSelectedIdmlFileId(target.fileId);
+      } else if (target?.kind === 'pdf') {
+        setSelectedPdfFileId(target.fileId);
       }
-      return res;
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleListIssuePlanTransitions = useCallback(
-    (planId: string) => apiClient.listIssuePlanTransitions(planId),
-    [apiClient]
+    },
+    [activeSnapshot]
   );
 
-  const handleSaveIssuePlan = async (
-    planId: string,
-    payload: {
-      expectedVersion: number;
-      issueTitle: string;
-      issueNumber: string;
-      targetPageBudget: number;
-      status: VersionedIssuePlan['status'];
-      articles: IssuePlanArticleItem[];
-      sectionConstraints?: VersionedIssuePlan['sectionConstraints'];
-      reviewedTransition?: ReviewedSectionTransition;
+  const selectIdmlFile = useCallback((fileId: string) => {
+    setSelectedIdmlFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
     }
-  ) => {
-    const op = sessionController.beginOperation({ trackBusy: false });
-    try {
-      const res = await apiClient.updateIssuePlan(planId, payload);
-      if (op.isCurrent()) {
+  }, []);
+
+  const selectPdfFile = useCallback((fileId: string) => {
+    setSelectedPdfFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
+    }
+  }, []);
+
+  const selectProject = useCallback(
+    (nextProjectId: string): boolean => {
+      const outcome = evaluateProjectSwitch({
+        activeNav,
+        nextProjectId,
+        hasUnsavedIssuePlanChanges,
+      });
+      if (!outcome.allowed) {
+        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+        return false;
+      }
+      if (outcome.nextProjectId !== selectedProjectId) {
+        resetProjectSelectionState();
+        setSelectedPlanId(null);
         setStatusBanner(null);
-        await refreshWorkspace(op.session.projectId, op.session);
+        activateProjectSession(outcome.nextProjectId);
       }
-      return { warnings: res.warnings, plan: res.plan, transitionRecord: res.transitionRecord };
-    } finally {
-      op.finish();
-    }
-  };
+      return true;
+    },
+    [
+      activateProjectSession,
+      activeNav,
+      hasUnsavedIssuePlanChanges,
+      resetProjectSelectionState,
+      selectedProjectId,
+    ]
+  );
 
-  const handlePreviewIssuePlanOptimization = (payload: IssuePlanOptimizePreviewPayload) =>
-    apiClient.previewIssuePlanOptimization(selectedProjectId, payload);
-
-  const handleComposeIssue = async (input: IssueCompositionRequest) => {
-    const op = sessionController.beginOperation({ trackBusy: false });
-    try {
-      const targetProjectId = op.session.projectId;
-      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
-        throw new Error('Gerçek bir yayın projesi seçilmelidir; örnek proje salt okunurdur.');
+  const openNewProjectPanel = useCallback(
+    (mode: 'toggle' | 'open') => {
+      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+        requestNavigation('kontrol-merkezi');
+        return;
       }
-      const plan = activeIssuePlan;
-      const layout = activeSnapshot.files.find(
-        (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
-      );
-      if (
-        !plan ||
-        plan.projectId !== targetProjectId ||
-        plan.planId !== input.planId ||
-        plan.version !== input.planVersion ||
-        input.projectId !== targetProjectId ||
-        !layout ||
-        layout.sha256 !== input.idmlSourceSha256
-      ) {
-        throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
+      requestNavigation('kontrol-merkezi');
+      if (mode === 'toggle') {
+        setShowNewProjectForm((v) => !v);
+      } else {
+        setShowNewProjectForm(true);
       }
-      for (const item of input.articles) {
-        const article = activeSnapshot.articles.find((candidate) => candidate.articleId === item.articleId);
-        const docx = activeSnapshot.files.find(
-          (file) => file.fileId === item.docxFileId && file.kind === 'docx'
-        );
-        if (
-          !article ||
-          !docx ||
-          article.sourceFileId !== item.docxFileId ||
-          article.sourceSha256 !== item.docxSha256 ||
-          docx.sha256 !== item.docxSha256
-        ) {
-          throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
-        }
-      }
-      const result = await apiClient.composeIdml(input);
-      if (op.isCurrent()) {
-        await refreshWorkspace(targetProjectId, op.session);
-      }
-      return result;
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleValidateOperation = async (payload: {
-    fileId: string;
-    operation: EditOperation;
-  }) => {
-    return apiClient.validateEditOperation(payload);
-  };
+    },
+    [activeNav, hasUnsavedIssuePlanChanges, requestNavigation]
+  );
 
   const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
     if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
@@ -928,368 +381,6 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     requestNavigation('mizanpaj-calisma-alani');
   };
 
-  const handleRequestAISuggestion = async (articleId: string) => {
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    try {
-      const { grant } = await apiClient.consentToAISuggestion({
-        projectId: op.session.projectId,
-        articleId,
-      });
-      if (!op.isCurrent()) return;
-      const res = await apiClient.suggestArticleWithAI({
-        projectId: op.session.projectId,
-        articleId,
-        grant,
-      });
-      if (!op.isCurrent()) return;
-      setAiProposals((prev) => ({
-        ...prev,
-        [articleId]: res.proposal,
-      }));
-      setStatusBanner({
-        type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
-        setStatusBanner({
-          type: 'info',
-          text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
-        });
-        return;
-      }
-      setStatusBanner({
-        type: 'info',
-        text: (err as Error).message,
-      });
-    } finally {
-      op.finish();
-    }
-  };
-
-  const runRenderJob = (adapterId: string, sourceFileId: string, idempotencyKey: string) =>
-    apiClient.runRenderJob({
-      adapterId,
-      projectId: selectedProjectId,
-      issuePlanId: activeIssuePlan?.planId ?? 'plan-demo-01',
-      sourceFileId,
-      idempotencyKey,
-    });
-
-  const generateProductionOutput = (layoutFileId: string, idempotencyKey: string) => {
-    if (!activeIssuePlan) {
-      return Promise.reject(new Error('Aktif sayı planı bulunamadı.'));
-    }
-    return apiClient.generateProductionOutput({
-      projectId: selectedProjectId,
-      planId: activeIssuePlan.planId,
-      layoutFileId,
-      idempotencyKey,
-    });
-  };
-
-  const loadJobHistory = async (projectId: string) =>
-    (await apiClient.listRenderJobs(projectId)).jobs;
-
-  const loadDesignDnaEra = useCallback(
-    async (
-      projectId: string,
-      eraId: string,
-      boundSession?: WorkspaceSessionToken
-    ): Promise<boolean> => {
-      const trimmedEraId = eraId.trim();
-      if (!projectId || !trimmedEraId) return false;
-      const session = boundSession ?? sessionController.getCurrentSession();
-      if (!sessionController.isSessionCurrent(session) || session.projectId !== projectId) {
-        return false;
-      }
-
-      designDnaRequestRef.current?.abort();
-      const controller = new AbortController();
-      designDnaRequestRef.current = controller;
-      const requestSeq = ++designDnaRequestSeqRef.current;
-
-      setIsLoadingDesignEra(true);
-      setDesignEraError(null);
-      try {
-        const res = await apiClient.getDesignDna(projectId, trimmedEraId, controller.signal);
-        if (
-          requestSeq !== designDnaRequestSeqRef.current ||
-          controller.signal.aborted ||
-          !sessionController.isSessionCurrent(session)
-        ) {
-          return false;
-        }
-        setViewedDesignDnaState({
-          projectId,
-          eraId: trimmedEraId,
-          designProfile: res.designProfile,
-          designDna: res.designDna,
-        });
-        setDesignEraError(null);
-        return true;
-      } catch (err) {
-        if (
-          requestSeq !== designDnaRequestSeqRef.current ||
-          controller.signal.aborted ||
-          !sessionController.isSessionCurrent(session)
-        ) {
-          return false;
-        }
-        setDesignEraError((err as Error).message);
-        return false;
-      } finally {
-        if (designDnaRequestRef.current === controller) {
-          designDnaRequestRef.current = null;
-        }
-        if (requestSeq === designDnaRequestSeqRef.current) {
-          setIsLoadingDesignEra(false);
-        }
-      }
-    },
-    [apiClient, sessionController]
-  );
-
-  useEffect(() => {
-    return () => {
-      designDnaRequestRef.current?.abort();
-      designDnaRequestRef.current = null;
-    };
-  }, []);
-
-  const selectDesignEra = useCallback(
-    (eraId: string) => {
-      const trimmedEraId = eraId.trim();
-      if (!selectedProjectId || !trimmedEraId) return;
-      selectedDesignEraIdRef.current = trimmedEraId;
-      setSelectedDesignEraId(trimmedEraId);
-      setDesignEraError(null);
-      setDesignDnaActionError(null);
-      if (activeSnapshot?.designProfile.isSampleData) {
-        designDnaRequestRef.current?.abort();
-        designDnaRequestRef.current = null;
-        setViewedDesignDnaState(null);
-        setIsLoadingDesignEra(false);
-        return;
-      }
-      void loadDesignDnaEra(selectedProjectId, trimmedEraId);
-    },
-    [activeSnapshot?.designProfile.isSampleData, loadDesignDnaEra, selectedProjectId]
-  );
-
-  const retryDesignEraLoad = useCallback(() => {
-    if (!selectedProjectId) return;
-    const targetEraId =
-      selectedDesignEraIdRef.current.trim() ||
-      activeSnapshot?.designDna?.activeEraId ||
-      'era-2026-default';
-    void loadDesignDnaEra(selectedProjectId, targetEraId);
-  }, [activeSnapshot?.designDna?.activeEraId, loadDesignDnaEra, selectedProjectId]);
-
-  const resolvedDesignDna = resolveViewedDesignDna({
-    snapshot: activeSnapshot,
-    selectedProjectId,
-    selectedDesignEraId,
-    viewedState: viewedDesignDnaState,
-  });
-
-  const handleExtractDesignDna = async (options?: {
-    eraId?: string;
-    eraLabel?: string;
-  }): Promise<boolean> => {
-    if (!selectedProjectId) return false;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignEraError(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
-      if (!op.isCurrent()) return false;
-      const nextEraId = res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = nextEraId;
-      setSelectedDesignEraId(nextEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: nextEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return false;
-      setStatusBanner({
-        type: 'success',
-        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
-      });
-      return true;
-    } catch (err) {
-      if (!op.isCurrent()) return false;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-      return false;
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleReviewDesignDnaRule = async (
-    ruleId: string,
-    payload: {
-      decision: 'approved' | 'rejected';
-      actorId: string;
-      reason: string;
-      expectedEraId?: string;
-      expectedStateVersion: number;
-    }
-  ) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.reviewDesignDnaRule(op.session.projectId, ruleId, payload);
-      if (!op.isCurrent()) return;
-      const targetEraId =
-        payload.expectedEraId?.trim() ||
-        selectedDesignEraIdRef.current.trim() ||
-        res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = targetEraId;
-      setSelectedDesignEraId(targetEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: targetEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
-      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'success',
-        text:
-          payload.decision === 'approved'
-            ? `Tasarım kuralı (${ruleId}) onaylandı.`
-            : `Tasarım kuralı (${ruleId}) reddedildi.`,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleReviewDesignDnaArchetype = async (
-    archetypeId: string,
-    payload: {
-      decision: 'approved' | 'rejected';
-      actorId: string;
-      reason: string;
-      expectedEraId?: string;
-      expectedStateVersion: number;
-    }
-  ) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.reviewDesignDnaArchetype(op.session.projectId, archetypeId, payload);
-      if (!op.isCurrent()) return;
-      const targetEraId =
-        payload.expectedEraId?.trim() ||
-        selectedDesignEraIdRef.current.trim() ||
-        res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = targetEraId;
-      setSelectedDesignEraId(targetEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: targetEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
-      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'success',
-        text:
-          payload.decision === 'approved'
-            ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
-            : `Mizanpaj arketipi (${archetypeId}) reddedildi.`,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleRecordDesignDnaOverride = async (payload: {
-    articleId?: string;
-    targetDesignEraId: string;
-    selectedDesignEraId: string;
-    selectedArchetypeId: string;
-    actorId: string;
-    reason: string;
-    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
-    expectedStateVersion: number;
-  }) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
-      if (!op.isCurrent()) return res;
-      const targetEraId =
-        payload.targetDesignEraId.trim() ||
-        selectedDesignEraIdRef.current.trim() ||
-        res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = targetEraId;
-      setSelectedDesignEraId(targetEraId);
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return res;
-      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
-      if (!op.isCurrent()) return res;
-      setStatusBanner({
-        type: 'success',
-        text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
-      });
-      return res;
-    } catch (err) {
-      if (op.isCurrent()) {
-        const message = (err as Error).message;
-        setDesignDnaActionError(message);
-        setStatusBanner({
-          type: 'error',
-          text: message,
-        });
-      }
-      throw err;
-    } finally {
-      op.finish();
-    }
-  };
-
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -1298,6 +389,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     projects,
     selectedProjectId,
     snapshot: activeSnapshot,
+    refreshAfterProposal: () => refreshWorkspace(selectedProjectId),
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,
@@ -1323,37 +415,38 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     setNewIssn,
     activeIssuePlan,
     selectedPlanId: activeIssuePlan?.planId ?? selectedPlanId,
-    selectIssuePlan,
-    handleCreateIssuePlan,
-    handleListIssuePlanTransitions,
+    selectIssuePlan: operations.selectIssuePlan,
+    handleCreateIssuePlan: operations.handleCreateIssuePlan,
+    handleListIssuePlanTransitions: operations.handleListIssuePlanTransitions,
     requestNavigation,
     selectProject,
     openNewProjectPanel,
-    handleUploadFile,
-    handleLoadFixture,
-    handleCreateProject,
-    handleSaveIssuePlan,
-    handlePreviewIssuePlanOptimization,
-    handleComposeIssue,
-    handleValidateOperation,
+    handleUploadFile: operations.handleUploadFile,
+    handleImportFolder: operations.handleImportFolder,
+    handleLoadFixture: operations.handleLoadFixture,
+    handleCreateProject: operations.handleCreateProject,
+    handleSaveIssuePlan: operations.handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization: operations.handlePreviewIssuePlanOptimization,
+    handleComposeIssue: operations.handleComposeIssue,
+    handleValidateOperation: operations.handleValidateOperation,
     openDesignerSelection,
-    handleRequestAISuggestion,
-    runRenderJob,
-    generateProductionOutput,
-    loadJobHistory,
-    selectedDesignEraId: resolvedDesignDna.effectiveEraId,
-    viewedDesignProfile: resolvedDesignDna.designProfile,
-    viewedDesignDna: resolvedDesignDna.designDna,
-    isViewedDesignEraSynced: resolvedDesignDna.matchesSelectedEra,
-    isLoadingDesignEra,
-    designEraError,
-    designDnaActionError,
-    selectDesignEra,
-    retryDesignEraLoad,
-    clearDesignDnaActionError: () => setDesignDnaActionError(null),
-    handleExtractDesignDna,
-    handleReviewDesignDnaRule,
-    handleReviewDesignDnaArchetype,
-    handleRecordDesignDnaOverride,
+    handleRequestAISuggestion: operations.handleRequestAISuggestion,
+    runRenderJob: operations.runRenderJob,
+    generateProductionOutput: operations.generateProductionOutput,
+    loadJobHistory: operations.loadJobHistory,
+    selectedDesignEraId: designDna.selectedDesignEraId,
+    viewedDesignProfile: designDna.viewedDesignProfile,
+    viewedDesignDna: designDna.viewedDesignDna,
+    isViewedDesignEraSynced: designDna.isViewedDesignEraSynced,
+    isLoadingDesignEra: designDna.isLoadingDesignEra,
+    designEraError: designDna.designEraError,
+    designDnaActionError: designDna.designDnaActionError,
+    selectDesignEra: designDna.selectDesignEra,
+    retryDesignEraLoad: designDna.retryDesignEraLoad,
+    clearDesignDnaActionError: designDna.clearDesignDnaActionError,
+    handleExtractDesignDna: designDna.handleExtractDesignDna,
+    handleReviewDesignDnaRule: designDna.handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype: designDna.handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride: designDna.handleRecordDesignDnaOverride,
   };
 }
