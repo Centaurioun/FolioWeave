@@ -4,6 +4,7 @@ import { buildNativeFrameGeometry } from './geometry.ts';
 import type {
   AllocateMultiFrameSlotsInput,
   MultiFrameSlotSpec,
+  NativeFrameGeometry,
   SpreadMutation,
 } from './types.ts';
 import {
@@ -14,6 +15,27 @@ import {
 const SAFE_ID_REGEX = /^[A-Za-z0-9._-]+$/;
 const NEW_SPREAD_PATH_REGEX = /^Spreads\/Spread_[A-Za-z0-9._-]+\.xml$/;
 
+type ExistingTextFrame = NonNullable<ReturnType<ValidatedArchiveSession['textFramesById']['get']>>;
+
+interface AllocatedSlotTarget {
+  spreadId: string;
+  pageId: string;
+  pageName: string;
+}
+
+interface SlotAllocationContext {
+  usedSpreadIds: Set<string>;
+  usedPageIds: Set<string>;
+  usedFrameIds: Set<string>;
+  spreadPrefix: string;
+  pagePrefix: string;
+  framePrefix: string;
+  onePerSpread: boolean;
+  columnCount: number;
+  nextPageNumber: number;
+  sharedTarget: AllocatedSlotTarget | null;
+}
+
 export function assertSafeId(id: string, label: string): void {
   if (!id || !SAFE_ID_REGEX.test(id)) {
     throw new Error(`Invalid or unsafe ${label} Self ID: "${id}".`);
@@ -22,7 +44,7 @@ export function assertSafeId(id: string, label: string): void {
 
 export function validateFrameChainInputs(
   storyId: string,
-  frames: MultiFrameSlotSpec[]
+  frames: MultiFrameSlotSpec[],
 ): Set<string> {
   assertSafeId(storyId, 'Story');
   if (!Array.isArray(frames) || frames.length === 0) {
@@ -42,6 +64,70 @@ export function validateFrameChainInputs(
   return seenFrameIds;
 }
 
+function allocateUniqueId(used: Set<string>, prefix: string, start: number): string {
+  let idx = start;
+  while (used.has(`${prefix}_${idx}`)) {
+    idx++;
+  }
+  const id = `${prefix}_${idx}`;
+  used.add(id);
+  return id;
+}
+
+function buildExistingFrameSlots(input: AllocateMultiFrameSlotsInput): MultiFrameSlotSpec[] {
+  const slots: MultiFrameSlotSpec[] = [];
+  for (const existingId of input.existingFrameIds ?? []) {
+    const tf = input.report.textFrames.find((f) => f.frameId === existingId);
+    if (!tf) throw new Error(`Existing frame ID not found in IDML report: ${existingId}`);
+    if (!tf.pageId) throw new Error(`Existing frame ID has no resolved pageId: ${existingId}`);
+    slots.push({
+      frameId: tf.frameId,
+      spreadId: tf.spreadId,
+      pageId: tf.pageId,
+      pageName: tf.pageName,
+    });
+  }
+  return slots;
+}
+
+function resolveStartPageNumber(input: AllocateMultiFrameSlotsInput): number {
+  if (input.startPageNumber !== undefined) return input.startPageNumber;
+  const numericPages = input.report.spreads
+    .flatMap((s) => s.pages.map((p) => Number.parseInt(p.name, 10)))
+    .filter((n) => Number.isFinite(n));
+  return numericPages.length > 0 ? Math.max(...numericPages) + 1 : 1;
+}
+
+function createSlotAllocationContext(input: AllocateMultiFrameSlotsInput): SlotAllocationContext {
+  return {
+    usedSpreadIds: new Set(input.report.spreads.map((s) => s.spreadId)),
+    usedPageIds: new Set(input.report.spreads.flatMap((s) => s.pages.map((p) => p.pageId))),
+    usedFrameIds: new Set(input.report.textFrames.map((f) => f.frameId)),
+    spreadPrefix: input.spreadIdPrefix ?? 'fw_spread',
+    pagePrefix: input.pageIdPrefix ?? 'fw_page',
+    framePrefix: input.frameIdPrefix ?? 'fw_frame',
+    onePerSpread: input.oneFramePerNewSpread ?? true,
+    columnCount: input.columnCount ?? 1,
+    nextPageNumber: resolveStartPageNumber(input),
+    sharedTarget: null,
+  };
+}
+
+function resolveSlotTarget(ctx: SlotAllocationContext, index: number): AllocatedSlotTarget {
+  if (!ctx.onePerSpread && ctx.sharedTarget) {
+    return ctx.sharedTarget;
+  }
+  const target: AllocatedSlotTarget = {
+    spreadId: allocateUniqueId(ctx.usedSpreadIds, ctx.spreadPrefix, index + 1),
+    pageId: allocateUniqueId(ctx.usedPageIds, ctx.pagePrefix, ctx.nextPageNumber),
+    pageName: String(ctx.nextPageNumber++),
+  };
+  if (!ctx.onePerSpread) {
+    ctx.sharedTarget = target;
+  }
+  return target;
+}
+
 /**
  * Deterministically allocate collision-free `Spread`, `Page`, and `TextFrame`
  * IDs for a multi-frame / multi-page continuation layout.
@@ -50,91 +136,187 @@ export function allocateMultiFrameSlots(input: AllocateMultiFrameSlotsInput): Mu
   if (!Number.isInteger(input.newFrameCount) || input.newFrameCount < 0) {
     throw new Error('newFrameCount must be a non-negative integer.');
   }
-  const existingFrameIds = input.existingFrameIds ?? [];
-  const usedSpreadIds = new Set(input.report.spreads.map((s) => s.spreadId));
-  const usedPageIds = new Set(
-    input.report.spreads.flatMap((s) => s.pages.map((p) => p.pageId))
-  );
-  const usedFrameIds = new Set(input.report.textFrames.map((f) => f.frameId));
-
-  const allocateUnique = (used: Set<string>, prefix: string, start: number): string => {
-    let idx = start;
-    while (used.has(`${prefix}_${idx}`)) {
-      idx++;
-    }
-    const id = `${prefix}_${idx}`;
-    used.add(id);
-    return id;
-  };
-
-  const slots: MultiFrameSlotSpec[] = [];
-  for (const existingId of existingFrameIds) {
-    const tf = input.report.textFrames.find((f) => f.frameId === existingId);
-    if (!tf) {
-      throw new Error(`Existing frame ID not found in IDML report: ${existingId}`);
-    }
-    if (!tf.pageId) {
-      throw new Error(`Existing frame ID has no resolved pageId: ${existingId}`);
-    }
-    slots.push({
-      frameId: tf.frameId,
-      spreadId: tf.spreadId,
-      pageId: tf.pageId,
-      pageName: tf.pageName,
-    });
-  }
-
-  const spreadPrefix = input.spreadIdPrefix ?? 'fw_spread';
-  const pagePrefix = input.pageIdPrefix ?? 'fw_page';
-  const framePrefix = input.frameIdPrefix ?? 'fw_frame';
-  const onePerSpread = input.oneFramePerNewSpread ?? true;
-  const columnCount = input.columnCount ?? 1;
-
-  const existingNumericPages = input.report.spreads
-    .flatMap((s) => s.pages.map((p) => Number.parseInt(p.name, 10)))
-    .filter((n) => Number.isFinite(n));
-  let nextPageNumber =
-    input.startPageNumber ??
-    (existingNumericPages.length > 0 ? Math.max(...existingNumericPages) + 1 : 1);
-
-  let sharedSpreadId: string | null = null;
-  let sharedPageId: string | null = null;
-  let sharedPageName: string | null = null;
+  const ctx = createSlotAllocationContext(input);
+  const slots = buildExistingFrameSlots(input);
 
   for (let i = 0; i < input.newFrameCount; i++) {
-    let spreadId: string;
-    let pageId: string;
-    let pageName: string;
-    if (onePerSpread || !sharedSpreadId || !sharedPageId || !sharedPageName) {
-      spreadId = allocateUnique(usedSpreadIds, spreadPrefix, i + 1);
-      pageId = allocateUnique(usedPageIds, pagePrefix, nextPageNumber);
-      pageName = String(nextPageNumber++);
-      if (!onePerSpread) {
-        sharedSpreadId = spreadId;
-        sharedPageId = pageId;
-        sharedPageName = pageName;
-      }
-    } else {
-      spreadId = sharedSpreadId;
-      pageId = sharedPageId;
-      pageName = sharedPageName;
-    }
-
-    const frameId = allocateUnique(usedFrameIds, framePrefix, i + 1);
+    const target = resolveSlotTarget(ctx, i);
     slots.push({
-      frameId,
-      spreadId,
-      pageId,
-      pageName,
+      frameId: allocateUniqueId(ctx.usedFrameIds, ctx.framePrefix, i + 1),
+      spreadId: target.spreadId,
+      pageId: target.pageId,
+      pageName: target.pageName,
       geometricBounds: input.templateFrameBounds,
       pageBounds: input.templatePageBounds,
       itemTransform: '1 0 0 1 0 0',
       name: `FW Continuation Frame ${i + 1}`,
-      columnCount,
+      columnCount: ctx.columnCount,
     });
   }
-
   return slots;
+}
+
+function getOrCreateSpreadMutation(
+  spreadMutations: Map<string, SpreadMutation>,
+  existingSpreadsById: ValidatedArchiveSession['spreadsById'],
+  spreadId: string,
+): SpreadMutation {
+  const existingMut = spreadMutations.get(spreadId);
+  if (existingMut) return existingMut;
+  const existingSpread = existingSpreadsById.get(spreadId);
+  if (existingSpread && existingSpread.spreadType !== 'document-spread') {
+    throw new Error(`Cannot place document frames on non-document spread: ${spreadId}`);
+  }
+  const mut: SpreadMutation = {
+    spreadId,
+    existingPath: existingSpread?.filePath ?? null,
+    updates: [],
+    newPages: new Map(),
+    newFrames: [],
+  };
+  spreadMutations.set(spreadId, mut);
+  return mut;
+}
+
+function assertExistingFrameEditable(
+  slot: MultiFrameSlotSpec,
+  existingFrame: ExistingTextFrame,
+  storyId: string,
+): void {
+  if (existingFrame.parentStoryId !== storyId) {
+    throw new Error(
+      `TextFrame "${slot.frameId}" already exists and belongs to a different Story ("${existingFrame.parentStoryId ?? 'none'}").`,
+    );
+  }
+  if (existingFrame.spreadId !== slot.spreadId) {
+    throw new Error(
+      `Existing TextFrame "${slot.frameId}" belongs to spread "${existingFrame.spreadId}", not "${slot.spreadId}".`,
+    );
+  }
+  if (existingFrame.nestingDepth > 0) {
+    throw new Error(`TextFrame "${slot.frameId}" is nested; page-local geometry rewrite is unsupported for grouped frames.`);
+  }
+}
+
+function resolveExistingFrameGeometry(
+  slot: MultiFrameSlotSpec,
+  pageTransformsById: ValidatedArchiveSession['spreadPageTransforms'],
+): NativeFrameGeometry | null {
+  if (!slot.geometricBounds) return null;
+  const pageTransform = pageTransformsById.get(slot.pageId);
+  if (!pageTransform) {
+    throw new Error(`Existing Page "${slot.pageId}" is missing a source ItemTransform.`);
+  }
+  return buildNativeFrameGeometry(slot, pageTransform);
+}
+
+function planExistingFrameUpdate(params: {
+  slot: MultiFrameSlotSpec;
+  existingFrame: ExistingTextFrame;
+  storyId: string;
+  prevFrameId: string;
+  nextFrameId: string;
+  pageTransformsById: ValidatedArchiveSession['spreadPageTransforms'];
+  mut: SpreadMutation;
+}): void {
+  const { slot, existingFrame, storyId, prevFrameId, nextFrameId, pageTransformsById, mut } = params;
+  assertExistingFrameEditable(slot, existingFrame, storyId);
+  mut.updates.push({
+    frameId: slot.frameId,
+    prevFrameId,
+    nextFrameId,
+    geometry: resolveExistingFrameGeometry(slot, pageTransformsById),
+  });
+}
+
+function assertExistingPageSpread(slot: MultiFrameSlotSpec, existingSpreadId: string): void {
+  if (existingSpreadId !== slot.spreadId) {
+    throw new Error(
+      `Page "${slot.pageId}" already exists on spread "${existingSpreadId}", not "${slot.spreadId}".`,
+    );
+  }
+}
+
+function addNewPageNode(
+  slot: MultiFrameSlotSpec,
+  addedPageIds: Set<string>,
+  mut: SpreadMutation,
+): void {
+  if (!slot.pageBounds) {
+    throw new Error(`New Page "${slot.pageId}" requires pageBounds.`);
+  }
+  mut.newPages.set(slot.pageId, buildPageNode(slot));
+  addedPageIds.add(slot.pageId);
+}
+
+function ensurePageForNewFrame(params: {
+  slot: MultiFrameSlotSpec;
+  existingPagesById: ValidatedArchiveSession['pagesById'];
+  addedPageIds: Set<string>;
+  mut: SpreadMutation;
+}): void {
+  const { slot, existingPagesById, addedPageIds, mut } = params;
+  const existingPage = existingPagesById.get(slot.pageId);
+  if (existingPage) {
+    assertExistingPageSpread(slot, existingPage.spreadId);
+    return;
+  }
+  if (!addedPageIds.has(slot.pageId)) {
+    addNewPageNode(slot, addedPageIds, mut);
+    return;
+  }
+  if (!mut.newPages.has(slot.pageId)) {
+    throw new Error(`New Page "${slot.pageId}" collided across multiple spreads.`);
+  }
+}
+
+function assertSourceSessionAndStoryRefs(
+  sourceSession: ValidatedArchiveSession,
+  targetStory: IdmlStoryRecord,
+  storyId: string,
+  seenFrameIds: ReadonlySet<string>,
+): void {
+  if (sourceSession.duplicateSpreadPageIds.size > 0) {
+    const duplicatePageId = sourceSession.duplicateSpreadPageIds.values().next().value!;
+    throw new Error(`Duplicate Page ID in source IDML: ${duplicatePageId}`);
+  }
+  for (const existingRefId of targetStory.referencedByFrameIds) {
+    if (!seenFrameIds.has(existingRefId)) {
+      throw new Error(
+        `Existing frame "${existingRefId}" owned by Story "${storyId}" is missing from the requested frame chain.`,
+      );
+    }
+  }
+}
+
+function planSingleFrameSlot(params: {
+  sourceSession: ValidatedArchiveSession;
+  storyId: string;
+  frames: MultiFrameSlotSpec[];
+  index: number;
+  spreadMutations: Map<string, SpreadMutation>;
+  addedPageIds: Set<string>;
+}): void {
+  const { sourceSession, storyId, frames, index, spreadMutations, addedPageIds } = params;
+  const slot = frames[index]!;
+  const prevFrameId = index === 0 ? 'n' : frames[index - 1]!.frameId;
+  const nextFrameId = index === frames.length - 1 ? 'n' : frames[index + 1]!.frameId;
+  const mut = getOrCreateSpreadMutation(spreadMutations, sourceSession.spreadsById, slot.spreadId);
+  const existingFrame = sourceSession.textFramesById.get(slot.frameId);
+
+  if (existingFrame) {
+    planExistingFrameUpdate({
+      slot, existingFrame, storyId, prevFrameId, nextFrameId,
+      pageTransformsById: sourceSession.spreadPageTransforms, mut,
+    });
+    return;
+  }
+  if (!slot.geometricBounds) {
+    throw new Error(`New TextFrame "${slot.frameId}" requires geometricBounds.`);
+  }
+  ensurePageForNewFrame({ slot, existingPagesById: sourceSession.pagesById, addedPageIds, mut });
+  const pageTransform = sourceSession.spreadPageTransforms.get(slot.pageId) ?? '1 0 0 1 0 0';
+  mut.newFrames.push(buildTextFrameNode(slot, storyId, prevFrameId, nextFrameId, pageTransform));
 }
 
 export function planSpreadMutations(
@@ -142,109 +324,20 @@ export function planSpreadMutations(
   targetStory: IdmlStoryRecord,
   storyId: string,
   frames: MultiFrameSlotSpec[],
-  seenFrameIds: ReadonlySet<string>
+  seenFrameIds: ReadonlySet<string>,
 ): Map<string, SpreadMutation> {
-  const existingFramesById = sourceSession.textFramesById;
-  const existingSpreadsById = sourceSession.spreadsById;
-  const existingPagesById = sourceSession.pagesById;
-  if (sourceSession.duplicateSpreadPageIds.size > 0) {
-    const duplicatePageId = sourceSession.duplicateSpreadPageIds.values().next().value!;
-    throw new Error(`Duplicate Page ID in source IDML: ${duplicatePageId}`);
-  }
-  const pageTransformsById = sourceSession.spreadPageTransforms;
-
-  // Every currently linked frame for targetStory must remain explicitly accounted for.
-  for (const existingRefId of targetStory.referencedByFrameIds) {
-    if (!seenFrameIds.has(existingRefId)) {
-      throw new Error(
-        `Existing frame "${existingRefId}" owned by Story "${storyId}" is missing from the requested frame chain.`
-      );
-    }
-  }
-
+  assertSourceSessionAndStoryRefs(sourceSession, targetStory, storyId, seenFrameIds);
   const spreadMutations = new Map<string, SpreadMutation>();
-  const getOrCreateSpreadMutation = (spreadId: string): SpreadMutation => {
-    let mut = spreadMutations.get(spreadId);
-    if (!mut) {
-      const existingSpread = existingSpreadsById.get(spreadId);
-      if (existingSpread && existingSpread.spreadType !== 'document-spread') {
-        throw new Error(`Cannot place document frames on non-document spread: ${spreadId}`);
-      }
-      mut = {
-        spreadId,
-        existingPath: existingSpread?.filePath ?? null,
-        updates: [],
-        newPages: new Map(),
-        newFrames: [],
-      };
-      spreadMutations.set(spreadId, mut);
-    }
-    return mut;
-  };
-
   const addedPageIds = new Set<string>();
-  for (let i = 0; i < frames.length; i++) {
-    const slot = frames[i]!;
-    const prevFrameId = i === 0 ? 'n' : frames[i - 1]!.frameId;
-    const nextFrameId = i === frames.length - 1 ? 'n' : frames[i + 1]!.frameId;
-    const existingFrame = existingFramesById.get(slot.frameId);
-    const mut = getOrCreateSpreadMutation(slot.spreadId);
-
-    if (existingFrame) {
-      if (existingFrame.parentStoryId !== storyId) {
-        throw new Error(
-          `TextFrame "${slot.frameId}" already exists and belongs to a different Story ("${existingFrame.parentStoryId ?? 'none'}").`
-        );
-      }
-      if (existingFrame.spreadId !== slot.spreadId) {
-        throw new Error(
-          `Existing TextFrame "${slot.frameId}" belongs to spread "${existingFrame.spreadId}", not "${slot.spreadId}".`
-        );
-      }
-      if (existingFrame.nestingDepth > 0) {
-        throw new Error(`TextFrame "${slot.frameId}" is nested; page-local geometry rewrite is unsupported for grouped frames.`);
-      }
-      const pageTransform = pageTransformsById.get(slot.pageId);
-      if (slot.geometricBounds && !pageTransform) {
-        throw new Error(`Existing Page "${slot.pageId}" is missing a source ItemTransform.`);
-      }
-      mut.updates.push({
-        frameId: slot.frameId,
-        prevFrameId,
-        nextFrameId,
-        geometry: slot.geometricBounds ? buildNativeFrameGeometry(slot, pageTransform) : null,
-      });
-    } else {
-      if (!slot.geometricBounds) {
-        throw new Error(`New TextFrame "${slot.frameId}" requires geometricBounds.`);
-      }
-      const existingPage = existingPagesById.get(slot.pageId);
-      if (existingPage) {
-        if (existingPage.spreadId !== slot.spreadId) {
-          throw new Error(
-            `Page "${slot.pageId}" already exists on spread "${existingPage.spreadId}", not "${slot.spreadId}".`
-          );
-        }
-      } else if (!addedPageIds.has(slot.pageId)) {
-        if (!slot.pageBounds) {
-          throw new Error(`New Page "${slot.pageId}" requires pageBounds.`);
-        }
-        mut.newPages.set(slot.pageId, buildPageNode(slot));
-        addedPageIds.add(slot.pageId);
-      } else if (!mut.newPages.has(slot.pageId)) {
-        throw new Error(`New Page "${slot.pageId}" collided across multiple spreads.`);
-      }
-      const pageTransform = pageTransformsById.get(slot.pageId) ?? '1 0 0 1 0 0';
-      mut.newFrames.push(buildTextFrameNode(slot, storyId, prevFrameId, nextFrameId, pageTransform));
-    }
+  for (let index = 0; index < frames.length; index++) {
+    planSingleFrameSlot({ sourceSession, storyId, frames, index, spreadMutations, addedPageIds });
   }
-
   return spreadMutations;
 }
 
 export function collectTargetSpreadPaths(
   spreadMutations: ReadonlyMap<string, SpreadMutation>,
-  sourceEntries: ReadonlyMap<string, unknown>
+  sourceEntries: ReadonlyMap<string, unknown>,
 ): { addedSpreadPaths: string[]; existingTargetSpreadPaths: string[] } {
   const addedSpreadPaths: string[] = [];
   const existingTargetSpreadPaths: string[] = [];
@@ -266,50 +359,80 @@ export function collectTargetSpreadPaths(
   return { addedSpreadPaths, existingTargetSpreadPaths };
 }
 
+function assertOutputFrameOwnership(tf: ExistingTextFrame, frameId: string, storyId: string): void {
+  if (tf.parentStoryId !== storyId || !tf.isVisible) {
+    throw new Error(`Output frame "${frameId}" failed ownership or visibility check.`);
+  }
+}
+
+function assertOutputFrameLinks(
+  tf: ExistingTextFrame,
+  frameId: string,
+  expectedPrev: string | null,
+  expectedNext: string | null,
+): void {
+  if (tf.previousFrameId !== expectedPrev || tf.nextFrameId !== expectedNext) {
+    throw new Error(
+      `Output frame "${frameId}" link mismatch: expected (${expectedPrev}, ${expectedNext}), got (${tf.previousFrameId}, ${tf.nextFrameId}).`,
+    );
+  }
+}
+
+function resolveVerifiedOutputPageId(tf: ExistingTextFrame, frameId: string): string {
+  const pageStatus = tf.geometry?.pageAssignment?.status;
+  if (!tf.pageId || pageStatus === 'ambiguous') {
+    throw new Error(`Output frame "${frameId}" failed unambiguous page resolution.`);
+  }
+  return tf.pageId;
+}
+
+function verifySingleOutputFrame(params: {
+  outFrameById: ValidatedArchiveSession['textFramesById'];
+  storyId: string;
+  frameId: string;
+  expectedPrev: string | null;
+  expectedNext: string | null;
+}): { pageId: string; spreadId: string } {
+  const { outFrameById, storyId, frameId, expectedPrev, expectedNext } = params;
+  const tf = outFrameById.get(frameId);
+  if (!tf) throw new Error(`Output frame missing from reinspection: ${frameId}`);
+  assertOutputFrameOwnership(tf, frameId, storyId);
+  assertOutputFrameLinks(tf, frameId, expectedPrev, expectedNext);
+  return { pageId: resolveVerifiedOutputPageId(tf, frameId), spreadId: tf.spreadId };
+}
+
+function isEditableActiveStory(story: IdmlStoryRecord | null): boolean {
+  if (!story || !story.isActive) return false;
+  return story.storyContext === 'document-active' && story.editSafety === 'safe-editable';
+}
+
+function assertOutputStoryValid(outputSession: ValidatedArchiveSession, storyId: string): void {
+  const matches = outputSession.storiesById.get(storyId) ?? [];
+  const story = matches.length === 1 ? matches[0]! : null;
+  if (!isEditableActiveStory(story)) {
+    throw new Error(`Output Story failed independent structural reinspection: ${storyId}`);
+  }
+}
+
 export function verifyOutputFrameChain(
   outputSession: ValidatedArchiveSession,
   storyId: string,
-  expectedOrderedIds: readonly string[]
+  expectedOrderedIds: readonly string[],
 ): { pageIds: string[]; spreadIds: string[] } {
-  const afterStoryMatches = outputSession.storiesById.get(storyId) ?? [];
-  if (
-    afterStoryMatches.length !== 1 ||
-    !afterStoryMatches[0]!.isActive ||
-    afterStoryMatches[0]!.storyContext !== 'document-active' ||
-    afterStoryMatches[0]!.editSafety !== 'safe-editable'
-  ) {
-    throw new Error(`Output Story failed independent structural reinspection: ${storyId}`);
-  }
+  assertOutputStoryValid(outputSession, storyId);
 
-  const outFrameById = outputSession.textFramesById;
   const pageIdSet = new Set<string>();
   const spreadIdSet = new Set<string>();
-
   for (let i = 0; i < expectedOrderedIds.length; i++) {
-    const frameId = expectedOrderedIds[i]!;
-    const expectedPrev = i === 0 ? null : expectedOrderedIds[i - 1]!;
-    const expectedNext = i === expectedOrderedIds.length - 1 ? null : expectedOrderedIds[i + 1]!;
-    const tf = outFrameById.get(frameId);
-    if (!tf) {
-      throw new Error(`Output frame missing from reinspection: ${frameId}`);
-    }
-    if (tf.parentStoryId !== storyId || !tf.isVisible) {
-      throw new Error(`Output frame "${frameId}" failed ownership or visibility check.`);
-    }
-    if (tf.previousFrameId !== expectedPrev || tf.nextFrameId !== expectedNext) {
-      throw new Error(
-        `Output frame "${frameId}" link mismatch: expected (${expectedPrev}, ${expectedNext}), got (${tf.previousFrameId}, ${tf.nextFrameId}).`
-      );
-    }
-    if (!tf.pageId || tf.geometry?.pageAssignment?.status === 'ambiguous') {
-      throw new Error(`Output frame "${frameId}" failed unambiguous page resolution.`);
-    }
-    pageIdSet.add(tf.pageId);
-    spreadIdSet.add(tf.spreadId);
+    const resolved = verifySingleOutputFrame({
+      outFrameById: outputSession.textFramesById,
+      storyId,
+      frameId: expectedOrderedIds[i]!,
+      expectedPrev: i === 0 ? null : expectedOrderedIds[i - 1]!,
+      expectedNext: i === expectedOrderedIds.length - 1 ? null : expectedOrderedIds[i + 1]!,
+    });
+    pageIdSet.add(resolved.pageId);
+    spreadIdSet.add(resolved.spreadId);
   }
-
-  return {
-    pageIds: [...pageIdSet],
-    spreadIds: [...spreadIdSet],
-  };
+  return { pageIds: [...pageIdSet], spreadIds: [...spreadIdSet] };
 }
