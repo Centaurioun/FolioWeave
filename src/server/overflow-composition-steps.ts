@@ -64,25 +64,41 @@ export interface ComposeArticleStepInput {
   currentSession: IdmlInspectionSession;
 }
 
-export function assertRequestArticleCardinality(
+function assertSingleArticleCardinality(
   request: IssueCompositionRequest,
-  articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>,
-  isV2: boolean,
+  articleCount: number,
 ): void {
-  if (!isV2) {
-    const isSingleValid = request.mode === 'single' && request.articles.length === 1 && articles.length === 1;
-    if (!isSingleValid) {
-      throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-    }
-    return;
+  if (request.mode !== 'single') {
+    throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
   }
-  if (request.articles.length === 0 || articles.length !== request.articles.length) {
+  if (request.articles.length !== 1 || articleCount !== 1) {
+    throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
+  }
+}
+
+function assertMultiArticleCardinality(
+  request: IssueCompositionRequest,
+  articleCount: number,
+): void {
+  if (request.articles.length === 0 || articleCount !== request.articles.length) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
   }
   const uniqueStories = new Set(request.articles.map((item) => item.targetStoryId));
   if (uniqueStories.size !== request.articles.length) {
     throw new CompositionRefusalError('OVERFLOW_DUPLICATE_TARGET_STORY');
   }
+}
+
+export function assertRequestArticleCardinality(
+  request: IssueCompositionRequest,
+  articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>,
+  isV2: boolean,
+): void {
+  if (!isV2) {
+    assertSingleArticleCardinality(request, articles.length);
+    return;
+  }
+  assertMultiArticleCardinality(request, articles.length);
 }
 
 function assertCharacterRunsValid(
@@ -110,6 +126,32 @@ function assertResolvedParagraphStyleValid(
   assertCharacterRunsValid(characterStyleIds, resolvedParagraph.characterRuns);
 }
 
+function isStyleIdResolvable(
+  styleId: string | undefined,
+  knownStyleIds: ReadonlySet<string>,
+  required: boolean,
+): boolean {
+  if (!styleId) return !required;
+  return knownStyleIds.has(styleId);
+}
+
+function assertBlockStyleMappingValid(
+  item: IssueCompositionRequest['articles'][number],
+  block: DocxLedgerProjectionResult['flowBlocks'][number],
+  paragraphStyleIds: ReadonlySet<string>,
+  characterStyleIds: ReadonlySet<string>,
+): void {
+  const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
+  const checks = [
+    Boolean(mapping),
+    isStyleIdResolvable(mapping?.paragraphStyleId, paragraphStyleIds, true),
+    isStyleIdResolvable(mapping?.characterStyleId, characterStyleIds, false),
+  ];
+  if (checks.includes(false)) {
+    throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${block.role}`);
+  }
+}
+
 export function validateArticleStyleMappingsAgainstReport(
   report: IdmlInspectionReport,
   item: IssueCompositionRequest['articles'][number],
@@ -120,12 +162,7 @@ export function validateArticleStyleMappingsAgainstReport(
   const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
 
   for (const block of blocks) {
-    const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
-    const hasValidParagraph = Boolean(mapping?.paragraphStyleId && paragraphStyleIds.has(mapping.paragraphStyleId));
-    const hasValidCharacter = !mapping?.characterStyleId || characterStyleIds.has(mapping.characterStyleId);
-    if (!hasValidParagraph || !hasValidCharacter) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${block.role}`);
-    }
+    assertBlockStyleMappingValid(item, block, paragraphStyleIds, characterStyleIds);
   }
   for (const resolvedParagraph of compiled.paragraphs) {
     assertResolvedParagraphStyleValid(paragraphStyleIds, characterStyleIds, resolvedParagraph);
@@ -157,22 +194,46 @@ export function findEditableDocumentStories(
   );
 }
 
+function assertStoryFrameCountsMatch(
+  activeFrameCount: number,
+  orderedFrameCount: number,
+  referencedFrameCount: number,
+): void {
+  if (activeFrameCount === 0 || activeFrameCount !== orderedFrameCount) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+  if (activeFrameCount !== referencedFrameCount) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+}
+
 export function assertSourceStoryChainValid(
   report: IdmlInspectionReport,
   sourceFlows: readonly StoryFlowSummaryItem[],
   targetStoryId: string,
 ): void {
   const matchingStories = findEditableDocumentStories(report, targetStoryId);
-  const activeFrames = getActiveDocumentFramesForStory(report, targetStoryId);
-  const sourceFlow = sourceFlows.find((candidate) => candidate.storyId === targetStoryId);
-  const isVerifiedChain = Boolean(sourceFlow && sourceFlow.status === 'verified-structural-chain');
-  const frameCountsMatch =
-    activeFrames.length > 0 &&
-    activeFrames.length === sourceFlow?.orderedFrameIds.length &&
-    activeFrames.length === matchingStories[0]?.referencedByFrameIds.length;
-  if (matchingStories.length !== 1 || !isVerifiedChain || !frameCountsMatch) {
+  if (matchingStories.length !== 1) {
     throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
   }
+  const sourceFlow = sourceFlows.find((candidate) => candidate.storyId === targetStoryId);
+  if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain') {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+  const activeFrames = getActiveDocumentFramesForStory(report, targetStoryId);
+  assertStoryFrameCountsMatch(
+    activeFrames.length,
+    sourceFlow.orderedFrameIds.length,
+    matchingStories[0]!.referencedByFrameIds.length,
+  );
+}
+
+const GENERATED_ID_SUFFIXES = ['-page-', '-spread-', '-frame-'] as const;
+
+function hasPrefixCollision(existingIds: readonly string[], candidate: string): boolean {
+  return existingIds.some((id) =>
+    GENERATED_ID_SUFFIXES.some((suffix) => id.startsWith(`${candidate}${suffix}`)),
+  );
 }
 
 export function allocateCollisionFreePrefix(report: IdmlInspectionReport, articleIndex: number): string {
@@ -184,13 +245,7 @@ export function allocateCollisionFreePrefix(report: IdmlInspectionReport, articl
   let attempt = 0;
   while (true) {
     const candidate = attempt === 0 ? `cont-a${articleIndex + 1}` : `cont-a${articleIndex + 1}-${attempt}`;
-    const hasCollision = existingIds.some(
-      (id) =>
-        id.startsWith(`${candidate}-page-`) ||
-        id.startsWith(`${candidate}-spread-`) ||
-        id.startsWith(`${candidate}-frame-`),
-    );
-    if (!hasCollision) return candidate;
+    if (!hasPrefixCollision(existingIds, candidate)) return candidate;
     attempt += 1;
   }
 }
@@ -206,21 +261,30 @@ function buildExistingThreadLinks(
   }));
 }
 
+function throwLayoutRefused(layout: OverflowLayoutResult): never {
+  const diagnosticCodes = layout.diagnostics.map((diag) => diag.code).join(',');
+  const reason = diagnosticCodes || layout.status;
+  throw new CompositionRefusalError(`OVERFLOW_LAYOUT_REFUSED:${reason}`);
+}
+
+function assertLayoutChecksPassed(layout: OverflowLayoutResult): void {
+  const checks = [
+    layout.status === 'fit',
+    !layout.hasOverset,
+    layout.fidelityCheck.exactMatch,
+    layout.typographyCheck.unchanged,
+    layout.threadCheck.status === 'verified-structural-chain',
+  ];
+  if (checks.includes(false)) {
+    throwLayoutRefused(layout);
+  }
+}
+
 function assertSolvedLayoutValid(
   layout: OverflowLayoutResult,
   initialFrames: ReadonlyArray<{ frameId: string }>,
 ): void {
-  const isLayoutHealthy =
-    layout.status === 'fit' &&
-    !layout.hasOverset &&
-    layout.fidelityCheck.exactMatch &&
-    layout.typographyCheck.unchanged &&
-    layout.threadCheck.status === 'verified-structural-chain';
-  if (!isLayoutHealthy) {
-    throw new CompositionRefusalError(
-      `OVERFLOW_LAYOUT_REFUSED:${layout.diagnostics.map((diag) => diag.code).join(',') || layout.status}`,
-    );
-  }
+  assertLayoutChecksPassed(layout);
   const initialFramesPreserved = initialFrames.every(
     (frame, frameIdx) => layout.binding.orderedFrameIds[frameIdx] === frame.frameId,
   );
@@ -255,24 +319,66 @@ function resolveStepTypography(
   });
 }
 
+function getVerifiedFlowFrameIds(
+  currentFlow: StoryFlowSummaryItem | undefined,
+  activeFrameCount: number,
+): string[] {
+  if (!currentFlow || currentFlow.status !== 'verified-structural-chain') {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+  const orderedFrameIds = currentFlow.orderedFrameIds;
+  if (orderedFrameIds.length === 0 || activeFrameCount !== orderedFrameIds.length) {
+    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
+  }
+  return orderedFrameIds;
+}
+
 function resolveCurrentStepFrames(currentSession: IdmlInspectionSession, targetStoryId: string) {
   const currentReport = currentSession.report;
   const currentFlow = analyzeStoryFlows(currentReport).find((candidate) => candidate.storyId === targetStoryId);
   const activeFrames = getActiveDocumentFramesForStory(currentReport, targetStoryId);
-  const isValid =
-    Boolean(currentFlow) &&
-    currentFlow!.status === 'verified-structural-chain' &&
-    currentFlow!.orderedFrameIds.length > 0 &&
-    activeFrames.length === currentFlow!.orderedFrameIds.length;
-  if (!isValid) {
-    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-  }
+  const orderedFrameIds = getVerifiedFlowFrameIds(currentFlow, activeFrames.length);
   return resolveOrderedInitialFrames({
     report: currentReport,
     designmapBuffer: currentSession.entries.get('designmap.xml')?.buffer,
-    orderedFrameIds: currentFlow!.orderedFrameIds,
+    orderedFrameIds,
     activeFrames,
   });
+}
+
+function buildStepOverflowPolicy(
+  input: ComposeArticleStepInput,
+  currentReport: IdmlInspectionReport,
+  templateGeom: ReturnType<typeof resolveOrderedInitialFrames>[number],
+  resolvedStyle: ReturnType<typeof resolveStepTypography>,
+) {
+  const targetPageBudget = input.isV2
+    ? Math.max(input.geometry.targetPageBudget, currentReport.counts.pages + input.geometry.maxContinuationPages)
+    : input.geometry.targetPageBudget;
+  const lastGutterIndex = resolvedStyle.frameColumnGuttersPt.length - 1;
+  return {
+    allowFrameExpansion: input.geometry.allowFrameExpansion,
+    allowPageExpansion: input.geometry.allowPageExpansion,
+    maxContinuationFrames: input.geometry.maxContinuationFrames,
+    maxContinuationPages: input.geometry.maxContinuationPages,
+    targetPageBudget,
+    templatePageGeometry: {
+      pageWidthPt: templateGeom.pageBoundsPt.right - templateGeom.pageBoundsPt.left,
+      pageHeightPt: templateGeom.pageBoundsPt.bottom - templateGeom.pageBoundsPt.top,
+      frameWidthPt: templateGeom.widthPt,
+      frameHeightPt: templateGeom.heightPt,
+      columnCount: templateGeom.frame.columnCount ?? 1,
+      columnGutterPt: resolvedStyle.frameColumnGuttersPt[lastGutterIndex] ?? 0,
+    },
+  };
+}
+
+function resolveStepGeneratedIdPrefix(
+  input: ComposeArticleStepInput,
+  currentReport: IdmlInspectionReport,
+): string | undefined {
+  if (!input.isV2 || input.totalArticles <= 1) return undefined;
+  return allocateCollisionFreePrefix(currentReport, input.articleIndex);
 }
 
 function solveStepOverflowLayout(
@@ -284,11 +390,7 @@ function solveStepOverflowLayout(
   const templateGeom = input.isV2 ? resolvedFrames[resolvedFrames.length - 1]! : resolvedFrames[0]!;
   const initialFrames = buildInitialLayoutFrameGeometries(resolvedFrames, resolvedStyle.frameColumnGuttersPt);
   const existingLinks = buildExistingThreadLinks(initialFrames);
-  const generatedIdPrefix =
-    input.isV2 && input.totalArticles > 1 ? allocateCollisionFreePrefix(currentReport, input.articleIndex) : undefined;
-  const targetPageBudget = input.isV2
-    ? Math.max(input.geometry.targetPageBudget, currentReport.counts.pages + input.geometry.maxContinuationPages)
-    : input.geometry.targetPageBudget;
+  const generatedIdPrefix = resolveStepGeneratedIdPrefix(input, currentReport);
 
   const layout = solveOverflowLayout({
     storyId: input.entry.item.targetStoryId,
@@ -301,21 +403,7 @@ function solveStepOverflowLayout(
     planRevision: input.planVersion,
     sourceDocumentSha256: currentReport.sha256,
     ...(generatedIdPrefix ? { generatedIdPrefix } : {}),
-    policy: {
-      allowFrameExpansion: input.geometry.allowFrameExpansion,
-      allowPageExpansion: input.geometry.allowPageExpansion,
-      maxContinuationFrames: input.geometry.maxContinuationFrames,
-      maxContinuationPages: input.geometry.maxContinuationPages,
-      targetPageBudget,
-      templatePageGeometry: {
-        pageWidthPt: templateGeom.pageBoundsPt.right - templateGeom.pageBoundsPt.left,
-        pageHeightPt: templateGeom.pageBoundsPt.bottom - templateGeom.pageBoundsPt.top,
-        frameWidthPt: templateGeom.widthPt,
-        frameHeightPt: templateGeom.heightPt,
-        columnCount: templateGeom.frame.columnCount ?? 1,
-        columnGutterPt: resolvedStyle.frameColumnGuttersPt[resolvedStyle.frameColumnGuttersPt.length - 1] ?? 0,
-      },
-    },
+    policy: buildStepOverflowPolicy(input, currentReport, templateGeom, resolvedStyle),
   });
   assertSolvedLayoutValid(layout, initialFrames);
   return { layout, initialFrames };
@@ -360,24 +448,36 @@ export async function composeSingleArticleOverflowStep(input: ComposeArticleStep
   };
 }
 
+function normalizeExpectedParagraphRuns(
+  expectedParagraph: ValidatedCompiledArticle['paragraphs'][number],
+) {
+  return (expectedParagraph.characterRuns ?? []).map((run) => ({
+    text: run.text.replace(/\r\n?|\n/g, '\u2028'),
+    characterStyleId: run.characterStyleId ?? expectedParagraph.characterStyleId,
+  }));
+}
+
+function normalizeActualParagraphRuns(
+  actualParagraph: ReturnType<typeof extractStoryParagraphsFromXml>[number],
+) {
+  const actualSource = actualParagraph.characterRuns ?? [
+    { text: actualParagraph.text, characterStyleId: actualParagraph.characterStyleId },
+  ];
+  return actualSource.map((run) => ({
+    text: run.text,
+    characterStyleId: run.characterStyleId,
+  }));
+}
+
 function assertParagraphRunsMatch(
   expectedParagraph: ValidatedCompiledArticle['paragraphs'][number],
   actualParagraph: ReturnType<typeof extractStoryParagraphsFromXml>[number],
 ): void {
-  if (!expectedParagraph.characterRuns || expectedParagraph.characterRuns.length === 0) {
+  const expectedRuns = normalizeExpectedParagraphRuns(expectedParagraph);
+  if (expectedRuns.length === 0) {
     return;
   }
-  const expectedRuns = expectedParagraph.characterRuns.map((run) => ({
-    text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-    characterStyleId: run.characterStyleId ?? expectedParagraph.characterStyleId,
-  }));
-  const actualSource = actualParagraph.characterRuns ?? [
-    { text: actualParagraph.text, characterStyleId: actualParagraph.characterStyleId },
-  ];
-  const actualRuns = actualSource.map((run) => ({
-    text: run.text,
-    characterStyleId: run.characterStyleId,
-  }));
+  const actualRuns = normalizeActualParagraphRuns(actualParagraph);
   if (JSON.stringify(actualRuns) !== JSON.stringify(expectedRuns)) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_RUN_FIDELITY_FAILED');
   }
@@ -392,14 +492,35 @@ function assertOutputStoryThreadMatches(
   if (outStory.length !== 1 || !outputFlow) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
-  const countsMatch =
-    outputFlow.status === 'verified-structural-chain' &&
-    outputFlow.orderedFrameIds.length === layout.totalFramesUsed &&
-    outputFlow.pageIds.length === layout.totalPagesUsed;
-  const framesMatch = initialFrameIds.every((frameId, frameIdx) => outputFlow.orderedFrameIds[frameIdx] === frameId);
-  if (!countsMatch || !framesMatch) {
+  const threadChecks = [
+    outputFlow.status === 'verified-structural-chain',
+    outputFlow.orderedFrameIds.length === layout.totalFramesUsed,
+    outputFlow.pageIds.length === layout.totalPagesUsed,
+    initialFrameIds.every((frameId, frameIdx) => outputFlow.orderedFrameIds[frameIdx] === frameId),
+  ];
+  if (threadChecks.includes(false)) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
   }
+}
+
+function assertOutputParagraphAccounting(
+  blocks: DocxLedgerProjectionResult['flowBlocks'],
+  compiled: ValidatedCompiledArticle,
+  paragraphs: ReturnType<typeof extractStoryParagraphsFromXml>,
+): number {
+  const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
+  const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
+  const expectedStyles = compiled.paragraphs.map((paragraph) => paragraph.paragraphStyleId);
+  const stylesMatch = paragraphs.every((paragraph, pIdx) => paragraph.paragraphStyleId === expectedStyles[pIdx]);
+  const accountingChecks = [
+    paragraphs.length === blocks.length,
+    actualText === expectedText,
+    stylesMatch,
+  ];
+  if (accountingChecks.includes(false)) {
+    throw new CompositionRefusalError('OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED');
+  }
+  return actualText.length;
 }
 
 export function verifyComposedArticleOutput(input: {
@@ -415,23 +536,27 @@ export function verifyComposedArticleOutput(input: {
   const outputFlow = outputFlows.find((candidate) => candidate.storyId === item.targetStoryId);
   assertOutputStoryThreadMatches(outStory, outputFlow, initialFrameIds, layout);
 
-  const outputStoryXml = outputSession.entries.get(outStory[0]!.filePath)?.buffer.toString('utf8');
-  if (outputStoryXml === undefined) {
+  const storyEntry = outputSession.entries.get(outStory[0]!.filePath);
+  if (!storyEntry) {
     throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
   }
-  const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
-  const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
-  const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
-  const expectedStyles = compiled.paragraphs.map((paragraph) => paragraph.paragraphStyleId);
-  const stylesMatch = paragraphs.every((paragraph, pIdx) => paragraph.paragraphStyleId === expectedStyles[pIdx]);
-  if (paragraphs.length !== blocks.length || actualText !== expectedText || !stylesMatch) {
-    throw new CompositionRefusalError('OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED');
-  }
+  const paragraphs = extractStoryParagraphsFromXml(storyEntry.buffer.toString('utf8'));
+  const characterCount = assertOutputParagraphAccounting(blocks, compiled, paragraphs);
 
   for (let pIdx = 0; pIdx < compiled.paragraphs.length; pIdx++) {
     assertParagraphRunsMatch(compiled.paragraphs[pIdx]!, paragraphs[pIdx]!);
   }
-  return { paragraphCount: paragraphs.length, characterCount: actualText.length };
+  return { paragraphCount: paragraphs.length, characterCount };
+}
+
+function resolveCombinedLayoutHash(
+  perArticleLayouts: readonly OverflowLayoutResult[],
+  selector: (layout: OverflowLayoutResult) => string,
+): string {
+  if (perArticleLayouts.length === 1) {
+    return selector(perArticleLayouts[0]!);
+  }
+  return sha256(perArticleLayouts.map(selector).join(':'));
 }
 
 export function aggregateOverflowLayoutSummary(
@@ -440,23 +565,14 @@ export function aggregateOverflowLayoutSummary(
 ) {
   const isSingleLayout = perArticleLayouts.length === 1;
   const firstLayout = perArticleLayouts[0]!;
-  const sourceTextHash = isSingleLayout
-    ? firstLayout.binding.sourceTextHash
-    : sha256(perArticleLayouts.map((layout) => layout.binding.sourceTextHash).join(':'));
-  const frameAssignmentsHash = isSingleLayout
-    ? firstLayout.binding.frameAssignmentsHash
-    : sha256(perArticleLayouts.map((layout) => layout.binding.frameAssignmentsHash).join(':'));
-  const typographyHash = isSingleLayout
-    ? firstLayout.binding.typographyHash
-    : sha256(perArticleLayouts.map((layout) => layout.binding.typographyHash).join(':'));
   const overflowLayoutJson = isSingleLayout
     ? JSON.stringify(firstLayout)
     : JSON.stringify(perArticleLayouts);
 
   return {
-    sourceTextHash,
-    frameAssignmentsHash,
-    typographyHash,
+    sourceTextHash: resolveCombinedLayoutHash(perArticleLayouts, (layout) => layout.binding.sourceTextHash),
+    frameAssignmentsHash: resolveCombinedLayoutHash(perArticleLayouts, (layout) => layout.binding.frameAssignmentsHash),
+    typographyHash: resolveCombinedLayoutHash(perArticleLayouts, (layout) => layout.binding.typographyHash),
     overflowLayoutJson,
     overflowLayoutSha256: sha256(overflowLayoutJson),
     orderedFrameIds: perArticleLayouts.flatMap((layout) => layout.binding.orderedFrameIds),
