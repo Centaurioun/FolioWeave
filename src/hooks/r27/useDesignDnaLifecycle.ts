@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import type { DesignProfile } from '../../../packages/contracts/src/index.ts';
 import type {
   api,
@@ -17,6 +17,24 @@ export interface ViewedDesignDnaState {
   eraId: string;
   designProfile: DesignProfile;
   designDna: ProjectDesignDnaSummaryDto | null;
+}
+
+function matchesViewedEra(
+  viewedState: ViewedDesignDnaState | null,
+  selectedProjectId: string,
+  effectiveEraId: string,
+): viewedState is ViewedDesignDnaState {
+  if (!viewedState) return false;
+  if (viewedState.projectId !== selectedProjectId) return false;
+  return viewedState.eraId === effectiveEraId;
+}
+
+function isEraSynced(
+  designDna: ProjectDesignDnaSummaryDto | null | undefined,
+  effectiveEraId: string,
+): boolean {
+  if (!designDna) return true;
+  return designDna.activeEraId === effectiveEraId;
 }
 
 export function resolveViewedDesignDna(params: {
@@ -41,25 +59,19 @@ export function resolveViewedDesignDna(params: {
   }
   const snapshotEraId = snapshot.designDna?.activeEraId ?? 'era-2026-default';
   const effectiveEraId = params.selectedDesignEraId.trim() || snapshotEraId;
-  if (
-    params.viewedState &&
-    params.viewedState.projectId === params.selectedProjectId &&
-    params.viewedState.eraId === effectiveEraId
-  ) {
+  if (matchesViewedEra(params.viewedState, params.selectedProjectId, effectiveEraId)) {
     return {
       effectiveEraId,
       designProfile: params.viewedState.designProfile,
       designDna: params.viewedState.designDna ?? snapshot.designDna,
-      matchesSelectedEra:
-        !params.viewedState.designDna ||
-        params.viewedState.designDna.activeEraId === effectiveEraId,
+      matchesSelectedEra: isEraSynced(params.viewedState.designDna, effectiveEraId),
     };
   }
   return {
     effectiveEraId,
     designProfile: snapshot.designProfile,
     designDna: snapshot.designDna,
-    matchesSelectedEra: !snapshot.designDna || snapshot.designDna.activeEraId === effectiveEraId,
+    matchesSelectedEra: isEraSynced(snapshot.designDna, effectiveEraId),
   };
 }
 
@@ -94,6 +106,17 @@ interface DesignDnaReviewPayload {
   expectedStateVersion: number;
 }
 
+interface DesignDnaOverridePayload {
+  articleId?: string;
+  targetDesignEraId: string;
+  selectedDesignEraId: string;
+  selectedArchetypeId: string;
+  actorId: string;
+  reason: string;
+  overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
+  expectedStateVersion: number;
+}
+
 export interface UseDesignDnaLifecycleOptions {
   apiClient: typeof api;
   sessionController: WorkspaceSessionController;
@@ -103,23 +126,116 @@ export interface UseDesignDnaLifecycleOptions {
   setStatusBanner: Dispatch<SetStateAction<StatusBannerState | null>>;
 }
 
-export function useDesignDnaLifecycle({
-  apiClient,
-  sessionController,
-  selectedProjectId,
-  activeSnapshot,
-  refreshWorkspace,
-  setStatusBanner,
-}: UseDesignDnaLifecycleOptions) {
+function isStaleEraRequest(params: {
+  requestSeq: number;
+  currentSeq: number;
+  aborted: boolean;
+  sessionCurrent: boolean;
+}): boolean {
+  if (params.requestSeq !== params.currentSeq) return true;
+  if (params.aborted) return true;
+  return !params.sessionCurrent;
+}
+
+function resolveTargetEraId(
+  preferredEraId: string | undefined,
+  selectedEraId: string,
+  fallbackEraId: string,
+): string {
+  const preferred = preferredEraId?.trim();
+  if (preferred) return preferred;
+  const selected = selectedEraId.trim();
+  if (selected) return selected;
+  return fallbackEraId;
+}
+
+function reportDesignDnaActionError(
+  err: unknown,
+  setDesignDnaActionError: Dispatch<SetStateAction<string | null>>,
+  setStatusBanner: Dispatch<SetStateAction<StatusBannerState | null>>,
+): void {
+  const message = (err as Error).message;
+  setDesignDnaActionError(message);
+  setStatusBanner({ type: 'error', text: message });
+}
+
+interface EraFetchContext {
+  apiClient: typeof api;
+  sessionController: WorkspaceSessionController;
+  requestRef: MutableRefObject<AbortController | null>;
+  requestSeqRef: MutableRefObject<number>;
+  setViewedDesignDnaState: Dispatch<SetStateAction<ViewedDesignDnaState | null>>;
+  setIsLoadingDesignEra: Dispatch<SetStateAction<boolean>>;
+  setDesignEraError: Dispatch<SetStateAction<string | null>>;
+}
+
+async function fetchDesignDnaEraSnapshot(
+  ctx: EraFetchContext,
+  projectId: string,
+  trimmedEraId: string,
+  session: WorkspaceSessionToken,
+): Promise<boolean> {
+  ctx.requestRef.current?.abort();
+  const controller = new AbortController();
+  ctx.requestRef.current = controller;
+  const requestSeq = ++ctx.requestSeqRef.current;
+
+  ctx.setIsLoadingDesignEra(true);
+  ctx.setDesignEraError(null);
+  try {
+    const res = await ctx.apiClient.getDesignDna(projectId, trimmedEraId, controller.signal);
+    const stale = isStaleEraRequest({
+      requestSeq,
+      currentSeq: ctx.requestSeqRef.current,
+      aborted: controller.signal.aborted,
+      sessionCurrent: ctx.sessionController.isSessionCurrent(session),
+    });
+    if (stale) return false;
+    ctx.setViewedDesignDnaState({
+      projectId,
+      eraId: trimmedEraId,
+      designProfile: res.designProfile,
+      designDna: res.designDna,
+    });
+    ctx.setDesignEraError(null);
+    return true;
+  } catch (err) {
+    const stale = isStaleEraRequest({
+      requestSeq,
+      currentSeq: ctx.requestSeqRef.current,
+      aborted: controller.signal.aborted,
+      sessionCurrent: ctx.sessionController.isSessionCurrent(session),
+    });
+    if (stale) return false;
+    ctx.setDesignEraError((err as Error).message);
+    return false;
+  } finally {
+    if (ctx.requestRef.current === controller) ctx.requestRef.current = null;
+    if (requestSeq === ctx.requestSeqRef.current) ctx.setIsLoadingDesignEra(false);
+  }
+}
+
+function useDesignDnaEraState() {
   const [selectedDesignEraId, setSelectedDesignEraId] = useState<string>('');
   const [viewedDesignDnaState, setViewedDesignDnaState] = useState<ViewedDesignDnaState | null>(null);
   const [isLoadingDesignEra, setIsLoadingDesignEra] = useState<boolean>(false);
   const [designEraError, setDesignEraError] = useState<string | null>(null);
   const [designDnaActionError, setDesignDnaActionError] = useState<string | null>(null);
-
   const designDnaRequestRef = useRef<AbortController | null>(null);
   const designDnaRequestSeqRef = useRef<number>(0);
   const selectedDesignEraIdRef = useRef<string>('');
+
+  useEffect(() => {
+    return () => {
+      designDnaRequestRef.current?.abort();
+      designDnaRequestRef.current = null;
+    };
+  }, []);
+
+  const setActiveEraSelection = useCallback((eraId: string) => {
+    selectedDesignEraIdRef.current = eraId;
+    setSelectedDesignEraId(eraId);
+  }, []);
 
   const resetDesignDnaState = useCallback(() => {
     designDnaRequestRef.current?.abort();
@@ -133,261 +249,276 @@ export function useDesignDnaLifecycle({
     setDesignDnaActionError(null);
   }, []);
 
-  const loadDesignDnaEra = useCallback(
+  return {
+    selectedDesignEraId,
+    selectedDesignEraIdRef,
+    viewedDesignDnaState,
+    setViewedDesignDnaState,
+    isLoadingDesignEra,
+    setIsLoadingDesignEra,
+    designEraError,
+    setDesignEraError,
+    designDnaActionError,
+    setDesignDnaActionError,
+    designDnaRequestRef,
+    designDnaRequestSeqRef,
+    setActiveEraSelection,
+    resetDesignDnaState,
+  };
+}
+
+type DesignDnaEraState = ReturnType<typeof useDesignDnaEraState>;
+
+interface DesignDnaEraActionOptions {
+  apiClient: typeof api;
+  sessionController: WorkspaceSessionController;
+  selectedProjectId: string;
+  activeSnapshot: WorkspaceSnapshot | null;
+  state: DesignDnaEraState;
+}
+
+function useLoadDesignDnaEra(options: DesignDnaEraActionOptions) {
+  const { apiClient, sessionController, state } = options;
+  return useCallback(
     async (
       projectId: string,
       eraId: string,
-      boundSession?: WorkspaceSessionToken
+      boundSession?: WorkspaceSessionToken,
     ): Promise<boolean> => {
       const trimmedEraId = eraId.trim();
       if (!projectId || !trimmedEraId) return false;
       const session = boundSession ?? sessionController.getCurrentSession();
-      if (!sessionController.isSessionCurrent(session) || session.projectId !== projectId) {
-        return false;
-      }
-
-      designDnaRequestRef.current?.abort();
-      const controller = new AbortController();
-      designDnaRequestRef.current = controller;
-      const requestSeq = ++designDnaRequestSeqRef.current;
-
-      setIsLoadingDesignEra(true);
-      setDesignEraError(null);
-      try {
-        const res = await apiClient.getDesignDna(projectId, trimmedEraId, controller.signal);
-        if (
-          requestSeq !== designDnaRequestSeqRef.current ||
-          controller.signal.aborted ||
-          !sessionController.isSessionCurrent(session)
-        ) {
-          return false;
-        }
-        setViewedDesignDnaState({
-          projectId,
-          eraId: trimmedEraId,
-          designProfile: res.designProfile,
-          designDna: res.designDna,
-        });
-        setDesignEraError(null);
-        return true;
-      } catch (err) {
-        if (
-          requestSeq !== designDnaRequestSeqRef.current ||
-          controller.signal.aborted ||
-          !sessionController.isSessionCurrent(session)
-        ) {
-          return false;
-        }
-        setDesignEraError((err as Error).message);
-        return false;
-      } finally {
-        if (designDnaRequestRef.current === controller) {
-          designDnaRequestRef.current = null;
-        }
-        if (requestSeq === designDnaRequestSeqRef.current) {
-          setIsLoadingDesignEra(false);
-        }
-      }
+      if (!sessionController.isSessionCurrent(session) || session.projectId !== projectId) return false;
+      return fetchDesignDnaEraSnapshot(
+        {
+          apiClient,
+          sessionController,
+          requestRef: state.designDnaRequestRef,
+          requestSeqRef: state.designDnaRequestSeqRef,
+          setViewedDesignDnaState: state.setViewedDesignDnaState,
+          setIsLoadingDesignEra: state.setIsLoadingDesignEra,
+          setDesignEraError: state.setDesignEraError,
+        },
+        projectId,
+        trimmedEraId,
+        session,
+      );
     },
-    [apiClient, sessionController]
+    [apiClient, sessionController, state],
   );
+}
 
-  useEffect(() => {
-    return () => {
-      designDnaRequestRef.current?.abort();
-      designDnaRequestRef.current = null;
-    };
-  }, []);
+function clearSampleEraState(state: DesignDnaEraState): void {
+  state.designDnaRequestRef.current?.abort();
+  state.designDnaRequestRef.current = null;
+  state.setViewedDesignDnaState(null);
+  state.setIsLoadingDesignEra(false);
+}
+
+function applyDesignEraSelection(
+  state: DesignDnaEraState,
+  trimmedEraId: string,
+  isSampleProfile: boolean,
+): boolean {
+  state.setActiveEraSelection(trimmedEraId);
+  state.setDesignEraError(null);
+  state.setDesignDnaActionError(null);
+  if (isSampleProfile) {
+    clearSampleEraState(state);
+    return false;
+  }
+  return true;
+}
+
+function readSnapshotEraFlags(activeSnapshot: WorkspaceSnapshot | null) {
+  return {
+    isSampleProfile: Boolean(activeSnapshot?.designProfile.isSampleData),
+    snapshotEraId: activeSnapshot?.designDna?.activeEraId ?? '',
+  };
+}
+
+function useDesignDnaEraActions(options: DesignDnaEraActionOptions) {
+  const { selectedProjectId, activeSnapshot, state } = options;
+  const loadDesignDnaEra = useLoadDesignDnaEra(options);
+  const { isSampleProfile, snapshotEraId } = readSnapshotEraFlags(activeSnapshot);
 
   const selectDesignEra = useCallback(
     (eraId: string) => {
       const trimmedEraId = eraId.trim();
       if (!selectedProjectId || !trimmedEraId) return;
-      selectedDesignEraIdRef.current = trimmedEraId;
-      setSelectedDesignEraId(trimmedEraId);
-      setDesignEraError(null);
-      setDesignDnaActionError(null);
-      if (activeSnapshot?.designProfile.isSampleData) {
-        designDnaRequestRef.current?.abort();
-        designDnaRequestRef.current = null;
-        setViewedDesignDnaState(null);
-        setIsLoadingDesignEra(false);
-        return;
+      if (applyDesignEraSelection(state, trimmedEraId, isSampleProfile)) {
+        void loadDesignDnaEra(selectedProjectId, trimmedEraId);
       }
-      void loadDesignDnaEra(selectedProjectId, trimmedEraId);
     },
-    [activeSnapshot?.designProfile.isSampleData, loadDesignDnaEra, selectedProjectId]
+    [isSampleProfile, loadDesignDnaEra, selectedProjectId, state],
   );
 
   const retryDesignEraLoad = useCallback(() => {
     if (!selectedProjectId) return;
-    const targetEraId =
-      selectedDesignEraIdRef.current.trim() ||
-      activeSnapshot?.designDna?.activeEraId ||
-      'era-2026-default';
+    const targetEraId = resolveTargetEraId(
+      state.selectedDesignEraIdRef.current,
+      snapshotEraId,
+      'era-2026-default',
+    );
     void loadDesignDnaEra(selectedProjectId, targetEraId);
-  }, [activeSnapshot?.designDna?.activeEraId, loadDesignDnaEra, selectedProjectId]);
+  }, [loadDesignDnaEra, selectedProjectId, snapshotEraId, state]);
 
+  return { loadDesignDnaEra, selectDesignEra, retryDesignEraLoad };
+}
+
+interface ReviewMutationContext {
+  apiClient: typeof api;
+  sessionController: WorkspaceSessionController;
+  selectedProjectId: string;
+  refreshWorkspace: (projectId: string, boundSession?: WorkspaceSessionToken) => Promise<boolean>;
+  setStatusBanner: Dispatch<SetStateAction<StatusBannerState | null>>;
+  state: DesignDnaEraState;
+  loadDesignDnaEra: (projectId: string, eraId: string, boundSession?: WorkspaceSessionToken) => Promise<boolean>;
+}
+
+async function syncEraAfterMutation(
+  ctx: ReviewMutationContext,
+  op: ReturnType<WorkspaceSessionController['beginOperation']>,
+  targetEraId: string,
+): Promise<boolean> {
+  await ctx.refreshWorkspace(op.session.projectId, op.session);
+  if (!op.isCurrent()) return false;
+  await ctx.loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
+  return op.isCurrent();
+}
+
+async function runDesignDnaReviewAction(
+  ctx: ReviewMutationContext,
+  executeReview: (
+    projectId: string,
+  ) => Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>,
+  expectedEraId: string | undefined,
+  successText: string,
+): Promise<void> {
+  if (!ctx.selectedProjectId) return;
+  const op = ctx.sessionController.beginOperation({ trackBusy: true });
+  ctx.setStatusBanner(null);
+  ctx.state.setDesignDnaActionError(null);
+  try {
+    const res = await executeReview(op.session.projectId);
+    if (!op.isCurrent()) return;
+    const targetEraId = resolveTargetEraId(
+      expectedEraId,
+      ctx.state.selectedDesignEraIdRef.current,
+      res.designDna.activeEraId,
+    );
+    ctx.state.setActiveEraSelection(targetEraId);
+    ctx.state.setViewedDesignDnaState({
+      projectId: op.session.projectId,
+      eraId: targetEraId,
+      designProfile: res.designProfile,
+      designDna: res.designDna,
+    });
+    if (!(await syncEraAfterMutation(ctx, op, targetEraId))) return;
+    ctx.setStatusBanner({ type: 'success', text: successText });
+  } catch (err) {
+    if (!op.isCurrent()) return;
+    reportDesignDnaActionError(err, ctx.state.setDesignDnaActionError, ctx.setStatusBanner);
+  } finally {
+    op.finish();
+  }
+}
+
+async function runExtractDesignDnaAction(
+  ctx: ReviewMutationContext,
+  options?: { eraId?: string; eraLabel?: string },
+): Promise<boolean> {
+  if (!ctx.selectedProjectId) return false;
+  const op = ctx.sessionController.beginOperation({ trackBusy: true });
+  ctx.setStatusBanner(null);
+  ctx.state.setDesignEraError(null);
+  ctx.state.setDesignDnaActionError(null);
+  try {
+    const res = await ctx.apiClient.extractDesignDna(op.session.projectId, options ?? {});
+    if (!op.isCurrent()) return false;
+    const nextEraId = res.designDna.activeEraId;
+    ctx.state.setActiveEraSelection(nextEraId);
+    ctx.state.setViewedDesignDnaState({
+      projectId: op.session.projectId,
+      eraId: nextEraId,
+      designProfile: res.designProfile,
+      designDna: res.designDna,
+    });
+    await ctx.refreshWorkspace(op.session.projectId, op.session);
+    if (!op.isCurrent()) return false;
+    ctx.setStatusBanner({
+      type: 'success',
+      text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
+    });
+    return true;
+  } catch (err) {
+    if (!op.isCurrent()) return false;
+    reportDesignDnaActionError(err, ctx.state.setDesignDnaActionError, ctx.setStatusBanner);
+    return false;
+  } finally {
+    op.finish();
+  }
+}
+
+async function runRecordDesignDnaOverrideAction(
+  ctx: ReviewMutationContext,
+  payload: DesignDnaOverridePayload,
+) {
+  if (!ctx.selectedProjectId) return;
+  const op = ctx.sessionController.beginOperation({ trackBusy: true });
+  ctx.setStatusBanner(null);
+  ctx.state.setDesignDnaActionError(null);
+  try {
+    const res = await ctx.apiClient.recordDesignDnaOverride(op.session.projectId, payload);
+    if (!op.isCurrent()) return res;
+    const targetEraId = resolveTargetEraId(
+      payload.targetDesignEraId,
+      ctx.state.selectedDesignEraIdRef.current,
+      res.designDna.activeEraId,
+    );
+    ctx.state.setActiveEraSelection(targetEraId);
+    if (!(await syncEraAfterMutation(ctx, op, targetEraId))) return res;
+    ctx.setStatusBanner({
+      type: 'success',
+      text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
+    });
+    return res;
+  } catch (err) {
+    if (op.isCurrent()) {
+      reportDesignDnaActionError(err, ctx.state.setDesignDnaActionError, ctx.setStatusBanner);
+    }
+    throw err;
+  } finally {
+    op.finish();
+  }
+}
+
+export function useDesignDnaLifecycle(options: UseDesignDnaLifecycleOptions) {
+  const { apiClient, sessionController, selectedProjectId, activeSnapshot, refreshWorkspace, setStatusBanner } =
+    options;
+  const state = useDesignDnaEraState();
+  const eraActions = useDesignDnaEraActions({
+    apiClient,
+    sessionController,
+    selectedProjectId,
+    activeSnapshot,
+    state,
+  });
+  const mutationCtx: ReviewMutationContext = {
+    apiClient,
+    sessionController,
+    selectedProjectId,
+    refreshWorkspace,
+    setStatusBanner,
+    state,
+    loadDesignDnaEra: eraActions.loadDesignDnaEra,
+  };
   const resolvedDesignDna = resolveViewedDesignDna({
     snapshot: activeSnapshot,
     selectedProjectId,
-    selectedDesignEraId,
-    viewedState: viewedDesignDnaState,
+    selectedDesignEraId: state.selectedDesignEraId,
+    viewedState: state.viewedDesignDnaState,
   });
-
-  const handleExtractDesignDna = async (options?: {
-    eraId?: string;
-    eraLabel?: string;
-  }): Promise<boolean> => {
-    if (!selectedProjectId) return false;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignEraError(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.extractDesignDna(op.session.projectId, options ?? {});
-      if (!op.isCurrent()) return false;
-      const nextEraId = res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = nextEraId;
-      setSelectedDesignEraId(nextEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: nextEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return false;
-      setStatusBanner({
-        type: 'success',
-        text: `Tasarım DNA'sı çıkarıldı (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip · dönem: ${res.designDna.activeEraId}).`,
-      });
-      return true;
-    } catch (err) {
-      if (!op.isCurrent()) return false;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-      return false;
-    } finally {
-      op.finish();
-    }
-  };
-
-  const runDesignDnaReview = async (
-    executeReview: (
-      projectId: string
-    ) => Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>,
-    expectedEraId: string | undefined,
-    successText: string
-  ) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await executeReview(op.session.projectId);
-      if (!op.isCurrent()) return;
-      const targetEraId =
-        expectedEraId?.trim() ||
-        selectedDesignEraIdRef.current.trim() ||
-        res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = targetEraId;
-      setSelectedDesignEraId(targetEraId);
-      setViewedDesignDnaState({
-        projectId: op.session.projectId,
-        eraId: targetEraId,
-        designProfile: res.designProfile,
-        designDna: res.designDna,
-      });
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return;
-      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
-      if (!op.isCurrent()) return;
-      setStatusBanner({
-        type: 'success',
-        text: successText,
-      });
-    } catch (err) {
-      if (!op.isCurrent()) return;
-      const message = (err as Error).message;
-      setDesignDnaActionError(message);
-      setStatusBanner({
-        type: 'error',
-        text: message,
-      });
-    } finally {
-      op.finish();
-    }
-  };
-
-  const handleReviewDesignDnaRule = (ruleId: string, payload: DesignDnaReviewPayload) =>
-    runDesignDnaReview(
-      (projectId) => apiClient.reviewDesignDnaRule(projectId, ruleId, payload),
-      payload.expectedEraId,
-      payload.decision === 'approved'
-        ? `Tasarım kuralı (${ruleId}) onaylandı.`
-        : `Tasarım kuralı (${ruleId}) reddedildi.`
-    );
-
-  const handleReviewDesignDnaArchetype = (archetypeId: string, payload: DesignDnaReviewPayload) =>
-    runDesignDnaReview(
-      (projectId) => apiClient.reviewDesignDnaArchetype(projectId, archetypeId, payload),
-      payload.expectedEraId,
-      payload.decision === 'approved'
-        ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
-        : `Mizanpaj arketipi (${archetypeId}) reddedildi.`
-    );
-
-  const handleRecordDesignDnaOverride = async (payload: {
-    articleId?: string;
-    targetDesignEraId: string;
-    selectedDesignEraId: string;
-    selectedArchetypeId: string;
-    actorId: string;
-    reason: string;
-    overrideKind?: 're-rank-selection' | 'manual-replacement' | 'reject-recommendation';
-    expectedStateVersion: number;
-  }) => {
-    if (!selectedProjectId) return;
-    const op = sessionController.beginOperation({ trackBusy: true });
-    setStatusBanner(null);
-    setDesignDnaActionError(null);
-    try {
-      const res = await apiClient.recordDesignDnaOverride(op.session.projectId, payload);
-      if (!op.isCurrent()) return res;
-      const targetEraId =
-        payload.targetDesignEraId.trim() ||
-        selectedDesignEraIdRef.current.trim() ||
-        res.designDna.activeEraId;
-      selectedDesignEraIdRef.current = targetEraId;
-      setSelectedDesignEraId(targetEraId);
-      await refreshWorkspace(op.session.projectId, op.session);
-      if (!op.isCurrent()) return res;
-      await loadDesignDnaEra(op.session.projectId, targetEraId, op.session);
-      if (!op.isCurrent()) return res;
-      setStatusBanner({
-        type: 'success',
-        text: `Editoryal değişiklik kaydı oluşturuldu (#${res.trace.auditSha256.slice(0, 10)} · zincir: ${res.chainVerification.valid ? 'doğrulandı' : 'hatalı'}).`,
-      });
-      return res;
-    } catch (err) {
-      if (op.isCurrent()) {
-        const message = (err as Error).message;
-        setDesignDnaActionError(message);
-        setStatusBanner({
-          type: 'error',
-          text: message,
-        });
-      }
-      throw err;
-    } finally {
-      op.finish();
-    }
-  };
 
   const handleSelectDesignEra = async (payload: {
     eraId: string;
@@ -396,35 +527,52 @@ export function useDesignDnaLifecycle({
     await runDesignDnaEraMutation({
       selectedProjectId,
       beginOperation: () => sessionController.beginOperation({ trackBusy: true }),
-      selectedDesignEraIdRef,
-      setSelectedDesignEraId,
-      setViewedDesignDnaState,
+      selectedDesignEraIdRef: state.selectedDesignEraIdRef,
+      setSelectedDesignEraId: state.setActiveEraSelection,
+      setViewedDesignDnaState: state.setViewedDesignDnaState,
       setStatusBanner,
-      setDesignEraError,
-      setDesignDnaActionError,
+      setDesignEraError: state.setDesignEraError,
+      setDesignDnaActionError: state.setDesignDnaActionError,
       refreshWorkspace,
       runRequest: (projectId) => apiClient.setActiveDesignEra(projectId, payload),
       formatSuccessMessage: (res) =>
         `Aktif tasarım dönemi "${res.designDna.activeEraId}" olarak güncellendi (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip).`,
     });
   };
-
   return {
-    resetDesignDnaState,
+    resetDesignDnaState: state.resetDesignDnaState,
     selectedDesignEraId: resolvedDesignDna.effectiveEraId,
     viewedDesignProfile: resolvedDesignDna.designProfile,
     viewedDesignDna: resolvedDesignDna.designDna,
     isViewedDesignEraSynced: resolvedDesignDna.matchesSelectedEra,
-    isLoadingDesignEra,
-    designEraError,
-    designDnaActionError,
-    selectDesignEra,
-    retryDesignEraLoad,
-    clearDesignDnaActionError: () => setDesignDnaActionError(null),
-    handleExtractDesignDna,
+    isLoadingDesignEra: state.isLoadingDesignEra,
+    designEraError: state.designEraError,
+    designDnaActionError: state.designDnaActionError,
+    selectDesignEra: eraActions.selectDesignEra,
+    retryDesignEraLoad: eraActions.retryDesignEraLoad,
+    clearDesignDnaActionError: () => state.setDesignDnaActionError(null),
+    handleExtractDesignDna: (opts?: { eraId?: string; eraLabel?: string }) =>
+      runExtractDesignDnaAction(mutationCtx, opts),
     handleSelectDesignEra,
-    handleReviewDesignDnaRule,
-    handleReviewDesignDnaArchetype,
-    handleRecordDesignDnaOverride,
+    handleReviewDesignDnaRule: (ruleId: string, payload: DesignDnaReviewPayload) =>
+      runDesignDnaReviewAction(
+        mutationCtx,
+        (projectId) => apiClient.reviewDesignDnaRule(projectId, ruleId, payload),
+        payload.expectedEraId,
+        payload.decision === 'approved'
+          ? `Tasarım kuralı (${ruleId}) onaylandı.`
+          : `Tasarım kuralı (${ruleId}) reddedildi.`,
+      ),
+    handleReviewDesignDnaArchetype: (archetypeId: string, payload: DesignDnaReviewPayload) =>
+      runDesignDnaReviewAction(
+        mutationCtx,
+        (projectId) => apiClient.reviewDesignDnaArchetype(projectId, archetypeId, payload),
+        payload.expectedEraId,
+        payload.decision === 'approved'
+          ? `Mizanpaj arketipi (${archetypeId}) onaylandı.`
+          : `Mizanpaj arketipi (${archetypeId}) reddedildi.`,
+      ),
+    handleRecordDesignDnaOverride: (payload: DesignDnaOverridePayload) =>
+      runRecordDesignDnaOverrideAction(mutationCtx, payload),
   };
 }

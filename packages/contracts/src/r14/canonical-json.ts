@@ -37,22 +37,47 @@ export interface CanonicalizeOptions {
   allowNegativeZero?: boolean;
 }
 
+const FORBIDDEN_CANONICAL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const JSON_WHITESPACE_CODES = new Set([0x20, 0x09, 0x0a, 0x0d]);
+const SIMPLE_JSON_ESCAPES: Readonly<Record<string, string>> = {
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+};
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function scanUtf16Surrogates(input: string): boolean {
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (isHighSurrogate(code)) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+      if (!isLowSurrogate(next)) return false;
+      i += 1;
+    } else if (isLowSurrogate(code)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isWellFormedUtf16(input: string): boolean {
   const maybeWellFormed = (input as unknown as { isWellFormed?: () => boolean }).isWellFormed;
   if (typeof maybeWellFormed === 'function') {
     return maybeWellFormed.call(input);
   }
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
-      if (next < 0xdc00 || next > 0xdfff) return false;
-      i += 1;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  return scanUtf16Surrogates(input);
 }
 
 function validateCanonicalString(value: string, label: string): void {
@@ -67,82 +92,110 @@ function validateCanonicalString(value: string, label: string): void {
   }
 }
 
+function encodeCanonicalNumber(current: number, trail: string, options: CanonicalizeOptions): string {
+  if (!Number.isFinite(current)) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Non-finite number at ${trail}`);
+  }
+  if (Object.is(current, -0)) {
+    if (options.allowNegativeZero) return '0';
+    throw new CanonicalizationError('ERR_CANONICALIZATION_NEGATIVE_ZERO', `Negative zero rejected at ${trail}`);
+  }
+  return JSON.stringify(current);
+}
+
+function assertValidCanonicalObject(
+  current: object,
+  trail: string,
+  options: CanonicalizeOptions,
+  seen: ReadonlySet<object>,
+): void {
+  if (options.isProxy?.(current)) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Proxy rejected at ${trail}`);
+  }
+  if (seen.has(current)) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_CYCLIC_VALUE', `Cyclic reference at ${trail}`);
+  }
+  if (Object.getOwnPropertySymbols(current).length > 0) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Symbol property rejected at ${trail}`);
+  }
+}
+
+function encodeCanonicalArray(
+  current: unknown[],
+  trail: string,
+  options: CanonicalizeOptions,
+  seen: Set<object>,
+): string {
+  const items: string[] = [];
+  for (let i = 0; i < current.length; i += 1) {
+    if (!Object.prototype.hasOwnProperty.call(current, i)) {
+      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Sparse array hole at ${trail}[${i}]`);
+    }
+    items.push(encodeCanonicalValue(current[i], `${trail}[${i}]`, options, seen));
+  }
+  return `[${items.join(',')}]`;
+}
+
+function encodeCanonicalPlainObject(
+  current: object,
+  trail: string,
+  options: CanonicalizeOptions,
+  seen: Set<object>,
+): string {
+  const proto = Object.getPrototypeOf(current);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Non-plain object rejected at ${trail}`);
+  }
+  const record = current as Record<string, unknown>;
+  const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const parts: string[] = [];
+  for (const key of keys) {
+    if (FORBIDDEN_CANONICAL_KEYS.has(key)) {
+      throw new CanonicalizationError('ERR_CANONICALIZATION_FORBIDDEN_KEY', `Forbidden key ${key} at ${trail}`);
+    }
+    validateCanonicalString(key, `${trail}<key:${key}>`);
+    const val = record[key];
+    if (val === undefined) {
+      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Undefined field ${trail}.${key}`);
+    }
+    parts.push(`${JSON.stringify(key)}:${encodeCanonicalValue(val, `${trail}.${key}`, options, seen)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+function encodeCanonicalValue(
+  current: unknown,
+  trail: string,
+  options: CanonicalizeOptions,
+  seen: Set<object>,
+): string {
+  if (current === null) return 'null';
+  if (typeof current === 'boolean') return current ? 'true' : 'false';
+  if (typeof current === 'number') return encodeCanonicalNumber(current, trail, options);
+  if (typeof current === 'string') {
+    validateCanonicalString(current, trail);
+    return JSON.stringify(current);
+  }
+  if (typeof current !== 'object') {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Unsupported type ${typeof current} at ${trail}`);
+  }
+  assertValidCanonicalObject(current, trail, options, seen);
+  seen.add(current);
+  try {
+    return Array.isArray(current)
+      ? encodeCanonicalArray(current, trail, options, seen)
+      : encodeCanonicalPlainObject(current, trail, options, seen);
+  } finally {
+    seen.delete(current);
+  }
+}
+
 /**
  * Deterministic UTF-8 NFC recursive key-sorted canonical JSON (`folioweave-canonical-json-utf8-nfc-v1`).
  * Browser- and server-safe (no Node-only dependencies; pass `options.isProxy` from `node:util` on server).
  */
 export function canonicalizeUtf8NfcJson(value: unknown, options: CanonicalizeOptions = {}): string {
-  const seen = new Set<object>();
-
-  const encode = (current: unknown, trail: string): string => {
-    if (current === null) return 'null';
-    if (typeof current === 'boolean') return current ? 'true' : 'false';
-    if (typeof current === 'number') {
-      if (!Number.isFinite(current)) {
-        throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Non-finite number at ${trail}`);
-      }
-      if (Object.is(current, -0)) {
-        if (options.allowNegativeZero) return '0';
-        throw new CanonicalizationError('ERR_CANONICALIZATION_NEGATIVE_ZERO', `Negative zero rejected at ${trail}`);
-      }
-      return JSON.stringify(current);
-    }
-    if (typeof current === 'string') {
-      validateCanonicalString(current, trail);
-      return JSON.stringify(current);
-    }
-    if (typeof current !== 'object') {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Unsupported type ${typeof current} at ${trail}`);
-    }
-    if (options.isProxy?.(current)) {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Proxy rejected at ${trail}`);
-    }
-    if (seen.has(current)) {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_CYCLIC_VALUE', `Cyclic reference at ${trail}`);
-    }
-    if (Object.getOwnPropertySymbols(current).length > 0) {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Symbol property rejected at ${trail}`);
-    }
-
-    seen.add(current);
-    try {
-      if (Array.isArray(current)) {
-        const items: string[] = [];
-        for (let i = 0; i < current.length; i += 1) {
-          if (!Object.prototype.hasOwnProperty.call(current, i)) {
-            throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Sparse array hole at ${trail}[${i}]`);
-          }
-          items.push(encode(current[i], `${trail}[${i}]`));
-        }
-        return `[${items.join(',')}]`;
-      }
-
-      const proto = Object.getPrototypeOf(current);
-      if (proto !== Object.prototype && proto !== null) {
-        throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Non-plain object rejected at ${trail}`);
-      }
-
-      const record = current as Record<string, unknown>;
-      const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      const parts: string[] = [];
-      for (const key of keys) {
-        if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-          throw new CanonicalizationError('ERR_CANONICALIZATION_FORBIDDEN_KEY', `Forbidden key ${key} at ${trail}`);
-        }
-        validateCanonicalString(key, `${trail}<key:${key}>`);
-        const val = record[key];
-        if (val === undefined) {
-          throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Undefined field ${trail}.${key}`);
-        }
-        parts.push(`${JSON.stringify(key)}:${encode(val, `${trail}.${key}`)}`);
-      }
-      return `{${parts.join(',')}}`;
-    } finally {
-      seen.delete(current);
-    }
-  };
-
-  return encode(value, '$');
+  return encodeCanonicalValue(value, '$', options, new Set<object>());
 }
 
 interface RawJsonScanCursor {
@@ -152,11 +205,18 @@ interface RawJsonScanCursor {
 }
 
 function skipJsonWhitespace(cursor: RawJsonScanCursor): void {
-  while (cursor.index < cursor.len) {
-    const code = cursor.raw.charCodeAt(cursor.index);
-    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) cursor.index += 1;
-    else break;
+  while (cursor.index < cursor.len && JSON_WHITESPACE_CODES.has(cursor.raw.charCodeAt(cursor.index))) {
+    cursor.index += 1;
   }
+}
+
+function decodeUnicodeEscape(cursor: RawJsonScanCursor): string {
+  const hex = cursor.raw.slice(cursor.index, cursor.index + 4);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Invalid unicode escape');
+  }
+  cursor.index += 4;
+  return String.fromCharCode(Number.parseInt(hex, 16));
 }
 
 function decodeJsonEscape(cursor: RawJsonScanCursor): string {
@@ -164,26 +224,10 @@ function decodeJsonEscape(cursor: RawJsonScanCursor): string {
     throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unterminated escape');
   }
   const esc = cursor.raw[cursor.index++]!;
-  switch (esc) {
-    case '"': return '"';
-    case '\\': return '\\';
-    case '/': return '/';
-    case 'b': return '\b';
-    case 'f': return '\f';
-    case 'n': return '\n';
-    case 'r': return '\r';
-    case 't': return '\t';
-    case 'u': {
-      const hex = cursor.raw.slice(cursor.index, cursor.index + 4);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-        throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Invalid unicode escape');
-      }
-      cursor.index += 4;
-      return String.fromCharCode(Number.parseInt(hex, 16));
-    }
-    default:
-      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Invalid JSON escape \\${esc}`);
-  }
+  if (esc === 'u') return decodeUnicodeEscape(cursor);
+  const decoded = SIMPLE_JSON_ESCAPES[esc];
+  if (decoded !== undefined) return decoded;
+  throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', `Invalid JSON escape \\${esc}`);
 }
 
 function readRawJsonString(cursor: RawJsonScanCursor): string {
@@ -209,6 +253,35 @@ function readRawJsonString(cursor: RawJsonScanCursor): string {
   throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unterminated JSON string');
 }
 
+function consumeContainerSeparator(cursor: RawJsonScanCursor, closingChar: '}' | ']', errorMessage: string): boolean {
+  skipJsonWhitespace(cursor);
+  const ch = cursor.raw[cursor.index];
+  if (ch === ',') {
+    cursor.index += 1;
+    return true;
+  }
+  if (ch === closingChar) {
+    cursor.index += 1;
+    return false;
+  }
+  throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', errorMessage);
+}
+
+function readRawJsonObjectEntry(cursor: RawJsonScanCursor, seen: Set<string>, depth: number): void {
+  skipJsonWhitespace(cursor);
+  const key = readRawJsonString(cursor);
+  if (seen.has(key)) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_DUPLICATE_RAW_KEY', `Duplicate raw JSON key: ${key}`);
+  }
+  seen.add(key);
+  skipJsonWhitespace(cursor);
+  if (cursor.raw[cursor.index] !== ':') {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Expected colon after JSON key');
+  }
+  cursor.index += 1;
+  readRawJsonValue(cursor, depth + 1);
+}
+
 function readRawJsonObject(cursor: RawJsonScanCursor, depth: number): void {
   cursor.index += 1;
   skipJsonWhitespace(cursor);
@@ -218,28 +291,8 @@ function readRawJsonObject(cursor: RawJsonScanCursor, depth: number): void {
   }
   const seen = new Set<string>();
   while (cursor.index < cursor.len) {
-    skipJsonWhitespace(cursor);
-    const key = readRawJsonString(cursor);
-    if (seen.has(key)) {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_DUPLICATE_RAW_KEY', `Duplicate raw JSON key: ${key}`);
-    }
-    seen.add(key);
-    skipJsonWhitespace(cursor);
-    if (cursor.raw[cursor.index] !== ':') {
-      throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Expected colon after JSON key');
-    }
-    cursor.index += 1;
-    readRawJsonValue(cursor, depth + 1);
-    skipJsonWhitespace(cursor);
-    if (cursor.raw[cursor.index] === ',') {
-      cursor.index += 1;
-      continue;
-    }
-    if (cursor.raw[cursor.index] === '}') {
-      cursor.index += 1;
-      return;
-    }
-    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Expected comma or closing brace');
+    readRawJsonObjectEntry(cursor, seen, depth);
+    if (!consumeContainerSeparator(cursor, '}', 'Expected comma or closing brace')) return;
   }
   throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unterminated JSON object');
 }
@@ -253,18 +306,19 @@ function readRawJsonArray(cursor: RawJsonScanCursor, depth: number): void {
   }
   while (cursor.index < cursor.len) {
     readRawJsonValue(cursor, depth + 1);
-    skipJsonWhitespace(cursor);
-    if (cursor.raw[cursor.index] === ',') {
-      cursor.index += 1;
-      continue;
-    }
-    if (cursor.raw[cursor.index] === ']') {
-      cursor.index += 1;
-      return;
-    }
-    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Expected comma or closing bracket');
+    if (!consumeContainerSeparator(cursor, ']', 'Expected comma or closing bracket')) return;
   }
   throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unterminated JSON array');
+}
+
+function readRawJsonPrimitive(cursor: RawJsonScanCursor): void {
+  const start = cursor.index;
+  while (cursor.index < cursor.len && !',]} \t\n\r'.includes(cursor.raw[cursor.index]!)) {
+    cursor.index += 1;
+  }
+  if (cursor.index === start) {
+    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unexpected JSON token');
+  }
 }
 
 function readRawJsonValue(cursor: RawJsonScanCursor, depth: number): void {
@@ -276,25 +330,10 @@ function readRawJsonValue(cursor: RawJsonScanCursor, depth: number): void {
     throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unexpected end of JSON');
   }
   const ch = cursor.raw[cursor.index]!;
-  if (ch === '{') {
-    readRawJsonObject(cursor, depth);
-    return;
-  }
-  if (ch === '[') {
-    readRawJsonArray(cursor, depth);
-    return;
-  }
-  if (ch === '"') {
-    readRawJsonString(cursor);
-    return;
-  }
-  const start = cursor.index;
-  while (cursor.index < cursor.len && !',]} \t\n\r'.includes(cursor.raw[cursor.index]!)) {
-    cursor.index += 1;
-  }
-  if (cursor.index === start) {
-    throw new CanonicalizationError('ERR_CANONICALIZATION_UNSUPPORTED_TYPE', 'Unexpected JSON token');
-  }
+  if (ch === '{') readRawJsonObject(cursor, depth);
+  else if (ch === '[') readRawJsonArray(cursor, depth);
+  else if (ch === '"') readRawJsonString(cursor);
+  else readRawJsonPrimitive(cursor);
 }
 
 /** Rejects duplicate keys in raw JSON text before `JSON.parse` collapses them. */
