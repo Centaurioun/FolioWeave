@@ -11,47 +11,52 @@ import {
 import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
-import { composeOverflowSafeV1 } from './src/server/overflow-composition-profile.ts';
-import { LocalApprovalStore, assertApprovalStoreWriterFenceBinding, bindApprovalStoreWriterFence } from './src/server/approval-store.ts';
-import {
-  ApprovalClaimJournal,
-  bindApprovalClaimJournalWriterFence,
-  assertApprovalClaimJournalWriterFenceBinding,
-} from './src/server/approval-claim-journal.ts';
+import { LocalApprovalStore } from './src/server/approval-store.ts';
+import { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
 import { LocalPairing } from './src/server/local-pairing.ts';
-import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
-import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getLeaseWriterFenceToken, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation } from './src/server/writer-authority.ts';
-import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
-import { NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
+import { LocalArtifactStore } from './src/server/artifact-store.ts';
+import {
+  acquireProjectWriterLease,
+  assertProjectRepositoryWritable,
+  bindProjectRepository,
+  getLeaseWriterFenceToken,
+  getProjectWriterFenceToken,
+  withProjectWriterOperation,
+} from './src/server/writer-authority.ts';
+import { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
-import { isSafeLocalLoopbackRequest, parseCanonicalLoopbackOrigin } from './src/server/request-origin.ts';
+import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
 import {
   buildLocalApiTokenCookieHeader,
-  countRawHeaderOccurrences,
-  generateLocalApiToken,
   injectLocalApiTokenIntoHtml,
-  isValidLocalApiToken,
   isWellFormedLocalApiToken,
-  LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER_LOWER, writeLocalApiTokenFile,
+  writeLocalApiTokenFile,
 } from './src/server/local-api-token.ts';
-import { IssueCompositionService } from './src/server/issue-composition-service.ts';
-import { validateAndResolveCompiledArticle } from './src/server/compiled-manuscript-composition.ts';
 import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
-import { composeIdmlStoriesWithSessions } from './packages/idml-core/src/composer/index.ts';
-import { validateIssueCompositionOutput } from './src/server/issue-composition-qc.ts';
-import { reconcileEditorialContent } from './src/server/editorial-reconciliation.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
 import {
-  getCookie,
   LOCAL_SERVER_HOST,
-  type EnsureSourceArtifactForFileFn,
-  type PersistCommittedSourceArtifactFn,
   type ServerRouteContext,
 } from './r01/server-context.ts';
+import {
+  assertServerRepositoryAccess,
+  bindPersistenceStoreFences,
+  createIssueCompositionService,
+  createLoopbackRequestGuards,
+  createSourceArtifactHelpers,
+  createWriterRouteWrapper,
+  installApiErrorMiddleware,
+  installApiSecurityMiddleware,
+  installWriterRouteWrappers,
+  loadWritableServerStores,
+  parseEnvServerPort,
+  registerServerShutdownHandlers,
+  resolveMaterializationWorkspace,
+} from './r01/server-bootstrap.ts';
 import {
   registerPostJsonNativeTransportRoutes,
   registerPreJsonNativeTransportRoutes,
@@ -157,72 +162,39 @@ export async function createAppServer(options: AppServerOptions = {}) {
 
 async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
   const readOnly = options.readOnly === true;
-  // Several auxiliary-store load/recovery paths can create or repair files. Fail
-  // before any startup I/O unless this is the explicit project read-only mode or
-  // this exact repository was bound by a live server lease.
-  if (readOnly ? !repository.isReadOnly : !isProjectRepositoryBound(repository)) {
-    throw new Error(readOnly
-      ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
-      : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
-  if (!readOnly && !isProjectRepositoryBound(repository)) {
-    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
+  assertServerRepositoryAccess(readOnly, repository);
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   const approvalHmacKey = readOnly ? undefined : await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+  assertWritable();
   await repository.ensureInitialized();
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  assertWritable();
+
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
-  const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
-    ...(options.now ? { now: options.now } : {}),
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
-  });
+  const fenceOpts = writerFenceToken ? { fenceToken: writerFenceToken } : {};
+  const nowOpts = options.now ? { now: options.now } : {};
+  const jobStore = options.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), { ...nowOpts, ...fenceOpts });
   const artifactStore = options.artifactStore ?? new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'), {
     jobStateLookup: async (jobId) => (await jobStore.get(jobId))?.state ?? null,
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    ...fenceOpts,
   });
   const approvalStore = options.approvalStore ?? new LocalApprovalStore(getDefaultApprovalStorePath(dataRoot), {
     now: options.now,
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    ...fenceOpts,
   });
   const claimJournal = options.claimJournal ?? new ApprovalClaimJournal(path.join(dataRoot, 'approval-claims-v1'), {
-    ...(options.now ? { now: options.now } : {}),
+    ...nowOpts,
     approvalStorePath: approvalStore.getStoragePath(),
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    ...fenceOpts,
   });
-  // Validate every injected persistence dependency before mutating any instance's
-  // binding. A late mismatch must not strand earlier stores on a partial setup.
-  if (writerFenceToken) {
-    assertNativeJobStoreWriterFenceBinding(jobStore, writerFenceToken);
-    assertArtifactStoreWriterFenceBinding(artifactStore, writerFenceToken);
-    assertApprovalStoreWriterFenceBinding(approvalStore, writerFenceToken);
-    assertApprovalClaimJournalWriterFenceBinding(claimJournal, writerFenceToken);
-    bindNativeJobStoreWriterFence(jobStore, writerFenceToken);
-    bindArtifactStoreWriterFence(artifactStore, writerFenceToken);
-    bindApprovalStoreWriterFence(approvalStore, writerFenceToken);
-    bindApprovalClaimJournalWriterFence(claimJournal, writerFenceToken);
-  }
-  if (!readOnly) {
-    await Promise.all([artifactStore.load(), jobStore.load()]);
-    assertProjectRepositoryWritable(repository);
-    await jobStore.recover();
-    assertProjectRepositoryWritable(repository);
-  }
-  if (!readOnly) {
-    await approvalStore.load();
-    assertProjectRepositoryWritable(repository);
-    await claimJournal.load();
-    assertProjectRepositoryWritable(repository);
-    await claimJournal.reconcileApprovalClaims({ approvalStore, jobStore });
-    assertProjectRepositoryWritable(repository);
-  }
-  const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
-    now: options.now,
-  });
-  const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
+  bindPersistenceStoreFences({ jobStore, artifactStore, approvalStore, claimJournal }, writerFenceToken);
+
+  const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, { now: options.now });
+  const materializationWorkspace = resolveMaterializationWorkspace(dataRoot, options.materializationWorkspace);
   const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, { fenceToken: writerFenceToken });
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
@@ -240,323 +212,49 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     fenceToken: writerFenceToken,
   });
   if (!readOnly) {
-    await nativeDiscovery.load();
-    assertProjectRepositoryWritable(repository);
+    await loadWritableServerStores(repository, { artifactStore, jobStore, approvalStore, claimJournal, nativeDiscovery });
   }
-  const issueCompositionService = new IssueCompositionService({
-    repository: {
-      resolve: (request) => {
-        const project = repository.getProject(request.projectId);
-        const rawSourceIdml = repository.getFile(request.idmlSourceFileId);
-        const sourceIdml = rawSourceIdml?.projectId === request.projectId ? rawSourceIdml : undefined;
-        const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
-        const plan = repository.getIssuePlan(request.planId);
-        if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
-        const articles = request.articles.map((item) => {
-          const rawSourceDocx = repository.getFile(item.docxFileId);
-          const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
-          const article = repository.getArticle(item.articleId);
-          const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
-          return sourceDocx && article && sourceDocxBytes ? { article, sourceDocx, sourceDocxBytes } : undefined;
-        });
-        const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
-        if (resolvedArticles.length !== articles.length) return undefined;
-        return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
-      },
-      findCompositionByRequestDigest: (projectId, requestDigest) => repository.findCompositionByRequestDigest(projectId, requestDigest),
-      findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
-      saveIssueComposition: (record) => repository.saveIssueComposition(record),
-    },
-    artifacts: artifactStore,
-    jobs: jobStore,
-    compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
-      if (request.producer === 'overflow-safe-v1') {
-        if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-        const result = await composeOverflowSafeV1({ request, sourceIdmlBytes,
-          article: articles[0]!.article, sourceDocxBytes: articles[0]!.sourceDocxBytes });
-        return {
-          bytes: result.buffer, warnings: result.warnings, overset: 'not-measured',
-          nativeLayoutVerified: false, classification: 'structurally-composed',
-          structuralValidationReport: result.structuralValidationReport,
-          editorialReconciliation: result.editorialReconciliation,
-          producerBinding: result.producerBinding, overflowLayoutJson: result.overflowLayoutJson,
-        };
-      }
-      const resolvedCompiled = compiledArticles ?? await Promise.all(
-        articles.map(({ article, sourceDocxBytes }, index) =>
-          validateAndResolveCompiledArticle({
-            article,
-            sourceDocxBytes,
-            requested: request.articles[index]!,
-            capabilities: request.capabilities,
-          }),
-        ),
-      );
-      const replacements = resolvedCompiled.map((item) => ({
-        storyId: item.targetStoryId,
-        paragraphs: item.paragraphs,
-      }));
-      const { result, sourceSession, outputSession } = await composeIdmlStoriesWithSessions({ source: sourceIdmlBytes, replacements });
-      const qc = await validateIssueCompositionOutput(sourceIdmlBytes, result.buffer, replacements, { sourceSession, outputSession });
-      return {
-        bytes: result.buffer, warnings: result.warnings, overset: result.overset,
-        nativeLayoutVerified: result.nativeLayoutVerified, classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
-        structuralValidationReport: qc,
-        editorialReconciliation: reconcileEditorialContent(resolvedCompiled, outputSession),
-      };
-    },
-    now: options.now ? () => new Date(options.now!()) : undefined,
-  });
-
-  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
-    throw new Error('Server port must be an integer between 1 and 65535');
-  }
-  const localApiToken = options.localApiToken ?? generateLocalApiToken();
-  if (!isWellFormedLocalApiToken(localApiToken)) {
-    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
-  }
-  const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
-    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
-    : null;
-  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
-  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
-  const resolveExpectedOrigin = (req: express.Request): string | undefined => {
-    if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
-    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
-      return discoveryEndpointOrigin;
-    }
-    const socketPort = req.socket?.localPort;
-    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
-      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
-      : undefined;
-  };
-  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
-    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
-  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
-    req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
-    );
-  const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
-    const expectedOrigin = resolveExpectedOrigin(req);
-    return isSafeLocalLoopbackRequest(req, {
-      policy: 'standard-api',
-      requireHost: true,
-      ...(expectedOrigin ? { expectedOrigin } : {}),
-    });
-  };
-  const isSameOriginLoopbackBrowserRequest = (req: express.Request): boolean => {
-    const expectedOrigin = resolveExpectedOrigin(req);
-    return isSafeLocalLoopbackRequest(req, {
-      policy: 'same-origin-browser',
-      ...(expectedOrigin ? { expectedOrigin } : {}),
-    });
-  };
-  const isSupportedDownloadRequest = (req: express.Request): boolean => {
-    const expectedOrigin = resolveExpectedOrigin(req);
-    return isSafeLocalLoopbackRequest(req, {
-      policy: 'source-download',
-      ...(expectedOrigin ? { expectedOrigin } : {}),
-    });
-  };
-  const isDiscoveryRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'discovery-mutation',
-      expectedOrigin: discoveryEndpointOrigin,
-    });
-  const isDiscoveryStatusReadRequest = (req: express.Request): boolean =>
-    isSafeLocalLoopbackRequest(req, {
-      policy: 'discovery-status-read',
-      expectedOrigin: discoveryEndpointOrigin,
-    });
+  const issueCompositionService = createIssueCompositionService(repository, artifactStore, jobStore, options.now);
+  const guards = createLoopbackRequestGuards(options);
 
   const app = express();
-  app.locals.localApiToken = localApiToken;
-  app.locals.resolveExpectedOrigin = resolveExpectedOrigin;
+  app.locals.localApiToken = guards.localApiToken;
+  app.locals.resolveExpectedOrigin = guards.resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
-  const assertWritable = () => {
-    if (!readOnly) assertProjectRepositoryWritable(repository);
-  };
-  const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
-  const wrapWriterRoute = (handler: express.RequestHandler): express.RequestHandler => {
-    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
-    const wrapped: express.RequestHandler = (req, res, next) => {
-      void withProjectWriterOperation(repository, async () => {
-        await handler(req, res, next);
-      }).catch((error: unknown) => {
-        if (res.headersSent || res.destroyed) return;
-        if (isProjectWriterAuthorityError(error)) {
-          res.status(503).json({ error: error.message });
-          return;
-        }
-        next(error);
-      });
-    };
-    wrappedWriterHandlers.add(wrapped);
-    return wrapped;
-  };
+  const { wrapWriterRoute, wrappedWriterHandlers } = createWriterRouteWrapper(repository, readOnly);
   if (!readOnly) {
-    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
-    for (const method of routeMethods) {
-      const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
-      (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-        if (method === 'get' && args.length === 1) {
-          return original(...args);
-        }
-        if (args.length >= 2) {
-          const lastIndex = args.length - 1;
-          const last = args[lastIndex];
-          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
-            const wrappedArgs = [...args];
-            wrappedArgs[lastIndex] = wrapWriterRoute(last as express.RequestHandler);
-            return original(...wrappedArgs);
-          }
-        }
-        return original(...args);
-      };
-    }
+    installWriterRouteWrappers(app, wrapWriterRoute, wrappedWriterHandlers);
   }
-  app.use((req, res, next) => {
-    const normalizedPath = req.path.toLowerCase();
-    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
-    res.setHeader('Cache-Control', 'no-store');
-    if (!isStandardLoopbackApiRequest(req)) {
-      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
-    }
-    if (!isBearerNativeCallbackRoute(req)) {
-      if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
-        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
-      }
-      const headerToken = req.headers[LOCAL_API_TOKEN_HEADER_LOWER];
-      const validHeaderToken = isValidLocalApiToken(headerToken, localApiToken);
-      const validDownloadCookieToken = !validHeaderToken && isBrowserNavigableDownloadRoute(req) &&
-        isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
-      if (!validHeaderToken && !validDownloadCookieToken) {
-        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
-      }
-    }
-    return next();
+  installApiSecurityMiddleware(app, {
+    localApiToken: guards.localApiToken,
+    readOnly,
+    readOnlyRoutes: READ_ONLY_API_ROUTES,
+    isStandardLoopbackApiRequest: guards.isStandardLoopbackApiRequest,
   });
-  if (readOnly) {
-    app.use((req, res, next) => {
-      if (!req.path.startsWith('/api/')) return next();
-      if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) return next();
-      return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
-    });
-  }
-
-  const persistCommittedSourceArtifact: PersistCommittedSourceArtifactFn = async (
-    projectId,
-    file,
-    bytes,
-  ) => {
-    try {
-      const existing = (await artifactStore.list()).find(
-        (item) =>
-          item.kind === 'source' &&
-          item.projectId === projectId &&
-          item.sha256 === file.sha256 &&
-          item.sizeBytes === file.sizeBytes
-      );
-      if (existing) {
-        return {
-          artifact: existing,
-          artifactStorage: {
-            status: 'stored',
-            artifactId: existing.artifactId,
-            alreadyPresent: true,
-          },
-        };
-      }
-      assertWritable();
-      const artifact = await artifactStore.putSource({ projectId, bytes });
-      if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
-      }
-      return {
-        artifact,
-        artifactStorage: {
-          status: 'stored',
-          artifactId: artifact.artifactId,
-          alreadyPresent: false,
-        },
-      };
-    } catch (err) {
-      if (isProjectWriterAuthorityError(err)) throw err;
-      const message = (err as Error).message;
-      return {
-        artifact: null,
-        artifactStorage: {
-          status: 'failed',
-          retryable: !/poisoned/i.test(message),
-          error: message,
-        },
-      };
-    }
-  };
-
-  const ensureSourceArtifactForFile: EnsureSourceArtifactForFileFn = async (file) => {
-    const existing = (await artifactStore.list()).find(
-      (item) => item.kind === 'source' && item.projectId === file.projectId && item.sha256 === file.sha256,
-    );
-    if (existing) return existing;
-    const bytes = repository.getFileBuffer(file.fileId);
-    if (!bytes) throw new Error('SOURCE_ARTIFACT_NOT_FOUND');
-    assertWritable();
-    const created = await artifactStore.putSource({ projectId: file.projectId, bytes });
-    if (created.sha256 !== file.sha256) throw new Error('SOURCE_ARTIFACT_IDENTITY_MISMATCH');
-    return created;
-  };
-
+  const { persistCommittedSourceArtifact, ensureSourceArtifactForFile } = createSourceArtifactHelpers(
+    repository,
+    artifactStore,
+    assertWritable,
+  );
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
   const agentProposalsEnabled = !readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
 
   const routeContext: ServerRouteContext = {
-    app,
-    repository,
-    artifactStore,
-    jobStore,
-    approvalStore,
-    claimJournal,
-    localPairing,
-    materializer,
-    nativeChannel,
-    nativeDiscovery,
-    storyFlowReviewService,
-    aiConsentGrants,
-    issueCompositionService,
-    dryRunAdapter,
-    indesignAdapter,
-    dataRoot,
-    executionAuthorityRoot,
-    approvalHmacKey,
-    writerFenceToken,
-    readOnly,
-    agentProposalsEnabled,
-    discoveryEndpointOrigin,
-    options,
-    assertWritable,
-    wrapWriterRoute,
-    persistCommittedSourceArtifact,
-    ensureSourceArtifactForFile,
-    isStandardLoopbackApiRequest,
-    isSameOriginLoopbackBrowserRequest,
-    isSupportedDownloadRequest,
-    isDiscoveryRequest,
-    isDiscoveryStatusReadRequest,
+    app, repository, artifactStore, jobStore, approvalStore, claimJournal, localPairing,
+    materializer, nativeChannel, nativeDiscovery, storyFlowReviewService, aiConsentGrants,
+    issueCompositionService, dryRunAdapter, indesignAdapter, dataRoot, executionAuthorityRoot,
+    approvalHmacKey, writerFenceToken, readOnly, agentProposalsEnabled,
+    discoveryEndpointOrigin: guards.discoveryEndpointOrigin, options, assertWritable, wrapWriterRoute,
+    persistCommittedSourceArtifact, ensureSourceArtifactForFile,
+    isStandardLoopbackApiRequest: guards.isStandardLoopbackApiRequest,
+    isSameOriginLoopbackBrowserRequest: guards.isSameOriginLoopbackBrowserRequest,
+    isSupportedDownloadRequest: guards.isSupportedDownloadRequest,
+    isDiscoveryRequest: guards.isDiscoveryRequest,
+    isDiscoveryStatusReadRequest: guards.isDiscoveryStatusReadRequest,
   };
 
   registerPreJsonNativeTransportRoutes(routeContext);
-  app.use(express.json({
-    limit: '5mb',
-    verify: captureRawBodyText,
-  }));
+  app.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
   registerAiDisclosureRoute(routeContext);
   registerPostJsonNativeTransportRoutes(routeContext);
   registerWorkspaceRoutes(routeContext);
@@ -564,17 +262,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   registerExecutionAuthorityDomainRoutes(routeContext);
   registerOperationsRoutes(routeContext);
   registerRenderAndAiRoutes(routeContext);
-
-  app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
-    if (res.headersSent) return;
-    res.setHeader('Cache-Control', 'no-store');
-    if (isProjectWriterAuthorityError(error)) {
-      return res.status(503).json({ error: error.message });
-    }
-    const statusCode = typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413 ? 413 : 400;
-    return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
-  });
+  installApiErrorMiddleware(app);
   return app;
 }
 
@@ -649,23 +337,19 @@ async function startServer() {
   const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
-  let approvalKey: string | undefined;
   const writerFenceToken = getLeaseWriterFenceToken(lease);
   let cleanupTokenFile: () => void = () => {};
   try {
-    approvalKey = await loadNativeApprovalKey({ dataRoot });
+    const approvalKey = await loadNativeApprovalKey({ dataRoot });
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
       process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
     }
-    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-      throw new Error(`Invalid PORT value: ${process.env.PORT}`);
-    }
+    const port = parseEnvServerPort(process.env.PORT);
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,
       port,
-      ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
+      approvalHmacKey: approvalKey,
     });
     const localApiToken = app.locals.localApiToken as string;
     const tokenFile = await writeLocalApiTokenFile({ dataRoot, token: localApiToken, fenceToken: writerFenceToken });
@@ -688,35 +372,7 @@ async function startServer() {
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    const cleanup = () => {
-      cleanupTokenFile();
-      lease.releaseSync();
-    };
-    let shutdownStarted = false;
-    let shutdownKeepAlive: NodeJS.Timeout | undefined;
-    const shutdown = (signal: NodeJS.Signals) => {
-      if (shutdownStarted) return;
-      shutdownStarted = true;
-      shutdownKeepAlive = setInterval(() => {
-        console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
-      }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: cleanupTokenFile }).then(({ spaError }) => {
-        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
-      });
-    };
-    const handleSignal = () => shutdown('SIGTERM');
-    const handleInterrupt = () => shutdown('SIGINT');
-    process.on('SIGTERM', handleSignal);
-    process.on('SIGINT', handleInterrupt);
-    listener.once('close', cleanupTokenFile);
-    process.once('exit', cleanup);
+    registerServerShutdownHandlers({ listener, spa, lease, cleanupTokenFile });
   } catch (error) {
     cleanupTokenFile();
     lease.releaseSync();
