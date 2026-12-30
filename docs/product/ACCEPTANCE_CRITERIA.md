@@ -1,0 +1,24 @@
+# Kabul matrisi
+
+Başlangıç durumları yalnız belirtilen kapsama aittir. Her koşu için sürüm, giriş özetleri, komut, çıktı özeti, kontrol sonucu, manuel müdahale ve süreyi yerel kanıta yaz. Sentetik test, yapısal geçerlilik, yerel Adobe sonucu ve insan onayı ayrı tutulur.
+
+| Kimlik | Başlangıç | Kabul için gereken |
+|---|---|---|
+| V01 | Kısmi | Word envanteri birebir açıklanmış, inceleme gerektiren öğeler karara bağlanmış. |
+| V02 | Pilot geçti | Gerçek INDD kopyası doğru belge kimliğiyle açılmış. |
+| V03 | Pilot geçti | Üç şiir yerel dizildi. Standart üretim yolunda tekrarlanmalı. |
+| V04 | Pilot geçti | 183 paragraf yeniden açılan dosyayla eşleşti. Bütün içerik türlerine genişlet. |
+| V05 | Pilot geçti | Dört taşma düzeltildi. Otomatik sınırlı düzeltmeyi ve geri almayı göster. |
+| V06 | Pilot geçti | 105 bağlantı doğru kökte. Yanlış eşleşme ve kayıp durumunu ayrıca sına. |
+| V07 | Pilot geçti | 268 sayfa yerel PDF ve düzenlenebilir INDD üretildi. Görsel yayın onayı açık. |
+| V08 | Kısmi | Özel yöntemle aynı hedefte geri açıldı. İkinci bağımsız kökte eski kaynak olmadan yeniden doğrula. |
+| V09 | Kısmi | Onaylı yayın profili başka sayıda eski içeriği taşımadan kullanılsın. |
+| V10 | Açık | Şiir, makale, görselli metin ve röportaj gibi farklı ailelerde gerçek dizgi. |
+| V11 | Açık | Referanslardan üretilen tam sayı, açıklanamayan eksik veya mükerrer içerik ve taşma olmadan yeniden açılmalı. |
+| V12 | Açık | Gerçek Word revizyonunda elle yapılan değişiklikler korunmalı, çakışmalar görünmeli. |
+| V13 | Açık | Dış ajan ile klasörden teslim paketine kadar özel betiksiz akış. CLI ile devam edilebilmeli. |
+| V14 | Açık | Gerçek projenin izole geri yüklemesinde kaynak, plan, profil, çıktı, sürüm ve yetki sınırları doğrulanmalı. |
+| V15 | En son | Temiz ikinci Mac'te kurulum, izinler, istemci bağlantısı ve taşınabilir teslim. |
+| V16 | En son | Editör süre ve müdahale farkını değerlendirmeli, görsel sonucu ve kullanılabilirliği onaylamalı. |
+
+86–88 üzerinden planlanan deneyde 89'un tamamlanmış tasarımını girdi olarak kullanma. Girdi listesini editoryal sürüm, bölüm ve reklam kararlarıyla dondur. Deneme bittikten sonra gerçek 89 ile karşılaştır. Birebir sayfa kopyasını başarı ölçütü yapma.
