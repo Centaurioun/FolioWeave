@@ -5,7 +5,7 @@ import type { Settings } from '../production/issue.ts';
 
 const stages = {
   workspace:['production_doctor','list_projects','get_project_overview'],
-  intake:['preview_inbox','inspect_inbox_links','suggest_inbox_images','inspect_word_objects','compare_returned_word_story','inspect_inbox_manuscript','propose_inbox_import','get_proposal_status'],
+  intake:['preview_inbox','review_inbox_manuscripts','inspect_inbox_links','suggest_inbox_images','inspect_word_objects','compare_returned_word_story','inspect_inbox_manuscript','propose_inbox_import','get_proposal_status'],
   references:['compare_layout_references','recommend_issue_template','rank_issue_templates','preview_issue_style_history'],
   plan:['preview_imported_issue','start_imported_issue','start_issue_run','plan_issue_pages','compare_issue_schedules','review_issue_manuscripts'],
   production:['list_issue_runs','run_controlled_issue','review_issue_run','inspect_issue_run','resume_issue_run','advance_issue_run'],
@@ -25,7 +25,7 @@ export function registerProductionGuide(server:McpServer,settings:Settings) {
   const workflow = [
     ...rules,
     'Call production_doctor and identify the publication. Reuse list_issue_runs when continuing. Never infer a publication from a filename.',
-    settings.inbox?'Use preview_inbox and read all pages of the same snapshot. Check IDML names with inspect_inbox_links (metadata only, no automatic relink). Inspect Word exceptions before proposing imports.':
+    settings.inbox?'Use preview_inbox and read all pages of the same snapshot. Check IDML names with inspect_inbox_links (metadata only, no automatic relink). Use review_inbox_manuscripts and inspect individual Word exceptions before proposing imports.':
       'Inbox disabled. Use previously imported files or ask the editor to configure a separate local inbox.',
     ...(settings.proposals?[
       'For a new issue, use preview_imported_issue with applied import receipts. Receipt order is not editorial order. Preview again with every source hash in the intended order. Confirm reserved pages, article images, deferred assets and page budget. Pass the reviewed digest to start_imported_issue.',

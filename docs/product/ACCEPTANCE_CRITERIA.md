@@ -63,3 +63,8 @@ V13 için E2E_EMPTY_PILOT=1 ile sentetik boş depoda eşleştirmesiz erişim red
 ### P27 ve V01 — açıklama etiketleri
 
 V01 kapsamında kaynakta yazılmış açıklama benzeri metin korunuyor. Çelişkili alternatif gösterim sentetik testinde konum bildiriliyor ve aktarım duruyor. 10 hedefli test ve tür denetimi geçti.
+
+
+### P27 ve P36 — Word klasörü
+
+V01 ve V13 için 144 kayıt üzerinden 68 önizleme, 56 yapı incelemesi, 10 özellik, 4 Word yapısı, 3 karmaşık yazı biçimi, 2 yer imi ve 1 boş kaynak. Sentetik bozuk komşu, aynı özet ve eski sayfa testi geçti.

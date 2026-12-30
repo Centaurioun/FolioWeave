@@ -44,3 +44,8 @@ Eşleştirilmiş tarayıcıda /#oneriler yalnızca kartları okur. Eşleştirme 
 ### P27 ve V01 — açıklama etiketleri
 
 Yer imi ve nesne açıklamalarını yalnız sıfır kaynak karakteri ve bağımsız nesne kanıtı varsa tanı. Son hizalama farkı için alternate_content ve konumunu denetle. Onay engellerini koru.
+
+
+### P27 ve P36 — Word klasörü
+
+MCP review_inbox_manuscripts veya CLI inbox manuscripts ile preview_inbox snapshot değerini ve nextOffset kullan. Her sayfada 8 kaynak döner. Ayrıntılar inspect_inbox_manuscript içinde. İlk engel sonraki engelleri dışlamaz.

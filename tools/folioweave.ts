@@ -12,7 +12,7 @@ const aliases = new Map(Object.entries({
   'issue sections':'review_section_pages','issue order':'inspect_issue_page_order',
   'word returned':'compare_returned_word_story','word list':'list_manuscripts','word inspect':'inspect_manuscript','word objects':'inspect_word_objects',
   'word compare':'compare_manuscript_versions','word findings':'get_manuscript_findings',
-  'inbox links':'inspect_inbox_links', 'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
+  'inbox manuscripts':'review_inbox_manuscripts', 'inbox links':'inspect_inbox_links', 'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
   'publication design':'get_publication_design','publication eras':'compare_design_eras',
   'publication templates':'compare_publication_templates','templates inspect':'inspect_layout_targets',
   'templates remaining':'inspect_template_remainders','templates dependencies':'inspect_layout_dependencies',

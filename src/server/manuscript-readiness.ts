@@ -1,3 +1,4 @@
+import { reviewWordTransfer, TransferReviewRequired } from './word-template-transfer.ts';
 import { embeddedObjectLabel, unsupportedBlockLabel } from '../../packages/docx-core/src/index.ts';
 import { createHash } from 'node:crypto';
 import {
@@ -306,7 +307,7 @@ async function compileAndAssessManuscript(params: {
   bytes: Buffer;
   sourceSha256: string;
   issues: IssueMap;
-}): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null }> {
+}): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null; compiled?: CompiledSource }> {
   const { article, bytes, sourceSha256, issues } = params;
   const seen = new Set<string>();
   for (const [index, segment] of article.segments.entries()) {
@@ -316,10 +317,11 @@ async function compileAndAssessManuscript(params: {
     }
     seen.add(segment.sourceBlockId);
   }
-  const { compilation: { ir }, lossReport, coverage } = await compileArticleForComposition({
+  const compiled = await compileArticleForComposition({
     article,
     sourceDocxBytes: bytes,
   });
+  const { compilation: { ir }, lossReport, coverage } = compiled;
   if (lossReport.sourceSha256 !== sourceSha256 || ir.fingerprints.sourceBytesSha256 !== sourceSha256) {
     recordIssue(issues, 'identity_mismatch');
     return { status: 'unavailable', sourceBlocks: null };
@@ -330,7 +332,7 @@ async function compileAndAssessManuscript(params: {
   recordLossReportIssues({ lossReport, ir, positions, issues });
   return {
     status: resolveReadinessStatus(issues, lossReport.overallDisposition),
-    sourceBlocks: ir.blocks.length,
+    sourceBlocks: ir.blocks.length, compiled,
   };
 }
 
@@ -344,12 +346,14 @@ function resolveCompileErrorStatus(error: unknown, issues: IssueMap): Manuscript
 }
 
 // Never expose author text, XML names, paths, compiler exceptions or style values to an agent.
-export async function inspectManuscriptSource(
+type CompiledSource = Awaited<ReturnType<typeof compileArticleForComposition>>;
+
+async function assessSource(
   fileId: string,
   sourceSha256: string,
   article?: StructuredArticle,
   bytes?: Buffer,
-): Promise<ManuscriptReadiness> {
+): Promise<{report: ManuscriptReadiness; compiled?: CompiledSource}> {
   const issues: IssueMap = new Map();
   const articleBlocks = article?.segments.length ?? 0;
   const finish = (status: ManuscriptReadiness['status'], sourceBlocks: number | null = null) =>
@@ -357,17 +361,39 @@ export async function inspectManuscriptSource(
 
   if (!bytes || !article) {
     recordIssue(issues, 'source_unavailable');
-    return finish('unavailable');
+    return {report: finish('unavailable')};
   }
   if (!matchesSourceIdentity({ fileId, sourceSha256, article, bytes })) {
     recordIssue(issues, 'identity_mismatch');
-    return finish('unavailable');
+    return {report: finish('unavailable')};
   }
 
   try {
     const assessed = await compileAndAssessManuscript({ article, bytes, sourceSha256, issues });
-    return finish(assessed.status, assessed.sourceBlocks);
+    return {report: finish(assessed.status, assessed.sourceBlocks), compiled: assessed.compiled};
   } catch (error) {
-    return finish(resolveCompileErrorStatus(error, issues));
+    return {report: finish(resolveCompileErrorStatus(error, issues))};
   }
+}
+
+export async function inspectManuscriptSource(...input: Parameters<typeof assessSource>) {
+  return (await assessSource(...input)).report;
+}
+
+export async function inspectInboxManuscript(fileId: string, sha: string, article: StructuredArticle, bytes: Buffer) {
+  const { report, compiled } = await assessSource(fileId, sha, article, bytes);
+  const preview = async () => {
+    if (!compiled || report.status === 'unavailable') return { state: 'unavailable' };
+    if (compiled.coverage.requiresReview) return { state: 'held', reason: 'editorial_structure' };
+    try {
+      const transfer = await reviewWordTransfer(article, bytes, compiled.compilation,
+        compiled.lossReportDigest, null, true);
+      return { state: 'preview-only', spacers: transfer.blankPositions.length,
+        formattingDecisions: transfer.properties.length };
+    } catch (error) {
+      return error instanceof TransferReviewRequired
+        ? { state: 'held', reason: error.reason } : { state: 'unavailable' };
+    }
+  };
+  return { ...report, templatePreview: { ...await preview(), approved: false } };
 }

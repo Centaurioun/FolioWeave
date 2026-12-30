@@ -39,3 +39,8 @@ Sentetik tarayıcı onayı gerçek talep için yetki vermez. Yerel sunucunun ark
 ### P27 ve V01 — açıklama etiketleri
 
 144 belgenin katı inceleme durumu değişmedi. 68 önizleme, 19 engel, 56 ayrı kapsam incelemesi ve bir boş kaynak var. Önizleme aktarım izni sağlamaz.
+
+
+### P27 ve P36 — Word klasörü
+
+Özet tekrarı yayın kararı değildir. Aynı baytları içeren kaynaklar ayrı referanslarla listelenir. Bütün önizlemeler onaysızdır.

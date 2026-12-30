@@ -69,3 +69,8 @@ Sıradaki canlı adım proje onayından sonra dört kopyanın güncel kimlikleri
 ### P27 ve V01 — açıklama etiketleri
 
 Sırada şablon önizlemesi durdurulan 19 kaynak için engel nedenlerinin incelenmesi var.
+
+
+### P27 ve P36 — Word klasörü
+
+Şablon önizlemesinde engel nedenlerini sınıflandır. Karmaşık yazı biçimleri veya semantik yer imlerini sessizce kaldırma.

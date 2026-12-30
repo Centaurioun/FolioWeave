@@ -278,3 +278,52 @@ test('IDML dependency inventory rejects stale snapshots and never infers byte id
   assert.notEqual(replaced.sha256,touched.sha256);
   assert.equal(await compare(),'content-changed');
 });
+
+test('MCP template preview explains holds without exposing source content or granting transfer',async t=>{
+  const root = await temp();
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const JSZip = (await import('jszip')).default;
+  const {buildSyntheticDocxBuffer} = await import('../packages/fixtures/src/index.ts');
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  for (const [label,props] of [['plain',''],['held','<w:bCs/>']]) {
+    zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:r><w:rPr>${props}</w:rPr><w:t>Gizli kaynak</w:t></w:r></w:p></w:body></w:document>`);
+    await writeFile(join(root,label+'.docx'),await zip.generateAsync({type:'nodebuffer'}));
+  }
+  const query = await connectInbox(t,root,root+'-workspace');
+  const page = await query('preview_inbox',{});
+  assert.equal(page.items.length,2);
+  for (const row of page.items) {
+    const result = await query('inspect_inbox_manuscript',{reference:row.reference,snapshot:page.snapshot});
+    assert.doesNotMatch(JSON.stringify(result),/Gizli kaynak|word\/document|w:bCs/);
+    const preview = result.templatePreview;
+    assert.equal(preview.approved,false);
+    if (row.untrustedLabel==='held.docx') {
+      assert.equal(preview.state,'held');
+      assert.equal(preview.reason,'complex_script_format');
+    } else assert.equal(preview.state,'preview-only');
+  }
+});
+
+test('Word page preserves duplicates and malformed neighbours and rejects a stale second page',async t=>{
+  const root = await temp();
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {buildSyntheticDocxBuffer}=await import('../packages/fixtures/src/index.ts');
+  const bytes=await buildSyntheticDocxBuffer('simple-article');
+  for(let i=0;i<8;i++) await writeFile(join(root,i+'.docx'),bytes);
+  await writeFile(join(root,'broken.docx'),'invalid archive');
+  const query=await connectInbox(t,root,root+'-workspace');
+  const {snapshot}=await query('preview_inbox',{});
+  const page=(offset:number)=>query('review_inbox_manuscripts',{snapshot,offset});
+  const first=await page(0);
+  assert.equal(first.total,9);
+  assert.equal(first.nextOffset,8);
+  const last=await page(first.nextOffset);
+  assert.equal(last.nextOffset,null);
+  const items=[...first.items,...last.items];
+  assert.equal(new Set(items.map(i=>i.reference)).size,9);
+  assert.equal(items.filter(i=>i.status==='unavailable').length,1);
+  assert.equal(items.filter(i=>i.sha256===createHash('sha256').update(bytes).digest('hex')).length,8);
+  await writeFile(join(root,'new.docx'),bytes);
+  await assert.rejects(page(8),/INBOX_CHANGED/);
+});

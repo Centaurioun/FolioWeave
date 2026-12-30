@@ -55,3 +55,8 @@ Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı test
 ### P27 ve V01 — açıklama etiketleri
 
 144 kopyada 13 hizalama uyarısından 11 yer imi ve bir görsel eşleştirildi. Bir alternatif içerik farkı kaldı. 183 pilot paragraf eşleşti.
+
+
+### P27 ve P36 — Word klasörü
+
+144 kayıt, 138 farklı SHA-256. MCP 18 sayfada 144 referansı korudu. Tekil özetler üzerinden 65 önizleme, 54 yapısal inceleme, 18 ek engel ve bir boş kaynak bulundu.
