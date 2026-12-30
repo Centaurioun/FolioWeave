@@ -212,30 +212,36 @@ function validateDeclaredXmlEncoding(
   }
 }
 
+function isValidSingleXml10CodeUnit(unit: number): boolean {
+  if (unit >= 0x20 && unit <= 0xd7ff) return true;
+  if (unit === 0x09 || unit === 0x0a || unit === 0x0d) return true;
+  return unit >= 0xe000 && unit <= 0xfffd;
+}
+
+function isValidSurrogatePairAt(text: string, index: number, unit: number): boolean {
+  if (unit < 0xd800 || unit > 0xdbff) return false;
+  if (index + 1 >= text.length) return false;
+  const low = text.charCodeAt(index + 1);
+  return low >= 0xdc00 && low <= 0xdfff;
+}
+
+function getXml10CharStep(text: string, index: number, unit: number): number {
+  if (isValidSingleXml10CodeUnit(unit)) return 1;
+  return isValidSurrogatePairAt(text, index, unit) ? 2 : 0;
+}
+
 function validateXml10Characters(text: string, entryPath: string): void {
   xmlSecurityGateHooks.observer?.onCharScan?.(entryPath);
   const len = text.length;
-  for (let i = 0; i < len; i += 1) {
+  for (let i = 0; i < len; ) {
     const unit = text.charCodeAt(i);
-    // Fast path: common BMP XML 1.0 characters (0x20..0xD7FF)
-    if (unit >= 0x20 && unit <= 0xd7ff) continue;
-    // Allowed C0 whitespace: TAB, LF, CR
-    if (unit === 0x09 || unit === 0x0a || unit === 0x0d) continue;
-    // High BMP excluding noncharacters U+FFFE and U+FFFF
-    if (unit >= 0xe000 && unit <= 0xfffd) continue;
-    // Valid UTF-16 surrogate pair (U+10000..U+10FFFF are all valid XML 1.0 chars)
-    if (unit >= 0xd800 && unit <= 0xdbff) {
-      if (i + 1 < len) {
-        const low = text.charCodeAt(i + 1);
-        if (low >= 0xdc00 && low <= 0xdfff) {
-          i += 1;
-          continue;
-        }
-      }
+    const step = getXml10CharStep(text, i, unit);
+    if (step === 0) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${unit.toString(16).toUpperCase()}).`,
+      );
     }
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${unit.toString(16).toUpperCase()}).`,
-    );
+    i += step;
   }
 }
 
@@ -418,6 +424,91 @@ function scanOpeningOrSelfClosingTag(
   };
 }
 
+interface XmlStructureScanState {
+  index: number;
+  depth: number;
+}
+
+function scanBangToken(
+  xmlText: string,
+  lt: number,
+  entryPath: string,
+  state: XmlStructureScanState,
+): boolean {
+  const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
+  if (nextIndex === -1) return false;
+  state.index = nextIndex;
+  return true;
+}
+
+function scanProcessingInstruction(xmlText: string, lt: number, entryPath: string): number {
+  const end = xmlText.indexOf('?>', lt + 2);
+  if (end === -1) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML işleme yönergesi tespit edildi.`,
+    );
+  }
+  return end + 2;
+}
+
+function scanClosingTag(xmlText: string, lt: number, state: XmlStructureScanState): boolean {
+  const end = xmlText.indexOf('>', lt + 2);
+  if (end === -1) return false;
+  if (state.depth > 0) state.depth -= 1;
+  state.index = end + 1;
+  return true;
+}
+
+function scanOpeningTag(
+  xmlText: string,
+  lt: number,
+  nextCode: number,
+  entryPath: string,
+  maxDepth: number,
+  state: XmlStructureScanState,
+): boolean {
+  const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, nextCode);
+  if (!tagScan) return false;
+
+  const effectiveDepth = state.depth + 1;
+  if (effectiveDepth > maxDepth) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${maxDepth}).`,
+    );
+  }
+
+  if (!tagScan.isSelfClosing) {
+    state.depth = effectiveDepth;
+  }
+  state.index = tagScan.nextIndex;
+  return true;
+}
+
+function advanceXmlStructureToken(
+  xmlText: string,
+  lt: number,
+  entryPath: string,
+  maxDepth: number,
+  state: XmlStructureScanState,
+): boolean {
+  const nextCode = xmlText.charCodeAt(lt + 1);
+  if (nextCode === 0x21 /* ! */) {
+    return scanBangToken(xmlText, lt, entryPath, state);
+  }
+  if (nextCode === 0x3f /* ? */) {
+    state.index = scanProcessingInstruction(xmlText, lt, entryPath);
+    return true;
+  }
+  if (nextCode === 0x2f /* / */) {
+    return scanClosingTag(xmlText, lt, state);
+  }
+  if (isTagNameStartChar(nextCode)) {
+    return scanOpeningTag(xmlText, lt, nextCode, entryPath, maxDepth, state);
+  }
+  state.index = lt + 1;
+  return true;
+}
+
 function validateXmlStructureAndDepth(
   xmlText: string,
   entryPath: string,
@@ -426,66 +517,13 @@ function validateXmlStructureAndDepth(
   xmlSecurityGateHooks.observer?.onStructureScan?.(entryPath);
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
   const len = xmlText.length;
-  let depth = 0;
-  let i = 0;
+  const state: XmlStructureScanState = { index: 0, depth: 0 };
 
-  while (i < len) {
-    const lt = xmlText.indexOf('<', i);
-    if (lt === -1) break;
-
-    if (lt + 1 >= len) break;
-    const nextCode = xmlText.charCodeAt(lt + 1);
-
-    // 1. Comment (`<!-- ... -->`), CDATA (`<![CDATA[ ... ]]>`), or DTD declaration (`<!...`)
-    if (nextCode === 0x21 /* ! */) {
-      const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
-      if (nextIndex === -1) break;
-      i = nextIndex;
-      continue;
+  while (state.index < len) {
+    const lt = xmlText.indexOf('<', state.index);
+    if (lt === -1 || lt + 1 >= len || !advanceXmlStructureToken(xmlText, lt, entryPath, maxDepth, state)) {
+      break;
     }
-
-    // 2. Processing instruction (`<? ... ?>`)
-    if (nextCode === 0x3f /* ? */) {
-      const end = xmlText.indexOf('?>', lt + 2);
-      if (end === -1) {
-        throw new Error(
-          `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML işleme yönergesi tespit edildi.`,
-        );
-      }
-      i = end + 2;
-      continue;
-    }
-
-    // 3. Closing tag (`</...>`)
-    if (nextCode === 0x2f /* / */) {
-      const end = xmlText.indexOf('>', lt + 2);
-      if (end === -1) break;
-      if (depth > 0) depth -= 1;
-      i = end + 1;
-      continue;
-    }
-
-    // 4. Opening or self-closing tag (`<tag ...>` or `<tag .../>`)
-    if (isTagNameStartChar(nextCode)) {
-      const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, nextCode);
-      if (!tagScan) break;
-
-      const effectiveDepth = depth + 1;
-      if (effectiveDepth > maxDepth) {
-        throw new Error(
-          `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${maxDepth}).`,
-        );
-      }
-
-      if (!tagScan.isSelfClosing) {
-        depth = effectiveDepth;
-      }
-
-      i = tagScan.nextIndex;
-      continue;
-    }
-
-    i = lt + 1;
   }
 }
 
