@@ -12,6 +12,7 @@ interface InboxSelectionRequest {
   readonly workspace: string;
   readonly name: string;
   readonly reference: string;
+  readonly parent?: string;
 }
 
 interface ResolvedInboxSelection extends InboxSelectionRequest {
@@ -60,11 +61,37 @@ function isValidOpenFileStat(info: BigIntStats, folder: BigIntStats): boolean {
   return info.size > 0n && info.size <= MAX_INBOX_FILE_BYTES;
 }
 
-function computeOpenFileReference(
+export async function inboxParent(root: string, folders: readonly string[]) {
+  if (folders.length > 7) throw new Error('INBOX_LIMIT');
+  let dir = root;
+  const chain: string[][] = [];
+  const base = await lstat(root, { bigint: true });
+  for (const segment of ['', ...folders]) {
+    if (
+      chain.length &&
+      (!segment || segment.trim() !== segment || /^(?:\.|~\$)|[\x00-\x1f\x7f-\x9f/\\]/.test(segment))
+    )
+      throw new Error('UNSAFE_INBOX');
+    dir = path.join(dir, segment);
+    const stat = await lstat(dir, { bigint: true });
+    if (
+      !isOwnedSafeDirectory(stat, BigInt(process.getuid!())) ||
+      stat.dev !== base.dev ||
+      (await realpath(dir)) !== dir
+    )
+      throw new Error('UNSAFE_INBOX');
+    chain.push([segment, String(stat.dev), String(stat.ino)]);
+  }
+  return { dir, identity: fingerprint(chain) };
+}
+
+export function computeOpenFileReference(
   selection: Pick<InboxSelectionRequest, 'name'>,
   info: BigIntStats,
+  parent?: string,
 ): string {
   return fingerprint([
+    ...(parent ? [parent] : []),
     selection.name,
     String(info.dev),
     String(info.ino),
@@ -83,7 +110,7 @@ async function verifyOpenFileIdentity(
   if (!isValidOpenFileStat(info, verifiedRoot.folder)) {
     throw new Error('INBOX_SOURCE_CHANGED');
   }
-  if (computeOpenFileReference(selection, info) !== selection.reference) {
+  if (computeOpenFileReference(selection, info, selection.parent) !== selection.reference) {
     throw new Error('INBOX_SOURCE_CHANGED');
   }
   return Number(info.size);
@@ -134,17 +161,21 @@ export async function readInboxSelection(
   workspace: string,
   name: string,
   reference: string,
+  folders: readonly string[] = [],
 ) {
   const selection: InboxSelectionRequest = { root, workspace, name, reference };
   const verifiedRoot = await validateInboxSelection(selection);
+  const parent = await inboxParent(root, folders);
+  const bound = { ...selection, parent: folders.length ? parent.identity : undefined };
   const file = await open(
-    path.join(root, name),
+    path.join(parent.dir, name),
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    const size = await verifyOpenFileIdentity(file, verifiedRoot, selection);
+    const size = await verifyOpenFileIdentity(file, verifiedRoot, bound);
     const bytes = await readAllBytes(file, size);
-    await verifyOpenFileIdentity(file, verifiedRoot, selection);
+    await verifyOpenFileIdentity(file, verifiedRoot, bound);
+    if ((await inboxParent(root, folders)).identity !== parent.identity) throw new Error('INBOX_CHANGED');
     await verifyInboxRootUnchanged(verifiedRoot);
     return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
   } finally {

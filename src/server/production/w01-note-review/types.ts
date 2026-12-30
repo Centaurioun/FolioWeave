@@ -25,6 +25,7 @@ export interface EditableFailure {
 }
 
 export interface EditableSuccess {
+  readback: ReturnType<typeof import('./rtf-readback.ts').reconcileEditableRtf>;
   reason?: never;
   position?: never;
   rtf: string;

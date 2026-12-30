@@ -1,4 +1,4 @@
-import { StyleHistory } from './style-consensus.ts';
+import { StyleHistory, ReusableStyleProfile } from './style-consensus.ts';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -74,6 +74,7 @@ export const Recipe = z.object({
   excludedStories: z.array(ProposalHash).max(200).default([]),
   images: ImageBatch.pick({ sources: true, allowedFrames: true, minimumPpi: true, maximumEmptyPercent: true }).optional(),
   styleHistory: StyleHistory.optional(),
+  styleProfile: ReusableStyleProfile.optional(),
   overrides: AutomaticStyles.shape.overrides,
 }).strict();
 type RecipeData = z.infer<typeof Recipe>;
@@ -138,6 +139,8 @@ function assertSaveRecipePreconditions(ctx: { repo: ProjectRepository; recipe: R
   const { repo, recipe } = ctx;
   const projectId = recipe.source.projectId;
   if (repo.getProject(projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
+  if (recipe.styleProfile && (recipe.styleHistory || recipe.overrides || recipe.layout?.layoutSha256!==recipe.styleProfile.layoutSha256))
+    throw new IssueError('REVIEW_STYLE_PROFILE');
   if (!recipe.layout && !recipe.references) throw new IssueError('LAYOUT_OR_REFERENCES_REQUIRED');
   return projectId;
 }
@@ -298,7 +301,8 @@ async function advanceWithLayout(ctx: {
     repo,
     selection,
     selected,
-    styleHistoryInput: recipe.styleHistory,
+    styleHistoryInput: recipe.styleProfile?.history ?? recipe.styleHistory,
+    expectedStyleProfile:recipe.styleProfile?.digest,
     recipeOverrides: recipe.overrides,
   });
 }
@@ -427,6 +431,7 @@ export const RunAdjustment = RunSelection.extend({
     policy: PagePolicy.optional(),
     excludedStories: Recipe.shape.excludedStories.optional(),
     styleHistory: StyleHistory.nullable().optional(),
+    styleProfile:ReusableStyleProfile.nullable().optional(),
     overrides: Recipe.shape.overrides,
     imageFrames: z.object({
       allowedFrames: ImageBatch.shape.allowedFrames,
@@ -465,6 +470,7 @@ function buildAdjustedRecipe(ctx: {
   changes: AdjustmentChanges;
 }): RecipeData {
   const { original, runRef, requestKey, source, layout, images, policy, changes } = ctx;
+  const styleProfile=changes.styleProfile===null?undefined:changes.styleProfile??original.styleProfile;
   const styleHistory = changes.styleHistory === null ? undefined : changes.styleHistory ?? original.styleHistory;
   return Recipe.parse({
     ...original,
@@ -475,6 +481,7 @@ function buildAdjustedRecipe(ctx: {
     images,
     policy,
     styleHistory,
+    styleProfile,
     overrides: changes.overrides ?? original.overrides,
     excludedStories: changes.excludedStories ?? original.excludedStories,
   });

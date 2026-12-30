@@ -1,3 +1,4 @@
+import { alignStory, needsAlignment } from './revision-alignment.ts';
 import { z } from 'zod';
 import { LayoutSelection, ProposalHash } from '../../../packages/contracts/src/agent-proposals.ts';
 import { inspectIdmlArchiveSession } from '../../../packages/idml-core/src/index.ts';
@@ -9,7 +10,7 @@ import { compileArticleForComposition } from '../compiled-manuscript-composition
 import { fingerprint } from '../agent-proposal-store.ts';
 import { issue, IssueError } from './issue.ts';
 import {
-  decodeSafeStoryXml,
+  decodeSafeStoryXml, hasUnsupportedParagraphFeatures,
   packageAndVerifyRetouchedCopy,
   patchStoryParagraphs,
   sha256Hex,
@@ -29,23 +30,11 @@ function isParagraphBlock(block: CompiledIrBlock | undefined): block is Paragrap
   return block?.kind === 'paragraph';
 }
 
-function requireParagraphBlockPairs(
-  beforeBlocks: readonly CompiledIrBlock[],
-  afterBlocks: readonly CompiledIrBlock[],
-  position: number,
-): { beforeBlocks: ParagraphIrBlock[]; afterBlocks: ParagraphIrBlock[] } {
-  const narrowedBefore: ParagraphIrBlock[] = new Array(beforeBlocks.length);
-  const narrowedAfter: ParagraphIrBlock[] = new Array(afterBlocks.length);
-  for (let i = beforeBlocks.length - 1; i >= 0; i--) {
-    const before = beforeBlocks[i];
-    const after = afterBlocks[i];
-    if (!isParagraphBlock(before) || !isParagraphBlock(after)) {
-      throwRevisionConflict(position, i + 1);
-    }
-    narrowedBefore[i] = before;
-    narrowedAfter[i] = after;
-  }
-  return { beforeBlocks: narrowedBefore, afterBlocks: narrowedAfter };
+function paragraphs(blocks: readonly CompiledIrBlock[], position:number) {
+  return blocks.map((block,i)=>{
+    if (!isParagraphBlock(block) || hasUnsupportedParagraphFeatures(block)) throwRevisionConflict(position,i+1);
+    return block;
+  });
 }
 
 function resolveTargetStoryXml(ctx: {
@@ -137,18 +126,18 @@ export async function retouchedLayout(
     const current = extractStoryParagraphsFromXml(xml);
     const spans = [...xml.matchAll(/<ParagraphStyleRange(?:\s[^<>]*)?>[\s\S]*?<\/ParagraphStyleRange>/g)];
     const structureValid =
-      before.compilation.ir.blocks.length === after.compilation.ir.blocks.length &&
-      after.compilation.ir.blocks.length === current.length &&
-      spans.length === current.length &&
-      !before.coverage.requiresReview &&
-      !after.coverage.requiresReview;
+      before.compilation.ir.blocks.length === current.length && spans.length === current.length &&
+      !before.coverage.requiresReview && !after.coverage.requiresReview;
     if (!structureValid) throwRevisionConflict(position, 0);
-
-    const { beforeBlocks, afterBlocks } = requireParagraphBlockPairs(
-      before.compilation.ir.blocks,
-      after.compilation.ir.blocks,
-      position,
-    );
+    const beforeBlocks=paragraphs(before.compilation.ir.blocks,position);
+    const afterBlocks=paragraphs(after.compilation.ir.blocks,position);
+    if (needsAlignment(beforeBlocks,afterBlocks)) {
+      const result=alignStory({before:beforeBlocks,after:afterBlocks,current,spans,xml,position,localReview,edits,preserved,reviewBytes});
+      verifyPatchedParagraphs(result.xml,result.expected,result.expected.map(p=>p.text),position);
+      reviewBytes=result.reviewBytes;
+      patched.set(filePath,Buffer.from(result.xml));
+      continue;
+    }
     const updated = patchStoryParagraphs({
       xml,
       beforeBlocks,

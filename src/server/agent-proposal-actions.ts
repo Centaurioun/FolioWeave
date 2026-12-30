@@ -386,7 +386,7 @@ async function ingestSingleInboxEntry(
   entry: ImportFileEntry,
   progress: InboxIngestProgress,
 ): Promise<ProposalReceipt | null> {
-  const { bytes, sha256 } = await readInboxSelection(ctx.inbox!, ctx.root, entry.name, entry.reference);
+  const { bytes, sha256 } = await readInboxSelection(ctx.inbox!, ctx.root, entry.name, entry.reference, entry.folders);
   if (hasInboxSourceDrifted(ctx, action, entry, { bytes, sha256, expected: progress.expected })) {
     return buildIngestReceipt(ctx, action, progress.stored ? 'partial' : 'stale', progress);
   }

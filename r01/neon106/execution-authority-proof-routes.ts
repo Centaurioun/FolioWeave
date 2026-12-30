@@ -1,3 +1,4 @@
+import { MeasuredOverflow } from '../../packages/native-bridge/src/controlled-fit.ts';
 import crypto from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
@@ -290,6 +291,8 @@ function buildProofPackageResponse(file: NativeDeliveryResult['file'], receipt: 
     indd: receipt.indd,
     pdf: receipt.pdf,
     approvedLinks: receipt.images.length,
+    inventory: 'extracted-and-rehashed',
+    relocationVerified: false,
     fontsIncluded: false,
     download: 'paired-editor-only',
     printReady: false,
@@ -395,7 +398,7 @@ async function resolveSharedProofQuery(ctx: {
 
 function createMonitorProofAccess(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   params: {
     actorId: string;
     valid: () => boolean;
@@ -411,10 +414,15 @@ function createMonitorProofAccess(
     }
     const current = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
     if (current.scopeDigest !== scopeDigest) throw new Error('STATUS_SCOPE_CHANGED');
-    const failure = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
+    const observed = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
+    const failure = observed instanceof MeasuredOverflow ? observed.code : observed;
     return {
       state: current.state,
       next: classifyMonitorNextStep(current.state, failure),
+      ...(observed instanceof MeasuredOverflow ? {
+        measuredOverset: {positions:observed.positions,trackingRestored:observed.trackingRestored},
+        reviewTool:'review_measured_overflow',reconciliationRequired:current.state==='unknown',
+      } : {}),
       failure,
       automaticRetry: false,
       launchAuthorized: false,
@@ -442,7 +450,7 @@ function isProofRunAuthorized(params: {
 
 async function openProofAccessForRun(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   params: {
     actorId: string;
     key: NonNullable<ServerRouteContext['approvalHmacKey']>;
@@ -478,7 +486,7 @@ async function openProofAccessForRun(
 
 async function handleNativeProofAccessRequest(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   req: express.Request,
   res: express.Response,
 ) {
@@ -634,7 +642,7 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
 
 export function registerNativeProofAndDeliveryRoutes(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
 ): void {
   ctx.app.post('/api/native-proof-access', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleNativeProofAccessRequest(ctx, productionFailures, req, res),
