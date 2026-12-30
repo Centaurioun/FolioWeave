@@ -4,8 +4,8 @@ export {
   getRenderStatusPresentation,
   type DocxAccountabilitySummary,
   type RenderStatusPresentation,
-} from './designDnaAndQualityHelpers.ts';
-export { DesignDnaView } from './DesignDnaView.tsx';
-export { QualityControlView } from './QualityControlView.tsx';
-export { ExportView } from './ExportView.tsx';
-export { SettingsView } from './SettingsView.tsx';
+} from './r25/qualityIndicators.ts';
+export { DesignDnaView } from './r25/DesignDnaWorkspaceView.tsx';
+export { QualityControlView } from './r25/QualityControlPanel.tsx';
+export { ExportView } from './r25/ExportWorkspaceView.tsx';
+export { SettingsView } from './r25/SettingsDetailView.tsx';
