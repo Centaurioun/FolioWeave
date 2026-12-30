@@ -11,6 +11,13 @@ export interface OptimizationDraftFingerprintInput {
   sectionConstraints: readonly IssueSectionConstraint[];
 }
 
+export interface StagedCandidateNotice {
+  candidateId: string;
+  label: string;
+  strategy: AlternativeIssuePlanProposal['strategy'];
+  deferredArticleIds: string[];
+}
+
 /**
  * Computes a deterministic lightweight fingerprint of the draft inputs that
  * affect whole-issue optimization previews (`items`, `targetPageBudget`, and
