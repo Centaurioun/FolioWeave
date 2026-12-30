@@ -7,113 +7,35 @@ import {
   type BackupPayloadFileEntry,
   type VerifiedFileIdentity,
 } from './backup-verifier.ts';
-import { PROJECT_SOURCE_FILE_ID } from './project-store-contract.ts';
+import {
+  APP_STORE_ROOTS,
+  APPLICATION_RESTORE_STATE,
+  MAX_MANIFEST_BYTES,
+  RestorePostPublishVerificationError,
+  SOURCES,
+  WORKSPACE,
+  type RestoreFileIdentity,
+  type RestoreSealSummary,
+} from './r03/backup-contracts.ts';
+import {
+  ownedByCurrentUser,
+  validateApplicationFilePath,
+  validateApplicationPath,
+} from './r03/backup-fs.ts';
 
-const WORKSPACE = 'workspace-v1.json';
-const SOURCES = 'source-bytes';
-const SOURCE_ID = PROJECT_SOURCE_FILE_ID;
-const MAX_RESTORE_STATE_BYTES = 64 * 1024 * 1024;
-export const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
-export const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
-
-export interface RestoreFileIdentity {
-  dev: number;
-  ino: number;
-}
-
-export interface RestoreSealSummary {
-  sealedFileCount: number;
-  postRenameVerified: true;
-  restoreStateSealed: boolean;
-}
-
-export class RestorePostPublishVerificationError extends Error {
-  readonly published = true as const;
-  readonly target: string;
-
-  constructor(target: string, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    super(
-      `Restore published at ${target}, but post-rename verification failed (${detail}); ` +
-      'the restored destination is already in place and was not rolled back',
-      { cause },
-    );
-    this.name = 'RestorePostPublishVerificationError';
-    this.target = target;
-  }
-}
-
-function ownedByCurrentUser(uid: number): boolean {
-  return process.getuid === undefined || uid === process.getuid();
-}
+export {
+  APP_STORE_ROOTS,
+  APPLICATION_RESTORE_STATE,
+  RestorePostPublishVerificationError,
+  type RestoreFileIdentity,
+  type RestoreSealSummary,
+};
 
 async function requirePrivateDirectoryStat(dirPath: string, label: string): Promise<void> {
   const metadata = await lstat(dirPath);
   if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) {
     throw new Error(`${label} must be an owner-only, owned, non-symlink directory`);
   }
-}
-
-export function validateApplicationFilePath(value: string): void {
-  if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some((part) => !part || part === '.' || part === '..')) {
-    throw new Error('Application backup contains an unsafe path');
-  }
-  const [store, ...parts] = value.split('/');
-  if (store === 'projects-v1') {
-    if (parts.length === 1 && parts[0] === WORKSPACE) return;
-    if (parts.length === 2 && parts[0] === SOURCES && SOURCE_ID.test(parts[1]!.slice(0, -5)) && parts[1]!.endsWith('.blob')) return;
-  }
-  if (store === 'artifacts-v1') {
-    if (parts.length === 1 && parts[0] === 'artifact-manifest-v1.json') return;
-    if (parts.length === 3 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[2]!)) return;
-  }
-  if (store === 'native-jobs-v1') {
-    if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
-    if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
-  }
-  throw new Error('Application backup contains an unsupported store path');
-}
-
-export function validateApplicationPath(value: string): void {
-  if (typeof value !== 'string' || value.includes('\\') || value.includes('\0') || value.startsWith('/') || value.split('/').some((part) => !part || part === '.' || part === '..')) {
-    throw new Error('Application backup contains an unsafe path');
-  }
-  const [store, ...parts] = value.split('/');
-  if (APP_STORE_ROOTS.includes(store as (typeof APP_STORE_ROOTS)[number]) && parts.length === 0) return;
-  if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
-  if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
-  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
-  validateApplicationFilePath(value);
-}
-
-export async function scanApplicationPayloadPaths(payload: string, maxFiles: number): Promise<Set<string>> {
-  const paths = new Set<string>();
-  const visit = async (current: string, relativePath: string): Promise<void> => {
-    const metadata = await lstat(current);
-    if (
-      metadata.isSymbolicLink() ||
-      (!metadata.isDirectory() && !metadata.isFile()) ||
-      !ownedByCurrentUser(metadata.uid) ||
-      (metadata.mode & 0o077) !== 0 ||
-      (metadata.isFile() && metadata.nlink !== 1)
-    ) {
-      throw new Error('Application backup contains an unsafe payload entry');
-    }
-    if (metadata.isDirectory()) {
-      validateApplicationPath(relativePath);
-      for (const name of (await readdir(current)).sort()) {
-        await visit(join(current, name), relativePath ? `${relativePath}/${name}` : name);
-      }
-    } else {
-      validateApplicationPath(relativePath);
-      paths.add(relativePath);
-      if (paths.size > maxFiles) throw new Error('Application backup exceeds configured file or byte limit');
-    }
-  };
-  for (const name of (await readdir(payload)).sort()) {
-    await visit(join(payload, name), name);
-  }
-  return paths;
 }
 
 /**
@@ -349,7 +271,7 @@ export async function sealApplicationRestoreTree(
   try {
     actualRestoreState = await streamHashPrivateFileWithIdentity(
       join(root, APPLICATION_RESTORE_STATE),
-      MAX_RESTORE_STATE_BYTES,
+      MAX_MANIFEST_BYTES,
       APPLICATION_RESTORE_STATE,
     );
   } catch {
@@ -398,100 +320,4 @@ export async function deltaRehashApplicationPayload(
     }
   }
   return totalBytes;
-}
-
-export async function verifyPersistedApplicationPayloadForPublication(
-  payload: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>,
-  expectedTotalBytes: number,
-  maxFiles: number,
-  maxBytes: number,
-): Promise<void> {
-  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
-  if (onDiskPaths.size !== expectedFiles.length) {
-    throw new Error('Application backup payload changed unexpectedly before publication');
-  }
-  const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
-  for (const relPath of onDiskPaths) {
-    if (!expectedByPath.has(relPath)) {
-      throw new Error(`Application backup payload contains an untracked file before publication: ${relPath}`);
-    }
-  }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = join(payload, ...entry.path.split('/'));
-    let actual: VerifiedFileIdentity;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Application backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Application backup final pre-publication integrity check failed: total byte count mismatch');
-  }
-}
-
-export async function verifyPersistedLocalPayloadForPublication(
-  target: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>,
-  expectedTotalBytes: number,
-  maxBytes: number,
-): Promise<void> {
-  const rootEntries = (await readdir(target)).sort();
-  if (rootEntries.join('\0') !== [SOURCES, WORKSPACE].sort().join('\0')) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected root entries');
-  }
-  const sourceDir = join(target, SOURCES);
-  await requirePrivateDirectoryStat(sourceDir, 'backup source bytes directory');
-  const expectedSourceNames = new Set(
-    expectedFiles.filter((entry) => entry.path.startsWith(`${SOURCES}/`)).map((entry) => entry.path.slice(SOURCES.length + 1)),
-  );
-  const actualSourceNames = await readdir(sourceDir);
-  if (actualSourceNames.length !== expectedSourceNames.size || actualSourceNames.some((name) => !expectedSourceNames.has(name))) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected source entries');
-  }
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = entry.path === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, entry.path.slice(SOURCES.length + 1));
-    let actual: VerifiedFileIdentity;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`Local backup final pre-publication integrity check failed: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error('Local backup final pre-publication integrity check failed: total byte count mismatch');
-  }
 }
