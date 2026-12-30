@@ -40,3 +40,8 @@ Bölüm sırası, sayfa maliyetleri, taşma geri alımı ve görsel kanıt denet
 Yerel STDIO MCP üç yazıyı 51, 78, 54 blokla okudu. Aynı istek anahtarı dolu kuyrukta da çözüldü. 35 sentetik tarayıcı testi geçti. Kurtarma kaydının milisaniye ayırıcı farkı düzeltildi. Pilot IDML incelemesi 112 görsel çerçevede 105 kayıt ve 84 ayrı ad buldu.
 
 Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı testi ve tip denetimi geçti. Node 22.23.3 boşluksuz geçici konumda doğrulandı. Yerel CodeScene incelemesinde puan verilebilen seçili değişikliklerde alt sınır 7,9 oldu.
+
+
+### P26.1 ve V06 — bağlantı karşılaştırması
+
+105 kayıt ve 84 farklı bağlantının adı, SHA-256 değeri ve tarihi yerel teslimle eşleşti. Başka bir kopyada bir eksik, bir yanlış dizin ve bir çakışma bulundu. Üçüncü kopyada 103 aynı, bir tarih farkı ve bir içerik farkı bulundu.

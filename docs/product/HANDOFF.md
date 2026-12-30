@@ -29,3 +29,8 @@ Sıradaki açık P36 kusuru, proje talebi beklerken next_issue_step aracının y
 ### P36, P38–P40 • yerel deneme
 
 İzole pilotta yeni talep göndermeden önce mevcut proje talebini doğrula. Yalnızca applied durumunda içe aktarma talebi üret. Uygulama sunucusunu kullanıcı eşleştirmesi sırasında yeniden başlatma.
+
+
+### P26.1 ve V06 — bağlantı karşılaştırması
+
+MCP inspect_inbox_links ve CLI inbox links için preview_inbox çıktısındaki IDML reference ve snapshot kullanılır. measure=true ile her sayfada en çok 12 çerçevenin benzersiz adayları okunur. Önceki güvenilir ölçümden frameRef, sha256 ve mtimeNs üçlülerini aynı sayfanın baseline dizisine ver. Eski proje isteği zaman aşımına uğradı. Eşleşme tek başına proje onayı sağlamaz.

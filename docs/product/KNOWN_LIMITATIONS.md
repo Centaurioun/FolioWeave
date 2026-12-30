@@ -24,3 +24,8 @@ Yapısal boşluk maliyetleri dizgi kanıtı değildir. Bir fiziksel sayfayı pay
 ### P36, P38–P40 • yerel deneme
 
 P39 recover-latest her çağrıda en fazla 12 nesli dener. nextCursor verilirse aynı kasa ve ayrı hedef ile devam edilir. Kasa ad listesi değişirse baştan tara. Kurtarılan dizin etkinleştirilmez, eski yetkiler kullanılmaz.
+
+
+### P26.1 ve V06 — bağlantı karşılaştırması
+
+128 MiB üzerindeki adaylar ölçülmez. İçe aktarma sınırı değişmedi. Karşılaştırma aynı IDML özeti ve önceki ölçüm gerektirir. Başvuru değeri editör onayı veya dosya güvenilirliği kanıtı değildir.

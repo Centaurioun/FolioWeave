@@ -54,3 +54,8 @@ P32 plan maliyetleri, P33 geri alınan özellik doğrulaması, P34 bağlantı ve
 ### P36, P38–P40 • yerel deneme
 
 P36 yeniden başlama, P38 sabit komşulu kıta boşlukları, P39 eski yedekleri tarama ve P40 Türkçe eşleştirme akışı eklendi. Gerçek ikinci cihaz, yayın ve kullanıcı kabulü açık.
+
+
+### P26.1 ve V06 — bağlantı karşılaştırması
+
+Yapısal bağlantı taraması ile aday ölçümü hazır. Sonraki adım onaylı türevde gerçek Adobe bağlantı kökü ve yeniden açılma kontrolü.

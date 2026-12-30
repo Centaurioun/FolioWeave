@@ -1,3 +1,4 @@
+import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
@@ -25,21 +26,7 @@ test('MCP inbox separates identical basenames and rejects replaced parents', asy
   }
   await writeFile(join(root, 'a', 'İz.png'), 'image');
   await symlink(join(root, 'a'), join(root, 'alias'));
-  const server = new McpServer({ name: 'inbox', version: '1' });
-  await registerInbox(server, root, workspace);
-  const client = new Client({ name: 'test', version: '1' });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await server.connect(a);
-  await client.connect(b);
-  t.after(async () => {
-    await client.close();
-    await server.close();
-  });
-  async function query(name: string, args: Record<string, unknown>) {
-    const response = await client.callTool({ name, arguments: args });
-    assert.ok(!response.isError, JSON.stringify(response.content));
-    return JSON.parse((response.content as { text: string }[])[0].text);
-  }
+  const query = await connectInbox(t, root, workspace);
   const preview = await query('preview_inbox', {});
   assert.equal(preview.total, 3);
   assert.equal(preview.rejected, 1);
@@ -213,4 +200,81 @@ test('host measurements distinguish external NORMAL links and mixed font use wit
   host.measureFontUse([{textStyleRanges}],fonts,1,doc,{});
   assert.deepEqual(JSON.parse(JSON.stringify(fonts))[0].rangeUse,{installed:1,documentLocal:1,unavailable:1});
   assert.equal(fonts[0].status,'missing-or-uninstalled');
+});
+
+async function connectInbox(t: test.TestContext, root: string, workspace: string) {
+  const server = new McpServer({ name: 'inbox', version: '1' });
+  await registerInbox(server, root, workspace);
+  const client = new Client({ name: 'test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  async function query(name: string, args: Record<string, unknown>) {
+    const response = await client.callTool({ name, arguments: args });
+    assert.ok(!response.isError, JSON.stringify(response.content));
+    return JSON.parse((response.content as { text: string }[])[0].text);
+  }
+  return query;
+}
+
+test('IDML dependency inventory rejects stale snapshots and never infers byte identity', async t => {
+  const root = await temp();
+  t.after(() => rm(root, {recursive:true, force:true}));
+  await writeFile(join(root,'layout.idml'),await buildSyntheticIdmlBuffer('minimal-valid'));
+  const query = await connectInbox(t,root,root+'-workspace');
+  async function inspect() {
+    const page = await query('preview_inbox',{});
+    const reference = page.items.find((r:{kind:string}) => r.kind==='idml').reference;
+    const args = {reference,snapshot:page.snapshot};
+    const result = await query('inspect_inbox_links',args);
+    assert.equal(result.summary.bytesMatched,false);
+    assert.equal(result.summary.nativeVerified,false);
+    assert.equal(result.summary.automaticRelink,false);
+    assert.doesNotMatch(JSON.stringify(result),/FolioWeaveSynthetic|kent_hafizasi/);
+    return {args,...result.items[0]};
+  }
+  const missing = await inspect();
+  assert.equal(missing.state,'missing-candidate');
+  const name = 'kent_hafizasi_portre.tif';
+  await writeFile(join(root,name),'different');
+  await assert.rejects(query('inspect_inbox_links',missing.args),/INBOX_CHANGED/);
+  assert.equal((await inspect()).state,'outside-links');
+  await mkdir(join(root,'Links'));
+  await writeFile(join(root,'Links',name),'test');
+  const ambiguous = await inspect();
+  assert.equal(ambiguous.state,'ambiguous-name');
+  assert.equal(ambiguous.candidateRef,null);
+  await rm(join(root,name));
+  const candidate = await inspect();
+  assert.equal(candidate.state,'candidate');
+  assert.equal(candidate.frameRef,missing.frameRef);
+  assert.match(candidate.candidateRef,/^[a-f0-9]{64}$/);
+  const measure = async (args:object) =>
+    (await query('inspect_inbox_links',{...args,measure:true})).measurements[0].identity;
+  const initial = await measure(candidate.args);
+  assert.equal(initial.sha256,digest('test'));
+  await assert.rejects(readInboxSelection(root,root+'-workspace',name,candidate.candidateRef,['Links']));
+  const file = join(root,'Links',name);
+  await utimes(file,1000,1000);
+  await assert.rejects(measure(candidate.args),/INBOX_CHANGED/);
+  async function compare(frameRef = candidate.frameRef) {
+    const {args} = await inspect();
+    const baseline = [{frameRef,sha256:initial.sha256,mtimeNs:initial.mtimeNs}];
+    return (await query('inspect_inbox_links',{...args,baseline})).comparisons[0].state;
+  }
+  await assert.rejects(compare('0'.repeat(64)),/INVALID_LINK_BASELINE/);
+  assert.equal(await compare(),'date-only');
+  const touched = await measure((await inspect()).args);
+  assert.equal(initial.sha256,touched.sha256);
+  assert.notEqual(initial.mtimeNs,touched.mtimeNs);
+  await writeFile(file,'swap');
+  await utimes(file,1000,1000);
+  const replaced = await measure((await inspect()).args);
+  assert.equal(replaced.mtimeNs,touched.mtimeNs);
+  assert.notEqual(replaced.sha256,touched.sha256);
+  assert.equal(await compare(),'content-changed');
 });

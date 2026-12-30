@@ -1,9 +1,11 @@
+import { inspectIdmlArchiveSession } from '../../../packages/idml-core/src/index.ts';
+import { inspectInboxLinks } from '../production/inbox-links.ts';
 import { groupWordFindings } from '../production/word-findings.ts';
 import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
 import { ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
 import { planInboxTree, type InboxTreeEntry } from '../production/inbox-tree.ts';
 import { suggestArticleImages } from '../production/image-suggestions.ts';
-import { inboxParent, computeOpenFileReference, readInboxSelection } from '../agent-inbox-source.ts';
+import { fingerprintInboxLink, inboxParent, computeOpenFileReference, readInboxSelection } from '../agent-inbox-source.ts';
 import { createHash } from 'node:crypto';
 import { type BigIntStats, type Dirent } from 'node:fs';
 import { lstat, opendir, realpath } from 'node:fs/promises';
@@ -433,6 +435,69 @@ export async function registerInbox(
   const runtime: InboxRuntime = { inbox, busy: false };
   registerPreviewInboxTool(server, runtime);
   registerSuggestions(server, runtime);
+  registerLinkInspection(server, runtime);
   if (submit) registerProposeImportTool(server, runtime, submit);
   registerInspectManuscriptTool(server, runtime);
+}
+
+async function measureCandidates(inbox: InboxRoot, scan: InboxScanResult,
+  items: readonly {candidateRef: string | null}[]) {
+  const references = new Set(items.map(item => item.candidateRef));
+  const measurements = [];
+  for (const row of scan.rows) {
+    if (!references.has(row.id)) continue;
+    const identity = row.info.size > 128n * 1024n * 1024n || !row.info.size
+      ? null : await fingerprintInboxLink(inbox.root, inbox.workspace, row.name, row.id, row.folders);
+    measurements.push({reference: row.id, identity});
+  }
+  return measurements;
+}
+
+const baselineRow = z.object({
+  frameRef: SHA_SCHEMA,
+  sha256: SHA_SCHEMA,
+  mtimeNs: z.string().regex(/^-?\d{1,22}$/),
+}).strict();
+
+function registerLinkInspection(server: McpServer, runtime: InboxRuntime) {
+  const { inbox } = runtime;
+  server.registerTool('inspect_inbox_links', {
+    title: 'Check layout dependencies before import',
+    description: 'Select one IDML reference and snapshot from preview_inbox. Review sibling Links candidates, absent names and collisions. Set measure=true to stream SHA-256 and mtimeNs for unique candidates up to 128 MiB. Optional baseline compares this page by frameRef to prior measurements. No URI opened or relink performed.',
+    annotations: HINTS,
+    inputSchema: z.object({
+      reference: SHA_SCHEMA,
+      snapshot: SHA_SCHEMA,
+      measure: z.boolean().default(false),
+      baseline: z.array(baselineRow).min(1).max(12).optional(),
+      offset: z.number().int().nonnegative().default(0),
+    }).strict(),
+  }, input => runExclusiveInboxTask(runtime,{busy:'INSPECTION_BUSY',failed:'LINK_INVENTORY_UNAVAILABLE'},async()=>{
+    const current=await scanInbox(inbox);
+    if (current.snapshot!==input.snapshot) return result('INBOX_CHANGED',true);
+    const row=current.rows.find(r=>r.id===input.reference && r.kind==='idml');
+    if (!row) return result('LAYOUT_NOT_FOUND',true);
+    const {bytes,sha256}=await readRow(inbox,row);
+    const {report}=await inspectIdmlArchiveSession(bytes,{fileId:row.id,fileName:'layout.idml'});
+    if(report.status!=='parsed' || report.sha256!==sha256) return result('LAYOUT_UNREADABLE',true);
+    const {summary,rows}=inspectInboxLinks(report,row,current.rows);
+    const end=input.offset+12;
+    const items = rows.slice(input.offset,end);
+    const baseline = new Map(input.baseline?.map(b => [b.frameRef,b]));
+    if (input.baseline && (baseline.size !== input.baseline.length ||
+      input.baseline.some(b => !items.some(i => i.frameRef === b.frameRef)))) {
+      return result('INVALID_LINK_BASELINE', true);
+    }
+    const measurements = input.measure || baseline.size ? await measureCandidates(inbox,current,items) : undefined;
+    if((await scanInbox(inbox)).snapshot!==current.snapshot) return result('INBOX_CHANGED',true);
+    const comparisons = input.baseline?.map(expected => {
+      const row = items.find(i => i.frameRef === expected.frameRef)!;
+      const current = measurements?.find(m => m.reference === row.candidateRef)?.identity;
+      const state = !current ? 'unmeasured' : current.sha256 !== expected.sha256 ? 'content-changed'
+        : current.mtimeNs !== expected.mtimeNs ? 'date-only' : 'unchanged';
+      return { frameRef: expected.frameRef, state };
+    });
+    return result({ snapshot: current.snapshot, sha256, summary, items, measurements, comparisons,
+      nextOffset: end < rows.length ? end : null });
+  }));
 }
