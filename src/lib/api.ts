@@ -28,6 +28,7 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
+import { fetchWithTimeout } from './timed-fetch.ts';
 
 export interface EditorialOverrideTraceDto {
   schemaVersion: string;
@@ -504,7 +505,7 @@ export const api = {
     return apiFetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  async suggestArticleWithAI(
+  suggestArticleWithAI(
     payload: {
       projectId: string;
       articleId: string;
@@ -512,41 +513,21 @@ export const api = {
     },
     options: { timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<{ proposal: AIArticleProposal }> {
-    const timeoutMs =
-      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? Math.floor(options.timeoutMs)
-        : DEFAULT_AI_FETCH_TIMEOUT_MS;
-    const controller = new AbortController();
-    let timedOut = false;
-    const onExternalAbort = () => controller.abort(options.signal?.reason);
-    if (options.signal) {
-      if (options.signal.aborted) {
-        onExternalAbort();
-      } else {
-        options.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-    try {
-      const response = await apiFetch('/api/ai/suggest-article', {
+    return fetchWithTimeout(
+      '/api/ai/suggest-article',
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      return await handleJson<{ proposal: AIArticleProposal }>(response);
-    } catch (err) {
-      if (timedOut) {
-        throw new Error('AI_REQUEST_TIMEOUT');
-      }
-      throw err;
-    } finally {
-      clearTimeout(timeoutId);
-      options.signal?.removeEventListener('abort', onExternalAbort);
-    }
+      },
+      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
+      {
+        timeoutMs: options.timeoutMs,
+        defaultTimeoutMs: DEFAULT_AI_FETCH_TIMEOUT_MS,
+        signal: options.signal,
+        timeoutErrorCode: 'AI_REQUEST_TIMEOUT',
+      },
+    );
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
