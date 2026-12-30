@@ -57,6 +57,7 @@ export interface EditorialOverrideTraceDto {
 }
 
 export interface ProjectDesignDnaSummaryDto {
+  referenceSets?: Array<{ eraId: string; label: string; hashes: string[] }>;
   stateVersion: number;
   activeEraId: string;
   availableEraIds?: string[];
@@ -79,6 +80,7 @@ export interface HealthResponse {
   storageMode: string;
   deploymentScope?: string;
   localPairingEnabled?: boolean;
+  agentProposalsEnabled?: boolean;
   nativeMutationEnabled?: boolean;
   jobRecoveryDiagnostics?: readonly string[];
   approvalClaimDiagnostics?: readonly string[];
