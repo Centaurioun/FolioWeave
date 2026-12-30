@@ -848,7 +848,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
     releaseFirstUpload.resolve();
     expect((await firstResponsePromise).status()).toBeLessThan(300);
     await expect(docxButton).toBeEnabled();
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
 
     // Same-file reselection: selecting the exact same synthetic file again must invoke the upload handler a second time
@@ -865,7 +865,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
 
     expect((await secondResponsePromise).status()).toBeLessThan(300);
     expect(uploadRequestCount).toBe(2);
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
     await page.unroute('**/api/projects/*/files');
@@ -2030,13 +2030,14 @@ test('creates a new Design Era inline, switches eras with zero network calls, re
   await openSection(page, /Tasarım DNA/);
   await expect(page.getByRole('heading', { name: 'Çok Dönemli E2E Dergisi' })).toBeVisible();
 
-  // Create a second era via the inline header form
-  await page.getByLabel('Yeni Dönem Kimliği (eraId)').fill('era-2026-fall');
-  await page.getByLabel('Dönem Etiketi (eraLabel)').fill('Sonbahar 2026 Yenilemesi');
+  // Create a second era via the collapsible inline header form
+  await page.getByRole('button', { name: 'Yeni Dönem Oluştur' }).click();
+  await page.getByLabel('Dönem Kimliği (eraId) *').fill('era-2026-fall');
+  await page.getByLabel('Dönem Etiketi *').fill('Sonbahar 2026 Yenilemesi');
   const extractResponse = page.waitForResponse(
     (res) => res.url().includes('/design-dna/extract') && res.request().method() === 'POST'
   );
-  await page.getByRole('button', { name: 'Yeni Dönem Oluştur' }).click();
+  await page.getByRole('button', { name: 'Yeni Dönemi Çıkar' }).click();
   expect((await extractResponse).status()).toBe(200);
 
   // New era is selected automatically and both eras are available in Dönem Seçimi
