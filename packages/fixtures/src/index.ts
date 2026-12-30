@@ -187,7 +187,6 @@ export async function buildSyntheticIdmlBuffer(
   <MarginPreference ColumnCount="1" ColumnGutter="12" Top="56" Bottom="56" Left="56" Right="56"/>
 </idPkg:Preferences>`
     );
-
     zip.file(
       'Resources/Fonts.xml',
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

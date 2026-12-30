@@ -42,6 +42,48 @@ function sha256(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+async function assertSourceRelativeIdmlEntryFidelity(
+  sourceBytes: Buffer,
+  outputBytes: Buffer,
+  options: { readonly allowedChangedPaths: ReadonlySet<string>; readonly allowLayoutSpreadChanges: boolean },
+): Promise<number> {
+  const [sourceZip, outputZip] = await Promise.all([
+    JSZip.loadAsync(sourceBytes),
+    JSZip.loadAsync(outputBytes),
+  ]);
+  const isAllowedLayoutPath = (path: string): boolean =>
+    options.allowLayoutSpreadChanges &&
+    (path === 'designmap.xml' || (path.startsWith('Spreads/') && path.toLowerCase().endsWith('.xml')));
+  const sourcePaths = new Set(Object.entries(sourceZip.files).filter(([, file]) => !file.dir).map(([path]) => path));
+  let unchangedEntryCount = 0;
+
+  for (const path of sourcePaths) {
+    const sourceFile = sourceZip.file(path);
+    const outputFile = outputZip.file(path);
+    assert.ok(sourceFile, `Expected source ZIP entry ${path}`);
+    assert.ok(outputFile, `Expected composed output to retain source entry ${path}`);
+    const [sourceEntryBytes, outputEntryBytes] = await Promise.all([
+      sourceFile.async('nodebuffer'),
+      outputFile.async('nodebuffer'),
+    ]);
+    if (sourceEntryBytes.equals(outputEntryBytes)) {
+      unchangedEntryCount += 1;
+      continue;
+    }
+    assert.ok(
+      options.allowedChangedPaths.has(path) || isAllowedLayoutPath(path),
+      `Unexpected source-relative byte change in ${path}`,
+    );
+  }
+
+  for (const [path, outputFile] of Object.entries(outputZip.files)) {
+    if (!outputFile.dir && !sourcePaths.has(path)) {
+      assert.ok(isAllowedLayoutPath(path), `Unexpected ZIP entry added to composed output: ${path}`);
+    }
+  }
+  return unchangedEntryCount;
+}
+
 /**
  * Parses the raw ZIP Central Directory and returns compression method per entry path.
  * Method 0 = STORE, Method 8 = DEFLATE.
@@ -591,6 +633,38 @@ test('composeOverflowSafeV1 executes exactly 2 IDML zipArchiveReaderHooks.readZi
       { allowLayoutSpreadChanges: true }
     );
     assert.equal(first.structuralValidationReport.unchangedEntryCount, standaloneQc.unchangedEntryCount);
+
+    // Independently read each raw ZIP entry and compare uncompressed payload bytes against the source.
+    const independentlyCountedUnchangedEntries = await assertSourceRelativeIdmlEntryFidelity(
+      sourceIdmlBytes,
+      first.buffer,
+      { allowedChangedPaths: new Set(['Stories/Story_u201.xml']), allowLayoutSpreadChanges: true },
+    );
+    assert.equal(first.structuralValidationReport.unchangedEntryCount, independentlyCountedUnchangedEntries);
+
+    // Red control: the independent oracle must fail when one allowed-to-remain-unchanged entry is altered.
+    const sourceZip = await JSZip.loadAsync(sourceIdmlBytes);
+    const nonTargetPath = Object.entries(sourceZip.files).find(([path, file]) =>
+      !file.dir && path !== 'Stories/Story_u201.xml' && path !== 'designmap.xml' &&
+      !(path.startsWith('Spreads/') && path.toLowerCase().endsWith('.xml')),
+    )?.[0];
+    assert.ok(nonTargetPath, 'Expected a non-target, non-layout source entry for the fidelity canary');
+    const outputZip = await JSZip.loadAsync(first.buffer);
+    const nonTargetOutput = outputZip.file(nonTargetPath);
+    assert.ok(nonTargetOutput, `Expected composed output to retain ${nonTargetPath}`);
+    const mutatedBytes = Buffer.from(await nonTargetOutput.async('nodebuffer'));
+    assert.ok(mutatedBytes.length > 0, `Expected non-empty synthetic entry ${nonTargetPath}`);
+    mutatedBytes[0] = mutatedBytes[0]! ^ 0xff;
+    outputZip.file(nonTargetPath, mutatedBytes);
+    const deliberatelyMutatedOutput = await outputZip.generateAsync({ type: 'nodebuffer' });
+    await assert.rejects(
+      assertSourceRelativeIdmlEntryFidelity(
+        sourceIdmlBytes,
+        deliberatelyMutatedOutput,
+        { allowedChangedPaths: new Set(['Stories/Story_u201.xml']), allowLayoutSpreadChanges: true },
+      ),
+      /Unexpected source-relative byte change/,
+    );
   } finally {
     zipArchiveReaderHooks.readZipArchive = originalReadZipArchive;
   }
