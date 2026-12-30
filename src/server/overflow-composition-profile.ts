@@ -6,27 +6,18 @@ import {
   type DocxLedgerProjectionResult,
 } from '../../packages/docx-core/src/index.ts';
 import {
-  composeMultiFrameIdmlFromOverflowLayout,
-  extractStoryParagraphsFromXml,
-} from '../../packages/idml-core/src/composer/multi-frame.ts';
-import {
   inspectIdmlArchiveSession,
   withIdmlArchiveSessionScope,
 } from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-  solveOverflowLayout,
-  type ExistingFrameThreadLink,
   type OverflowLayoutResult,
-  type TypographyLockSpec,
 } from '../../packages/story-flow/src/index.ts';
 import {
   canonicalizeIssueCompositionProposal,
-  resolveIssueCompositionStyleMapping,
   type CompositionProfileCatalogItem,
   type CompositionProfileRef,
-  type IdmlInspectionReport,
   type IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
@@ -38,11 +29,18 @@ import {
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
 import {
-  buildInitialLayoutFrameGeometries,
   resolveIdmlDerivedTypography,
-  resolveOrderedInitialFrames,
   type ResolvedIdmlDerivedTypography,
 } from './overflow-profile-geometry.ts';
+import {
+  aggregateOverflowLayoutSummary,
+  assertRequestArticleCardinality,
+  assertSourceStoryChainValid,
+  composeSingleArticleOverflowStep,
+  validateArticleStyleMappingsAgainstReport,
+  verifyComposedArticleOutput,
+  type ValidatedOverflowArticle,
+} from './overflow-composition-steps.ts';
 
 export { CompositionRefusalError, resolveIdmlDerivedTypography, type ResolvedIdmlDerivedTypography };
 
@@ -326,51 +324,151 @@ async function validateOverflowArticleSource(input: {
   return { projection, compiled, blocks: projection.flowBlocks };
 }
 
-function validateArticleStyleMappingsAgainstReport(
-  report: IdmlInspectionReport,
-  item: IssueCompositionRequest['articles'][number],
-  blocks: DocxLedgerProjectionResult['flowBlocks'],
-  compiled: ValidatedCompiledArticle,
-): void {
-  const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
-  const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
-  for (const block of blocks) {
-    const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
-    if (!mapping?.paragraphStyleId || !paragraphStyleIds.has(mapping.paragraphStyleId) ||
-        (mapping.characterStyleId !== undefined && !characterStyleIds.has(mapping.characterStyleId))) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${block.role}`);
+async function validateAllOverflowArticleSources(
+  request: IssueCompositionRequest,
+  articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>,
+): Promise<ValidatedOverflowArticle[]> {
+  const validatedArticles: ValidatedOverflowArticle[] = [];
+  for (let index = 0; index < request.articles.length; index++) {
+    const item = request.articles[index]!;
+    const resolvedInput = articles[index];
+    if (!resolvedInput) {
+      throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
     }
+    const validated = await validateOverflowArticleSource({
+      request,
+      item,
+      article: resolvedInput.article,
+      sourceDocxBytes: resolvedInput.sourceDocxBytes,
+    });
+    validatedArticles.push({ item, article: resolvedInput.article, ...validated });
   }
-  for (const resolvedParagraph of compiled.paragraphs) {
-    if (!paragraphStyleIds.has(resolvedParagraph.paragraphStyleId)) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${resolvedParagraph.paragraphStyleId}`);
-    }
-    if (resolvedParagraph.characterStyleId !== undefined && !characterStyleIds.has(resolvedParagraph.characterStyleId)) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${resolvedParagraph.characterStyleId}`);
-    }
-    for (const run of resolvedParagraph.characterRuns ?? []) {
-      if (run.characterStyleId !== undefined && !characterStyleIds.has(run.characterStyleId)) {
-        throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${run.characterStyleId}`);
-      }
-    }
-  }
+  return validatedArticles;
 }
 
-function allocateCollisionFreePrefix(report: IdmlInspectionReport, articleIndex: number): string {
-  const existingIds = new Set<string>([
-    ...report.spreads.map((spread) => spread.spreadId),
-    ...report.spreads.flatMap((spread) => spread.pages.map((page) => page.pageId)),
-    ...report.textFrames.map((frame) => frame.frameId),
-  ]);
-  let attempt = 0;
-  while (true) {
-    const candidate = attempt === 0 ? `cont-a${articleIndex + 1}` : `cont-a${articleIndex + 1}-${attempt}`;
-    const hasCollision = [...existingIds].some(
-      (id) => id.startsWith(`${candidate}-page-`) || id.startsWith(`${candidate}-spread-`) || id.startsWith(`${candidate}-frame-`),
-    );
-    if (!hasCollision) return candidate;
-    attempt += 1;
+async function runOverflowArticleSteps(input: {
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  isV2: boolean;
+  profile: OverflowSafeProfileContent;
+  planVersion: number;
+  sourceIdmlBytes: Buffer;
+  sourceSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+}) {
+  let currentBytes = input.sourceIdmlBytes;
+  let currentSession = input.sourceSession;
+  const perArticleLayouts: OverflowLayoutResult[] = [];
+  const perArticleInitialFrameIds: string[][] = [];
+  const collectedWarnings: string[] = [];
+
+  for (let index = 0; index < input.validatedArticles.length; index++) {
+    const step = await composeSingleArticleOverflowStep({
+      entry: input.validatedArticles[index]!,
+      articleIndex: index,
+      totalArticles: input.validatedArticles.length,
+      isV2: input.isV2,
+      v1Typography: OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography,
+      v1ColumnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt,
+      v2FallbackColumnGutterPt: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.geometry.fallbackColumnGutterPt,
+      geometry: input.profile.geometry,
+      planVersion: input.planVersion,
+      currentBytes,
+      currentSession,
+    });
+    perArticleLayouts.push(step.layout);
+    perArticleInitialFrameIds.push(step.initialFrameIds);
+    collectedWarnings.push(...step.warnings);
+    currentBytes = step.buffer;
+    if (index < input.validatedArticles.length - 1) {
+      currentSession = await inspectIdmlArchiveSession(currentBytes, {
+        fileId: `composition-step-${index + 1}`,
+        fileName: `composition-step-${index + 1}.idml`,
+      });
+    }
   }
+  return { currentBytes, perArticleLayouts, perArticleInitialFrameIds, collectedWarnings };
+}
+
+function buildOverflowCompositionResult(input: {
+  request: IssueCompositionRequest;
+  reference: CompositionProfileRef;
+  profile: OverflowSafeProfileContent;
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  currentBytes: Buffer;
+  outputSha256: string;
+  outputSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+  perArticleLayouts: readonly OverflowLayoutResult[];
+  totalParagraphCount: number;
+  totalCharacterCount: number;
+  unchangedEntryCount: number;
+  collectedWarnings: readonly string[];
+}): OverflowSafeCompositionResult {
+  const summary = aggregateOverflowLayoutSummary(input.perArticleLayouts, input.outputSession.report.counts.pages);
+  const producerBinding: OverflowSafeCompositionResult['producerBinding'] = {
+    producer: 'overflow-safe-v1',
+    implementationId: input.profile.implementationId,
+    profileRef: { ...input.reference },
+    sourceTextHash: summary.sourceTextHash,
+    frameAssignmentsHash: summary.frameAssignmentsHash,
+    typographyHash: summary.typographyHash,
+    overflowLayoutSha256: summary.overflowLayoutSha256,
+    orderedFrameIds: summary.orderedFrameIds,
+    totalPagesUsed: summary.totalPagesUsed,
+    totalFramesUsed: summary.totalFramesUsed,
+    paragraphCount: input.totalParagraphCount,
+    characterCount: input.totalCharacterCount,
+  };
+  return {
+    editorialReconciliation: reconcileEditorialContent(
+      input.validatedArticles.map((entry) => entry.compiled),
+      input.outputSession,
+    ),
+    overflowLayoutJson: summary.overflowLayoutJson,
+    buffer: input.currentBytes,
+    outputSha256: input.outputSha256,
+    sourceTextHash: summary.sourceTextHash,
+    frameAssignmentsHash: summary.frameAssignmentsHash,
+    typographyHash: summary.typographyHash,
+    overflowLayoutSha256: summary.overflowLayoutSha256,
+    orderedFrameIds: summary.orderedFrameIds,
+    totalPagesUsed: summary.totalPagesUsed,
+    totalFramesUsed: summary.totalFramesUsed,
+    paragraphCount: input.totalParagraphCount,
+    characterCount: input.totalCharacterCount,
+    producerBinding,
+    warnings: [...input.collectedWarnings, 'Approximate structural output only; native layout and overset were not measured.'],
+    structuralValidationReport: {
+      status: 'passed',
+      sourceSha256: input.request.idmlSourceSha256,
+      outputSha256: input.outputSha256,
+      sourceBytesPreserved: true,
+      verifiedStories: input.validatedArticles.map(({ item }) => item.targetStoryId),
+      unchangedEntryCount: input.unchangedEntryCount,
+      nativeLayoutVerified: false,
+    },
+  };
+}
+
+function verifyAllComposedArticleOutputs(input: {
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  perArticleLayouts: readonly OverflowLayoutResult[];
+  perArticleInitialFrameIds: readonly string[][];
+  outputSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+}): { totalParagraphCount: number; totalCharacterCount: number } {
+  const outputFlows = analyzeStoryFlows(input.outputSession.report);
+  let totalParagraphCount = 0;
+  let totalCharacterCount = 0;
+  for (let index = 0; index < input.validatedArticles.length; index++) {
+    const counts = verifyComposedArticleOutput({
+      entry: input.validatedArticles[index]!,
+      layout: input.perArticleLayouts[index]!,
+      initialFrameIds: input.perArticleInitialFrameIds[index] ?? [],
+      outputSession: input.outputSession,
+      outputFlows,
+    });
+    totalParagraphCount += counts.paragraphCount;
+    totalCharacterCount += counts.characterCount;
+  }
+  return { totalParagraphCount, totalCharacterCount };
 }
 
 export async function composeOverflowSafe(input: {
@@ -386,48 +484,9 @@ export async function composeOverflowSafe(input: {
     }
     const profile = resolveOverflowSafeProfile(reference);
     const isV2 = isMultiArticleOverflowProfile(profile);
+    assertRequestArticleCardinality(request, articles, isV2);
 
-    if (!isV2) {
-      if (request.mode !== 'single' || request.articles.length !== 1 || articles.length !== 1) {
-        throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-      }
-    } else {
-      if (request.articles.length === 0 || articles.length !== request.articles.length) {
-        throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
-      }
-      const uniqueStories = new Set(request.articles.map((item) => item.targetStoryId));
-      if (uniqueStories.size !== request.articles.length) {
-        throw new CompositionRefusalError('OVERFLOW_DUPLICATE_TARGET_STORY');
-      }
-    }
-
-    const validatedArticles: Array<{
-      item: IssueCompositionRequest['articles'][number];
-      article: StructuredArticle;
-      projection: DocxLedgerProjectionResult;
-      compiled: ValidatedCompiledArticle;
-      blocks: DocxLedgerProjectionResult['flowBlocks'];
-    }> = [];
-
-    for (let index = 0; index < request.articles.length; index++) {
-      const item = request.articles[index]!;
-      const resolvedInput = articles[index];
-      if (!resolvedInput) {
-        throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
-      }
-      const validated = await validateOverflowArticleSource({
-        request,
-        item,
-        article: resolvedInput.article,
-        sourceDocxBytes: resolvedInput.sourceDocxBytes,
-      });
-      validatedArticles.push({
-        item,
-        article: resolvedInput.article,
-        ...validated,
-      });
-    }
-
+    const validatedArticles = await validateAllOverflowArticleSources(request, articles);
     const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBytes, {
       fileId: request.idmlSourceFileId,
       fileName: 'composition-source.idml',
@@ -437,343 +496,54 @@ export async function composeOverflowSafe(input: {
       throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
     }
 
-    // Validate style mappings and source story chains for every article before mutating any IDML bytes.
     const sourceFlows = analyzeStoryFlows(sourceReport);
     for (const entry of validatedArticles) {
       validateArticleStyleMappingsAgainstReport(sourceReport, entry.item, entry.blocks, entry.compiled);
-      const story = sourceReport.stories.filter(
-        (candidate) =>
-          candidate.storyId === entry.item.targetStoryId &&
-          candidate.isActive &&
-          candidate.storyContext === 'document-active' &&
-          candidate.editSafety === 'safe-editable',
-      );
-      const activeFrames = sourceReport.textFrames.filter(
-        (frame) =>
-          frame.parentStoryId === entry.item.targetStoryId &&
-          frame.isVisible &&
-          frame.spreadType === 'document-spread',
-      );
-      const sourceFlow = sourceFlows.find((candidate) => candidate.storyId === entry.item.targetStoryId);
-      if (
-        story.length !== 1 ||
-        !sourceFlow ||
-        sourceFlow.status !== 'verified-structural-chain' ||
-        activeFrames.length === 0 ||
-        activeFrames.length !== sourceFlow.orderedFrameIds.length ||
-        activeFrames.length !== story[0]!.referencedByFrameIds.length
-      ) {
-        throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-      }
+      assertSourceStoryChainValid(sourceReport, sourceFlows, entry.item.targetStoryId);
     }
 
-    let currentBytes = sourceIdmlBytes;
-    let currentSession = sourceSession;
-    const perArticleLayouts: OverflowLayoutResult[] = [];
-    const perArticleInitialFrameIds: string[][] = [];
-    const collectedWarnings: string[] = [];
-
-    for (let index = 0; index < validatedArticles.length; index++) {
-      const entry = validatedArticles[index]!;
-      const { item, blocks, compiled } = entry;
-      const currentReport = currentSession.report;
-      const currentFlow = analyzeStoryFlows(currentReport).find((candidate) => candidate.storyId === item.targetStoryId);
-      const activeFrames = currentReport.textFrames.filter(
-        (frame) =>
-          frame.parentStoryId === item.targetStoryId &&
-          frame.isVisible &&
-          frame.spreadType === 'document-spread',
-      );
-      if (
-        !currentFlow ||
-        currentFlow.status !== 'verified-structural-chain' ||
-        currentFlow.orderedFrameIds.length === 0 ||
-        activeFrames.length !== currentFlow.orderedFrameIds.length
-      ) {
-        throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-      }
-
-      const resolvedFrames = resolveOrderedInitialFrames({
-        report: currentReport,
-        designmapBuffer: currentSession.entries.get('designmap.xml')?.buffer,
-        orderedFrameIds: currentFlow.orderedFrameIds,
-        activeFrames,
+    const { currentBytes, perArticleLayouts, perArticleInitialFrameIds, collectedWarnings } =
+      await runOverflowArticleSteps({
+        validatedArticles,
+        isV2,
+        profile,
+        planVersion: request.planVersion,
+        sourceIdmlBytes,
+        sourceSession,
       });
-      const orderedFrames = resolvedFrames.map((resolved) => resolved.frame);
-      const templateGeom = isV2 ? resolvedFrames[resolvedFrames.length - 1]! : resolvedFrames[0]!;
-      const frameWidthPt = templateGeom.widthPt;
-      const frameHeightPt = templateGeom.heightPt;
-      const pageWidthPt = templateGeom.pageBoundsPt.right - templateGeom.pageBoundsPt.left;
-      const pageHeightPt = templateGeom.pageBoundsPt.bottom - templateGeom.pageBoundsPt.top;
-
-      let typography: TypographyLockSpec;
-      let frameGuttersPt: number[];
-      if (!isV2) {
-        const v1Profile = OVERFLOW_SAFE_V1_PROFILE_CONTENT;
-        typography = {
-          ...v1Profile.typography,
-          marginsPt: { ...v1Profile.typography.marginsPt },
-          insetPt: { ...v1Profile.typography.insetPt },
-        };
-        frameGuttersPt = orderedFrames.map(() => v1Profile.geometry.columnGutterPt);
-      } else {
-        const derived = resolveIdmlDerivedTypography({
-          report: currentReport,
-          articleItem: item,
-          orderedFrames,
-          templatePageBounds: templateGeom.pageBoundsPt,
-          templateFrameBounds: templateGeom.frameBoundsPt,
-          fallbackColumnGutterPt: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.geometry.fallbackColumnGutterPt,
-        });
-        typography = derived.typography;
-        frameGuttersPt = derived.frameColumnGuttersPt;
-        collectedWarnings.push(...derived.warnings);
-      }
-
-      const initialFrames = buildInitialLayoutFrameGeometries(resolvedFrames, frameGuttersPt);
-      perArticleInitialFrameIds.push(initialFrames.map((frame) => frame.frameId));
-
-      const existingLinks: ExistingFrameThreadLink[] | undefined =
-        initialFrames.length > 1
-          ? initialFrames.map((frame, frameIdx) => ({
-              frameId: frame.frameId,
-              previousFrameId: frameIdx > 0 ? initialFrames[frameIdx - 1]!.frameId : null,
-              nextFrameId: frameIdx < initialFrames.length - 1 ? initialFrames[frameIdx + 1]!.frameId : null,
-            }))
-          : undefined;
-
-      const templateColumnCount = templateGeom.frame.columnCount ?? 1;
-      const templateColumnGutterPt = frameGuttersPt[frameGuttersPt.length - 1] ?? 0;
-      const generatedIdPrefix =
-        isV2 && validatedArticles.length > 1 ? allocateCollisionFreePrefix(currentReport, index) : undefined;
-      const targetPageBudget = isV2
-        ? Math.max(profile.geometry.targetPageBudget, currentReport.counts.pages + profile.geometry.maxContinuationPages)
-        : profile.geometry.targetPageBudget;
-
-      const layout = solveOverflowLayout({
-        storyId: item.targetStoryId,
-        blocks,
-        initialFrames,
-        ...(existingLinks ? { existingLinks } : {}),
-        typography,
-        existingTotalPageCount: currentReport.counts.pages,
-        pageBoundsPt: templateGeom.pageBoundsPt,
-        planRevision: request.planVersion,
-        sourceDocumentSha256: currentReport.sha256,
-        ...(generatedIdPrefix ? { generatedIdPrefix } : {}),
-        policy: {
-          allowFrameExpansion: profile.geometry.allowFrameExpansion,
-          allowPageExpansion: profile.geometry.allowPageExpansion,
-          maxContinuationFrames: profile.geometry.maxContinuationFrames,
-          maxContinuationPages: profile.geometry.maxContinuationPages,
-          targetPageBudget,
-          templatePageGeometry: {
-            pageWidthPt,
-            pageHeightPt,
-            frameWidthPt,
-            frameHeightPt,
-            columnCount: templateColumnCount,
-            columnGutterPt: templateColumnGutterPt,
-          },
-        },
-      });
-
-      if (
-        layout.status !== 'fit' ||
-        layout.hasOverset ||
-        !layout.fidelityCheck.exactMatch ||
-        !layout.typographyCheck.unchanged ||
-        layout.threadCheck.status !== 'verified-structural-chain'
-      ) {
-        throw new CompositionRefusalError(
-          `OVERFLOW_LAYOUT_REFUSED:${layout.diagnostics.map((diag) => diag.code).join(',') || layout.status}`,
-        );
-      }
-      if (initialFrames.some((frame, frameIdx) => layout.binding.orderedFrameIds[frameIdx] !== frame.frameId)) {
-        throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-      }
-
-      const composed = await composeMultiFrameIdmlFromOverflowLayout(currentBytes, layout, {
-        expectedStoryId: item.targetStoryId,
-        expectedSourceTextHash: layout.binding.sourceTextHash,
-        expectedPlanRevision: request.planVersion,
-        expectedSourceDocumentSha256: currentReport.sha256,
-        expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
-        resolveBlockStyle: (block) => {
-          const resolvedParagraph = compiled.paragraphs[block.orderIndex];
-          if (!resolvedParagraph) {
-            throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_MISSING:${block.role}`);
-          }
-          return {
-            paragraphStyleId: resolvedParagraph.paragraphStyleId,
-            ...(resolvedParagraph.characterStyleId ? { characterStyleId: resolvedParagraph.characterStyleId } : {}),
-            ...(resolvedParagraph.characterRuns ? { characterRuns: resolvedParagraph.characterRuns } : {}),
-          };
-        },
-      });
-
-      perArticleLayouts.push(layout);
-      collectedWarnings.push(...composed.warnings);
-      currentBytes = composed.buffer;
-
-      if (index < validatedArticles.length - 1) {
-        currentSession = await inspectIdmlArchiveSession(currentBytes, {
-          fileId: `composition-step-${index + 1}`,
-          fileName: `composition-step-${index + 1}.idml`,
-        });
-      }
-    }
 
     const outputSha256 = sha256(currentBytes);
     const outputSession = await inspectIdmlArchiveSession(currentBytes, {
       fileId: 'composition-output',
       fileName: 'composition-output.idml',
     });
-    const outputReport = outputSession.report;
-    const outputFlows = analyzeStoryFlows(outputReport);
-
-    let totalParagraphCount = 0;
-    let totalCharacterCount = 0;
-
-    for (let index = 0; index < validatedArticles.length; index++) {
-      const { item, blocks, compiled } = validatedArticles[index]!;
-      const layout = perArticleLayouts[index]!;
-      const outStory = outputReport.stories.filter(
-        (candidate) =>
-          candidate.storyId === item.targetStoryId &&
-          candidate.isActive &&
-          candidate.storyContext === 'document-active' &&
-          candidate.editSafety === 'safe-editable',
-      );
-      const outputFlow = outputFlows.find((candidate) => candidate.storyId === item.targetStoryId);
-      const initialFrameIds = perArticleInitialFrameIds[index] ?? [];
-      if (
-        outStory.length !== 1 ||
-        !outputFlow ||
-        outputFlow.status !== 'verified-structural-chain' ||
-        initialFrameIds.some((frameId, frameIdx) => outputFlow.orderedFrameIds[frameIdx] !== frameId) ||
-        outputFlow.orderedFrameIds.length !== layout.totalFramesUsed ||
-        outputFlow.pageIds.length !== layout.totalPagesUsed
-      ) {
-        throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
-      }
-      const outputStoryXml = outputSession.entries.get(outStory[0]!.filePath)?.buffer.toString('utf8');
-      if (outputStoryXml === undefined) {
-        throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
-      }
-      const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
-      const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
-      const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
-      const expectedStyles = compiled.paragraphs.map((paragraph) => paragraph.paragraphStyleId);
-      if (
-        paragraphs.length !== blocks.length ||
-        actualText !== expectedText ||
-        paragraphs.some((paragraph, pIdx) => paragraph.paragraphStyleId !== expectedStyles[pIdx])
-      ) {
-        throw new CompositionRefusalError('OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED');
-      }
-      for (let pIdx = 0; pIdx < compiled.paragraphs.length; pIdx++) {
-        const expectedParagraph = compiled.paragraphs[pIdx]!;
-        const actualParagraph = paragraphs[pIdx]!;
-        if (expectedParagraph.characterRuns && expectedParagraph.characterRuns.length > 0) {
-          const expectedRuns = expectedParagraph.characterRuns.map((run) => ({
-            text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-            characterStyleId: run.characterStyleId ?? expectedParagraph.characterStyleId,
-          }));
-          const actualRuns = (
-            actualParagraph.characterRuns ?? [
-              {
-                text: actualParagraph.text,
-                characterStyleId: actualParagraph.characterStyleId,
-              },
-            ]
-          ).map((run) => ({
-            text: run.text,
-            characterStyleId: run.characterStyleId,
-          }));
-          if (JSON.stringify(actualRuns) !== JSON.stringify(expectedRuns)) {
-            throw new CompositionRefusalError('OVERFLOW_OUTPUT_RUN_FIDELITY_FAILED');
-          }
-        }
-      }
-      totalParagraphCount += paragraphs.length;
-      totalCharacterCount += actualText.length;
-    }
-
+    const { totalParagraphCount, totalCharacterCount } = verifyAllComposedArticleOutputs({
+      validatedArticles,
+      perArticleLayouts,
+      perArticleInitialFrameIds,
+      outputSession,
+    });
     const qcReport = await validateIssueCompositionOutput(
       sourceIdmlBytes,
       currentBytes,
-      validatedArticles.map(({ item, compiled }) => ({
-        storyId: item.targetStoryId,
-        paragraphs: compiled.paragraphs,
-      })),
+      validatedArticles.map(({ item, compiled }) => ({ storyId: item.targetStoryId, paragraphs: compiled.paragraphs })),
       { allowLayoutSpreadChanges: true, sourceSession, outputSession },
     );
-    const unchangedEntryCount = qcReport.unchangedEntryCount;
 
-    const isSingleLayout = perArticleLayouts.length === 1;
-    const firstLayout = perArticleLayouts[0]!;
-    const sourceTextHash = isSingleLayout
-      ? firstLayout.binding.sourceTextHash
-      : sha256(perArticleLayouts.map((layout) => layout.binding.sourceTextHash).join(':'));
-    const frameAssignmentsHash = isSingleLayout
-      ? firstLayout.binding.frameAssignmentsHash
-      : sha256(perArticleLayouts.map((layout) => layout.binding.frameAssignmentsHash).join(':'));
-    const typographyHash = isSingleLayout
-      ? firstLayout.binding.typographyHash
-      : sha256(perArticleLayouts.map((layout) => layout.binding.typographyHash).join(':'));
-    const overflowLayoutJson = isSingleLayout
-      ? JSON.stringify(firstLayout)
-      : JSON.stringify(perArticleLayouts);
-    const overflowLayoutSha256 = sha256(overflowLayoutJson);
-    const orderedFrameIds = perArticleLayouts.flatMap((layout) => layout.binding.orderedFrameIds);
-    const totalPagesUsed = isSingleLayout ? firstLayout.totalPagesUsed : outputReport.counts.pages;
-    const totalFramesUsed = perArticleLayouts.reduce((sum, layout) => sum + layout.totalFramesUsed, 0);
-
-    const producerBinding: OverflowSafeCompositionResult['producerBinding'] = {
-      producer: 'overflow-safe-v1',
-      implementationId: profile.implementationId,
-      profileRef: { ...reference },
-      sourceTextHash,
-      frameAssignmentsHash,
-      typographyHash,
-      overflowLayoutSha256,
-      orderedFrameIds,
-      totalPagesUsed,
-      totalFramesUsed,
-      paragraphCount: totalParagraphCount,
-      characterCount: totalCharacterCount,
-    };
-
-    return {
-      editorialReconciliation: reconcileEditorialContent(
-        validatedArticles.map((entry) => entry.compiled),
-        outputSession,
-      ),
-      overflowLayoutJson,
-      buffer: currentBytes,
+    return buildOverflowCompositionResult({
+      request,
+      reference,
+      profile,
+      validatedArticles,
+      currentBytes,
       outputSha256,
-      sourceTextHash,
-      frameAssignmentsHash,
-      typographyHash,
-      overflowLayoutSha256,
-      orderedFrameIds,
-      totalPagesUsed,
-      totalFramesUsed,
-      paragraphCount: totalParagraphCount,
-      characterCount: totalCharacterCount,
-      producerBinding,
-      warnings: [...collectedWarnings, 'Approximate structural output only; native layout and overset were not measured.'],
-      structuralValidationReport: {
-        status: 'passed',
-        sourceSha256: request.idmlSourceSha256,
-        outputSha256,
-        sourceBytesPreserved: true,
-        verifiedStories: validatedArticles.map(({ item }) => item.targetStoryId),
-        unchangedEntryCount,
-        nativeLayoutVerified: false,
-      },
-    };
+      outputSession,
+      perArticleLayouts,
+      totalParagraphCount,
+      totalCharacterCount,
+      unchangedEntryCount: qcReport.unchangedEntryCount,
+      collectedWarnings,
+    });
   });
 }
 

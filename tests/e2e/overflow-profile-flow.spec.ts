@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../../packages/fixtures/src/index.ts';
 
 const sections = 'Ana Çalışma Alanı Bölümleri';
@@ -14,7 +14,22 @@ async function chooseSyntheticFile(page: Page, file: { name: string; buffer: Buf
   await chooser.setFiles({ name: file.name, mimeType: 'application/octet-stream', buffer: file.buffer });
 }
 
-test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds plan profile, and composes derivative IDML', async ({ page }) => {
+async function selectFirstOptionIfEmpty(select: Locator) {
+  if (await select.inputValue()) return;
+  await select.selectOption({ index: 1 });
+}
+
+async function mapAllUnassignedSelects(locator: Locator, requireAtLeastOne: boolean) {
+  const count = await locator.count();
+  if (requireAtLeastOne) {
+    expect(count).toBeGreaterThan(0);
+  }
+  for (let index = 0; index < count; index += 1) {
+    await selectFirstOptionIfEmpty(locator.nth(index));
+  }
+}
+
+async function createProjectAndUploadFixturePair(page: Page) {
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto('/');
   await page.getByRole('button', { name: 'Yeni Yayın Projesi' }).click();
@@ -24,7 +39,6 @@ test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds 
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: projectName })).toBeVisible();
 
-  // Upload pre-threaded multi-frame IDML and Turkish DOCX article
   await chooseSyntheticFile(page, {
     name: 'v2-threaded-layout.idml',
     buffer: await buildSyntheticIdmlBuffer('threaded-story'),
@@ -37,8 +51,9 @@ test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds 
     buffer: await buildSyntheticDocxBuffer('plain-article'),
   });
   await expect(page.getByRole('status')).toContainText('v2-turkish-article.docx');
+}
 
-  // Bind article to active threaded story in Issue Planner
+async function bindStoryAndHandoffToOverflowComposer(page: Page) {
   await openSection(page, /Sayı Planlayıcı/);
   await page.getByRole('button', { name: 'Plana Ekle' }).click();
   const binding = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
@@ -49,7 +64,6 @@ test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds 
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   await expect(page.getByText(/Sayı planı doğrulandı ve v\d+ olarak kaydedildi/)).toBeVisible();
 
-  // Navigate from Issue Planner to Layout Workspace via verified story route
   const storyFlowRoute = page.getByRole('button', { name: /Story hedefini mizanpajda incele/ }).first();
   await expect(storyFlowRoute).toBeVisible();
   await expect(storyFlowRoute).toBeEnabled();
@@ -61,46 +75,29 @@ test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds 
   await expect(handoffButton).toBeVisible();
   await expect(handoffButton).toBeEnabled();
   await handoffButton.click();
+}
 
-  // Verify v2 profile is pre-selected from server catalog
+test('StoryFlowReviewPanel handoff selects overflow-safe-idml-derived-v2, binds plan profile, and composes derivative IDML', async ({ page }) => {
+  await createProjectAndUploadFixturePair(page);
+  await bindStoryAndHandoffToOverflowComposer(page);
+
   const profileSelect = page.locator('#composer-producer-profile');
   await expect(profileSelect).toBeVisible();
   await expect(profileSelect).toHaveValue('overflow-safe-idml-derived-v2');
 
-  // Bind the selected profile to the active VersionedIssuePlan
   const bindButton = page.getByRole('button', { name: 'Profili sayı planına bağla' });
   await expect(bindButton).toBeVisible();
   await bindButton.click();
   await expect(bindButton).toBeHidden();
 
-  // Map paragraph & character styles
-  const styleMappings = page.getByLabel('Mevcut paragraf stili');
-  const roleCount = await styleMappings.count();
-  expect(roleCount).toBeGreaterThan(0);
-  for (let index = 0; index < roleCount; index += 1) {
-    const select = styleMappings.nth(index);
-    const currentValue = await select.inputValue();
-    if (!currentValue) {
-      await select.selectOption({ index: 1 });
-    }
-  }
-  const characterMappings = page.getByLabel('Mevcut karakter stili');
-  for (let index = 0; index < await characterMappings.count(); index += 1) {
-    const select = characterMappings.nth(index);
-    const currentValue = await select.inputValue();
-    if (!currentValue) {
-      await select.selectOption({ index: 1 });
-    }
-  }
+  await mapAllUnassignedSelects(page.getByLabel('Mevcut paragraf stili'), true);
+  await mapAllUnassignedSelects(page.getByLabel('Mevcut karakter stili'), false);
 
-  // Capture screenshot of the overflow-safe-idml-derived-v2 workbench state for PR verification
   await profileSelect.scrollIntoViewIfNeeded();
   await page.screenshot({ path: '/tmp/overflow-composer-flow.png', fullPage: false });
 
-  // Confirm operator digest and compose derivative IDML
   await page.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ }).check();
   await page.getByRole('button', { name: 'Tek makale taslağı oluştur' }).click();
   await expect(page.getByText('Native InDesign renderı: NOT TESTED.')).toBeVisible();
-  const derivativeDownload = page.getByRole('link', { name: 'Tek IDML çıktısını indir' });
-  await expect(derivativeDownload).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Tek IDML çıktısını indir' })).toBeVisible();
 });
