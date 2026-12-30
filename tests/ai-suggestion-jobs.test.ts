@@ -424,4 +424,24 @@ test('AISuggestionJobManager enforces per-project capacity caps and TTL eviction
   now += 6_000;
   assert.equal(manager.activeJobCount, 0, 'expired terminal jobs should be evicted after TTL');
   assert.equal(manager.getJob(j4.jobId), undefined);
+
+  const globalManager = new AISuggestionJobManager({
+    now: () => now,
+    ttlMs: 60_000,
+    maxJobsPerProject: 2,
+    maxTotalJobs: 3,
+  });
+  const g1 = globalManager.startJob({ projectId: 'proj-a', article, archetypes, mode: 'offline' });
+  now += 10;
+  const g2 = globalManager.startJob({ projectId: 'proj-a', article, archetypes, mode: 'offline' });
+  now += 10;
+  const g3 = globalManager.startJob({ projectId: 'proj-b', article, archetypes, mode: 'offline' });
+  now += 10;
+  const g4 = globalManager.startJob({ projectId: 'proj-b', article, archetypes, mode: 'offline' });
+
+  assert.equal(globalManager.activeJobCount, 3, 'global maxTotalJobs cap should evict oldest terminal job across projects');
+  assert.equal(globalManager.getJob(g1.jobId), undefined);
+  assert.ok(globalManager.getJob(g2.jobId));
+  assert.ok(globalManager.getJob(g3.jobId));
+  assert.ok(globalManager.getJob(g4.jobId));
 });

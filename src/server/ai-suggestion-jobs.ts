@@ -421,29 +421,30 @@ export class AISuggestionJobManager {
   }
 
   private enforceCapacity(projectId: string): void {
-    const projectRecords = Array.from(this.jobs.entries())
-      .filter(([, record]) => record.job.projectId === projectId)
-      .sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
+    const projectJobCount = Array.from(this.jobs.values()).filter(
+      (record) => record.job.projectId === projectId,
+    ).length;
+    this.evictOldestTerminalJobs(
+      projectJobCount - (this.maxJobsPerProject - 1),
+      (record) => record.job.projectId === projectId,
+    );
+    this.evictOldestTerminalJobs(this.jobs.size - (this.maxTotalJobs - 1));
+  }
 
-    let toRemove = projectRecords.length - (this.maxJobsPerProject - 1);
-    for (const [jobId, record] of projectRecords) {
-      if (toRemove <= 0) break;
-      if (isTerminalState(record.job.state)) {
-        this.clearTimer(record);
-        this.jobs.delete(jobId);
-        toRemove--;
-      }
-    }
+  private evictOldestTerminalJobs(
+    count: number,
+    predicate: (record: InternalAISuggestionJob) => boolean = () => true,
+  ): void {
+    if (count <= 0) return;
 
-    if (this.jobs.size >= this.maxTotalJobs) {
-      const allTerminal = Array.from(this.jobs.entries())
-        .filter(([, record]) => isTerminalState(record.job.state))
-        .sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
-      for (const [jobId, record] of allTerminal) {
-        if (this.jobs.size < this.maxTotalJobs) break;
-        this.clearTimer(record);
-        this.jobs.delete(jobId);
-      }
+    const candidates = Array.from(this.jobs.entries())
+      .filter(([, record]) => isTerminalState(record.job.state) && predicate(record))
+      .sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs)
+      .slice(0, count);
+
+    for (const [jobId, record] of candidates) {
+      this.clearTimer(record);
+      this.jobs.delete(jobId);
     }
   }
 
