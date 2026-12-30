@@ -39,3 +39,8 @@ Bunlar çalışma paketleridir. Her pakette mevcut işlevi önce doğrula, eksik
 
 
 P27 kapsamında üstbilgi, altbilgi ve yer imi grupları geldi. Sonraki kontrol desteklenmeyen ana gövde blokları. P29 için profilin yayıma ve referans baytlarına bağlılığını dizgi öncesi yeniden denetle.
+
+
+### P29–P31 • profil ve seçim
+
+P29 referans değişimi denetimi, P30 rol ve kalıntı özeti, P31 eşitlik ve çakışma denetimi uygulandı. Gerçek geçmiş sayı dönüşümü ve editörle aile incelemesi açık.

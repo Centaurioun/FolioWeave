@@ -14,3 +14,8 @@
 4. Kapsamı [kabul ölçütleri](ACCEPTANCE_CRITERIA.md) ile kaydet. Her dilimde doğrulanan sürümü, kalan riski ve sonraki tek adımı güncelle.
 
 Gerektiğinde [amaç](PRODUCT_VISION.md), [mimari](ARCHITECTURE_DECISIONS.md), [MCP ve CLI](MCP_AND_CLI.md), [Gemini](GEMINI_WORKFLOW.md) belgelerine dön. Eski kampanyaların tamamını baştan okuma.
+
+
+### P29–P31 • profil ve seçim
+
+P26–P28 açık. P29–P31 için e74d176f üzerine ilk korumalar eklendi. Sıradaki bağımsız iş P32 bölüm sırası ve sayfa maliyetleri.

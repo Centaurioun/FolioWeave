@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { requireCurrentProfile } from './src/server/production/profile-identity.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
@@ -252,6 +253,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
         const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
         const plan = repository.getIssuePlan(request.planId);
         if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+        requireCurrentProfile(repository, plan);
         const articles = request.articles.map((item) => {
           const rawSourceDocx = repository.getFile(item.docxFileId);
           const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;

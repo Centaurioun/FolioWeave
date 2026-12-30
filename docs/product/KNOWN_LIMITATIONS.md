@@ -9,3 +9,8 @@
 
 
 Yan parça metni ve yer imleri artık ayrı uyarı verir. Bu metinler için aktarım onayı verilmedi. Geçici pilotta eşleştirme, proje onayı ve yerel çalıştırma farklı işlemlerdir.
+
+
+### P29–P31 • profil ve seçim
+
+Eski profile dayalı planlar yeni profil özeti olmadan yeniden onay ister. Gerçek INDD → IDML dışa aktarma köprüsü ve hangi 88. sayı sürümünün kullanılacağı açık. 89 eşlemelerini referans alma.

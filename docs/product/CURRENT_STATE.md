@@ -23,3 +23,8 @@ Yeniden açılan INDD için dış bağlantıların kök sayımları ve eksik fon
 
 
 735673b6 sürümünden üretim derlemesiyle izole yerel pilot başlatıldı. MCP gelen kutusu ve öneriler etkin. Üç Word kopyası ve bir IDML görüldü. Eşleştirme kullanıcı tarafından bildirildi. Proje talebini get_proposal_status üzerinden kontrol et. Yeni Word taraması 144 türev kopyayla çalıştı. 183 paragraf eşleşti.
+
+
+### P29–P31 • profil ve seçim
+
+Profil özeti yayın kimliği, dönem, sürüm, kural ve gerçek referans baytlarını bağlar. Şablon seçiminde ortak Story ve puan eşitliği editöre döner. Pilot hâlâ 735673b6 üretim derlemesiyle çalışıyor.
