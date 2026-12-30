@@ -19,91 +19,98 @@ import {
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
+const IDML_PARAGRAPH_STYLE_SLOT_RULES: ReadonlyArray<{ pattern: RegExp; slot: string }> = [
+  { pattern: /caption|altyazi|resimalti|fotografalti|cutline/, slot: 'caption' },
+  { pattern: /subtitle|subhead|dek|deck|spot|altbaslik/, slot: 'subtitle' },
+  { pattern: /heading|arabaslik/, slot: 'heading' },
+  { pattern: /headline|title|baslik/, slot: 'headline' },
+  { pattern: /byline|author|yazar|imza/, slot: 'byline' },
+  { pattern: /quote|alinti/, slot: 'pullQuote' },
+];
+
+function groupBy<T>(
+  items: readonly T[],
+  predicate: (item: T) => boolean,
+  keyOf: (item: T) => string
+): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
+  for (const item of items) {
+    if (!predicate(item)) continue;
+    const key = keyOf(item);
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+  return grouped;
+}
+
+function deriveExpectedSlotsForSpread(
+  textFrames: readonly IdmlInspectionReport['textFrames'][number][],
+  imageFrames: readonly IdmlInspectionReport['imageFrames'][number][],
+  activeStoriesById: ReadonlyMap<string, IdmlInspectionReport['stories']>
+): string[] {
+  const storyIds = new Set<string>();
+  for (const frame of textFrames) {
+    if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
+  }
+  const expectedSlots = new Set<string>();
+  for (const storyId of storyIds) {
+    const stories = activeStoriesById.get(storyId);
+    if (!stories) continue;
+    for (const story of stories) {
+      for (const styleName of story.appliedParagraphStyles) {
+        const normalized = normalizeSlot(styleName);
+        const matched = IDML_PARAGRAPH_STYLE_SLOT_RULES.find(({ pattern }) => pattern.test(normalized));
+        if (matched) expectedSlots.add(matched.slot);
+      }
+    }
+  }
+  if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
+  if (imageFrames.length > 0) expectedSlots.add('image');
+  if (expectedSlots.size === 0) expectedSlots.add('body');
+  return [...expectedSlots].sort();
+}
+
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
 
-  const visibleTextFramesBySpread = new Map<string, IdmlTextFrameRecord[]>();
-  for (const frame of report.textFrames) {
-    if (!frame.isVisible) continue;
-    const list = visibleTextFramesBySpread.get(frame.spreadId);
-    if (list) list.push(frame);
-    else visibleTextFramesBySpread.set(frame.spreadId, [frame]);
-  }
+  const visibleTextFramesBySpread = groupBy(report.textFrames, (frame) => frame.isVisible, (frame) => frame.spreadId);
+  const visibleImageFramesBySpread = groupBy(report.imageFrames, (frame) => frame.isVisible, (frame) => frame.spreadId);
+  const activeStoriesById = groupBy(report.stories, (story) => story.isActive, (story) => story.storyId);
 
-  const visibleImageFramesBySpread = new Map<string, IdmlImageFrameRecord[]>();
-  for (const frame of report.imageFrames) {
-    if (!frame.isVisible) continue;
-    const list = visibleImageFramesBySpread.get(frame.spreadId);
-    if (list) list.push(frame);
-    else visibleImageFramesBySpread.set(frame.spreadId, [frame]);
-  }
-
-  const activeStoriesById = new Map<string, IdmlStoryRecord[]>();
-  for (const story of report.stories) {
-    if (!story.isActive) continue;
-    const list = activeStoriesById.get(story.storyId);
-    if (list) list.push(story);
-    else activeStoriesById.set(story.storyId, [story]);
-  }
-
-  const archetypes: LayoutArchetype[] = [];
-  let pageIndex = 0;
-  for (const spread of report.spreads) {
-    if (spread.spreadType !== 'document-spread') continue;
-    const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
-    const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
-    const seenStoryIds = new Set<string>();
-    const expectedSlots = new Set<string>();
-    for (const frame of textFrames) {
-      const storyId = frame.parentStoryId;
-      if (!storyId || seenStoryIds.has(storyId)) continue;
-      seenStoryIds.add(storyId);
-      const stories = activeStoriesById.get(storyId);
-      if (!stories) continue;
-      for (const story of stories) {
-        for (const styleName of story.appliedParagraphStyles) {
-          const normalized = normalizeSlot(styleName);
-          if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) expectedSlots.add('caption');
-          else if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) expectedSlots.add('subtitle');
-          else if (/heading|arabaslik/.test(normalized)) expectedSlots.add('heading');
-          else if (/headline|title|baslik/.test(normalized)) expectedSlots.add('headline');
-          else if (/byline|author|yazar|imza/.test(normalized)) expectedSlots.add('byline');
-          else if (/quote|alinti/.test(normalized)) expectedSlots.add('pullQuote');
-        }
-      }
-    }
-    if (textFrames.length > 0 && expectedSlots.size === 0) expectedSlots.add('body');
-    if (imageFrames.length > 0) expectedSlots.add('image');
-    if (expectedSlots.size === 0) expectedSlots.add('body');
-    let columnSum = 0;
-    let columnCount = 0;
-    for (const frame of textFrames) {
-      if (Number.isInteger(frame.columnCount) && frame.columnCount !== undefined && frame.columnCount > 0) {
-        columnSum += frame.columnCount;
-        columnCount += 1;
-      }
-    }
-    const recommendedColumns = columnCount > 0 ? Math.max(1, Math.min(6, Math.round(columnSum / columnCount))) : undefined;
-    const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-    archetypes.push({
-      schemaVersion: SCHEMA_VERSION,
-      archetypeId,
-      label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
-      description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
-      sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
-      contentRole: 'other' as const,
-      expectedSlots: [...expectedSlots].sort(),
-      hardConstraints: [],
-      softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
-      ...(recommendedColumns ? { recommendedColumns } : {}),
-      adjustableGeometry: true,
-      confidence: null,
-      status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
+  return report.spreads
+    .filter((spread) => spread.spreadType === 'document-spread')
+    .map((spread, pageIndex) => {
+      const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
+      const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
+      const expectedSlots = deriveExpectedSlotsForSpread(textFrames, imageFrames, activeStoriesById);
+      const columns = textFrames
+        .map((frame) => frame.columnCount)
+        .filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
+      const recommendedColumns = columns.length
+        ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length)))
+        : undefined;
+      const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      return {
+        schemaVersion: SCHEMA_VERSION,
+        archetypeId,
+        label: `${report.fileName} · ${spread.spreadId} (${textFrames.length} metin ç.)`,
+        description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
+        sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
+        contentRole: 'other' as const,
+        expectedSlots,
+        hardConstraints: [],
+        softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
+        ...(recommendedColumns ? { recommendedColumns } : {}),
+        adjustableGeometry: true,
+        confidence: null,
+        status: report.isSampleData ? 'sample-only' as const : 'inferred-candidate' as const,
+      };
     });
-    pageIndex += 1;
-  }
-  return archetypes;
 }
 
 export interface ArchetypeRecommendation {
@@ -144,6 +151,17 @@ export interface RecommendArchetypesOptions {
  * Rank existing, source-backed layout archetypes against extracted article structure.
  * Scores are deterministic relevance scores, not model confidence or measured fit.
  */
+function buildPresentNormalizedAliases(presentRoles: ReadonlySet<string>): Set<string> {
+  const normalizedAliases = new Set<string>();
+  for (const [role, aliases] of Object.entries(SLOT_ROLE_ALIASES)) {
+    if (!presentRoles.has(role)) continue;
+    for (const alias of aliases) {
+      normalizedAliases.add(normalizeSlot(alias));
+    }
+  }
+  return normalizedAliases;
+}
+
 export function recommendArchetypes(
   article: StructuredArticle | ArticleSummary,
   archetypes: readonly LayoutArchetype[],
@@ -161,24 +179,17 @@ export function recommendArchetypes(
     presentRoles.add('image');
   }
   const roleEvidence = Array.from(presentRoles).sort();
+  const presentNormalizedAliases = buildPresentNormalizedAliases(presentRoles);
 
   return archetypes
     .filter((archetype) => {
       if (archetype.status === 'rejected') return false;
-      if (options?.approvedOnly) {
-        return archetype.status === 'approved';
-      }
-      return true;
+      return options?.approvedOnly ? archetype.status === 'approved' : true;
     })
     .map((archetype) => {
-      const matches = archetype.expectedSlots.filter((slot) => {
-        const normalized = normalizeSlot(slot);
-        return Object.entries(SLOT_ROLE_ALIASES).some(
-          ([role, aliases]) =>
-            presentRoles.has(role) &&
-            aliases.some((alias) => normalizeSlot(alias) === normalized)
-        );
-      });
+      const matches = archetype.expectedSlots.filter((slot) =>
+        presentNormalizedAliases.has(normalizeSlot(slot))
+      );
       const roleMatch = archetype.contentRole === article.editorialType;
       const totalSignals = Math.max(1, archetype.expectedSlots.length + 1);
       const score = Number(((matches.length + Number(roleMatch)) / totalSignals).toFixed(3));
@@ -242,6 +253,40 @@ export function estimateHeuristicPageRange(
   };
 }
 
+function assertValidIdmlStoryBinding(
+  targetIssueFileId: string,
+  targetStoryId: string,
+  inspectedIdmlByFileId: ReadonlyMap<string, IdmlInspectionReport>
+): void {
+  const report = inspectedIdmlByFileId.get(targetIssueFileId);
+  if (!report) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_IDML: "${targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
+    );
+  }
+  const story = report.stories.find((s) => s.storyId === targetStoryId);
+  if (!story) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_OYKU: "${targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
+    );
+  }
+  if (story.storyContext === 'master-spread-only') {
+    throw new Error(
+      `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
+    );
+  }
+  if (!story.isActive) {
+    throw new Error(
+      `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
+    );
+  }
+  if (story.editSafety === 'unsupported-read-only') {
+    throw new Error(
+      `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
+    );
+  }
+}
+
 export function validateIssuePlanProposal(
   plan: VersionedIssuePlan,
   context: IssuePlanValidationContext
@@ -292,33 +337,7 @@ export function validateIssuePlanProposal(
 
     // 3. Check optional IDML Story binding
     if (item.targetIssueFileId && item.targetStoryId) {
-      const report = context.inspectedIdmlByFileId.get(item.targetIssueFileId);
-      if (!report) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_IDML: "${item.targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
-        );
-      }
-      const story = report.stories.find((s) => s.storyId === item.targetStoryId);
-      if (!story) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_OYKU: "${item.targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
-        );
-      }
-      if (story.storyContext === 'master-spread-only') {
-        throw new Error(
-          `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
-        );
-      }
-      if (!story.isActive) {
-        throw new Error(
-          `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
-        );
-      }
-      if (story.editSafety === 'unsupported-read-only') {
-        throw new Error(
-          `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
-        );
-      }
+      assertValidIdmlStoryBinding(item.targetIssueFileId, item.targetStoryId, context.inspectedIdmlByFileId);
     }
 
     if (item.reviewRequired) {
@@ -350,6 +369,14 @@ function sectionMembers(plan: VersionedIssuePlan, sectionId: string): string[] {
     .sort();
 }
 
+function haveSameMembers(before: readonly string[], after: readonly string[]): boolean {
+  return before.length === after.length && before.every((id, index) => id === after[index]);
+}
+
+function haveExactSameIds(expected: ReadonlySet<string>, actual: ReadonlySet<string>): boolean {
+  return actual.size === expected.size && [...expected].every((id) => actual.has(id));
+}
+
 function validateSectionConstraintTransition(
   existing: VersionedIssuePlan,
   updated: VersionedIssuePlan,
@@ -371,10 +398,7 @@ function validateSectionConstraintTransition(
     }
     const beforeMembers = sectionMembers(existing, previous.sectionId);
     const afterMembers = sectionMembers(updated, previous.sectionId);
-    const membershipChanged =
-      beforeMembers.length !== afterMembers.length ||
-      beforeMembers.some((id, index) => id !== afterMembers[index]);
-    if (membershipChanged) {
+    if (!haveSameMembers(beforeMembers, afterMembers)) {
       membershipChangedPersistedSectionIds.push(previous.sectionId);
       if (previous.locked || next.locked) {
         lockedViolations.push(previous.sectionId);
@@ -416,10 +440,7 @@ function validateSectionConstraintTransition(
   }
 
   const declaredIds = new Set(parsedTransition.affectedSectionIds);
-  const exactMatch =
-    declaredIds.size === allAffectedSectionIds.size &&
-    [...allAffectedSectionIds].every((id) => declaredIds.has(id));
-  if (!exactMatch) {
+  if (!haveExactSameIds(allAffectedSectionIds, declaredIds)) {
     const expectedList = [...allAffectedSectionIds].sort().join(',');
     throw new Error(`REVIEWED_TRANSITION_AFFECTED_SECTIONS_MISMATCH:expected=${expectedList}`);
   }

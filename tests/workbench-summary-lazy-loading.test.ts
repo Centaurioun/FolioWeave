@@ -219,17 +219,22 @@ test('useFolioWeaveWorkbench refreshes via getProjectSummary instead of monolith
     path.resolve('src/hooks/useFolioWeaveWorkbench.ts'),
     'utf8'
   );
+  const projectLoaderSource = readFileSync(
+    path.resolve('src/hooks/r27/useProjectLoader.ts'),
+    'utf8'
+  );
   const detailCacheSource = readFileSync(
     path.resolve('src/hooks/useWorkspaceDetailCache.ts'),
     'utf8'
   );
-  assert.match(hookSource, /apiClient\.getProjectSummary\(projectId,\s*requestController\.signal\)/);
+  assert.match(projectLoaderSource, /apiClient\.getProjectSummary\(projectId,\s*requestController\.signal\)/);
   assert.doesNotMatch(hookSource, /apiClient\.getProjectSnapshot\(/);
+  assert.doesNotMatch(projectLoaderSource, /apiClient\.getProjectSnapshot\(/);
   assert.doesNotMatch(detailCacheSource, /apiClient\.getProjectSnapshot\(/);
   assert.match(hookSource, /useWorkspaceDetailCache\(/);
   assert.match(detailCacheSource, /apiClient\.getProjectArticle\(/);
   assert.match(detailCacheSource, /apiClient\.getProjectIdmlReport\(/);
-  assert.match(hookSource, /new AbortController\(\)/);
+  assert.match(projectLoaderSource, /new AbortController\(\)/);
 });
 
 test('resolveRequiredDetailTargets requests zero full details on dashboard/DNA/export and scopes fetches by active view', () => {
