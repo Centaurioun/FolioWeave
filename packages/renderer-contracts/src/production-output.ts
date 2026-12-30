@@ -70,6 +70,171 @@ interface PlacementRecord {
   notes: string[];
 }
 
+type LayoutStory = IdmlInspectionReport['stories'][number];
+type LayoutTextFrame = IdmlInspectionReport['textFrames'][number];
+
+function assertProjectScope(input: IssueProductionOutputInput): void {
+  if (!input.projectId) {
+    throw new Error('Production output project scope mismatch');
+  }
+  if (input.projectId !== input.plan.projectId || input.projectId !== input.layoutFile.projectId) {
+    throw new Error('Production output project scope mismatch');
+  }
+}
+
+function validateLayoutSource(input: IssueProductionOutputInput): NormalizedUploadedFileRecord {
+  const sourceHash = sha256(input.layoutBytes);
+  const hashMatches = sourceHash === input.layoutFile.sha256 && sourceHash === input.layoutReport.sha256;
+  const identityMatches =
+    input.layoutReport.fileId === input.layoutFile.fileId &&
+    input.layoutBytes.byteLength === input.layoutFile.sizeBytes;
+  if (!hashMatches || !identityMatches) {
+    throw new Error('Layout source hash, size, or report identity mismatch');
+  }
+  const layoutFile = UploadedFileRecordSchema.parse(input.layoutFile);
+  if (layoutFile.kind !== 'idml' || input.layoutReport.previewMode !== 'approximate-structural-idml') {
+    throw new Error('Production output requires a parsed IDML structural preview source');
+  }
+  return layoutFile;
+}
+
+function indexValidatedArticles(articles: StructuredArticle[]): Map<string, StructuredArticle> {
+  const articlesById = new Map<string, StructuredArticle>();
+  for (const rawArticle of articles) {
+    const article = StructuredArticleSchema.parse(rawArticle);
+    if (article.sourceSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(article.sourceSha256)) {
+      throw new Error(`Article source digest is invalid: ${article.articleId}`);
+    }
+    if (articlesById.has(article.articleId)) {
+      throw new Error(`Duplicate article in production output: ${article.articleId}`);
+    }
+    articlesById.set(article.articleId, article);
+  }
+  return articlesById;
+}
+
+function assertPlanArticlesAvailable(
+  plan: VersionedIssuePlan,
+  articlesById: ReadonlyMap<string, StructuredArticle>,
+): void {
+  const planArticleIds = plan.articles.map((article) => article.articleId);
+  if (new Set(planArticleIds).size !== planArticleIds.length) {
+    throw new Error('Issue plan contains duplicate articles');
+  }
+  for (const articleId of planArticleIds) {
+    if (!articlesById.has(articleId)) {
+      throw new Error(`Issue plan article is unavailable: ${articleId}`);
+    }
+  }
+}
+
+function isVisibleDocumentFrame(frame: LayoutTextFrame): boolean {
+  return Boolean(frame.parentStoryId) && frame.spreadType === 'document-spread' && frame.isVisible;
+}
+
+function indexVisibleDocumentFramesByStoryId(textFrames: LayoutTextFrame[]): Map<string, string[]> {
+  const visibleDocFrameIdsByStoryId = new Map<string, string[]>();
+  for (const frame of textFrames) {
+    if (!isVisibleDocumentFrame(frame) || !frame.parentStoryId) continue;
+    const bucket = visibleDocFrameIdsByStoryId.get(frame.parentStoryId) ?? [];
+    bucket.push(frame.frameId);
+    visibleDocFrameIdsByStoryId.set(frame.parentStoryId, bucket);
+  }
+  return visibleDocFrameIdsByStoryId;
+}
+
+function getStoryBindingWarning(
+  item: IssuePlanArticleItem,
+  story: LayoutStory | null,
+  storyActive: boolean,
+): string | null {
+  if (!item.targetStoryId || item.bindingStatus === 'unassigned') {
+    return `${item.articleId}: hedef Story atanmamış.`;
+  }
+  if (!story) {
+    return `${item.articleId}: hedef Story ${item.targetStoryId} kaynak IDML raporunda bulunamadı.`;
+  }
+  if (!storyActive) {
+    return `${item.articleId}: hedef Story ${item.targetStoryId} görünür belge TextFrame'ine bağlı etkin bir öykü değil; yerleşim yapılmadı.`;
+  }
+  if (item.bindingStatus !== 'confirmed') {
+    return `${item.articleId}: Story ${item.targetStoryId} etkin; bağ kullanıcı tarafından doğrulanmamış.`;
+  }
+  return null;
+}
+
+function isConfirmedActivePlacement(
+  scopeMatches: boolean,
+  storyActive: boolean,
+  story: LayoutStory | null,
+  bindingStatus: IssuePlanArticleItem['bindingStatus'],
+): boolean {
+  if (!scopeMatches || !storyActive) return false;
+  return story?.editSafety !== 'unsupported-read-only' && bindingStatus === 'confirmed';
+}
+
+function isDocumentActiveStory(story: LayoutStory | null): boolean {
+  return story?.isActive === true && story.storyContext === 'document-active';
+}
+
+function resolvePlacementStatus(
+  confirmed: boolean,
+  targetStoryId: string | null | undefined,
+): PlacementRecord['placementStatus'] {
+  if (confirmed) return 'confirmed-active-story';
+  return targetStoryId ? 'needs-review' : 'unassigned';
+}
+
+function buildPlacementRecord(
+  item: IssuePlanArticleItem,
+  layoutFileId: string,
+  storiesById: ReadonlyMap<string, LayoutStory>,
+  visibleDocFrameIdsByStoryId: ReadonlyMap<string, string[]>,
+  warnings: string[],
+): PlacementRecord {
+  const notes = item.notes ? [item.notes] : [];
+  const story = item.targetStoryId ? storiesById.get(item.targetStoryId) ?? null : null;
+  const scopeMatches = item.targetIssueFileId === layoutFileId;
+  const storyActive = isDocumentActiveStory(story);
+  const targetFrameIds = story ? [...(visibleDocFrameIdsByStoryId.get(story.storyId) ?? [])] : [];
+  if (!scopeMatches) {
+    const message = `${item.articleId}: bağlı IDML kaynak dosyası yok veya farklı; çıktı eşleştirmesi inceleme bekliyor.`;
+    warnings.push(message);
+    notes.push(message);
+  }
+  const bindingWarning = getStoryBindingWarning(item, story, storyActive);
+  if (bindingWarning) {
+    warnings.push(bindingWarning);
+    notes.push(bindingWarning);
+  }
+  const confirmed = isConfirmedActivePlacement(scopeMatches, storyActive, story, item.bindingStatus);
+  return {
+    articleId: item.articleId,
+    position: item.position,
+    sectionLabel: item.sectionLabel,
+    targetIssueFileId: item.targetIssueFileId ?? null,
+    targetStoryId: item.targetStoryId ?? null,
+    targetFrameIds,
+    bindingStatus: item.bindingStatus,
+    storyActive,
+    placementStatus: resolvePlacementStatus(confirmed, item.targetStoryId),
+    notes,
+  };
+}
+
+function appendStructuralStatusWarnings(
+  layoutReport: IdmlInspectionReport,
+  plan: VersionedIssuePlan,
+  warnings: string[],
+): void {
+  if (layoutReport.status !== 'parsed') {
+    warnings.push(`IDML kaynak ayrıştırma durumu: ${layoutReport.status}.`);
+  }
+  if (plan.status !== 'approved' && plan.status !== 'structurally-validated') {
+    warnings.push(`Sayı planı durumu "${plan.status}"; üretim paketi taslak düzeyindedir.`);
+  }
+}
+
 function validateInput(input: IssueProductionOutputInput): {
   plan: VersionedIssuePlan;
   layoutFile: NormalizedUploadedFileRecord;
@@ -77,93 +242,23 @@ function validateInput(input: IssueProductionOutputInput): {
   warnings: string[];
   placements: PlacementRecord[];
 } {
-  if (!input.projectId || input.projectId !== input.plan.projectId || input.projectId !== input.layoutFile.projectId) {
-    throw new Error('Production output project scope mismatch');
-  }
+  assertProjectScope(input);
   const plan = VersionedIssuePlanSchema.parse(input.plan);
-  const sourceHash = sha256(input.layoutBytes);
-  if (sourceHash !== input.layoutFile.sha256 || sourceHash !== input.layoutReport.sha256 ||
-      input.layoutReport.fileId !== input.layoutFile.fileId || input.layoutBytes.byteLength !== input.layoutFile.sizeBytes) {
-    throw new Error('Layout source hash, size, or report identity mismatch');
-  }
-  const layoutFile = UploadedFileRecordSchema.parse(input.layoutFile);
-  if (layoutFile.kind !== 'idml' || input.layoutReport.previewMode !== 'approximate-structural-idml') {
-    throw new Error('Production output requires a parsed IDML structural preview source');
-  }
-
-  const articlesById = new Map<string, StructuredArticle>();
-  for (const rawArticle of input.articles) {
-    const article = StructuredArticleSchema.parse(rawArticle);
-    if (article.sourceSha256.length !== 64 || !/^[a-f0-9]{64}$/.test(article.sourceSha256)) {
-      throw new Error(`Article source digest is invalid: ${article.articleId}`);
-    }
-    if (articlesById.has(article.articleId)) throw new Error(`Duplicate article in production output: ${article.articleId}`);
-    articlesById.set(article.articleId, article);
-  }
-  const planArticleIds = plan.articles.map(article => article.articleId);
-  if (new Set(planArticleIds).size !== planArticleIds.length) throw new Error('Issue plan contains duplicate articles');
-  for (const articleId of planArticleIds) {
-    if (!articlesById.has(articleId)) throw new Error(`Issue plan article is unavailable: ${articleId}`);
-  }
+  const layoutFile = validateLayoutSource(input);
+  const articlesById = indexValidatedArticles(input.articles);
+  assertPlanArticlesAvailable(plan, articlesById);
 
   const storiesById = new Map(input.layoutReport.stories.map((candidate) => [candidate.storyId, candidate]));
-  const visibleDocFrameIdsByStoryId = new Map<string, string[]>();
-  for (const frame of input.layoutReport.textFrames) {
-    if (frame.parentStoryId && frame.spreadType === 'document-spread' && frame.isVisible) {
-      const bucket = visibleDocFrameIdsByStoryId.get(frame.parentStoryId);
-      if (bucket) bucket.push(frame.frameId);
-      else visibleDocFrameIdsByStoryId.set(frame.parentStoryId, [frame.frameId]);
-    }
-  }
-
+  const visibleDocFrameIdsByStoryId = indexVisibleDocumentFramesByStoryId(input.layoutReport.textFrames);
   const warnings: string[] = [];
-  const placements = plan.articles.map((item): PlacementRecord => {
-    const notes = item.notes ? [item.notes] : [];
-    const story = item.targetStoryId ? storiesById.get(item.targetStoryId) ?? null : null;
-    const scopeMatches = item.targetIssueFileId === input.layoutFile.fileId;
-    const storyActive = story?.isActive === true && story.storyContext === 'document-active';
-    const targetFrameIds = story ? [...(visibleDocFrameIdsByStoryId.get(story.storyId) ?? [])] : [];
-    if (!scopeMatches) {
-      const message = `${item.articleId}: bağlı IDML kaynak dosyası yok veya farklı; çıktı eşleştirmesi inceleme bekliyor.`;
-      warnings.push(message);
-      notes.push(message);
-    }
-    if (!item.targetStoryId || item.bindingStatus === 'unassigned') {
-      const message = `${item.articleId}: hedef Story atanmamış.`;
-      warnings.push(message);
-      notes.push(message);
-    } else if (!story) {
-      const message = `${item.articleId}: hedef Story ${item.targetStoryId} kaynak IDML raporunda bulunamadı.`;
-      warnings.push(message);
-      notes.push(message);
-    } else if (!storyActive) {
-      const message = `${item.articleId}: hedef Story ${item.targetStoryId} görünür belge TextFrame'ine bağlı etkin bir öykü değil; yerleşim yapılmadı.`;
-      warnings.push(message);
-      notes.push(message);
-    } else if (item.bindingStatus !== 'confirmed') {
-      const message = `${item.articleId}: Story ${item.targetStoryId} etkin; bağ kullanıcı tarafından doğrulanmamış.`;
-      warnings.push(message);
-      notes.push(message);
-    }
-    const confirmed = scopeMatches && storyActive && story?.editSafety !== 'unsupported-read-only' && item.bindingStatus === 'confirmed';
-    return {
-      articleId: item.articleId,
-      position: item.position,
-      sectionLabel: item.sectionLabel,
-      targetIssueFileId: item.targetIssueFileId ?? null,
-      targetStoryId: item.targetStoryId ?? null,
-      targetFrameIds,
-      bindingStatus: item.bindingStatus,
-      storyActive,
-      placementStatus: confirmed ? 'confirmed-active-story' : item.targetStoryId ? 'needs-review' : 'unassigned',
-      notes,
-    };
-  });
-  if (input.layoutReport.status !== 'parsed') warnings.push(`IDML kaynak ayrıştırma durumu: ${input.layoutReport.status}.`);
-  if (plan.status !== 'approved' && plan.status !== 'structurally-validated') {
-    warnings.push(`Sayı planı durumu "${plan.status}"; üretim paketi taslak düzeyindedir.`);
+  const placements = plan.articles.map((item) =>
+    buildPlacementRecord(item, input.layoutFile.fileId, storiesById, visibleDocFrameIdsByStoryId, warnings),
+  );
+
+  appendStructuralStatusWarnings(input.layoutReport, plan, warnings);
+  if (plan.nativeLayoutVerified !== false) {
+    throw new Error('Native verification claims are not accepted by the structural production output');
   }
-  if (plan.nativeLayoutVerified !== false) throw new Error('Native verification claims are not accepted by the structural production output');
   warnings.push('Çıktı yapısal üretim paketidir; Adobe InDesign içinde yerleştirme veya sayfa render işlemi yapılmadı.');
   return { plan, layoutFile, articlesById, warnings, placements };
 }
