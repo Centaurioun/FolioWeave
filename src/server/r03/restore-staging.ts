@@ -50,6 +50,10 @@ import {
 } from './backup-inventory.ts';
 import { acquireLocalDataLease } from './local-data-lease.ts';
 
+function isPostPublishError(error: unknown): boolean {
+  return error instanceof RestorePostPublishSyncError || error instanceof RestorePostPublishVerificationError;
+}
+
 interface RestoreEndpointLabels {
   backupLabel: string;
   destinationLabel: string;
@@ -114,7 +118,7 @@ async function publishStagedRestore(
   }
   try {
     await options.fault?.('after-publish-parent-sync-before-verify');
-    await verifyPublishedRestoreRootAndAnchors(target, expectedRootIdentity, anchors, maxBytes);
+    await verifyPublishedRestoreRootAndAnchors({ target, expectedRootIdentity, anchors, maxBytes });
   } catch (error) {
     if (error instanceof RestorePostPublishVerificationError) throw error;
     throw new RestorePostPublishVerificationError(target, error instanceof Error ? error.message : String(error), error);
@@ -215,7 +219,13 @@ async function restoreLocalBackupUnlocked(
     await syncDirectory(join(staged, SOURCES));
     await syncDirectory(staged);
     await options.fault?.('before-pre-publish-seal');
-    await sealStagedLocalRestore(staged, manifest.files, expectedIdentities, manifest.totalBytes, maxBytes);
+    await sealStagedLocalRestore({
+      rootDir: staged,
+      expectedFiles: manifest.files,
+      expectedIdentities,
+      expectedTotalBytes: manifest.totalBytes,
+      maxBytes,
+    });
     const workspaceEntry = manifest.files.find((file) => file.path === WORKSPACE)!;
     const workspaceIdentity = expectedIdentities.get(WORKSPACE)!;
     const anchors: SealedRestoreAnchor[] = [{
@@ -234,7 +244,7 @@ async function restoreLocalBackupUnlocked(
       },
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError) && !(error instanceof RestorePostPublishVerificationError)) {
+    if (stagedCreated && !isPostPublishError(error)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
@@ -305,27 +315,35 @@ export async function restoreApplicationBackup(
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await deltaRehashApplicationPaths(staged, payloadVerification.modifiedPaths, payloadVerification.addedPaths, state, {
+    await deltaRehashApplicationPaths({
+      rootDir: staged,
+      modifiedPaths: payloadVerification.modifiedPaths,
+      addedPaths: payloadVerification.addedPaths,
+      state,
       maxFiles,
       maxBytes,
       limitLabel: 'Application restore',
       validatePath: validateApplicationFilePath,
       onFileHashed: options.onFileHashed,
     });
-    const restoreStateIdentity = await writePrivateFileWithIdentity(
-      join(staged, APPLICATION_RESTORE_STATE),
-      Buffer.from(JSON.stringify({
+    const restoreStateIdentity = await writePrivateFileWithIdentity({
+      filePath: join(staged, APPLICATION_RESTORE_STATE),
+      bytes: Buffer.from(JSON.stringify({
         schemaVersion: 1,
         format: 'folioweave-restore-state-v1',
         approvalStoreId: randomUUID(),
         authorizationResetRequired: true,
       })),
-      APPLICATION_RESTORE_STATE,
-    );
+      label: APPLICATION_RESTORE_STATE,
+    });
     await syncTreeDirectories(staged);
     await options.fault?.('before-pre-publish-seal');
     const sealedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    await sealStagedApplicationRestore(staged, sealedFiles, state.identityMap, state.totalBytes, {
+    await sealStagedApplicationRestore({
+      rootDir: staged,
+      expectedFiles: sealedFiles,
+      expectedIdentities: state.identityMap,
+      expectedTotalBytes: state.totalBytes,
       restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
       maxFiles,
       maxBytes,
@@ -348,7 +366,7 @@ export async function restoreApplicationBackup(
       projectStoreVerification: payloadVerification.projectStoreVerification,
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError) && !(error instanceof RestorePostPublishVerificationError)) {
+    if (stagedCreated && !isPostPublishError(error)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
