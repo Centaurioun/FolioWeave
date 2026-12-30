@@ -4,6 +4,8 @@ import {
   IssuePlanArticleItem,
   LayoutArchetype,
   PageRangeEstimate,
+  ReviewedSectionTransition,
+  ReviewedSectionTransitionSchema,
   SCHEMA_VERSION,
   StructuredArticle,
   VersionedIssuePlan,
@@ -14,129 +16,153 @@ import {
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
 
+function classifyParagraphStyleSlot(styleName: string): string | null {
+  const name = normalizeStyleName(styleName);
+  const normalized = normalizeSlot(styleName);
+  if (
+    /(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/.test(name) ||
+    /(?:resimalti|altyazi|fotografalti|caption|cutline)/.test(normalized)
+  ) {
+    return 'caption';
+  }
+  if (/(?:dipnot|footnote)/.test(normalized)) return 'footnote';
+  if (/(?:alinti|quote|pullquote)/.test(normalized)) return 'pullQuote';
+  if (/(?:yazar|imza|byline|author)/.test(normalized)) return 'byline';
+  if (/(?:arabaslik|sectionheading|subheading|heading)/.test(normalized) || /\b(?:ara|h[2-6])\b/.test(name)) {
+    return 'heading';
+  }
+  if (/(?:altbaslik|subtitle|subhead|deck|dek)/.test(normalized) || /\bspot\b/.test(name)) {
+    return 'subtitle';
+  }
+  if (/(?:baslik|headline|title)/.test(normalized) || /\bhead\b/.test(name)) {
+    return 'headline';
+  }
+  return null;
+}
+
+function groupBy<T>(
+  items: readonly T[],
+  predicate: (item: T) => boolean,
+  keyOf: (item: T) => string
+): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
+  for (const item of items) {
+    if (!predicate(item)) continue;
+    const key = keyOf(item);
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+  return grouped;
+}
+
+function deriveExpectedSlotsForSpread(
+  textFrames: readonly IdmlInspectionReport['textFrames'][number][],
+  imageFrames: readonly IdmlInspectionReport['imageFrames'][number][],
+  activeStoriesById: ReadonlyMap<string, IdmlInspectionReport['stories']>
+): { expectedSlots: string[]; spreadStyleNames: string[] } {
+  const storyIds = new Set<string>();
+  let hasBodyOrUnmatchedText = false;
+  for (const frame of textFrames) {
+    if (!frame.parentStoryId) {
+      hasBodyOrUnmatchedText = true;
+      continue;
+    }
+    storyIds.add(frame.parentStoryId);
+    const stories = activeStoriesById.get(frame.parentStoryId);
+    if (!stories || stories.length === 0) {
+      hasBodyOrUnmatchedText = true;
+    }
+  }
+  const expectedSlots = new Set<string>();
+  const spreadStyleNames: string[] = [];
+  for (const storyId of storyIds) {
+    const stories = activeStoriesById.get(storyId);
+    if (!stories) continue;
+    for (const story of stories) {
+      if (story.appliedParagraphStyles.length === 0) {
+        hasBodyOrUnmatchedText = true;
+      }
+      for (const styleName of story.appliedParagraphStyles) {
+        spreadStyleNames.push(styleName);
+        const slot = classifyParagraphStyleSlot(styleName);
+        if (slot) {
+          expectedSlots.add(slot);
+        } else {
+          hasBodyOrUnmatchedText = true;
+        }
+      }
+    }
+  }
+  if (hasBodyOrUnmatchedText) expectedSlots.add('body');
+  if (imageFrames.length > 0) expectedSlots.add('image');
+  if (expectedSlots.size === 0) expectedSlots.add('body');
+  return { expectedSlots: [...expectedSlots].sort(), spreadStyleNames };
+}
+
+function inferSpreadContentRole(
+  spread: IdmlInspectionReport['spreads'][number],
+  textFrameCount: number,
+  imageFrameCount: number,
+  expectedSlots: readonly string[],
+  spreadStyleNames: readonly string[]
+): LayoutArchetype['contentRole'] {
+  const hasInterviewStyle = spreadStyleNames.some((styleName) =>
+    /soru|cevap|soylesi|roportaj|interview|q&a/.test(normalizeSlot(styleName))
+  );
+  if (hasInterviewStyle) return 'interview';
+  const hasPoetryStyle = spreadStyleNames.some((styleName) =>
+    /siir|poetry|dize|verse/.test(normalizeSlot(styleName))
+  );
+  if (hasPoetryStyle) return 'poetry';
+  const hasReviewStyle = spreadStyleNames.some((styleName) =>
+    /elestiri|inceleme|review|kritik/.test(normalizeSlot(styleName))
+  );
+  if (hasReviewStyle) return 'review';
+  if (imageFrameCount > 0 && (textFrameCount === 0 || (imageFrameCount >= 2 && imageFrameCount > textFrameCount))) {
+    return 'photo-essay';
+  }
+  const hasBody = expectedSlots.includes('body');
+  const spreadPages = spread.pages.length || spread.pageCount;
+  if (hasBody && spreadPages === 1) return 'column';
+  if (hasBody && spreadPages >= 2) return 'essay';
+  return 'other';
+}
+
 /** Build source-linked spread candidates without claiming a native or visual measurement. */
 export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
   if (report.status !== 'parsed' && report.status !== 'partially-parsed') return [];
 
-  const visibleTextFramesBySpread = new Map<string, IdmlInspectionReport['textFrames']>();
-  for (const frame of report.textFrames) {
-    if (!frame.isVisible) continue;
-    let frames = visibleTextFramesBySpread.get(frame.spreadId);
-    if (!frames) {
-      frames = [];
-      visibleTextFramesBySpread.set(frame.spreadId, frames);
-    }
-    frames.push(frame);
-  }
-
-  const visibleImageFramesBySpread = new Map<string, IdmlInspectionReport['imageFrames']>();
-  for (const frame of report.imageFrames) {
-    if (!frame.isVisible) continue;
-    let frames = visibleImageFramesBySpread.get(frame.spreadId);
-    if (!frames) {
-      frames = [];
-      visibleImageFramesBySpread.set(frame.spreadId, frames);
-    }
-    frames.push(frame);
-  }
-
-  const activeStoriesById = new Map<string, IdmlInspectionReport['stories']>();
-  for (const story of report.stories) {
-    if (!story.isActive) continue;
-    let list = activeStoriesById.get(story.storyId);
-    if (!list) {
-      list = [];
-      activeStoriesById.set(story.storyId, list);
-    }
-    list.push(story);
-  }
+  const visibleTextFramesBySpread = groupBy(report.textFrames, (frame) => frame.isVisible, (frame) => frame.spreadId);
+  const visibleImageFramesBySpread = groupBy(report.imageFrames, (frame) => frame.isVisible, (frame) => frame.spreadId);
+  const activeStoriesById = groupBy(report.stories, (story) => story.isActive, (story) => story.storyId);
 
   return report.spreads
     .filter((spread) => spread.spreadType === 'document-spread')
     .map((spread, pageIndex) => {
       const textFrames = visibleTextFramesBySpread.get(spread.spreadId) ?? [];
       const imageFrames = visibleImageFramesBySpread.get(spread.spreadId) ?? [];
-      const storyIds = new Set<string>();
-      for (const frame of textFrames) {
-        if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
-      }
-      const expectedSlots = new Set<string>();
-      const spreadStyleNames: string[] = [];
-      let hasBodyOrUnmatchedText = false;
-      for (const frame of textFrames) {
-        if (!frame.parentStoryId) {
-          hasBodyOrUnmatchedText = true;
-          continue;
-        }
-        const stories = activeStoriesById.get(frame.parentStoryId);
-        if (!stories || stories.length === 0) {
-          hasBodyOrUnmatchedText = true;
-        }
-      }
-      for (const storyId of storyIds) {
-        const stories = activeStoriesById.get(storyId);
-        if (!stories) continue;
-        for (const story of stories) {
-          if (story.appliedParagraphStyles.length === 0) {
-            hasBodyOrUnmatchedText = true;
-          }
-          for (const styleName of story.appliedParagraphStyles) {
-            spreadStyleNames.push(styleName);
-            const name = normalizeStyleName(styleName);
-            const normalized = normalizeSlot(styleName);
-            if (/(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/.test(name) || /(?:resimalti|altyazi|fotografalti|caption|cutline)/.test(normalized)) {
-              expectedSlots.add('caption');
-            } else if (/(?:dipnot|footnote)/.test(normalized)) {
-              expectedSlots.add('footnote');
-            } else if (/(?:alinti|quote|pullquote)/.test(normalized)) {
-              expectedSlots.add('pullQuote');
-            } else if (/(?:yazar|imza|byline|author)/.test(normalized)) {
-              expectedSlots.add('byline');
-            } else if (
-              /(?:arabaslik|sectionheading|subheading|heading)/.test(normalized) ||
-              /\b(?:ara|h[2-6])\b/.test(name)
-            ) {
-              expectedSlots.add('heading');
-            } else if (/(?:altbaslik|subtitle|subhead|deck|dek)/.test(normalized) || /\bspot\b/.test(name)) {
-              expectedSlots.add('subtitle');
-            } else if (/(?:baslik|headline|title)/.test(normalized) || /\bhead\b/.test(name)) {
-              expectedSlots.add('headline');
-            } else {
-              hasBodyOrUnmatchedText = true;
-            }
-          }
-        }
-      }
-      if (hasBodyOrUnmatchedText) expectedSlots.add('body');
-      if (imageFrames.length > 0) expectedSlots.add('image');
-      if (expectedSlots.size === 0) expectedSlots.add('body');
-
-      const hasInterviewStyle = spreadStyleNames.some((styleName) =>
-        /soru|cevap|soylesi|roportaj|interview|q&a/.test(normalizeSlot(styleName))
+      const { expectedSlots, spreadStyleNames } = deriveExpectedSlotsForSpread(
+        textFrames,
+        imageFrames,
+        activeStoriesById
       );
-      const hasPoetryStyle = spreadStyleNames.some((styleName) =>
-        /siir|poetry|dize|verse/.test(normalizeSlot(styleName))
+      const contentRole = inferSpreadContentRole(
+        spread,
+        textFrames.length,
+        imageFrames.length,
+        expectedSlots,
+        spreadStyleNames
       );
-      const hasReviewStyle = spreadStyleNames.some((styleName) =>
-        /elestiri|inceleme|review|kritik/.test(normalizeSlot(styleName))
-      );
-      const spreadPages = spread.pages.length || spread.pageCount;
-      const contentRole: LayoutArchetype['contentRole'] = hasInterviewStyle
-        ? 'interview'
-        : hasPoetryStyle
-          ? 'poetry'
-          : hasReviewStyle
-            ? 'review'
-            : imageFrames.length > 0 && (textFrames.length === 0 || (imageFrames.length >= 2 && imageFrames.length > textFrames.length))
-              ? 'photo-essay'
-              : expectedSlots.has('body') && spreadPages === 1
-                ? 'column'
-                : expectedSlots.has('body') && spreadPages >= 2
-                  ? 'essay'
-                  : 'other';
-
-      const columns = textFrames.map((frame) => frame.columnCount).filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
-      const recommendedColumns = columns.length ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length))) : undefined;
+      const columns = textFrames
+        .map((frame) => frame.columnCount)
+        .filter((count): count is number => Number.isInteger(count) && count !== undefined && count > 0);
+      const recommendedColumns = columns.length
+        ? Math.max(1, Math.min(6, Math.round(columns.reduce((sum, count) => sum + count, 0) / columns.length)))
+        : undefined;
       const archetypeId = `idml-${report.sha256.slice(0, 10)}-${spread.spreadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
       return {
         schemaVersion: SCHEMA_VERSION,
@@ -145,7 +171,7 @@ export function deriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutAr
         description: `${textFrames.length} görünür metin ve ${imageFrames.length} görünür görsel çerçevesi; IDML yapısından türetilmiş aday.`,
         sourceEvidence: [{ issueId: report.fileId, pageIndex, sourceFileHash: report.sha256, spreadId: spread.spreadId, note: report.fileName }],
         contentRole,
-        expectedSlots: [...expectedSlots].sort(),
+        expectedSlots,
         hardConstraints: [],
         softConstraints: ['IDML frame/story yapısından türetilmiş; gerçek tipografik uyum ve sayfa taşması ölçülmemiştir.'],
         ...(recommendedColumns ? { recommendedColumns } : {}),
@@ -186,14 +212,30 @@ function normalizeSlot(value: string): string {
   return collapseStyleName(value);
 }
 
+export interface RecommendArchetypesOptions {
+  approvedOnly?: boolean;
+}
+
 /**
  * Rank existing, source-backed layout archetypes against extracted article structure.
  * Scores are deterministic relevance scores, not model confidence or measured fit.
  */
+function buildPresentNormalizedAliases(presentRoles: ReadonlySet<string>): Set<string> {
+  const normalizedAliases = new Set<string>();
+  for (const [role, aliases] of Object.entries(SLOT_ROLE_ALIASES)) {
+    if (!presentRoles.has(role)) continue;
+    for (const alias of aliases) {
+      normalizedAliases.add(normalizeSlot(alias));
+    }
+  }
+  return normalizedAliases;
+}
+
 export function recommendArchetypes(
   article: StructuredArticle,
   archetypes: readonly LayoutArchetype[],
-  limit = 3
+  limit = 3,
+  options?: RecommendArchetypesOptions
 ): ArchetypeRecommendation[] {
   if (!Number.isInteger(limit) || limit < 1) return [];
 
@@ -202,18 +244,17 @@ export function recommendArchetypes(
     presentRoles.add('image');
   }
   const roleEvidence = Array.from(presentRoles).sort();
+  const presentNormalizedAliases = buildPresentNormalizedAliases(presentRoles);
 
   return archetypes
-    .filter((archetype) => archetype.status !== 'rejected')
+    .filter((archetype) => {
+      if (archetype.status === 'rejected') return false;
+      return options?.approvedOnly ? archetype.status === 'approved' : true;
+    })
     .map((archetype) => {
-      const matches = archetype.expectedSlots.filter((slot) => {
-        const normalized = normalizeSlot(slot);
-        return Object.entries(SLOT_ROLE_ALIASES).some(
-          ([role, aliases]) =>
-            presentRoles.has(role) &&
-            aliases.some((alias) => normalizeSlot(alias) === normalized)
-        );
-      });
+      const matches = archetype.expectedSlots.filter((slot) =>
+        presentNormalizedAliases.has(normalizeSlot(slot))
+      );
       const roleMatch = archetype.contentRole === article.editorialType;
       const totalSignals = Math.max(1, archetype.expectedSlots.length + 1);
       const score = Number(((matches.length + Number(roleMatch)) / totalSignals).toFixed(3));
@@ -277,6 +318,40 @@ export function estimateHeuristicPageRange(
   };
 }
 
+function assertValidIdmlStoryBinding(
+  targetIssueFileId: string,
+  targetStoryId: string,
+  inspectedIdmlByFileId: ReadonlyMap<string, IdmlInspectionReport>
+): void {
+  const report = inspectedIdmlByFileId.get(targetIssueFileId);
+  if (!report) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_IDML: "${targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
+    );
+  }
+  const story = report.stories.find((s) => s.storyId === targetStoryId);
+  if (!story) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_OYKU: "${targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
+    );
+  }
+  if (story.storyContext === 'master-spread-only') {
+    throw new Error(
+      `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
+    );
+  }
+  if (!story.isActive) {
+    throw new Error(
+      `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
+    );
+  }
+  if (story.editSafety === 'unsupported-read-only') {
+    throw new Error(
+      `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
+    );
+  }
+}
+
 export function validateIssuePlanProposal(
   plan: VersionedIssuePlan,
   context: IssuePlanValidationContext
@@ -327,33 +402,7 @@ export function validateIssuePlanProposal(
 
     // 3. Check optional IDML Story binding
     if (item.targetIssueFileId && item.targetStoryId) {
-      const report = context.inspectedIdmlByFileId.get(item.targetIssueFileId);
-      if (!report) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_IDML: "${item.targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
-        );
-      }
-      const story = report.stories.find((s) => s.storyId === item.targetStoryId);
-      if (!story) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_OYKU: "${item.targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
-        );
-      }
-      if (story.storyContext === 'master-spread-only') {
-        throw new Error(
-          `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
-        );
-      }
-      if (!story.isActive) {
-        throw new Error(
-          `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
-        );
-      }
-      if (story.editSafety === 'unsupported-read-only') {
-        throw new Error(
-          `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
-        );
-      }
+      assertValidIdmlStoryBinding(item.targetIssueFileId, item.targetStoryId, context.inspectedIdmlByFileId);
     }
 
     if (item.reviewRequired) {
@@ -385,25 +434,86 @@ function sectionMembers(plan: VersionedIssuePlan, sectionId: string): string[] {
     .sort();
 }
 
+function haveSameMembers(before: readonly string[], after: readonly string[]): boolean {
+  return before.length === after.length && before.every((id, index) => id === after[index]);
+}
+
+function haveExactSameIds(expected: ReadonlySet<string>, actual: ReadonlySet<string>): boolean {
+  return actual.size === expected.size && [...expected].every((id) => actual.has(id));
+}
+
 function validateSectionConstraintTransition(
   existing: VersionedIssuePlan,
-  updated: VersionedIssuePlan
-): void {
+  updated: VersionedIssuePlan,
+  reviewedTransition?: ReviewedSectionTransition
+): ReviewedSectionTransition | undefined {
   const nextById = new Map((updated.sectionConstraints ?? []).map((section) => [section.sectionId, section]));
+  const removedPersistedSectionIds: string[] = [];
+  const membershipChangedPersistedSectionIds: string[] = [];
+  const lockedViolations: string[] = [];
+
   for (const previous of existing.sectionConstraints ?? []) {
     const next = nextById.get(previous.sectionId);
     if (!next) {
-      throw new Error(`SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW:${previous.sectionId}`);
+      removedPersistedSectionIds.push(previous.sectionId);
+      if (previous.locked) {
+        lockedViolations.push(previous.sectionId);
+      }
+      continue;
     }
     const beforeMembers = sectionMembers(existing, previous.sectionId);
     const afterMembers = sectionMembers(updated, previous.sectionId);
-    if (beforeMembers.length !== afterMembers.length || beforeMembers.some((id, index) => id !== afterMembers[index])) {
-      throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${previous.sectionId}`);
+    if (!haveSameMembers(beforeMembers, afterMembers)) {
+      membershipChangedPersistedSectionIds.push(previous.sectionId);
+      if (previous.locked || next.locked) {
+        lockedViolations.push(previous.sectionId);
+      }
     }
     if (previous.locked && next.locked && !sameConstraintExceptLabel(previous, next)) {
       throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${previous.sectionId}`);
     }
   }
+
+  const allAffectedSectionIds = new Set([
+    ...removedPersistedSectionIds,
+    ...membershipChangedPersistedSectionIds,
+  ]);
+
+  if (allAffectedSectionIds.size === 0) {
+    if (reviewedTransition !== undefined) {
+      throw new Error('REVIEWED_TRANSITION_NO_PERSISTED_CHANGE');
+    }
+    return undefined;
+  }
+
+  if (!reviewedTransition) {
+    if (removedPersistedSectionIds.length > 0) {
+      throw new Error(`SECTION_IDENTITY_REMOVAL_REQUIRES_REVIEW:${removedPersistedSectionIds[0]}`);
+    }
+    throw new Error(`SECTION_MEMBERSHIP_TRANSITION_REQUIRES_REVIEW:${membershipChangedPersistedSectionIds[0]}`);
+  }
+
+  if (lockedViolations.length > 0) {
+    throw new Error(`LOCKED_SECTION_MUST_BE_UNLOCKED_BEFORE_EDIT:${lockedViolations[0]}`);
+  }
+
+  const parsedTransition = ReviewedSectionTransitionSchema.parse(reviewedTransition);
+  const expectedType: ReviewedSectionTransition['transitionType'] =
+    removedPersistedSectionIds.length > 0 ? 'remove-section' : 'reassign-membership';
+  if (parsedTransition.transitionType !== expectedType) {
+    throw new Error(`REVIEWED_TRANSITION_TYPE_MISMATCH:expected=${expectedType}`);
+  }
+
+  const declaredIds = new Set(parsedTransition.affectedSectionIds);
+  if (!haveExactSameIds(allAffectedSectionIds, declaredIds)) {
+    const expectedList = [...allAffectedSectionIds].sort().join(',');
+    throw new Error(`REVIEWED_TRANSITION_AFFECTED_SECTIONS_MISMATCH:expected=${expectedList}`);
+  }
+
+  return {
+    ...parsedTransition,
+    affectedSectionIds: [...declaredIds].sort(),
+  };
 }
 
 function sameConstraintExceptLabel(a: IssueSectionConstraint, b: IssueSectionConstraint): boolean {
@@ -432,9 +542,10 @@ export function applyIssuePlanUpdate(
     articles?: IssuePlanArticleItem[];
     sectionConstraints?: IssueSectionConstraint[];
     compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
+    reviewedTransition?: ReviewedSectionTransition;
   },
   context: IssuePlanValidationContext
-): { plan: VersionedIssuePlan; warnings: string[] } {
+): { plan: VersionedIssuePlan; warnings: string[]; reviewedTransition?: ReviewedSectionTransition } {
   if (existing.version !== expectedVersion) {
     throw new Error(
       `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${existing.version}). Üzerine yazma engellendi.`
@@ -469,7 +580,7 @@ export function applyIssuePlanUpdate(
     nativeLayoutVerified: false,
   };
 
-  validateSectionConstraintTransition(existing, candidate);
+  const validatedTransition = validateSectionConstraintTransition(existing, candidate, patch.reviewedTransition);
   const sectionChanged = hasMaterialSectionChange(existing, candidate);
   if (sectionChanged && patch.status === 'approved') {
     throw new Error('APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE');
@@ -480,7 +591,11 @@ export function applyIssuePlanUpdate(
     : candidate;
 
   const { warnings } = validateIssuePlanProposal(updated, context);
-  return { plan: updated, warnings };
+  return {
+    plan: updated,
+    warnings,
+    ...(validatedTransition ? { reviewedTransition: validatedTransition } : {}),
+  };
 }
 
 export {

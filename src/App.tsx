@@ -1,3 +1,12 @@
+import { RetouchedRevision } from './components/RetouchedRevision.tsx';
+import { ProductionHandoff } from './components/ProductionHandoff.tsx';
+import { PublicationTemplates } from './components/PublicationTemplates.tsx';
+import { ContinuationRequest } from './components/ContinuationRequest.tsx';
+import { IssueNextAction } from './components/IssueNextAction.tsx';
+import { IssueImagePicker } from './components/IssueImagePicker.tsx';
+import { IssueImageReview } from './components/IssueImageReview.tsx';
+import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
+import { EditorProposals } from './components/EditorProposals.tsx';
 import React, { Suspense, lazy } from 'react';
 import {
   AlertTriangle,
@@ -12,8 +21,11 @@ import {
   Layers,
   LayoutGrid,
   Settings,
-  Upload,
 } from 'lucide-react';
+import { FileUploadButton } from './components/FileUploadButton.tsx';
+import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import type { HealthResponse } from './lib/api.ts';
+import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
   NAV_SECTIONS,
   SYNTHETIC_FIXTURES,
@@ -44,10 +56,16 @@ const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }
   ayarlar: Settings,
 };
 
-export default function App() {
+export interface AppProps {
+  initialHealth?: HealthResponse | null;
+}
+
+export default function App({ initialHealth }: AppProps) {
   const {
     activeNav,
     setHasUnsavedIssuePlanChanges,
+    hasUnsavedIssuePlanChanges,
+    refreshAfterProposal,
     health,
     projects,
     selectedProjectId,
@@ -75,13 +93,16 @@ export default function App() {
     newIssn,
     setNewIssn,
     activeIssuePlan,
+    selectIssuePlan,
     requestNavigation,
     selectProject,
     openNewProjectPanel,
     handleUploadFile,
+    handleImportFolder,
     handleLoadFixture,
     handleCreateProject,
     handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
     openDesignerSelection,
@@ -89,7 +110,24 @@ export default function App() {
     runRenderJob,
     generateProductionOutput,
     loadJobHistory,
+    selectedDesignEraId,
+    viewedDesignProfile,
+    viewedDesignDna,
+    isViewedDesignEraSynced,
+    isLoadingDesignEra,
+    designEraError,
+    designDnaActionError,
+    selectDesignEra,
+    retryDesignEraLoad,
+    clearDesignDnaActionError,
+    handleExtractDesignDna,
+    handleReviewDesignDnaRule,
+    handleReviewDesignDnaArchetype,
+    handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
+
+  const effectiveHealth = health ?? initialHealth ?? null;
+  const healthVm = normalizeHealthDiagnostics(effectiveHealth);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
@@ -206,20 +244,77 @@ export default function App() {
 
           {/* Honest Environment Capabilities Footer inside Sidebar */}
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-3 border-t border-[#E7E2D8] text-[11px] text-[#57534E] font-mono tabular-nums lg:block lg:space-y-1.5 lg:pt-4">
-            <div>Faz: A (IDML + DOCX + Plan)</div>
+            <div className="break-words [overflow-wrap:anywhere]">Faz: {healthVm.phaseLabel}</div>
             <div>
               AI Durumu:{' '}
-              <span className={health?.aiProvider.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
-                {health?.aiProvider.available ? 'Hazır (Opt-in)' : 'Anahtar Yok'}
+              <span className={healthVm.aiStatus.available ? 'text-[#137A3B]' : 'text-[#625C56]'}>
+                {healthVm.aiStatus.label}
               </span>
             </div>
-            <div>InDesign UXP: Bağlı Değil (Faz D)</div>
-            <div>Depolama: {health?.storageMode ?? 'Yerel çalışma alanı'}</div>
+            <div>InDesign UXP: {healthVm.indesignRenderer.label}</div>
+            <div className="break-words [overflow-wrap:anywhere]">Depolama: {healthVm.storageModeLabel}</div>
           </div>
         </aside>
 
         {/* Main Content Viewport */}
         <main id="main-content" tabIndex={-1} className="flex-1 min-w-0 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {snapshot && <ProductionHandoff plans={snapshot.issuePlans} records={snapshot.issueCompositions}
+            blocked={isBusy || hasUnsavedIssuePlanChanges} open={planId=>{
+              if (!requestNavigation('disa-aktarim')) return false;
+              selectIssuePlan(planId);
+              return true;
+            }} />}
+          {snapshot && activeIssuePlan?.derivedFrom?.purpose==='manuscript-revision' &&
+            <RetouchedRevision key={activeIssuePlan.planId+':'+activeIssuePlan.version} plan={activeIssuePlan}
+              files={snapshot.files} disabled={isBusy||hasUnsavedIssuePlanChanges} />}
+          {snapshot && snapshot.issuePlans.length > 1 && activeIssuePlan && (
+            <section className="flex flex-wrap items-center gap-3 rounded border bg-white px-4 py-3 text-sm">
+              <label className="flex flex-wrap items-center gap-2 font-semibold">Çalışılan sayı
+                <select className="max-w-full rounded border px-2 py-1 font-normal"
+                  value={activeIssuePlan.planId} disabled={isBusy || hasUnsavedIssuePlanChanges}
+                  onChange={event => selectIssuePlan(event.target.value)}>
+                  {snapshot.issuePlans.map(plan => <option key={plan.planId} value={plan.planId}>
+                    {plan.issueNumber} · {plan.issueTitle} · Sürüm {plan.version}
+                  </option>)}
+                </select>
+              </label>
+              <span>{activeIssuePlan.articles.length} yazı · {activeIssuePlan.targetPageBudget} sayfa hedefi</span>
+              {activeIssuePlan.publicationTemplate && <div className="w-full">
+                <p>Seçilen şablon · <bdi>{snapshot.files.find(f => f.fileId === activeIssuePlan.publicationTemplate?.layoutFileId &&
+                  f.sha256 === activeIssuePlan.publicationTemplate?.layoutSha256)?.sanitizedName ?? 'Kaynak bulunamadı'}</bdi>
+                  {' · '}{activeIssuePlan.publicationTemplate.referenceHashes.length} referans sayı</p>
+                {snapshot.designDna?.stateVersion !== activeIssuePlan.publicationTemplate.designVersion &&
+                  <p>Yayın profili değişmiş veya erişilemiyor. Bu taslak ilk seçimdeki şablonu koruyor.</p>}
+              </div>}
+              {activeIssuePlan.derivedFrom && <details className="w-full">
+                <summary className="cursor-pointer">Taslağın kaynağı ve değişen yazılar</summary>
+                {snapshot.issuePlans.filter(parent => parent.planId === activeIssuePlan.derivedFrom?.planId &&
+                  parent.projectId === activeIssuePlan.projectId && parent.planId !== activeIssuePlan.planId).map(parent =>
+                  <div key={parent.planId} className="space-y-1 py-2">
+                    <p><bdi>{parent.issueTitle}</bdi> · Kaynak sürüm {activeIssuePlan.derivedFrom?.version}</p>
+                    {parent.version !== activeIssuePlan.derivedFrom?.version && <p>Kaynak plan daha sonra değişti. Güncel sürüm {parent.version}.</p>}
+                    <button type="button" disabled={isBusy || hasUnsavedIssuePlanChanges} className="underline"
+                      onClick={() => selectIssuePlan(parent.planId)}>Kaynak planın güncel sürümüne dön</button>
+                  </div>)}
+                {activeIssuePlan.derivedFrom.purpose === 'profile-template' && <p>Yayın şablonundan oluşturulan taslak</p>}
+                {activeIssuePlan.derivedFrom.purpose === 'continuation' && <p>Devam sayfası taslağı</p>}
+                {activeIssuePlan.derivedFrom.changes.map(change => <p key={change.position}>
+                  {change.position}. yazı · <bdi>{snapshot.files.find(f => f.sha256 === change.originalSha256)?.sanitizedName ?? 'Kaynak bulunamadı'}</bdi>
+                  {' → '}<bdi>{snapshot.files.find(f => f.sha256 === change.replacementSha256)?.sanitizedName ?? 'Yeni dosya bulunamadı'}</bdi>
+                </p>)}
+              </details>}
+              {hasUnsavedIssuePlanChanges && <p>Sayı değiştirmeden önce planı kaydedin veya değişiklikleri geri alın.</p>}
+            </section>
+          )}
+          {effectiveHealth?.agentProposalsEnabled && (
+            <EditorProposals snapshot={snapshot} disabled={isBusy || hasUnsavedIssuePlanChanges} onChanged={refreshAfterProposal} />
+          )}
+          {/* Conditional Global Recovery Diagnostics Banner */}
+          <GlobalRecoveryBanner
+            health={effectiveHealth}
+            onOpenSettings={() => requestNavigation('ayarlar')}
+          />
+
           {/* Prominent Sample Data Separation Banner (Rule 8) */}
           {snapshot?.project.isSampleData && (
             <div className="p-3.5 bg-[#FFFBEB] border border-[#F59E0B] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#92400E]">
@@ -239,6 +334,7 @@ export default function App() {
           {/* Global Status / Error Notification Banner */}
           {statusBanner && (
             <div
+              id="global-status-banner"
               role={statusBanner.type === 'error' ? 'alert' : 'status'}
               aria-live={statusBanner.type === 'error' ? 'assertive' : 'polite'}
               className={`p-3.5 rounded-md border text-xs flex items-center justify-between gap-3 ${
@@ -360,25 +456,17 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
-                  <label className="cursor-pointer inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>Gerçek Dosya Yükle (.idml, .docx, .pdf)</span>
-                    <input
-                      type="file"
-                      accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
-                      className="hidden"
-                      disabled={isBusy}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) {
-                          void handleUploadFile(f);
-                          e.target.value = '';
-                        }
-                      }}
-                    />
-                  </label>
+                  <FileUploadButton
+                    label="Gerçek Dosya Yükle (.idml, .docx, .pdf)"
+                    accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
+                    disabled={isBusy}
+                    statusId={statusBanner ? 'global-status-banner' : undefined}
+                    onSelectFile={handleUploadFile}
+                  />
                 </div>
               </div>
+
+              <IssueNextAction snapshot={snapshot} plan={activeIssuePlan} navigate={requestNavigation} />
 
               {/* Connected production path: each step opens the existing working section. */}
               <section aria-label="Sayı üretim akışı" className="grid grid-cols-2 xl:grid-cols-4 gap-3">
@@ -557,17 +645,41 @@ export default function App() {
           )}
 
           {/* VIEW 03: TASARIM DNA'SI */}
+          {activeNav === 'tasarim-dnasi' && snapshot && effectiveHealth?.agentProposalsEnabled && !snapshot.project.isSampleData &&
+            <PublicationTemplates snapshot={snapshot} plan={activeIssuePlan} disabled={isBusy || hasUnsavedIssuePlanChanges}
+              key={[snapshot.project.projectId, snapshot.designDna?.stateVersion, activeIssuePlan?.planId,
+                activeIssuePlan?.version, snapshot.files.length, snapshot.issuePlans.length].join(':')} />}
           {activeNav === 'tasarim-dnasi' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView designProfile={snapshot.designProfile} articles={snapshot.articles} /></Suspense>
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><DesignDnaView
+              designProfile={viewedDesignProfile ?? snapshot.designProfile}
+              designDna={viewedDesignDna ?? snapshot.designDna}
+              articles={snapshot.articles}
+              idmlCount={Object.keys(snapshot.idmlReports).length}
+              isBusy={isBusy}
+              selectedEraId={selectedDesignEraId}
+              isLoadingEra={isLoadingDesignEra}
+              isEraSynced={isViewedDesignEraSynced}
+              eraError={designEraError}
+              actionError={designDnaActionError}
+              onSelectEra={selectDesignEra}
+              onRetryEraLoad={retryDesignEraLoad}
+              onDismissActionError={clearDesignDnaActionError}
+              onExtractDesignDna={handleExtractDesignDna}
+              onReviewRule={handleReviewDesignDnaRule}
+              onReviewArchetype={handleReviewDesignDnaArchetype}
+              onRecordOverride={handleRecordDesignDnaOverride}
+            /></Suspense>
           )}
 
           {/* VIEW 04: İÇERİK KÜTÜPHANESİ (DOCX) */}
           {activeNav === 'icerik-kutuphanesi' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ManuscriptLibraryView
+              projectId={selectedProjectId}
               articles={snapshot.articles}
               selectedArticleId={selectedArticleId}
               onSelectArticle={setSelectedArticleId}
               onUploadDocx={handleUploadFile}
+              onImportFolder={handleImportFolder}
               onLoadFixture={handleLoadFixture}
               onRequestAISuggestion={handleRequestAISuggestion}
               aiProposalsByArticleId={aiProposals}
@@ -579,12 +691,13 @@ export default function App() {
 
           {/* VIEW 05: SAYI PLANLAYICI */}
           {activeNav === 'sayi-planlayici' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView key={activeIssuePlan?.planId}
               plan={activeIssuePlan}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
               onSavePlan={handleSaveIssuePlan}
+              onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               isBusy={isBusy}
@@ -614,9 +727,21 @@ export default function App() {
             /></Suspense>
           )}
 
+          {activeNav === 'kalite-kontrol' && snapshot && activeIssuePlan && effectiveHealth?.agentProposalsEnabled &&
+            <ContinuationRequest key={activeIssuePlan.planId + ':' + activeIssuePlan.version}
+              plan={activeIssuePlan} snapshot={snapshot} disabled={isBusy || hasUnsavedIssuePlanChanges} />}
+
+          {activeNav === 'kalite-kontrol' && snapshot && activeIssuePlan && effectiveHealth?.agentProposalsEnabled &&
+            <IssueImagePicker key={activeIssuePlan.planId + ':' + activeIssuePlan.version} plan={activeIssuePlan}
+              articles={snapshot.articles} files={snapshot.files} disabled={isBusy || hasUnsavedIssuePlanChanges}
+              onChanged={refreshAfterProposal} />}
+
+          {activeNav === 'kalite-kontrol' && snapshot && activeIssuePlan && !hasUnsavedIssuePlanChanges &&
+            <IssueImageReview key={activeIssuePlan.planId + ':' + activeIssuePlan.version} plan={activeIssuePlan} />}
+
           {/* VIEW 07: KALİTE KONTROL */}
           {activeNav === 'kalite-kontrol' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView key={activeIssuePlan?.planId}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
               plan={activeIssuePlan}
@@ -624,13 +749,19 @@ export default function App() {
             /></Suspense>
           )}
 
+          {activeNav === 'disa-aktarim' && snapshot && activeIssuePlan && (
+            <StructuralDeliveries key={activeIssuePlan.planId + ':' + activeIssuePlan.version}
+              plan={activeIssuePlan} records={snapshot.issueCompositions} reports={snapshot.idmlReports} files={snapshot.files} />
+          )}
+
           {/* VIEW 08: DIŞA AKTARIM */}
           {activeNav === 'disa-aktarim' && snapshot && (
-            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView
+            <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><ExportView key={activeIssuePlan?.planId}
               projectId={selectedProjectId}
               plan={activeIssuePlan}
               idmlReports={snapshot.idmlReports}
               files={snapshot.files}
+              health={effectiveHealth}
               onRunRenderJob={runRenderJob}
               onGenerateProductionOutput={generateProductionOutput}
               onLoadJobHistory={loadJobHistory}
@@ -639,7 +770,7 @@ export default function App() {
           )}
 
           {/* VIEW 09: AYARLAR */}
-          {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={health} /></Suspense>}
+          {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={effectiveHealth} /></Suspense>}
         </main>
       </div>
     </div>

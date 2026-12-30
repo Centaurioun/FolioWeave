@@ -21,7 +21,7 @@ import {
   buildSyntheticIdmlBuffer,
 } from '../packages/fixtures/src/index.ts';
 import { createAppServer } from '../server.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createFolioWeaveMcpServer } from '../src/server/mcp/server.ts';
 
 function baselineDeriveArchetypesFromIdml(report: IdmlInspectionReport): LayoutArchetype[] {
@@ -226,18 +226,20 @@ test('deriveArchetypesFromIdml matches naive quadratic baseline with Turkish tr-
 });
 
 test('ProjectRepository memoizes derived archetypes and invalidates on sha256 change or persistence rollback', async () => {
-  const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-cache-test-'));
+  const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-cache-test-'));
   let injectFault = false;
   try {
-    const repo = new ProjectRepository(tempRoot, (stage) => {
+    const repo = await createLeasedTestProjectRepository(dataRoot, { fault: (stage) => {
       if (injectFault && stage === 'manifest-write') {
         throw new Error('SIMULATED_MANIFEST_WRITE_FAULT');
       }
-    });
+    } });
     await repo.ensureInitialized();
     const project = repo.createProject({ name: 'Cache Test', publicationTitle: 'Cache Pub' });
     const idmlBuf = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, false);
+    // Pass isSampleData=true so ingestBuffer skips persisted Design DNA auto-extraction
+    // and exercises the fallback derivedArchetypeCache memoization path.
+    const ingested = await repo.ingestBuffer(project.projectId, 'issue.idml', idmlBuf, true);
     const fileId = ingested.file.fileId;
 
     const snap1 = repo.getWorkspaceSnapshot(project.projectId)!;
@@ -272,13 +274,13 @@ test('ProjectRepository memoizes derived archetypes and invalidates on sha256 ch
     assert.ok(snapAfterRollback.archetypes[0]!.archetypeId.startsWith(`idml-${existingReport.sha256.slice(0, 10)}-`));
     assert.notStrictEqual(snapAfterRollback.archetypes[0], snap3.archetypes[0]);
   } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(dataRoot, { recursive: true, force: true });
   }
 });
 
 test('GET /api/projects/:projectId gzip-compresses when requested and falls back to plain JSON otherwise', async () => {
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-gzip-test-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Gzip Test', publicationTitle: 'Gzip Pub' });
   await repository.ingestBuffer(project.projectId, 'issue.idml', await buildSyntheticIdmlBuffer('two-stories-with-orphan'), false);
@@ -331,7 +333,7 @@ test('GET /api/projects/:projectId gzip-compresses when requested and falls back
 
 test('narrow server routes and MCP get_project_overview succeed without calling getWorkspaceSnapshot', async () => {
   const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-narrow-routes-'));
-  const repository = new ProjectRepository(path.join(tempRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(tempRoot);
   await repository.ensureInitialized();
   const project = repository.createProject({ name: 'Narrow Routes', publicationTitle: 'Narrow Pub' });
   const idmlIngest = await repository.ingestBuffer(
