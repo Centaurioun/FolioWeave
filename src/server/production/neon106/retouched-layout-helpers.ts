@@ -20,6 +20,7 @@ type ProjectFile = NonNullable<ReturnType<ProjectRepository['getFile']>>;
 type IdmlSession = Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
 
 export interface RetouchEditRecord {
+  fromParagraph?: number;
   position: number;
   paragraph: number;
   before: number;
@@ -135,7 +136,7 @@ interface CompiledBlock {
   runs: Array<{ text: string; formatting: unknown }>;
 }
 
-function hasUnsupportedParagraphFeatures(block: CompiledBlock): boolean {
+export function hasUnsupportedParagraphFeatures(block: CompiledBlock): boolean {
   const collections = [
     block.fieldReferences,
     block.hyperlinks,
