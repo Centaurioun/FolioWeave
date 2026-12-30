@@ -3,7 +3,6 @@ import type { AIArticleProposal } from '../../packages/contracts/src/index.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 import { api, type WorkspaceSnapshot } from '../lib/api.ts';
 import {
-  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
   evaluateNavigationRequest,
   evaluateProjectSwitch,
   type NavSectionId,
@@ -17,6 +16,7 @@ import {
 import { useProjectLoader } from './r27/useProjectLoader.ts';
 import { useDesignDnaLifecycle } from './r27/useDesignDnaLifecycle.ts';
 import { useWorkbenchOperations } from './r27/useWorkbenchOperations.ts';
+import { useWorkbenchSelectionActions } from './useWorkbenchSelectionActions.ts';
 
 export {
   ACTIVE_PROJECT_STORAGE_KEY,
@@ -209,33 +209,25 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     [activeNav, hasUnsavedIssuePlanChanges]
   );
 
-  const selectArchiveFile = useCallback(
-    (fileId: string) => {
-      const files = activeSnapshot?.files ?? [];
-      const target = files.find((file) => file.fileId === fileId);
-      setSelectedFileId(fileId);
-      if (target?.kind === 'idml') {
-        setSelectedIdmlFileId(target.fileId);
-      } else if (target?.kind === 'pdf') {
-        setSelectedPdfFileId(target.fileId);
-      }
-    },
-    [activeSnapshot]
-  );
-
-  const selectIdmlFile = useCallback((fileId: string) => {
-    setSelectedIdmlFileId(fileId);
-    if (fileId) {
-      setSelectedFileId(fileId);
-    }
-  }, []);
-
-  const selectPdfFile = useCallback((fileId: string) => {
-    setSelectedPdfFileId(fileId);
-    if (fileId) {
-      setSelectedFileId(fileId);
-    }
-  }, []);
+  const {
+    selectArchiveFile,
+    selectIdmlFile,
+    selectPdfFile,
+    openNewProjectPanel,
+    openDesignerSelection,
+  } = useWorkbenchSelectionActions({
+    activeNav,
+    activeSnapshot,
+    hasUnsavedIssuePlanChanges,
+    requestNavigation,
+    setStatusBanner,
+    setSelectedFileId,
+    setSelectedIdmlFileId,
+    setSelectedPdfFileId,
+    setSelectedArticleId,
+    setDesignerSelection,
+    setShowNewProjectForm,
+  });
 
   const selectProject = useCallback(
     (nextProjectId: string): boolean => {
@@ -263,40 +255,6 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
       selectedProjectId,
     ]
   );
-
-  const openNewProjectPanel = useCallback(
-    (mode: 'toggle' | 'open') => {
-      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-        requestNavigation('kontrol-merkezi');
-        return;
-      }
-      requestNavigation('kontrol-merkezi');
-      if (mode === 'toggle') {
-        setShowNewProjectForm((v) => !v);
-      } else {
-        setShowNewProjectForm(true);
-      }
-    },
-    [activeNav, hasUnsavedIssuePlanChanges, requestNavigation]
-  );
-
-  const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
-    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
-      setStatusBanner({
-        type: 'info',
-        text: DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
-      });
-      return;
-    }
-    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
-    if (!resolved) return;
-
-    setDesignerSelection(resolved);
-    if (resolved.articleId) setSelectedArticleId(resolved.articleId);
-    setSelectedFileId(resolved.fileId);
-    setSelectedIdmlFileId(resolved.fileId);
-    requestNavigation('mizanpaj-calisma-alani');
-  };
 
   return {
     activeNav,

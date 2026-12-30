@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Plus, RotateCcw, Save, Sparkles } from 'lucide-react';
 import {
   IdmlInspectionReport,
   IssuePlanArticleItem,
@@ -38,6 +37,7 @@ import { ReviewedTransitionDialog } from './r28/ReviewedTransitionDialog.tsx';
 import { SectionConstraintsPanel } from './r28/SectionConstraintsPanel.tsx';
 import { UnscheduledArticlesPool } from './r28/UnscheduledArticlesPool.tsx';
 import { IssuePlanCreatePanel, type CreateIssuePlanInput } from './IssuePlanCreatePanel.tsx';
+import { IssuePlannerActionBar } from './IssuePlannerActionBar.tsx';
 import { IssuePlanTransitionAuditPanel } from './IssuePlanTransitionAuditPanel.tsx';
 
 interface IssuePlannerViewProps {
@@ -551,67 +551,25 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 lg:justify-end">
-          {onCreateIssuePlan && (
-            <button
-              type="button"
-              onClick={() => setShowCreateIssuePanel((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5 text-[#9A3412]" />
-              <span>{showCreateIssuePanel ? 'Yeni Plan Formunu Gizle' : 'Yeni Sayı Planı'}</span>
-            </button>
-          )}
-          {onPreviewOptimization && (
-            <button
-              type="button"
-              disabled={isBusy || isSaving || isPreviewing || externalPlanChanged}
-              onClick={() => void handlePreviewOptimization()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-[#FBF9F5] hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
-              <span>{isPreviewing ? 'Önizleniyor…' : 'Bütçe ve Yerleşim Önizle'}</span>
-            </button>
-          )}
-
-          {hasUnsavedPlanChanges && (
-            <button
-              type="button"
-              disabled={isBusy || isSaving}
-              onClick={reloadCurrentPlan}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#7C2D12] border border-[#D97706] bg-white hover:bg-[#FFFBEB] rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Taslağı bırak</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowJsonModal((v) => !v)}
-            className="px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            {showJsonModal ? 'JSON Önizlemesini Gizle' : 'Şema JSON Önizle'}
-          </button>
-
-          <a
-            href={`/api/issue-plans/${encodeURIComponent(plan.planId)}/export`}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] border border-[#D6CEBE] bg-white hover:bg-[#F3EFE6] rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Plan JSON Dışa Aktar</span>
-          </a>
-
-          <button
-            type="button"
-            disabled={isBusy || isSaving || externalPlanChanged || sectionValidationErrors.length > 0}
-            onClick={() => void handleSave()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#9A3412] hover:bg-[#7C2D12] rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>Doğrula ve Kaydet (v{plan.version})</span>
-          </button>
-        </div>
+        <IssuePlannerActionBar
+          planId={plan.planId}
+          planVersion={plan.version}
+          canCreateIssuePlan={Boolean(onCreateIssuePlan)}
+          showCreateIssuePanel={showCreateIssuePanel}
+          onToggleCreateIssuePanel={() => setShowCreateIssuePanel((v) => !v)}
+          canPreviewOptimization={Boolean(onPreviewOptimization)}
+          isPreviewing={isPreviewing}
+          isBusy={isBusy}
+          isSaving={isSaving}
+          externalPlanChanged={externalPlanChanged}
+          hasSectionValidationErrors={sectionValidationErrors.length > 0}
+          onPreviewOptimization={() => void handlePreviewOptimization()}
+          hasUnsavedPlanChanges={hasUnsavedPlanChanges}
+          onReloadCurrentPlan={reloadCurrentPlan}
+          showJsonModal={showJsonModal}
+          onToggleJsonModal={() => setShowJsonModal((v) => !v)}
+          onSave={() => void handleSave()}
+        />
       </div>
 
       {/* Inline New Issue Plan Panel */}

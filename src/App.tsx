@@ -22,8 +22,10 @@ import {
   LayoutGrid,
   Settings,
 } from 'lucide-react';
+import { ControlCenterSummaryStrip } from './components/ControlCenterSummaryStrip.tsx';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import { SidebarIssuePlanSwitcher } from './components/SidebarIssuePlanSwitcher.tsx';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -219,39 +221,12 @@ export default function App({ initialHealth }: AppProps) {
             </div>
 
             {/* Active Issue Plan Switcher */}
-            {snapshot && snapshot.issuePlans.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t border-[#E7E2D8]">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="active-issue-plan-select"
-                    className="block text-[11px] font-semibold uppercase tracking-wider text-[#625C56]"
-                  >
-                    Aktif Sayı Planı
-                  </label>
-                  <span className="text-[10px] font-mono text-[#625C56]">
-                    {snapshot.issuePlans.length} plan
-                  </span>
-                </div>
-                <select
-                  id="active-issue-plan-select"
-                  value={activeIssuePlan?.planId ?? ''}
-                  onChange={(e) => {
-                    selectIssuePlan(e.target.value);
-                  }}
-                  className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
-                >
-                  {snapshot.issuePlans.map((plan) => (
-                    <option key={plan.planId} value={plan.planId}>
-                      Sayı {plan.issueNumber} — {plan.issueTitle} (v{plan.version})
-                    </option>
-                  ))}
-                </select>
-                {activeIssuePlan && (
-                  <p className="text-[11px] font-mono text-[#625C56] truncate" title={activeIssuePlan.planId}>
-                    {activeIssuePlan.planId} · v{activeIssuePlan.version}
-                  </p>
-                )}
-              </div>
+            {snapshot && (
+              <SidebarIssuePlanSwitcher
+                issuePlans={snapshot.issuePlans}
+                activeIssuePlan={activeIssuePlan}
+                onSelectIssuePlan={selectIssuePlan}
+              />
             )}
 
             {/* 9 Editorial Navigation Items */}
@@ -524,65 +499,12 @@ export default function App({ initialHealth }: AppProps) {
               </section>
 
               {/* 4-Column Summary Strip */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#625C56] block">İçe Aktarılan IDML Paketleri</span>
-                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    {Object.keys(snapshot.idmlReports).length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => requestNavigation('dergi-arsivi')}
-                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
-                  >
-                    IDML Yapısal Denetçisini Aç →
-                  </button>
-                </div>
-
-                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#625C56] block">Ayrıştırılan DOCX Yazmaları</span>
-                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    {snapshot.articles.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => requestNavigation('icerik-kutuphanesi')}
-                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
-                  >
-                    İçerik Kütüphanesini İncele →
-                  </button>
-                </div>
-
-                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#625C56] block truncate" title={activeIssuePlan?.issueTitle}>
-                    Sayı {activeIssuePlan?.issueNumber ?? '—'} Planı (v{activeIssuePlan?.version ?? 1})
-                  </span>
-                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    {activeIssuePlan?.articles.length ?? 0} makale
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => requestNavigation('sayi-planlayici')}
-                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
-                  >
-                    Sayı Planlayıcıya Git →
-                  </button>
-                </div>
-
-                <div className="p-4 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md">
-                  <span className="text-xs text-[#625C56] block">Mizanpaj & Prova Alanı</span>
-                  <span className="text-2xl font-mono tabular-nums font-semibold text-[#1C1917] mt-1 block">
-                    3 Sütun
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => requestNavigation('mizanpaj-calisma-alani')}
-                    className="text-xs text-[#9A3412] hover:underline mt-2 inline-block"
-                  >
-                    Çalışma Alanını Başlat →
-                  </button>
-                </div>
-              </div>
+              <ControlCenterSummaryStrip
+                idmlCount={Object.keys(snapshot.idmlReports).length}
+                articleCount={snapshot.articles.length}
+                activeIssuePlan={activeIssuePlan}
+                onNavigate={requestNavigation}
+              />
 
               {/* Interactive Synthetic Fixture Runner for Instant Verification */}
               <div className="p-5 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md space-y-4">
