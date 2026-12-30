@@ -78,3 +78,15 @@ test('note review retains escaped text and refuses unresolved or active content'
   assert.equal(reviewedNoteRuns({...note,referencedBy:[]},note.text),null);
   assert.equal(reviewedNoteRuns({...note,unsupportedConstructs:[...note.unsupportedConstructs,'complex-field-instruction']},note.text),null);
 });
+
+test('tracked formatting holds the source even without visible inserted or deleted text',async()=>{
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  zip.file('word/document.xml','<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Özgün metin</w:t></w:r></w:p><w:sectPr><w:sectPrChange w:id="1"><w:sectPr/></w:sectPrChange></w:sectPr></w:body></w:document>');
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const a=await parseDocxBuffer(bytes,{fileName:'tracked.docx',articleId:'article-1',sourceFileId:'file-1'});
+  const result=await inspectManuscriptSource('file-1',a.sourceSha256,a,bytes);
+  assert.equal(result.status,'blocked');
+  assert.ok(result.issues.some(i=>i.code==='revision'));
+  assert.equal(a.segments[0].text,'Özgün metin');
+});
