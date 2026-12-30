@@ -761,7 +761,7 @@ test('R66: same-role same-source-style blocks differing in direct whole-paragrap
   assert.equal(biResolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
 });
 
-test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inheritance compose cleanly through existing-story-v1 and overflow-safe-v1 while unsupported properties fail closed with HTTP 422', async (t) => {
+test('benign Word/Docs/LibreOffice properties compose cleanly through existing-story-v1 and overflow-safe-v1 while unsupported properties fail closed', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-benign-ooxml-compose-'));
   t.after(async () => rm(root, { recursive: true, force: true }));
 
@@ -805,9 +805,9 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
           <w:lang w:val="tr-TR"/>
         </w:rPr>
       </w:pPr>
-      <w:r><w:t xml:space="preserve">Paragraf varsayılanı italik, </w:t></w:r>
-      <w:r><w:rPr><w:b/><w:lang w:val="tr-TR"/></w:rPr><w:t xml:space="preserve">kalın ve italik, </w:t></w:r>
-      <w:r><w:rPr><w:i w:val="0"/><w:sz w:val="22"/></w:rPr><w:t>açıkça düz metin.</w:t></w:r>
+      <w:r><w:t xml:space="preserve">Paragraf işareti ayrı, </w:t></w:r>
+      <w:r><w:rPr><w:b/><w:lang w:val="tr-TR"/></w:rPr><w:t xml:space="preserve">kalın metin, </w:t></w:r>
+      <w:r><w:rPr><w:i/><w:sz w:val="22"/></w:rPr><w:t>italik metin.</w:t></w:r>
     </w:p>
     <w:p>
       <w:pPr>
@@ -815,13 +815,6 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
         <w:rPr><w:i/></w:rPr>
       </w:pPr>
       <w:r><w:t>Tamamen paragraf varsayılanı italik.</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr>
-        <w:pStyle w:val="Normal"/>
-        <w:rPr><w:i/></w:rPr>
-      </w:pPr>
-      <w:r><w:rPr><w:i w:val="0"/></w:rPr><w:t>Tek run italik kapatıldı.</w:t></w:r>
     </w:p>
   `);
 
@@ -903,7 +896,7 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
     preservationStatus: segment.preservationStatus,
   }));
 
-  // 2. Direct validateAndResolveCompiledArticle verifies exact mixed-run and toggle-off characterRuns
+  // 2. Direct validateAndResolveCompiledArticle verifies mixed-run and uniform paragraph resolution
   const resolved = await validateAndResolveCompiledArticle({
     article: docx.article,
     sourceDocxBytes: wordStyleDocx,
@@ -918,17 +911,13 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
       blocks,
     },
   });
-  assert.equal(resolved.paragraphs.length, 4);
+  assert.equal(resolved.paragraphs.length, 3);
   assert.deepEqual(resolved.paragraphs[1]!.characterRuns, [
-    { text: 'Paragraf varsayılanı italik, ', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
-    { text: 'kalın ve italik, ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
-    { text: 'açıkça düz metin.' },
+    { text: 'Paragraf işareti ayrı, ' },
+    { text: 'kalın metin, ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
+    { text: 'italik metin.', characterStyleId: 'CharacterStyle/Vurgu_Italik' },
   ]);
   assert.equal(resolved.paragraphs[2]!.characterStyleId, 'CharacterStyle/Vurgu_Italik');
-  assert.equal(resolved.paragraphs[3]!.characterStyleId, undefined);
-  assert.deepEqual(resolved.paragraphs[3]!.characterRuns, [
-    { text: 'Tek run italik kapatıldı.' },
-  ]);
 
   // 3. Compose through existing-story-v1 HTTP API
   const unsignedExisting = {
@@ -1003,23 +992,27 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
   });
   assert.equal(overflowResult.structuralValidationReport.status, 'passed');
 
-  // 5. Unsupported Word properties still fail closed with HTTP 422 COMPOSITION_DOCX_FIDELITY_UNSUPPORTED
-  const unsupportedFixtures: Array<{ name: string; bodyXml: string }> = [
+  // 5. Unsupported Word properties still fail closed with deterministic refusal codes
+  const unsupportedFixtures: Array<{ name: string; bodyXml: string; expectedRefusal: RegExp }> = [
     {
       name: 'numPr',
       bodyXml: `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Madde 1</w:t></w:r></w:p>`,
+      expectedRefusal: /WORD_EDITORIAL_REVIEW_REQUIRED/,
     },
     {
       name: 'strike',
       bodyXml: `<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>Üstü çizili</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'shd',
       bodyXml: `<w:p><w:r><w:rPr><w:shd w:val="clear" w:fill="FFEE00"/></w:rPr><w:t>Gölgeli</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
     {
       name: 'unknownTag',
       bodyXml: `<w:p><w:pPr><w:unknownExtProp w:val="1"/></w:pPr><w:r><w:t>Bilinmeyen</w:t></w:r></w:p>`,
+      expectedRefusal: /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
     },
   ];
 
@@ -1057,7 +1050,7 @@ test('benign Word/Docs/LibreOffice properties and w:pPr/w:rPr mixed-run inherita
           })),
         },
       }),
-      /COMPOSITION_DOCX_FIDELITY_UNSUPPORTED/,
+      fixture.expectedRefusal,
     );
   }
 

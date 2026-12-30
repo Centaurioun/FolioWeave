@@ -128,7 +128,7 @@ test('benign Word, Google Docs, and LibreOffice OOXML presentation properties ag
   assert.deepEqual(compiled.lossReport.findings, []);
 });
 
-test('w:pPr/w:rPr defaults inherit into uniform and mixed runs and honor explicit toggle-off overrides', async () => {
+test('w:pPr/w:rPr paragraph marks stay separate from authored run emphasis while authored mixed runs preserve exact formatting and explicit off-toggles fail closed', async () => {
   const docx = await buildDocxFromBody(`
     <w:p>
       <w:pPr>
@@ -138,58 +138,51 @@ test('w:pPr/w:rPr defaults inherit into uniform and mixed runs and honor explici
           <w:lang w:val="tr-TR"/>
         </w:rPr>
       </w:pPr>
-      <w:r><w:t xml:space="preserve">Varsayılan italik, </w:t></w:r>
-      <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">kalın+italik, </w:t></w:r>
-      <w:r><w:rPr><w:i w:val="0"/></w:rPr><w:t xml:space="preserve">açıkça düz, </w:t></w:r>
-      <w:r><w:rPr><w:i w:val="false"/><w:b/></w:rPr><w:t>yalnızca kalın.</w:t></w:r>
-    </w:p>
-    <w:p>
-      <w:pPr>
-        <w:pStyle w:val="Normal"/>
-        <w:rPr><w:b/><w:u w:val="single"/></w:rPr>
-      </w:pPr>
-      <w:r><w:rPr><w:b w:val="0"/><w:u w:val="none"/></w:rPr><w:t>Tüm varsayılanlar kapatıldı.</w:t></w:r>
+      <w:r><w:t xml:space="preserve">Düz metin, </w:t></w:r>
+      <w:r><w:rPr><w:b/><w:lang w:val="tr-TR"/></w:rPr><w:t xml:space="preserve">yalnızca kalın, </w:t></w:r>
+      <w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">italik, </w:t></w:r>
+      <w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>kalın ve italik.</w:t></w:r>
     </w:p>
   `);
 
   const ledger = await buildDocxContentLedger(docx, {
-    articleId: 'art-inherit',
-    sourceFileId: 'file-inherit',
-    fileName: 'inherit.docx',
+    articleId: 'art-ppr-rpr-separate',
+    sourceFileId: 'file-ppr-rpr-separate',
+    fileName: 'ppr-rpr-separate.docx',
   });
   const compiled = await compileDocxFidelity(docx, {
-    articleId: 'art-inherit',
-    sourceFileId: 'file-inherit',
-    fileName: 'inherit.docx',
+    articleId: 'art-ppr-rpr-separate',
+    sourceFileId: 'file-ppr-rpr-separate',
+    fileName: 'ppr-rpr-separate.docx',
   });
 
   assert.equal(compiled.lossReport.overallDisposition, 'supported');
   assert.deepEqual(compiled.lossReport.findings, []);
-  assert.equal(ledger.blocks.length, 2);
+  assert.equal(ledger.blocks.length, 1);
 
   const mixedBlock = ledger.blocks[0]!;
   assert.equal(mixedBlock.runs.length, 4);
   assert.deepEqual(mixedBlock.runs[0]!.formatting, {
     bold: false,
-    italic: true,
+    italic: false,
     underline: false,
     characterStyle: null,
   });
   assert.deepEqual(mixedBlock.runs[1]!.formatting, {
     bold: true,
-    italic: true,
+    italic: false,
     underline: false,
     characterStyle: null,
   });
   assert.deepEqual(mixedBlock.runs[2]!.formatting, {
     bold: false,
-    italic: false,
+    italic: true,
     underline: false,
     characterStyle: null,
   });
   assert.deepEqual(mixedBlock.runs[3]!.formatting, {
     bold: true,
-    italic: false,
+    italic: true,
     underline: false,
     characterStyle: null,
   });
@@ -197,16 +190,26 @@ test('w:pPr/w:rPr defaults inherit into uniform and mixed runs and honor explici
   // Verify contiguous UTF-16 & Unicode code-point coverage
   const mapping = prepareCharacterRunMapping(mixedBlock);
   assert.equal(mapping.runs.length, 4);
-  assert.equal(mapping.text, 'Varsayılan italik, kalın+italik, açıkça düz, yalnızca kalın.');
+  assert.equal(mapping.text, 'Düz metin, yalnızca kalın, italik, kalın ve italik.');
 
-  const toggleOffBlock = ledger.blocks[1]!;
-  assert.equal(toggleOffBlock.runs.length, 1);
-  assert.deepEqual(toggleOffBlock.runs[0]!.formatting, {
-    bold: false,
-    italic: false,
-    underline: false,
-    characterStyle: null,
+  // Explicit off-toggles on authored runs fail closed as review-required
+  const offToggleDocx = await buildDocxFromBody(`
+    <w:p>
+      <w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:b/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>Açıkça kapatılan kalın.</w:t></w:r>
+    </w:p>
+  `);
+  const offToggleCompiled = await compileDocxFidelity(offToggleDocx, {
+    articleId: 'art-off-toggle',
+    sourceFileId: 'file-off-toggle',
+    fileName: 'off-toggle.docx',
   });
+  assert.equal(offToggleCompiled.lossReport.overallDisposition, 'review-required');
+  assert.ok(
+    offToggleCompiled.lossReport.findings.some((f) =>
+      f.construct.includes('run-formatting-explicit-off-toggle:bold'),
+    ),
+  );
 });
 
 test('blocking paragraph/run properties and unknown tags fail closed identically in parseDocxBuffer and buildDocxContentLedger', async () => {
