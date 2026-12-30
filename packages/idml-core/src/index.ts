@@ -243,16 +243,20 @@ export async function inspectIdmlArchiveSession(
 ): Promise<ValidatedArchiveSession> {
   const limits = resolveIdmlZipLimits(options);
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-
   const scopeCache = getActiveArchiveSessionScopeCache();
-  const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
-  const cached = scopeCache && cacheKey ? scopeCache.get(cacheKey) : undefined;
+
+  if (!scopeCache) {
+    return buildUncachedIdmlArchiveSession(buffer, options, sha256, limits);
+  }
+
+  const cacheKey = buildArchiveSessionCacheKey(sha256, limits);
+  const cached = scopeCache.get(cacheKey);
   if (cached) {
     return projectCachedSessionForOptions(cached, options);
   }
 
   const session = await buildUncachedIdmlArchiveSession(buffer, options, sha256, limits);
-  if (scopeCache && cacheKey && scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
+  if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
     scopeCache.set(cacheKey, session);
     return projectCachedSessionForOptions(session, options);
   }
