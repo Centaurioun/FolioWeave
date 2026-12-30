@@ -211,6 +211,8 @@ test('paired ingest and overflow-safe-v1 succeed on Word draft with blank spacer
   });
 
   assert.equal(result.structuralValidationReport.status, 'passed');
+  assert.deepEqual(result.editorialReconciliation.articles[0].omittedSpacerPositions,[1,3,7]);
+  assert.equal(result.editorialReconciliation.articles[0].requiresSpacingReview,true);
   assert.equal(result.paragraphCount, article.segments.length);
   assert.ok(result.buffer.byteLength > 0);
 
