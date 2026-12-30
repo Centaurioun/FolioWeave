@@ -87,15 +87,20 @@ function classifyPresentationNode(
   if (tag === 'w:shd' && hasExactAttributes(node, { 'w:val': 'clear', 'w:color': 'auto', 'w:fill': 'FFFFFF' })) {
     return 'white-background';
   }
-  if (group === 'run' && tag === 'w14:ligatures' && hasExactAttributes(node, { 'w14:val': 'none' })) {
-    return 'ligatures-disabled';
+  if (group === 'run') {
+    return tag === 'w14:ligatures' && hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
   }
-  if (group !== 'paragraph') return null;
-  if ((tag === 'w:autoSpaceDN' || tag === 'w:autoSpaceDE') && hasExactAttributes(node, { 'w:val': '0' })) {
-    return `${tag.slice(2)}/disabled`;
+  return classifyParagraphPresentation(node, position);
+}
+
+function classifyParagraphPresentation(node: OrderedXmlNode, position: number): string | null {
+  const tag = getTagName(node);
+  if (tag === 'w:autoSpaceDN' || tag === 'w:autoSpaceDE') {
+    return hasExactAttributes(node, { 'w:val': '0' }) ? `${tag.slice(2)}/disabled` : null;
   }
   const level = node[':@']?.['@_w:val'] ?? '';
-  if (tag === 'w:outlineLvl' && /^[0-8]$/.test(level) && hasExactAttributes(node, { 'w:val': level })) {
+  if (tag !== 'w:outlineLvl') return null;
+  if (/^[0-8]$/.test(level) && hasExactAttributes(node, { 'w:val': level })) {
     return `outline/${level}/paragraph/${position}`;
   }
   return null;
@@ -127,7 +132,7 @@ function inspectSinglePropertyNode(params: {
   paragraphMark: boolean;
   state: TransferInspectionState;
 }): void {
-  const { node, siblings, group, paragraphMark, state } = params;
+  const { node, group, paragraphMark, state } = params;
   const tag = getTagName(node) ?? '';
   if (group === 'paragraph' && tag === 'w:rPr') {
     inspectPropertyContainer(node, 'run', state, true);
@@ -145,14 +150,21 @@ function inspectSinglePropertyNode(params: {
     recordParagraphMarkToggle(node, tag, state);
     return;
   }
-  if (group === 'run' && !paragraphMark && (tag === 'w:bCs' || tag === 'w:iCs')) {
+  recordStandardProperty(params, tag);
+}
+
+function recordStandardProperty(params: Parameters<typeof inspectSinglePropertyNode>[0], tag: string) {
+  const { siblings, group, paragraphMark, state } = params;
+  const inline = group === 'run' && !paragraphMark;
+  const scriptToggle = tag === 'w:bCs' || tag === 'w:iCs';
+  if (inline && scriptToggle) {
     assertMatchingScriptToggle(siblings, tag);
     state.allowed.add(`run-property:${tag}`);
     state.properties.add(`run/${tag.slice(2)}/mirrored`);
     return;
   }
   if (group === 'paragraph' && tag === 'w:pStyle') return;
-  if (group === 'run' && !paragraphMark && INLINE_RUN_ELEMENTS.has(tag)) return;
+  if (inline && INLINE_RUN_ELEMENTS.has(tag)) return;
   const permittedSet = group === 'paragraph' ? PARAGRAPH_PROPERTIES : RUN_PROPERTIES;
   if (!permittedSet.has(tag)) {
     refuseTransfer(tag === 'w:bCs' || tag === 'w:iCs' ? 'complex_script_format' : 'property');

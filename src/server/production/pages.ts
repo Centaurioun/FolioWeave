@@ -114,6 +114,10 @@ function findContiguousSlot(ctx: SlotSearchContext): { spans: Span[]; after: num
     if (lockedStart + ctx.length - 1 > ctx.budget || !isValidCandidateStart(lockedStart, ctx)) return null;
     return tryPlaceGroupAtStart(ctx, lockedStart);
   }
+  return searchUnlockedSlots(ctx);
+}
+
+function searchUnlockedSlots(ctx: SlotSearchContext): { spans: Span[]; after: number } | null {
   for (let start = ctx.cursor; start + ctx.length - 1 <= ctx.budget; start++) {
     if (!isValidCandidateStart(start, ctx)) continue;
     const placed = tryPlaceGroupAtStart(ctx, start);

@@ -210,6 +210,12 @@ function applyParagraphTextPatch(ctx: {
   return { xml, reviewBytes };
 }
 
+function preserveUnchangedParagraph(before: CompiledBlock, after: CompiledBlock, text: string,
+  position: number, paragraph: number, preserved: RetouchPreservedRecord[]) {
+  if (!haveSameFormattedRuns(before, after)) throwRevisionConflict(position, paragraph);
+  if (text !== before.text) preserved.push({ position, paragraph });
+}
+
 export function patchStoryParagraphs(ctx: {
   xml: string;
   beforeBlocks: CompiledBlock[];
@@ -233,8 +239,7 @@ export function patchStoryParagraphs(ctx: {
     if (isParagraphPairUnsupported(before, after)) throwRevisionConflict(position, paragraph);
 
     if (before.text === after.text) {
-      if (!haveSameFormattedRuns(before, after)) throwRevisionConflict(position, paragraph);
-      if (current[i].text !== before.text) preserved.push({ position, paragraph });
+      preserveUnchangedParagraph(before, after, current[i].text, position, paragraph, preserved);
       continue;
     }
 

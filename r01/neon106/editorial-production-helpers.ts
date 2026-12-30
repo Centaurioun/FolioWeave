@@ -10,6 +10,10 @@ import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
 import { canonicalJson, type ServerRouteContext } from '../server-context.ts';
 
+function isManuscriptDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
 export function parseManuscriptComparisonQuery(query: express.Request['query']): {
   original: string;
   originalSha: string;
@@ -19,9 +23,8 @@ export function parseManuscriptComparisonQuery(query: express.Request['query']):
 } | null {
   const { original, originalSha, revised, revisedSha, offset } = query;
   if (typeof original !== 'string' || typeof revised !== 'string') return null;
-  if (typeof originalSha !== 'string' || typeof revisedSha !== 'string' || typeof offset !== 'string') return null;
-  if (!/^[0-9]{1,8}$/.test(offset)) return null;
-  if (!/^[a-f0-9]{64}$/.test(originalSha) || !/^[a-f0-9]{64}$/.test(revisedSha)) return null;
+  if (!isManuscriptDigest(originalSha) || !isManuscriptDigest(revisedSha)) return null;
+  if (typeof offset !== 'string' || !/^[0-9]{1,8}$/.test(offset)) return null;
   return { original, originalSha, revised, revisedSha, start: Number(offset) };
 }
 
@@ -88,16 +91,19 @@ function collectPlanArticles(
   const articles: StructuredArticle[] = [];
   for (const articleId of articleIds) {
     const article = repository.getArticle(articleId);
-    const sourceFile = article ? repository.getFile(article.sourceFileId) : undefined;
-    if (article && sourceFile?.projectId === projectId) articles.push(article);
+    if (!article || repository.getFile(article.sourceFileId)?.projectId !== projectId) return null;
+    articles.push(article);
   }
-  if (articles.length !== articleIds.size) return null;
+  return { articles, sourceDocxBytesByFileId: collectDocxBuffers(repository, articles) };
+}
+
+function collectDocxBuffers(repository: ServerRouteContext['repository'], articles: StructuredArticle[]) {
   const sourceDocxBytesByFileId = new Map<string, Buffer>();
   for (const article of articles) {
     const bytes = repository.getFileBuffer(article.sourceFileId);
     if (bytes) sourceDocxBytesByFileId.set(article.sourceFileId, bytes);
   }
-  return { articles, sourceDocxBytesByFileId };
+  return sourceDocxBytesByFileId;
 }
 
 async function resolveExistingIdempotentOutput(ctx: {
@@ -136,6 +142,31 @@ async function resolveExistingIdempotentOutput(ctx: {
   };
 }
 
+function resolveLayoutSource(repository: ServerRouteContext['repository'], req: express.Request, plan: VersionedIssuePlan) {
+  const projectId = String(req.body?.projectId ?? '');
+  const layoutFileId = String(req.body?.layoutFileId ?? '');
+  const idempotencyKey = String(req.body?.idempotencyKey ?? '');
+  const validKey = idempotencyKey.length > 0 && idempotencyKey.length <= 256;
+  const validLayout = projectId === plan.projectId && Boolean(layoutFileId);
+  if (!validLayout || !validKey) {
+    return { ok: false as const, status: 400, error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' };
+  }
+  const rawLayoutFile = repository.getFile(layoutFileId);
+  const layoutFile =
+    rawLayoutFile && rawLayoutFile.projectId === projectId && rawLayoutFile.kind === 'idml' ? rawLayoutFile : undefined;
+  const layoutBytes = repository.getFileBuffer(layoutFileId);
+  const layoutReport = repository.getIdmlReport(layoutFileId);
+  const hasSource = repository.hasProject(projectId);
+  if (!hasSource || !layoutFile) return { ok: false as const, status: 404, error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' };
+  if (!layoutBytes || !layoutReport) {
+    return { ok: false as const, status: 404, error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' };
+  }
+  if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
+    return { ok: false as const, status: 422, error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' };
+  }
+  return { ok: true as const, projectId, layoutFileId, idempotencyKey, layoutFile, layoutBytes, layoutReport };
+}
+
 export async function handleProductionOutputRequest(
   ctx: ServerRouteContext,
   req: express.Request,
@@ -145,23 +176,9 @@ export async function handleProductionOutputRequest(
   try {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
-    const projectId = String(req.body?.projectId ?? '');
-    const layoutFileId = String(req.body?.layoutFileId ?? '');
-    const idempotencyKey = String(req.body?.idempotencyKey ?? '');
-    if (projectId !== plan.projectId || !layoutFileId || !idempotencyKey || idempotencyKey.length > 256) {
-      return res.status(400).json({ error: 'PROJECT_LAYOUT_AND_IDEMPOTENCY_KEY_REQUIRED' });
-    }
-    const rawLayoutFile = repository.getFile(layoutFileId);
-    const layoutFile =
-      rawLayoutFile && rawLayoutFile.projectId === projectId && rawLayoutFile.kind === 'idml' ? rawLayoutFile : undefined;
-    const layoutBytes = repository.getFileBuffer(layoutFileId);
-    const layoutReport = repository.getIdmlReport(layoutFileId);
-    if (!repository.hasProject(projectId) || !layoutFile || !layoutBytes || !layoutReport) {
-      return res.status(404).json({ error: 'PROJECT_LAYOUT_REPORT_OR_SOURCE_NOT_FOUND' });
-    }
-    if (layoutFile.status !== 'parsed' && layoutFile.status !== 'partially-parsed') {
-      return res.status(422).json({ error: 'IDML_LAYOUT_NOT_READY_FOR_STRUCTURAL_OUTPUT' });
-    }
+    const source = resolveLayoutSource(repository, req, plan);
+    if (!source.ok) return res.status(source.status).json({ error: source.error });
+    const { projectId, layoutFileId, idempotencyKey, layoutFile, layoutBytes, layoutReport } = source;
     const collected = collectPlanArticles(repository, plan, projectId);
     if (!collected) return res.status(422).json({ error: 'ISSUE_PLAN_REFERENCES_MISSING_ARTICLE' });
 

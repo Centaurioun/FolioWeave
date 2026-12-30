@@ -124,8 +124,17 @@ export function assertSharedStylePartsIdentical(
   for (const key of SHARED_STYLE_PARTS) {
     const a = baseEntries.get(key)?.buffer;
     const b = nextEntries.get(key)?.buffer;
-    if ((a || b) && (!a || !b || !a.equals(b))) refuseManualWordRevision();
+    if (!a && !b) continue;
+    if (!a || !b) refuseManualWordRevision();
+    if (!a.equals(b)) refuseManualWordRevision();
   }
+}
+
+function assertEditableStructure(base: ValidatedWordPackage): void {
+  const hasRestrictedXml =
+    UNSAFE_STRUCTURAL_MARKUP.test(base.xml) ||
+    [...base.entries.keys()].some((key) => /^word\/(?:comments|people)/i.test(key));
+  if (hasRestrictedXml) refuseManualWordRevision();
 }
 
 export function buildCountMismatchPatch(params: {
@@ -141,13 +150,12 @@ export function buildCountMismatchPatch(params: {
   const right = change.revisedStart - 1;
   const oldEnd = left + change.originalCount;
   const newEnd = right + change.revisedCount;
-  if (left < 0 || right < 0 || oldEnd > oldBlocks.length || newEnd > newBlocks.length || !base.spans.length) {
+  if (!base.spans.length) refuseManualWordRevision();
+  if (left < 0 || right < 0) refuseManualWordRevision();
+  if (oldEnd > oldBlocks.length || newEnd > newBlocks.length) {
     refuseManualWordRevision();
   }
-  const hasRestrictedXml =
-    UNSAFE_STRUCTURAL_MARKUP.test(base.xml) ||
-    [...base.entries.keys()].some((key) => /^word\/(?:comments|people)/i.test(key));
-  if (hasRestrictedXml) refuseManualWordRevision();
+  assertEditableStructure(base);
 
   const old = oldBlocks.slice(left, oldEnd);
   const incoming = newBlocks.slice(right, newEnd);
@@ -193,7 +201,8 @@ export function appendEqualCountPatches(params: {
     const right = change.revisedStart - 1 + i;
     const old = base.spans[left];
     const replacement = next.spans[right];
-    if (!old || !replacement || oldBlocks[left]?.kind !== 'paragraph' || newBlocks[right]?.kind !== 'paragraph') {
+    if (!old || !replacement) refuseManualWordRevision();
+    if (oldBlocks[left]?.kind !== 'paragraph' || newBlocks[right]?.kind !== 'paragraph') {
       refuseManualWordRevision();
     }
     assertSimpleParagraphNode(base.nodes[left]);

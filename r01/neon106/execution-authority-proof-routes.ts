@@ -583,7 +583,14 @@ async function dispatchNativeDeliveryResponse(params: {
     if (!result.file || !sessionStillValid()) throw new Error('LOCAL_PAIRING_REQUIRED');
     return sendDeliveryContents(res, repository, input.compositionId, result.receipt);
   }
-  if (input.kind === 'page') {
+  if (input.kind === 'page') return respondWithProofPage(params);
+  if (!sessionStillValid()) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+  if (!result.file) return res.json(result.receipt);
+  return sendDeliveryFile(res, result.file);
+}
+
+function respondWithProofPage(params: Parameters<typeof dispatchNativeDeliveryResponse>[0]) {
+  const { input, result, sessionStillValid, res } = params;
     if (!result.file || !input.page) return res.status(400).json({ error: 'INVALID_PROOF_PAGE' });
     return sendDeliveryPage({
       res,
@@ -593,10 +600,6 @@ async function dispatchNativeDeliveryResponse(params: {
       scale: input.scale,
       sessionStillValid,
     });
-  }
-  if (!sessionStillValid()) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
-  if (!result.file) return res.json(result.receipt);
-  return sendDeliveryFile(res, result.file);
 }
 
 async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {

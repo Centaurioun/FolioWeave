@@ -36,6 +36,17 @@ function isValidPriorAppliedStep(receipt: PastStepReceipt, projectId: string, pl
   return receipt.projectId === projectId && receipt.planId === planId;
 }
 
+async function replayLayoutChange(root: string, receipt: ProposalReceipt, version: number) {
+  const { action } = await loadProposal(root, receipt.requestId);
+  if (action.kind !== 'bind_stories' && action.kind !== 'plan_images') throw new IssueError('INCONSISTENT_RUN_HISTORY');
+  if (!receipt.planVersion || action.expectedVersion !== version) throw new IssueError('INCONSISTENT_RUN_HISTORY');
+  return {
+    version: receipt.planVersion,
+    layout: { layoutFileId: action.layoutFileId, layoutSha256: action.layoutSha256 },
+    imagesApplied: action.kind === 'plan_images',
+  };
+}
+
 export async function replayAdjustmentHistory<TImages>(ctx: {
   root: string;
   selection: RunSelectionData;
@@ -56,14 +67,10 @@ export async function replayAdjustmentHistory<TImages>(ctx: {
     }
     if (stage === 'create_issue') base = receipt.planId;
     if (stage === 'bind_stories' || stage === 'plan_images') {
-      const { action } = await loadProposal(root, receipt.requestId);
-      const validKind = action.kind === 'bind_stories' || action.kind === 'plan_images';
-      if (!validKind || !receipt.planVersion || action.expectedVersion !== version) {
-        throw new IssueError('INCONSISTENT_RUN_HISTORY');
-      }
-      version = receipt.planVersion;
-      layout = { layoutFileId: action.layoutFileId, layoutSha256: action.layoutSha256 };
-      if (action.kind === 'plan_images') images = undefined;
+      const next = await replayLayoutChange(root, receipt, version);
+      version = next.version;
+      layout = next.layout;
+      if (next.imagesApplied) images = undefined;
     }
   }
   return { base, version, layout, images, history };
@@ -74,13 +81,17 @@ function isAdjustmentPlanConsistent(
   repo: ProjectRepository,
   ctx: { projectId: string; planId: string; expectedVersion: number; replayedBase: string | undefined; replayedVersion: number },
 ): plan is IssuePlan {
-  if (!plan || plan.isSampleData || plan.status === 'processing') return false;
+  if (!plan) return false;
+  if (plan.isSampleData || plan.status === 'processing') return false;
   if (ctx.replayedBase !== ctx.planId || ctx.replayedVersion !== ctx.expectedVersion) return false;
   if (plan.projectId !== ctx.projectId || plan.version !== ctx.replayedVersion) return false;
-  const hasExistingComposition = repo
+  return !hasCompositionForVersion(repo, ctx);
+}
+
+function hasCompositionForVersion(repo: ProjectRepository, ctx: { projectId: string; planId: string; replayedVersion: number }) {
+  return repo
     .listIssueCompositions(ctx.projectId)
     .some((c) => 'planId' in c && c.planId === ctx.planId && c.planVersion === ctx.replayedVersion);
-  return !hasExistingComposition;
 }
 
 export async function assertAdjustmentPlanReady(ctx: {
@@ -97,6 +108,11 @@ export async function assertAdjustmentPlanReady(ctx: {
   if (!isAdjustmentPlanConsistent(plan, repo, ctx)) {
     throw new IssueError('NEW_PLAN_SELECTION_REQUIRED');
   }
+  await checkOutstandingRequests(root, projectId);
+  return plan;
+}
+
+async function checkOutstandingRequests(root: string, projectId: string) {
   const waiting = await pendingProposals(root);
   const hasProjectPending = waiting.some(
     (r) => 'projectId' in r.proposal.action && r.proposal.action.projectId === projectId,
@@ -105,7 +121,6 @@ export async function assertAdjustmentPlanReady(ctx: {
 
   const interrupted = await interruptedRequests(root, projectId);
   if (interrupted.items.length || interrupted.nextCursor) throw new IssueError('REVIEW_INTERRUPTED_REQUESTS');
-  return plan;
 }
 
 export function applyLayoutChange(
@@ -160,7 +175,8 @@ function isRecordMatchingDelivery(
   action: { layoutFileId?: string; layoutSha256?: string },
 ): boolean {
   if (!isIssueCompositionRecordComplete(record)) return false;
-  if (record.projectId !== plan.projectId || record.planId !== plan.planId || record.planVersion !== plan.version) {
+  if (record.projectId !== plan.projectId) return false;
+  if (record.planId !== plan.planId || record.planVersion !== plan.version) {
     return false;
   }
   if (record.derivativeSha256 !== output.derivativeSha256) return false;

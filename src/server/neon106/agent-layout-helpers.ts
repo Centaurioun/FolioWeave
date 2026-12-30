@@ -187,9 +187,9 @@ function collectOrderedCharacterStyleNames(
   const names = new Set<string>();
   for (const block of irBlocks) {
     if (block.kind !== 'paragraph') continue;
-    for (const run of block.runs) {
-      if (run.formatting.characterStyle) names.add(run.formatting.characterStyle);
-    }
+    block.runs.forEach(({ formatting }) => {
+      if (formatting.characterStyle) names.add(formatting.characterStyle);
+    });
   }
   return [...names];
 }

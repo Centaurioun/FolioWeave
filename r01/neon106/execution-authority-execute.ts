@@ -104,7 +104,8 @@ function isDocxSourceFileValid(
   projectId: string,
   expectedSha256: string,
 ): source is NonNullable<ReturnType<ServerRouteContext['repository']['getFile']>> {
-  if (!source || source.projectId !== projectId || source.kind !== 'docx') return false;
+  if (!source) return false;
+  if (source.projectId !== projectId || source.kind !== 'docx') return false;
   if (source.status !== 'parsed' || source.isSampleData) return false;
   return source.sha256 === expectedSha256;
 }
@@ -126,21 +127,24 @@ function isArticleBindingSourceValid(ctx: {
   return Boolean(bytes) && bytes!.length === source.sizeBytes && sha256Buf(bytes!) === binding.docxSha256;
 }
 
+function resolveNativePlan(repository: ServerRouteContext['repository'], native: ResolvedExecutionDescriptor['native']) {
+  const composition = native.nativeComposition;
+  const plan = repository.getIssuePlan(composition.planId);
+  if (!plan || plan.version !== composition.planVersion) throw new Error('NATIVE_ISSUE_PLAN_SCOPE_CHANGED');
+  if (plan.projectId !== composition.projectId || plan.articles.length !== composition.articles.length) {
+    throw new Error('NATIVE_ISSUE_PLAN_SCOPE_CHANGED');
+  }
+  return plan;
+}
+
 async function buildIssueTextChecks(
   repository: ServerRouteContext['repository'],
   native: ResolvedExecutionDescriptor['native'],
 ): Promise<Array<NonNullable<NativePublishingRequest['issueTextChecks']>[number]>> {
-  const currentPlan = repository.getIssuePlan(native.nativeComposition.planId);
-  const planMatches =
-    Boolean(currentPlan) &&
-    currentPlan!.version === native.nativeComposition.planVersion &&
-    currentPlan!.projectId === native.nativeComposition.projectId &&
-    currentPlan!.articles.length === native.nativeComposition.articles.length;
-  if (!planMatches) throw new Error('NATIVE_ISSUE_PLAN_SCOPE_CHANGED');
-
+  const currentPlan = resolveNativePlan(repository, native);
   const issueTextChecks: Array<NonNullable<NativePublishingRequest['issueTextChecks']>[number]> = [];
   for (const binding of native.nativeComposition.articles) {
-    const planned = currentPlan!.articles.find((a) => a.articleId === binding.articleId);
+    const planned = currentPlan.articles.find((a) => a.articleId === binding.articleId);
     const source = repository.getFile(binding.docxFileId);
     const manuscript = repository.getArticle(binding.articleId);
     const bytes = repository.getFileBuffer(binding.docxFileId);
@@ -151,7 +155,7 @@ async function buildIssueTextChecks(
         manuscript,
         bytes,
         binding,
-        projectId: currentPlan!.projectId,
+        projectId: currentPlan.projectId,
         idmlSourceFileId: native.nativeComposition.idmlSourceFileId,
       })
     ) {

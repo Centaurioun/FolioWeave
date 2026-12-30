@@ -224,11 +224,9 @@ export async function reviewPendingManuscripts(ctx: {
     snapshot = window.snapshot;
     const blocked = window.items.filter((a) => isManuscriptItemBlocked(a, typography));
     if (blocked.length && !pending.length) firstBlockedOffset = offset;
-    for (const row of window.items) {
-      if (row.editorHold) held.push(row.position);
-      if (blocked.includes(row)) pending.push(row.position);
-      else reviewed.push(row.position);
-    }
+    held.push(...window.items.filter(row => row.editorHold).map(row => row.position));
+    pending.push(...blocked.map(row => row.position));
+    reviewed.push(...window.items.filter(row => !blocked.includes(row)).map(row => row.position));
   }
   // Finish independent checks without dropping held articles from the issue.
   if (!pending.length) return null;

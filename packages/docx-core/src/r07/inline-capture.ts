@@ -117,11 +117,9 @@ function inspectParagraphDefaultRunProperties(
   // Paragraph-level default run properties (<w:pPr><w:rPr>) — NOT inline run formatting!
   for (const rPrChild of getChildren(rPrNode)) {
     const rTag = getTagName(rPrChild);
-    if (matchesTag(rTag, 'b')) {
-      if (isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultBold = true;
-    } else if (matchesTag(rTag, 'i')) {
-      if (isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultItalic = true;
-    } else if (matchesTag(rTag, 'rPrChange')) {
+    if (matchesTag(rTag, 'b') && isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultBold = true;
+    if (matchesTag(rTag, 'i') && isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultItalic = true;
+    if (matchesTag(rTag, 'rPrChange')) {
       acc.hasTrackedChanges = true;
       acc.unsupportedFlags.add('pPr:rPrChange');
     }
@@ -134,13 +132,11 @@ function inspectSingleParagraphProperty(
 ): void {
   const tag = getTagName(child);
   if (matchesTag(tag, 'pStyle')) {
-    const val = getAttr(child, 'val');
-    if (val) acc.styleVal = val;
+    acc.styleVal = getAttr(child, 'val') || acc.styleVal;
     return;
   }
   if (matchesTag(tag, 'jc')) {
-    const val = getAttr(child, 'val');
-    if (val) acc.alignment = val;
+    acc.alignment = getAttr(child, 'val') || acc.alignment;
     return;
   }
   if (matchesTag(tag, 'rPr')) {
@@ -176,18 +172,9 @@ function inspectSingleRunProperty(
   flags: RunFormattingFlags,
 ): void {
   const pTag = getTagName(prop);
-  if (matchesTag(pTag, 'b')) {
-    if (isEnabledToggleAttr(prop)) flags.bold = true;
-    return;
-  }
-  if (matchesTag(pTag, 'i')) {
-    if (isEnabledToggleAttr(prop)) flags.italic = true;
-    return;
-  }
-  if (matchesTag(pTag, 'u')) {
-    if (isEnabledUnderlineAttr(prop)) flags.underline = true;
-    return;
-  }
+  if (matchesTag(pTag, 'b') && isEnabledToggleAttr(prop)) flags.bold = true;
+  if (matchesTag(pTag, 'i') && isEnabledToggleAttr(prop)) flags.italic = true;
+  if (matchesTag(pTag, 'u') && isEnabledUnderlineAttr(prop)) flags.underline = true;
   if (matchesTag(pTag, 'strike') || matchesTag(pTag, 'dstrike')) {
     acc.unsupportedFlags.add('strikethrough');
     return;

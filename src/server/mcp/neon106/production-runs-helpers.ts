@@ -229,10 +229,15 @@ export function validateImportedImageDispositions(params: {
     }
     used.add(image.sourceSha256);
   }
+  validateDeferredImages(used, params);
+}
+
+function validateDeferredImages(used: Set<string>, params: Parameters<typeof validateImportedImageDispositions>[0]): void {
+  const imported = new Set(params.importedImages.map(image => image.sourceSha256));
   for (const image of params.deferredImages) {
     if (
       used.has(image.sourceSha256) ||
-      !params.importedImages.some((a) => a.sourceSha256 === image.sourceSha256)
+      !imported.has(image.sourceSha256)
     ) {
       throw new IssueError('INVALID_IMAGE_DISPOSITION');
     }
