@@ -23,6 +23,62 @@ export type FrameCapacityResult =
   | { ok: true; estimate: FrameCapacityEstimate }
   | { ok: false; diagnostic: OverflowDiagnostic; estimate?: FrameCapacityEstimate };
 
+function hasValidFrameDimensions(frame: LayoutFrameGeometry): boolean {
+  if (!Number.isFinite(frame.widthPt) || frame.widthPt <= 0) return false;
+  if (!Number.isFinite(frame.heightPt) || frame.heightPt <= 0) return false;
+  if (!Number.isInteger(frame.columnCount) || frame.columnCount < 1) return false;
+  return Number.isFinite(frame.columnGutterPt) && frame.columnGutterPt >= 0;
+}
+
+function isPositiveFinite(value: number): boolean {
+  return Number.isFinite(value) && value > 0;
+}
+
+function buildInvalidGeometryResult(
+  frame: LayoutFrameGeometry,
+  detail: {
+    message: string;
+    suggestedAction: string;
+    blockedByConstraint: string;
+    estimate?: FrameCapacityEstimate;
+  }
+): FrameCapacityResult {
+  return {
+    ok: false,
+    ...(detail.estimate ? { estimate: detail.estimate } : {}),
+    diagnostic: {
+      code: 'INVALID_FRAME_GEOMETRY',
+      severity: 'error',
+      message: detail.message,
+      frameId: frame.frameId,
+      pageIndex: frame.pageIndex,
+      suggestedAction: detail.suggestedAction,
+      blockedByConstraint: detail.blockedByConstraint,
+    },
+  };
+}
+
+function buildZeroCapacityEstimate(
+  frame: LayoutFrameGeometry,
+  usableWidthPt: number,
+  usableHeightPt: number,
+  columnWidthPt: number
+): FrameCapacityEstimate {
+  return {
+    frameId: frame.frameId,
+    usableWidthPt,
+    usableHeightPt,
+    columnWidthPt,
+    columnCount: frame.columnCount,
+    charsPerLine: 0,
+    linesPerColumn: 0,
+    totalLines: 0,
+    approxTotalChars: 0,
+    nativeLayoutVerified: false,
+    proofLabel: 'approximate-structural-idml',
+  };
+}
+
 /**
  * Compute deterministic layout-aware per-frame line & character capacity from
  * frame geometry and locked typography. Never fabricates native verification.
@@ -31,29 +87,13 @@ export function estimateFrameCapacity(
   frame: LayoutFrameGeometry,
   typography: TypographyLockSpec
 ): FrameCapacityResult {
-  if (
-    !Number.isFinite(frame.widthPt) ||
-    !Number.isFinite(frame.heightPt) ||
-    frame.widthPt <= 0 ||
-    frame.heightPt <= 0 ||
-    !Number.isInteger(frame.columnCount) ||
-    frame.columnCount < 1 ||
-    !Number.isFinite(frame.columnGutterPt) ||
-    frame.columnGutterPt < 0
-  ) {
-    return {
-      ok: false,
-      diagnostic: {
-        code: 'INVALID_FRAME_GEOMETRY',
-        severity: 'error',
-        message: `Frame "${frame.frameId}" has invalid geometry (widthPt=${frame.widthPt}, heightPt=${frame.heightPt}, columnCount=${frame.columnCount}, columnGutterPt=${frame.columnGutterPt}).`,
-        frameId: frame.frameId,
-        pageIndex: frame.pageIndex,
-        suggestedAction:
-          'Provide positive frame dimensions, integer columnCount >= 1, and non-negative columnGutterPt.',
-        blockedByConstraint: 'frame-geometry',
-      },
-    };
+  if (!hasValidFrameDimensions(frame)) {
+    return buildInvalidGeometryResult(frame, {
+      message: `Frame "${frame.frameId}" has invalid geometry (widthPt=${frame.widthPt}, heightPt=${frame.heightPt}, columnCount=${frame.columnCount}, columnGutterPt=${frame.columnGutterPt}).`,
+      suggestedAction:
+        'Provide positive frame dimensions, integer columnCount >= 1, and non-negative columnGutterPt.',
+      blockedByConstraint: 'frame-geometry',
+    });
   }
 
   const usableWidthPt = frame.widthPt - typography.insetPt.left - typography.insetPt.right;
@@ -61,20 +101,13 @@ export function estimateFrameCapacity(
     (usableWidthPt - (frame.columnCount - 1) * frame.columnGutterPt) / frame.columnCount;
   const usableHeightPt = frame.heightPt - typography.insetPt.top - typography.insetPt.bottom;
 
-  if (!Number.isFinite(colW) || colW <= 0 || !Number.isFinite(usableHeightPt) || usableHeightPt <= 0) {
-    return {
-      ok: false,
-      diagnostic: {
-        code: 'INVALID_FRAME_GEOMETRY',
-        severity: 'error',
-        message: `Frame "${frame.frameId}" has non-positive usable area after insets/gutters (colW=${colW.toFixed(2)}pt, usableH=${usableHeightPt.toFixed(2)}pt).`,
-        frameId: frame.frameId,
-        pageIndex: frame.pageIndex,
-        suggestedAction:
-          'Increase frame dimensions or adjust template frame bounds (do not shrink locked insets or typography).',
-        blockedByConstraint: 'frame-usable-area',
-      },
-    };
+  if (!isPositiveFinite(colW) || !isPositiveFinite(usableHeightPt)) {
+    return buildInvalidGeometryResult(frame, {
+      message: `Frame "${frame.frameId}" has non-positive usable area after insets/gutters (colW=${colW.toFixed(2)}pt, usableH=${usableHeightPt.toFixed(2)}pt).`,
+      suggestedAction:
+        'Increase frame dimensions or adjust template frame bounds (do not shrink locked insets or typography).',
+      blockedByConstraint: 'frame-usable-area',
+    });
   }
 
   const baseCharWidthPt = typography.fontSizePt * typography.avgCharWidthRatio;
@@ -83,49 +116,20 @@ export function estimateFrameCapacity(
     0.1,
     baseCharWidthPt * typography.horizontalScale + trackingAdjustPt
   );
-
   const rawCharsPerLine = Math.floor(colW / effectiveCharWidthPt);
   const rawLinesPerColumn = Math.floor(usableHeightPt / typography.leadingPt);
 
-  if (
-    !Number.isFinite(rawCharsPerLine) ||
-    !Number.isFinite(rawLinesPerColumn) ||
-    rawCharsPerLine < 1 ||
-    rawLinesPerColumn < 1
-  ) {
-    return {
-      ok: false,
-      estimate: {
-        frameId: frame.frameId,
-        usableWidthPt,
-        usableHeightPt,
-        columnWidthPt: colW,
-        columnCount: frame.columnCount,
-        charsPerLine: 0,
-        linesPerColumn: 0,
-        totalLines: 0,
-        approxTotalChars: 0,
-        nativeLayoutVerified: false,
-        proofLabel: 'approximate-structural-idml',
-      },
-      diagnostic: {
-        code: 'INVALID_FRAME_GEOMETRY',
-        severity: 'error',
-        message: `Frame "${frame.frameId}" cannot physically fit a complete line or character under locked typography (charsPerLine=${rawCharsPerLine}, linesPerColumn=${rawLinesPerColumn}, colW=${colW.toFixed(2)}pt, usableH=${usableHeightPt.toFixed(2)}pt).`,
-        frameId: frame.frameId,
-        pageIndex: frame.pageIndex,
-        suggestedAction:
-          'Increase frame dimensions or adjust template frame bounds (do not shrink locked insets or typography).',
-        blockedByConstraint: 'frame-minimum-capacity',
-      },
-    };
+  if (!isPositiveFinite(rawCharsPerLine) || !isPositiveFinite(rawLinesPerColumn)) {
+    return buildInvalidGeometryResult(frame, {
+      estimate: buildZeroCapacityEstimate(frame, usableWidthPt, usableHeightPt, colW),
+      message: `Frame "${frame.frameId}" cannot physically fit a complete line or character under locked typography (charsPerLine=${rawCharsPerLine}, linesPerColumn=${rawLinesPerColumn}, colW=${colW.toFixed(2)}pt, usableH=${usableHeightPt.toFixed(2)}pt).`,
+      suggestedAction:
+        'Increase frame dimensions or adjust template frame bounds (do not shrink locked insets or typography).',
+      blockedByConstraint: 'frame-minimum-capacity',
+    });
   }
 
-  const charsPerLine = rawCharsPerLine;
-  const linesPerColumn = rawLinesPerColumn;
-  const totalLines = linesPerColumn * frame.columnCount;
-  const approxTotalChars = charsPerLine * totalLines;
-
+  const totalLines = rawLinesPerColumn * frame.columnCount;
   return {
     ok: true,
     estimate: {
@@ -134,14 +138,87 @@ export function estimateFrameCapacity(
       usableHeightPt,
       columnWidthPt: colW,
       columnCount: frame.columnCount,
-      charsPerLine,
-      linesPerColumn,
+      charsPerLine: rawCharsPerLine,
+      linesPerColumn: rawLinesPerColumn,
       totalLines,
-      approxTotalChars,
+      approxTotalChars: rawCharsPerLine * totalLines,
       nativeLayoutVerified: false,
       proofLabel: 'approximate-structural-idml',
     },
   };
+}
+
+function indexValidLinks(
+  frameIds: ReadonlySet<string>,
+  existingLinks: readonly ExistingFrameThreadLink[],
+  diagnostics: string[]
+): Map<string, ExistingFrameThreadLink> {
+  const linkById = new Map<string, ExistingFrameThreadLink>();
+  for (const link of existingLinks) {
+    if (!frameIds.has(link.frameId)) {
+      diagnostics.push(`Link references unknown frame "${link.frameId}".`);
+      continue;
+    }
+    if (linkById.has(link.frameId)) {
+      diagnostics.push(`Duplicate thread link entry for frame "${link.frameId}".`);
+      continue;
+    }
+    linkById.set(link.frameId, link);
+  }
+  return linkById;
+}
+
+function validateNeighborReciprocity(
+  link: ExistingFrameThreadLink,
+  direction: 'prev' | 'next',
+  frameIds: ReadonlySet<string>,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>
+): string | null {
+  const targetId = direction === 'prev' ? link.previousFrameId : link.nextFrameId;
+  if (targetId === null) return null;
+  const label = direction === 'prev' ? 'PreviousTextFrame' : 'NextTextFrame';
+  const neighbor = linkById.get(targetId);
+  if (!neighbor) {
+    return frameIds.has(targetId)
+      ? `Frame "${link.frameId}" ${label} "${targetId}" has no link entry in existingLinks.`
+      : `Frame "${link.frameId}" ${label} references unknown frame "${targetId}".`;
+  }
+  const reciprocalId = direction === 'prev' ? neighbor.nextFrameId : neighbor.previousFrameId;
+  if (reciprocalId !== link.frameId) {
+    const reciprocalLabel = direction === 'prev' ? 'next' : 'prev';
+    return `Non-reciprocal link: "${link.frameId}" -> ${direction} "${targetId}", but "${targetId}" ${reciprocalLabel} is "${String(reciprocalId)}".`;
+  }
+  return null;
+}
+
+function validateHeadTraversal(
+  head: ExistingFrameThreadLink,
+  headCount: number,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): void {
+  const visited = new Set<string>();
+  let current: string | null = head.frameId;
+  let hitUnknownFrame = false;
+  while (current !== null) {
+    if (visited.has(current)) {
+      diagnostics.push(`Thread cycle detected revisiting frame "${current}".`);
+      break;
+    }
+    const node = linkById.get(current);
+    if (!node) {
+      hitUnknownFrame = true;
+      break;
+    }
+    visited.add(current);
+    current = node.nextFrameId;
+  }
+  const isDisconnected = !hitUnknownFrame && headCount === 1 && visited.size !== linkById.size;
+  if (isDisconnected) {
+    diagnostics.push(
+      `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
+    );
+  }
 }
 
 /**
@@ -154,52 +231,15 @@ export function validateExistingLinks(
 ): { valid: boolean; diagnostics: string[] } {
   const diagnostics: string[] = [];
   const frameIds = new Set(initialFrames.map((f) => f.frameId));
-  const linkById = new Map<string, ExistingFrameThreadLink>();
-
-  for (const link of existingLinks) {
-    if (!frameIds.has(link.frameId)) {
-      diagnostics.push(`Link references unknown frame "${link.frameId}".`);
-      continue;
-    }
-    if (linkById.has(link.frameId)) {
-      diagnostics.push(`Duplicate thread link entry for frame "${link.frameId}".`);
-      continue;
-    }
-    linkById.set(link.frameId, link);
-  }
+  const linkById = indexValidLinks(frameIds, existingLinks, diagnostics);
 
   for (const link of linkById.values()) {
-    if (link.previousFrameId !== null) {
-      const prev = linkById.get(link.previousFrameId);
-      if (!prev) {
-        diagnostics.push(
-          frameIds.has(link.previousFrameId)
-            ? `Frame "${link.frameId}" PreviousTextFrame "${link.previousFrameId}" has no link entry in existingLinks.`
-            : `Frame "${link.frameId}" PreviousTextFrame references unknown frame "${link.previousFrameId}".`
-        );
-      } else if (prev.nextFrameId !== link.frameId) {
-        diagnostics.push(
-          `Non-reciprocal link: "${link.frameId}" -> prev "${link.previousFrameId}", but "${link.previousFrameId}" next is "${String(prev.nextFrameId)}".`
-        );
-      }
-    }
-    if (link.nextFrameId !== null) {
-      const next = linkById.get(link.nextFrameId);
-      if (!next) {
-        diagnostics.push(
-          frameIds.has(link.nextFrameId)
-            ? `Frame "${link.frameId}" NextTextFrame "${link.nextFrameId}" has no link entry in existingLinks.`
-            : `Frame "${link.frameId}" NextTextFrame references unknown frame "${link.nextFrameId}".`
-        );
-      } else if (next.previousFrameId !== link.frameId) {
-        diagnostics.push(
-          `Non-reciprocal link: "${link.frameId}" -> next "${link.nextFrameId}", but "${link.nextFrameId}" prev is "${String(next.previousFrameId)}".`
-        );
-      }
-    }
+    const prevError = validateNeighborReciprocity(link, 'prev', frameIds, linkById);
+    if (prevError) diagnostics.push(prevError);
+    const nextError = validateNeighborReciprocity(link, 'next', frameIds, linkById);
+    if (nextError) diagnostics.push(nextError);
   }
 
-  // Detect cycles and multiple heads
   const heads = [...linkById.values()].filter((l) => l.previousFrameId === null);
   if (linkById.size > 0 && heads.length === 0) {
     diagnostics.push('Thread cycle detected: no head frame (previousFrameId === null).');
@@ -210,43 +250,17 @@ export function validateExistingLinks(
   }
 
   for (const head of heads) {
-    const visited = new Set<string>();
-    let current: string | null = head.frameId;
-    let hitUnknownFrame = false;
-    while (current !== null) {
-      if (visited.has(current)) {
-        diagnostics.push(`Thread cycle detected revisiting frame "${current}".`);
-        break;
-      }
-      const node = linkById.get(current);
-      if (!node) {
-        hitUnknownFrame = true;
-        break;
-      }
-      visited.add(current);
-      current = node.nextFrameId;
-    }
-    if (!hitUnknownFrame && heads.length === 1 && visited.size !== linkById.size) {
-      diagnostics.push(
-        `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
-      );
-    }
+    validateHeadTraversal(head, heads.length, linkById, diagnostics);
   }
 
   return { valid: diagnostics.length === 0, diagnostics };
 }
 
-/**
- * Exact 1:1 source-text bijection verifier.
- * Concatenates placed segments verbatim per block (NO `.trim()`, NO whitespace
- * collapsing, NO NFC/NFD normalization) and compares against original source
- * blocks in exact `orderIndex` order.
- */
-export function verifySourceTextBijection(
-  sourceBlocks: readonly EditorialFlowBlock[],
-  frameAssignments: readonly FrameFlowAssignment[]
-): SourceTextFidelityCheck {
-  const orderedSource = [...sourceBlocks].sort((a, b) => a.orderIndex - b.orderIndex);
+function collectPlacedSegments(frameAssignments: readonly FrameFlowAssignment[]): {
+  segmentsByBlock: Map<string, PlacedBlockSegment[]>;
+  placedOrder: string[];
+  seenBlocks: Set<string>;
+} {
   const segmentsByBlock = new Map<string, PlacedBlockSegment[]>();
   const placedOrder: string[] = [];
   const seenBlocks = new Set<string>();
@@ -262,11 +276,53 @@ export function verifySourceTextBijection(
       }
     }
   }
+  return { segmentsByBlock, placedOrder, seenBlocks };
+}
+
+function hasDiscontinuousSegmentIndices(sortedSegs: readonly PlacedBlockSegment[]): boolean {
+  const seenIndices = new Set<number>();
+  for (let i = 0; i < sortedSegs.length; i++) {
+    const idx = sortedSegs[i].segmentIndex;
+    if (seenIndices.has(idx) || idx !== i) return true;
+    seenIndices.add(idx);
+  }
+  return false;
+}
+
+function findReorderedBlockIds(
+  sourceIds: readonly string[],
+  placedOrder: readonly string[],
+  seenBlocks: ReadonlySet<string>
+): string[] {
+  const sourceIdSet = new Set(sourceIds);
+  const commonSourceOrder = sourceIds.filter((id) => seenBlocks.has(id));
+  const commonPlacedOrder = placedOrder.filter((id) => sourceIdSet.has(id));
+  const reordered: string[] = [];
+  const limit = Math.min(commonSourceOrder.length, commonPlacedOrder.length);
+  for (let i = 0; i < limit; i++) {
+    if (commonSourceOrder[i] !== commonPlacedOrder[i]) {
+      reordered.push(commonPlacedOrder[i]);
+    }
+  }
+  return reordered;
+}
+
+/**
+ * Exact 1:1 source-text bijection verifier.
+ * Concatenates placed segments verbatim per block (NO `.trim()`, NO whitespace
+ * collapsing, NO NFC/NFD normalization) and compares against original source
+ * blocks in exact `orderIndex` order.
+ */
+export function verifySourceTextBijection(
+  sourceBlocks: readonly EditorialFlowBlock[],
+  frameAssignments: readonly FrameFlowAssignment[]
+): SourceTextFidelityCheck {
+  const orderedSource = [...sourceBlocks].sort((a, b) => a.orderIndex - b.orderIndex);
+  const { segmentsByBlock, placedOrder, seenBlocks } = collectPlacedSegments(frameAssignments);
 
   const missingBlockIds: string[] = [];
   const duplicatedBlockIds: string[] = [];
   const mismatchedBlockIds: string[] = [];
-  const reorderedBlockIds: string[] = [];
 
   for (const src of orderedSource) {
     const segs = segmentsByBlock.get(src.sourceBlockId);
@@ -274,23 +330,11 @@ export function verifySourceTextBijection(
       missingBlockIds.push(src.sourceBlockId);
       continue;
     }
-
-    // Check segment index continuity (0, 1, ..., n-1) with no duplicates
     const sortedSegs = [...segs].sort((a, b) => a.segmentIndex - b.segmentIndex);
-    const seenSegIndices = new Set<number>();
-    let hasDuplicate = false;
-    for (let i = 0; i < sortedSegs.length; i++) {
-      if (seenSegIndices.has(sortedSegs[i].segmentIndex) || sortedSegs[i].segmentIndex !== i) {
-        hasDuplicate = true;
-      }
-      seenSegIndices.add(sortedSegs[i].segmentIndex);
-    }
-    if (hasDuplicate) {
+    if (hasDiscontinuousSegmentIndices(sortedSegs)) {
       duplicatedBlockIds.push(src.sourceBlockId);
     }
-
-    const reconstructed = sortedSegs.map((s) => s.text).join('');
-    if (reconstructed !== src.text) {
+    if (sortedSegs.map((s) => s.text).join('') !== src.text) {
       mismatchedBlockIds.push(src.sourceBlockId);
     }
   }
@@ -303,14 +347,7 @@ export function verifySourceTextBijection(
     }
   }
 
-  const commonSourceOrder = sourceIds.filter((id) => seenBlocks.has(id));
-  const commonPlacedOrder = placedOrder.filter((id) => sourceIdSet.has(id));
-  for (let i = 0; i < Math.min(commonSourceOrder.length, commonPlacedOrder.length); i++) {
-    if (commonSourceOrder[i] !== commonPlacedOrder[i]) {
-      reorderedBlockIds.push(commonPlacedOrder[i]);
-    }
-  }
-
+  const reorderedBlockIds = findReorderedBlockIds(sourceIds, placedOrder, seenBlocks);
   const sourceCharCount = orderedSource.reduce((acc, b) => acc + b.text.length, 0);
   const placedCharCount = frameAssignments.reduce(
     (acc, f) => acc + f.segments.reduce((sAcc, s) => sAcc + s.text.length, 0),
@@ -355,19 +392,10 @@ export type SolverInputValidationResult =
       readonly threadInvalidDiagnostics?: string[];
     };
 
-/**
- * Run all pre-flight solver constraints in strict canonical order:
- * 0. Proposed typography mutation lock & typography schema
- * 1. Existing frame thread links
- * 2. Duplicate block IDs and unsupported block roles
- * 3. Non-empty initial frames, unique frame IDs, and frame capacity estimates
- */
-export function validateSolverInputs(
+function validateTypographyConstraints(
   input: SolveOverflowLayoutInput,
-  snapshot: TypographyLockSpec,
-  orderedBlocks: readonly EditorialFlowBlock[]
-): SolverInputValidationResult {
-  // 0. Validate typography lock schema & reject proposed mutations
+  snapshot: TypographyLockSpec
+): SolverInputValidationResult | null {
   if (input.proposedTypography !== undefined) {
     const mutations = diffTypographyLock(snapshot, input.proposedTypography);
     if (mutations.length > 0) {
@@ -402,28 +430,34 @@ export function validateSolverInputs(
       },
     };
   }
+  return null;
+}
 
-  // 1. Validate existing frame links (if provided)
-  if (input.existingLinks && input.existingLinks.length > 0) {
-    const linkCheck = validateExistingLinks(input.initialFrames, input.existingLinks);
-    if (!linkCheck.valid) {
-      return {
-        ok: false,
-        threadInvalidDiagnostics: linkCheck.diagnostics,
-        diagnostic: {
-          code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
-          severity: 'error',
-          message: `Existing frame thread is invalid: ${linkCheck.diagnostics.join(' | ')}`,
-          storyId: input.storyId,
-          suggestedAction:
-            'Repair reciprocal PreviousTextFrame / NextTextFrame links and remove cycles or multiple heads before running layout.',
-          blockedByConstraint: 'story-thread-integrity',
-        },
-      };
-    }
-  }
+function validateThreadLinksConstraint(
+  input: SolveOverflowLayoutInput
+): SolverInputValidationResult | null {
+  if (!input.existingLinks || input.existingLinks.length === 0) return null;
+  const linkCheck = validateExistingLinks(input.initialFrames, input.existingLinks);
+  if (linkCheck.valid) return null;
+  return {
+    ok: false,
+    threadInvalidDiagnostics: linkCheck.diagnostics,
+    diagnostic: {
+      code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
+      severity: 'error',
+      message: `Existing frame thread is invalid: ${linkCheck.diagnostics.join(' | ')}`,
+      storyId: input.storyId,
+      suggestedAction:
+        'Repair reciprocal PreviousTextFrame / NextTextFrame links and remove cycles or multiple heads before running layout.',
+      blockedByConstraint: 'story-thread-integrity',
+    },
+  };
+}
 
-  // 2. Check blocks for duplicate IDs or unsupported roles
+function validateInputBlocks(
+  input: SolveOverflowLayoutInput,
+  orderedBlocks: readonly EditorialFlowBlock[]
+): SolverInputValidationResult | null {
   const seenBlockIds = new Set<string>();
   for (const block of orderedBlocks) {
     if (seenBlockIds.has(block.sourceBlockId)) {
@@ -458,8 +492,13 @@ export function validateSolverInputs(
       };
     }
   }
+  return null;
+}
 
-  // 3. Validate initial frames
+function validateInitialFrameList(
+  input: SolveOverflowLayoutInput,
+  snapshot: TypographyLockSpec
+): SolverInputValidationResult {
   if (input.initialFrames.length === 0) {
     return {
       ok: false,
@@ -500,11 +539,28 @@ export function validateSolverInputs(
         diagnostic: { ...cap.diagnostic, storyId: input.storyId },
       };
     }
-    validatedFrames.push({
-      geometry: frameGeom,
-      capacity: cap.estimate,
-    });
+    validatedFrames.push({ geometry: frameGeom, capacity: cap.estimate });
   }
 
   return { ok: true, initialFrames: validatedFrames };
+}
+
+/**
+ * Run all pre-flight solver constraints in strict canonical order:
+ * 0. Proposed typography mutation lock & typography schema
+ * 1. Existing frame thread links
+ * 2. Duplicate block IDs and unsupported block roles
+ * 3. Non-empty initial frames, unique frame IDs, and frame capacity estimates
+ */
+export function validateSolverInputs(
+  input: SolveOverflowLayoutInput,
+  snapshot: TypographyLockSpec,
+  orderedBlocks: readonly EditorialFlowBlock[]
+): SolverInputValidationResult {
+  return (
+    validateTypographyConstraints(input, snapshot) ??
+    validateThreadLinksConstraint(input) ??
+    validateInputBlocks(input, orderedBlocks) ??
+    validateInitialFrameList(input, snapshot)
+  );
 }
