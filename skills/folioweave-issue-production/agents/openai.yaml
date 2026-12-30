@@ -1,0 +1,4 @@
+interface:
+  display_name: "FolioWeave Issue Production"
+  short_description: "Plan a magazine issue or review a revision"
+  default_prompt: "Use $folioweave-issue-production to plan the next issue."
