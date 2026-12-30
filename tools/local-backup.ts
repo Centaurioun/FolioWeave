@@ -1,10 +1,21 @@
+import { recoverLatest } from '../src/server/recovery-vault.ts';
+import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
 import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 
-const USAGE = 'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root>';
+const USAGE = 'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | recover-latest <private-vault> <separate-private-parent>';
+
+const VALID_OPERATIONS = new Set([
+  'create',
+  'restore',
+  'create-application',
+  'restore-application',
+  'recovery-point',
+  'recover-latest',
+]);
 
 async function main(): Promise<void> {
   const [operation, ...args] = process.argv.slice(2);
-  if (!['create', 'restore', 'create-application', 'restore-application'].includes(operation ?? '')) {
+  if (!VALID_OPERATIONS.has(operation ?? '')) {
     throw new Error(USAGE);
   }
   let excludeOrphanArtifacts = false;
@@ -27,6 +38,18 @@ async function main(): Promise<void> {
     throw new Error(`--exclude-orphan-artifacts is only supported for create-application. ${USAGE}`);
   }
   const [source, destination] = positional as [string, string];
+  if (operation === 'recover-latest') {
+    const result = await recoverLatest(source, destination);
+    process.stdout.write(JSON.stringify(result) + '\n');
+    if (!result.verified) process.exitCode = 2;
+    return;
+  }
+  if (operation === 'recovery-point') {
+    const point = await createRecoveryPoint(source, destination);
+    process.stdout.write(JSON.stringify(point) + '\n');
+    if (!point.verified) process.exitCode = 2;
+    return;
+  }
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)
     : operation === 'restore'
