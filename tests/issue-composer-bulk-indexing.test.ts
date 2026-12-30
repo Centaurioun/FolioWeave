@@ -208,12 +208,31 @@ test('bulk Story apply, bulk role-style apply, cross-article copy, and sibling a
   assert.equal(mappings.filter((m) => m.articleId === 'art-1' && m.storyId === 'u100').length, 3);
 
   // 2. Bulk role-style apply on art-1
-  mappings = applyBulkRoleStyleToArticle(mappings, art1, 'heading', 'p-h1', null);
-  mappings = applyBulkRoleStyleToArticle(mappings, art1, 'body', 'p-body', 'c-emph');
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: art1,
+    role: 'heading',
+    styleId: 'p-h1',
+    characterStyleId: null,
+  });
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: art1,
+    role: 'body',
+    styleId: 'p-body',
+    characterStyleId: 'c-emph',
+  });
 
   // 3. Copy role styles from art-1 to art-2, then assign Story to art-2 via auto-sync on single block
   mappings = copyRoleStylesFromArticle(mappings, art1, art2);
-  mappings = updateMappingWithSync(mappings, art2, art2.segments[0]!, 'storyId', 'u200', true);
+  mappings = updateMappingWithSync({
+    mappings,
+    article: art2,
+    block: art2.segments[0]!,
+    field: 'storyId',
+    value: 'u200',
+    autoSync: true,
+  });
 
   // Verify auto-sync propagated u200 to all 3 blocks of art-2 without touching art-1
   assert.equal(mappings.filter((m) => m.articleId === 'art-2' && m.storyId === 'u200').length, 3);
@@ -241,7 +260,14 @@ test('bulk Story apply, bulk role-style apply, cross-article copy, and sibling a
   assert.doesNotThrow(() => IssueCompositionRequestSchema.parse(request));
 
   // 5. Verify autoSync=false updates only a single block and triggers roleStylesConsistent=false
-  const unsynced = updateMappingWithSync(mappings, art2, art2.segments[1]!, 'styleId', 'p-quote', false);
+  const unsynced = updateMappingWithSync({
+    mappings,
+    article: art2,
+    block: art2.segments[1]!,
+    field: 'styleId',
+    value: 'p-quote',
+    autoSync: false,
+  });
   const unsyncedReadiness = computeArticleReadiness(
     [art1, art2],
     indexMappingsByArticleAndBlock(unsynced)
@@ -374,8 +400,20 @@ test('O(N) indexed readiness and otherArticleStoryIds scale cleanly to 500+ bloc
 
   let mappings: ComposerMapping[] = [];
   mappings = applyBulkStoryToArticle(mappings, art1, 'u1');
-  mappings = applyBulkRoleStyleToArticle(mappings, art1, 'heading', 'p-h1', null);
-  mappings = applyBulkRoleStyleToArticle(mappings, art1, 'body', 'p-body', null);
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: art1,
+    role: 'heading',
+    styleId: 'p-h1',
+    characterStyleId: null,
+  });
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: art1,
+    role: 'body',
+    styleId: 'p-body',
+    characterStyleId: null,
+  });
   mappings = applyBulkStoryToArticle(mappings, art2, 'u2');
   mappings = copyRoleStylesFromArticle(mappings, art1, art2);
 
@@ -468,7 +506,13 @@ test('R66: mixed emphasized+plain blocks preserve per-block character style, bin
 
   let mappings: ComposerMapping[] = [];
   mappings = applyBulkStoryToArticle(mappings, mixedArticle, 'u100');
-  mappings = applyBulkRoleStyleToArticle(mappings, mixedArticle, 'body', 'p-body', 'c-emph');
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: mixedArticle,
+    role: 'body',
+    styleId: 'p-body',
+    characterStyleId: 'c-emph',
+  });
 
   const indexed = indexMappingsByArticleAndBlock(mappings);
   const readiness = computeArticleReadiness([mixedArticle], indexed);
@@ -526,13 +570,13 @@ test('R66: mixed emphasized+plain blocks preserve per-block character style, bin
       },
     }),
   ]);
-  const ambMappings = applyBulkRoleStyleToArticle(
-    applyBulkStoryToArticle([], ambiguousArticle, 'u100'),
-    ambiguousArticle,
-    'body',
-    'p-body',
-    'c-emph'
-  );
+  const ambMappings = applyBulkRoleStyleToArticle({
+    mappings: applyBulkStoryToArticle([], ambiguousArticle, 'u100'),
+    article: ambiguousArticle,
+    role: 'body',
+    styleId: 'p-body',
+    characterStyleId: 'c-emph',
+  });
   const ambReadiness = computeArticleReadiness(
     [ambiguousArticle],
     indexMappingsByArticleAndBlock(ambMappings)
@@ -673,8 +717,20 @@ test('partial inline runs and named DOCX character styles map through issue-comp
 
   let mappings: ComposerMapping[] = [];
   mappings = applyBulkStoryToArticle(mappings, parsedArticle, 'u100');
-  mappings = applyBulkRoleStyleToArticle(mappings, parsedArticle, 'headline', 'p-h1', null);
-  mappings = applyBulkRoleStyleToArticle(mappings, parsedArticle, 'body', 'p-body', null);
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: parsedArticle,
+    role: 'headline',
+    styleId: 'p-h1',
+    characterStyleId: null,
+  });
+  mappings = applyBulkRoleStyleToArticle({
+    mappings,
+    article: parsedArticle,
+    role: 'body',
+    styleId: 'p-body',
+    characterStyleId: null,
+  });
   const indexed = indexMappingsByArticleAndBlock(mappings);
   const compiledContractsByArticleId = new Map<string, CompiledManuscriptCompositionContract>([
     [parsedArticle.articleId, compiled.contract],

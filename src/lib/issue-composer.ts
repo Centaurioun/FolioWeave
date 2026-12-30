@@ -1,15 +1,9 @@
 import {
-  type CompiledManuscriptCompositionContract,
   type CompositionEmphasisStyleMappings,
   ContentSegment,
-  digestIssueCompositionProposal,
   IdmlStoryRecord,
   IdmlStyleRecord,
-  IssueCompositionRequest,
-  IssueCompositionRequestSchema,
-  SCHEMA_VERSION,
   StructuredArticle,
-  UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import {
@@ -57,6 +51,13 @@ export {
   sanitizeEmphasisStyleMappings,
   summarizeIssueEmphasisRequirements,
 };
+
+export {
+  buildIssueCompositionProposal,
+  type BuildProposalParams,
+  computeArticleReadiness,
+  type ComputeArticleReadinessOptions,
+} from './issue-composer-readiness.ts';
 
 export interface ComposerMapping {
   articleId: string;
@@ -114,18 +115,21 @@ export interface PaginationSlice<T> {
   endIndex: number;
 }
 
+const BLOCKED_SEGMENT_ROLES = new Set<string>(['table', 'footnote', 'endnote', 'unsupported']);
+
+function hasBlockedInlineFormatting(block: ContentSegment): boolean {
+  return block.inlineFormatting.hasLinks || block.inlineFormatting.hasFootnoteRefs;
+}
+
+function hasUnsupportedBlockAnnotations(block: ContentSegment): boolean {
+  return block.unsupportedFormattingFlags.length > 0 || block.revisions.length > 0;
+}
+
 export function blockIsBlocked(block: ContentSegment): boolean {
-  return (
-    block.preservationStatus !== 'preserved' ||
-    block.unsupportedFormattingFlags.length > 0 ||
-    block.inlineFormatting.hasLinks ||
-    block.inlineFormatting.hasFootnoteRefs ||
-    block.role === 'table' ||
-    block.role === 'footnote' ||
-    block.role === 'endnote' ||
-    block.role === 'unsupported' ||
-    block.revisions.length > 0
-  );
+  if (block.preservationStatus !== 'preserved') return true;
+  if (BLOCKED_SEGMENT_ROLES.has(block.role)) return true;
+  if (hasBlockedInlineFormatting(block)) return true;
+  return hasUnsupportedBlockAnnotations(block);
 }
 
 export function blockNeedsCharacterStyle(block: ContentSegment): boolean {
@@ -157,11 +161,11 @@ export function isBlockMapped(
   mapping: ComposerMapping | undefined,
   skipPerBlockCharacterStyle = false
 ): boolean {
-  if (!mapping?.storyId || !mapping.styleId) return false;
-  if (!skipPerBlockCharacterStyle && blockNeedsCharacterStyle(block) && !mapping.characterStyleId) {
-    return false;
-  }
-  return true;
+  if (!mapping?.storyId) return false;
+  if (!mapping.styleId) return false;
+  if (skipPerBlockCharacterStyle) return true;
+  if (!blockNeedsCharacterStyle(block)) return true;
+  return Boolean(mapping.characterStyleId);
 }
 
 export function makeMappingKey(articleId: string, sourceBlockId: string): string {
@@ -172,13 +176,14 @@ export function getSortedArticleBlocks(article: StructuredArticle): ContentSegme
   return [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex);
 }
 
+function isActiveEditableStory(story: IdmlStoryRecord): boolean {
+  if (!story.isActive) return false;
+  if (story.editSafety !== 'safe-editable') return false;
+  return story.unsupportedConstructs.length === 0;
+}
+
 export function getActiveEditableStories(stories: IdmlStoryRecord[]): IdmlStoryRecord[] {
-  return stories.filter(
-    (story) =>
-      story.isActive &&
-      story.editSafety === 'safe-editable' &&
-      story.unsupportedConstructs.length === 0
-  );
+  return stories.filter(isActiveEditableStory);
 }
 
 export function indexMappingsByArticleAndBlock(
@@ -214,205 +219,13 @@ export function buildOtherArticleStoryIds(
 ): Set<string> {
   const used = new Set<string>();
   for (const mapping of mappings) {
-    if (
-      mapping.storyId &&
-      mapping.articleId !== currentArticleId &&
-      selectedArticleIdSet.has(mapping.articleId)
-    ) {
+    if (!mapping.storyId) continue;
+    if (mapping.articleId === currentArticleId) continue;
+    if (selectedArticleIdSet.has(mapping.articleId)) {
       used.add(mapping.storyId);
     }
   }
   return used;
-}
-
-export interface ComputeArticleReadinessOptions {
-  compiledContractsByArticleId?: ReadonlyMap<string, CompiledManuscriptCompositionContract | null | undefined>;
-  emphasisMappingsByArticleId?: Record<string, ArticleEmphasisStyleMappingState | undefined>;
-  issueEmphasisPalette?: IssueEmphasisPaletteState;
-  emphasisOverridesByArticleId?: Record<string, ArticleEmphasisOverrideState | undefined>;
-}
-
-export function computeArticleReadiness(
-  selectedArticles: StructuredArticle[],
-  mappingsByArticleAndBlock: Map<string, ComposerMapping>,
-  options: ComputeArticleReadinessOptions = {}
-): ArticleReadinessItem[] {
-  const {
-    compiledContractsByArticleId,
-    emphasisMappingsByArticleId,
-    issueEmphasisPalette,
-    emphasisOverridesByArticleId,
-  } = options;
-
-  return selectedArticles.map((article) => {
-    const blocks = getSortedArticleBlocks(article);
-    const mappingByBlockId = new Map<string, ComposerMapping>();
-    const storyIds = new Set<string>();
-    const roleTracker = new Map<
-      string,
-      {
-        paragraphStyleId: string | null;
-        characterStyleId: string | null;
-        blockCount: number;
-        characterStyleBlockCount: number;
-        distinctEmphasisKeys: BlockDirectEmphasisKey[];
-        consistent: boolean;
-      }
-    >();
-
-    const compiledContract = compiledContractsByArticleId?.get(article.articleId) ?? null;
-
-    let blockedCount = 0;
-    let roleStylesConsistent = true;
-
-    for (const block of blocks) {
-      const mapping = mappingsByArticleAndBlock.get(
-        makeMappingKey(article.articleId, block.sourceBlockId)
-      );
-      if (mapping) {
-        mappingByBlockId.set(block.sourceBlockId, mapping);
-        if (mapping.storyId) {
-          storyIds.add(mapping.storyId);
-        }
-      }
-
-      const blocked = blockIsBlocked(block);
-      if (blocked) {
-        blockedCount += 1;
-      }
-
-      let tracker = roleTracker.get(block.role);
-      if (!tracker) {
-        tracker = {
-          paragraphStyleId: null,
-          characterStyleId: null,
-          blockCount: 0,
-          characterStyleBlockCount: 0,
-          distinctEmphasisKeys: [],
-          consistent: true,
-        };
-        roleTracker.set(block.role, tracker);
-      }
-      tracker.blockCount += 1;
-
-      if (mapping?.styleId) {
-        if (tracker.paragraphStyleId === null) {
-          tracker.paragraphStyleId = mapping.styleId;
-        } else if (tracker.paragraphStyleId !== mapping.styleId) {
-          tracker.consistent = false;
-          roleStylesConsistent = false;
-        }
-      }
-
-      const emphasisKey = getBlockDirectEmphasisKey(block);
-      if (emphasisKey !== null) {
-        tracker.characterStyleBlockCount += 1;
-        if (!tracker.distinctEmphasisKeys.includes(emphasisKey)) {
-          tracker.distinctEmphasisKeys.push(emphasisKey);
-        }
-        const effectiveCharStyleId = mapping?.characterStyleId ?? null;
-        if (effectiveCharStyleId) {
-          if (tracker.characterStyleId === null) {
-            tracker.characterStyleId = effectiveCharStyleId;
-          } else if (tracker.characterStyleId !== effectiveCharStyleId) {
-            tracker.consistent = false;
-            roleStylesConsistent = false;
-          }
-        }
-      }
-    }
-
-    const roleSummaries: RoleStyleSummary[] = [];
-    for (const [role, tracker] of roleTracker.entries()) {
-      const mixedCharacterStyleBlocks =
-        tracker.characterStyleBlockCount > 0 &&
-        tracker.characterStyleBlockCount < tracker.blockCount;
-      const hasAmbiguousDirectEmphasis = tracker.distinctEmphasisKeys.length > 1;
-      roleSummaries.push({
-        role,
-        paragraphStyleId: tracker.paragraphStyleId,
-        characterStyleId: tracker.characterStyleId,
-        blockCount: tracker.blockCount,
-        characterStyleBlockCount: tracker.characterStyleBlockCount,
-        mixedCharacterStyleBlocks,
-        distinctEmphasisKeys: tracker.distinctEmphasisKeys,
-        hasAmbiguousDirectEmphasis,
-        consistent: tracker.consistent,
-      });
-    }
-
-    const emphasisRequirements = extractArticleEmphasisRequirements(
-      blocks,
-      compiledContract,
-      roleSummaries.map((summary) => ({
-        groupKey: summary.role,
-        distinctEmphasisKeys: summary.distinctEmphasisKeys,
-        hasAmbiguousDirectEmphasis: summary.hasAmbiguousDirectEmphasis,
-      }))
-    );
-
-    const resolvedEmphasis = resolveArticleEmphasisState({
-      requirements: emphasisRequirements,
-      issuePalette: issueEmphasisPalette,
-      articleOverrides: emphasisOverridesByArticleId?.[article.articleId],
-      legacyArticleEmphasis: emphasisMappingsByArticleId?.[article.articleId],
-    });
-    const sanitizedEmphasis = resolvedEmphasis.mappings;
-
-    const missingEmphasisCount =
-      resolvedEmphasis.missingDirectKeys.length + resolvedEmphasis.missingCharacterStyles.length;
-
-    let ambiguousEmphasisRolesCount = 0;
-    for (const summary of roleSummaries) {
-      const ambiguityCovered = isRoleAmbiguityCoveredByEmphasisMappings(
-        summary,
-        emphasisRequirements,
-        sanitizedEmphasis
-      );
-      if (summary.hasAmbiguousDirectEmphasis && !ambiguityCovered) {
-        ambiguousEmphasisRolesCount += 1;
-      }
-    }
-
-    let unmappedCount = 0;
-    for (const block of blocks) {
-      const mapping = mappingByBlockId.get(block.sourceBlockId);
-      const emphasisKey = getBlockDirectEmphasisKey(block);
-      const blockEmphasisCoveredByArticle =
-        emphasisRequirements.requiresEmphasisMappings ||
-        (emphasisKey !== null && Boolean(sanitizedEmphasis?.[emphasisKey]));
-      if (!isBlockMapped(block, mapping, blockEmphasisCoveredByArticle)) {
-        unmappedCount += 1;
-      }
-    }
-
-    const targetStoryId = storyIds.size === 1 ? [...storyIds][0] ?? '' : [...storyIds][0] ?? '';
-    const ready =
-      blocks.length > 0 &&
-      blockedCount === 0 &&
-      ambiguousEmphasisRolesCount === 0 &&
-      missingEmphasisCount === 0 &&
-      storyIds.size === 1 &&
-      unmappedCount === 0 &&
-      roleStylesConsistent;
-
-    return {
-      article,
-      blocks,
-      mappingByBlockId,
-      roleSummaries,
-      emphasisRequirements,
-      resolvedEmphasis,
-      targetStoryId,
-      storyCount: storyIds.size,
-      ready,
-      blockedCount,
-      unmappedCount,
-      missingEmphasisCount,
-      ambiguousEmphasisRolesCount,
-      roleStylesConsistent,
-    };
-  });
 }
 
 export interface SeedMappingsFromPlanParams {
@@ -420,6 +233,82 @@ export interface SeedMappingsFromPlanParams {
   articles: StructuredArticle[];
   activeEditableStories: IdmlStoryRecord[];
   existingMappings?: ComposerMapping[];
+}
+
+function indexRealArticlesById(articles: StructuredArticle[]): Map<string, StructuredArticle> {
+  const map = new Map<string, StructuredArticle>();
+  for (const article of articles) {
+    if (!article.isSampleData) map.set(article.articleId, article);
+  }
+  return map;
+}
+
+function countPlannedStoryClaims(
+  plan: VersionedIssuePlan,
+  editableStoryIds: Set<string>,
+  articlesById: Map<string, StructuredArticle>
+): Map<string, number> {
+  const claims = new Map<string, number>();
+  for (const item of plan.articles) {
+    const storyId = item.targetStoryId?.trim() ?? '';
+    if (!storyId) continue;
+    if (!editableStoryIds.has(storyId)) continue;
+    if (!articlesById.has(item.articleId)) continue;
+    claims.set(storyId, (claims.get(storyId) ?? 0) + 1);
+  }
+  return claims;
+}
+
+function buildExistingStoryOwners(mappings: ComposerMapping[]): Map<string, Set<string>> {
+  const ownersByStory = new Map<string, Set<string>>();
+  for (const mapping of mappings) {
+    if (!mapping.storyId) continue;
+    let owners = ownersByStory.get(mapping.storyId);
+    if (!owners) {
+      owners = new Set<string>();
+      ownersByStory.set(mapping.storyId, owners);
+    }
+    owners.add(mapping.articleId);
+  }
+  return ownersByStory;
+}
+
+function hasOtherStoryOwner(owners: Set<string> | undefined, articleId: string): boolean {
+  if (!owners) return false;
+  for (const ownerId of owners) {
+    if (ownerId !== articleId) return true;
+  }
+  return false;
+}
+
+function seedArticleBlocksWithStory(
+  nextByKey: Map<string, ComposerMapping>,
+  article: StructuredArticle,
+  storyId: string
+): void {
+  for (const block of article.segments) {
+    const key = makeMappingKey(article.articleId, block.sourceBlockId);
+    const current = nextByKey.get(key);
+    if (current?.storyId) continue;
+    nextByKey.set(key, {
+      articleId: article.articleId,
+      sourceBlockId: block.sourceBlockId,
+      storyId,
+      styleId: current?.styleId ?? null,
+      characterStyleId: current?.characterStyleId ?? null,
+    });
+  }
+}
+
+function canSeedPlanArticle(
+  storyId: string,
+  articleId: string,
+  editableStoryIds: Set<string>,
+  plannedStoryClaims: Map<string, number>
+): boolean {
+  if (!storyId) return false;
+  if (!editableStoryIds.has(storyId)) return false;
+  return (plannedStoryClaims.get(storyId) ?? 0) === 1 && Boolean(articleId);
 }
 
 /**
@@ -434,62 +323,17 @@ export function seedMappingsFromPlan({
   existingMappings = [],
 }: SeedMappingsFromPlanParams): ComposerMapping[] {
   const editableStoryIds = new Set(activeEditableStories.map((story) => story.storyId));
-  const articlesById = new Map<string, StructuredArticle>();
-  for (const article of articles) {
-    if (!article.isSampleData) {
-      articlesById.set(article.articleId, article);
-    }
-  }
-
-  // Count planned Story claims across real planned articles to reject conflicting targets.
-  const plannedStoryClaims = new Map<string, number>();
-  for (const item of plan.articles) {
-    const storyId = item.targetStoryId?.trim() ?? '';
-    if (!storyId || !editableStoryIds.has(storyId) || !articlesById.has(item.articleId)) {
-      continue;
-    }
-    plannedStoryClaims.set(storyId, (plannedStoryClaims.get(storyId) ?? 0) + 1);
-  }
-
+  const articlesById = indexRealArticlesById(articles);
+  const plannedStoryClaims = countPlannedStoryClaims(plan, editableStoryIds, articlesById);
   const nextByKey = indexMappingsByArticleAndBlock(existingMappings);
-
-  // Track Stories already explicitly claimed by other articles in existingMappings.
-  const existingStoryOwner = new Map<string, Set<string>>();
-  for (const mapping of existingMappings) {
-    if (!mapping.storyId) continue;
-    let owners = existingStoryOwner.get(mapping.storyId);
-    if (!owners) {
-      owners = new Set<string>();
-      existingStoryOwner.set(mapping.storyId, owners);
-    }
-    owners.add(mapping.articleId);
-  }
+  const existingStoryOwner = buildExistingStoryOwners(existingMappings);
 
   for (const item of plan.articles) {
     const storyId = item.targetStoryId?.trim() ?? '';
-    if (!storyId || !editableStoryIds.has(storyId)) continue;
-    if ((plannedStoryClaims.get(storyId) ?? 0) !== 1) continue;
-
+    if (!canSeedPlanArticle(storyId, item.articleId, editableStoryIds, plannedStoryClaims)) continue;
     const article = articlesById.get(item.articleId);
-    if (!article) continue;
-
-    const owners = existingStoryOwner.get(storyId);
-    if (owners && [...owners].some((ownerId) => ownerId !== article.articleId)) {
-      continue;
-    }
-
-    for (const block of article.segments) {
-      const key = makeMappingKey(article.articleId, block.sourceBlockId);
-      const current = nextByKey.get(key);
-      if (current?.storyId) continue;
-      nextByKey.set(key, {
-        articleId: article.articleId,
-        sourceBlockId: block.sourceBlockId,
-        storyId,
-        styleId: current?.styleId ?? null,
-        characterStyleId: current?.characterStyleId ?? null,
-      });
-    }
+    if (!article || hasOtherStoryOwner(existingStoryOwner.get(storyId), article.articleId)) continue;
+    seedArticleBlocksWithStory(nextByKey, article, storyId);
   }
 
   return [...nextByKey.values()];
@@ -515,22 +359,24 @@ export function applyBulkStoryToArticle(
   return [...nextByKey.values()];
 }
 
-export function applyBulkRoleStyleToArticle(
-  mappings: ComposerMapping[],
-  article: StructuredArticle,
-  role: string,
-  styleId: string | null,
-  characterStyleId: string | null
-): ComposerMapping[] {
-  const nextByKey = indexMappingsByArticleAndBlock(mappings);
-  const normalizedStyleId = styleId || null;
-  const normalizedCharStyleId = characterStyleId || null;
-  for (const block of article.segments) {
-    if (block.role !== role) continue;
-    const key = makeMappingKey(article.articleId, block.sourceBlockId);
+export interface ApplyBulkRoleStyleParams {
+  mappings: ComposerMapping[];
+  article: StructuredArticle;
+  role: string;
+  styleId: string | null;
+  characterStyleId: string | null;
+}
+
+export function applyBulkRoleStyleToArticle(params: ApplyBulkRoleStyleParams): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(params.mappings);
+  const normalizedStyleId = params.styleId || null;
+  const normalizedCharStyleId = params.characterStyleId || null;
+  for (const block of params.article.segments) {
+    if (block.role !== params.role) continue;
+    const key = makeMappingKey(params.article.articleId, block.sourceBlockId);
     const current = nextByKey.get(key);
     nextByKey.set(key, {
-      articleId: article.articleId,
+      articleId: params.article.articleId,
       sourceBlockId: block.sourceBlockId,
       storyId: current?.storyId ?? '',
       styleId: normalizedStyleId,
@@ -589,41 +435,78 @@ export function copyRoleStylesFromArticle(
   return [...nextByKey.values()];
 }
 
-export function updateMappingWithSync(
-  mappings: ComposerMapping[],
-  article: StructuredArticle,
-  block: ContentSegment,
-  field: 'storyId' | 'styleId' | 'characterStyleId',
-  value: string,
-  autoSync: boolean
-): ComposerMapping[] {
-  const nextByKey = indexMappingsByArticleAndBlock(mappings);
-  const normalizedValue = field === 'storyId' ? value : value || null;
+export interface UpdateMappingWithSyncParams {
+  mappings: ComposerMapping[];
+  article: StructuredArticle;
+  block: ContentSegment;
+  field: 'storyId' | 'styleId' | 'characterStyleId';
+  value: string;
+  autoSync: boolean;
+}
 
-  const targetBlocks = autoSync
-    ? field === 'storyId'
-      ? article.segments
-      : field === 'characterStyleId'
-      ? article.segments.filter(
-          (candidate) => candidate.role === block.role && blockNeedsCharacterStyle(candidate)
-        )
-      : article.segments.filter((candidate) => candidate.role === block.role)
-    : [block];
+function resolveSyncTargetBlocks(params: UpdateMappingWithSyncParams): ContentSegment[] {
+  if (!params.autoSync) return [params.block];
+  if (params.field === 'storyId') return params.article.segments;
+  if (params.field === 'characterStyleId') {
+    return params.article.segments.filter(
+      (candidate) => candidate.role === params.block.role && blockNeedsCharacterStyle(candidate)
+    );
+  }
+  return params.article.segments.filter((candidate) => candidate.role === params.block.role);
+}
+
+function buildUpdatedMapping(
+  articleId: string,
+  candidate: ContentSegment,
+  current: ComposerMapping | undefined,
+  params: Pick<UpdateMappingWithSyncParams, 'field' | 'value'>
+): ComposerMapping {
+  const base: ComposerMapping = {
+    articleId,
+    sourceBlockId: candidate.sourceBlockId,
+    storyId: current?.storyId ?? '',
+    styleId: current?.styleId ?? null,
+    characterStyleId: current?.characterStyleId ?? null,
+  };
+  if (params.field === 'storyId') {
+    return { ...base, storyId: params.value };
+  }
+  const normalizedValue = params.value || null;
+  if (params.field === 'styleId') {
+    return { ...base, styleId: normalizedValue };
+  }
+  return { ...base, characterStyleId: normalizedValue };
+}
+
+export function updateMappingWithSync(params: UpdateMappingWithSyncParams): ComposerMapping[] {
+  const nextByKey = indexMappingsByArticleAndBlock(params.mappings);
+  const targetBlocks = resolveSyncTargetBlocks(params);
 
   for (const candidate of targetBlocks) {
-    const key = makeMappingKey(article.articleId, candidate.sourceBlockId);
+    const key = makeMappingKey(params.article.articleId, candidate.sourceBlockId);
     const current = nextByKey.get(key);
-    nextByKey.set(key, {
-      articleId: article.articleId,
-      sourceBlockId: candidate.sourceBlockId,
-      storyId: field === 'storyId' ? (normalizedValue as string) : current?.storyId ?? '',
-      styleId: field === 'styleId' ? normalizedValue : current?.styleId ?? null,
-      characterStyleId:
-        field === 'characterStyleId' ? normalizedValue : current?.characterStyleId ?? null,
-    });
+    nextByKey.set(key, buildUpdatedMapping(params.article.articleId, candidate, current, params));
   }
 
   return [...nextByKey.values()];
+}
+
+function matchesBlockStatus(
+  status: ComposerBlockStatusFilter,
+  blocked: boolean,
+  mapped: boolean
+): boolean {
+  if (status === 'all') return true;
+  if (status === 'blocked') return blocked;
+  if (blocked) return false;
+  return status === 'mapped' ? mapped : !mapped;
+}
+
+function matchesBlockQuery(block: ContentSegment, query: string): boolean {
+  if (!query) return true;
+  if (block.sourceBlockId.toLocaleLowerCase('tr-TR').includes(query)) return true;
+  if (block.text.toLocaleLowerCase('tr-TR').includes(query)) return true;
+  return block.role.toLocaleLowerCase('tr-TR').includes(query);
 }
 
 export function filterComposerBlocks(
@@ -634,29 +517,15 @@ export function filterComposerBlocks(
 ): ContentSegment[] {
   const query = filters.search.trim().toLocaleLowerCase('tr-TR');
   return blocks.filter((block) => {
-    if (filters.role !== 'all' && block.role !== filters.role) {
-      return false;
-    }
-
+    if (filters.role !== 'all' && block.role !== filters.role) return false;
     const blocked = blockIsBlocked(block);
     const mapped = isBlockMapped(
       block,
       mappingByBlockId.get(block.sourceBlockId),
       skipPerBlockCharacterStyle
     );
-
-    if (filters.status === 'blocked' && !blocked) return false;
-    if (filters.status === 'unmapped' && (blocked || mapped)) return false;
-    if (filters.status === 'mapped' && (blocked || !mapped)) return false;
-
-    if (query) {
-      const idMatch = block.sourceBlockId.toLocaleLowerCase('tr-TR').includes(query);
-      const textMatch = block.text.toLocaleLowerCase('tr-TR').includes(query);
-      const roleMatch = block.role.toLocaleLowerCase('tr-TR').includes(query);
-      if (!idMatch && !textMatch && !roleMatch) return false;
-    }
-
-    return true;
+    if (!matchesBlockStatus(filters.status, blocked, mapped)) return false;
+    return matchesBlockQuery(block, query);
   });
 }
 
@@ -726,137 +595,4 @@ export function buildComposerProposalInputsKey(input: {
         `${a.articleId}/${a.sourceBlockId}`.localeCompare(`${b.articleId}/${b.sourceBlockId}`)
       ),
   });
-}
-
-export interface BuildProposalParams {
-  projectId: string;
-  plan: VersionedIssuePlan;
-  sourceIdml: UploadedFileRecord;
-  mode: 'single' | 'issue';
-  articleReadiness: ArticleReadinessItem[];
-  lossReportDigestsByArticleId?: ReadonlyMap<string, string>;
-  emphasisMappingsByArticleId?: Record<string, ArticleEmphasisStyleMappingState | undefined>;
-  issueEmphasisPalette?: IssueEmphasisPaletteState;
-  emphasisOverridesByArticleId?: Record<string, ArticleEmphasisOverrideState | undefined>;
-  idempotencyKey?: string;
-}
-
-export async function buildIssueCompositionProposal({
-  projectId,
-  plan,
-  sourceIdml,
-  mode,
-  articleReadiness,
-  lossReportDigestsByArticleId,
-  emphasisMappingsByArticleId,
-  issueEmphasisPalette,
-  emphasisOverridesByArticleId,
-  idempotencyKey,
-}: BuildProposalParams): Promise<{ digest: string; request: IssueCompositionRequest }> {
-  const resolvedIdempotencyKey =
-    idempotencyKey ??
-    globalThis.crypto?.randomUUID?.() ??
-    `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-
-  const proposal = {
-    schemaVersion: SCHEMA_VERSION,
-    projectId,
-    idmlSourceFileId: sourceIdml.fileId,
-    idmlSourceSha256: sourceIdml.sha256,
-    planId: plan.planId,
-    planVersion: plan.version,
-    mode,
-    articles: articleReadiness.map(
-      ({
-        article,
-        blocks,
-        mappingByBlockId,
-        roleSummaries,
-        emphasisRequirements,
-        resolvedEmphasis,
-        targetStoryId,
-      }) => {
-        const effectiveResolved =
-          issueEmphasisPalette !== undefined ||
-          emphasisOverridesByArticleId !== undefined ||
-          emphasisMappingsByArticleId !== undefined
-            ? resolveArticleEmphasisState({
-                requirements: emphasisRequirements,
-                issuePalette: issueEmphasisPalette,
-                articleOverrides: emphasisOverridesByArticleId?.[article.articleId],
-                legacyArticleEmphasis: emphasisMappingsByArticleId?.[article.articleId],
-              })
-            : resolvedEmphasis;
-        const sanitizedEmphasis = effectiveResolved.mappings;
-        const roleSummaryByRole = new Map(roleSummaries.map((summary) => [summary.role, summary]));
-        for (const summary of roleSummaries) {
-          const ambiguityCovered = isRoleAmbiguityCoveredByEmphasisMappings(
-            summary,
-            emphasisRequirements,
-            sanitizedEmphasis
-          );
-          if (summary.hasAmbiguousDirectEmphasis && !ambiguityCovered) {
-            throw new Error(
-              `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${article.articleId}:${summary.role}`
-            );
-          }
-        }
-        if (
-          effectiveResolved.missingDirectKeys.length > 0 ||
-          effectiveResolved.missingCharacterStyles.length > 0
-        ) {
-          throw new Error(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${article.articleId}`);
-        }
-        const lossReportDigest = lossReportDigestsByArticleId?.get(article.articleId);
-        const roleMappings = new Map<
-          string,
-          { role: string; paragraphStyleId: string; characterStyleId?: string }
-        >();
-        for (const block of blocks) {
-          const mapping = mappingByBlockId.get(block.sourceBlockId);
-          if (!mapping?.styleId) continue;
-          const summary = roleSummaryByRole.get(block.role);
-          const allowRoleCharStyle =
-            !summary?.hasAmbiguousDirectEmphasis && !emphasisRequirements.hasPartialInlineFormatting;
-          const effectiveCharStyle = allowRoleCharStyle
-            ? resolveBlockEffectiveCharacterStyleId(block, mapping)
-            : null;
-          const existing = roleMappings.get(block.role);
-          if (!existing) {
-            roleMappings.set(block.role, {
-              role: block.role,
-              paragraphStyleId: mapping.styleId,
-              ...(effectiveCharStyle ? { characterStyleId: effectiveCharStyle } : {}),
-            });
-          } else if (!existing.characterStyleId && effectiveCharStyle) {
-            existing.characterStyleId = effectiveCharStyle;
-          }
-        }
-        return {
-          articleId: article.articleId,
-          docxFileId: article.sourceFileId,
-          docxSha256: article.sourceSha256,
-          targetStoryId,
-          ...(lossReportDigest ? { lossReportDigest } : {}),
-          roleStyleMappings: [...roleMappings.values()],
-          ...(sanitizedEmphasis ? { emphasisStyleMappings: sanitizedEmphasis } : {}),
-          blocks: blocks.map((block) => ({
-            sourceBlockId: block.sourceBlockId,
-            orderIndex: block.orderIndex,
-            role: block.role,
-            preservationStatus: block.preservationStatus,
-          })),
-        };
-      }
-    ),
-    idempotencyKey: resolvedIdempotencyKey,
-  };
-
-  const digest = await digestIssueCompositionProposal(proposal);
-  const request = IssueCompositionRequestSchema.parse({
-    ...proposal,
-    proposalDigest: digest,
-  }) as IssueCompositionRequest;
-
-  return { digest, request };
 }
