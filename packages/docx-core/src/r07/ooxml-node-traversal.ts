@@ -33,103 +33,263 @@ import {
   type WalkContext,
 } from './inline-capture.ts';
 
+interface TraversalState {
+  acc: ParagraphExtraction;
+  ctx: WalkContext;
+  depth: number;
+  maxDepth: number;
+}
+
+interface TrackedRevisionSpec {
+  inDeletion: boolean;
+  unsupportedFlag: string | null;
+}
+
+const TRACKED_REVISION_SPECS: ReadonlyArray<{ tag: string; spec: TrackedRevisionSpec }> = [
+  { tag: 'ins', spec: { inDeletion: false, unsupportedFlag: null } },
+  { tag: 'del', spec: { inDeletion: true, unsupportedFlag: null } },
+  { tag: 'moveFrom', spec: { inDeletion: true, unsupportedFlag: 'moveFrom' } },
+  { tag: 'moveTo', spec: { inDeletion: false, unsupportedFlag: 'moveTo' } },
+];
+
+const UNSUPPORTED_CONTAINER_FLAGS: ReadonlyArray<{ tag: string; flag: string }> = [
+  { tag: 'fldSimple', flag: 'fldSimple' },
+  { tag: 'sdt', flag: 'structuredDocumentTag(w:sdt)' },
+  { tag: 'smartTag', flag: 'smartTag' },
+];
+
 function walkTrackedRevisionNode(
   node: OrderedXmlNode,
-  children: OrderedXmlNode[],
-  acc: ParagraphExtraction,
-  inDeletion: boolean,
-  unsupportedFlag: string | null,
-  depth: number,
-  maxDepth: number
+  state: TraversalState,
+  spec: TrackedRevisionSpec
 ): void {
+  const { acc, depth, maxDepth } = state;
   acc.hasTrackedChanges = true;
-  if (unsupportedFlag) {
-    acc.unsupportedFlags.add(unsupportedFlag);
+  if (spec.unsupportedFlag) {
+    acc.unsupportedFlags.add(spec.unsupportedFlag);
   }
   const author = getAttr(node, 'author');
   const date = getAttr(node, 'date');
   const revBuf = { text: '' };
   walkParagraphChildren(
-    children,
+    getChildren(node),
     acc,
     {
-      inDeletion,
-      inInsertion: !inDeletion,
+      inDeletion: spec.inDeletion,
+      inInsertion: !spec.inDeletion,
       revisionBuffer: revBuf,
     },
     depth + 1,
     maxDepth
   );
   acc.revisions.push({
-    type: inDeletion ? 'deletion' : 'insertion',
+    type: spec.inDeletion ? 'deletion' : 'insertion',
     author,
     date,
     text: revBuf.text,
   });
 }
 
-function walkRunNode(
-  runChildren: OrderedXmlNode[],
-  acc: ParagraphExtraction,
-  ctx: WalkContext,
-  depth = 0,
-  maxDepth = DEFAULT_MAX_XML_DEPTH
+function isMediaContainerTag(tag: string | null): boolean {
+  return matchesTag(tag, 'drawing') || matchesTag(tag, 'pict') || matchesTag(tag, 'object');
+}
+
+function isMathTag(tag: string | null): boolean {
+  return matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara');
+}
+
+function walkAlternateContentNode(
+  children: OrderedXmlNode[],
+  state: TraversalState,
+  mode: 'run' | 'paragraph'
 ): void {
-  assertXmlTraversalDepth(depth, maxDepth, 'OOXML run traversal');
-  const flags: RunFormattingFlags = {
-    bold: false,
-    italic: false,
-    underline: false,
-  };
-  let runText = '';
-
-  for (const child of runChildren) {
-    const tag = getTagName(child);
-    const grandChildren = getChildren(child);
-
-    if (matchesTag(tag, 'rPr')) {
-      inspectRunProperties(grandChildren, acc, flags);
-    } else if (matchesTag(tag, 't')) {
-      const tVal = extractDirectText(grandChildren);
-      runText += captureInlineText(tVal, acc, ctx);
-    } else if (matchesTag(tag, 'delText')) {
-      const delVal = extractDirectText(grandChildren);
-      captureDeletedText(delVal, acc, ctx);
-    } else if (matchesTag(tag, 'instrText')) {
-      // Field instruction code (e.g. HYPERLINK / REF / PAGEREF) — do not pollute editorial prose
-      acc.unsupportedFlags.add('fieldInstruction(w:instrText)');
-    } else if (matchesTag(tag, 'footnoteReference')) {
-      captureFootnoteReference(child, acc);
-    } else if (matchesTag(tag, 'endnoteReference')) {
-      captureEndnoteReference(child, acc);
-    } else if (matchesTag(tag, 'commentReference')) {
-      acc.unsupportedFlags.add('commentReference');
-    } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict') || matchesTag(tag, 'object')) {
-      acc.hasDrawingOrImage = true;
-      walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara')) {
-      acc.hasMath = true;
-      acc.hasUnsupportedConstruct = true;
-    } else if (matchesTag(tag, 'AlternateContent')) {
-      acc.unsupportedFlags.add('mc:AlternateContent');
-      acc.hasUnsupportedConstruct = true;
-      const selected = selectAlternateContentBranch(grandChildren);
-      if (selected.children.length > 0) {
-        walkRunNode(selected.children, acc, ctx, depth + 1, maxDepth);
-      }
-    } else if (matchesTag(tag, 'r')) {
-      walkRunNode(grandChildren, acc, ctx, depth + 1, maxDepth);
-    } else {
-      const special = captureSpecialInlineToken(child, acc, ctx);
-      if (special.matched) {
-        runText += special.appendedRunText;
-      } else if (grandChildren.length > 0) {
-        walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
-      }
-    }
+  const { acc, ctx, depth, maxDepth } = state;
+  acc.unsupportedFlags.add('mc:AlternateContent');
+  acc.hasUnsupportedConstruct = true;
+  const selected = selectAlternateContentBranch(children);
+  if (selected.children.length === 0) return;
+  if (mode === 'run') {
+    walkRunNode(selected.children, { acc, ctx, depth: depth + 1, maxDepth });
+  } else {
+    walkParagraphChildren(selected.children, acc, ctx, depth + 1, maxDepth);
   }
+}
 
-  finalizeRunFormatting(acc, ctx, runText.length, flags);
+function tryWalkRunTextChild(params: {
+  tag: string | null;
+  grandChildren: OrderedXmlNode[];
+  state: TraversalState;
+  flags: RunFormattingFlags;
+}): { handled: boolean; text: string } {
+  const { tag, grandChildren, state, flags } = params;
+  if (matchesTag(tag, 'rPr')) {
+    inspectRunProperties(grandChildren, state.acc, flags);
+    return { handled: true, text: '' };
+  }
+  if (matchesTag(tag, 't')) {
+    return { handled: true, text: captureInlineText(extractDirectText(grandChildren), state.acc, state.ctx) };
+  }
+  if (matchesTag(tag, 'delText')) {
+    captureDeletedText(extractDirectText(grandChildren), state.acc, state.ctx);
+    return { handled: true, text: '' };
+  }
+  if (matchesTag(tag, 'instrText')) {
+    // Field instruction code (e.g. HYPERLINK / REF / PAGEREF) — do not pollute editorial prose
+    state.acc.unsupportedFlags.add('fieldInstruction(w:instrText)');
+    return { handled: true, text: '' };
+  }
+  return { handled: false, text: '' };
+}
+
+function tryWalkRunReferenceChild(
+  child: OrderedXmlNode,
+  tag: string | null,
+  acc: ParagraphExtraction
+): boolean {
+  if (matchesTag(tag, 'footnoteReference')) {
+    captureFootnoteReference(child, acc);
+    return true;
+  }
+  if (matchesTag(tag, 'endnoteReference')) {
+    captureEndnoteReference(child, acc);
+    return true;
+  }
+  if (matchesTag(tag, 'commentReference')) {
+    acc.unsupportedFlags.add('commentReference');
+    return true;
+  }
+  return false;
+}
+
+function tryWalkRunContainerChild(
+  tag: string | null,
+  grandChildren: OrderedXmlNode[],
+  state: TraversalState
+): boolean {
+  const { acc, ctx, depth, maxDepth } = state;
+  if (isMediaContainerTag(tag)) {
+    acc.hasDrawingOrImage = true;
+    walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
+    return true;
+  }
+  if (isMathTag(tag)) {
+    acc.hasMath = true;
+    acc.hasUnsupportedConstruct = true;
+    return true;
+  }
+  if (matchesTag(tag, 'AlternateContent')) {
+    walkAlternateContentNode(grandChildren, state, 'run');
+    return true;
+  }
+  if (matchesTag(tag, 'r')) {
+    walkRunNode(grandChildren, { acc, ctx, depth: depth + 1, maxDepth });
+    return true;
+  }
+  return false;
+}
+
+function walkRunChild(
+  child: OrderedXmlNode,
+  state: TraversalState,
+  flags: RunFormattingFlags
+): string {
+  const tag = getTagName(child);
+  const grandChildren = getChildren(child);
+
+  const textResult = tryWalkRunTextChild({ tag, grandChildren, state, flags });
+  if (textResult.handled) return textResult.text;
+  if (tryWalkRunReferenceChild(child, tag, state.acc)) return '';
+  if (tryWalkRunContainerChild(tag, grandChildren, state)) return '';
+
+  const special = captureSpecialInlineToken(child, state.acc, state.ctx);
+  if (special.matched) return special.appendedRunText;
+  if (grandChildren.length > 0) {
+    walkParagraphChildren(grandChildren, state.acc, state.ctx, state.depth + 1, state.maxDepth);
+  }
+  return '';
+}
+
+function walkRunNode(runChildren: OrderedXmlNode[], state: TraversalState): void {
+  assertXmlTraversalDepth(state.depth, state.maxDepth, 'OOXML run traversal');
+  const flags: RunFormattingFlags = { bold: false, italic: false, underline: false };
+  let runText = '';
+  for (const child of runChildren) {
+    runText += walkRunChild(child, state, flags);
+  }
+  finalizeRunFormatting(state.acc, state.ctx, runText.length, flags);
+}
+
+function tryWalkParagraphAnnotationChild(
+  tag: string | null,
+  children: OrderedXmlNode[],
+  state: TraversalState
+): boolean {
+  const { acc, ctx, depth, maxDepth } = state;
+  if (matchesTag(tag, 'hyperlink')) {
+    acc.hasLinks = true;
+    walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
+    return true;
+  }
+  const unsupportedEntry = UNSUPPORTED_CONTAINER_FLAGS.find((entry) => matchesTag(tag, entry.tag));
+  if (unsupportedEntry) {
+    acc.unsupportedFlags.add(unsupportedEntry.flag);
+    walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
+    return true;
+  }
+  if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict')) {
+    acc.hasDrawingOrImage = true;
+    walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
+    return true;
+  }
+  return false;
+}
+
+function tryWalkParagraphMediaOrMathChild(
+  node: OrderedXmlNode,
+  tag: string | null,
+  children: OrderedXmlNode[],
+  state: TraversalState
+): boolean {
+  if (matchesTag(tag, 'blip')) {
+    const embed = getAttr(node, 'embed');
+    if (embed) state.acc.embedRelIds.push(embed);
+    return true;
+  }
+  if (isMathTag(tag)) {
+    state.acc.hasMath = true;
+    state.acc.hasUnsupportedConstruct = true;
+    return true;
+  }
+  if (matchesTag(tag, 'AlternateContent')) {
+    walkAlternateContentNode(children, state, 'paragraph');
+    return true;
+  }
+  return false;
+}
+
+function walkParagraphChild(node: OrderedXmlNode, state: TraversalState): void {
+  const { acc, ctx, depth, maxDepth } = state;
+  const tag = getTagName(node);
+  const children = getChildren(node);
+
+  if (matchesTag(tag, 'pPr')) {
+    inspectParagraphProperties(children, acc);
+    return;
+  }
+  if (matchesTag(tag, 'r')) {
+    walkRunNode(children, { acc, ctx, depth: depth + 1, maxDepth });
+    return;
+  }
+  const revisionEntry = TRACKED_REVISION_SPECS.find((entry) => matchesTag(tag, entry.tag));
+  if (revisionEntry) {
+    walkTrackedRevisionNode(node, state, revisionEntry.spec);
+    return;
+  }
+  if (tryWalkParagraphAnnotationChild(tag, children, state)) return;
+  if (tryWalkParagraphMediaOrMathChild(node, tag, children, state)) return;
+  if (children.length > 0) {
+    walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
+  }
 }
 
 export function walkParagraphChildren(
@@ -140,56 +300,10 @@ export function walkParagraphChildren(
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): void {
   assertXmlTraversalDepth(depth, maxDepth, 'OOXML paragraph traversal');
+  const state: TraversalState = { acc, ctx, depth, maxDepth };
   for (const node of nodes) {
-    if ('#text' in node) {
-      continue;
-    }
-    const tag = getTagName(node);
-    const children = getChildren(node);
-
-    if (matchesTag(tag, 'pPr')) {
-      inspectParagraphProperties(children, acc);
-    } else if (matchesTag(tag, 'r')) {
-      walkRunNode(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'ins')) {
-      walkTrackedRevisionNode(node, children, acc, false, null, depth, maxDepth);
-    } else if (matchesTag(tag, 'del')) {
-      walkTrackedRevisionNode(node, children, acc, true, null, depth, maxDepth);
-    } else if (matchesTag(tag, 'moveFrom')) {
-      walkTrackedRevisionNode(node, children, acc, true, 'moveFrom', depth, maxDepth);
-    } else if (matchesTag(tag, 'moveTo')) {
-      walkTrackedRevisionNode(node, children, acc, false, 'moveTo', depth, maxDepth);
-    } else if (matchesTag(tag, 'hyperlink')) {
-      acc.hasLinks = true;
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'fldSimple')) {
-      acc.unsupportedFlags.add('fldSimple');
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'sdt')) {
-      acc.unsupportedFlags.add('structuredDocumentTag(w:sdt)');
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'smartTag')) {
-      acc.unsupportedFlags.add('smartTag');
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'drawing') || matchesTag(tag, 'pict')) {
-      acc.hasDrawingOrImage = true;
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    } else if (matchesTag(tag, 'blip')) {
-      const embed = getAttr(node, 'embed');
-      if (embed) acc.embedRelIds.push(embed);
-    } else if (matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara')) {
-      acc.hasMath = true;
-      acc.hasUnsupportedConstruct = true;
-    } else if (matchesTag(tag, 'AlternateContent')) {
-      acc.unsupportedFlags.add('mc:AlternateContent');
-      acc.hasUnsupportedConstruct = true;
-      const selected = selectAlternateContentBranch(children);
-      if (selected.children.length > 0) {
-        walkParagraphChildren(selected.children, acc, ctx, depth + 1, maxDepth);
-      }
-    } else if (children.length > 0) {
-      walkParagraphChildren(children, acc, ctx, depth + 1, maxDepth);
-    }
+    if ('#text' in node) continue;
+    walkParagraphChild(node, state);
   }
 }
 
@@ -211,22 +325,98 @@ function formatTraversedTableText(table: TraversedTable<ParagraphExtraction>): s
     .join('\n');
 }
 
+function collectCellParagraphs(
+  cell: TraversedTable<ParagraphExtraction>['rows'][number]['cells'][number],
+  out: ParagraphExtraction[]
+): void {
+  for (const content of cell.contents) {
+    if (content.kind === 'paragraph') {
+      out.push(content.paragraph);
+    } else {
+      out.push(...collectTraversedTableParagraphs(content.table));
+    }
+  }
+}
+
 function collectTraversedTableParagraphs(
   table: TraversedTable<ParagraphExtraction>
 ): ParagraphExtraction[] {
   const out: ParagraphExtraction[] = [];
   for (const row of table.rows) {
     for (const cell of row.cells) {
-      for (const content of cell.contents) {
-        if (content.kind === 'paragraph') {
-          out.push(content.paragraph);
-        } else {
-          out.push(...collectTraversedTableParagraphs(content.table));
-        }
-      }
+      collectCellParagraphs(cell, out);
     }
   }
   return out;
+}
+
+interface TableAggregationState {
+  revisions: DocxTrackedRevision[];
+  footnoteIds: string[];
+  endnoteIds: string[];
+  embedRelIds: string[];
+  unsupportedFlags: Set<string>;
+  hasMath: boolean;
+  hasBold: boolean;
+  hasItalic: boolean;
+  hasUnderline: boolean;
+  hasLinks: boolean;
+  hasDrawingOrImage: boolean;
+  hasUnsupportedConstruct: boolean;
+}
+
+function appendUniqueIds(target: string[], incoming: readonly string[]): void {
+  for (const id of incoming) {
+    if (!target.includes(id)) target.push(id);
+  }
+}
+
+function mergeTableFormattingFlags(
+  agg: TableAggregationState,
+  p: ParagraphExtraction
+): void {
+  agg.hasBold = agg.hasBold || p.hasBold;
+  agg.hasItalic = agg.hasItalic || p.hasItalic;
+  agg.hasUnderline = agg.hasUnderline || p.hasUnderline;
+  agg.hasLinks = agg.hasLinks || p.hasLinks;
+  agg.hasDrawingOrImage = agg.hasDrawingOrImage || p.hasDrawingOrImage;
+  agg.hasUnsupportedConstruct = agg.hasUnsupportedConstruct || p.hasUnsupportedConstruct;
+}
+
+function mergeParagraphIntoTableAggregation(
+  agg: TableAggregationState,
+  p: ParagraphExtraction
+): void {
+  agg.revisions.push(...p.revisions);
+  appendUniqueIds(agg.footnoteIds, p.footnoteIds);
+  appendUniqueIds(agg.endnoteIds, p.endnoteIds);
+  agg.embedRelIds.push(...p.embedRelIds);
+  if (p.hasMath) {
+    agg.hasMath = true;
+    agg.unsupportedFlags.add('oMath');
+    agg.hasUnsupportedConstruct = true;
+  }
+  mergeTableFormattingFlags(agg, p);
+  for (const flag of p.unsupportedFlags) agg.unsupportedFlags.add(flag);
+}
+
+function createInitialTableAggregation(
+  traversed: TraversedTable<ParagraphExtraction>
+): TableAggregationState {
+  return {
+    revisions: [],
+    footnoteIds: [],
+    endnoteIds: [],
+    embedRelIds: [],
+    unsupportedFlags: new Set<string>(traversed.unsupportedFlags),
+    hasMath: false,
+    hasBold: false,
+    hasItalic: false,
+    hasUnderline: false,
+    hasLinks: false,
+    hasDrawingOrImage: false,
+    hasUnsupportedConstruct: traversed.hasUnsupportedConstruct,
+  };
 }
 
 export function extractTableSummary(
@@ -249,75 +439,100 @@ export function extractTableSummary(
     },
   });
 
-  const allParagraphs = collectTraversedTableParagraphs(traversed);
-  const revisions: DocxTrackedRevision[] = [];
-  const footnoteIds: string[] = [];
-  const endnoteIds: string[] = [];
-  const embedRelIds: string[] = [];
-  const unsupportedFlags = new Set<string>(traversed.unsupportedFlags);
-  let hasMath = false;
-  let hasBold = false;
-  let hasItalic = false;
-  let hasUnderline = false;
-  let hasLinks = false;
-  let hasDrawingOrImage = false;
-  let hasUnsupportedConstruct = traversed.hasUnsupportedConstruct;
-
-  for (const p of allParagraphs) {
-    revisions.push(...p.revisions);
-    for (const fnId of p.footnoteIds) {
-      if (!footnoteIds.includes(fnId)) footnoteIds.push(fnId);
-    }
-    for (const enId of p.endnoteIds) {
-      if (!endnoteIds.includes(enId)) endnoteIds.push(enId);
-    }
-    embedRelIds.push(...p.embedRelIds);
-    if (p.hasMath) {
-      hasMath = true;
-      unsupportedFlags.add('oMath');
-      hasUnsupportedConstruct = true;
-    }
-    if (p.hasBold) hasBold = true;
-    if (p.hasItalic) hasItalic = true;
-    if (p.hasUnderline) hasUnderline = true;
-    if (p.hasLinks) hasLinks = true;
-    if (p.hasDrawingOrImage) hasDrawingOrImage = true;
-    if (p.hasUnsupportedConstruct) hasUnsupportedConstruct = true;
-    for (const flag of p.unsupportedFlags) unsupportedFlags.add(flag);
+  const agg = createInitialTableAggregation(traversed);
+  for (const p of collectTraversedTableParagraphs(traversed)) {
+    mergeParagraphIntoTableAggregation(agg, p);
   }
 
   return {
     text: formatTraversedTableText(traversed),
     rows: traversed.rowCount,
     cols: traversed.maxCols,
-    revisions,
-    footnoteIds,
-    endnoteIds,
-    embedRelIds,
-    hasMath,
-    hasBold,
-    hasItalic,
-    hasUnderline,
-    hasLinks,
-    hasDrawingOrImage,
-    unsupportedFlags: Array.from(unsupportedFlags),
-    hasUnsupportedConstruct,
+    revisions: agg.revisions,
+    footnoteIds: agg.footnoteIds,
+    endnoteIds: agg.endnoteIds,
+    embedRelIds: agg.embedRelIds,
+    hasMath: agg.hasMath,
+    hasBold: agg.hasBold,
+    hasItalic: agg.hasItalic,
+    hasUnderline: agg.hasUnderline,
+    hasLinks: agg.hasLinks,
+    hasDrawingOrImage: agg.hasDrawingOrImage,
+    unsupportedFlags: Array.from(agg.unsupportedFlags),
+    hasUnsupportedConstruct: agg.hasUnsupportedConstruct,
   };
 }
 
 export function extractDocumentBodyChildren(docTree: OrderedXmlNode[]): OrderedXmlNode[] {
   let bodyChildren: OrderedXmlNode[] = [];
   for (const rootNode of docTree) {
-    if (matchesTag(getTagName(rootNode), 'document')) {
-      for (const child of getChildren(rootNode)) {
-        if (matchesTag(getTagName(child), 'body')) {
-          bodyChildren = getChildren(child);
-          break;
-        }
-      }
-    }
+    if (!matchesTag(getTagName(rootNode), 'document')) continue;
+    const bodyNode = getChildren(rootNode).find((child) => matchesTag(getTagName(child), 'body'));
+    if (bodyNode) bodyChildren = getChildren(bodyNode);
   }
   return bodyChildren;
+}
+
+interface NoteAccumulationState {
+  paraTexts: string[];
+  revisions: DocxTrackedRevision[];
+  unsupported: Set<string>;
+  embedRelIds: string[];
+  hasUnsupported: boolean;
+}
+
+function accumulateNoteParagraph(pNode: OrderedXmlNode, noteState: NoteAccumulationState): void {
+  const acc = createEmptyParagraphExtraction();
+  walkParagraphChildren(getChildren(pNode), acc);
+  if (acc.text.length > 0) {
+    noteState.paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
+  }
+  noteState.revisions.push(...acc.revisions);
+  noteState.embedRelIds.push(...acc.embedRelIds);
+  if (acc.hasMath || acc.hasUnsupportedConstruct) {
+    noteState.hasUnsupported = true;
+  }
+  for (const flag of acc.unsupportedFlags) {
+    noteState.unsupported.add(flag);
+    if (isUnsupportedConstructFlag(flag)) {
+      noteState.hasUnsupported = true;
+    }
+  }
+}
+
+function hasAccumulatedNoteContent(combinedText: string, noteState: NoteAccumulationState): boolean {
+  if (combinedText.length > 0) return true;
+  if (noteState.revisions.length > 0) return true;
+  if (noteState.embedRelIds.length > 0) return true;
+  return noteState.hasUnsupported;
+}
+
+function extractSingleNoteData(
+  rawNote: ReturnType<typeof extractRawNotes>[number]
+): ExtractedNoteData | null {
+  const noteState: NoteAccumulationState = {
+    paraTexts: [],
+    revisions: [],
+    unsupported: new Set<string>(),
+    embedRelIds: [],
+    hasUnsupported: false,
+  };
+
+  for (const pNode of rawNote.paragraphs) {
+    accumulateNoteParagraph(pNode, noteState);
+  }
+
+  const combinedText = noteState.paraTexts.join('\n');
+  if (!hasAccumulatedNoteContent(combinedText, noteState)) return null;
+
+  return {
+    text: combinedText,
+    revisions: noteState.revisions,
+    unsupportedFlags: Array.from(noteState.unsupported),
+    hasUnsupportedConstruct: noteState.hasUnsupported,
+    embedRelIds: noteState.embedRelIds,
+    rels: rawNote.rels,
+  };
 }
 
 export function loadNoteMap(
@@ -328,45 +543,8 @@ export function loadNoteMap(
 ): Map<string, ExtractedNoteData> {
   const map = new Map<string, ExtractedNoteData>();
   for (const rawNote of extractRawNotes(entries, partPath, kind, decodedXmlEntries)) {
-    const paraTexts: string[] = [];
-    const noteRevisions: DocxTrackedRevision[] = [];
-    const noteUnsupported = new Set<string>();
-    const noteEmbedRelIds: string[] = [];
-    let noteHasUnsupported = false;
-    for (const pNode of rawNote.paragraphs) {
-      const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(pNode), acc);
-      if (acc.text.length > 0) {
-        paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
-      }
-      noteRevisions.push(...acc.revisions);
-      noteEmbedRelIds.push(...acc.embedRelIds);
-      if (acc.hasMath || acc.hasUnsupportedConstruct) {
-        noteHasUnsupported = true;
-      }
-      for (const flag of acc.unsupportedFlags) {
-        noteUnsupported.add(flag);
-        if (isUnsupportedConstructFlag(flag)) {
-          noteHasUnsupported = true;
-        }
-      }
-    }
-    const combinedText = paraTexts.join('\n');
-    if (
-      combinedText.length > 0 ||
-      noteRevisions.length > 0 ||
-      noteEmbedRelIds.length > 0 ||
-      noteHasUnsupported
-    ) {
-      map.set(rawNote.id, {
-        text: combinedText,
-        revisions: noteRevisions,
-        unsupportedFlags: Array.from(noteUnsupported),
-        hasUnsupportedConstruct: noteHasUnsupported,
-        embedRelIds: noteEmbedRelIds,
-        rels: rawNote.rels,
-      });
-    }
+    const data = extractSingleNoteData(rawNote);
+    if (data) map.set(rawNote.id, data);
   }
   return map;
 }

@@ -5,6 +5,7 @@ import {
   ComposedIdmlVerificationError,
   NativeComposedInspectionReportSchema,
   type NativeComposedInspectionReport,
+  type NativeComposedStory,
   type NativeComposedTextFrame,
 } from './native-verification-contracts.ts';
 import {
@@ -81,16 +82,26 @@ function requireNonOversetFit(value: boolean | null, kind: string, id: string): 
   }
 }
 
+function hasUniqueIds(items: readonly { readonly id: string }[]): boolean {
+  return new Set(items.map((item) => item.id)).size === items.length;
+}
+
+function hasMatchingInventoryCounts(report: NativeComposedInspectionReport): boolean {
+  const { document } = report;
+  return (
+    document.pageCount === report.pages.length &&
+    document.storyCount === report.stories.length &&
+    document.textFrameCount === report.textFrames.length &&
+    document.spreadCount === report.spreads.length
+  );
+}
+
 function assertCompleteNativeInventory(report: NativeComposedInspectionReport): void {
-  if (
-    report.document.pageCount !== report.pages.length ||
-    report.document.storyCount !== report.stories.length ||
-    report.document.textFrameCount !== report.textFrames.length ||
-    report.document.spreadCount !== report.spreads.length ||
-    new Set(report.stories.map((s) => s.id)).size !== report.stories.length ||
-    new Set(report.textFrames.map((f) => f.id)).size !== report.textFrames.length ||
-    new Set(report.pages.map((p) => p.id)).size !== report.pages.length
-  ) {
+  const uniqueInventories =
+    hasUniqueIds(report.stories) &&
+    hasUniqueIds(report.textFrames) &&
+    hasUniqueIds(report.pages);
+  if (!hasMatchingInventoryCounts(report) || !uniqueInventories) {
     failInspection('INCOMPLETE_NATIVE_INVENTORY');
   }
 }
@@ -113,6 +124,45 @@ function resolveOrderedSpreadPages(
   return spreadPages;
 }
 
+function measureVisibleFrames(
+  report: NativeComposedInspectionReport,
+  storyIds: ReadonlySet<string>,
+): number {
+  let measuredFrames = 0;
+  for (const frame of report.textFrames) {
+    if (frame.visible === false && frame.overset !== true) continue;
+    if (!frame.storyId || !storyIds.has(frame.storyId)) failInspection('UNRESOLVED_NATIVE_FRAME');
+    requireNonOversetFit(frame.overset, 'Frame', frame.id);
+    measuredFrames++;
+  }
+  return measuredFrames;
+}
+
+function computeStoryEvidenceHash(
+  story: NativeComposedStory,
+  frames: ReadonlyMap<string, NativeComposedTextFrame>,
+  pages: ReadonlyMap<string, number>,
+): string {
+  if (story.contents === null || story.paragraphCount !== story.paragraphs.length) {
+    failInspection('INCOMPLETE_STORY_CONTENT');
+  }
+  const flow = story.frameIds.map((id) => {
+    const frame = frames.get(id);
+    if (!frame || frame.storyId !== story.id) return failInspection('INCONSISTENT_NATIVE_STORY_FRAME');
+    return [
+      frame.pageId ? pages.get(frame.pageId) ?? null : null,
+      frame.visible,
+      frame.columnCount,
+      frame.characterCount,
+      frame.lineCount,
+      frame.bounds,
+    ];
+  });
+  return createHash('sha256')
+    .update(JSON.stringify([story.context, story.contents, story.characterCount, story.paragraphs, flow]))
+    .digest('hex');
+}
+
 function collectStoryContinuityEvidence(
   report: NativeComposedInspectionReport,
   storyIds: Set<string>,
@@ -123,15 +173,8 @@ function collectStoryContinuityEvidence(
   readonly measuredStories: number;
   readonly evidence: string[];
 } {
-  let measuredFrames = 0;
+  const measuredFrames = measureVisibleFrames(report, storyIds);
   let measuredStories = 0;
-
-  for (const frame of report.textFrames) {
-    if (frame.visible === false && frame.overset !== true) continue;
-    if (!frame.storyId || !storyIds.has(frame.storyId)) failInspection('UNRESOLVED_NATIVE_FRAME');
-    requireNonOversetFit(frame.overset, 'Frame', frame.id);
-    measuredFrames++;
-  }
 
   const evidence = report.stories
     .map((story) => {
@@ -139,24 +182,7 @@ function collectStoryContinuityEvidence(
         requireNonOversetFit(story.overset, 'Story', story.id);
         measuredStories++;
       }
-      if (story.contents === null || story.paragraphCount !== story.paragraphs.length) {
-        failInspection('INCOMPLETE_STORY_CONTENT');
-      }
-      const flow = story.frameIds.map((id) => {
-        const frame = frames.get(id);
-        if (!frame || frame.storyId !== story.id) return failInspection('INCONSISTENT_NATIVE_STORY_FRAME');
-        return [
-          frame.pageId ? pages.get(frame.pageId) ?? null : null,
-          frame.visible,
-          frame.columnCount,
-          frame.characterCount,
-          frame.lineCount,
-          frame.bounds,
-        ];
-      });
-      return createHash('sha256')
-        .update(JSON.stringify([story.context, story.contents, story.characterCount, story.paragraphs, flow]))
-        .digest('hex');
+      return computeStoryEvidenceHash(story, frames, pages);
     })
     .sort();
 
@@ -167,11 +193,15 @@ function collectStoryContinuityEvidence(
 
 function validateLinkInventory(report: NativeComposedInspectionReport) {
   const links = report.linkSummary;
-  if (!links || links.total !== links.normal + links.embedded + links.missing + links.modified + links.unknown) {
+  const expectedTotal = links
+    ? links.normal + links.embedded + links.missing + links.modified + links.unknown
+    : -1;
+  if (!links || links.total !== expectedTotal) {
     return failInspection('INCOMPLETE_NATIVE_LINK_INVENTORY');
   }
-  if (links.missing || links.modified || links.unknown) {
-    return failInspection('NATIVE_LINK_REVIEW_REQUIRED:' + [links.missing, links.modified, links.unknown].join('/'));
+  const reviewCounts = [links.missing, links.modified, links.unknown];
+  if (reviewCounts.some((count) => Boolean(count))) {
+    return failInspection('NATIVE_LINK_REVIEW_REQUIRED:' + reviewCounts.join('/'));
   }
   return links;
 }
@@ -239,19 +269,27 @@ export function measureIssueContinuity(report: NativeComposedInspectionReport) {
   };
 }
 
+function resolveFrameUsageEntry(
+  mapping: IdmlToNativeFrameMapping,
+  frameIndex: ReadonlyMap<string, NativeComposedTextFrame>,
+  pageIndex: ReadonlyMap<string, number>,
+): { readonly pageIndex: number; readonly lines: number | null; readonly characters: number | null } {
+  const frame = frameIndex.get(mapping.nativeFrameId);
+  const page = frame?.pageId ? pageIndex.get(frame.pageId) : undefined;
+  if (!frame || page === undefined) {
+    throw new ComposedIdmlVerificationError('NATIVE_COMPOSED_INSPECTION_FAILED', 'ARTICLE_FRAME_PAGE_UNKNOWN');
+  }
+  return { pageIndex: page, lines: frame.lineCount ?? null, characters: frame.characterCount };
+}
+
 function summarizeArticleFrameUsage(
   frameMappings: readonly IdmlToNativeFrameMapping[],
   frameIndex: Map<string, NativeComposedTextFrame>,
   pageIndex: Map<string, number>,
 ) {
-  const usage = frameMappings.map((f) => {
-    const frame = frameIndex.get(f.nativeFrameId);
-    const page = frame?.pageId ? pageIndex.get(frame.pageId) : undefined;
-    if (!frame || page === undefined) {
-      throw new ComposedIdmlVerificationError('NATIVE_COMPOSED_INSPECTION_FAILED', 'ARTICLE_FRAME_PAGE_UNKNOWN');
-    }
-    return { pageIndex: page, lines: frame.lineCount ?? null, characters: frame.characterCount };
-  });
+  const usage = frameMappings.map((mapping) =>
+    resolveFrameUsageEntry(mapping, frameIndex, pageIndex),
+  );
   const occupied = usage.filter((f) => f.lines !== null && f.lines > 0);
   const allMeasured = usage.every((f) => f.lines !== null);
   return {

@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { ProposalHash, LayoutSelection } from '../../../packages/contracts/src/agent-proposals.ts';
+import {
+  ProposalHash,
+  LayoutSelection,
+  type ProposalReceipt,
+} from '../../../packages/contracts/src/agent-proposals.ts';
 import { isIssueCompositionRecordComplete, type IdmlInspectionReport } from '../../../packages/contracts/src/index.ts';
 import { fingerprint, loadProposal, proposalStatus } from '../agent-proposal-store.ts';
 import { loadLayout, styleRef } from '../agent-layout.ts';
@@ -9,93 +13,290 @@ import type { ProjectRepository } from '../repository.ts';
 import { IssueError } from './issue.ts';
 import { AutomaticStyles } from './drafts.ts';
 
-export const StyleHistory=z.array(ProposalHash).min(1).max(6);
-type Style=IdmlInspectionReport['styles'][number];
-type Mapping={kind:'paragraph'|'character'|'emphasis';key:string;target:string|null;support:number;reason:string};
-function signature(s:Style) {
-  return fingerprint([s.kind,s.name,s.basedOn,s.fontFamily,s.pointSize,s.leading]);
+export const StyleHistory = z.array(ProposalHash).min(1).max(6);
+
+type Style = IdmlInspectionReport['styles'][number];
+type Selection = z.infer<typeof LayoutSelection>;
+type ManualOverrides = z.infer<typeof AutomaticStyles>['overrides'];
+type Mapping = {
+  kind: 'paragraph' | 'character' | 'emphasis';
+  key: string;
+  target: string | null;
+  support: number;
+  reason: string;
+};
+type ComposeAction = Extract<Awaited<ReturnType<typeof loadProposal>>['action'], { kind: 'compose_idml' }>;
+type Receipt = Awaited<ReturnType<typeof proposalStatus>>;
+type AppliedReceipt = ProposalReceipt & { state: 'applied'; compositionId: string };
+type VoteContext = {
+  priorStyles: ReadonlyMap<string, Style | null>;
+  current: ReadonlyMap<string, string[]>;
+  evidence: Map<string, (string | null)[]>;
+  used: Set<string>;
+};
+
+function signature(s: Style): string {
+  return fingerprint([s.kind, s.name, s.basedOn, s.fontFamily, s.pointSize, s.leading]);
+}
+
+function indexCurrentStyles(report: IdmlInspectionReport): Map<string, string[]> {
+  const current = new Map<string, string[]>();
+  for (const s of report.styles) {
+    const key = signature(s);
+    current.set(key, [...(current.get(key) ?? []), styleRef(report, s)]);
+  }
+  return current;
+}
+
+function indexUniqueReportStyles(report: IdmlInspectionReport): Map<string, Style | null> {
+  const styles = new Map<string, Style | null>();
+  for (const s of report.styles) {
+    const ref = styleRef(report, s);
+    styles.set(ref, styles.has(ref) ? null : s);
+  }
+  return styles;
+}
+
+function isAppliedReceipt(receipt: Receipt, projectId: string): receipt is AppliedReceipt {
+  if (receipt.state !== 'applied') return false;
+  if (receipt.projectId !== projectId) return false;
+  return Boolean(receipt.compositionId);
+}
+
+function isIndependentHistoryAction(
+  action: Awaited<ReturnType<typeof loadProposal>>['action'],
+  selection: Selection,
+  seenPlans: ReadonlySet<string>,
+): action is ComposeAction {
+  if (action.kind !== 'compose_idml') return false;
+  if (action.projectId !== selection.projectId || action.planId === selection.planId) return false;
+  return !seenPlans.has(action.planId);
+}
+
+function matchesCompositionRecord(
+  record: ReturnType<ProjectRepository['getIssueComposition']>,
+  action: ComposeAction,
+  receipt: ProposalReceipt,
+  projectId: string,
+): boolean {
+  if (!isIssueCompositionRecordComplete(record)) return false;
+  if (record.requestDigest !== action.digest || record.planId !== action.planId) return false;
+  if (record.planVersion !== action.expectedVersion || record.projectId !== projectId) return false;
+  if (record.derivativeSha256 !== receipt.derivativeSha256) return false;
+  return record.idmlSourceFileId === action.layoutFileId && record.idmlSourceSha256 === action.layoutSha256;
+}
+
+function isValidHistoryReport(
+  report: ReturnType<ProjectRepository['getIdmlReport']>,
+  layoutSha256: string,
+): report is IdmlInspectionReport {
+  if (!report) return false;
+  if (report.status !== 'parsed') return false;
+  if (report.isSampleData) return false;
+  return report.sha256 === layoutSha256;
+}
+
+function isValidHistoryFile(
+  file: ReturnType<ProjectRepository['getFile']>,
+  projectId: string,
+): file is NonNullable<ReturnType<ProjectRepository['getFile']>> {
+  if (!file) return false;
+  if (file.isSampleData) return false;
+  if (file.projectId !== projectId) return false;
+  return file.kind === 'idml';
+}
+
+function matchesHistoryBytes(
+  report: IdmlInspectionReport,
+  file: NonNullable<ReturnType<ProjectRepository['getFile']>>,
+  bytes: ReturnType<ProjectRepository['getFileBuffer']>,
+): boolean {
+  if (!bytes) return false;
+  if (report.fileId !== file.fileId) return false;
+  if (file.sha256 !== report.sha256) return false;
+  if (file.sizeBytes !== bytes.length) return false;
+  return createHash('sha256').update(bytes).digest('hex') === file.sha256;
+}
+
+function loadVerifiedHistoryReport(
+  repo: ProjectRepository,
+  projectId: string,
+  layoutFileId: string,
+  layoutSha256: string,
+): IdmlInspectionReport {
+  const file = repo.getFile(layoutFileId);
+  const report = repo.getIdmlReport(layoutFileId);
+  const bytes = repo.getFileBuffer(layoutFileId);
+  if (!isValidHistoryReport(report, layoutSha256)) throw new IssueError('STYLE_HISTORY_CHANGED');
+  if (!isValidHistoryFile(file, projectId)) throw new IssueError('STYLE_HISTORY_CHANGED');
+  if (!matchesHistoryBytes(report, file, bytes)) throw new IssueError('STYLE_HISTORY_CHANGED');
+  return report;
+}
+
+function resolveUniqueCurrentRef(
+  prior: Style | null | undefined,
+  kind: Mapping['kind'],
+  current: ReadonlyMap<string, string[]>,
+): string | null {
+  const expectedKind = kind === 'paragraph' ? 'paragraph' : 'character';
+  if (!prior || prior.kind !== expectedKind) return null;
+  const matches = current.get(signature(prior));
+  return matches?.length === 1 ? matches[0] : null;
+}
+
+function recordVote(ctx: VoteContext, kind: Mapping['kind'], key: string, ref: string): void {
+  const row = `${kind}/${key}`;
+  if (ctx.used.has(row)) throw new IssueError('AMBIGUOUS_PRIOR_MAPPING');
+  ctx.used.add(row);
+  const match = resolveUniqueCurrentRef(ctx.priorStyles.get(ref), kind, ctx.current);
+  const prev = ctx.evidence.get(row) ?? [];
+  ctx.evidence.set(row, [...prev, match]);
+}
+
+function recordActionVotes(
+  action: ComposeAction,
+  priorStyles: ReadonlyMap<string, Style | null>,
+  current: ReadonlyMap<string, string[]>,
+  evidence: Map<string, (string | null)[]>,
+): void {
+  const ctx: VoteContext = { priorStyles, current, evidence, used: new Set<string>() };
+  for (const row of action.styles) recordVote(ctx, 'paragraph', row.sourceRef, row.paragraphRef);
+  for (const row of action.characterStyles ?? []) recordVote(ctx, 'character', row.sourceRef, row.characterRef);
+  for (const [key, ref] of Object.entries(action.emphasis ?? {})) {
+    if (ref) recordVote(ctx, 'emphasis', key, ref);
+  }
+}
+
+async function collectHistoryEvidence(
+  root: string,
+  repo: ProjectRepository,
+  selection: Selection,
+  input: { history: readonly string[]; current: ReadonlyMap<string, string[]> },
+): Promise<Map<string, (string | null)[]>> {
+  const plans = new Set<string>();
+  const evidence = new Map<string, (string | null)[]>();
+  for (const id of input.history) {
+    const receipt = await proposalStatus(root, id);
+    if (!isAppliedReceipt(receipt, selection.projectId)) {
+      throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
+    }
+    const { action } = await loadProposal(root, id);
+    const record = repo.getIssueComposition(receipt.compositionId);
+    if (!isIndependentHistoryAction(action, selection, plans)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
+    if (!matchesCompositionRecord(record, action, receipt, selection.projectId)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
+    plans.add(action.planId);
+    const report = loadVerifiedHistoryReport(repo, selection.projectId, action.layoutFileId, action.layoutSha256);
+    recordActionVotes(action, indexUniqueReportStyles(report), input.current, evidence);
+  }
+  return evidence;
+}
+
+function resolveConsensusReason(
+  explicit: string | undefined,
+  collision: boolean,
+  votes: readonly (string | null)[],
+  exact: string | null | undefined,
+  unanimous: string | null,
+): string {
+  if (explicit) return 'manual';
+  if (collision) return 'current-name-conflict';
+  if (!votes.length) return exact ? 'unique-name' : 'no-history';
+  return unanimous ? 'consistent-history' : 'unresolved-history';
+}
+
+function resolveConsensusRow(
+  evidence: ReadonlyMap<string, (string | null)[]>,
+  rows: Map<string, Mapping>,
+  entry: { kind: Mapping['kind']; key: string; explicit?: string; exact?: string | null },
+): void {
+  const id = `${entry.kind}/${entry.key}`;
+  if (rows.has(id)) return;
+  const votes = evidence.get(id) ?? [];
+  const unanimous = votes.length > 0 && new Set(votes).size === 1 ? votes[0] : null;
+  const collision = Boolean(entry.exact && unanimous && entry.exact !== unanimous);
+  const target = entry.explicit ?? (votes.length ? (collision ? null : unanimous) : entry.exact ?? null);
+  const reason = resolveConsensusReason(entry.explicit, collision, votes, entry.exact, unanimous);
+  rows.set(id, { kind: entry.kind, key: entry.key, target, support: votes.length, reason });
+}
+
+function buildConsensusOverrides(items: readonly Mapping[], manual?: ManualOverrides) {
+  if (items.some((row) => !row.target)) return null;
+  return AutomaticStyles.shape.overrides.parse({
+    styles: items.flatMap((r) => (r.kind === 'paragraph' ? [{ sourceRef: r.key, paragraphRef: r.target }] : [])),
+    characterStyles: items.flatMap((r) =>
+      r.kind === 'character' ? [{ sourceRef: r.key, characterRef: r.target }] : [],
+    ),
+    emphasis: Object.fromEntries(items.filter((r) => r.kind === 'emphasis').map((r) => [r.key, r.target])),
+    templateTypography: manual?.templateTypography,
+  });
+}
+
+function findExplicitStyleRef(
+  row: { kind: 'paragraph' | 'character'; sourceRef: string },
+  manual?: ManualOverrides,
+): string | undefined {
+  if (row.kind === 'paragraph') {
+    return manual?.styles?.find((m) => m.sourceRef === row.sourceRef)?.paragraphRef;
+  }
+  return manual?.characterStyles?.find((m) => m.sourceRef === row.sourceRef)?.characterRef;
+}
+
+function collectArticleConsensusRows(
+  transfer: Awaited<ReturnType<typeof previewTransfer>>,
+  evidence: ReadonlyMap<string, (string | null)[]>,
+  rows: Map<string, Mapping>,
+  manual?: ManualOverrides,
+): void {
+  for (const row of transfer.styles) {
+    const explicit = findExplicitStyleRef(row, manual);
+    resolveConsensusRow(evidence, rows, {
+      kind: row.kind,
+      key: row.sourceRef,
+      explicit,
+      exact: row.reference,
+    });
+  }
+  for (const key of transfer.emphasis) {
+    const explicit = Object.entries(manual?.emphasis ?? {}).find(([k]) => k === key)?.[1];
+    resolveConsensusRow(evidence, rows, { kind: 'emphasis', key, explicit });
+  }
 }
 
 // Count independent issues, never successive exports of the same plan.
-export async function styleConsensus(root:string,repo:ProjectRepository,selection:z.infer<typeof LayoutSelection>,
-  history:string[],manual?:z.infer<typeof AutomaticStyles>['overrides']) {
-  const layout=loadLayout(repo,selection);
-  const current=new Map<string,string[]>();
-  for (const s of layout.report.styles) {
-    const key=signature(s);
-    current.set(key,[...(current.get(key)??[]),styleRef(layout.report,s)]);
-  }
-  const plans=new Set<string>();
-  const evidence=new Map<string,(string|null)[]>();
-  for (const id of history) {
-    const receipt=await proposalStatus(root,id);
-    if (receipt.state!=='applied' || receipt.projectId!==selection.projectId || !receipt.compositionId)
-      throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
-    const {action}=await loadProposal(root,id);
-    const record=repo.getIssueComposition(receipt.compositionId);
-    if (action.kind!=='compose_idml' || action.projectId!==selection.projectId || action.planId===selection.planId ||
-        plans.has(action.planId) || !isIssueCompositionRecordComplete(record) ||
-        record.requestDigest!==action.digest || record.planId!==action.planId || record.planVersion!==action.expectedVersion ||
-        record.projectId!==selection.projectId || record.derivativeSha256!==receipt.derivativeSha256 ||
-        record.idmlSourceFileId!==action.layoutFileId || record.idmlSourceSha256!==action.layoutSha256)
-      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
-    plans.add(action.planId);
-    const file=repo.getFile(action.layoutFileId);
-    const report=repo.getIdmlReport(action.layoutFileId);
-    const bytes=repo.getFileBuffer(action.layoutFileId);
-    if (!report || report.status!=='parsed' || report.isSampleData || report.sha256!==action.layoutSha256 ||
-        !file || file.isSampleData || file.projectId!==selection.projectId || file.kind!=='idml' ||
-        report.fileId!==file.fileId || file.sha256!==report.sha256 || !bytes || file.sizeBytes!==bytes.length ||
-        createHash('sha256').update(bytes).digest('hex')!==file.sha256) throw new IssueError('STYLE_HISTORY_CHANGED');
-    const styles=new Map<string,Style|null>();
-    for (const s of report.styles) {
-      const ref=styleRef(report,s);
-      styles.set(ref,styles.has(ref)?null:s);
-    }
-    const used=new Set<string>();
-    function vote(kind:Mapping['kind'],key:string,ref:string) {
-      const row=kind+'/'+key;
-      if (used.has(row)) throw new IssueError('AMBIGUOUS_PRIOR_MAPPING');
-      used.add(row);
-      const prior=styles.get(ref);
-      const matches=prior && prior.kind===(kind==='paragraph'?'paragraph':'character')?current.get(signature(prior)):null;
-      evidence.set(row,[...(evidence.get(row)??[]),matches?.length===1?matches[0]:null]);
-    }
-    for (const row of action.styles) vote('paragraph',row.sourceRef,row.paragraphRef);
-    for (const row of action.characterStyles??[]) vote('character',row.sourceRef,row.characterRef);
-    for (const [key,ref] of Object.entries(action.emphasis??{})) if (ref) vote('emphasis',key,ref);
-  }
-  const rows=new Map<string,Mapping>();
-  function resolve(kind:Mapping['kind'],key:string,explicit?:string,exact?:string|null) {
-    const id=kind+'/'+key;
-    if (rows.has(id)) return;
-    const votes=evidence.get(id)??[];
-    const unanimous=votes.length>0 && new Set(votes).size===1?votes[0]:null;
-    const collision=!!exact && !!unanimous && exact!==unanimous;
-    const target=explicit??(votes.length?(collision?null:unanimous):exact??null);
-    const reason=explicit?'manual':collision?'current-name-conflict':!votes.length?
-      (exact?'unique-name':'no-history'):unanimous?'consistent-history':'unresolved-history';
-    rows.set(id,{kind,key,target,support:votes.length,reason});
-  }
+export async function styleConsensus(
+  root: string,
+  repo: ProjectRepository,
+  selection: Selection,
+  history: string[],
+  manual?: ManualOverrides,
+) {
+  const layout = loadLayout(repo, selection);
+  const current = indexCurrentStyles(layout.report);
+  const evidence = await collectHistoryEvidence(root, repo, selection, { history, current });
+  const rows = new Map<string, Mapping>();
+
   for (const article of layout.plan.articles) {
-    const transfer=await previewTransfer(repo,selection,article.position,manual?.templateTypography?.spacerParagraphRef,layout);
-    for (const row of transfer.styles) {
-      const explicit=row.kind==='paragraph'?manual?.styles?.find(m=>m.sourceRef===row.sourceRef)?.paragraphRef:
-        manual?.characterStyles?.find(m=>m.sourceRef===row.sourceRef)?.characterRef;
-      resolve(row.kind,row.sourceRef,explicit,row.reference);
-    }
-    for (const key of transfer.emphasis) {
-      const explicit=Object.entries(manual?.emphasis??{}).find(([k])=>k===key)?.[1];
-      resolve('emphasis',key,explicit);
-    }
+    const transfer = await previewTransfer(
+      repo,
+      selection,
+      article.position,
+      manual?.templateTypography?.spacerParagraphRef,
+      layout,
+    );
+    collectArticleConsensusRows(transfer, evidence, rows, manual);
   }
-  const items=[...rows.values()];
-  const unresolved=items.filter(row=>!row.target);
-  const overrides=unresolved.length?null:AutomaticStyles.shape.overrides.parse({
-    styles:items.flatMap(r=>r.kind==='paragraph'?[{sourceRef:r.key,paragraphRef:r.target}]:[]),
-    characterStyles:items.flatMap(r=>r.kind==='character'?[{sourceRef:r.key,characterRef:r.target}]:[]),
-    emphasis:Object.fromEntries(items.filter(r=>r.kind==='emphasis').map(r=>[r.key,r.target])),
-    templateTypography:manual?.templateTypography,
-  });
-  return {items,unresolved,overrides,snapshot:fingerprint([selection,history,items,manual??null])};
+
+  const items = [...rows.values()];
+  const unresolved = items.filter((row) => !row.target);
+  const overrides = buildConsensusOverrides(items, manual);
+  return {
+    items,
+    unresolved,
+    overrides,
+    snapshot: fingerprint([selection, history, items, manual ?? null]),
+  };
 }
