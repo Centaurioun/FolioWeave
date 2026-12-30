@@ -187,3 +187,127 @@ export function buildReviewedTransitionPayload(
     },
   };
 }
+
+export function validateReviewedTransitionInput(input: {
+  trimmedReason: string;
+  transitionConfirmed: boolean;
+  summary: PendingTransitionSummary;
+}): string | null {
+  if (!input.trimmedReason) {
+    return 'Lütfen inceleme gerekçesi girin.';
+  }
+  if (!input.transitionConfirmed) {
+    return 'Devam etmek için geçiş onay kutusunu işaretleyin.';
+  }
+  if (input.summary.affectedSectionIds.length === 0) {
+    return 'Etkilenen kalıcı bölüm bulunamadı.';
+  }
+  if (input.summary.emptyRemainingSections.length > 0) {
+    return 'Bir kalıcı bölüm üyesiz kalamaz. Bölümü tamamen kaldırmak için "Bölümü kaldır (İncelemeli)" akışını kullanın.';
+  }
+  return null;
+}
+
+export function resolveSavedPlanFallback(
+  plan: VersionedIssuePlan,
+  payload: SaveIssuePlanPayload,
+  serverPlan?: VersionedIssuePlan
+): VersionedIssuePlan {
+  if (serverPlan) return serverPlan;
+  return {
+    ...plan,
+    issueTitle: payload.issueTitle,
+    issueNumber: payload.issueNumber,
+    targetPageBudget: payload.targetPageBudget,
+    status: payload.status,
+    articles: payload.articles,
+    version: plan.version + 1,
+    ...(payload.sectionConstraints !== undefined
+      ? { sectionConstraints: payload.sectionConstraints }
+      : {}),
+  };
+}
+
+export function findInitialReassignTargetSectionId(
+  items: readonly IssuePlanArticleItem[],
+  sectionConstraints: readonly IssueSectionConstraint[],
+  baselineSectionById: ReadonlyMap<string, IssueSectionConstraint>,
+  articleId: string
+): string {
+  const currentItem = items.find((candidate) => candidate.articleId === articleId);
+  const otherUnlocked = sectionConstraints.find((section) => {
+    if (section.sectionId === currentItem?.sectionId) return false;
+    if (section.locked) return false;
+    return !baselineSectionById.get(section.sectionId)?.locked;
+  });
+  return otherUnlocked?.sectionId ?? '';
+}
+
+export function applyArticleArchetypeChange(
+  items: readonly IssuePlanArticleItem[],
+  params: {
+    index: number;
+    archetypeId: string;
+    article: StructuredArticle | undefined;
+    archetype: LayoutArchetype | undefined;
+  }
+): IssuePlanArticleItem[] {
+  const current = items[params.index];
+  const updatedEstimate =
+    params.article && params.archetype
+      ? estimateHeuristicPageRange(params.article, params.archetype)
+      : current.estimatedPages;
+
+  return items.map((item, idx) =>
+    idx === params.index
+      ? { ...item, archetypeCandidates: [params.archetypeId], estimatedPages: updatedEstimate }
+      : item
+  );
+}
+
+export function applyArticleStoryBinding(
+  items: readonly IssuePlanArticleItem[],
+  params: {
+    index: number;
+    targetIssueFileId: string | null;
+    targetStoryId: string | null;
+  }
+): IssuePlanArticleItem[] {
+  return items.map((item, idx) =>
+    idx === params.index
+      ? {
+          ...item,
+          targetIssueFileId: params.targetIssueFileId,
+          targetStoryId: params.targetStoryId,
+          bindingStatus: params.targetStoryId ? 'inferred' : 'unassigned',
+        }
+      : item
+  );
+}
+
+export function applyArticleBindingConfirmed(
+  items: readonly IssuePlanArticleItem[],
+  params: { index: number; confirmed: boolean }
+): IssuePlanArticleItem[] {
+  return items.map((candidate, itemIndex) =>
+    itemIndex === params.index
+      ? { ...candidate, bindingStatus: params.confirmed ? 'confirmed' : 'inferred' }
+      : candidate
+  );
+}
+
+export function removeArticleItemAt(
+  items: readonly IssuePlanArticleItem[],
+  index: number
+): IssuePlanArticleItem[] {
+  return items
+    .filter((_, idx) => idx !== index)
+    .map((candidate, idx) => ({ ...candidate, position: idx + 1 }));
+}
+
+export function toggleArticleLockAt(
+  items: readonly IssuePlanArticleItem[],
+  index: number
+): IssuePlanArticleItem[] {
+  return items.map((item, idx) => (idx === index ? { ...item, locked: !item.locked } : item));
+}
