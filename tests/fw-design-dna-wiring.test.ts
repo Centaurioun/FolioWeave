@@ -283,6 +283,7 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
 
     let createdProjectId = '';
     let reloadedFirstRuleId = '';
+    let reloadedFirstArchId = '';
     let reloadedCurrentVersion = 0;
 
     try {
@@ -643,67 +644,89 @@ test('3. End-to-end server Design DNA extraction, token & origin guards, stale-v
       );
       assert.equal(repo.getDesignDnaSummary(created.projectId)?.stateVersion, currentVersion);
 
-      // 9. Verify persistence across repository reload, stateVersion continuity, and ledger verifyChain
-      const reloadedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'), undefined, {
-        accessMode: 'read-only',
-      });
-      await reloadedRepo.ensureInitialized();
-      const reloadedSnap = reloadedRepo.getWorkspaceSnapshot(created.projectId);
-      assert.ok(reloadedSnap);
-      assert.ok(reloadedSnap.designDna);
-      assert.equal(reloadedSnap.designDna.stateVersion, currentVersion);
-      assert.equal(reloadedSnap.designDna.chainVerification.valid, true);
-      assert.equal(reloadedSnap.designDna.overrideTraces.length, 1);
-      const verifiedLedger = EditorialOverrideTraceLedger.fromJSON(reloadedSnap.designDna.overrideTraces);
-      assert.equal(verifiedLedger.verifyChain().valid, true);
-      assert.equal(
-        reloadedSnap.designDna.rules.find((r) => r.ruleId === firstRuleId)?.status,
-        'approved'
-      );
-      assert.equal(
-        reloadedSnap.designDna.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
-        'approved'
-      );
       createdProjectId = created.projectId;
       reloadedFirstRuleId = firstRuleId;
+      reloadedFirstArchId = firstArchId;
       reloadedCurrentVersion = currentVersion;
-      // Read-only reload refuses writes before inspecting version conflict
-      assert.throws(
-        () =>
-          reloadedRepo.reviewDesignDnaRule(created.projectId, firstRuleId, {
-            decision: 'rejected',
-            actorId: 'editor-after-reload',
-            reason: 'Salt okunur depoda yazma reddi',
-            expectedEraId: 'era-2026-sonbahar',
-            expectedStateVersion: currentVersion - 1,
-          }),
-        /REPOSITORY_READ_ONLY/
-      );
     } finally {
       server.close();
     }
 
-    // Stale version is still rejected deterministically after writable repository reload
-    await releaseLeasedTestProjectRepository(repo);
-    const writableReloadedRepo = await createLeasedTestProjectRepository(tmpDir);
-    await writableReloadedRepo.ensureInitialized();
-    const reloadedAfterRelease = writableReloadedRepo.getWorkspaceSnapshot(createdProjectId);
-    assert.ok(reloadedAfterRelease?.designDna);
-    assert.throws(
-      () =>
-        writableReloadedRepo.reviewDesignDnaRule(createdProjectId, reloadedFirstRuleId, {
-          decision: 'rejected',
-          actorId: 'editor-after-reload',
-          reason: 'Yeniden yükleme sonrası eski sürüm reddi',
-          expectedEraId: 'era-2026-sonbahar',
-          expectedStateVersion: reloadedCurrentVersion - 1,
-        }),
-      /DESIGN_DNA_VERSION_CONFLICT/
-    );
+    // 9. Verify persistence across read-only and writable repository reloads, stateVersion continuity, and ledger verifyChain
+    await assertReloadedDesignDnaPersistence({
+      repo,
+      tmpDir,
+      projectId: createdProjectId,
+      firstRuleId: reloadedFirstRuleId,
+      firstArchId: reloadedFirstArchId,
+      currentVersion: reloadedCurrentVersion,
+    });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+async function assertReloadedDesignDnaPersistence(params: {
+  repo: ProjectRepository;
+  tmpDir: string;
+  projectId: string;
+  firstRuleId: string;
+  firstArchId: string;
+  currentVersion: number;
+}): Promise<void> {
+  const { repo, tmpDir, projectId, firstRuleId, firstArchId, currentVersion } = params;
+  const reloadedRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'), undefined, {
+    accessMode: 'read-only',
+  });
+  await reloadedRepo.ensureInitialized();
+  const reloadedSnap = reloadedRepo.getWorkspaceSnapshot(projectId);
+  assert.ok(reloadedSnap);
+  assert.ok(reloadedSnap.designDna);
+  assert.equal(reloadedSnap.designDna.stateVersion, currentVersion);
+  assert.equal(reloadedSnap.designDna.chainVerification.valid, true);
+  assert.equal(reloadedSnap.designDna.overrideTraces.length, 1);
+  const verifiedLedger = EditorialOverrideTraceLedger.fromJSON(reloadedSnap.designDna.overrideTraces);
+  assert.equal(verifiedLedger.verifyChain().valid, true);
+  assert.equal(
+    reloadedSnap.designDna.rules.find((r) => r.ruleId === firstRuleId)?.status,
+    'approved'
+  );
+  assert.equal(
+    reloadedSnap.designDna.archetypes.find((a) => a.archetypeId === firstArchId)?.status,
+    'approved'
+  );
+  // Read-only reload refuses writes before inspecting version conflict
+  assert.throws(
+    () =>
+      reloadedRepo.reviewDesignDnaRule(projectId, firstRuleId, {
+        decision: 'rejected',
+        actorId: 'editor-after-reload',
+        reason: 'Salt okunur depoda yazma reddi',
+        expectedEraId: 'era-2026-sonbahar',
+        expectedStateVersion: currentVersion - 1,
+      }),
+    /REPOSITORY_READ_ONLY/
+  );
+
+  // Stale version is still rejected deterministically after writable repository reload
+  await releaseLeasedTestProjectRepository(repo);
+  const writableReloadedRepo = await createLeasedTestProjectRepository(tmpDir);
+  await writableReloadedRepo.ensureInitialized();
+  const reloadedAfterRelease = writableReloadedRepo.getWorkspaceSnapshot(projectId);
+  assert.ok(reloadedAfterRelease);
+  assert.ok(reloadedAfterRelease.designDna);
+  assert.throws(
+    () =>
+      writableReloadedRepo.reviewDesignDnaRule(projectId, firstRuleId, {
+        decision: 'rejected',
+        actorId: 'editor-after-reload',
+        reason: 'Yeniden yükleme sonrası eski sürüm reddi',
+        expectedEraId: 'era-2026-sonbahar',
+        expectedStateVersion: currentVersion - 1,
+      }),
+    /DESIGN_DNA_VERSION_CONFLICT/
+  );
+}
 
 test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatible with recommendArchetypes and Story Flow continuation', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-dna-storyflow-'));

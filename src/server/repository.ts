@@ -957,13 +957,25 @@ export class ProjectRepository {
     };
   }
 
-  private persist(): void {
+  private assertWritableOrRestore(): void {
     try {
       this.assertWritable();
     } catch (error) {
       this.restoreCommittedWorkspace();
       throw error;
     }
+  }
+
+  private cleanupTempManifest(temporary: string): void {
+    try {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    } catch {
+      /* best effort temp cleanup */
+    }
+  }
+
+  private persist(): void {
+    this.assertWritableOrRestore();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
@@ -1008,7 +1020,7 @@ export class ProjectRepository {
       } finally { closeSync(directoryFd); }
       this.rememberCommittedWorkspace(workspace);
     } catch (error) {
-      try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
+      this.cleanupTempManifest(temporary);
       if (renamed) this.persistenceUncertain = true;
       this.restoreCommittedWorkspace();
       throw error;
