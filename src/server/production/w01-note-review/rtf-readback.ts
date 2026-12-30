@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { rtfHeader } from './rtf-render.ts';
-import { MAX_EDITABLE_BYTES, type IrDocument } from './types.ts';
+import {
+  MAX_EDITABLE_BYTES,
+  type IrDocument,
+  type IrParagraphBlock,
+  type IrTableBlock,
+  type IrTableCell,
+} from './types.ts';
 
 const normalize = (s: string) => s.replace(/\r\n?|\u2028/g, '\n');
 function mismatch(): never {
@@ -60,27 +66,22 @@ export function reconcileEditableRtf(ir: IrDocument, rtf: string) {
     }
     return text;
   }
-  for (const block of ir.blocks) {
-    if (block.kind === 'table') {
-      for (const row of block.table.rows) {
-        expect('\\trowd\\trgaph60 ');
-        for (let c = 1; c <= row.cells.length; c++)
-          expect('\\cellx' + Math.floor((8400 * c) / row.cells.length) + ' ');
-        for (const cell of row.cells) {
-          expect('\\pard\\intbl ');
-          let text = readText();
-          while (take('\\par ')) text += '\n' + readText();
-          expect('\\cell ');
-          check(cell.text, text, [block.id, rows, cells++]);
-        }
-        expect('\\row ');
-        rows++;
-      }
-      expect('\\pard ');
-      continue;
-    }
-    expect('\\pard ');
-    if (block.kind !== 'paragraph') mismatch();
+  function checkCell(cell: IrTableCell, id: IrTableBlock['id']) {
+    expect('\\pard\\intbl ');
+    let text = readText();
+    while (take('\\par ')) text += '\n' + readText();
+    expect('\\cell ');
+    check(cell.text, text, [id, rows, cells++]);
+  }
+  function checkRow(row: IrTableBlock['table']['rows'][number], id: IrTableBlock['id']) {
+    expect('\\trowd\\trgaph60 ');
+    for (let c = 1; c <= row.cells.length; c++)
+      expect('\\cellx' + Math.floor((8400 * c) / row.cells.length) + ' ');
+    for (const cell of row.cells) checkCell(cell, id);
+    expect('\\row ');
+    rows++;
+  }
+  function markerReader(block: IrParagraphBlock) {
     const refs = [...block.noteReferences].sort((a, b) => a.anchorUtf16 - b.anchorUtf16);
     let refIndex = 0;
     function markers(offset: number) {
@@ -96,28 +97,47 @@ export function reconcileEditableRtf(ir: IrDocument, rtf: string) {
         notes++;
       }
     }
-    for (const run of block.runs) {
-      expect('{');
-      if (run.formatting.bold) expect('\\b ');
-      if (run.formatting.italic) expect('\\i ');
-      if (run.formatting.underline) expect('\\ul ');
-      let text = '';
-      let cursor = run.startUtf16;
-      while (cursor < run.endUtf16) {
-        markers(cursor);
-        const end = Math.min(refs[refIndex]?.anchorUtf16 ?? run.endUtf16, run.endUtf16);
-        if (end <= cursor) mismatch();
-        const segment = readText();
-        check(block.text.slice(cursor, end), segment, [block.id, cursor, end]);
-        text += segment;
-        cursor = end;
-      }
-      expect('}');
-      check(run.text, text, [block.id, run.sourceOrder, run.formatting]);
+    return { markers, next: () => refs[refIndex]?.anchorUtf16, complete: () => refIndex === refs.length };
+  }
+  function checkRun(
+    block: IrParagraphBlock,
+    reader: ReturnType<typeof markerReader>,
+    run: IrParagraphBlock['runs'][number],
+  ) {
+    expect('{');
+    if (run.formatting.bold) expect('\\b ');
+    if (run.formatting.italic) expect('\\i ');
+    if (run.formatting.underline) expect('\\ul ');
+    let text = '';
+    let cursor = run.startUtf16;
+    while (cursor < run.endUtf16) {
+      reader.markers(cursor);
+      const end = Math.min(reader.next() ?? run.endUtf16, run.endUtf16);
+      if (end <= cursor) mismatch();
+      const segment = readText();
+      check(block.text.slice(cursor, end), segment, [block.id, cursor, end]);
+      text += segment;
+      cursor = end;
     }
-    markers(block.text.length);
-    if (refIndex !== refs.length) mismatch();
+    expect('}');
+    check(run.text, text, [block.id, run.sourceOrder, run.formatting]);
+  }
+  function checkParagraph(block: IrParagraphBlock) {
+    const reader = markerReader(block);
+    for (const run of block.runs) checkRun(block, reader, run);
+    reader.markers(block.text.length);
+    if (!reader.complete()) mismatch();
     expect('\\par ');
+  }
+
+  for (const block of ir.blocks) {
+    if (block.kind === 'table') {
+      for (const row of block.table.rows) checkRow(row, block.id);
+      expect('\\pard ');
+    } else if (block.kind === 'paragraph') {
+      expect('\\pard ');
+      checkParagraph(block);
+    } else mismatch();
   }
   expect('}');
   if (at !== rtf.length || notes !== definitions.size) mismatch();

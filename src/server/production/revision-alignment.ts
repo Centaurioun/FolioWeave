@@ -40,22 +40,10 @@ export function alignStory<T extends Observed>(ctx: {
 }) {
   const { before, after, current, spans, xml, position, localReview, edits, preserved } = ctx;
   const conflict = (index: number): never => throwRevisionConflict(position, index + 1);
-  if (!before.length || !after.length || before.length !== current.length || spans.length !== before.length)
-    conflict(-1);
-  for (const rows of [before, after]) {
-    const seen = new Set<string>();
-    rows.forEach((p, i) => {
-      if (
-        !p.text ||
-        seen.has(p.text) ||
-        p.runs.length !== 1 ||
-        p.runs[0].text !== p.text ||
-        /[\u0000-\u001f\u2028\u2029]/u.test(p.text)
-      )
-        conflict(i);
-      seen.add(p.text);
-    });
-  }
+  if (!before.length || !after.length) conflict(-1);
+  if (before.length !== current.length || spans.length !== before.length) conflict(-1);
+  validateParagraphs(before, conflict);
+  validateParagraphs(after, conflict);
   const index = new Map(before.map((p, i) => [p.text, i]));
   const retained = new Set(after.map((p) => p.text));
   const templates = new Map<string, number[]>();
@@ -73,22 +61,28 @@ export function alignStory<T extends Observed>(ctx: {
       ...(localReview ? { previousText: oldText, revisedText: newText } : {}),
     });
   }
-  for (const [i, p] of before.entries()) {
+  function validateSpan(i: number) {
     const span = spans[i];
-    if (current[i].text !== p.text && (index.has(current[i].text) || retained.has(current[i].text)))
-      conflict(i);
-    if (!plainRange.test(span[0]) || (i < before.length - 1 && !breaks[i])) conflict(i);
+    if (!plainRange.test(span[0])) conflict(i);
+    if (i < before.length - 1 && !breaks[i]) conflict(i);
     if (i && xml.slice(spans[i - 1].index! + spans[i - 1][0].length, span.index).trim()) conflict(i);
+  }
+  function inspectOriginal(p: Paragraph, i: number) {
+    validateSpan(i);
+    const changed = current[i].text !== p.text;
+    const ambiguous = index.has(current[i].text) || retained.has(current[i].text);
+    if (changed && ambiguous) conflict(i);
     if (!retained.has(p.text)) {
       if (current[i].text !== p.text) conflict(i);
       record(i, p.text, '');
-      continue;
+      return;
     }
     const key = format(p);
     const group = templates.get(key) ?? [];
     group.push(i);
     templates.set(key, group);
   }
+  before.forEach(inspectOriginal);
   if (!templates.size) conflict(-1);
   const expected: T[] = [];
   let size = 0;
@@ -100,6 +94,9 @@ export function alignStory<T extends Observed>(ctx: {
       if (donor !== i) record(i, current[donor].text, current[donor].text, donor);
       return donor;
     }
+    return insertFromTemplate(p, i);
+  }
+  function insertFromTemplate(p: Paragraph, i: number) {
     const candidates = templates.get(format(p));
     if (!candidates?.length) return conflict(i);
     const donor = candidates[0];
@@ -135,4 +132,14 @@ export function alignStory<T extends Observed>(ctx: {
   const result = xml.slice(0, spans[0].index) + ranges.join('') + xml.slice(last.index! + last[0].length);
   if (Buffer.byteLength(result) > 16 * 1024 * 1024) conflict(-1);
   return { xml: result, expected, reviewBytes };
+}
+
+function validateParagraphs(rows: readonly Paragraph[], conflict: (i: number) => never) {
+  const seen = new Set<string>();
+  for (const [i, p] of rows.entries()) {
+    if (!p.text || seen.has(p.text)) conflict(i);
+    if (p.runs.length !== 1 || p.runs[0].text !== p.text) conflict(i);
+    if (/[\u0000-\u001f\u2028\u2029]/u.test(p.text)) conflict(i);
+    seen.add(p.text);
+  }
 }
