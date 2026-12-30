@@ -97,6 +97,7 @@ async function writeCliSetup(env, mode) {
     input: 'stdin-json',
     firstCommands: [['doctor'], ['guide'], ['tools']],
     editorPairingRequired: mode === 'proposals',
+    proposalLeaseRequired: mode === 'proposals',
     nativeExecution: 'editor-only',
   }, null, 2) + '\n');
 }
@@ -136,7 +137,7 @@ async function main() {
   );
   const env = await buildClientEnv(workspace, mode);
   if (mode === 'proposals') {
-    process.stderr.write('Yerel sunucuda öneri modunu ve tarayıcı eşleştirmesini ayrıca etkinleştirin. Anahtarları istemci ayarlarına eklemeyin.\n');
+    process.stderr.write('Öneri modu için eşleştirilmiş yerel FolioWeave sunucusunu FOLIOWEAVE_AGENT_PROPOSALS=1 ile çalıştırarak kısa ömürlü oturum kiralamasını etkinleştirin. İmza anahtarlarını veya kiralama sırlarını istemci ayarlarına eklemeyin.\n');
   }
   if (client === 'cli') {
     await writeCliSetup(env, mode);

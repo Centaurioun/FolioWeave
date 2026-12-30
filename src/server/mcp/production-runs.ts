@@ -18,6 +18,7 @@ import {
 import type { ProjectRepository } from '../repository.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 import { proposalHints, proposalReply, type registerAgentProposals } from './agent-proposals.ts';
+import { verifyProposalSessionLease, type ProposalLeaseVerifier } from './proposal-lease.ts';
 import {
   buildImportedIssueSummary,
   buildInspectCategoryItems,
@@ -29,7 +30,8 @@ import {
 function registerStyleAndImportTools(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
-  root: string
+  root: string,
+  verifyLease: ProposalLeaseVerifier,
 ): void {
   server.registerTool(
     'preview_issue_style_history',
@@ -132,6 +134,8 @@ function registerStyleAndImportTools(
     },
     async (input) => {
       try {
+        const lease = await verifyLease();
+        if (!lease.ok) return proposalReply(lease.code, true);
         const repo = await read();
         const { draft, expectedDigest, images: assets } = await buildImportedIssueSummary(
           repo,
@@ -180,7 +184,8 @@ function registerStyleAndImportTools(
 function registerRunInspectionTools(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
-  root: string
+  root: string,
+  verifyLease: ProposalLeaseVerifier,
 ): void {
   server.registerTool(
     'start_issue_run',
@@ -192,6 +197,8 @@ function registerRunInspectionTools(
     },
     async (input) => {
       try {
+        const lease = await verifyLease();
+        if (!lease.ok) return proposalReply(lease.code, true);
         return bounded(await saveRecipe(root, await read(), input));
       } catch (e) {
         return failure(e);
@@ -287,7 +294,8 @@ function registerRunAdvancementTools(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
   root: string,
-  submit: ReturnType<typeof registerAgentProposals>
+  submit: ReturnType<typeof registerAgentProposals>,
+  verifyLease: ProposalLeaseVerifier,
 ): void {
   server.registerTool(
     'preview_issue_adjustment',
@@ -316,6 +324,8 @@ function registerRunAdvancementTools(
     },
     async ({ expectedDigest, ...input }) => {
       try {
+        const lease = await verifyLease();
+        if (!lease.ok) return proposalReply(lease.code, true);
         const repo = await read();
         const { recipe, view } = await previewAdjustment(root, repo, input);
         if (expectedDigest !== view.expectedDigest) {
@@ -350,6 +360,8 @@ function registerRunAdvancementTools(
       }),
     },
     async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {
+      const lease = await verifyLease();
+      if (!lease.ok) return proposalReply(lease.code, true);
       if (activeRuns.has(selection.projectId)) {
         return proposalReply('PROJECT_ALREADY_ADVANCING', true);
       }
@@ -401,6 +413,8 @@ function registerRunAdvancementTools(
     },
     async ({ expectedDigest, ...input }) => {
       try {
+        const lease = await verifyLease();
+        if (!lease.ok) return proposalReply(lease.code, true);
         const { view, proposal } = await nextRunStep(root, await read(), input);
         if (!proposal) return bounded(view);
         if (proposal.expectedDigest !== expectedDigest) {
@@ -418,9 +432,10 @@ export function registerProductionRuns(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
   root: string,
-  submit: ReturnType<typeof registerAgentProposals>
+  submit: ReturnType<typeof registerAgentProposals>,
+  verifyLease: ProposalLeaseVerifier = submit.verifyLease ?? (() => verifyProposalSessionLease(root)),
 ) {
-  registerStyleAndImportTools(server, read, root);
-  registerRunInspectionTools(server, read, root);
-  registerRunAdvancementTools(server, read, root, submit);
+  registerStyleAndImportTools(server, read, root, verifyLease);
+  registerRunInspectionTools(server, read, root, verifyLease);
+  registerRunAdvancementTools(server, read, root, submit, verifyLease);
 }

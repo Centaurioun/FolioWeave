@@ -79,6 +79,8 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
     annotations: proposalHints, inputSchema: ImagePlanDraft.extend({ expectedDigest: ProposalHash, requestKey }),
   }, async ({ requestKey, expectedDigest, ...draft }) => {
     try {
+      const lease = await submit.verifyLease();
+      if (!lease.ok) return proposalReply(lease.code, true);
       const { digest } = prepareImagePlan(await read(), draft);
       if (digest !== expectedDigest) return proposalReply('IMAGE_PLAN_CHANGED', true);
       return await submit(requestKey, { ...draft, kind: 'plan_images', digest });

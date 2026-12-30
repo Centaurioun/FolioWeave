@@ -9,16 +9,41 @@ export const READ_BOUNDARY = {
   errorBytes: 512, depth: 16, items: 2_048, pending: 16, idBytes: 128,
 } as const;
 
+export interface ReadBoundaryOptions {
+  readonly mode?: 'read-only-strict' | 'stdio-service';
+  readonly allowedTools?: ReadonlySet<string>;
+  readonly serverName?: string;
+  readonly serverVersion?: string;
+  readonly frameBytes?: number;
+  readonly inputBytes?: number;
+  readonly outputBytes?: number;
+  readonly maxItems?: number;
+  readonly maxDepth?: number;
+  readonly requestTimeoutMs?: number;
+}
+
+export interface BoundedJsonLimits {
+  readonly items?: number;
+  readonly depth?: number;
+}
+
 type Id = string | number;
 const invalid = () => new Error('Invalid read boundary message');
 
 // Check structure before JSON.stringify or SDK schema traversal. Accessors and
 // non-JSON values are never evaluated. Final encoding accounts for escaping.
-export function boundedReadJson(value: unknown, maxBytes: number, allowOptionalUndefined = false): boolean {
+export function boundedReadJson(
+  value: unknown,
+  maxBytes: number,
+  allowOptionalUndefined = false,
+  limits: BoundedJsonLimits = {},
+): boolean {
+  const maxItems = limits.items ?? READ_BOUNDARY.items;
+  const maxDepth = limits.depth ?? READ_BOUNDARY.depth;
   let items = 0, bytes = 0;
   const seen = new Set<object>();
   function visit(v: unknown, depth: number): boolean {
-    if (++items > READ_BOUNDARY.items || depth > READ_BOUNDARY.depth) return false;
+    if (++items > maxItems || depth > maxDepth) return false;
     if (v === null || typeof v === 'boolean') return true;
     if (typeof v === 'number') return Number.isFinite(v);
     if (typeof v === 'string') {
@@ -31,7 +56,7 @@ export function boundedReadJson(value: unknown, maxBytes: number, allowOptionalU
     if (Array.isArray(v) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return false;
     seen.add(v);
     const keys = Object.keys(v);
-    if (keys.length > READ_BOUNDARY.items || (Array.isArray(v) && v.length !== keys.length)) return false;
+    if (keys.length > maxItems || (Array.isArray(v) && v.length !== keys.length)) return false;
     for (const key of keys) {
       bytes += Buffer.byteLength(key);
       if (bytes > maxBytes) return false;
@@ -60,20 +85,30 @@ const tools = new Map<string, z.ZodTypeAny>([
 ]);
 const call = z.object({ name: z.string(), arguments: z.unknown().optional() }).strict();
 const list = z.object({}).strict();
+const pagedList = z.object({ cursor: z.string().max(128).optional() }).strict();
 const methods = new Set(['initialize', 'ping', 'tools/list', 'tools/call',
   'notifications/initialized', 'notifications/cancelled']);
 
-function validRequest(message: JSONRPCMessage): boolean {
+function validRequest(
+  message: JSONRPCMessage,
+  mode: 'read-only-strict' | 'stdio-service',
+  allowedTools?: ReadonlySet<string>,
+): boolean {
   if (!('method' in message)) return false;
   const params = message.params;
   switch (message.method) {
     case 'initialize': return 'id' in message && InitializeRequestSchema.safeParse(message).success;
-    case 'ping':
-    case 'tools/list': return 'id' in message && list.safeParse(params ?? {}).success;
+    case 'ping': return 'id' in message && list.safeParse(params ?? {}).success;
+    case 'tools/list': return 'id' in message && (mode === 'stdio-service' ? pagedList : list).safeParse(params ?? {}).success;
     case 'tools/call': {
       if (!('id' in message)) return false;
       const parsed = call.safeParse(params);
       if (!parsed.success) return false;
+      if (mode === 'stdio-service') {
+        const args = parsed.data.arguments;
+        return Boolean(allowedTools?.has(parsed.data.name)) &&
+          (args === undefined || (typeof args === 'object' && args !== null && !Array.isArray(args)));
+      }
       const schema = tools.get(parsed.data.name);
       return !!schema && schema.safeParse(parsed.data.arguments === undefined ? {} : parsed.data.arguments).success;
     }
@@ -87,6 +122,57 @@ function validRequest(message: JSONRPCMessage): boolean {
   }
 }
 
+function sanitizeStdioToolCallResponse(id: Id, result: Record<string, unknown> | undefined): JSONRPCMessage {
+  const content = result?.content;
+  if (!Array.isArray(content)) return errorReply(id, -32603);
+  const blocks: Array<{ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }> = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') return errorReply(id, -32603);
+    const block = item as { type?: unknown; text?: unknown; mimeType?: unknown; data?: unknown };
+    if (block.type === 'text' && typeof block.text === 'string') {
+      blocks.push({ type: 'text', text: block.text });
+    } else if (block.type === 'image' && typeof block.mimeType === 'string' && typeof block.data === 'string') {
+      blocks.push({ type: 'image', mimeType: block.mimeType, data: block.data });
+    } else {
+      return errorReply(id, -32603);
+    }
+  }
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: blocks,
+      ...(result?.isError === true ? { isError: true } : {}),
+    },
+  };
+}
+
+function sanitizeStdioToolsListResponse(
+  id: Id,
+  entries: unknown,
+  allowedTools: ReadonlySet<string>,
+): JSONRPCMessage {
+  if (!Array.isArray(entries)) return errorReply(id, -32603);
+  const seen = new Set<string>();
+  const sanitized: Record<string, unknown>[] = [];
+  for (const rawTool of entries) {
+    if (!rawTool || typeof rawTool !== 'object') return errorReply(id, -32603);
+    const tool = rawTool as Record<string, unknown>;
+    if (typeof tool.name !== 'string' || !allowedTools.has(tool.name) || seen.has(tool.name)) return errorReply(id, -32603);
+    if (typeof tool.description !== 'string' || !tool.inputSchema || typeof tool.inputSchema !== 'object') return errorReply(id, -32603);
+    seen.add(tool.name);
+    sanitized.push({
+      name: tool.name,
+      ...(typeof tool.title === 'string' ? { title: tool.title } : {}),
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      ...(tool.outputSchema && typeof tool.outputSchema === 'object' ? { outputSchema: tool.outputSchema } : {}),
+      ...(tool.annotations && typeof tool.annotations === 'object' ? { annotations: tool.annotations } : {}),
+    });
+  }
+  return { jsonrpc: '2.0', id, result: { tools: sanitized } };
+}
+
 function errorReply(id: Id, code: number): JSONRPCMessage {
   return { jsonrpc: '2.0', id, error: { code, message: code === -32601 ? 'Method not found' :
     code === -32602 ? 'Invalid params' : 'Internal error' } };
@@ -95,7 +181,16 @@ function errorReply(id: Id, code: number): JSONRPCMessage {
 /** Wrap the host transport before the SDK sees requests. Only bounded,
  * correlated responses can leave it. A malformed uncorrelatable frame closes
  * the connection. The query service remains responsible for authorization. */
-export function createReadBoundaryTransport(raw: Transport): Transport {
+export function createReadBoundaryTransport(raw: Transport, options: ReadBoundaryOptions = {}): Transport {
+  const mode = options.mode ?? 'read-only-strict';
+  const allowedTools = options.allowedTools;
+  const expectedServerName = options.serverName ?? 'folioweave-read-only';
+  const expectedServerVersion = options.serverVersion ?? '1.0.0';
+  const frameBytes = options.frameBytes ?? READ_BOUNDARY.frameBytes;
+  const inputBytes = options.inputBytes ?? READ_BOUNDARY.inputBytes;
+  const outputBytes = options.outputBytes ?? READ_BOUNDARY.outputBytes;
+  const requestTimeoutMs = options.requestTimeoutMs ?? 5_000;
+  const jsonLimits: BoundedJsonLimits = { items: options.maxItems, depth: options.maxDepth };
   const active = new Map<Id, JSONRPCMessage>(), canceled = new Set<Id>();
   // A completed wire ID or a private SDK ID must never identify a later
   // request: a delayed duplicate SDK response could otherwise match it.
@@ -153,7 +248,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       raw.onerror = fail;
       raw.onmessage = value => {
         if (closed) return;
-        if (!boundedReadJson(value, READ_BOUNDARY.frameBytes)) { fail(); return; }
+        if (!boundedReadJson(value, frameBytes, false, jsonLimits)) { fail(); return; }
         const parsed = JSONRPCMessageSchema.safeParse(value);
         if (!parsed.success) { fail(); return; }
         const message = value as JSONRPCMessage;
@@ -165,7 +260,19 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         const needsInit = message.method === 'tools/call' || message.method === 'tools/list';
         const badPhase = (message.method === 'initialize' && (negotiated || [...active.values()].some(m => 'method' in m && m.method === 'initialize'))) ||
           (message.method === 'notifications/initialized' && (!negotiated || initialized));
-        if (!envelope || badPhase || (needsInit && !initialized) || !boundedReadJson(value, READ_BOUNDARY.inputBytes) || !validRequest(message)) {
+        if (mode === 'stdio-service' && envelope && !badPhase && initialized && 'id' in message && message.method === 'tools/call' &&
+          boundedReadJson(value, inputBytes, false, jsonLimits)) {
+          const parsedCall = call.safeParse(message.params);
+          if (parsedCall.success && (!allowedTools || !allowedTools.has(parsedCall.data.name))) {
+            if (rejecting >= READ_BOUNDARY.pending) { fail(); return; }
+            rejecting++;
+            retired.add(message.id);
+            void sendRaw({ jsonrpc: '2.0', id: message.id, result: { isError: true, content: [{ type: 'text', text: 'TOOL_NOT_ALLOWED' }] } })
+              .catch(fail).finally(() => { rejecting--; });
+            return;
+          }
+        }
+        if (!envelope || badPhase || (needsInit && !initialized) || !boundedReadJson(value, inputBytes, false, jsonLimits) || !validRequest(message, mode, allowedTools)) {
           if ('id' in message) reject(message.id, envelope && !methods.has(message.method) ? -32601 : -32602);
           else fail();
           return;
@@ -175,7 +282,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
             reject(message.id, -32603); return;
           }
           active.set(message.id, message);
-          timers.set(message.id, setTimeout(fail, 5_000));
+          timers.set(message.id, setTimeout(fail, requestTimeoutMs));
           if (message.id === 0) {
             let candidate = -1;
             while (active.has(candidate) || retired.has(candidate) || privateIds.has(candidate)) candidate--;
@@ -210,7 +317,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       if (descriptor && 'value' in descriptor && privateIds.has(descriptor.value) && descriptor.value !== zeroInternal) return;
       if (zeroInternal !== undefined && descriptor && 'value' in descriptor && descriptor.value === zeroInternal) {
         // Preserve the original size checks without invoking untrusted accessors.
-        if (boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) value = { ...value, id: 0 };
+        if (boundedReadJson(value, outputBytes, true, jsonLimits)) value = { ...value, id: 0 };
         else {
           if (canceled.has(0)) return;
           if (!active.has(0)) { fail(); throw invalid(); }
@@ -219,7 +326,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
           return;
         }
       }
-      if (!boundedReadJson(value, READ_BOUNDARY.outputBytes, true)) {
+      if (!boundedReadJson(value, outputBytes, true, jsonLimits)) {
         const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
         const id = descriptor && 'value' in descriptor ? descriptor.value : undefined;
         if (validId(id) && canceled.has(id)) return;
@@ -245,26 +352,30 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
       let response: JSONRPCMessage = value;
       if (value && !('error' in value) && request && 'method' in request && request.method === 'tools/call') {
         const result = 'result' in value ? value.result : undefined;
-        const structured = result?.structuredContent as { result?: unknown } | undefined;
-        const parsed = ReadResultSchema.safeParse(structured?.result);
-        const name = (request.params as { name?: string } | undefined)?.name;
-        const content = result?.content as Array<{ type?: string; text?: string }> | undefined;
-        const args = (request.params as { arguments?: Record<string, unknown> } | undefined)?.arguments;
-        const projection = parsed.success ? parsed.data : undefined;
-        const matches = projection && (projection.status === 'ERROR' || (projection.kind === name &&
-          (projection.kind !== 'get_project_overview' || projection.data.projectId === args?.projectId) &&
-          (projection.kind !== 'get_job_status' || projection.data.jobId === args?.jobId)));
-        if (!matches || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' ||
-          content[0].text !== JSON.stringify(projection) || !!result?.isError !== (projection?.status === 'ERROR')) {
-          response = errorReply(id, -32603);
+        if (mode === 'stdio-service') {
+          response = sanitizeStdioToolCallResponse(id, result as Record<string, unknown> | undefined);
         } else {
-          // Only the parsed domain projection crosses the boundary. Never
-          // forward SDK envelope, content or structuredContent extensions.
-          response = { jsonrpc: '2.0', id, result: {
-            content: [{ type: 'text', text: JSON.stringify(projection) }],
-            structuredContent: { result: projection },
-            ...(projection?.status === 'ERROR' ? { isError: true } : {}),
-          } };
+          const structured = result?.structuredContent as { result?: unknown } | undefined;
+          const parsed = ReadResultSchema.safeParse(structured?.result);
+          const name = (request.params as { name?: string } | undefined)?.name;
+          const content = result?.content as Array<{ type?: string; text?: string }> | undefined;
+          const args = (request.params as { arguments?: Record<string, unknown> } | undefined)?.arguments;
+          const projection = parsed.success ? parsed.data : undefined;
+          const matches = projection && (projection.status === 'ERROR' || (projection.kind === name &&
+            (projection.kind !== 'get_project_overview' || projection.data.projectId === args?.projectId) &&
+            (projection.kind !== 'get_job_status' || projection.data.jobId === args?.jobId)));
+          if (!matches || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' ||
+            content[0].text !== JSON.stringify(projection) || !!result?.isError !== (projection?.status === 'ERROR')) {
+            response = errorReply(id, -32603);
+          } else {
+            // Only the parsed domain projection crosses the boundary. Never
+            // forward SDK envelope, content or structuredContent extensions.
+            response = { jsonrpc: '2.0', id, result: {
+              content: [{ type: 'text', text: JSON.stringify(projection) }],
+              structuredContent: { result: projection },
+              ...(projection?.status === 'ERROR' ? { isError: true } : {}),
+            } };
+          }
         }
       } else if ('error' in value) {
         const code = [-32601, -32602].includes(value.error.code) ? value.error.code : -32603;
@@ -275,15 +386,17 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         const result = value.result;
         const info = result.serverInfo as { name?: unknown; version?: unknown } | undefined;
         const caps = result.capabilities as { tools?: { listChanged?: unknown } } | undefined;
-        if (typeof result.protocolVersion !== 'string' || info?.name !== 'folioweave-read-only' ||
-          info.version !== '1.0.0' || caps?.tools?.listChanged !== true) response = errorReply(id, -32603);
+        if (typeof result.protocolVersion !== 'string' || info?.name !== expectedServerName ||
+          info.version !== expectedServerVersion || caps?.tools?.listChanged !== true) response = errorReply(id, -32603);
         else response = { jsonrpc: '2.0', id, result: {
           protocolVersion: result.protocolVersion, serverInfo: { name: info.name, version: info.version },
           capabilities: { tools: { listChanged: true } },
         } };
       } else if ('result' in value && 'method' in request && request.method === 'tools/list') {
         const entries = value.result.tools;
-        if (!Array.isArray(entries) || entries.length !== tools.size ||
+        if (mode === 'stdio-service') {
+          response = allowedTools ? sanitizeStdioToolsListResponse(id, entries, allowedTools) : errorReply(id, -32603);
+        } else if (!Array.isArray(entries) || entries.length !== tools.size ||
           !entries.every(tool => tool && typeof tool.name === 'string' && tools.has(tool.name) &&
             typeof tool.title === 'string' && typeof tool.description === 'string' && tool.inputSchema && tool.outputSchema) ||
           new Set(entries.map(tool => tool.name)).size !== tools.size) response = errorReply(id, -32603);
@@ -295,7 +408,7 @@ export function createReadBoundaryTransport(raw: Transport): Transport {
         response = errorReply(id, -32603);
       }
       if ('method' in request && request.method === 'initialize' && !('error' in response)) negotiated = true;
-      if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : READ_BOUNDARY.outputBytes, true)) {
+      if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : outputBytes, true, jsonLimits)) {
         fail(); throw invalid();
       }
       try { await sendRaw(response); } catch { fail(); throw invalid(); }

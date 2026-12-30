@@ -9,7 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { registerIssuePlanning } from './issue-planning.ts';
@@ -17,7 +16,19 @@ import { registerPublicationDesign } from './publication-design.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerInbox } from './inbox.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
+import { PROPOSAL_LEASE_DIR, verifyProposalSessionLease } from './proposal-lease.ts';
+import { createReadBoundaryStdio } from './read-boundary-stdio.ts';
+import { createReadBoundaryTransport } from './read-boundary.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
+
+export const STDIO_BOUNDARY_LIMITS = Object.freeze({
+  frameBytes: 512 * 1024,
+  inputBytes: 256 * 1024,
+  outputBytes: 512 * 1024,
+  maxItems: 65_536,
+  maxDepth: 24,
+  requestTimeoutMs: 60_000,
+});
 
 export type McpPreflightErrorCode =
   | 'DATA_DIR_MALFORMED'
@@ -27,6 +38,7 @@ export type McpPreflightErrorCode =
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
   | 'DATA_DIR_NOT_WRITABLE'
+  | 'DATA_DIR_NOT_PRIVATE'
   | 'WORKSPACE_NOT_INITIALIZED';
 
 export type McpDataDirSource = 'env' | 'default';
@@ -152,6 +164,13 @@ function assertWritableOwnedDirectory(dirPath: string, stat: Stats, source: McpD
   if ((stat.mode & 0o700) !== 0o700) {
     throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions: ${dirPath}`, source);
   }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError(
+      'DATA_DIR_NOT_PRIVATE',
+      `Unsafe project persistence root permissions: ${label} must not grant group or world permissions (expected 0700): ${dirPath}`,
+      source,
+    );
+  }
   try {
     accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
   } catch {
@@ -268,6 +287,9 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
     validateOptionalExistingChildDirectory(path.join(projectsRoot, 'source-bytes'), projectsRoot, source, 'source-bytes');
     validateOptionalExistingManifest(path.join(projectsRoot, 'workspace-v1.json'), source);
   }
+  validateOptionalExistingChildDirectory(path.join(canonicalDataDir, 'agent-proposals-v1'), canonicalDataDir, source, 'agent-proposals-v1');
+  validateOptionalExistingChildDirectory(path.join(canonicalDataDir, 'production-recipes-v1'), canonicalDataDir, source, 'production-recipes-v1');
+  validateOptionalExistingChildDirectory(path.join(canonicalDataDir, PROPOSAL_LEASE_DIR), canonicalDataDir, source, PROPOSAL_LEASE_DIR);
 
   return {
     rawInput,
@@ -323,20 +345,42 @@ export async function startStdioMcpServer(
   }
   const read = () => loading ??= openSnapshot().finally(() => { loading = undefined; });
   const server = createFolioWeaveMcpServer(repository, read);
+  const allowedTools = new Set<string>(['list_projects', 'get_project_overview']);
+  const originalRegisterTool = server.registerTool.bind(server);
+  server.registerTool = ((name: string, ...rest: unknown[]) => {
+    allowedTools.add(name);
+    return (originalRegisterTool as (...args: unknown[]) => unknown)(name, ...rest);
+  }) as typeof server.registerTool;
   registerManuscriptTools(server, read);
   registerPublicationDesign(server, read);
   registerIssuePlanning(server, read);
   registerEditorialDiagnostics(server, read);
   const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
+  const verifyProposalLease = () => verifyProposalSessionLease(preflight.canonicalDataDir);
   const submit = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS === '1'
-    ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
+    ? registerAgentProposals(server, preflight.canonicalDataDir, read, verifyProposalLease) : undefined;
   if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
   registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
-  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
+  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit, verifyProposalLease);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
   if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
-  const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
+  const transport = options.transport ?? (options.createTransport
+    ? options.createTransport()
+    : createReadBoundaryTransport(
+      createReadBoundaryStdio(process.stdin, process.stdout, {
+        frameBytes: STDIO_BOUNDARY_LIMITS.frameBytes,
+        maxItems: STDIO_BOUNDARY_LIMITS.maxItems,
+        maxDepth: STDIO_BOUNDARY_LIMITS.maxDepth,
+      }),
+      {
+        mode: 'stdio-service',
+        allowedTools,
+        serverName: 'folioweave-services',
+        serverVersion: '1.0.0',
+        ...STDIO_BOUNDARY_LIMITS,
+      },
+    ));
   await server.connect(transport);
   return { server, repository, preflight };
 }

@@ -30,6 +30,7 @@ import { PagePolicy, planPages } from '../production/pages.ts';
 import { ProofGrant, requestProof } from '../production/proof-channel.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { proposalReply, type registerAgentProposals } from './agent-proposals.ts';
+import { verifyProposalSessionLease, type ProposalLeaseVerifier } from './proposal-lease.ts';
 import { registerProductionDrafts } from './production-drafts.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 import {
@@ -59,11 +60,15 @@ const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
 
 async function handleProductionDoctor(read: RepoReader, settings: Settings) {
   const repo = await read().catch(() => null);
+  const lease = settings.proposals ? await verifyProposalSessionLease(settings.root) : null;
+  const proposalLease = !settings.proposals ? 'not-requested' : lease?.ok ? 'active' : (lease?.code ?? 'PROPOSAL_LEASE_REQUIRED');
   const next = !repo
     ? 'open-local-workspace'
-    : !settings.inbox
-      ? 'configure-inbox'
-      : 'next_issue_step';
+    : settings.proposals && !lease?.ok
+      ? 'start-paired-host-for-proposal-lease'
+      : !settings.inbox
+        ? 'configure-inbox'
+        : 'next_issue_step';
   return bounded({
     node: process.versions.node,
     supportedNode: isSupportedNodeVersion(process.versions.node),
@@ -72,6 +77,8 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings) {
     macOS: process.platform === 'darwin',
     inbox: settings.inbox,
     proposals: settings.proposals,
+    proposalLeaseRequired: settings.proposals,
+    proposalLease,
     nativeDispatch: 'paired-editor-only',
     proofAccess: 'temporary-editor-grant',
     inDesignAvailability: 'not-probed',
@@ -621,11 +628,12 @@ export function registerProduction(
   server: McpServer,
   read: RepoReader,
   settings: Settings,
-  submit?: ProposalSubmitter
+  submit?: ProposalSubmitter,
+  verifyLease?: ProposalLeaseVerifier,
 ) {
   registerProductionGuide(server, settings);
   registerProductionDrafts(server, read, submit);
-  if (submit) registerProductionRuns(server, read, settings.root, submit);
+  if (submit) registerProductionRuns(server, read, settings.root, submit, verifyLease);
   registerDoctorAndBriefTools(server, read, settings);
   registerManuscriptAndTailTools(server, read, settings);
   registerMediaAndLedgerTools(server, read, settings);

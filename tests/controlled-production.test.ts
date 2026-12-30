@@ -8,6 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createLeasedTestProjectRepository,releaseLeasedTestProjectRepository} from './helpers/project-repository.ts';
 import {buildSyntheticDocxBuffer,buildSyntheticIdmlBuffer} from '../packages/fixtures/src/index.ts';
 import {shareProof,revokeProof,requestProof} from '../src/server/production/proof-channel.ts';
+import {HostProposalLeaseManager} from '../src/server/mcp/proposal-lease.ts';
 import {PagePolicy} from '../src/server/production/pages.ts';
 import {measuredPagePlan} from '../src/server/production/native-pages.ts';
 import {rtfText} from '../src/server/production/editable-word.ts';
@@ -60,6 +61,9 @@ test('CLI issue produce via MCP queues one proposal and a retry preserves editor
           manuscripts:[{fileId:word.fileId,sourceSha256:word.sha256,section:'News'}]}};
     } finally {await releaseLeasedTestProjectRepository(repo);}
   })();
+  const leaseManager=new HostProposalLeaseManager(root);
+  await leaseManager.issue();
+  t.after(()=>leaseManager.revoke());
   function run(){
     const result=spawnSync(process.execPath,['--import','tsx','tools/folioweave.ts','issue','produce','-'],{
       input:JSON.stringify({recipe}),encoding:'utf8',timeout:20000,env:{...process.env,FOLIOWEAVE_DATA_DIR:root,FOLIOWEAVE_AGENT_PROPOSALS:'1'}});

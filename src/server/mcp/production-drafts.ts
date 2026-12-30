@@ -13,7 +13,7 @@ import { profileSummary } from '../publication-template.ts';
 import { returnedIdmlReview } from '../returned-idml-review.ts';
 import { AutomaticStyles, ImageBatch, OrderedLayout, imageBatch, orderedLayout, styleDraft } from '../production/drafts.ts';
 import { Window, windowOf, issue, IssueError } from '../production/issue.ts';
-import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints, proposalReply, requestKey, type registerAgentProposals } from './agent-proposals.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
@@ -473,13 +473,19 @@ function registerDraftProposalTools(
   read: RepoReader,
   submit: ProposalSubmitter,
 ): void {
+  const withLease = async <T>(run: () => Promise<T>) => {
+    const lease = await submit.verifyLease();
+    if (!lease.ok) return proposalReply(lease.code, true);
+    return run();
+  };
+
   server.registerTool('propose_revision_reuse', {
     description: 'Submit the reviewed revision target choices to the paired editor. After approval reload the plan version and preview again for images.',
     annotations: proposalHints,
     inputSchema: PROPOSE_REVISION_REUSE_SCHEMA,
   }, async (input) => {
     try {
-      return await handleProposeRevisionReuse(read, submit, input);
+      return await withLease(() => handleProposeRevisionReuse(read, submit, input));
     } catch (e) {
       return failure(e);
     }
@@ -491,7 +497,7 @@ function registerDraftProposalTools(
     inputSchema: PROPOSE_ORDERED_BINDINGS_SCHEMA,
   }, async (input) => {
     try {
-      return await handleProposeOrderedBindings(read, submit, input);
+      return await withLease(() => handleProposeOrderedBindings(read, submit, input));
     } catch (e) {
       return failure(e);
     }
@@ -503,7 +509,7 @@ function registerDraftProposalTools(
     inputSchema: PROPOSE_STYLED_ISSUE_SCHEMA,
   }, async (input) => {
     try {
-      return await handleProposeStyledIssue(read, submit, input);
+      return await withLease(() => handleProposeStyledIssue(read, submit, input));
     } catch (e) {
       return failure(e);
     }
@@ -515,7 +521,7 @@ function registerDraftProposalTools(
     inputSchema: PROPOSE_ISSUE_IMAGES_SCHEMA,
   }, async (input) => {
     try {
-      return await handleProposeIssueImages(read, submit, input);
+      return await withLease(() => handleProposeIssueImages(read, submit, input));
     } catch (e) {
       return failure(e);
     }

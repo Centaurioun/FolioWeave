@@ -261,6 +261,8 @@ async function handleProposeInboxImport(
   submit: SubmitProposal,
   input: ProposeImportInput,
 ) {
+  const lease = await submit.verifyLease();
+  if (!lease.ok) return result(lease.code, true);
   return runExclusiveInboxTask(
     runtime,
     { busy: 'INBOX_BUSY', failed: 'IMPORT_PROPOSAL_UNAVAILABLE' },

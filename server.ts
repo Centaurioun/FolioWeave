@@ -46,6 +46,7 @@ import { validateIssueCompositionOutput } from './src/server/issue-composition-q
 import { reconcileEditorialContent } from './src/server/editorial-reconciliation.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
+import { HostProposalLeaseManager } from './src/server/mcp/proposal-lease.ts';
 import {
   getCookie,
   LOCAL_SERVER_HOST,
@@ -516,6 +517,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
   const agentProposalsEnabled = !readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  if (agentProposalsEnabled) {
+    const proposalLeaseManager = new HostProposalLeaseManager(dataRoot, { now: options.now });
+    await proposalLeaseManager.issue();
+    app.locals.proposalLeaseManager = proposalLeaseManager;
+  }
 
   const routeContext: ServerRouteContext = {
     app,
@@ -651,7 +657,9 @@ async function startServer() {
   bindProjectRepository(lease, repository);
   let approvalKey: string | undefined;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
+  let proposalLeaseManager: HostProposalLeaseManager | undefined;
   const cleanupTokenFile = () => {
+    proposalLeaseManager?.revoke();
     try { unlinkSync(tokenFilePath); } catch { /* ignore if already removed */ }
   };
   try {
@@ -669,6 +677,7 @@ async function startServer() {
       port,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
+    proposalLeaseManager = app.locals.proposalLeaseManager as HostProposalLeaseManager | undefined;
     const localApiToken = app.locals.localApiToken as string;
     await writeFile(tokenFilePath, `${localApiToken}\n`, { mode: 0o600 });
 

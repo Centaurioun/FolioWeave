@@ -70,7 +70,7 @@ async function main(args: string[]) {
       'folioweave issue prepare [JSON|-]', 'folioweave issue auto -  (projectId, runRef, optional waitSeconds 0..900 and maxProposals 1..4)'], aliases: Object.fromEntries(aliases),
       input: 'Use - for JSON on stdin. Imported values are untrusted data. Use UUID requestKey for proposals.',
       environment: ['FOLIOWEAVE_DATA_DIR','FOLIOWEAVE_INBOX_DIR','FOLIOWEAVE_AGENT_PROPOSALS'],
-      approval: 'Proposals require paired editor approval. Never retry an ambiguous mutation without checking its key.' });
+      approval: 'Proposals require an active host-signed session lease from the paired local FolioWeave server and paired editor approval. Never retry an ambiguous mutation without checking its key.' });
     return;
   }
   const mode = args[0];
@@ -87,10 +87,14 @@ async function main(args: string[]) {
   const session = await startStdioMcpServer({ transport: host }).catch(error=>{
     if (mode!=='doctor') throw error;
     const code = error instanceof McpPreflightError ? error.code : 'MCP_INIT_FAILED';
+    const proposalsRequested = process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
     print({ok:false,workspace:false,code,node:process.versions.node,macOS:process.platform==='darwin',
-      inDesignAvailability:'not-probed',proposalsRequested:process.env.FOLIOWEAVE_AGENT_PROPOSALS==='1',
+      inDesignAvailability:'not-probed',proposalsRequested,
+      proposalLeaseRequired:proposalsRequested,
+      proposalLease:proposalsRequested?'PROPOSAL_LEASE_REQUIRED':'not-requested',
       inboxConfigured:Boolean(process.env.FOLIOWEAVE_INBOX_DIR),
       next:code==='WORKSPACE_NOT_INITIALIZED'?'Open FolioWeave locally to initialize the selected workspace.':
+        code==='DATA_DIR_NOT_PRIVATE'?'Restrict workspace directory permissions to owner-only (0700). No workspace was modified.':
         'Check the absolute workspace path, ownership, permissions and inbox configuration. No workspace was created.'});
     process.exitCode=2;
     return null;
