@@ -65,7 +65,11 @@ import {
   registerAiDisclosureRoute,
   registerRenderAndAiRoutes,
 } from './r01/render-and-ai-routes.ts';
-import { registerMcpLoopbackWriteRoutes } from './src/server/mcp/loopback-write-routes.ts';
+import {
+  isMcpProposalWriteRoute,
+  registerMcpLoopbackWriteRoutes,
+  resolveAgentProposalSessionConfig,
+} from './src/server/mcp/loopback-write-routes.ts';
 import { startHostReadIpc, type HostReadIpcHandle } from './src/server/mcp/host-read-ipc.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
@@ -343,11 +347,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
     (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
     (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
-  const isMcpProposalWriteRoute = (req: express.Request): boolean =>
-    req.method === 'POST' && (
-      req.path.toLowerCase() === '/api/mcp/proposals' ||
-      req.path.toLowerCase() === '/api/mcp/recipes'
-    );
   const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
     req.method === 'GET' && (
       /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
@@ -526,14 +525,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   };
 
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
-  const agentProposalsEnabled = options.agentProposalsEnabled
-    ?? (!readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
-  const proposalSessionToken = agentProposalsEnabled
-    ? (options.proposalSessionToken ?? generateLocalApiToken())
-    : undefined;
-  if (proposalSessionToken !== undefined && !isWellFormedLocalApiToken(proposalSessionToken)) {
-    throw new Error('proposalSessionToken must be a high-entropy URL-safe capability token');
-  }
+  const { agentProposalsEnabled, proposalSessionToken } = resolveAgentProposalSessionConfig({
+    explicitEnabled: options.agentProposalsEnabled,
+    explicitToken: options.proposalSessionToken,
+    readOnly,
+    localPairingEnabled: localPairing.enabled,
+  });
   app.locals.agentProposalsEnabled = agentProposalsEnabled;
   app.locals.proposalSessionToken = proposalSessionToken;
   app.locals.jobStore = jobStore;

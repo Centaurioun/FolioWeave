@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   unlinkSync,
+  type Stats,
 } from 'node:fs';
 import { mkdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -51,6 +52,14 @@ const MAX_SESSION_FILE_BYTES = 32_768;
 const HOST_SESSION_TTL_MS = 86_400_000;
 const RUNTIME_VERSION = 'folioweave-host-1';
 
+const JOB_STATE_MAP: Readonly<Record<string, JobProjection['state']>> = {
+  queued: 'QUEUED',
+  running: 'RUNNING',
+  succeeded: 'SUCCEEDED',
+  'unknown-outcome': 'UNKNOWN_AFTER_DISPATCH',
+  'reconciliation-required': 'UNKNOWN_AFTER_DISPATCH',
+};
+
 const LoopbackOriginSchema = z
   .string()
   .regex(/^http:\/\/127\.0\.0\.1:(?:[1-9][0-9]{0,4})$/);
@@ -91,6 +100,29 @@ export interface HostReadIpcHandle {
   close(): Promise<void>;
 }
 
+interface HostSessionInode {
+  dev: number;
+  ino: number;
+}
+
+interface IssuedHostSessions {
+  sessions: Map<string, ReadIpcSession>;
+  coreSessionId: string;
+  coreSecret: string;
+  suiteSessionId: string;
+  suiteSecret: string;
+}
+
+interface HostCleanupResources {
+  sessions: Map<string, ReadIpcSession>;
+  authority: ReturnType<typeof createReadSessionAuthority>;
+  coreListener?: { close(): Promise<void> };
+  suiteListener?: { close(): Promise<void> };
+  sessionFilePath: string;
+  socketDir: string;
+  writtenStat?: HostSessionInode;
+}
+
 function ownedByCurrentUser(uid: number): boolean {
   return typeof process.getuid !== 'function' || uid === process.getuid();
 }
@@ -98,6 +130,20 @@ function ownedByCurrentUser(uid: number): boolean {
 function deriveWorkspaceId(canonicalDataDir: string): string {
   const hash = createHash('sha256').update(canonicalDataDir, 'utf8').digest('hex').slice(0, 24);
   return `ws_${hash}`;
+}
+
+function isValidTcpPort(port: number): boolean {
+  if (!Number.isInteger(port)) return false;
+  return port >= 1 && port <= 65_535;
+}
+
+function validateHostReadIpcOptions(options: StartHostReadIpcOptions): void {
+  if (!isValidTcpPort(options.port)) {
+    throw new Error('INVALID_HOST_LOOPBACK_PORT');
+  }
+  if (options.agentProposalsEnabled && !isWellFormedLocalApiToken(options.proposalSessionToken)) {
+    throw new Error('INVALID_PROPOSAL_SESSION_TOKEN');
+  }
 }
 
 function enforceReadOnlyRegistrations(server: McpServer): void {
@@ -134,25 +180,17 @@ async function createReadOnlySuiteHostSession(options: {
   const server = createFolioWeaveMcpServer(options.repository, authorizedRead);
   enforceReadOnlyRegistrations(server);
 
+  const suiteFlags = {
+    root: options.canonicalDataDir,
+    proposals: options.agentProposalsEnabled,
+    inbox: options.inboxConfigured,
+  };
   registerManuscriptTools(server, authorizedRead);
   registerPublicationDesign(server, authorizedRead);
   registerIssuePlanning(server, authorizedRead);
   registerEditorialDiagnostics(server, authorizedRead);
-  registerIssueWorkflow(server, authorizedRead, {
-    root: options.canonicalDataDir,
-    proposals: options.agentProposalsEnabled,
-    inbox: options.inboxConfigured,
-  });
-  registerProduction(
-    server,
-    authorizedRead,
-    {
-      root: options.canonicalDataDir,
-      proposals: options.agentProposalsEnabled,
-      inbox: options.inboxConfigured,
-    },
-    undefined,
-  );
+  registerIssueWorkflow(server, authorizedRead, suiteFlags);
+  registerProduction(server, authorizedRead, suiteFlags, undefined);
   registerComposition(server, authorizedRead, undefined);
   registerImagePlanning(server, authorizedRead, undefined);
 
@@ -179,34 +217,172 @@ function buildDynamicJobReader(jobStore: NativeJobStore | undefined) {
     if (signal?.aborted) return null;
     const job = await jobStore.get(jobId);
     if (!job) return null;
-    const state: JobProjection['state'] =
-      job.state === 'queued'
-        ? 'QUEUED'
-        : job.state === 'running'
-          ? 'RUNNING'
-          : job.state === 'succeeded'
-            ? 'SUCCEEDED'
-            : job.state === 'unknown-outcome' || job.state === 'reconciliation-required'
-              ? 'UNKNOWN_AFTER_DISPATCH'
-              : 'FAILED';
     return {
       jobId: job.jobId,
       projectId: job.projectId,
       ownerActorId: identity.actorId,
-      state,
+      state: JOB_STATE_MAP[job.state] ?? 'FAILED',
     };
   };
+}
+
+function collectValidGrantIds(ids: readonly string[]): string[] {
+  return ids.filter((id) => ReadId.safeParse(id).success).slice(0, READ_MAX_GRANTS);
+}
+
+async function issueHostReadIpcSessions(
+  authority: ReturnType<typeof createReadSessionAuthority>,
+  binding: ReadBinding,
+  repository: ProjectRepository,
+  jobStore: NativeJobStore | undefined,
+): Promise<IssuedHostSessions> {
+  const projectIds = repository.isInitialized
+    ? collectValidGrantIds(repository.listProjects().map((project) => project.projectId))
+    : [];
+  const jobIds = jobStore
+    ? collectValidGrantIds((await jobStore.list()).map((job) => job.jobId))
+    : [];
+  const capabilities = ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'] as const;
+
+  const coreSessionId = `core_${randomBytes(12).toString('hex')}`;
+  const coreSecret = randomBytes(32).toString('base64url');
+  const coreCredential = authority.issue(
+    { binding, actorId: `host_core_${process.pid}`, capabilities: [...capabilities], projectIds, jobIds },
+    HOST_SESSION_TTL_MS,
+  );
+
+  const suiteSessionId = `suite_${randomBytes(12).toString('hex')}`;
+  const suiteSecret = randomBytes(32).toString('base64url');
+  const suiteCredential = authority.issue(
+    { binding, actorId: `host_suite_${process.pid}`, capabilities: [...capabilities], projectIds, jobIds },
+    HOST_SESSION_TTL_MS,
+  );
+
+  const sessions = new Map<string, ReadIpcSession>([
+    [coreSessionId, { secret: coreSecret, readCredential: coreCredential }],
+    [suiteSessionId, { secret: suiteSecret, readCredential: suiteCredential }],
+  ]);
+
+  return { sessions, coreSessionId, coreSecret, suiteSessionId, suiteSecret };
+}
+
+async function writeHostSessionDescriptor(
+  canonicalDataDir: string,
+  sessionFilePath: string,
+  descriptor: HostMcpSessionDescriptor,
+): Promise<HostSessionInode> {
+  const tempPath = path.join(
+    canonicalDataDir,
+    `.${MCP_HOST_SESSION_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+  );
+  await writeFile(tempPath, `${JSON.stringify(descriptor, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+    flag: 'wx',
+  });
+  await rename(tempPath, sessionFilePath);
+  const current = await stat(sessionFilePath);
+  return { dev: current.dev, ino: current.ino };
+}
+
+async function unlinkSessionFileIfSameInode(
+  sessionFilePath: string,
+  writtenStat: HostSessionInode | undefined,
+): Promise<void> {
+  if (!writtenStat) return;
+  try {
+    const latest = await stat(sessionFilePath);
+    if (latest.dev === writtenStat.dev && latest.ino === writtenStat.ino) {
+      await unlink(sessionFilePath);
+    }
+  } catch {
+    /* ignore if already removed */
+  }
+}
+
+async function closeHostReadIpcResources(resources: HostCleanupResources): Promise<void> {
+  resources.sessions.clear();
+  resources.authority.close();
+  await Promise.allSettled([
+    resources.suiteListener?.close(),
+    resources.coreListener?.close(),
+  ]);
+  await unlinkSessionFileIfSameInode(resources.sessionFilePath, resources.writtenStat);
+  await rm(resources.socketDir, { recursive: true, force: true }).catch(() => {});
+}
+
+function buildHostSessionDescriptor(input: {
+  workspaceId: string;
+  canonicalDataDir: string;
+  coreReadIpc: ReadIpcClientConfig;
+  suiteReadIpc: ReadIpcClientConfig;
+  options: StartHostReadIpcOptions;
+}): HostMcpSessionDescriptor {
+  const tokenField = input.options.agentProposalsEnabled && input.options.proposalSessionToken
+    ? { proposalSessionToken: input.options.proposalSessionToken }
+    : {};
+  return HostMcpSessionDescriptorSchema.parse({
+    version: 1,
+    pid: process.pid,
+    workspaceId: input.workspaceId,
+    dataRoot: input.canonicalDataDir,
+    coreReadIpc: input.coreReadIpc,
+    suiteReadIpc: input.suiteReadIpc,
+    loopbackOrigin: `http://127.0.0.1:${input.options.port}`,
+    agentProposalsEnabled: input.options.agentProposalsEnabled,
+    ...tokenField,
+  });
+}
+
+async function openHostReadIpcListeners(input: {
+  coreSocketPath: string;
+  suiteSocketPath: string;
+  canonicalDataDir: string;
+  binding: ReadBinding;
+  authority: ReturnType<typeof createReadSessionAuthority>;
+  issued: IssuedHostSessions;
+  options: StartHostReadIpcOptions;
+  resources: HostCleanupResources;
+}): Promise<void> {
+  const source = createRepositoryReadSnapshotSource({
+    repository: input.options.repository,
+    binding: input.binding,
+    readJob: buildDynamicJobReader(input.options.jobStore),
+  });
+  const resolveSession = (id: string) => input.issued.sessions.get(id) ?? null;
+
+  input.resources.coreListener = await listenReadIpc({
+    socketPath: input.coreSocketPath,
+    binding: input.binding,
+    authority: input.authority,
+    source,
+    resolveSession,
+  });
+
+  input.resources.suiteListener = await listenReadIpc({
+    socketPath: input.suiteSocketPath,
+    binding: input.binding,
+    authority: input.authority,
+    source,
+    maxFrameBytes: READ_IPC_SUITE_MAX_FRAME,
+    resolveSession,
+    createReadOnlySession: ({ authority: sessionAuthority, credential, transport }) =>
+      createReadOnlySuiteHostSession({
+        canonicalDataDir: input.canonicalDataDir,
+        repository: input.options.repository,
+        authority: sessionAuthority,
+        credential,
+        agentProposalsEnabled: input.options.agentProposalsEnabled,
+        inboxConfigured: input.options.inboxConfigured === true,
+        transport,
+      }),
+  });
 }
 
 export async function startHostReadIpc(
   options: StartHostReadIpcOptions,
 ): Promise<HostReadIpcHandle> {
-  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535) {
-    throw new Error('INVALID_HOST_LOOPBACK_PORT');
-  }
-  if (options.agentProposalsEnabled && !isWellFormedLocalApiToken(options.proposalSessionToken)) {
-    throw new Error('INVALID_PROPOSAL_SESSION_TOKEN');
-  }
+  validateHostReadIpcOptions(options);
 
   const canonicalDataDir = await realpath(options.dataRoot);
   const canonicalTmpDir = await realpath(os.tmpdir());
@@ -222,174 +398,76 @@ export async function startHostReadIpc(
     schemaVersion: READ_SCHEMA_VERSION,
     authorityGeneration: `pid_${process.pid}_${randomBytes(4).toString('hex')}`,
   };
-
   const authority = createReadSessionAuthority({ binding, maxTtlMs: HOST_SESSION_TTL_MS });
-  const projectIds = options.repository.isInitialized
-    ? options.repository
-        .listProjects()
-        .map((project) => project.projectId)
-        .filter((id) => ReadId.safeParse(id).success)
-        .slice(0, READ_MAX_GRANTS)
-    : [];
-  const jobIds = options.jobStore
-    ? (await options.jobStore.list())
-        .map((job) => job.jobId)
-        .filter((id) => ReadId.safeParse(id).success)
-        .slice(0, READ_MAX_GRANTS)
-    : [];
-
-  const coreSessionId = `core_${randomBytes(12).toString('hex')}`;
-  const coreSecret = randomBytes(32).toString('base64url');
-  const coreCredential = authority.issue(
-    {
-      binding,
-      actorId: `host_core_${process.pid}`,
-      capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
-      projectIds,
-      jobIds,
-    },
-    HOST_SESSION_TTL_MS,
-  );
-
-  const suiteSessionId = `suite_${randomBytes(12).toString('hex')}`;
-  const suiteSecret = randomBytes(32).toString('base64url');
-  const suiteCredential = authority.issue(
-    {
-      binding,
-      actorId: `host_suite_${process.pid}`,
-      capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
-      projectIds,
-      jobIds,
-    },
-    HOST_SESSION_TTL_MS,
-  );
-
-  const sessions = new Map<string, ReadIpcSession>([
-    [coreSessionId, { secret: coreSecret, readCredential: coreCredential }],
-    [suiteSessionId, { secret: suiteSecret, readCredential: suiteCredential }],
-  ]);
-
-  const source = createRepositoryReadSnapshotSource({
-    repository: options.repository,
-    binding,
-    readJob: buildDynamicJobReader(options.jobStore),
-  });
-
+  const issued = await issueHostReadIpcSessions(authority, binding, options.repository, options.jobStore);
   const coreSocketPath = path.join(socketDir, 'core.sock');
   const suiteSocketPath = path.join(socketDir, 'suites.sock');
-
-  let coreListener: { close(): Promise<void> } | undefined;
-  let suiteListener: { close(): Promise<void> } | undefined;
   const sessionFilePath = path.join(canonicalDataDir, MCP_HOST_SESSION_FILENAME);
-  let writtenStat: { dev: number; ino: number } | undefined;
+  const resources: HostCleanupResources = { sessions: issued.sessions, authority, sessionFilePath, socketDir };
 
   try {
-    coreListener = await listenReadIpc({
-      socketPath: coreSocketPath,
-      binding,
-      authority,
-      source,
-      resolveSession: (id) => sessions.get(id) ?? null,
-    });
-
-    suiteListener = await listenReadIpc({
-      socketPath: suiteSocketPath,
-      binding,
-      authority,
-      source,
-      maxFrameBytes: READ_IPC_SUITE_MAX_FRAME,
-      resolveSession: (id) => sessions.get(id) ?? null,
-      createReadOnlySession: ({ authority: sessionAuthority, credential, transport }) =>
-        createReadOnlySuiteHostSession({
-          canonicalDataDir,
-          repository: options.repository,
-          authority: sessionAuthority,
-          credential,
-          agentProposalsEnabled: options.agentProposalsEnabled,
-          inboxConfigured: options.inboxConfigured === true,
-          transport,
-        }),
-    });
-
-    const coreReadIpc: ReadIpcClientConfig = {
-      socketPath: coreSocketPath,
-      binding,
-      sessionId: coreSessionId,
-      secret: coreSecret,
-    };
-    const suiteReadIpc: ReadIpcClientConfig = {
-      socketPath: suiteSocketPath,
-      binding,
-      sessionId: suiteSessionId,
-      secret: suiteSecret,
-    };
-
-    const descriptor: HostMcpSessionDescriptor = HostMcpSessionDescriptorSchema.parse({
-      version: 1,
-      pid: process.pid,
-      workspaceId,
-      dataRoot: canonicalDataDir,
-      coreReadIpc,
-      suiteReadIpc,
-      loopbackOrigin: `http://127.0.0.1:${options.port}`,
-      agentProposalsEnabled: options.agentProposalsEnabled,
-      ...(options.agentProposalsEnabled && options.proposalSessionToken
-        ? { proposalSessionToken: options.proposalSessionToken }
-        : {}),
-    });
-
-    const tempPath = path.join(
+    await openHostReadIpcListeners({
+      coreSocketPath,
+      suiteSocketPath,
       canonicalDataDir,
-      `.${MCP_HOST_SESSION_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
-    );
-    await writeFile(tempPath, `${JSON.stringify(descriptor, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-      flag: 'wx',
+      binding,
+      authority,
+      issued,
+      options,
+      resources,
     });
-    await rename(tempPath, sessionFilePath);
-    const current = await stat(sessionFilePath);
-    writtenStat = { dev: current.dev, ino: current.ino };
+    const descriptor = buildHostSessionDescriptor({
+      workspaceId,
+      canonicalDataDir,
+      coreReadIpc: { socketPath: coreSocketPath, binding, sessionId: issued.coreSessionId, secret: issued.coreSecret },
+      suiteReadIpc: { socketPath: suiteSocketPath, binding, sessionId: issued.suiteSessionId, secret: issued.suiteSecret },
+      options,
+    });
+    resources.writtenStat = await writeHostSessionDescriptor(canonicalDataDir, sessionFilePath, descriptor);
 
     let closePromise: Promise<void> | undefined;
     return {
       descriptor,
       sessionFilePath,
       close() {
-        return (closePromise ??= (async () => {
-          sessions.clear();
-          authority.close();
-          await Promise.allSettled([
-            suiteListener?.close(),
-            coreListener?.close(),
-          ]);
-          if (writtenStat) {
-            try {
-              const latest = await stat(sessionFilePath);
-              if (latest.dev === writtenStat.dev && latest.ino === writtenStat.ino) {
-                await unlink(sessionFilePath);
-              }
-            } catch {
-              /* ignore if already removed */
-            }
-          }
-          await rm(socketDir, { recursive: true, force: true }).catch(() => {});
-        })());
+        return (closePromise ??= closeHostReadIpcResources(resources));
       },
     };
   } catch (error) {
-    sessions.clear();
-    authority.close();
-    await Promise.allSettled([suiteListener?.close(), coreListener?.close()]);
-    if (writtenStat) {
-      try {
-        unlinkSync(sessionFilePath);
-      } catch {
-        /* ignore */
-      }
+    await closeHostReadIpcResources(resources);
+    try {
+      if (resources.writtenStat) unlinkSync(sessionFilePath);
+    } catch {
+      /* ignore */
     }
-    await rm(socketDir, { recursive: true, force: true }).catch(() => {});
     throw error;
+  }
+}
+
+function buildSessionOpenFlags(): number {
+  let flags = fsConstants.O_RDONLY;
+  if (typeof fsConstants.O_NOFOLLOW === 'number') flags |= fsConstants.O_NOFOLLOW;
+  if (typeof fsConstants.O_NONBLOCK === 'number') flags |= fsConstants.O_NONBLOCK;
+  return flags;
+}
+
+function isOwnedPrivateRegularFile(metadata: Stats): boolean {
+  if (!metadata.isFile()) return false;
+  if (metadata.nlink !== 1) return false;
+  if (!ownedByCurrentUser(metadata.uid)) return false;
+  return (metadata.mode & 0o077) === 0;
+}
+
+function isValidSessionFileSize(size: number): boolean {
+  return size > 0 && size <= MAX_SESSION_FILE_BYTES;
+}
+
+function closeFdQuietly(fd: number | undefined): void {
+  if (fd === undefined) return;
+  try {
+    closeSync(fd);
+  } catch {
+    /* ignore */
   }
 }
 
@@ -397,36 +475,18 @@ export function loadHostMcpSession(canonicalDataDir: string): HostMcpSessionDesc
   const sessionFilePath = path.join(canonicalDataDir, MCP_HOST_SESSION_FILENAME);
   let fd: number | undefined;
   try {
-    const flags =
-      fsConstants.O_RDONLY |
-      (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0) |
-      (typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0);
-    fd = openSync(sessionFilePath, flags);
+    fd = openSync(sessionFilePath, buildSessionOpenFlags());
     const metadata = fstatSync(fd);
-    if (
-      !metadata.isFile() ||
-      metadata.nlink !== 1 ||
-      !ownedByCurrentUser(metadata.uid) ||
-      (metadata.mode & 0o077) !== 0 ||
-      metadata.size === 0 ||
-      metadata.size > MAX_SESSION_FILE_BYTES
-    ) {
+    if (!isOwnedPrivateRegularFile(metadata) || !isValidSessionFileSize(metadata.size)) {
       return null;
     }
     const raw = readFileSync(fd, 'utf8');
     const parsed = HostMcpSessionDescriptorSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) return null;
-    if (realpathSync(parsed.data.dataRoot) !== canonicalDataDir) return null;
-    return parsed.data;
+    return realpathSync(parsed.data.dataRoot) === canonicalDataDir ? parsed.data : null;
   } catch {
     return null;
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
+    closeFdQuietly(fd);
   }
 }

@@ -22,6 +22,7 @@ import { prepareImagePlan } from '../issue-image-plan.ts';
 import { prepareRevision } from '../issue-revision.ts';
 import {
   countRawHeaderOccurrences,
+  generateLocalApiToken,
   isValidLocalApiToken,
   isWellFormedLocalApiToken,
 } from '../local-api-token.ts';
@@ -132,6 +133,35 @@ export interface RegisterMcpLoopbackWriteRoutesOptions {
   isStandardLoopbackApiRequest: (req: Request) => boolean;
 }
 
+export interface AgentProposalSessionConfigInput {
+  explicitEnabled?: boolean;
+  explicitToken?: string;
+  readOnly: boolean;
+  localPairingEnabled: boolean;
+}
+
+export interface AgentProposalSessionConfig {
+  agentProposalsEnabled: boolean;
+  proposalSessionToken: string | undefined;
+}
+
+interface ProposalExecutionContext {
+  payload: Record<string, unknown>;
+  root: string;
+  repo: ProjectRepository;
+  activeRuns: Set<string>;
+  signal: AbortSignal;
+}
+
+interface RecipeExecutionContext {
+  payload: Record<string, unknown>;
+  root: string;
+  repo: ProjectRepository;
+}
+
+type ProposalToolHandler = (ctx: ProposalExecutionContext) => Promise<unknown>;
+type RecipeToolHandler = (ctx: RecipeExecutionContext) => Promise<unknown>;
+
 class LoopbackDomainError extends Error {
   readonly code: string;
   readonly status: number;
@@ -143,9 +173,47 @@ class LoopbackDomainError extends Error {
   }
 }
 
+export function isMcpProposalWriteRoute(req: Request): boolean {
+  if (req.method !== 'POST') return false;
+  const lowerPath = req.path.toLowerCase();
+  return lowerPath === '/api/mcp/proposals' || lowerPath === '/api/mcp/recipes';
+}
+
+function isAgentProposalsEnvEnabled(readOnly: boolean, localPairingEnabled: boolean): boolean {
+  if (readOnly || !localPairingEnabled) return false;
+  return process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+}
+
+export function resolveAgentProposalSessionConfig(
+  input: AgentProposalSessionConfigInput,
+): AgentProposalSessionConfig {
+  const agentProposalsEnabled = input.explicitEnabled
+    ?? isAgentProposalsEnvEnabled(input.readOnly, input.localPairingEnabled);
+  if (!agentProposalsEnabled) {
+    return { agentProposalsEnabled: false, proposalSessionToken: undefined };
+  }
+  const proposalSessionToken = input.explicitToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(proposalSessionToken)) {
+    throw new Error('proposalSessionToken must be a high-entropy URL-safe capability token');
+  }
+  return { agentProposalsEnabled: true, proposalSessionToken };
+}
+
 function isIpv4LoopbackSocket(req: Request): boolean {
   const remote = req.socket?.remoteAddress;
   return remote === '127.0.0.1' || remote === '::ffff:127.0.0.1';
+}
+
+function hasValidProposalToken(req: Request, expectedToken: string): boolean {
+  if (countRawHeaderOccurrences(req.rawHeaders, PROPOSAL_SESSION_TOKEN_HEADER_LOWER) !== 1) {
+    return false;
+  }
+  return isValidLocalApiToken(req.headers[PROPOSAL_SESSION_TOKEN_HEADER_LOWER], expectedToken);
+}
+
+function isWithinLoopbackBodyLimit(req: Request): boolean {
+  const rawBody = (req as Request & { rawBodyText?: string }).rawBodyText ?? '';
+  return Buffer.byteLength(rawBody, 'utf8') <= MAX_LOOPBACK_WRITE_BODY_BYTES;
 }
 
 function verifyLoopbackWriteGate(
@@ -154,7 +222,8 @@ function verifyLoopbackWriteGate(
   options: RegisterMcpLoopbackWriteRoutesOptions,
 ): boolean {
   res.setHeader('Cache-Control', 'no-store');
-  if (!options.agentProposalsEnabled || !isWellFormedLocalApiToken(options.proposalSessionToken)) {
+  const expectedToken = options.proposalSessionToken;
+  if (!options.agentProposalsEnabled || !isWellFormedLocalApiToken(expectedToken)) {
     res.status(403).json({ ok: false, code: 'AGENT_PROPOSALS_DISABLED' });
     return false;
   }
@@ -162,28 +231,31 @@ function verifyLoopbackWriteGate(
     res.status(403).json({ ok: false, code: 'LOOPBACK_REQUIRED' });
     return false;
   }
-  if (countRawHeaderOccurrences(req.rawHeaders, PROPOSAL_SESSION_TOKEN_HEADER_LOWER) !== 1) {
+  if (!hasValidProposalToken(req, expectedToken)) {
     res.status(401).json({ ok: false, code: 'PROPOSAL_SESSION_UNAUTHORIZED' });
     return false;
   }
-  const provided = req.headers[PROPOSAL_SESSION_TOKEN_HEADER_LOWER];
-  if (!isValidLocalApiToken(provided, options.proposalSessionToken)) {
-    res.status(401).json({ ok: false, code: 'PROPOSAL_SESSION_UNAUTHORIZED' });
-    return false;
-  }
-  const rawBody = (req as Request & { rawBodyText?: string }).rawBodyText ?? '';
-  if (Buffer.byteLength(rawBody, 'utf8') > MAX_LOOPBACK_WRITE_BODY_BYTES) {
+  if (!isWithinLoopbackBodyLimit(req)) {
     res.status(413).json({ ok: false, code: 'API_REQUEST_TOO_LARGE' });
     return false;
   }
   return true;
 }
 
-function mapAllowlistedError(error: unknown, allowed: ReadonlySet<string>, fallback: string, splitPrefix = false): never {
+function extractErrorCode(error: unknown, splitPrefix: boolean): string {
+  if (!(error instanceof Error)) return '';
+  return splitPrefix ? error.message.split(':')[0] : error.message;
+}
+
+function mapAllowlistedError(
+  error: unknown,
+  allowed: ReadonlySet<string>,
+  fallback: string,
+  splitPrefix = false,
+): never {
   if (error instanceof LoopbackDomainError) throw error;
   if (error instanceof IssueError) throw new LoopbackDomainError(error.message, 422);
-  const raw = error instanceof Error ? error.message : '';
-  const code = splitPrefix ? raw.split(':')[0] : raw;
+  const code = extractErrorCode(error, splitPrefix);
   throw new LoopbackDomainError(allowed.has(code) ? code : fallback, 422);
 }
 
@@ -203,288 +275,328 @@ async function submitValidatedProposal(
   };
 }
 
-function parseOrThrow<T>(schema: z.ZodType<T>, payload: Record<string, unknown>, code = 'INVALID_PROPOSAL_PAYLOAD'): T {
+function parseOrThrow<T>(
+  schema: z.ZodType<T>,
+  payload: Record<string, unknown>,
+  code = 'INVALID_PROPOSAL_PAYLOAD',
+): T {
   const parsed = schema.safeParse(payload);
   if (!parsed.success) throw new LoopbackDomainError(code, 400);
   return parsed.data;
 }
 
-async function executeProposalTool(
-  tool: ProposalWriteToolName,
-  payload: Record<string, unknown>,
-  root: string,
-  repo: ProjectRepository,
-  activeRuns: Set<string>,
-  signal: AbortSignal,
-): Promise<unknown> {
-  switch (tool) {
-    case 'propose_project': {
-      const { requestKey: key, ...draft } = parseOrThrow(ProjectDraft.extend({ requestKey: RequestKeySchema }), payload);
-      return submitValidatedProposal(root, repo, key, { kind: 'create_project', ...draft });
-    }
-    case 'propose_issue': {
-      const { requestKey: key, ...draft } = parseOrThrow(IssueDraft.extend({ requestKey: RequestKeySchema }), payload);
-      return submitValidatedProposal(root, repo, key, { kind: 'create_issue', ...draft });
-    }
-    case 'propose_profile_template': {
-      const { requestKey: key, expectedDigest, ...input } = parseOrThrow(
-        ProfileTemplate.extend(ACCEPTANCE), payload,
-      );
-      const { digest } = profileDraft(repo, input);
-      if (digest !== expectedDigest) throw new LoopbackDomainError('RESTART_TEMPLATE_COMPARISON');
-      return submitValidatedProposal(root, repo, key, { ...input, kind: 'profile_template', digest });
-    }
-    case 'propose_reference_era': {
-      const { requestKey: key, ...input } = parseOrThrow(
-        ReferenceEraDraft.extend({ requestKey: RequestKeySchema }), payload,
-      );
-      try {
-        const { digest } = prepareReferenceEra(repo, input);
-        return await submitValidatedProposal(root, repo, key, { ...input, kind: 'reference_era', digest });
-      } catch (error) {
-        if (error instanceof Error && error.message === 'REFERENCE_ERA_EXISTS') {
-          throw new LoopbackDomainError('REFERENCE_ERA_EXISTS');
-        }
-        throw new LoopbackDomainError('REFERENCE_ERA_UNAVAILABLE');
-      }
-    }
-    case 'propose_continuation_draft': {
-      const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(LayoutSelection.extend(ACCEPTANCE), payload);
-      const { digest } = continuationDraft(repo, selection);
-      if (digest !== expectedDigest) throw new LoopbackDomainError('CONTINUATION_CHANGED');
-      return submitValidatedProposal(root, repo, key, { ...selection, kind: 'continuation_draft', digest });
-    }
-    case 'propose_issue_revision': {
-      const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(RevisionDraft.extend(ACCEPTANCE), payload);
-      try {
-        const { digest } = await prepareRevision(repo, draft);
-        if (digest !== expectedDigest) throw new LoopbackDomainError('REVISION_PREVIEW_CHANGED');
-        return await submitValidatedProposal(root, repo, key, { ...draft, kind: 'revise_issue', digest });
-      } catch (error) {
-        mapAllowlistedError(error, REVISION_ERRORS, 'REVISION_UNAVAILABLE');
-      }
-    }
-    case 'propose_story_bindings': {
-      const { requestKey: key, ...draft } = parseOrThrow(BindingDraft.extend({ requestKey: RequestKeySchema }), payload);
-      prepareBindings(repo, draft);
-      return submitValidatedProposal(root, repo, key, { kind: 'bind_stories', ...draft });
-    }
-    case 'propose_idml_composition': {
-      const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(
-        CompositionDraft.extend({ requestKey: RequestKeySchema, expectedDigest: ProposalHash.optional() }), payload,
-      );
-      try {
-        const { digest } = await prepareComposition(repo, draft, key);
-        if (expectedDigest !== undefined && expectedDigest !== digest) {
-          throw new LoopbackDomainError('COMPOSITION_PREVIEW_CHANGED');
-        }
-        return await submitValidatedProposal(root, repo, key, { kind: 'compose_idml', ...draft, digest });
-      } catch (error) {
-        mapAllowlistedError(error, COMPOSITION_PROPOSAL_ERRORS, 'COMPOSITION_PROPOSAL_REFUSED', true);
-      }
-    }
-    case 'propose_image_plan': {
-      const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(ImagePlanDraft.extend(ACCEPTANCE), payload);
-      try {
-        const { digest } = prepareImagePlan(repo, draft);
-        if (digest !== expectedDigest) throw new LoopbackDomainError('IMAGE_PLAN_CHANGED');
-        return await submitValidatedProposal(root, repo, key, { ...draft, kind: 'plan_images', digest });
-      } catch (error) {
-        mapAllowlistedError(error, IMAGE_PLAN_ERRORS, 'IMAGE_PLAN_UNAVAILABLE');
-      }
-    }
-    case 'propose_revision_reuse': {
-      const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(LayoutSelection.extend(ACCEPTANCE), payload);
-      const { rows, proposal } = revisionReuse(repo, selection);
-      if (!proposal || fingerprint([selection, proposal, rows]) !== expectedDigest) {
-        throw new LoopbackDomainError('RESTART_REVISION_REVIEW');
-      }
-      return submitValidatedProposal(root, repo, key, proposal);
-    }
-    case 'propose_ordered_bindings': {
-      const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(OrderedLayout.extend(ACCEPTANCE), payload);
-      const { draft } = orderedLayout(repo, selection);
-      if (!draft || fingerprint([selection, draft]) !== expectedDigest) {
-        throw new LoopbackDomainError('RESTART_BINDING_PREVIEW');
-      }
-      return submitValidatedProposal(root, repo, key, { kind: 'bind_stories', ...BindingDraft.parse(draft) });
-    }
-    case 'propose_styled_issue': {
-      const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(AutomaticStyles.extend(ACCEPTANCE), payload);
-      const { prepared } = await styleDraft(repo, selection, key);
-      if (!prepared || prepared.digest !== expectedDigest) {
-        throw new LoopbackDomainError('RESTART_STYLE_PREVIEW');
-      }
-      return submitValidatedProposal(root, repo, key, { kind: 'compose_idml', ...prepared.draft, digest: prepared.digest });
-    }
-    case 'propose_issue_images': {
-      const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(ImageBatch.extend(ACCEPTANCE), payload);
-      const result = imageBatch(repo, selection);
-      if (!result.draft || result.digest !== expectedDigest) {
-        throw new LoopbackDomainError('RESTART_IMAGE_PREVIEW');
-      }
-      return submitValidatedProposal(root, repo, key, { kind: 'plan_images', ...result.draft, digest: result.digest });
-    }
-    case 'propose_inbox_import': {
-      const { requestKey: key, projectId, files } = parseOrThrow(InboxImportPayloadSchema, payload);
-      return submitValidatedProposal(root, repo, key, { kind: 'import_files', projectId, files });
-    }
-    case 'advance_issue_run': {
-      const { expectedDigest, ...selection } = parseOrThrow(RunSelection.extend({ expectedDigest: ProposalHash }), payload);
-      const { view, proposal } = await nextRunStep(root, repo, selection);
-      if (!proposal) return view;
-      if (proposal.expectedDigest !== expectedDigest) throw new LoopbackDomainError('STEP_CHANGED_RESUME_FIRST');
-      return submitValidatedProposal(root, repo, proposal.key, proposal.action);
-    }
-    case 'run_controlled_issue': {
-      const { allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection } = parseOrThrow(
-        ControlledIssueSchema, payload,
-      );
-      if (activeRuns.has(selection.projectId)) throw new LoopbackDomainError('PROJECT_ALREADY_ADVANCING', 409);
-      activeRuns.add(selection.projectId);
-      try {
-        const reply = await runControlledIssueLoop({
-          root,
-          read: async () => repo,
-          submit: async (key, action) => ({
-            isError: false,
-            content: [{ type: 'text' as const, text: JSON.stringify(await submitValidatedProposal(root, repo, key, action)) }],
-          }),
-          selection,
-          allowedStages,
-          expectedFirstDigest,
-          waitSeconds,
-          maxProposals,
-          signal,
-        });
-        const decoded = JSON.parse(reply.content[0].text) as unknown;
-        if (reply.isError) throw new LoopbackDomainError(typeof decoded === 'string' ? decoded : 'CONTROLLED_ISSUE_FAILED');
-        return decoded;
-      } finally {
-        activeRuns.delete(selection.projectId);
-      }
-    }
+async function handleProposeProject(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, ...draft } = parseOrThrow(ProjectDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_project', ...draft });
+}
+
+async function handleProposeIssue(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, ...draft } = parseOrThrow(IssueDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_issue', ...draft });
+}
+
+async function handleProposeProfileTemplate(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...input } = parseOrThrow(ProfileTemplate.extend(ACCEPTANCE), ctx.payload);
+  const { digest } = profileDraft(ctx.repo, input);
+  if (digest !== expectedDigest) throw new LoopbackDomainError('RESTART_TEMPLATE_COMPARISON');
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'profile_template', digest });
+}
+
+async function handleProposeReferenceEra(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, ...input } = parseOrThrow(
+    ReferenceEraDraft.extend({ requestKey: RequestKeySchema }),
+    ctx.payload,
+  );
+  try {
+    const { digest } = prepareReferenceEra(ctx.repo, input);
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'reference_era', digest });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    throw new LoopbackDomainError(message === 'REFERENCE_ERA_EXISTS' ? 'REFERENCE_ERA_EXISTS' : 'REFERENCE_ERA_UNAVAILABLE');
   }
 }
 
-async function executeRecipeTool(
-  tool: RecipeWriteToolName,
-  payload: Record<string, unknown>,
-  root: string,
-  repo: ProjectRepository,
-): Promise<unknown> {
-  switch (tool) {
-    case 'start_issue_run': {
-      const input = parseOrThrow(Recipe.omit({ intake: true, parentRunRef: true }), payload, 'INVALID_RECIPE_PAYLOAD');
-      return saveRecipe(root, repo, input);
+async function handleProposeContinuationDraft(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(LayoutSelection.extend(ACCEPTANCE), ctx.payload);
+  const { digest } = continuationDraft(ctx.repo, selection);
+  if (digest !== expectedDigest) throw new LoopbackDomainError('CONTINUATION_CHANGED');
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...selection, kind: 'continuation_draft', digest });
+}
+
+async function handleProposeIssueRevision(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(RevisionDraft.extend(ACCEPTANCE), ctx.payload);
+  try {
+    const { digest } = await prepareRevision(ctx.repo, draft);
+    if (digest !== expectedDigest) throw new LoopbackDomainError('REVISION_PREVIEW_CHANGED');
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'revise_issue', digest });
+  } catch (error) {
+    mapAllowlistedError(error, REVISION_ERRORS, 'REVISION_UNAVAILABLE');
+  }
+}
+
+async function handleProposeStoryBindings(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, ...draft } = parseOrThrow(BindingDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
+  prepareBindings(ctx.repo, draft);
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...draft });
+}
+
+async function handleProposeIdmlComposition(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(
+    CompositionDraft.extend({ requestKey: RequestKeySchema, expectedDigest: ProposalHash.optional() }),
+    ctx.payload,
+  );
+  try {
+    const { digest } = await prepareComposition(ctx.repo, draft, key);
+    if (expectedDigest !== undefined && expectedDigest !== digest) {
+      throw new LoopbackDomainError('COMPOSITION_PREVIEW_CHANGED');
     }
-    case 'start_imported_issue': {
-      const input = parseOrThrow(StartImportedIssueSchema, payload, 'INVALID_RECIPE_PAYLOAD');
-      const { draft, expectedDigest, images: assets } = await buildImportedIssueSummary(repo, root, input);
-      if (!input.order && draft.manuscripts.length > 1) {
-        throw new LoopbackDomainError('PREVIEW_EXPLICIT_ARTICLE_ORDER_FIRST');
-      }
-      if (expectedDigest !== input.expectedDigest) {
-        throw new LoopbackDomainError('RESTART_IMPORT_PREVIEW');
-      }
-      validateImportedImageDispositions({
-        assignedSources: input.images?.sources ?? [],
-        deferredImages: input.deferredImages,
-        importedImages: assets,
-        manuscriptCount: draft.manuscripts.length,
-      });
-      const { requestKey, layout, references, policy, images, styleHistory, excludedStories, overrides } = input;
-      const parsed = Recipe.parse({
-        requestKey,
-        layout,
-        references,
-        policy,
-        images,
-        styleHistory,
-        styleProfile: input.styleProfile,
-        excludedStories,
-        intake: { receipts: input.importRequests, digest: expectedDigest, deferredImages: input.deferredImages },
-        overrides,
-        source: { ...draft, kind: 'new' },
-      });
-      return saveRecipe(root, repo, parsed);
-    }
-    case 'adjust_issue_run': {
-      const { expectedDigest, ...input } = parseOrThrow(
-        RunAdjustment.extend({ expectedDigest: ProposalHash }), payload, 'INVALID_RECIPE_PAYLOAD',
-      );
-      const { recipe, view } = await previewAdjustment(root, repo, input);
-      if (expectedDigest !== view.expectedDigest) {
-        throw new LoopbackDomainError('RESTART_ADJUSTMENT_PREVIEW');
-      }
-      return {
-        ...(await saveRecipe(root, repo, recipe)),
-        parentRunRef: input.runRef,
-        next: 'resume_issue_run',
-      };
-    }
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...draft, digest });
+  } catch (error) {
+    mapAllowlistedError(error, COMPOSITION_PROPOSAL_ERRORS, 'COMPOSITION_PROPOSAL_REFUSED', true);
+  }
+}
+
+async function handleProposeImagePlan(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...draft } = parseOrThrow(ImagePlanDraft.extend(ACCEPTANCE), ctx.payload);
+  try {
+    const { digest } = prepareImagePlan(ctx.repo, draft);
+    if (digest !== expectedDigest) throw new LoopbackDomainError('IMAGE_PLAN_CHANGED');
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'plan_images', digest });
+  } catch (error) {
+    mapAllowlistedError(error, IMAGE_PLAN_ERRORS, 'IMAGE_PLAN_UNAVAILABLE');
+  }
+}
+
+async function handleProposeRevisionReuse(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(LayoutSelection.extend(ACCEPTANCE), ctx.payload);
+  const { rows, proposal } = revisionReuse(ctx.repo, selection);
+  if (!proposal || fingerprint([selection, proposal, rows]) !== expectedDigest) {
+    throw new LoopbackDomainError('RESTART_REVISION_REVIEW');
+  }
+  return submitValidatedProposal(ctx.root, ctx.repo, key, proposal);
+}
+
+async function handleProposeOrderedBindings(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(OrderedLayout.extend(ACCEPTANCE), ctx.payload);
+  const { draft } = orderedLayout(ctx.repo, selection);
+  if (!draft || fingerprint([selection, draft]) !== expectedDigest) {
+    throw new LoopbackDomainError('RESTART_BINDING_PREVIEW');
+  }
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...BindingDraft.parse(draft) });
+}
+
+async function handleProposeStyledIssue(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(AutomaticStyles.extend(ACCEPTANCE), ctx.payload);
+  const { prepared } = await styleDraft(ctx.repo, selection, key);
+  if (!prepared || prepared.digest !== expectedDigest) {
+    throw new LoopbackDomainError('RESTART_STYLE_PREVIEW');
+  }
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...prepared.draft, digest: prepared.digest });
+}
+
+async function handleProposeIssueImages(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(ImageBatch.extend(ACCEPTANCE), ctx.payload);
+  const result = imageBatch(ctx.repo, selection);
+  if (!result.draft || result.digest !== expectedDigest) {
+    throw new LoopbackDomainError('RESTART_IMAGE_PREVIEW');
+  }
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'plan_images', ...result.draft, digest: result.digest });
+}
+
+async function handleProposeInboxImport(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { requestKey: key, projectId, files } = parseOrThrow(InboxImportPayloadSchema, ctx.payload);
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'import_files', projectId, files });
+}
+
+async function handleAdvanceIssueRun(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { expectedDigest, ...selection } = parseOrThrow(RunSelection.extend({ expectedDigest: ProposalHash }), ctx.payload);
+  const { view, proposal } = await nextRunStep(ctx.root, ctx.repo, selection);
+  if (!proposal) return view;
+  if (proposal.expectedDigest !== expectedDigest) throw new LoopbackDomainError('STEP_CHANGED_RESUME_FIRST');
+  return submitValidatedProposal(ctx.root, ctx.repo, proposal.key, proposal.action);
+}
+
+async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection } = parseOrThrow(
+    ControlledIssueSchema,
+    ctx.payload,
+  );
+  if (ctx.activeRuns.has(selection.projectId)) throw new LoopbackDomainError('PROJECT_ALREADY_ADVANCING', 409);
+  ctx.activeRuns.add(selection.projectId);
+  try {
+    const reply = await runControlledIssueLoop({
+      root: ctx.root,
+      read: async () => ctx.repo,
+      submit: async (key, action) => ({
+        isError: false,
+        content: [{ type: 'text' as const, text: JSON.stringify(await submitValidatedProposal(ctx.root, ctx.repo, key, action)) }],
+      }),
+      selection,
+      allowedStages,
+      expectedFirstDigest,
+      waitSeconds,
+      maxProposals,
+      signal: ctx.signal,
+    });
+    const decoded = JSON.parse(reply.content[0].text) as unknown;
+    if (reply.isError) throw new LoopbackDomainError(typeof decoded === 'string' ? decoded : 'CONTROLLED_ISSUE_FAILED');
+    return decoded;
+  } finally {
+    ctx.activeRuns.delete(selection.projectId);
+  }
+}
+
+const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToolHandler>> = {
+  propose_project: handleProposeProject,
+  propose_issue: handleProposeIssue,
+  propose_profile_template: handleProposeProfileTemplate,
+  propose_reference_era: handleProposeReferenceEra,
+  propose_continuation_draft: handleProposeContinuationDraft,
+  propose_issue_revision: handleProposeIssueRevision,
+  propose_story_bindings: handleProposeStoryBindings,
+  propose_idml_composition: handleProposeIdmlComposition,
+  propose_image_plan: handleProposeImagePlan,
+  propose_revision_reuse: handleProposeRevisionReuse,
+  propose_ordered_bindings: handleProposeOrderedBindings,
+  propose_styled_issue: handleProposeStyledIssue,
+  propose_issue_images: handleProposeIssueImages,
+  propose_inbox_import: handleProposeInboxImport,
+  advance_issue_run: handleAdvanceIssueRun,
+  run_controlled_issue: handleRunControlledIssue,
+};
+
+async function handleStartIssueRun(ctx: RecipeExecutionContext): Promise<unknown> {
+  const input = parseOrThrow(Recipe.omit({ intake: true, parentRunRef: true }), ctx.payload, 'INVALID_RECIPE_PAYLOAD');
+  return saveRecipe(ctx.root, ctx.repo, input);
+}
+
+async function handleStartImportedIssue(ctx: RecipeExecutionContext): Promise<unknown> {
+  const input = parseOrThrow(StartImportedIssueSchema, ctx.payload, 'INVALID_RECIPE_PAYLOAD');
+  const { draft, expectedDigest, images: assets } = await buildImportedIssueSummary(ctx.repo, ctx.root, input);
+  if (!input.order && draft.manuscripts.length > 1) {
+    throw new LoopbackDomainError('PREVIEW_EXPLICIT_ARTICLE_ORDER_FIRST');
+  }
+  if (expectedDigest !== input.expectedDigest) {
+    throw new LoopbackDomainError('RESTART_IMPORT_PREVIEW');
+  }
+  validateImportedImageDispositions({
+    assignedSources: input.images?.sources ?? [],
+    deferredImages: input.deferredImages,
+    importedImages: assets,
+    manuscriptCount: draft.manuscripts.length,
+  });
+  const { requestKey, layout, references, policy, images, styleHistory, excludedStories, overrides } = input;
+  const parsed = Recipe.parse({
+    requestKey,
+    layout,
+    references,
+    policy,
+    images,
+    styleHistory,
+    styleProfile: input.styleProfile,
+    excludedStories,
+    intake: { receipts: input.importRequests, digest: expectedDigest, deferredImages: input.deferredImages },
+    overrides,
+    source: { ...draft, kind: 'new' },
+  });
+  return saveRecipe(ctx.root, ctx.repo, parsed);
+}
+
+async function handleAdjustIssueRun(ctx: RecipeExecutionContext): Promise<unknown> {
+  const { expectedDigest, ...input } = parseOrThrow(
+    RunAdjustment.extend({ expectedDigest: ProposalHash }),
+    ctx.payload,
+    'INVALID_RECIPE_PAYLOAD',
+  );
+  const { recipe, view } = await previewAdjustment(ctx.root, ctx.repo, input);
+  if (expectedDigest !== view.expectedDigest) {
+    throw new LoopbackDomainError('RESTART_ADJUSTMENT_PREVIEW');
+  }
+  return {
+    ...(await saveRecipe(ctx.root, ctx.repo, recipe)),
+    parentRunRef: input.runRef,
+    next: 'resume_issue_run',
+  };
+}
+
+const RECIPE_TOOL_HANDLERS: Readonly<Record<RecipeWriteToolName, RecipeToolHandler>> = {
+  start_issue_run: handleStartIssueRun,
+  start_imported_issue: handleStartImportedIssue,
+  adjust_issue_run: handleAdjustIssueRun,
+};
+
+function sendLoopbackWriteError(res: Response, error: unknown, fallbackCode: string): Response {
+  if (error instanceof LoopbackDomainError) {
+    return res.status(error.status).json({ ok: false, code: error.code });
+  }
+  if (error instanceof IssueError) {
+    return res.status(422).json({ ok: false, code: error.message });
+  }
+  return res.status(422).json({ ok: false, code: fallbackCode });
+}
+
+async function handleProposalWriteRoute(
+  req: Request,
+  res: Response,
+  options: RegisterMcpLoopbackWriteRoutesOptions,
+  activeRuns: Set<string>,
+): Promise<Response | undefined> {
+  if (!verifyLoopbackWriteGate(req, res, options)) return undefined;
+  const envelope = PROPOSAL_ENVELOPE_SCHEMA.safeParse(req.body);
+  if (!envelope.success) {
+    return res.status(400).json({ ok: false, code: 'INVALID_PROPOSAL_REQUEST' });
+  }
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.once('close', onClose);
+  try {
+    const handler = PROPOSAL_TOOL_HANDLERS[envelope.data.tool];
+    const result = await handler({
+      payload: envelope.data.payload,
+      root: options.dataRoot,
+      repo: options.repository,
+      activeRuns,
+      signal: controller.signal,
+    });
+    return res.status(200).json({ ok: true, result });
+  } catch (error) {
+    return sendLoopbackWriteError(res, error, 'PROPOSAL_WRITE_UNAVAILABLE');
+  } finally {
+    res.off('close', onClose);
+  }
+}
+
+async function handleRecipeWriteRoute(
+  req: Request,
+  res: Response,
+  options: RegisterMcpLoopbackWriteRoutesOptions,
+): Promise<Response | undefined> {
+  if (!verifyLoopbackWriteGate(req, res, options)) return undefined;
+  const envelope = RECIPE_ENVELOPE_SCHEMA.safeParse(req.body);
+  if (!envelope.success) {
+    return res.status(400).json({ ok: false, code: 'INVALID_RECIPE_REQUEST' });
+  }
+  try {
+    const handler = RECIPE_TOOL_HANDLERS[envelope.data.tool];
+    const result = await handler({
+      payload: envelope.data.payload,
+      root: options.dataRoot,
+      repo: options.repository,
+    });
+    return res.status(200).json({ ok: true, result });
+  } catch (error) {
+    return sendLoopbackWriteError(res, error, 'RECIPE_WRITE_UNAVAILABLE');
   }
 }
 
 export function registerMcpLoopbackWriteRoutes(options: RegisterMcpLoopbackWriteRoutesOptions): void {
   const activeRuns = new Set<string>();
-
-  options.app.post('/api/mcp/proposals', strictJsonPreflightMiddleware, async (req, res) => {
-    if (!verifyLoopbackWriteGate(req, res, options)) return;
-    const envelope = PROPOSAL_ENVELOPE_SCHEMA.safeParse(req.body);
-    if (!envelope.success) {
-      return res.status(400).json({ ok: false, code: 'INVALID_PROPOSAL_REQUEST' });
-    }
-    const controller = new AbortController();
-    const onClose = () => {
-      if (!res.writableEnded) controller.abort();
-    };
-    res.once('close', onClose);
-    try {
-      const result = await executeProposalTool(
-        envelope.data.tool,
-        envelope.data.payload,
-        options.dataRoot,
-        options.repository,
-        activeRuns,
-        controller.signal,
-      );
-      return res.status(200).json({ ok: true, result });
-    } catch (error) {
-      if (error instanceof LoopbackDomainError) {
-        return res.status(error.status).json({ ok: false, code: error.code });
-      }
-      if (error instanceof IssueError) {
-        return res.status(422).json({ ok: false, code: error.message });
-      }
-      return res.status(422).json({ ok: false, code: 'PROPOSAL_WRITE_UNAVAILABLE' });
-    } finally {
-      res.off('close', onClose);
-    }
+  options.app.post('/api/mcp/proposals', strictJsonPreflightMiddleware, (req, res) => {
+    void handleProposalWriteRoute(req, res, options, activeRuns);
   });
-
-  options.app.post('/api/mcp/recipes', strictJsonPreflightMiddleware, async (req, res) => {
-    if (!verifyLoopbackWriteGate(req, res, options)) return;
-    const envelope = RECIPE_ENVELOPE_SCHEMA.safeParse(req.body);
-    if (!envelope.success) {
-      return res.status(400).json({ ok: false, code: 'INVALID_RECIPE_REQUEST' });
-    }
-    try {
-      const result = await executeRecipeTool(
-        envelope.data.tool,
-        envelope.data.payload,
-        options.dataRoot,
-        options.repository,
-      );
-      return res.status(200).json({ ok: true, result });
-    } catch (error) {
-      if (error instanceof LoopbackDomainError) {
-        return res.status(error.status).json({ ok: false, code: error.code });
-      }
-      if (error instanceof IssueError) {
-        return res.status(422).json({ ok: false, code: error.message });
-      }
-      return res.status(422).json({ ok: false, code: 'RECIPE_WRITE_UNAVAILABLE' });
-    }
+  options.app.post('/api/mcp/recipes', strictJsonPreflightMiddleware, (req, res) => {
+    void handleRecipeWriteRoute(req, res, options);
   });
 }
