@@ -68,36 +68,52 @@ interface SpreadEditorialEvidence {
   totalActiveWords: number;
 }
 
+function collectSpreadActiveStories(
+  textFrames: readonly IdmlInspectionReport['textFrames'][number][],
+  activeStoriesById: ReadonlyMap<string, IdmlInspectionReport['stories']>
+): IdmlInspectionReport['stories'] {
+  const storyIds = new Set(
+    textFrames.map((frame) => frame.parentStoryId).filter((id): id is string => Boolean(id))
+  );
+  return [...storyIds].flatMap((storyId) => activeStoriesById.get(storyId) ?? []);
+}
+
+function recordStoryConstructSlots(
+  unsupportedConstructs: readonly string[],
+  expectedSlots: Set<string>
+): void {
+  const normalized = unsupportedConstructs.map((construct) =>
+    construct.normalize('NFC').toLocaleLowerCase('tr-TR')
+  );
+  if (normalized.includes('table')) expectedSlots.add('table');
+  if (normalized.includes('footnote')) expectedSlots.add('footnote');
+}
+
 function collectSpreadEditorialEvidence(
   textFrames: readonly IdmlInspectionReport['textFrames'][number][],
   imageFrames: readonly IdmlInspectionReport['imageFrames'][number][],
   activeStoriesById: ReadonlyMap<string, IdmlInspectionReport['stories']>,
   paragraphStyleByKey: ReadonlyMap<string, IdmlStyleRecord>
 ): SpreadEditorialEvidence {
-  const storyIds = new Set<string>();
-  for (const frame of textFrames) {
-    if (frame.parentStoryId) storyIds.add(frame.parentStoryId);
-  }
-
+  const activeStories = collectSpreadActiveStories(textFrames, activeStoriesById);
   const expectedSlots = new Set<string>();
   const observedStyleNames: string[] = [];
-  let activeStoryCount = 0;
   let totalActiveWords = 0;
 
-  for (const storyId of storyIds) {
-    const stories = activeStoriesById.get(storyId);
-    if (!stories) continue;
-    for (const story of stories) {
-      activeStoryCount += 1;
-      totalActiveWords += story.wordCount;
-      recordStorySlots(story, paragraphStyleByKey, expectedSlots, observedStyleNames);
-    }
+  for (const story of activeStories) {
+    totalActiveWords += story.wordCount;
+    recordStorySlots(story, paragraphStyleByKey, expectedSlots, observedStyleNames);
   }
 
   if (imageFrames.length > 0) expectedSlots.add('image');
   if (expectedSlots.size === 0) expectedSlots.add('body');
 
-  return { expectedSlots, observedStyleNames, activeStoryCount, totalActiveWords };
+  return {
+    expectedSlots,
+    observedStyleNames,
+    activeStoryCount: activeStories.length,
+    totalActiveWords,
+  };
 }
 
 function recordStorySlots(
@@ -106,11 +122,7 @@ function recordStorySlots(
   expectedSlots: Set<string>,
   observedStyleNames: string[]
 ): void {
-  for (const construct of story.unsupportedConstructs) {
-    const normalized = construct.normalize('NFC').toLocaleLowerCase('tr-TR');
-    if (normalized === 'table') expectedSlots.add('table');
-    if (normalized === 'footnote') expectedSlots.add('footnote');
-  }
+  recordStoryConstructSlots(story.unsupportedConstructs, expectedSlots);
 
   if (story.appliedParagraphStyles.length === 0) {
     expectedSlots.add('body');
