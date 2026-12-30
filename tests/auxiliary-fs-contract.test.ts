@@ -74,7 +74,7 @@ test('server.ts binds a single FencedAuxiliaryFs to all three auxiliary componen
   assert.equal(/\bwriteFile(?:Sync)?\b/.test(code), false, 'server.ts must not call raw writeFile/writeFileSync');
   assert.equal(/\bunlink(?:Sync)?\b/.test(code), false, 'server.ts must not call raw unlink/unlinkSync');
 
-  const execRoutesRaw = await readFile(path.join(REPO_ROOT, 'r01/execution-authority-domain-routes.ts'), 'utf8');
+  const execRoutesRaw = await readFile(path.join(REPO_ROOT, 'r01/neon106/execution-authority-execute.ts'), 'utf8');
   const execRoutesCode = stripCommentsAndStrings(execRoutesRaw);
   assert.match(execRoutesCode, /materializeExecutionInput\([^)]*,\s*\{\s*auxiliaryFs\s*\}\s*\)/);
 });
