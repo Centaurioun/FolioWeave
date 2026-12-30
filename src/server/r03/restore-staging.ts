@@ -226,13 +226,27 @@ async function restoreLocalBackupUnlocked(
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
     await options.fault?.('before-pre-publish-seal');
-    await sealLocalRestoreTree(staged, manifest.files, expectedIdentities, manifest.totalBytes, maxBytes, 'pre-publication');
+    await sealLocalRestoreTree({
+      root: staged,
+      expectedFiles: manifest.files,
+      expectedIdentities,
+      expectedTotalBytes: manifest.totalBytes,
+      maxBytes,
+      phase: 'pre-publication',
+    });
     const sealedFileCount = await publishStagedRestore(
       parent,
       staged,
       target,
       options,
-      () => sealLocalRestoreTree(target, manifest.files, expectedIdentities, manifest.totalBytes, maxBytes, 'post-rename'),
+      () => sealLocalRestoreTree({
+        root: target,
+        expectedFiles: manifest.files,
+        expectedIdentities,
+        expectedTotalBytes: manifest.totalBytes,
+        maxBytes,
+        phase: 'post-rename',
+      }),
     );
     return {
       backupId: manifest.backupId,
@@ -325,18 +339,18 @@ export async function restoreApplicationBackup(
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    const expectedTotalBytes = await deltaRehashApplicationPayload(
-      staged,
-      payloadVerification.modifiedPaths,
-      payloadVerification.addedPaths,
-      expectedFileMap,
-      expectedIdentities,
-      streamedBytes,
+    const expectedTotalBytes = await deltaRehashApplicationPayload({
+      root: staged,
+      modifiedPaths: payloadVerification.modifiedPaths,
+      addedPaths: payloadVerification.addedPaths,
+      fileMap: expectedFileMap,
+      identityMap: expectedIdentities,
+      initialTotalBytes: streamedBytes,
       maxFiles,
       maxBytes,
-      'Application restore exceeds configured file or byte limit',
-      options.onFileHashed,
-    );
+      limitErrorMessage: 'Application restore exceeds configured file or byte limit',
+      onFileHashed: options.onFileHashed,
+    });
     const expectedFiles = [...expectedFileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     const restoreStateExpected = await writePrivateFileWithIdentity(
       join(staged, APPLICATION_RESTORE_STATE),
@@ -350,31 +364,31 @@ export async function restoreApplicationBackup(
     );
     await syncTreeDirectories(staged);
     await options.fault?.('before-pre-publish-seal');
-    await sealApplicationRestoreTree(
-      staged,
+    await sealApplicationRestoreTree({
+      root: staged,
       expectedFiles,
       expectedIdentities,
       expectedTotalBytes,
       restoreStateExpected,
       maxFiles,
       maxBytes,
-      'pre-publication',
-    );
+      phase: 'pre-publication',
+    });
     const sealedFileCount = await publishStagedRestore(
       parent,
       staged,
       target,
       options,
-      () => sealApplicationRestoreTree(
-        target,
+      () => sealApplicationRestoreTree({
+        root: target,
         expectedFiles,
         expectedIdentities,
         expectedTotalBytes,
         restoreStateExpected,
         maxFiles,
         maxBytes,
-        'post-rename',
-      ),
+        phase: 'post-rename',
+      }),
     );
     return {
       backupId: manifest.backupId,

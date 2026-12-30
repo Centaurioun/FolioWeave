@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { chmod, lstat, open, readdir } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { chmod, lstat, open, readdir, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   streamHashPrivateFileWithIdentity,
@@ -31,10 +31,159 @@ export {
   type RestoreSealSummary,
 };
 
+export interface LocalRestoreSealParams {
+  root: string;
+  expectedFiles: readonly BackupPayloadFileEntry[];
+  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>;
+  expectedTotalBytes: number;
+  maxBytes: number;
+  phase: 'pre-publication' | 'post-rename';
+}
+
+export interface ApplicationRestoreSealParams {
+  root: string;
+  expectedFiles: readonly BackupPayloadFileEntry[];
+  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>;
+  expectedTotalBytes: number;
+  restoreStateExpected: VerifiedFileIdentity;
+  maxFiles: number;
+  maxBytes: number;
+  phase: 'pre-publication' | 'post-rename';
+}
+
+export interface DeltaRehashPayloadParams {
+  root: string;
+  modifiedPaths: readonly string[];
+  addedPaths: readonly string[];
+  fileMap: Map<string, BackupPayloadFileEntry>;
+  identityMap: Map<string, RestoreFileIdentity>;
+  initialTotalBytes: number;
+  maxFiles: number;
+  maxBytes: number;
+  limitErrorMessage: string;
+  onFileHashed?: (event: { path: string; phase: 'delta-rehash' }) => void;
+}
+
+interface VerifySealedFileParams {
+  filePath: string;
+  entry: BackupPayloadFileEntry;
+  expectedIdentity: RestoreFileIdentity | undefined;
+  maxBytes: number;
+  labelPrefix: string;
+}
+
+interface VerifySealedFileListParams {
+  expectedFiles: readonly BackupPayloadFileEntry[];
+  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>;
+  expectedTotalBytes: number;
+  maxBytes: number;
+  labelPrefix: string;
+  resolvePath: (entry: BackupPayloadFileEntry) => string;
+}
+
+interface CollectStorePathsParams {
+  root: string;
+  maxFiles: number;
+  labelPrefix: string;
+}
+
+interface VisitStoreEntryParams {
+  current: string;
+  relativePath: string;
+  onDiskPaths: Set<string>;
+  maxFiles: number;
+  labelPrefix: string;
+}
+
+function isOwnedPrivateMode(stat: Stats): boolean {
+  if ((stat.mode & 0o077) !== 0) return false;
+  return ownedByCurrentUser(stat.uid);
+}
+
+function isPrivateDirectory(stat: Stats): boolean {
+  if (stat.isSymbolicLink()) return false;
+  if (!stat.isDirectory()) return false;
+  return isOwnedPrivateMode(stat);
+}
+
+function isSingleLinkRegularFile(stat: Stats, expectedSize: number): boolean {
+  if (!stat.isFile()) return false;
+  if (stat.nlink !== 1) return false;
+  return stat.size === expectedSize;
+}
+
+function matchesWrittenFileStat(finalStat: Stats, fdStat: Stats, expectedSize: number): boolean {
+  if (finalStat.isSymbolicLink()) return false;
+  if (!isSingleLinkRegularFile(finalStat, expectedSize)) return false;
+  if (!isOwnedPrivateMode(finalStat)) return false;
+  return finalStat.dev === fdStat.dev && finalStat.ino === fdStat.ino;
+}
+
+function isSafeStoreEntryStat(metadata: Stats): boolean {
+  if (metadata.isSymbolicLink()) return false;
+  if (!isOwnedPrivateMode(metadata)) return false;
+  if (metadata.isDirectory()) return true;
+  return metadata.isFile() && metadata.nlink === 1;
+}
+
+function matchesVerifiedIdentity(
+  actual: VerifiedFileIdentity,
+  expected: VerifiedFileIdentity,
+): boolean {
+  if (actual.sizeBytes !== expected.sizeBytes) return false;
+  if (actual.sha256 !== expected.sha256) return false;
+  if (actual.dev !== expected.dev) return false;
+  return actual.ino === expected.ino;
+}
+
+function matchesEntryIdentity(
+  actual: VerifiedFileIdentity,
+  entry: BackupPayloadFileEntry,
+  expectedIdentity: RestoreFileIdentity | undefined,
+): boolean {
+  if (!expectedIdentity) return false;
+  return matchesVerifiedIdentity(actual, {
+    sizeBytes: entry.sizeBytes,
+    sha256: entry.sha256,
+    dev: expectedIdentity.dev,
+    ino: expectedIdentity.ino,
+  });
+}
+
 async function requirePrivateDirectoryStat(dirPath: string, label: string): Promise<void> {
   const metadata = await lstat(dirPath);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) {
+  if (!isPrivateDirectory(metadata)) {
     throw new Error(`${label} must be an owner-only, owned, non-symlink directory`);
+  }
+}
+
+async function requireExactDirectoryEntries(
+  dirPath: string,
+  expectedNames: readonly string[],
+  errorMessage: string,
+): Promise<void> {
+  const actual = (await readdir(dirPath)).sort();
+  const expected = [...expectedNames].sort();
+  if (actual.join('\0') !== expected.join('\0')) {
+    throw new Error(errorMessage);
+  }
+}
+
+async function writeAndSyncPrivateHandle(
+  handle: FileHandle,
+  bytes: Buffer,
+  label: string,
+): Promise<Stats> {
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+    const fdStat = await handle.stat();
+    if (!isSingleLinkRegularFile(fdStat, bytes.length)) {
+      throw new Error(`${label} changed while being written`);
+    }
+    return fdStat;
+  } finally {
+    await handle.close();
   }
 }
 
@@ -47,34 +196,12 @@ export async function writePrivateFileWithIdentity(
   bytes: Buffer,
   label: string,
 ): Promise<VerifiedFileIdentity> {
-  const handle = await open(
-    filePath,
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
-  let fdStat: Awaited<ReturnType<typeof handle.stat>>;
-  try {
-    await handle.writeFile(bytes);
-    await handle.sync();
-    fdStat = await handle.stat();
-    if (!fdStat.isFile() || fdStat.nlink !== 1 || fdStat.size !== bytes.length) {
-      throw new Error(`${label} changed while being written`);
-    }
-  } finally {
-    await handle.close();
-  }
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  const handle = await open(filePath, flags, 0o600);
+  const fdStat = await writeAndSyncPrivateHandle(handle, bytes, label);
   await chmod(filePath, 0o600);
   const finalStat = await lstat(filePath);
-  if (
-    !finalStat.isFile() ||
-    finalStat.isSymbolicLink() ||
-    finalStat.nlink !== 1 ||
-    (finalStat.mode & 0o077) !== 0 ||
-    !ownedByCurrentUser(finalStat.uid) ||
-    finalStat.dev !== fdStat.dev ||
-    finalStat.ino !== fdStat.ino ||
-    finalStat.size !== bytes.length
-  ) {
+  if (!matchesWrittenFileStat(finalStat, fdStat, bytes.length)) {
     throw new Error(`${label} changed while being written`);
   }
   const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -90,15 +217,47 @@ export async function verifyPublishedRootIdentity(
   expectedRoot: RestoreFileIdentity,
 ): Promise<void> {
   const stat = await lstat(target);
-  if (
-    !stat.isDirectory() ||
-    stat.isSymbolicLink() ||
-    !ownedByCurrentUser(stat.uid) ||
-    (stat.mode & 0o777) !== 0o700 ||
-    stat.dev !== expectedRoot.dev ||
-    stat.ino !== expectedRoot.ino
-  ) {
+  if (!isPrivateDirectory(stat) || (stat.mode & 0o777) !== 0o700) {
     throw new Error('Published restore root identity or permissions changed after rename');
+  }
+  if (stat.dev !== expectedRoot.dev || stat.ino !== expectedRoot.ino) {
+    throw new Error('Published restore root identity or permissions changed after rename');
+  }
+}
+
+async function verifySealedFile(params: VerifySealedFileParams): Promise<number> {
+  let actual: VerifiedFileIdentity;
+  try {
+    actual = await streamHashPrivateFileWithIdentity(
+      params.filePath,
+      params.maxBytes,
+      params.entry.path,
+    );
+  } catch {
+    throw new Error(`${params.labelPrefix}: ${params.entry.path}`);
+  }
+  if (!matchesEntryIdentity(actual, params.entry, params.expectedIdentity)) {
+    throw new Error(`${params.labelPrefix}: ${params.entry.path}`);
+  }
+  return actual.sizeBytes;
+}
+
+async function verifySealedFileList(params: VerifySealedFileListParams): Promise<void> {
+  let verifiedTotalBytes = 0;
+  for (const entry of params.expectedFiles) {
+    verifiedTotalBytes += await verifySealedFile({
+      filePath: params.resolvePath(entry),
+      entry,
+      expectedIdentity: params.expectedIdentities.get(entry.path),
+      maxBytes: params.maxBytes,
+      labelPrefix: params.labelPrefix,
+    });
+    if (verifiedTotalBytes > params.maxBytes) {
+      throw new Error(`${params.labelPrefix}: ${entry.path}`);
+    }
+  }
+  if (verifiedTotalBytes !== params.expectedTotalBytes) {
+    throw new Error(`${params.labelPrefix}: total byte count mismatch`);
   }
 }
 
@@ -108,68 +267,107 @@ export async function verifyPublishedRootIdentity(
  * Note: full-tree re-sealing trades an extra sequential disk read pass over the restored
  * corpus for end-to-end `(dev, ino)` and SHA-256 verification across the rename boundary.
  */
-export async function sealLocalRestoreTree(
-  root: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>,
-  expectedTotalBytes: number,
-  maxBytes: number,
-  phase: 'pre-publication' | 'post-rename',
-): Promise<number> {
-  const labelPrefix = phase === 'pre-publication'
+export async function sealLocalRestoreTree(params: LocalRestoreSealParams): Promise<number> {
+  const labelPrefix = params.phase === 'pre-publication'
     ? 'Local restore pre-publication seal failed'
     : 'Local restore post-rename re-seal failed';
 
-  await requirePrivateDirectoryStat(root, 'local restore root');
-  const rootEntries = (await readdir(root)).sort();
-  if (rootEntries.join('\0') !== [SOURCES, WORKSPACE].sort().join('\0')) {
-    throw new Error(`${labelPrefix}: unexpected root entries`);
-  }
-  const sourceDir = join(root, SOURCES);
-  await requirePrivateDirectoryStat(sourceDir, 'local restore source bytes directory');
-  const expectedSourceNames = new Set(
-    expectedFiles
-      .filter((entry) => entry.path.startsWith(`${SOURCES}/`))
-      .map((entry) => entry.path.slice(SOURCES.length + 1)),
-  );
-  const actualSourceNames = await readdir(sourceDir);
-  if (
-    actualSourceNames.length !== expectedSourceNames.size ||
-    actualSourceNames.some((name) => !expectedSourceNames.has(name))
-  ) {
-    throw new Error(`${labelPrefix}: unexpected source entries`);
-  }
+  await requirePrivateDirectoryStat(params.root, 'local restore root');
+  await requireExactDirectoryEntries(params.root, [SOURCES, WORKSPACE], `${labelPrefix}: unexpected root entries`);
 
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = entry.path === WORKSPACE
-      ? join(root, WORKSPACE)
-      : join(sourceDir, entry.path.slice(SOURCES.length + 1));
-    let actual: VerifiedFileIdentity;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
+  const sourceDir = join(params.root, SOURCES);
+  await requirePrivateDirectoryStat(sourceDir, 'local restore source bytes directory');
+  const expectedSourceNames = params.expectedFiles
+    .filter((entry) => entry.path.startsWith(`${SOURCES}/`))
+    .map((entry) => entry.path.slice(SOURCES.length + 1));
+  await requireExactDirectoryEntries(sourceDir, expectedSourceNames, `${labelPrefix}: unexpected source entries`);
+
+  await verifySealedFileList({
+    expectedFiles: params.expectedFiles,
+    expectedIdentities: params.expectedIdentities,
+    expectedTotalBytes: params.expectedTotalBytes,
+    maxBytes: params.maxBytes,
+    labelPrefix,
+    resolvePath: (entry) => (
+      entry.path === WORKSPACE
+        ? join(params.root, WORKSPACE)
+        : join(sourceDir, entry.path.slice(SOURCES.length + 1))
+    ),
+  });
+  return params.expectedFiles.length;
+}
+
+async function visitApplicationStoreEntry(params: VisitStoreEntryParams): Promise<void> {
+  const metadata = await lstat(params.current);
+  if (!isSafeStoreEntryStat(metadata)) {
+    throw new Error(`${params.labelPrefix}: unsafe entry ${params.relativePath}`);
+  }
+  if (!metadata.isDirectory()) {
+    validateApplicationFilePath(params.relativePath);
+    params.onDiskPaths.add(params.relativePath);
+    if (params.onDiskPaths.size > params.maxFiles) {
+      throw new Error(`${params.labelPrefix}: file count limit exceeded`);
     }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
+    return;
+  }
+  validateApplicationPath(params.relativePath);
+  for (const name of (await readdir(params.current)).sort()) {
+    await visitApplicationStoreEntry({
+      ...params,
+      current: join(params.current, name),
+      relativePath: `${params.relativePath}/${name}`,
+    });
+  }
+}
+
+async function collectApplicationStorePaths(params: CollectStorePathsParams): Promise<Set<string>> {
+  const onDiskPaths = new Set<string>();
+  for (const storeRoot of APP_STORE_ROOTS) {
+    await visitApplicationStoreEntry({
+      current: join(params.root, storeRoot),
+      relativePath: storeRoot,
+      onDiskPaths,
+      maxFiles: params.maxFiles,
+      labelPrefix: params.labelPrefix,
+    });
+  }
+  return onDiskPaths;
+}
+
+function assertPayloadPathParity(
+  onDiskPaths: ReadonlySet<string>,
+  expectedFiles: readonly BackupPayloadFileEntry[],
+  labelPrefix: string,
+): void {
+  if (onDiskPaths.size !== expectedFiles.length) {
+    throw new Error(`${labelPrefix}: payload file set changed unexpectedly`);
+  }
+  const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
+  for (const relPath of onDiskPaths) {
+    if (!expectedByPath.has(relPath)) {
+      throw new Error(`${labelPrefix}: untracked file ${relPath}`);
     }
   }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error(`${labelPrefix}: total byte count mismatch`);
+}
+
+async function verifyRestoreStateFile(
+  root: string,
+  expected: VerifiedFileIdentity,
+  labelPrefix: string,
+): Promise<void> {
+  let actual: VerifiedFileIdentity;
+  try {
+    actual = await streamHashPrivateFileWithIdentity(
+      join(root, APPLICATION_RESTORE_STATE),
+      MAX_MANIFEST_BYTES,
+      APPLICATION_RESTORE_STATE,
+    );
+  } catch {
+    throw new Error(`${labelPrefix}: ${APPLICATION_RESTORE_STATE}`);
   }
-  return expectedFiles.length;
+  if (!matchesVerifiedIdentity(actual, expected)) {
+    throw new Error(`${labelPrefix}: ${APPLICATION_RESTORE_STATE}`);
+  }
 }
 
 /**
@@ -180,144 +378,66 @@ export async function sealLocalRestoreTree(
  * corpus for end-to-end `(dev, ino)` and SHA-256 verification across the rename boundary.
  */
 export async function sealApplicationRestoreTree(
-  root: string,
-  expectedFiles: readonly BackupPayloadFileEntry[],
-  expectedIdentities: ReadonlyMap<string, RestoreFileIdentity>,
-  expectedTotalBytes: number,
-  restoreStateExpected: VerifiedFileIdentity,
-  maxFiles: number,
-  maxBytes: number,
-  phase: 'pre-publication' | 'post-rename',
+  params: ApplicationRestoreSealParams,
 ): Promise<number> {
-  const labelPrefix = phase === 'pre-publication'
+  const labelPrefix = params.phase === 'pre-publication'
     ? 'Application restore pre-publication seal failed'
     : 'Application restore post-rename re-seal failed';
 
-  await requirePrivateDirectoryStat(root, 'application restore root');
-  const rootEntries = (await readdir(root)).sort();
-  const expectedRootEntries = [...APP_STORE_ROOTS, APPLICATION_RESTORE_STATE].sort();
-  if (rootEntries.join('\0') !== expectedRootEntries.join('\0')) {
-    throw new Error(`${labelPrefix}: unexpected root entries`);
-  }
+  await requirePrivateDirectoryStat(params.root, 'application restore root');
+  await requireExactDirectoryEntries(
+    params.root,
+    [...APP_STORE_ROOTS, APPLICATION_RESTORE_STATE],
+    `${labelPrefix}: unexpected root entries`,
+  );
+  const onDiskPaths = await collectApplicationStorePaths({
+    root: params.root,
+    maxFiles: params.maxFiles,
+    labelPrefix,
+  });
+  assertPayloadPathParity(onDiskPaths, params.expectedFiles, labelPrefix);
+  await verifySealedFileList({
+    expectedFiles: params.expectedFiles,
+    expectedIdentities: params.expectedIdentities,
+    expectedTotalBytes: params.expectedTotalBytes,
+    maxBytes: params.maxBytes,
+    labelPrefix,
+    resolvePath: (entry) => join(params.root, ...entry.path.split('/')),
+  });
+  await verifyRestoreStateFile(params.root, params.restoreStateExpected, labelPrefix);
+  return params.expectedFiles.length + 1;
+}
 
-  const onDiskPaths = new Set<string>();
-  const visitStore = async (current: string, relativePath: string): Promise<void> => {
-    const metadata = await lstat(current);
-    if (
-      metadata.isSymbolicLink() ||
-      (!metadata.isDirectory() && !metadata.isFile()) ||
-      !ownedByCurrentUser(metadata.uid) ||
-      (metadata.mode & 0o077) !== 0 ||
-      (metadata.isFile() && metadata.nlink !== 1)
-    ) {
-      throw new Error(`${labelPrefix}: unsafe entry ${relativePath}`);
-    }
-    if (metadata.isDirectory()) {
-      validateApplicationPath(relativePath);
-      for (const name of (await readdir(current)).sort()) {
-        await visitStore(join(current, name), `${relativePath}/${name}`);
-      }
-    } else {
-      validateApplicationFilePath(relativePath);
-      onDiskPaths.add(relativePath);
-      if (onDiskPaths.size > maxFiles) {
-        throw new Error(`${labelPrefix}: file count limit exceeded`);
-      }
-    }
-  };
-  for (const storeRoot of APP_STORE_ROOTS) {
-    await visitStore(join(root, storeRoot), storeRoot);
+async function rehashSingleDeltaPath(
+  params: DeltaRehashPayloadParams,
+  relPath: string,
+  totalBytes: number,
+): Promise<number> {
+  validateApplicationFilePath(relPath);
+  const previous = params.fileMap.get(relPath);
+  const remainingBytes = params.maxBytes - (totalBytes - (previous?.sizeBytes ?? 0));
+  if (!previous && params.fileMap.size + 1 > params.maxFiles) {
+    throw new Error(params.limitErrorMessage);
   }
-
-  if (onDiskPaths.size !== expectedFiles.length) {
-    throw new Error(`${labelPrefix}: payload file set changed unexpectedly`);
+  const fullPath = join(params.root, ...relPath.split('/'));
+  const updated = await streamHashPrivateFileWithIdentity(fullPath, remainingBytes, relPath);
+  params.onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
+  const nextTotalBytes = totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
+  params.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
+  params.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
+  if (nextTotalBytes > params.maxBytes || params.fileMap.size > params.maxFiles) {
+    throw new Error(params.limitErrorMessage);
   }
-  const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
-  for (const relPath of onDiskPaths) {
-    if (!expectedByPath.has(relPath)) {
-      throw new Error(`${labelPrefix}: untracked file ${relPath}`);
-    }
-  }
-
-  let verifiedTotalBytes = 0;
-  for (const entry of expectedFiles) {
-    const filePath = join(root, ...entry.path.split('/'));
-    let actual: VerifiedFileIdentity;
-    try {
-      actual = await streamHashPrivateFileWithIdentity(filePath, maxBytes, entry.path);
-    } catch {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
-    }
-    const expectedIdentity = expectedIdentities.get(entry.path);
-    if (
-      actual.sizeBytes !== entry.sizeBytes ||
-      actual.sha256 !== entry.sha256 ||
-      !expectedIdentity ||
-      actual.dev !== expectedIdentity.dev ||
-      actual.ino !== expectedIdentity.ino
-    ) {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
-    }
-    verifiedTotalBytes += actual.sizeBytes;
-    if (verifiedTotalBytes > maxBytes) {
-      throw new Error(`${labelPrefix}: ${entry.path}`);
-    }
-  }
-  if (verifiedTotalBytes !== expectedTotalBytes) {
-    throw new Error(`${labelPrefix}: total byte count mismatch`);
-  }
-
-  let actualRestoreState: VerifiedFileIdentity;
-  try {
-    actualRestoreState = await streamHashPrivateFileWithIdentity(
-      join(root, APPLICATION_RESTORE_STATE),
-      MAX_MANIFEST_BYTES,
-      APPLICATION_RESTORE_STATE,
-    );
-  } catch {
-    throw new Error(`${labelPrefix}: ${APPLICATION_RESTORE_STATE}`);
-  }
-  if (
-    actualRestoreState.sizeBytes !== restoreStateExpected.sizeBytes ||
-    actualRestoreState.sha256 !== restoreStateExpected.sha256 ||
-    actualRestoreState.dev !== restoreStateExpected.dev ||
-    actualRestoreState.ino !== restoreStateExpected.ino
-  ) {
-    throw new Error(`${labelPrefix}: ${APPLICATION_RESTORE_STATE}`);
-  }
-
-  return expectedFiles.length + 1;
+  return nextTotalBytes;
 }
 
 export async function deltaRehashApplicationPayload(
-  root: string,
-  modifiedPaths: readonly string[],
-  addedPaths: readonly string[],
-  fileMap: Map<string, BackupPayloadFileEntry>,
-  identityMap: Map<string, RestoreFileIdentity>,
-  initialTotalBytes: number,
-  maxFiles: number,
-  maxBytes: number,
-  limitErrorMessage: string,
-  onFileHashed?: (event: { path: string; phase: 'delta-rehash' }) => void,
+  params: DeltaRehashPayloadParams,
 ): Promise<number> {
-  let totalBytes = initialTotalBytes;
-  const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
+  let totalBytes = params.initialTotalBytes;
+  const deltaPaths = [...new Set([...params.modifiedPaths, ...params.addedPaths])].sort();
   for (const relPath of deltaPaths) {
-    validateApplicationFilePath(relPath);
-    const previous = fileMap.get(relPath);
-    const remainingBytes = maxBytes - (totalBytes - (previous?.sizeBytes ?? 0));
-    if (!previous && fileMap.size + 1 > maxFiles) {
-      throw new Error(limitErrorMessage);
-    }
-    const updated = await streamHashPrivateFileWithIdentity(join(root, ...relPath.split('/')), remainingBytes, relPath);
-    onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
-    totalBytes = totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
-    fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
-    identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
-    if (totalBytes > maxBytes || fileMap.size > maxFiles) {
-      throw new Error(limitErrorMessage);
-    }
+    totalBytes = await rehashSingleDeltaPath(params, relPath, totalBytes);
   }
   return totalBytes;
 }
