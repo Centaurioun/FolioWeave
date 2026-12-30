@@ -335,13 +335,22 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
 
   for (const splitModulePath of [
     'src/components/DesignDnaAndQualityViews.tsx',
-    'src/components/DesignDnaView.tsx',
-    'src/components/DesignDnaReviewPanels.tsx',
-    'src/components/QualityControlView.tsx',
-    'src/components/ExportView.tsx',
-    'src/components/SettingsView.tsx',
+    'src/components/r25/DesignDnaWorkspaceView.tsx',
+    'src/components/r25/DesignOverrideAndRecommendationsPanel.tsx',
+    'src/components/r25/DesignReviewHeaderAndAlerts.tsx',
+    'src/components/r25/DesignReviewLists.tsx',
+    'src/components/r25/ExportDetailPanels.tsx',
+    'src/components/r25/ExportWorkspaceView.tsx',
+    'src/components/r25/QualityControlPanel.tsx',
+    'src/components/r25/SettingsDetailView.tsx',
+    'src/components/r25/qualityIndicators.ts',
     'src/hooks/useFolioWeaveWorkbench.ts',
-    'src/hooks/workbench-helpers.ts',
+    'src/hooks/r27/useDesignDnaLifecycle.ts',
+    'src/hooks/r27/useProjectLoader.ts',
+    'src/hooks/r27/useWorkbenchOperations.ts',
+    'src/hooks/r27/workbenchMetadata.ts',
+    'src/hooks/r27/workspaceSelection.ts',
+    'src/hooks/r27/workspaceSessionController.ts',
   ]) {
     const moduleLoc = countSourceLines(readFileSync(join(repoRoot, splitModulePath), 'utf8'));
     assert.ok(
@@ -365,14 +374,14 @@ test('entry routes, split views, and Vite vendor chunking stay decoupled', () =>
 
   const appSource = readFileSync(join(repoRoot, 'src/App.tsx'), 'utf8');
   assert.doesNotMatch(appSource, /DesignDnaAndQualityViews\.tsx/);
-  assert.match(appSource, /import\(['"]\.\/components\/DesignDnaView\.tsx['"]\)/);
-  assert.match(appSource, /import\(['"]\.\/components\/QualityControlView\.tsx['"]\)/);
-  assert.match(appSource, /import\(['"]\.\/components\/ExportView\.tsx['"]\)/);
-  assert.match(appSource, /import\(['"]\.\/components\/SettingsView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/r25\/DesignDnaWorkspaceView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/r25\/QualityControlPanel\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/r25\/ExportWorkspaceView\.tsx['"]\)/);
+  assert.match(appSource, /import\(['"]\.\/components\/r25\/SettingsDetailView\.tsx['"]\)/);
 
-  const designDnaSource = readFileSync(join(repoRoot, 'src/components/DesignDnaView.tsx'), 'utf8');
-  assert.match(designDnaSource, /from\s+['"]\.\.\/hooks\/workbench-helpers\.ts['"]/);
-  assert.doesNotMatch(designDnaSource, /from\s+['"]\.\.\/hooks\/useFolioWeaveWorkbench\.ts['"]/);
+  const designDnaSource = readFileSync(join(repoRoot, 'src/components/r25/DesignDnaWorkspaceView.tsx'), 'utf8');
+  assert.match(designDnaSource, /from\s+['"]\.\.\/\.\.\/hooks\/r27\/useDesignDnaLifecycle\.ts['"]/);
+  assert.doesNotMatch(designDnaSource, /from\s+['"]\.\.\/\.\.\/hooks\/useFolioWeaveWorkbench\.ts['"]/);
 
   const viteConfigSource = readFileSync(join(repoRoot, 'vite.config.ts'), 'utf8');
   assert.match(viteConfigSource, /rollupOptions/);
