@@ -29,6 +29,7 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
+import { reconcileEditorialContent } from './editorial-reconciliation.ts';
 import {
   OVERFLOW_SAFE_V1_PROFILE_REF,
   type OverflowSafeCompositionResult,
@@ -390,7 +391,11 @@ export async function composeOverflowSafeDnaV3(input: {
   sourceIdmlBytes: Buffer;
   articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>;
   compiledArticles?: ValidatedCompiledArticle[];
-}): Promise<OverflowSafeCompositionResult> {
+}): Promise<
+  Omit<OverflowSafeCompositionResult, 'editorialReconciliation'> & {
+    editorialReconciliation?: OverflowSafeCompositionResult['editorialReconciliation'];
+  }
+> {
   return withIdmlArchiveSessionScope(async () => {
     const { request, resolvedProfile, sourceIdmlBytes, articles, compiledArticles } = input;
     const reference = request.profileRef;
@@ -787,7 +792,25 @@ export async function composeOverflowSafeDnaV3(input: {
       characterCount,
     };
 
+    const canReconcileParagraphsOnly = storyPlans.every(
+      (entry) =>
+        !entry.compiled.coverage.requiresReview &&
+        entry.compiled.compilation.ir.blocks.every((block) => block.kind === 'paragraph') &&
+        entry.compiled.paragraphs.every((paragraph) => !paragraph.table && !paragraph.endnote),
+    );
+
     return {
+      ...(canReconcileParagraphsOnly
+        ? {
+            editorialReconciliation: reconcileEditorialContent(
+              storyPlans.map((entry) => entry.compiled),
+              outputSession,
+            ),
+          }
+        : {}),
+      overflowLayoutJson: JSON.stringify(
+        storyPlans.length === 1 ? storyPlans[0]!.layout : storyPlans.map((entry) => entry.layout),
+      ),
       buffer: composed.buffer,
       outputSha256: composed.outputSha256,
       sourceTextHash,

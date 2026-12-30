@@ -4,7 +4,7 @@ import type {
   LayoutFrameGeometry,
   TypographyLockSpec,
   WrappedLine,
-} from './overflow-layout.ts';
+} from './r11/contracts.ts';
 
 export function paragraphSpacingLines(typography: TypographyLockSpec): number {
   const totalSpacingPt = typography.paragraphSpaceBeforePt + typography.paragraphSpaceAfterPt;

@@ -13,6 +13,7 @@ import {
 } from './compiled-manuscript-composition.ts';
 import { IssueCompositionService } from './issue-composition-service.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
+import { reconcileEditorialContent } from './editorial-reconciliation.ts';
 import type { NativeJobStore } from './native-job-store.ts';
 import {
   composeOverflowSafeDnaV3,
@@ -121,7 +122,9 @@ export function createServerCompositionProfileRuntime(repository: ProjectReposit
         nativeLayoutVerified: false as const,
         classification: 'structurally-composed' as const,
         structuralValidationReport: result.structuralValidationReport,
+        editorialReconciliation: result.editorialReconciliation,
         producerBinding: result.producerBinding,
+        overflowLayoutJson: result.overflowLayoutJson,
       };
     }
     if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
@@ -138,7 +141,9 @@ export function createServerCompositionProfileRuntime(repository: ProjectReposit
       nativeLayoutVerified: false as const,
       classification: 'structurally-composed' as const,
       structuralValidationReport: result.structuralValidationReport,
+      editorialReconciliation: result.editorialReconciliation,
       producerBinding: result.producerBinding,
+      overflowLayoutJson: result.overflowLayoutJson,
     };
   };
 
@@ -261,6 +266,7 @@ export function createServerCompositionProfileRuntime(repository: ProjectReposit
           nativeLayoutVerified: result.nativeLayoutVerified,
           classification: qc.status === 'passed' ? 'structurally-composed' : 'composition-incomplete',
           structuralValidationReport: qc,
+          editorialReconciliation: reconcileEditorialContent(resolvedCompiled, outputSession),
         };
       },
       now: deps.now ? () => new Date(deps.now!()) : undefined,

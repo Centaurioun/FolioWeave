@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import JSZip from 'jszip';
 import { assertXmlSafeNoEntities } from '../xml-security-gate.ts';
 import { inspectIdmlArchiveSession } from '../index.ts';
@@ -9,25 +10,31 @@ import {
   rewriteStoryXml,
   type ComposeIdmlParagraph,
 } from './index.ts';
+import { assertSafeId } from './r09/frame-chain.ts';
+import { buildNativeFrameGeometry } from './r09/geometry.ts';
+import { validateOverflowLayoutBinding } from './r09/overflow-binding.ts';
+import type {
+  GeometricBoundsTuple,
+  MultiFrameSlotSpec,
+  NativeFrameGeometry,
+  OrderedXmlNode,
+} from './r09/types.ts';
 import {
-  assertSafeId,
-  buildNativeFrameGeometry,
   buildNewSpreadXml,
   buildPageNode,
   buildTextFrameNode,
-  deterministicZipDate,
   extractStoryParagraphsFromXml,
-  NEW_SPREAD_PATH_REGEX,
   normalizeParagraphs,
   registerSpreadsInDesignMap,
-  sha256,
   updateSpreadXml,
-  validateOverflowLayoutBinding,
-  type GeometricBoundsTuple,
-  type MultiFrameSlotSpec,
-  type NativeFrameGeometry,
-  type OrderedXmlNode,
-} from './multi-frame.ts';
+} from './r09/xml-emission.ts';
+
+const deterministicZipDate = new Date('2000-01-01T00:00:00.000Z');
+const NEW_SPREAD_PATH_REGEX = /^Spreads\/Spread_[A-Za-z0-9._-]+\.xml$/;
+
+function sha256(value: Buffer | string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
 
 export function extractTableRowsFromXmlNode(input: {
   contentNode: OrderedXmlNode;

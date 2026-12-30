@@ -1,3 +1,5 @@
+import { editorialCoverage } from '../../packages/docx-core/src/editorial-coverage.ts';
+import { reviewWordTransfer, type WordTransfer } from './word-template-transfer.ts';
 import crypto from 'node:crypto';
 import {
   canonicalizeIssueCompositionProposal,
@@ -48,6 +50,7 @@ export function computeDocxLossReportDigest(lossReport: DocxLossAccountingReport
 }
 
 export interface CompiledArticleArtifact {
+  coverage: Awaited<ReturnType<typeof editorialCoverage>>;
   compilation: DocxFidelityCompilationResult;
   contract: CompiledManuscriptCompositionContract;
   lossReport: DocxLossAccountingReport;
@@ -117,6 +120,13 @@ export async function compileArticleForComposition(input: {
   const lossReportDigest = computeDocxLossReportDigest(lossReport);
 
   const projectedIrBlocks = compilation.ir.blocks.filter(hasCompiledBlockContent);
+  if (!projectedIrBlocks.length) {
+    if (compilation.ir.fingerprints.sourceBytesSha256 !== article.sourceSha256) {
+      throw new CompositionRefusalError('SOURCE_BYTES_CHANGED');
+    }
+    const empty=compilation.ir.blocks.every(b=>b.kind==='paragraph' && b.text==='' && !b.runs.length);
+    throw new CompositionRefusalError(empty ? 'EMPTY_MANUSCRIPT' : 'WORD_EDITORIAL_REVIEW_REQUIRED');
+  }
   const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
     const segment = article.segments[index];
     const role = segment?.role ?? (block.kind === 'table' ? 'table' : block.kind === 'unsupported' ? 'unsupported' : 'body');
@@ -154,7 +164,243 @@ export async function compileArticleForComposition(input: {
     capabilities: resolvedCapabilities,
   });
 
-  return { compilation, contract, lossReport, lossReportDigest };
+  const coverage = await editorialCoverage(sourceDocxBytes, compilation.ir.blocks);
+  if (coverage.sourceSha256 !== article.sourceSha256 || coverage.sourceSha256 !== compilation.ir.fingerprints.sourceBytesSha256) {
+    throw new CompositionRefusalError('SOURCE_BYTES_CHANGED');
+  }
+  return { compilation, contract, lossReport, lossReportDigest, coverage };
+}
+
+type RoleStyleMappingEntry = IssueCompositionRequest['articles'][number]['roleStyleMappings'][number];
+type ParagraphDefaultEmphasisKey = 'boldItalic' | 'bold' | 'italic';
+
+function resolveParagraphDefaultEmphasisKey(
+  paragraphFormatting: StructuredArticle['segments'][number]['paragraphFormatting'],
+): ParagraphDefaultEmphasisKey | null {
+  const pBold = Boolean(paragraphFormatting?.hasParagraphDefaultBold);
+  const pItalic = Boolean(paragraphFormatting?.hasParagraphDefaultItalic);
+  if (pBold && pItalic) return 'boldItalic';
+  if (pBold) return 'bold';
+  if (pItalic) return 'italic';
+  return null;
+}
+
+function assertStagedCapabilitiesUnimplemented(
+  capabilities: CompositionCapabilityFlags,
+  allowStructured = false,
+): void {
+  // Staged capabilities for tables, notes, media, and hyperlinks remain fail-closed
+  // unless explicitly opted into by the verified overflow-safe-dna-v3 profile.
+  if (capabilities.tables && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
+  if (capabilities.notes && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
+  if (capabilities.media) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:media');
+  if (capabilities.hyperlinks) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:hyperlinks');
+}
+
+function assertAttachedContractParity(
+  attached: CompiledManuscriptCompositionContract,
+  requested: IssueCompositionRequest['articles'][number],
+  resolvedCapabilities: CompositionCapabilityFlags,
+  contract: CompiledManuscriptCompositionContract,
+  ir: DocxFidelityCompilationResult['ir'],
+  lossReportDigest: string,
+): void {
+  if (
+    attached.articleId !== requested.articleId ||
+    attached.docxFileId !== requested.docxFileId ||
+    attached.docxSha256.toLowerCase() !== requested.docxSha256.toLowerCase() ||
+    attached.irMetadata.lossReportDigest.toLowerCase() !== lossReportDigest ||
+    attached.irMetadata.representationSha256 !== ir.fingerprints.representationSha256 ||
+    attached.irMetadata.sourceBytesSha256 !== ir.fingerprints.sourceBytesSha256 ||
+    attached.irMetadata.sourceTextSha256 !== ir.fingerprints.sourceTextSha256 ||
+    JSON.stringify(attached.capabilities) !== JSON.stringify(resolvedCapabilities) ||
+    JSON.stringify(attached.blocks) !== JSON.stringify(contract.blocks)
+  ) {
+    throw new CompositionRefusalError(`COMPOSITION_COMPILED_CONTRACT_MISMATCH:${requested.articleId}`);
+  }
+}
+
+function assertIrCapabilitiesAndFidelity(
+  ir: DocxFidelityCompilationResult['ir'],
+  lossReport: DocxLossAccountingReport,
+  articleId: string,
+  allowStructured = false,
+): void {
+  const hasTables = ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table');
+  if (hasTables && !allowStructured) {
+    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:tables:${articleId}`);
+  }
+  const hasFootnotes =
+    ir.accounting.footnoteCount > 0 ||
+    ir.notes.references.some((r) => r.kind === 'footnote') ||
+    ir.notes.definitions.some((d) => d.kind === 'footnote') ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'footnote'));
+  const hasEndnotes =
+    ir.accounting.endnoteCount > 0 ||
+    ir.notes.references.some((r) => r.kind === 'endnote') ||
+    ir.notes.definitions.some((d) => d.kind === 'endnote') ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'endnote'));
+  if (hasFootnotes || (hasEndnotes && !allowStructured)) {
+    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:notes:${articleId}`);
+  }
+  if (
+    ir.accounting.mediaAssetCount > 0 ||
+    ir.mediaLibrary.assets.length > 0 ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.media.length > 0)
+  ) {
+    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:media:${articleId}`);
+  }
+  if (
+    ir.blocks.some(
+      (b) =>
+        b.kind === 'paragraph' &&
+        (b.hyperlinks.length > 0 || b.fieldReferences.some((f) => f.kind === 'hyperlink')),
+    )
+  ) {
+    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:hyperlinks:${articleId}`);
+  }
+  if (
+    ir.blocks.some(
+      (b) =>
+        b.kind === 'paragraph' &&
+        (b.revisions.length > 0 || b.runs.some((r) => r.revision !== null && r.revision !== undefined)),
+    )
+  ) {
+    throw new CompositionRefusalError(`COMPOSITION_TRACKED_REVISIONS_UNSUPPORTED:${articleId}`);
+  }
+  if (
+    ir.accounting.unsupportedBlocks > 0 ||
+    lossReport.overallDisposition === 'unsupported' ||
+    ir.blocks.some(
+      (b) =>
+        b.classification === 'unsupported' ||
+        (b.kind === 'paragraph' && b.fieldReferences.length > 0) ||
+        (b.kind !== 'paragraph' && !(allowStructured && b.kind === 'table')),
+    )
+  ) {
+    throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`);
+  }
+}
+
+function assertLossFindingsAllowed(
+  lossReport: DocxLossAccountingReport,
+  articleId: string,
+  hasReviewedTransfer: boolean,
+  allowStructured = false,
+): void {
+  for (const finding of lossReport.findings) {
+    if (finding.disposition === 'unsupported') {
+      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`);
+    }
+    if (finding.disposition === 'review-required') {
+      // The independent Word grammar above checked every finding and the full source text.
+      if (hasReviewedTransfer) continue;
+      if (
+        finding.construct.startsWith('character-style:') ||
+        finding.construct.startsWith('character-style-not-representable-in-native-placement:')
+      ) {
+        continue;
+      }
+      if (
+        allowStructured &&
+        (finding.construct.includes('table') || finding.construct.includes('endnote'))
+      ) {
+        continue;
+      }
+      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`);
+    }
+  }
+}
+
+function resolveCompiledRun(
+  run: DocxFidelityRun,
+  ctx: {
+    articleId: string;
+    segment: StructuredArticle['segments'][number];
+    roleMapping: RoleStyleMappingEntry;
+    emphasisStyleMappings?: CompositionEmphasisStyleMappings;
+    hasPartialInlineFormatting: boolean;
+    resolveRoleFallback: (roleMapping: RoleStyleMappingEntry, emphasisKey: string, role: string) => string | undefined;
+  },
+): ComposeIdmlCharacterRun {
+  const { articleId, segment, roleMapping, emphasisStyleMappings, hasPartialInlineFormatting, resolveRoleFallback } = ctx;
+  if (run.formatting.characterStyle !== null) {
+    const mapped = emphasisStyleMappings?.characterStyles?.[run.formatting.characterStyle];
+    if (!mapped) {
+      throw new CompositionRefusalError(
+        `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${articleId}:${segment.role}`,
+      );
+    }
+    const emphasisKey = resolveEmphasisKey(run.formatting);
+    if (emphasisKey !== null) {
+      const emphasisMapped = emphasisStyleMappings?.[emphasisKey];
+      if (!emphasisMapped || emphasisMapped !== mapped) {
+        throw new CompositionRefusalError(
+          `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${articleId}:${segment.role}`,
+        );
+      }
+    }
+    return { text: run.text, characterStyleId: mapped };
+  }
+
+  const emphasisKey = resolveEmphasisKey(run.formatting);
+  if (emphasisKey !== null) {
+    const mapped = emphasisStyleMappings?.[emphasisKey];
+    if (mapped) {
+      return { text: run.text, characterStyleId: mapped };
+    }
+    if (!hasPartialInlineFormatting) {
+      const fallback = resolveRoleFallback(roleMapping, emphasisKey, segment.role);
+      if (fallback) {
+        return { text: run.text, characterStyleId: fallback };
+      }
+    }
+    throw new CompositionRefusalError(
+      `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${articleId}:${segment.role}`,
+    );
+  }
+
+  // Plain run: check paragraph-level default bold/italic if uniform
+  const paragraphDefaultKey = !hasPartialInlineFormatting
+    ? resolveParagraphDefaultEmphasisKey(segment.paragraphFormatting)
+    : null;
+  if (paragraphDefaultKey !== null) {
+    const mapped =
+      emphasisStyleMappings?.[paragraphDefaultKey] ??
+      resolveRoleFallback(roleMapping, paragraphDefaultKey, segment.role);
+    if (!mapped) {
+      throw new CompositionRefusalError(
+        `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${articleId}:${segment.role}`,
+      );
+    }
+    return { text: run.text, characterStyleId: mapped };
+  }
+
+  // Plain runs inherit the paragraph style cleanly; never apply roleMapping.characterStyleId
+  // to an unemphasized block just because a sibling block in the same (role, sourceStyleName)
+  // group carries direct whole-paragraph emphasis.
+  return { text: run.text };
+}
+
+function restoreBlankSpacerParagraphs(
+  irBlocks: readonly DocxFidelityBlock[],
+  paragraphs: readonly ComposeIdmlParagraph[],
+  transfer: WordTransfer,
+): ComposeIdmlParagraph[] {
+  const restored: ComposeIdmlParagraph[] = [];
+  let next = 0;
+  for (const block of irBlocks) {
+    if (block.text.length) {
+      const output = paragraphs[next++];
+      if (!output || output.text !== block.text) throw new CompositionRefusalError('WORD_TRANSFER_TEXT_CHANGED');
+      restored.push(output);
+    } else {
+      if (!transfer.spacerStyleId) throw new CompositionRefusalError('WORD_SPACER_STYLE_REQUIRED');
+      restored.push({ text: '', paragraphStyleId: transfer.spacerStyleId });
+    }
+  }
+  if (next !== paragraphs.length) throw new CompositionRefusalError('WORD_TRANSFER_COUNT_CHANGED');
+  return restored;
 }
 
 /**
@@ -162,6 +408,7 @@ export async function compileArticleForComposition(input: {
  * and resolve ordered per-run IDML paragraphs for a requested composition article.
  */
 export async function validateAndResolveCompiledArticle(input: {
+  reviewedTransfer?: WordTransfer;
   article: StructuredArticle;
   sourceDocxBytes: Buffer;
   requested: IssueCompositionRequest['articles'][number];
@@ -175,12 +422,7 @@ export async function validateAndResolveCompiledArticle(input: {
     input.capabilities ?? DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
   );
 
-  // Staged capabilities for tables, notes, media, and hyperlinks remain fail-closed
-  // unless explicitly opted into by the verified overflow-safe-dna-v3 profile.
-  if (resolvedCapabilities.tables && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
-  if (resolvedCapabilities.notes && !allowStructured) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
-  if (resolvedCapabilities.media) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:media');
-  if (resolvedCapabilities.hyperlinks) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:hyperlinks');
+  assertStagedCapabilitiesUnimplemented(resolvedCapabilities, allowStructured);
 
   const emphasisStyleMappings = requested.emphasisStyleMappings ?? requested.compiledManuscript?.emphasisStyleMappings;
   const compiled = await compileArticleForComposition({
@@ -202,100 +444,33 @@ export async function validateAndResolveCompiledArticle(input: {
 
   // 2. If caller attached a CompiledManuscriptCompositionContract, verify exact parity
   if (requested.compiledManuscript) {
-    const attached = requested.compiledManuscript;
-    if (
-      attached.articleId !== requested.articleId ||
-      attached.docxFileId !== requested.docxFileId ||
-      attached.docxSha256.toLowerCase() !== requested.docxSha256.toLowerCase() ||
-      attached.irMetadata.lossReportDigest.toLowerCase() !== lossReportDigest ||
-      attached.irMetadata.representationSha256 !== ir.fingerprints.representationSha256 ||
-      attached.irMetadata.sourceBytesSha256 !== ir.fingerprints.sourceBytesSha256 ||
-      attached.irMetadata.sourceTextSha256 !== ir.fingerprints.sourceTextSha256 ||
-      JSON.stringify(attached.capabilities) !== JSON.stringify(resolvedCapabilities) ||
-      JSON.stringify(attached.blocks) !== JSON.stringify(contract.blocks)
-    ) {
-      throw new CompositionRefusalError(`COMPOSITION_COMPILED_CONTRACT_MISMATCH:${requested.articleId}`);
-    }
+    assertAttachedContractParity(
+      requested.compiledManuscript,
+      requested,
+      resolvedCapabilities,
+      contract,
+      ir,
+      lossReportDigest,
+    );
   }
 
   // 3. Enforce fail-closed disabled capabilities and unsupported constructs
-  const hasTables = ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table');
-  if (hasTables && !allowStructured) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:tables:${requested.articleId}`);
+  assertIrCapabilitiesAndFidelity(ir, lossReport, requested.articleId, allowStructured);
+  if (compiled.coverage.requiresReview && !allowStructured) {
+    throw new CompositionRefusalError('WORD_EDITORIAL_REVIEW_REQUIRED:' + requested.articleId);
   }
-  const hasFootnotes =
-    ir.accounting.footnoteCount > 0 ||
-    ir.notes.references.some((r) => r.kind === 'footnote') ||
-    ir.notes.definitions.some((d) => d.kind === 'footnote') ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'footnote'));
-  const hasEndnotes =
-    ir.accounting.endnoteCount > 0 ||
-    ir.notes.references.some((r) => r.kind === 'endnote') ||
-    ir.notes.definitions.some((d) => d.kind === 'endnote') ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.some((r) => r.kind === 'endnote'));
-  if (hasFootnotes || (hasEndnotes && !allowStructured)) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:notes:${requested.articleId}`);
+  const transfer = input.reviewedTransfer
+    ? await reviewWordTransfer(article, sourceDocxBytes, compilation, lossReportDigest, input.reviewedTransfer.spacerStyleId)
+    : undefined;
+  if (transfer && transfer.reviewDigest !== input.reviewedTransfer?.reviewDigest) {
+    throw new CompositionRefusalError('WORD_TEMPLATE_DECISION_CHANGED');
   }
-  if (
-    ir.accounting.mediaAssetCount > 0 ||
-    ir.mediaLibrary.assets.length > 0 ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.media.length > 0)
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:media:${requested.articleId}`);
-  }
-  if (
-    ir.blocks.some(
-      (b) =>
-        b.kind === 'paragraph' &&
-        (b.hyperlinks.length > 0 || b.fieldReferences.some((f) => f.kind === 'hyperlink')),
-    )
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:hyperlinks:${requested.articleId}`);
-  }
-  if (
-    ir.blocks.some(
-      (b) =>
-        b.kind === 'paragraph' &&
-        (b.revisions.length > 0 || b.runs.some((r) => r.revision !== null && r.revision !== undefined)),
-    )
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_TRACKED_REVISIONS_UNSUPPORTED:${requested.articleId}`);
-  }
-  if (
-    ir.accounting.unsupportedBlocks > 0 ||
-    lossReport.overallDisposition === 'unsupported' ||
-    ir.blocks.some(
-      (b) =>
-        b.classification === 'unsupported' ||
-        (b.kind === 'paragraph' && b.fieldReferences.length > 0) ||
-        (b.kind !== 'paragraph' && !(allowStructured && b.kind === 'table')),
-    )
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-  }
-  for (const finding of lossReport.findings) {
-    if (finding.disposition === 'unsupported') {
-      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-    }
-    if (finding.disposition === 'review-required') {
-      if (
-        finding.construct.startsWith('character-style:') ||
-        finding.construct.startsWith('character-style-not-representable-in-native-placement:')
-      ) {
-        continue;
-      }
-      if (
-        allowStructured &&
-        (finding.construct.includes('table') || finding.construct.includes('endnote'))
-      ) {
-        continue;
-      }
-      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-    }
-  }
+  assertLossFindingsAllowed(lossReport, requested.articleId, Boolean(transfer), allowStructured);
 
   // 4. Verify exact block alignment and zero silent prose rewrites
-  const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
+  const projectedIrBlocks = transfer
+    ? ir.blocks.filter(block => block.text.length > 0)
+    : ir.blocks.filter(hasCompiledBlockContent);
   const endnoteDefsById = new Map(
     ir.notes.definitions
       .filter((def) => def.kind === 'endnote')
@@ -315,7 +490,7 @@ export async function validateAndResolveCompiledArticle(input: {
   const fallbackEmphasisByRoleMapping = new Map<object, string>();
 
   const resolveRoleFallbackCharacterStyle = (
-    roleMapping: NonNullable<ReturnType<typeof resolveIssueCompositionStyleMapping<IssueCompositionRequest['articles'][number]['roleStyleMappings'][number]>>>,
+    roleMapping: RoleStyleMappingEntry,
     emphasisKey: string,
     role: string,
   ): string | undefined => {
@@ -430,68 +605,16 @@ export async function validateAndResolveCompiledArticle(input: {
       throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:inlineRuns:${requested.articleId}`);
     }
 
-    const resolvedRuns: ComposeIdmlCharacterRun[] = irBlock.runs.map((run) => {
-      if (run.formatting.characterStyle !== null) {
-        const mapped = emphasisStyleMappings?.characterStyles?.[run.formatting.characterStyle];
-        if (!mapped) {
-          throw new CompositionRefusalError(
-            `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-          );
-        }
-        const emphasisKey = resolveEmphasisKey(run.formatting);
-        if (emphasisKey !== null) {
-          const emphasisMapped = emphasisStyleMappings?.[emphasisKey];
-          if (!emphasisMapped || emphasisMapped !== mapped) {
-            throw new CompositionRefusalError(
-              `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-            );
-          }
-        }
-        return { text: run.text, characterStyleId: mapped };
-      }
-
-      const emphasisKey = resolveEmphasisKey(run.formatting);
-      if (emphasisKey !== null) {
-        const mapped = emphasisStyleMappings?.[emphasisKey];
-        if (mapped) {
-          return { text: run.text, characterStyleId: mapped };
-        }
-        if (!hasPartialInlineFormatting) {
-          const fallback = resolveRoleFallbackCharacterStyle(roleMapping, emphasisKey, segment.role);
-          if (fallback) {
-            return { text: run.text, characterStyleId: fallback };
-          }
-        }
-        throw new CompositionRefusalError(
-          `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-        );
-      }
-
-      // Plain run: check paragraph-level default bold/italic if uniform
-      if (
-        !hasPartialInlineFormatting &&
-        (segment.paragraphFormatting?.hasParagraphDefaultBold ||
-          segment.paragraphFormatting?.hasParagraphDefaultItalic)
-      ) {
-        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
-        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
-        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        const mapped =
-          emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
-        if (!mapped) {
-          throw new CompositionRefusalError(
-            `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-          );
-        }
-        return { text: run.text, characterStyleId: mapped };
-      }
-
-      // Plain runs inherit the paragraph style cleanly; never apply roleMapping.characterStyleId
-      // to an unemphasized block just because a sibling block in the same (role, sourceStyleName)
-      // group carries direct whole-paragraph emphasis.
-      return { text: run.text };
-    });
+    const resolvedRuns = irBlock.runs.map((run) =>
+      resolveCompiledRun(run, {
+        articleId: requested.articleId,
+        segment,
+        roleMapping,
+        emphasisStyleMappings,
+        hasPartialInlineFormatting,
+        resolveRoleFallback: resolveRoleFallbackCharacterStyle,
+      }),
+    );
 
     if (resolvedRuns.length > 0) {
       const uniqueRunStyles = new Set(resolvedRuns.map((run) => run.characterStyleId ?? ''));
@@ -504,24 +627,28 @@ export async function validateAndResolveCompiledArticle(input: {
       });
     } else {
       // Empty paragraph with no runs: only attach characterStyleId if paragraph defaults carry emphasis
-      let emptyParagraphCharStyle: string | undefined;
-      if (
-        segment.paragraphFormatting?.hasParagraphDefaultBold ||
-        segment.paragraphFormatting?.hasParagraphDefaultItalic
-      ) {
-        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
-        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
-        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        emptyParagraphCharStyle =
-          emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
-      }
+      const paragraphDefaultKey = resolveParagraphDefaultEmphasisKey(segment.paragraphFormatting);
+      const emptyParagraphCharStyle =
+        paragraphDefaultKey !== null
+          ? (emphasisStyleMappings?.[paragraphDefaultKey] ??
+            resolveRoleFallbackCharacterStyle(roleMapping, paragraphDefaultKey, segment.role))
+          : undefined;
       paragraphs.push({
         text: irBlock.text,
         paragraphStyleId: roleMapping.paragraphStyleId,
         ...(emptyParagraphCharStyle ? { characterStyleId: emptyParagraphCharStyle } : {}),
       });
     }
+  }
+
+  if (transfer?.blankPositions.length) {
+    return {
+      ...compiled,
+      articleId: requested.articleId,
+      targetStoryId: requested.targetStoryId,
+      capabilities: resolvedCapabilities,
+      paragraphs: restoreBlankSpacerParagraphs(ir.blocks, paragraphs, transfer),
+    };
   }
 
   return {
