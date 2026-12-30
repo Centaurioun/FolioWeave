@@ -785,3 +785,226 @@ Candidate head `201ada4d40504921944caa889af2ed329fb74c30` has successful CI `520
 
 - #178 merge `cb9b9224a97a5407bcd1fc644858665cb8359e18`; expected tree `1ee8a776d17e58ad8f16ef19a580e628fc8e77cc`; post-merge run `52026781547` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
 - #253 merge/current main `7e5190008acaefb29a4b3620403b7aabf29c6023`; parents `[cb9b9224a97a5407bcd1fc644858665cb8359e18, 9096a7dff45810bc6d131f52ecccfefe2581b3ae]`; tree `e9f957fbb7837033ca5e9812deccb2b93181770c`; post-merge run `52027938056` SUCCESS on exact merge head. `INTEGRATED_VERIFIED`.
+
+## FW-STITCH-R97 qualification amendments — 2026-12-27T10:08Z
+
+### #280 — FW-WRITER-SERVER-INJECTION-BOUNDARY-CORRECTION-01
+
+- **Target and immutable candidate:** exact main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`; PR #335 head `17426a1be950ff588beb9d86409253b7d2aef983`; tree `a8abdaac5d0e440552ca49e37f26b2fdab24e441`; full diff SHA-256 `e83c303dc591996b1dec524533cc3ef2b2394a573ef02782dabd51ccda48fd80`. Signed commit verified at `SHA256:krasL3b0r/WLfZR85fBc7b8d3yMEs9qScDYfS5wN0+A`.
+- **Local evidence:** full suite 1623/1623; lint and production build passed. Independent exact-preview final review: no blocking code issue; reviewer did not run tests.
+- **Hosted evidence:** exact-head workflow run `52091738336` succeeded on candidate `17426a1be950ff588beb9d86409253b7d2aef983`.
+- **Residual assessment:** `FW-WRITER-RESIDUAL-ARTIFACT-001`. Orphan cannot be retrieved via manifest-backed store/API; download returns 404; audit only identifies it. New retry uses fresh random ID and no-replace publication. Repeated post-publication failures can accumulate unbounded physical blobs; no quota or supported cleanup/adoption is present. Baseline main already had post-publication unmanifested-object retention/audit, so no material new exhaustion path is demonstrated. Incidence/capacity unmeasured. No cleanup under invalid authority.
+- **Disposition:** `ARCHITECTURE_ACCEPTED — TECHNICAL_QUALIFICATION_COMPLETE — FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING`. Do not merge before an explicit final ruling.
+
+### #297 — retrospective qualification closeout
+
+R97 accepts the paired synthetic 2,400-, 8,000-, and duplicate-heavy 4,000-paragraph measurements; ranges, identical output counts, independent semantic review, exact candidate CI `52083345649`, and exact post-merge main CI `52084655703` are recorded in the portfolio ledger. `INTEGRATED_VERIFIED`. Close finding 011 as `RESOLVED_BY_RETROSPECTIVE_QUALIFICATION — HISTORICAL_SEQUENCE_DEVIATION_PRESERVED`; close observation 012. Limits remain synthetic matcher-only evidence, no production peak-memory guarantee, no PDF/InDesign qualification, and no all-workload equivalence claim from output counts alone.
+
+### #332/#315 — current-main diagnostic successor
+
+- **Identity:** PR #336 head `6f9adee143c237351c307f410ac25df5ca24b5be`, tree `fcab6c2f83fc004db08bcc6d7dd880ef18bb84da`, parent/base main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`. Signed commit verified at the configured fingerprint.
+- **Scope:** unknown null/missing/blank health and storage labels; preserve confirmed server values; do not call unknown modes local. Preserve #315 long-text wrapping and 110-character no-space regression.
+- **Local evidence:** focused 7/7; full 1618/1618; lint/build passed. Independent final review found no blocking correctness or contract regression.
+- **Hosted:** run `52092339442` was in progress at 10:08Z. R97 permits routine integration after exact-head CI and target revalidation. No merge is claimed by this checkpoint.
+- **Residual limits:** source and automated checks do not establish rendered responsive wrapping or actual screen-reader usability. #315 stays open until integrated successor contribution reconciliation.
+
+### #333 — schema and classification
+
+- **Identity:** exact candidate `91b7dc176428f7defeeee745d5f2b8ed5b442f8b`, based on main `6c1f56a6b3d1dafd863b7d80cdb5fd1c040a41fc`; candidate tree/merge preview and four boundary assertions are recorded in Exchange 0177.
+- **Semantic result:** aggregate spread capacity matches declared spread-level behavior; 1,500 threshold is not empirically calibrated. Independent screen found the aggregate dossier predicate separable but no demonstrated requirement for it; preserve per-thread threshold absent such a requirement.
+- **Compatibility finding:** `FW-GEOMETRY-FINDING-SCHEMA-002 — UNVERSIONED_NULLABLE_BASELINE_MARGIN_EXPANSION`. Schema remains version 1.0.0 while `baselineGeometry.defaultMarginsMm` now permits `null`; older strict readers may reject this representation. Preserve v1 completeness; no migration or fabricated defaults.
+- **Disposition:** `NOT_ACCEPTED — VERSIONED_SCHEMA_COMPATIBILITY_HOLD`; separately qualify any evidenced contribution that can preserve the v1 contract. Whole-PR disposition remains open pending reconciliation of its other claimed changes.
+
+#### #280 cumulative six-cycle refinement record
+
+1. **Reject proxy-only fencing.** Independent review showed a caller retaining the raw injected store reference could bypass a proxy wrapper. Move enforcement onto the actual mutable store instance.
+2. **Exercise all applicable stores.** Expand beyond the first NativeJobStore alias case to four injected store types and confirm each uses the same instance-binding boundary.
+3. **Qualify lease identity and stale references.** Add/retain same-active-lease compatibility, foreign-active-token rejection, lease invalidation/replacement rejection, raw-reference denial after release, and standalone native construction checks.
+4. **Address failed construction.** Split non-mutating token preflight from binding; prove a later mismatch leaves earlier stores unbound and allows a later valid alternative authority to bind safely. Keep store roots empty before auxiliary initialization.
+5. **Reconcile persistence families and artifact boundary.** Confirm the fifth ExecutionAuthorityStore family is fenced at route-supplied token and SQLite transaction boundaries rather than injected. Preserve old manifest and auditable orphan after post-publication authority loss; assess supported retrieval, retry identity, accumulation, and baseline behavior.
+6. **Requalify exact current main.** Apply the cumulative delta to main `6c1f56a...`, run the exact full suite/lint/build, receive an independent exact-preview review, publish a signed immutable commit, then verify exact-head hosted CI. This cycle records technical qualification; final controller integration acceptance remains a separate gate.
+
+## FW-STITCH-R98 qualification amendments — 2026-12-27T10:28Z
+
+### #280 — exact-current-target requalification and residual closeout
+
+- **Target/candidate:** main `ca474b748df3cacef42bf436f6f297cf4a46675f`; signed PR #335 head `4ae08d47d7d0db44eaa623c75686c398aa21f251`; parents `[17426a1be950ff588beb9d86409253b7d2aef983, ca474b748df3cacef42bf436f6f297cf4a46675f]`; tree `29ef77877015c00c4724e431ee38069a144bf75f`.
+- **Scope/target check:** clean merge-tree and worktree merge; writer delta remains 12 files. #336's UI/health changes do not alter artifact-store or artifact API paths. Expected tree exactly matches the tested overlay.
+- **Local:** `TMPDIR=/private/tmp npm test` — 1630/1630 PASS; `npm run lint` PASS; `npm run build` PASS; `git diff --check` PASS.
+- **Independent:** R98 static final review found no #336 interaction or new blocker. Reviewer did not rerun tests or perform native/production operations.
+- **Hosted:** exact-head CI `52094083347` SUCCESS on `4ae08d47...`.
+- **Residual:** inaccessible, audit-detectable orphan may accumulate on repeated post-publication/pre-manifest failures. Retry cannot adopt/overwrite; no supported cleanup or quota. Same underlying orphan retention existed on the prior main. No material worsening demonstrated; real incidence/capacity unmeasured.
+- **Disposition:** `TECHNICALLY_QUALIFIED — FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING`. No merge authorization or merge is claimed.
+
+### #332/#315 diagnostic contribution reconciliation
+
+- #336 head `6f9adee143c237351c307f410ac25df5ca24b5be` merged as main `ca474b748df3cacef42bf436f6f297cf4a46675f`; post-merge CI `52092930105` SUCCESS.
+- #332 current head `071fa193716e4e2e82c6390ab3edc219cd2b155c` had zero changed files against current base and CI `52093143390` SUCCESS; closed as superseded by #336.
+- #315 current head `1850cd412111dcd951597474abc8ff6dee466d71`, current base `ca474b7`, CI `52093710929` SUCCESS. Independent review identified duplicate sidebar warning/CTA and duplicate security notice; the no-space fixture already existed at the PR base. Do not merge wholesale.
+- Selective successor #337 head `f4fd2bcbd8edd3917cc4d0bdb7b9a90f6c8a1931`, parent `ca474b7`, tree `883e9cc9dda2318e3bf6ab0c1c4de97e8124a6e4`. Limited to Settings card wrapping/flex containment and focused markup coverage for model/mode/provider notice/storage/deployment values of 100/120 characters.
+- Local: focused UI 8/8; full suite 1619/1619; lint/build PASS; E2E 34/34; diff check PASS. Independent static source review: no blocker. Rendered wrap geometry and screen-reader behavior unverified. Hosted exact-head CI `52094981966` was in progress at observation. #315 remains open until integration and final contribution reconciliation.
+
+### Portfolio observation and pending reviews
+
+Complete all-state inventory after #337 creation: 336 total PRs, 154 open, 157 merged, 25 closed-unmerged, 30 open drafts, 118 open `stitch/` heads and 36 other open. Independent read-only review pending for current #132/#147 and #124/#139 backup/artifact families. No user-data restore, native InDesign, or production operation was performed.
+
+### R98 backup/artifact family screen — independent read-only review
+
+Current main is `ca474b748df3cacef42bf436f6f297cf4a46675f`. No candidate from the four reviewed PRs is integration-ready.
+
+- **#132** `d6828683d6a5d432218a9af12513a5eb56d94f18`: compare base `f110da671574afebe95f0eea980e269b33e69f40`; ahead 6/behind 20. High-risk authority and restore-boundary changes. Defect: target publication precedes restored-authority rebinding; later failure leaves a published target while reporting restore failure. Requires bounded design correction and current-target qualification.
+- **#147** `24314e536b48008e7078f8a6f7034a9dd1fd9f9c`: same base; ahead 6/behind 20. Defect: v1 manifest schema is unchanged while exact expanded store/root requirements reject historical v1 backup shapes. Requires explicit versioning/migration or compatible diagnostic path before acceptance.
+- **#124** `a1a67d3045f1155eaa2a61b99d413a0fcba164fb`: base `ad5edc885264dfded062243a2e244f452a82e898`; ahead 6/behind 96. Best narrow successor basis: offline CLI audit/dry-run and identity-checked quarantine. Its delete path checks captured device/inode before unlink; still requires exact current target and synthetic adversarial qualification. No user data was touched.
+- **#139** `cef5fcbb84db9e29d058127d55d50fcdeea5343e`: base `f110da671574afebe95f0eea980e269b33e69f40`; ahead 10/behind 20. Overlaps #336 UI; weaker quarantine unlinks without rechecking captured source identity, and default quarantine may remain under data root. Defer as-is; consider read-only UI only after preserving #336 behavior.
+
+Evidence type: independent static source review; no tests, restore, cleanup, native or production execution. This screen does not claim backup/restore qualification. Prior integrated #281/#282/#283/#298/#310/#294/#275 receipts remain distinct; no historical full-suite rerun was performed.
+
+### R98 post-merge qualification and governance state — 2026-12-27T10:39Z
+
+- **#337:** candidate `f4fd2bcbd8edd3917cc4d0bdb7b9a90f6c8a1931` was integrated at main `d9f52cc382454f60f508c3de7d2cb39af0116aeb`; expected tree `883e9cc9dda2318e3bf6ab0c1c4de97e8124a6e4` matches. Candidate CI `52094981966` and post-merge main CI `52095511328` both succeeded. The latter completed typecheck, deterministic unit/security/contract tests, production build and editorial browser regression. Mark this bounded Settings wrapping contribution `INTEGRATED_VERIFIED`; viewport geometry and screen-reader behavior remain unqualified.
+- **#315:** closed after #337 integration and contribution reconciliation. Duplicate alert/security-notice changes were not carried forward. Existing base fixture is not credited as a new #315 contribution.
+- **#335 / #280:** exact candidate `4ae08d47d7d0db44eaa623c75686c398aa21f251` remains technically qualified against current main `ca474b748df3cacef42bf436f6f297cf4a46675f`, with target tree `29ef77877015c00c4724e431ee38069a144bf75f`, local suite 1630/1630, lint/build/diff checks passing, independent final review without blocker and hosted CI `52094083347` successful. Main then advanced by #337 to `d9f52cc382454f60f508c3de7d2cb39af0116aeb`; perform impact-based target revalidation before integration. Keep `FINAL_CONTROLLER_INTEGRATION_ACCEPTANCE_PENDING` until an explicit ruling.
+- **Portfolio:** latest complete all-state query: 336 total, 152 open, 158 merged, 26 closed-unmerged, 29 open drafts, 117 open `stitch/` and 35 other open.
+- **Backup/artifact:** no integration acceptance. #124 is a candidate basis only; exact current-target work and independent adversarial qualification remain prerequisites. #132 restore publication ordering and #147 v1 schema compatibility are blockers. #139 is deferred as-is. No real user data was restored, quarantined or deleted.
+
+
+## FW-STITCH-R100 qualification amendment — 2026-12-27T11:10Z
+
+### #335 — writer authority integration receipt
+
+Exact candidate `80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb` was qualified on predecessor main `d9f52cc382454f60f508c3de7d2cb39af0116aeb`, expected tree `d2894f999ac159c505ee673052dda6993fb1ed21`. Local full suite 1631/1631, lint, build and diff check passed. Exact-head CI `52097492451` passed. Independent exact-tree source review found no material blocker; it did not rerun tests. Guarded standard merge `7f247958cf7be62c13d5d9c4a8a7badcc3c582df` has exact parents `[d9f52cc382454f60f508c3de7d2cb39af0116aeb, 80f1a7a186b460cce94c68a5fb83ae1ff60f4dbb]` and expected tree `d2894f999ac159c505ee673052dda6993fb1ed21`. Canonical ancestry was confirmed, and post-merge CI `52098330883` passed. Disposition: `INTEGRATED_VERIFIED`.
+
+GitHub PR metadata temporarily reported prior base `ca474b748...` and 14 files, including two #337 UI files. Exact candidate comparison against current main, local signed merge tree, and `refs/pull/335/merge` agreed on 12 files and tree `d2894f9...`; the actual merge commit contains no #337 UI files. Record only as stale connector metadata. Retain `FW-WRITER-RESIDUAL-ARTIFACT-001` as open debt; no cleanup or native/production operation was performed.
+
+### #124 — lease-free artifact observation
+
+R100 authorizes Layer 1 read-only observation with no lease, application-initiated filesystem writes, store initialization/repair, quarantine, deletion, or permission changes. Layer 2 consistent offline planning requires separate exclusion or consistency evidence; any plan remains provisional and non-executable. Layer 3 remediation is outside this successor’s authority.
+
+A separate current-main worktree at `7f247958cf7be62c13d5d9c4a8a7badcc3c582df` contains an uncommitted read-only observer, CLI, docs, and focused tests. Initial independent review found and led to correction of two issues: early entry/byte budgets now include orphan objects, and the top-level `objects/` inventory is checked. Current focused evidence is 9/9 passing. Full suite, lint, build, exact-head publication, independent final review after those corrections, and hosted gates remain outstanding at this observation. No implementation is committed or published yet.
+
+Accepted limitation: device/inode and repeated-directory checks can detect supported replacement and interval changes, but `stable` is not linearizable snapshot isolation. Unexpected root/object entries, symlinks, hardlinks, invalid manifests, missing roots, read errors, and exceeded observation budgets fail closed or mark the observation inconsistent. No real user data was inspected.
+
+Register `FW-ARTIFACT-FINDING-RECOVERY-003 — PARTIAL_QUARANTINE_OUTCOME_NOT_REPORTED` as valid and deferred. The original sequential quarantine may move earlier files and then fail without complete returned IDs. Any future remediation must report completed, refused, failed, and uncertain outcomes and may not assume automatic rollback.
+
+### #324 — Composer foundation
+
+Current-main staged tree `587872fbc5b477d471bcc0b95f7564d2b8993bcb` on predecessor `d9f52cc...`: focused test 15/15, full suite 1624/1624, lint/build/diff-check passed; independent exact-tree review found no blocking source issue and did not rerun tests. Client confirmation binds source hashes, plan/version and style mappings; server reparses bound DOCX bytes, verifies ordered block identity and exact text, and resolves character styles. This is local technical acceptance only. R100 selects #324 as foundation and requires exact-target requalification on main containing #335, unique contribution reconciliation with #317/#322, and no silent collapse of ambiguous styles before publication or integration.
+
+
+## FW-STITCH-R100 execution follow-up — Exchange 0183
+
+### #124 / #339 — read-only artifact observation successor
+
+The implementation is now at signed head `f1ca788b` on exact base `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`, published as draft PR #339. Focused tests pass 9/9; the full suite passed 1640/1640, lint/toolchain hygiene and production build passed, and `git diff --check` passed. A missing-root CLI smoke returned `consistency-not-established` with exit 2 and created no path. The filesystem boundary uses read-only `lstat`, streamed directory enumeration and read-only opens; entry and byte budgets include orphan objects and are checked before reads. Independent final review found no material blocker after the streaming cap correction. Hosted PR gates remain pending. This is Layer 1 observation only; it carries no remediation authority. No private data or live store was inspected.
+
+### #324 — exact current-target requalification and independent review
+
+Requalified exact PR #324 head `454f79e11ade65a313e44bf8e8e71a9dbb2fae95` on base `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`; staged expected tree `16d2dbf360a09e5145ed97a410c8f9ee0bb163ca`, exactly three composer files. Full suite passed 1636/1636, lint/toolchain hygiene and production build passed, and diff check passed. Independent review found no changed-code blocker and confirmed server source reparse, ordered block identity and exact-text checks, plus project/article/plan keyed confirmation. Review identified a remaining fidelity qualification gap: when one DOCX run combines a named character style and direct emphasis flags, the server named-style branch returns before checking direct bold/italic/underline; current fixtures qualify those cases separately. Do not claim combined formatting fidelity until this is tested and dispositioned. #317's opt-in non-overwriting suggestions have separate usability value; #322's palette/override reuse is optional and must preserve per-article resolved mappings and confirmation invalidation. No PR publication or integration occurred for #324 in this checkpoint.
+
+## FW-STITCH-R101 execution amendment — 2026-12-27
+
+### #339 — read-only observer final candidate and matrix reconciliation
+
+After R101 highlighted that the original “manifest replacement” test actually added a root entry, the test now performs a synthetic atomic manifest replacement during a read-only observation and asserts `unstable`. Signed final source at the time of this amendment is `c0fa11aaec58facc541a4280fc9296324d5bffa1`, tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`; hosted CI run `52101816849` passed on this exact head. PR #339 remains draft. Focused tests pass 9/9. Its prior full suite 1640/1640 was on the parent candidate; R101 CI is the hosted qualification for the replacement-test correction.
+
+Matrix mapping: missing root and missing manifest are exercised in test 2; invalid manifest and unterminated journal-like content without repair in test 3 (the fixture is not an active journal); symlink and hard link in test 4; concurrent manifest replacement detected as unstable in test 5; injected directory read failure refused in test 6; read-only interface and repeated deterministic tree comparison/instrumented call names in tests 1 and 7; unexpected managed-directory entry in test 8; pre-open entry and byte limits in test 9. Source inspection confirms the production port exposes only `lstat`, streamed directory enumeration and read-only opens. CLI missing-root smoke produced exit 2 without creating a path. The synthetic mutation callback represents a concurrent writer; no live application/server writer was started. These checks do not establish offline exclusion or linearizable snapshot semantics. No real data or remediation was used.
+
+### #324 — combined DOCX character formatting investigation
+
+R101 authorizes the bounded combined-format correction. A real synthetic DOCX fixture reproduces one run with `w:rStyle=Emphasis`, `w:b`, and `w:i`. RED evidence showed the server accepted different target mappings but emitted only the named-style target. The single-run placement contract carries one target character style ID. Green correction requires named-style and direct-emphasis mappings to resolve to the same explicitly selected composite target style; mismatched or missing targets fail closed with `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED`.
+
+A second synthetic DOCX fixture with `w:b w:val="0"` demonstrates that the current boolean run model otherwise collapses explicit-off and absent. The ledger now records explicit-off toggles as review-required, and composition refuses them as unsupported until override semantics are represented. Existing synthetic separate named/direct cases remain passing. The bounded DOCX/Composer set passes 57/57; lint and build passed. Full-suite results and independent final review are pending. Exact candidate head `3ac5f519f1b6e1e419c2dd6009b6258bb26aaccf`, tree `a639ee998ea705cb7caf9cff1e95abe6f6a450d9`; signed isolated branch retains the #324 foundation plus the targeted parser/server correction. No PR published yet.
+
+Six-cycle cumulative review: (1) define the semantic boundary as one placement style per run; (2) add actual DOCX mixed-style fixture and observe RED; (3) trace source through parser, mapping schema, server and single-style placement type; (4) prove different targets were silently collapsed and equal explicit composite mapping remains representable; (5) add explicit-off override fixture and fail-closed ledger disposition; (6) run 57 adjacent DOCX/Composer tests, lint/build and independent final review before publication. Do not claim native rendering or effective InDesign output verification.
+
+### #340 — R102 final admission checks
+
+`seedArticleMappings` preserves existing mappings and does not invent emphasis-style mappings. Both UI selectors default to an empty string and require operator choice. The synthetic DOCX mixed-format test uses explicit equal target IDs; conflicting IDs are rejected in the server-composition test. Confirmation identity serializes the full sanitized `emphasisStyleMappings` object, so changing both sides to another shared target or changing either side alone changes the proposal key. Existing server validation rejects incompatible/missing mapping before the placement command. Ordered text, run boundaries and project/article identity remain covered by the existing exact-candidate suite and independent review. Exact comparison against unchanged main reproduces the R65 failure identically.
+
+Six-cycle cumulative refinement: (1) derive each R102 admission condition from the accepted single-style contract; (2) inspect `seedArticleMappings` and both selector defaults to rule out accidental equality; (3) trace confirmation-key serialization and show complete mapping inclusion; (4) add composite-pair and one-side-change invalidation cases; (5) rerun focused Composer and related DOCX/composition suites and compare the R65 test on base and candidate; (6) record exact signed head/tree and obtain exact-head hosted checks plus independent final review. Exact-head hosted CI passed; independent final review passed the admission checks without a blocker.
+
+### #339 — no-application-write instrumentation receipt
+
+Production `ArtifactObservationFileSystem` has exactly `lstat`, `openDirectory`, and `openRead`; the default implementation uses `lstat`, `opendir`, and `open` with `O_RDONLY|O_NOFOLLOW`. The synthetic instrumentation wraps those three calls and records `lstat:`, `open-directory:`, and `open-read:` only. Test 7 asserts the interface keys are exactly `['lstat','openDirectory','openRead']`; test 1 asserts every recorded call belongs to the three read-only operation forms, runs observation twice, and compares the complete file tree bytes/mode/link count before and after. Test fixture setup and cleanup write outside the observation call. This is sufficient evidence that the tested application observer path issued no mutation via its port. It does not prove no OS-level activity outside that port, exclude a concurrent writer, or provide a linearizable snapshot.
+
+### #303/#341 — current-target native module decomposition
+
+Candidate `b217fcd79ad61248cb3a1820189286533e0f607a`, tree `ff72259dcf09a52e4b8e5dc3e6337c8efbfd3699`, targets exact main `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. The current-main merge preview was clean. `bun run lint`, `bun test tests/toolchain-hygiene.test.ts` (9/9), and `bun run build` passed. Full Node 22 suite was 1632/1633; the sole R65 macOS sandbox preflight error is reproduced in unchanged main (19/20 on same Bun test file in both trees). Independent static reviewer found the public pipeline surface and dispatch authority path intact. Five LOC baselines were raised exactly to target-main counts (1358, 1306, 3266, 1591, 1758); new modules remain capped at 1000 LOC. Native execution was not performed. Exact-head hosted CI passed.
+
+### #339 — integration receipt, post-merge gate passed
+
+After all R100/R102 gates and exact head/target revalidation passed, PR #339 was marked ready and merged. Merge commit `62e2fa06a09991712c4429db5a67359066146d98` has parents `[7f247958cf7be62c13d5d9c4a8a7badcc3c582df, c0fa11aaec58facc541a4280fc9296324d5bffa1]` and tree `ed403da6d5d2d68b54c79e7c9fadf60c04336299`, equal to the conflict-free expected tree. Automatic post-merge CI `52107349148` passed. Disposition: `INTEGRATED_VERIFIED`.
+
+### #327/#320/#330 — current-main projection-family review
+
+Exact-current-main static comparison found #327’s read-only per-era projection and project/era request isolation to be the strongest narrow foundation. Unknown era IDs currently resolve to an empty projection; consider a clear not-found contract before acceptance, though the visible client sends known IDs and the path is read-only. #320 adds persistent project-wide active-era preference and version changes, a separate product behavior not required by the projection. #330 preloads all-era snapshots for local switching but scans records per era without cap/pagination and couples client-oriented projection helpers into server state. Its payload/work growth and layering need measurement/correction before use. Their exact-head CI passes predate current main; conflict-free previews alone do not qualify them. No source was changed and no tests were run in this review.
+
+### #307 — delayed child chunk and comparative performance qualification
+
+Isolated staged candidate tree: `70a7dae821ca716b18cc1e754f7ee9b2f7d9514f`, based on exact main `7f247958cf7be62c13d5d9c4a8a7badcc3c582df`. The successor keeps root `App` eager, retains #307's lazy child views and dedicated routes, and adds an accessible child-view error boundary. Deterministic delayed-chunk browser tests verify skip-link and main focus during loading and shell navigation after chunk failure. `bun run lint`, `bun run build`, chunk tests 5/5 and full E2E 36/36 passed. Full unit suite 1635/1636; exact baseline has the same single `EXECUTION_AUTHORITY_UNSAFE_ROOT` in `tests/writer-authority.test.ts:627`, caused by `/var/folders/...` versus `/private/var/folders/...` temporary-path identity.
+
+Five cold/warm observations per build: keyboard-focus median main 40.4/22.8 ms, #307 827.3/815.5 ms, successor 37.2/16.1 ms. Cold JavaScript transfer/request count: main 299,135 B/1; #307 291,459 B/6; successor 290,502 B/4. Warm transfer: 300 B/1; 1,800 B/6; 1,200 B/4 (browser cache validation). No throttling was applied; these are local browser observations. The successor saves about 2.9% cold JavaScript transfer versus main but raises initial request count to four. Under R102 this does not establish meaningful performance improvement; recommendation: `DO_NOT_PUBLISH_OR_INTEGRATE_ON_PERFORMANCE_GROUNDS`. Preserve the staged candidate at `/private/tmp/fw-r102-eager-shell` and raw receipt `/private/tmp/fw-r102-browser-results.json`; no PR was created. No native or production behavior was exercised.
+
+### #281 — current-main reconciliation and authority dependency
+
+Exact merge commit `f110da671574afebe95f0eea980e269b33e69f40` is an ancestor of current main; merge CI `52074711280` passed. Current source stages replay and syncs the exact native-job journal under its journal writer lock before publishing a projection. `createAppServer` awaits store load/recovery under the #249 lease and #335 binds app-owned stores to that lease's writer fence. The operator-invoked coordinated-recovery CLI instead verifies a signed server binding and matching local execution-authority state before syncing its result; its standalone `NativeJobStore` instance has an independent journal lock and no app lease token. These are distinct authority domains. #281 does not grant native InDesign or production recovery permission. No native or production operation was performed.
+
+### #340 — integration receipt and #324 lineage reconciliation
+
+PR #340 is `INTEGRATED_VERIFIED` at merge commit `397477fb45d19d9ba9e3ad31748bd007796e516e`, parents `[62e2fa06a09991712c4429db5a67359066146d98, a97a864f00669e1e70567a8e03c471fff6c32ff4]`, tree `c249cc6396ffb545bb828f033beccf988cd6e04a`. Automatic post-merge CI `52106805588` completed successfully. Its candidate head was `a97a864f00669e1e70567a8e03c471fff6c32ff4`, tree `d7c9d868f3b4ef31dda00d40f00e7f1a0aec9e3a`; R102 exact-head admission evidence is above.
+
+PR #324 merge commit `ef4b752695ebfa99f174245f581977f3d44d7df8`, tree `16d2dbf360a09e5145ed97a410c8f9ee0bb163ca`, is an ancestor of #340 head `a97a864f00669e1e70567a8e03c471fff6c32ff4` and of current main. The Composer foundation is present in the #340 lineage. This is a verified carry-forward, not a separate lost contribution. Residuals remain `FW-COMPOSER-RESIDUAL-FIDELITY-003 — COMPOSITE_TARGET_STYLE_SEMANTICS_OPERATOR_DECLARED` and `FW-COMPOSER-RESIDUAL-FIDELITY-004 — EXPLICIT_FORMATTING_OFF_OVERRIDES_UNSUPPORTED`; neither native target appearance nor InDesign rendering was verified.
+
+## FW-STITCH-R109 execution receipt — 2026-12-27
+
+### #322 — plan-scoped mapping state, final qualification in progress
+
+Current qualification target is main `0af76fc26d6ab3b05e86ada3fe24f4a2f99d7186`. The accepted #322 foundation is `9d1bd22f39f05784d2f48a1c8ccf067f6ef7c69e` (original exact-head CI `52122664146`, success). The plan-identity correction `93347a3a3246bd3c30c3f3fd1a97abe1a8e17c68` and render-time isolation commit `bd43c1b85b303e12ca7ce16e43bb7f67ed71dcdb` are forward-only signed commits; the latter tree is `9c269561a032356d4bc942254cbcaa99454f9d26`. Both signatures verify as RSA `SHA256:krasL3b0r/WLfZR85fBc7b8d3yMEs9qScDYfS5wN0+A`.
+
+The context identity is the tuple `(projectId, planId, sourceIdmlFileId)`. The panel now renders a keyed stateful inner component. A project, plan, or source transition changes the key and makes React discard prior mapping, palette, and confirmation state before rendering the new context. Returning A→B→A creates a new A instance because React only reconciles against the currently mounted B child. An unmount guard prevents a proposal-signing promise started in the old instance from invoking its parent confirmation callback after transition. No durable mapping authority or automatic confirmation/publication was added.
+
+The added component-boundary test calls the exported memo wrapper and verifies different project, plan and source identities produce different inner keys. It does not mount React in a DOM renderer; the repository's Node test dependencies provide no DOM/component renderer. This is an explicit evidence limitation for controller assessment. Mapping derivation is synchronous in `composerModel`/component memoization; proposal signing is the asynchronous path and is guarded. Existing Composer tests exercise override precedence, clearing override to palette fallback, client/server resolution parity, proposal-key invalidation on mapping changes, and fail-closed composite emphasis. Exact correction content passed focused Composer tests 21/21, `npm run lint` with no hygiene violation, `npm run build`, and 1654/1655 full tests. The sole failure remains `tests/writer-authority.test.ts:627`, `EXECUTION_AUTHORITY_UNSAFE_ROOT`, from macOS `/var/folders` versus canonical `/private/var/folders`; no runtime authority predicate changed. Do not weaken that predicate. Register separately as `FW-TEST-OBSERVATION-002 — MACOS_TEMP_ROOT_CANONICALIZATION_MISMATCH`; inspect test intent before any test-only correction.
+
+The signed correction was pushed fast-forward onto #322's existing head branch and the PR was returned to draft. Exact live candidate is `bd43c1b85b303e12ca7ce16e43bb7f67ed71dcdb`, base `0af76fc26d6ab3b05e86ada3fe24f4a2f99d7186`. Corrective-head CI run `52126579859` is pending at this receipt. No independent reviewer or agent was used; cumulative self-review is disclosed and the exact diff is submitted for controller assessment. No integration is authorized by this receipt.
+
+### #147 — compatibility finding confirmed; design direction only
+
+Exact open PR #147 head is `24314e536b48008e7078f8a6f7034a9dd1fd9f9c`, with base `f110da671574afebe95f0eea980e269b33e69f40`. Its implementation expands `APP_DISPOSITIONS` from the existing ten entries to fourteen, adds a required audit-archive payload root, and requires the archive during restore. `ApplicationManifestSchema` nevertheless remains `schemaVersion: 1` with format `folioweave-application-backup-v1`; the reader's schema length and exact disposition-array equality are computed from the expanded current list. Historical ten-entry v1 manifests are rejected, and a current expanded v1 manifest/payload is not readable by the previous three-root/ten-disposition implementation. This is a demonstrated forward and backward compatibility break, not a hypothesis. Preserve `FW-BACKUP-FINDING-V1-COMPATIBILITY-001` as a blocker. Resolve with an explicit versioned format/migration or a backward-compatible v1 reader path before implementation acceptance. The selected exclude-live-authority-and-reprovision posture remains design-only; no user-data restore, authority provisioning, live native operation, or production recovery was performed. Existing synthetic overlay remains separate from publication.
+
+### #281 — current-target authority dependency recheck
+
+PR #281 is integrated at `f110da671574afebe95f0eea980e269b33e69f40`, which is an ancestor of current main `0af76fc26d6ab3b05e86ada3fe24f4a2f99d7186`. Exact PR-head CI `52073808647` and merge-head CI `52074711280` both succeeded. Current `NativeJobStore.load()` and `reload()` hold `jobs.writer-lock`, replay into a staging store, synchronize the exact journal identity/content and root directory, and replace the visible projection only after synchronization. `server.ts` awaits artifact/job store load before serving normal recovery and binds application-owned stores to the project writer fence. The coordinated-recovery CLI is a separate explicitly invoked authority domain: it validates the signed coordinator binding and matching local execution-authority state before job synchronization; its standalone store uses its own journal lock, not the app's #249 lease token. No new authority expansion follows from #281. It does not authorize native InDesign dispatch, production restore/recovery, or general store writes. No native or production operation was performed.
+
+### Portfolio state observed with this receipt
+
+Paginated all-state GitHub query returned 343 PRs: 145 open, 169 merged, 29 closed-unmerged, 28 open drafts. #279 and #280 are closed at exact heads `f89ef24df7e1525fef953ca14b1fb4634832e857` and `feba5ed08898deed4de137ad3baf0ad5cf4bfcc2`; authorized supersession comments preserve CI receipts `52101159283` and `52099773513`. This closes the portfolio alternatives only; it does not close `FW-WRITER-RESIDUAL-ARTIFACT-001`.
+
+`CAMPAIGN_COMPLETE=false`; `ENTER_AUTHORIZE=false`.
+
+## FW-STITCH-R110 execution receipt — 2026-12-27
+
+### #322 — mounted-browser transition qualification
+
+The accepted architecture remains the keyed inner Composer keyed by `(projectId, planId, sourceIdmlFileId)`. The current exact draft head is `9d0681a2552c9ed59647ac49b6350705c022faaf`, tree `6848b5e49f29ea332451fe49f97cc5e9be7db244`, target `0af76fc26d6ab3b05e86ada3fe24f4a2f99d7186`. Signed commit `6967377b5fa8754cf8670c544742ce208d035960` added a dedicated synthetic Playwright harness and mounted-browser regression; the panel's async signing cleanup uses `useLayoutEffect`, so the old instance is invalidated during commit cleanup rather than waiting for passive effect cleanup. The harness mounts the real component under `React.StrictMode` and intercepts browser `SubtleCrypto.digest` with an explicit gate; it uses no arbitrary sleep or production-only hook.
+
+The first hosted run, `52130501979` on head `6967377b5fa8754cf8670c544742ce208d035960`, failed only in the new mounted test: the harness passed a new inline `onConfirmationChange` callback on every parent render, while the component correctly invalidates confirmation when that callback identity changes. The application caller supplies stable React state-setter `setComposerConfirmed`; the harness did not model that contract. The harness now uses a memoized callback keyed only to project identity (which also changes with the keyed component), so same-context state updates preserve the real caller's stable callback behavior. This is test-fixture correction, not suppression of a product failure. After correction, the targeted Playwright case passed 1/1 and lint/typecheck plus hygiene passed with zero issues; no component production source changed in this commit. Exact-head CI `52131297785` for `9d0681a2552c9ed59647ac49b6350705c022faaf` was `QUEUED` at this receipt. The full local suite was not rerun on this final test-only head; build was unchanged from the prior passing exact tree. No independent reviewer was used; the limitation remains explicit. No merge or integration acceptance is claimed.
+
+### TEST-002 — canonical temporary-root fixture
+
+Separate draft PR #346 is at signed head `cff2a6980169adfda37e091282d28a44407c5c1f`, tree `bc04e33f800aad3c32bbb5a5d48e16370d41f7e2`, target `0af76fc26d6ab3b05e86ada3fe24f4a2f99d7186`. Test-purpose inspection showed the affected case exercises successful authority admission followed by invalidation and HTTP 503; its noncanonical `/var/folders/...` root therefore conflicted with that intended successful path. The fixture now takes `realpath` before admission and an explicit synthetic symlink-alias test asserts `EXECUTION_AUTHORITY_UNSAFE_ROOT` without creating the authority database. Production authority source is byte-identical. Focused writer-authority tests passed 30/30, `npm run lint` passed, the full local suite passed 1652/1652, and `git diff --check` passed. Exact-head hosted CI `52130598069` succeeded. No integration is claimed.
+
+### #281 / #147 — recovery evidence and backup compatibility dependency
+
+The prior #281 acceptance remains valid; implementation and historic exact-head/merge CI were not repeated. Static source tracing confirmed that app-owned NativeJobStore recovery occurs after synchronized journal replay and is bound to the project writer fence. Restart recovery changes in-flight or unknown outcomes to reconciliation-required and does not automatically retry. The coordinated-recovery CLI is a separate explicit authority domain with signed coordinator binding and local execution-authority checks; it is not app-owned project lease authority.
+
+The #147 backup preflight refuses active/unknown recovery barriers and nonterminal DurableRecoveryStore states. The application backup includes project state, native-job snapshot/journal and a read-only audit archive of execution-authority and approval-claim evidence, while excluding live authority stores, approval-claim store, HMAC key and DurableRecoveryStore records. Restore requires fresh authority provisioning and key rotation before execution-authority routes become available. This preserves unknown outcomes and prevents historical approvals from becoming executable based on the inspected path.
+
+Residual design question, not a reproduced defect: terminal DurableRecoveryStore records can contain reconciliation outcomes, proof details and transitions, but the current #147 payload/archive proposal omits those records. The new design should explicitly preserve them as read-only historical evidence in a versioned v2 archive or companion artifact, or document why omission loses no recovery prerequisite. There is also no single global snapshot lock across authority/recovery evidence and native-job journal: app-owned operations participate in the project lease, the native journal has its own writer lock, while the separately invoked recovery CLI does not hold the app lease. The inspection found no evidence that restored jobs auto-dispatch, but simultaneous backup and standalone recovery coherence remains unverified. This is an architectural uncertainty requiring disposition before production backup successor authorization. No restore, native dispatch, authority provisioning or production recovery was run.
+
+The exact #147 v1 incompatibility remains implementation-blocking and is separately recorded above. The existing #147 focused synthetic suite passed 6/6, covering unresolved execution/recovery barriers, approval claims, current audit-archive creation/integrity, fresh reprovisioning gates and runbook coverage; those tests qualify the candidate's stated current behavior, not historical-format compatibility. An additional temporary cross-version synthetic probe used the exact old producer/reader source at base `f110da671574afebe95f0eea980e269b33e69f40` and the exact proposed #147 producer/reader worktree. It generated an old v1 backup that the proposed v1 reader rejected and a proposed v1 backup that the old v1 reader rejected (1 test, 2 directional assertions, passed). Both operations used only synthetic local data and disposable temp directories; neither restore published data because each rejected at manifest validation. This empirically confirms bidirectional incompatibility. Probe source is temporary under `/private/tmp/fw-backup-147-compat.test.ts`, not a repository change or durable fixture. The next step remains design documentation; no production successor is authorized by this receipt.
+
+### Portfolio state observed with this receipt
+
+Paginated all-state GitHub query returned 345 PRs: 147 open, 169 merged, 29 closed-unmerged, 31 open drafts. This supersedes the R109 counts. The latest completed work remains reviewable in draft PRs #322 and #346; PR #345 remains the governance record branch.
+
+`CAMPAIGN_COMPLETE=false`; `ENTER_AUTHORIZE=false`.
