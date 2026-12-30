@@ -73,33 +73,34 @@ function digestBytes(bytes: Buffer): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
+function findActiveProjectPlan(
+  snapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>,
+  projectId: string
+): VersionedIssuePlan | undefined {
+  const activeId = snapshot.project.activeIssuePlanId;
+  if (!activeId) return undefined;
+  return snapshot.issuePlans.find(
+    (candidate) => candidate.planId === activeId && candidate.projectId === projectId
+  );
+}
+
 function resolveTargetPlan(
   snapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>,
   projectId: string,
   planId: string | undefined
 ): VersionedIssuePlan | undefined {
-  if (planId) {
-    const plan = snapshot.issuePlans.find((candidate) => candidate.planId === planId);
-    if (!plan || plan.projectId !== projectId) {
-      throw new IssuePlanOptimizePreviewError(
-        404,
-        'ISSUE_PLAN_NOT_FOUND',
-        'Önizleme için belirtilen sayı planı bu projede bulunamadı.'
-      );
-    }
-    return plan;
+  if (!planId) {
+    return findActiveProjectPlan(snapshot, projectId) ?? snapshot.issuePlans[0];
   }
-  if (snapshot.project.activeIssuePlanId) {
-    const activePlan = snapshot.issuePlans.find(
-      (candidate) =>
-        candidate.planId === snapshot.project.activeIssuePlanId &&
-        candidate.projectId === projectId
+  const plan = snapshot.issuePlans.find((candidate) => candidate.planId === planId);
+  if (!plan || plan.projectId !== projectId) {
+    throw new IssuePlanOptimizePreviewError(
+      404,
+      'ISSUE_PLAN_NOT_FOUND',
+      'Önizleme için belirtilen sayı planı bu projede bulunamadı.'
     );
-    if (activePlan) {
-      return activePlan;
-    }
   }
-  return snapshot.issuePlans[0];
+  return plan;
 }
 
 function assertExpectedPlanVersion(
