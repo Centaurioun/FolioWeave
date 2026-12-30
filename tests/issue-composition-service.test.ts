@@ -577,7 +577,7 @@ test('composeOverflowSafeV1 fails closed when initialFrame worldBounds are missi
     (error: unknown) =>
       error instanceof CompositionRefusalError &&
       (error.refusalCode === 'OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE' ||
-       error.refusalCode === 'OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME')
+       error.refusalCode === 'OVERFLOW_SOURCE_THREAD_INVALID')
   );
 });
 
