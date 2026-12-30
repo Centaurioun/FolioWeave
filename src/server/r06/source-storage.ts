@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  type Stats,
 } from 'node:fs';
 import {
   DesignProfile,
@@ -30,6 +31,31 @@ import {
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
+
+interface MagicSignatureRule {
+  readonly extensions: readonly string[];
+  readonly magic: Buffer;
+  readonly errorMessage: string;
+}
+
+const MAGIC_SIGNATURE_RULES: readonly MagicSignatureRule[] = [
+  {
+    extensions: ['.pdf'],
+    magic: PDF_MAGIC,
+    errorMessage: 'GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.',
+  },
+  {
+    extensions: ['.png'],
+    magic: PNG_MAGIC,
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.',
+  },
+  {
+    extensions: ['.jpg', '.jpeg'],
+    magic: JPEG_MAGIC,
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.',
+  },
+];
 
 export function sanitizeFilename(rawName: string): string {
   const base = rawName.split(/[/\\]/).pop() || 'unnamed-file';
@@ -106,6 +132,18 @@ export interface SourceStorageReconciliationResult {
   accountingUnreliableReason: SourceStorageAccountingUnreliableReason | null;
 }
 
+function hasMagicPrefix(buffer: Buffer, magic: Buffer): boolean {
+  return buffer.length >= magic.length && buffer.subarray(0, magic.length).equals(magic);
+}
+
+function assertValidMagicSignature(file: { lower: string; buffer: Buffer }): void {
+  for (const rule of MAGIC_SIGNATURE_RULES) {
+    if (rule.extensions.some((ext) => file.lower.endsWith(ext)) && !hasMagicPrefix(file.buffer, rule.magic)) {
+      throw new Error(rule.errorMessage);
+    }
+  }
+}
+
 export function validateIncomingSourceFile(
   originalName: string,
   buffer: Buffer,
@@ -117,30 +155,30 @@ export function validateIncomingSourceFile(
       `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
     );
   }
-  if (lower.endsWith('.pdf') && (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-')) {
-    throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-  }
-  if (lower.endsWith('.png') && (buffer.length < PNG_MAGIC.length || !buffer.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
-  }
-  if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && (buffer.length < JPEG_MAGIC.length || !buffer.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
-  }
+  assertValidMagicSignature({ lower, buffer });
   return { sanitizedName, lower };
 }
 
-export function requireExistingPrivateDirectory(directory: string, label: string): void {
-  let metadata;
+function isEnoentError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return 'code' in error && error.code === 'ENOENT';
+}
+
+function statExistingDirectory(target: { directory: string; label: string }): Stats {
   try {
-    metadata = lstatSync(directory);
+    return lstatSync(target.directory);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    if (isEnoentError(error)) {
       throw new WorkspaceNotInitializedError(
-        `WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${label} is missing); start the application once before launching MCP.`,
+        `WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (${target.label} is missing); start the application once before launching MCP.`,
       );
     }
     throw error;
   }
+}
+
+export function requireExistingPrivateDirectory(directory: string, label: string): void {
+  const metadata = statExistingDirectory({ directory, label });
   if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
     throw new Error(`Unsafe ${label}`);
   }
@@ -160,59 +198,175 @@ export function ensureWritablePrivateDirectory(directory: string, label: string)
   }
 }
 
+function isSafePrivateRegularFile(stat: Stats): boolean {
+  if (!stat.isFile() || stat.isSymbolicLink()) return false;
+  return stat.nlink === 1 && (stat.mode & 0o077) === 0;
+}
+
+function readVerifiedManifestText(request: { manifestPath: string; maxManifestBytes: number }): string {
+  const manifestStat = lstatSync(request.manifestPath);
+  if (!isSafePrivateRegularFile(manifestStat)) {
+    throw new Error('Unsafe persisted project manifest');
+  }
+  if (manifestStat.size > request.maxManifestBytes) {
+    throw new Error('Persisted project manifest exceeds the supported size limit');
+  }
+  const manifestFd = openSync(request.manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    return readFileSync(manifestFd, 'utf8');
+  } finally {
+    closeSync(manifestFd);
+  }
+}
+
+function readVerifiedSourceBlob(request: { blobsDir: string; file: UploadedFileRecord }): Buffer {
+  const { blobsDir, file } = request;
+  const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
+  const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let bytes: Buffer;
+  try {
+    const st = fstatSync(blobFd);
+    if (!isSafePrivateRegularFile(st)) {
+      throw new Error('Unsafe persisted source file');
+    }
+    bytes = readFileSync(blobFd);
+  } finally {
+    closeSync(blobFd);
+  }
+  const hashMatches = crypto.createHash('sha256').update(bytes).digest('hex') === file.sha256;
+  if (bytes.length !== file.sizeBytes || !hashMatches) {
+    throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
+  }
+  return bytes;
+}
+
 export function loadPersistedWorkspaceFromDisk(
   blobsDir: string,
   manifestPath: string,
   maxManifestBytes: number,
   validateBlobsDirBeforeReading?: () => void,
 ): { validated: ValidatedPersistedWorkspace; loadedBuffers: Map<string, Buffer> } {
-  const manifestStat = lstatSync(manifestPath);
-  if (
-    !manifestStat.isFile() ||
-    manifestStat.isSymbolicLink() ||
-    manifestStat.nlink !== 1 ||
-    (manifestStat.mode & 0o077) !== 0
-  ) {
-    throw new Error('Unsafe persisted project manifest');
-  }
-  if (manifestStat.size > maxManifestBytes) {
-    throw new Error('Persisted project manifest exceeds the supported size limit');
-  }
-  const manifestFd = openSync(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  let manifestBytes: string;
-  try {
-    manifestBytes = readFileSync(manifestFd, 'utf8');
-  } finally {
-    closeSync(manifestFd);
-  }
+  const manifestBytes = readVerifiedManifestText({ manifestPath, maxManifestBytes });
   const validated = parseAndValidatePersistedWorkspace(manifestBytes);
   validateBlobsDirBeforeReading?.();
   const loadedBuffers = new Map<string, Buffer>();
   for (const file of validated.workspace.files) {
-    if (!isSourceBlobRequired(file.status)) {
-      continue;
-    }
-    const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
-    const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    let bytes: Buffer;
-    try {
-      const st = fstatSync(blobFd);
-      if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted source file');
-      }
-      bytes = readFileSync(blobFd);
-    } finally {
-      closeSync(blobFd);
-    }
-    if (
-      bytes.length !== file.sizeBytes ||
-      crypto.createHash('sha256').update(bytes).digest('hex') !== file.sha256
-    ) {
-      throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-    }
-    loadedBuffers.set(file.fileId, bytes);
+    if (!isSourceBlobRequired(file.status)) continue;
+    loadedBuffers.set(file.fileId, readVerifiedSourceBlob({ blobsDir, file }));
   }
   return { validated, loadedBuffers };
+}
+
+interface ReconciliationTracker {
+  activeBytes: number;
+  retainedLegacyBytes: number;
+  retainedLegacyBlobCount: number;
+  unreferencedBytes: number;
+  unreferencedBlobCount: number;
+  unreliableReason: SourceStorageAccountingUnreliableReason | null;
+  readonly seenActiveIds: Set<string>;
+  readonly seenInodes: Set<string>;
+}
+
+function noteUnreliable(tracker: ReconciliationTracker, reason: SourceStorageAccountingUnreliableReason): void {
+  if (tracker.unreliableReason === null) tracker.unreliableReason = reason;
+}
+
+function isValidBlobSize(size: number): boolean {
+  return Number.isSafeInteger(size) && size >= 0;
+}
+
+function checkDuplicateBlobInode(
+  st: Stats,
+  seenInodes: Set<string>,
+): SourceStorageAccountingUnreliableReason | null {
+  if (st.ino === 0) return null;
+  const inodeKey = `${st.dev}:${st.ino}`;
+  if (seenInodes.has(inodeKey)) return 'DUPLICATE_INODE_SOURCE_BLOB_DETECTED';
+  seenInodes.add(inodeKey);
+  return null;
+}
+
+function validateBlobEntryStat(context: {
+  entryName: string;
+  st: Stats;
+  seenInodes: Set<string>;
+}): SourceStorageAccountingUnreliableReason | null {
+  const { entryName, st, seenInodes } = context;
+  if (st.isSymbolicLink()) return 'UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE';
+  if (!st.isFile()) return 'UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE';
+  if (!entryName.endsWith('.blob')) return 'UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE';
+  if (st.nlink !== 1) return 'HARD_LINKED_SOURCE_BLOB_DETECTED';
+  if (!isValidBlobSize(st.size)) return 'INVALID_SOURCE_BLOB_SIZE_METADATA';
+  return checkDuplicateBlobInode(st, seenInodes);
+}
+
+function recordActiveBlobEntry(context: {
+  stem: string;
+  size: number;
+  activeBuffer: Buffer;
+  manifestRecord: UploadedFileRecord | undefined;
+  tracker: ReconciliationTracker;
+}): void {
+  const { stem, size, activeBuffer, manifestRecord, tracker } = context;
+  const manifestSizeMismatch = manifestRecord !== undefined && size !== manifestRecord.sizeBytes;
+  if (size !== activeBuffer.byteLength || manifestSizeMismatch) {
+    noteUnreliable(tracker, 'ACTIVE_BLOB_METADATA_INCONSISTENCY');
+  }
+  tracker.activeBytes += size;
+  tracker.seenActiveIds.add(stem);
+}
+
+function recordRetainedLegacyBlobEntry(context: {
+  size: number;
+  manifestRecord: UploadedFileRecord;
+  tracker: ReconciliationTracker;
+}): void {
+  const { size, manifestRecord, tracker } = context;
+  tracker.retainedLegacyBytes += size;
+  tracker.retainedLegacyBlobCount += 1;
+  if (size !== manifestRecord.sizeBytes) noteUnreliable(tracker, 'RETAINED_LEGACY_BLOB_SIZE_MISMATCH');
+}
+
+function recordUnreferencedBlobEntry(context: {
+  size: number;
+  manifestRecord: UploadedFileRecord | undefined;
+  tracker: ReconciliationTracker;
+}): void {
+  const { size, manifestRecord, tracker } = context;
+  tracker.unreferencedBytes += size;
+  tracker.unreferencedBlobCount += 1;
+  if (manifestRecord !== undefined) noteUnreliable(tracker, 'MANIFEST_ACTIVE_BLOB_STATE_MISMATCH');
+}
+
+function accountValidatedBlobEntry(context: {
+  entry: { stem: string; size: number };
+  files: ReadonlyMap<string, UploadedFileRecord>;
+  fileBuffers: ReadonlyMap<string, Buffer>;
+  tracker: ReconciliationTracker;
+}): void {
+  const { entry, files, fileBuffers, tracker } = context;
+  const activeBuffer = fileBuffers.get(entry.stem);
+  const manifestRecord = files.get(entry.stem);
+  if (activeBuffer !== undefined) {
+    recordActiveBlobEntry({ stem: entry.stem, size: entry.size, activeBuffer, manifestRecord, tracker });
+    return;
+  }
+  if (manifestRecord !== undefined && !isSourceBlobRequired(manifestRecord.status)) {
+    recordRetainedLegacyBlobEntry({ size: entry.size, manifestRecord, tracker });
+    return;
+  }
+  recordUnreferencedBlobEntry({ size: entry.size, manifestRecord, tracker });
+}
+
+function hasAccountingOverflow(tracker: ReconciliationTracker): boolean {
+  const total = tracker.activeBytes + tracker.retainedLegacyBytes + tracker.unreferencedBytes;
+  return (
+    !Number.isSafeInteger(tracker.activeBytes) ||
+    !Number.isSafeInteger(tracker.retainedLegacyBytes) ||
+    !Number.isSafeInteger(tracker.unreferencedBytes) ||
+    !Number.isSafeInteger(total)
+  );
 }
 
 export function reconcileSourceStorageDirectoryState(
@@ -227,115 +381,45 @@ export function reconcileSourceStorageDirectoryState(
     return null;
   }
 
-  let activeBytes = 0;
-  let retainedLegacyBytes = 0;
-  let retainedLegacyBlobCount = 0;
-  let unreferencedBytes = 0;
-  let unreferencedBlobCount = 0;
-  let unreliableReason: SourceStorageAccountingUnreliableReason | null = null;
-  const recordUnreliable = (reason: SourceStorageAccountingUnreliableReason) => {
-    if (unreliableReason === null) unreliableReason = reason;
+  const tracker: ReconciliationTracker = {
+    activeBytes: 0,
+    retainedLegacyBytes: 0,
+    retainedLegacyBlobCount: 0,
+    unreferencedBytes: 0,
+    unreferencedBlobCount: 0,
+    unreliableReason: null,
+    seenActiveIds: new Set<string>(),
+    seenInodes: new Set<string>(),
   };
 
-  const seenActiveIds = new Set<string>();
-  const seenInodes = new Set<string>();
-
   for (const entryName of entries) {
-    const entryPath = path.join(blobsDir, entryName);
-    let st;
+    let st: Stats;
     try {
-      st = lstatSync(entryPath);
+      st = lstatSync(path.join(blobsDir, entryName));
     } catch {
-      recordUnreliable('SOURCE_STORAGE_ENTRY_STAT_FAILED');
+      noteUnreliable(tracker, 'SOURCE_STORAGE_ENTRY_STAT_FAILED');
       continue;
     }
-
-    if (st.isSymbolicLink()) {
-      recordUnreliable('UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE');
+    const statError = validateBlobEntryStat({ entryName, st, seenInodes: tracker.seenInodes });
+    if (statError !== null) {
+      noteUnreliable(tracker, statError);
       continue;
     }
-    if (!st.isFile()) {
-      recordUnreliable('UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE');
-      continue;
-    }
-    if (!entryName.endsWith('.blob')) {
-      recordUnreliable('UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE');
-      continue;
-    }
-    if (st.nlink !== 1) {
-      recordUnreliable('HARD_LINKED_SOURCE_BLOB_DETECTED');
-      continue;
-    }
-    if (!Number.isSafeInteger(st.size) || st.size < 0) {
-      recordUnreliable('INVALID_SOURCE_BLOB_SIZE_METADATA');
-      continue;
-    }
-    if (st.ino !== 0) {
-      const inodeKey = `${st.dev}:${st.ino}`;
-      if (seenInodes.has(inodeKey)) {
-        recordUnreliable('DUPLICATE_INODE_SOURCE_BLOB_DETECTED');
-        continue;
-      }
-      seenInodes.add(inodeKey);
-    }
-
     const stem = entryName.slice(0, -'.blob'.length);
-    const activeBuffer = fileBuffers.get(stem);
-    if (activeBuffer !== undefined) {
-      const manifestRecord = files.get(stem);
-      if (
-        st.size !== activeBuffer.byteLength ||
-        (manifestRecord !== undefined && st.size !== manifestRecord.sizeBytes)
-      ) {
-        recordUnreliable('ACTIVE_BLOB_METADATA_INCONSISTENCY');
-      }
-      activeBytes += st.size;
-      seenActiveIds.add(stem);
-      continue;
-    }
-
-    const manifestRecord = files.get(stem);
-    if (manifestRecord !== undefined) {
-      if (!isSourceBlobRequired(manifestRecord.status)) {
-        retainedLegacyBytes += st.size;
-        retainedLegacyBlobCount += 1;
-        if (st.size !== manifestRecord.sizeBytes) {
-          recordUnreliable('RETAINED_LEGACY_BLOB_SIZE_MISMATCH');
-        }
-      } else {
-        unreferencedBytes += st.size;
-        unreferencedBlobCount += 1;
-        recordUnreliable('MANIFEST_ACTIVE_BLOB_STATE_MISMATCH');
-      }
-      continue;
-    }
-
-    unreferencedBytes += st.size;
-    unreferencedBlobCount += 1;
+    accountValidatedBlobEntry({ entry: { stem, size: st.size }, files, fileBuffers, tracker });
   }
 
-  if (seenActiveIds.size !== fileBuffers.size) {
-    recordUnreliable('ACTIVE_BLOB_MISSING_ON_DISK');
-  }
-
-  const total = activeBytes + retainedLegacyBytes + unreferencedBytes;
-  if (
-    !Number.isSafeInteger(activeBytes) ||
-    !Number.isSafeInteger(retainedLegacyBytes) ||
-    !Number.isSafeInteger(unreferencedBytes) ||
-    !Number.isSafeInteger(total)
-  ) {
-    recordUnreliable('STORAGE_ACCOUNTING_OVERFLOW');
-  }
+  if (tracker.seenActiveIds.size !== fileBuffers.size) noteUnreliable(tracker, 'ACTIVE_BLOB_MISSING_ON_DISK');
+  if (hasAccountingOverflow(tracker)) noteUnreliable(tracker, 'STORAGE_ACCOUNTING_OVERFLOW');
 
   return {
-    activeBlobBytes: activeBytes,
-    retainedLegacyBlobBytes: retainedLegacyBytes,
-    retainedLegacyBlobCount,
-    unreferencedBlobBytes: unreferencedBytes,
-    unreferencedBlobCount,
-    accountingReliable: unreliableReason === null,
-    accountingUnreliableReason: unreliableReason,
+    activeBlobBytes: tracker.activeBytes,
+    retainedLegacyBlobBytes: tracker.retainedLegacyBytes,
+    retainedLegacyBlobCount: tracker.retainedLegacyBlobCount,
+    unreferencedBlobBytes: tracker.unreferencedBytes,
+    unreferencedBlobCount: tracker.unreferencedBlobCount,
+    accountingReliable: tracker.unreliableReason === null,
+    accountingUnreliableReason: tracker.unreliableReason,
   };
 }
 
