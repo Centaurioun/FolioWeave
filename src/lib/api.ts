@@ -28,8 +28,13 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
+import {
+  AI_SUGGESTION_CLIENT_TIMEOUT_MS,
+  type AiSuggestionRequestOptions,
+  postAiSuggestionRequest,
+} from './ai-suggestion-client.ts';
 
-export const AI_SUGGESTION_CLIENT_TIMEOUT_MS = 20_000;
+export { AI_SUGGESTION_CLIENT_TIMEOUT_MS };
 
 export interface EditorialOverrideTraceDto {
   schemaVersion: string;
@@ -504,108 +509,36 @@ export const api = {
     return apiFetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  async suggestArticleWithAI(
+  suggestArticleWithAI(
     payload: {
       projectId: string;
       articleId: string;
       grant: string;
     },
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    options: AiSuggestionRequestOptions = {}
   ): Promise<{ proposal: AIArticleProposal }> {
-    const timeoutMs =
-      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? options.timeoutMs
-        : AI_SUGGESTION_CLIENT_TIMEOUT_MS;
-    const controller = new AbortController();
-    let timedOut = false;
-
-    const onCallerAbort = () => controller.abort();
-    if (options.signal) {
-      if (options.signal.aborted) {
-        throw new Error('AI_REQUEST_CANCELLED');
-      }
-      options.signal.addEventListener('abort', onCallerAbort, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    try {
-      const response = await apiFetch('/api/ai/suggest-article', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      return await handleJson<{ proposal: AIArticleProposal }>(response);
-    } catch (error) {
-      if (timedOut) {
-        throw new Error('AI_REQUEST_TIMEOUT');
-      }
-      if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
-        throw new Error('AI_REQUEST_CANCELLED');
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      if (options.signal) {
-        options.signal.removeEventListener('abort', onCallerAbort);
-      }
-    }
+    return postAiSuggestionRequest(
+      '/api/ai/suggest-article',
+      payload,
+      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
+      options
+    );
   },
 
-  async suggestArticleOffline(
+  suggestArticleOffline(
     payload: {
       projectId: string;
       articleId: string;
       fallbackReason?: string;
     },
-    options: { signal?: AbortSignal; timeoutMs?: number } = {}
+    options: AiSuggestionRequestOptions = {}
   ): Promise<{ proposal: AIArticleProposal }> {
-    const timeoutMs =
-      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? options.timeoutMs
-        : AI_SUGGESTION_CLIENT_TIMEOUT_MS;
-    const controller = new AbortController();
-    let timedOut = false;
-
-    const onCallerAbort = () => controller.abort();
-    if (options.signal) {
-      if (options.signal.aborted) {
-        throw new Error('AI_REQUEST_CANCELLED');
-      }
-      options.signal.addEventListener('abort', onCallerAbort, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    try {
-      const response = await apiFetch('/api/ai/suggest-article-offline', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      return await handleJson<{ proposal: AIArticleProposal }>(response);
-    } catch (error) {
-      if (timedOut) {
-        throw new Error('AI_REQUEST_TIMEOUT');
-      }
-      if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
-        throw new Error('AI_REQUEST_CANCELLED');
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      if (options.signal) {
-        options.signal.removeEventListener('abort', onCallerAbort);
-      }
-    }
+    return postAiSuggestionRequest(
+      '/api/ai/suggest-article-offline',
+      payload,
+      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
+      options
+    );
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
