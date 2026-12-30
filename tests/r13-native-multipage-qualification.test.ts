@@ -2985,7 +2985,7 @@ test('R14-05: verifyOrderedPdfTextCoverage linear-scan scale and semantic equiva
 
 test('PDF text coverage: clean 96-page Turkish proof (2,400 paragraphs with diacritics & cross-page continuations)', async () => {
   const { verifyOrderedPdfTextCoverage: directVerify } = await import(
-    '../packages/native-bridge/src/pdf-text-coverage.ts'
+    '../packages/native-bridge/src/r05/pdf-text-coverage.ts'
   );
   assert.equal(directVerify, verifyOrderedPdfTextCoverage);
 
