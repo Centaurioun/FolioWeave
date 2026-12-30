@@ -10,6 +10,28 @@ export interface CanonicalSpreadResolution {
   readonly undeclaredSpreadEntries: readonly ZipManifestEntry[];
 }
 
+function appendUniqueSpreadEntries(
+  refs: readonly string[],
+  spreadType: CanonicalSpreadEntry['spreadType'],
+  seenDeclaredPaths: Set<string>,
+  spreadEntries: CanonicalSpreadEntry[],
+): void {
+  for (const ref of refs) {
+    if (seenDeclaredPaths.has(ref)) continue;
+    seenDeclaredPaths.add(ref);
+    spreadEntries.push({ path: ref, spreadType });
+  }
+}
+
+function isUndeclaredSpreadManifestEntry(
+  entry: ZipManifestEntry,
+  seenDeclaredPaths: ReadonlySet<string>,
+): boolean {
+  const isSpreadCategory =
+    entry.category === 'spread' || entry.category === 'master-spread';
+  return isSpreadCategory && !seenDeclaredPaths.has(entry.path);
+}
+
 /**
  * Resolves IDML spreads strictly in `designmap.xml` declaration order:
  * `declaredSpreadRefs` (document spreads) followed by `declaredMasterRefs`
@@ -25,22 +47,11 @@ export function resolveCanonicalSpreadEntries(
   const spreadEntries: CanonicalSpreadEntry[] = [];
   const seenDeclaredPaths = new Set<string>();
 
-  for (const ref of declaredSpreadRefs) {
-    if (seenDeclaredPaths.has(ref)) continue;
-    seenDeclaredPaths.add(ref);
-    spreadEntries.push({ path: ref, spreadType: 'document-spread' });
-  }
+  appendUniqueSpreadEntries(declaredSpreadRefs, 'document-spread', seenDeclaredPaths, spreadEntries);
+  appendUniqueSpreadEntries(declaredMasterRefs, 'master-spread', seenDeclaredPaths, spreadEntries);
 
-  for (const ref of declaredMasterRefs) {
-    if (seenDeclaredPaths.has(ref)) continue;
-    seenDeclaredPaths.add(ref);
-    spreadEntries.push({ path: ref, spreadType: 'master-spread' });
-  }
-
-  const undeclaredSpreadEntries = zipManifest.filter(
-    (entry) =>
-      (entry.category === 'spread' || entry.category === 'master-spread') &&
-      !seenDeclaredPaths.has(entry.path),
+  const undeclaredSpreadEntries = zipManifest.filter((entry) =>
+    isUndeclaredSpreadManifestEntry(entry, seenDeclaredPaths),
   );
 
   return { spreadEntries, undeclaredSpreadEntries };

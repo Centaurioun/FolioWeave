@@ -169,6 +169,74 @@ function buildInspectionReport(params: {
   };
 }
 
+const IDML_XML_PARSER_OPTIONS = {
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  parseTagValue: false,
+  trimValues: false,
+} as const;
+
+async function buildUncachedIdmlArchiveSession(
+  buffer: Buffer,
+  options: IdmlParseOptions,
+  sha256: string,
+  limits: ReturnType<typeof resolveIdmlZipLimits>
+): Promise<ValidatedArchiveSession> {
+  const archive = await discoverIdmlArchive(buffer, limits);
+  const xmlParser = createSafeXmlParser(IDML_XML_PARSER_OPTIONS);
+  const { findings, addFinding } = createFindingRecorder();
+  const designMap = parseDesignMapAndLayers(archive.rawFiles, xmlParser, addFinding);
+  const resolvedSpreads = resolveSpreadsAndFrames({
+    zipManifest: archive.zipManifest,
+    declaredSpreadRefs: designMap.declaredSpreadRefs,
+    declaredMasterRefs: designMap.declaredMasterRefs,
+    rawFiles: archive.rawFiles,
+    xmlParser,
+    layerVisibility: designMap.layerVisibility,
+    addFinding,
+  });
+  const { stories, storyMap } = classifyIdmlStories({
+    zipManifest: archive.zipManifest,
+    rawFiles: archive.rawFiles,
+    storyReferences: resolvedSpreads.storyReferences,
+    addFinding,
+  });
+  validateStoryThreadingAndFinalizeSafety({
+    stories,
+    storyMap,
+    textFrames: resolvedSpreads.textFrames,
+    findings,
+    addFinding,
+  });
+  const resources = parseIdmlResources(archive.rawFiles, xmlParser);
+  const validatedReport = IdmlInspectionReportSchema.parse(
+    buildInspectionReport({
+      options,
+      sha256,
+      totalUncompressedBytes: archive.totalUncompressedBytes,
+      idmlVersion: designMap.idmlVersion,
+      zipManifest: archive.zipManifest,
+      spreads: resolvedSpreads.spreads,
+      stories,
+      textFrames: resolvedSpreads.textFrames,
+      imageFrames: resolvedSpreads.imageFrames,
+      nestedGroupFramesCount: resolvedSpreads.nestedGroupFramesCount,
+      styles: resources.styles,
+      swatches: resources.swatches,
+      fonts: resources.fonts,
+      findings,
+    })
+  );
+  return buildValidatedArchiveSession({
+    sha256,
+    totalUncompressedBytes: archive.totalUncompressedBytes,
+    entries: archive.entries,
+    validatedReport,
+    spreadPageTransforms: resolvedSpreads.spreadPageTransforms,
+    duplicateSpreadPageIds: resolvedSpreads.duplicateSpreadPageIds,
+  });
+}
+
 export async function inspectIdmlArchiveSession(
   buffer: Buffer,
   options: IdmlParseOptions
@@ -178,95 +246,15 @@ export async function inspectIdmlArchiveSession(
 
   const scopeCache = getActiveArchiveSessionScopeCache();
   const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
-  if (scopeCache && cacheKey) {
-    const cached = scopeCache.get(cacheKey);
-    if (cached) {
-      return projectCachedSessionForOptions(cached, options);
-    }
+  const cached = scopeCache && cacheKey ? scopeCache.get(cacheKey) : undefined;
+  if (cached) {
+    return projectCachedSessionForOptions(cached, options);
   }
 
-  const { entries, totalUncompressedBytes, zipManifest, rawFiles } =
-    await discoverIdmlArchive(buffer, limits);
-
-  const xmlParser = createSafeXmlParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    parseTagValue: false,
-    trimValues: false,
-  });
-
-  const { findings, addFinding } = createFindingRecorder();
-  const { idmlVersion, layerVisibility, declaredSpreadRefs, declaredMasterRefs } =
-    parseDesignMapAndLayers(rawFiles, xmlParser, addFinding);
-
-  const {
-    spreads,
-    textFrames,
-    imageFrames,
-    spreadPageTransforms,
-    duplicateSpreadPageIds,
-    storyReferences,
-    nestedGroupFramesCount,
-  } = resolveSpreadsAndFrames({
-    zipManifest,
-    declaredSpreadRefs,
-    declaredMasterRefs,
-    rawFiles,
-    xmlParser,
-    layerVisibility,
-    addFinding,
-  });
-
-  const { stories, storyMap } = classifyIdmlStories({
-    zipManifest,
-    rawFiles,
-    storyReferences,
-    addFinding,
-  });
-
-  validateStoryThreadingAndFinalizeSafety({
-    stories,
-    storyMap,
-    textFrames,
-    findings,
-    addFinding,
-  });
-
-  const { styles, swatches, fonts } = parseIdmlResources(rawFiles, xmlParser);
-
-  const report = buildInspectionReport({
-    options,
-    sha256,
-    totalUncompressedBytes,
-    idmlVersion,
-    zipManifest,
-    spreads,
-    stories,
-    textFrames,
-    imageFrames,
-    nestedGroupFramesCount,
-    styles,
-    swatches,
-    fonts,
-    findings,
-  });
-
-  const validatedReport = IdmlInspectionReportSchema.parse(report);
-
-  const session = buildValidatedArchiveSession({
-    sha256,
-    totalUncompressedBytes,
-    entries,
-    validatedReport,
-    spreadPageTransforms,
-    duplicateSpreadPageIds,
-  });
-
-  if (scopeCache && cacheKey) {
-    if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
-      scopeCache.set(cacheKey, session);
-      return projectCachedSessionForOptions(session, options);
-    }
+  const session = await buildUncachedIdmlArchiveSession(buffer, options, sha256, limits);
+  if (scopeCache && cacheKey && scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
+    scopeCache.set(cacheKey, session);
+    return projectCachedSessionForOptions(session, options);
   }
 
   return session;
