@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { chmod, lstat, open, readdir, realpath } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { type FileHandle, chmod, lstat, open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   parseAndValidatePersistedWorkspace,
@@ -14,42 +14,86 @@ import {
   WORKSPACE,
 } from './backup-contracts.ts';
 
+const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set(APP_STORE_ROOTS);
+const ARTIFACT_OBJECT_KINDS = new Set(['source', 'derivative', 'report']);
+const ARTIFACT_BLOB_PATTERN = /^art_[a-f0-9-]{36}\.blob$/;
+const NATIVE_JOB_FILES = new Set(['jobs.snapshot', 'jobs.journal']);
+const NATIVE_JOB_RECOVERY_PATTERN = /^jobs\.recovery-tail\.[a-f0-9-]{36}$/;
+
+function hasUnsafePathSegment(parts: string[]): boolean {
+  return parts.some((part) => !part || part === '.' || part === '..');
+}
+
+function hasUnsafePathChars(value: string): boolean {
+  return value.includes('\\') || value.includes('\0');
+}
+
+function isValidSourceBlobName(name: string): boolean {
+  return name.endsWith('.blob') && SOURCE_ID.test(name.slice(0, -5));
+}
+
 function assertSafeApplicationRelativePath(value: string): string[] {
-  if (
-    typeof value !== 'string' ||
-    value.includes('\\') ||
-    value.includes('\0') ||
-    value.startsWith('/') ||
-    value.split('/').some((part) => !part || part === '.' || part === '..')
-  ) {
+  if (typeof value !== 'string' || value.startsWith('/')) {
     throw new Error('Application backup contains an unsafe path');
   }
-  return value.split('/');
+  if (hasUnsafePathChars(value)) {
+    throw new Error('Application backup contains an unsafe path');
+  }
+  const parts = value.split('/');
+  if (hasUnsafePathSegment(parts)) {
+    throw new Error('Application backup contains an unsafe path');
+  }
+  return parts;
 }
+
+function isValidProjectsFilePath(parts: string[]): boolean {
+  if (parts.length === 1) return parts[0] === WORKSPACE;
+  return parts.length === 2 && parts[0] === SOURCES && isValidSourceBlobName(parts[1]!);
+}
+
+function isValidArtifactsFilePath(parts: string[]): boolean {
+  if (parts.length === 1) return parts[0] === 'artifact-manifest-v1.json';
+  return (
+    parts.length === 3 &&
+    parts[0] === 'objects' &&
+    ARTIFACT_OBJECT_KINDS.has(parts[1]!) &&
+    ARTIFACT_BLOB_PATTERN.test(parts[2]!)
+  );
+}
+
+function isValidNativeJobsFilePath(parts: string[]): boolean {
+  if (parts.length !== 1) return false;
+  const name = parts[0]!;
+  return NATIVE_JOB_FILES.has(name) || NATIVE_JOB_RECOVERY_PATTERN.test(name);
+}
+
+const APPLICATION_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boolean> = new Map([
+  ['projects-v1', isValidProjectsFilePath],
+  ['artifacts-v1', isValidArtifactsFilePath],
+  ['native-jobs-v1', isValidNativeJobsFilePath],
+]);
 
 export function validateApplicationFilePath(value: string): void {
   const [store, ...parts] = assertSafeApplicationRelativePath(value);
-  if (store === 'projects-v1') {
-    if (parts.length === 1 && parts[0] === WORKSPACE) return;
-    if (parts.length === 2 && parts[0] === SOURCES && SOURCE_ID.test(parts[1]!.slice(0, -5)) && parts[1]!.endsWith('.blob')) return;
+  const validator = store ? APPLICATION_STORE_VALIDATORS.get(store) : undefined;
+  if (!validator || !validator(parts)) {
+    throw new Error('Application backup contains an unsupported store path');
   }
-  if (store === 'artifacts-v1') {
-    if (parts.length === 1 && parts[0] === 'artifact-manifest-v1.json') return;
-    if (parts.length === 3 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!) && /^art_[a-f0-9-]{36}\.blob$/.test(parts[2]!)) return;
+}
+
+function isValidApplicationDirectoryPath(target: { store: string; parts: string[] }): boolean {
+  const { store, parts } = target;
+  if (parts.length === 0) return APP_STORE_ROOT_SET.has(store);
+  if (store === 'projects-v1') return parts.length === 1 && parts[0] === SOURCES;
+  if (store === 'artifacts-v1' && parts[0] === 'objects') {
+    return parts.length === 1 || (parts.length === 2 && ARTIFACT_OBJECT_KINDS.has(parts[1]!));
   }
-  if (store === 'native-jobs-v1') {
-    if (parts.length === 1 && ['jobs.snapshot', 'jobs.journal'].includes(parts[0]!)) return;
-    if (parts.length === 1 && /^jobs\.recovery-tail\.[a-f0-9-]{36}$/.test(parts[0]!)) return;
-  }
-  throw new Error('Application backup contains an unsupported store path');
+  return false;
 }
 
 export function validateApplicationPath(value: string): void {
   const [store, ...parts] = assertSafeApplicationRelativePath(value);
-  if (APP_STORE_ROOTS.includes(store as (typeof APP_STORE_ROOTS)[number]) && parts.length === 0) return;
-  if (store === 'projects-v1' && parts.length === 1 && parts[0] === SOURCES) return;
-  if (store === 'artifacts-v1' && parts.length === 1 && parts[0] === 'objects') return;
-  if (store === 'artifacts-v1' && parts.length === 2 && parts[0] === 'objects' && ['source', 'derivative', 'report'].includes(parts[1]!)) return;
+  if (store && isValidApplicationDirectoryPath({ store, parts })) return;
   validateApplicationFilePath(value);
 }
 
@@ -65,27 +109,31 @@ export function parseWorkspace(bytes: Buffer): ValidatedPersistedWorkspace {
 
 export function validateBackupPath(value: string): void {
   if (value === WORKSPACE) return;
-  if (
-    !value.startsWith(`${SOURCES}/`) ||
-    value.includes('\\') ||
-    value.includes('\0') ||
-    value.split('/').some((part) => !part || part === '.' || part === '..') ||
-    !SOURCE_ID.test(value.slice(SOURCES.length + 1, -5)) ||
-    !value.endsWith('.blob')
-  ) {
+  if (!value.startsWith(`${SOURCES}/`) || hasUnsafePathChars(value)) {
+    throw new Error('Backup manifest contains an unsafe path');
+  }
+  const parts = value.split('/');
+  const sourceName = value.slice(SOURCES.length + 1);
+  if (hasUnsafePathSegment(parts) || !isValidSourceBlobName(sourceName)) {
     throw new Error('Backup manifest contains an unsafe path');
   }
 }
 
 export function checkedLimit(value: number, ceiling: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 1 || value > ceiling) {
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`Invalid ${label} limit`);
+  }
+  if (value < 1 || value > ceiling) {
     throw new Error(`Invalid ${label} limit`);
   }
   return value;
 }
 
 export function requireAbsolute(value: string, label: string): string {
-  if (typeof value !== 'string' || !value || value.includes('\0') || !isAbsolute(value)) {
+  if (typeof value !== 'string' || !value) {
+    throw new Error(`${label} must be absolute`);
+  }
+  if (value.includes('\0') || !isAbsolute(value)) {
     throw new Error(`${label} must be absolute`);
   }
   const resolved = resolve(value);
@@ -95,10 +143,15 @@ export function requireAbsolute(value: string, label: string): string {
   return resolved;
 }
 
+function isOwnedDirectory(metadata: Stats): boolean {
+  if (!metadata.isDirectory() || metadata.isSymbolicLink()) return false;
+  return ownedByCurrentUser(metadata.uid);
+}
+
 export async function requirePrivateDirectory(value: string, label: string): Promise<string> {
   const root = requireAbsolute(value, label);
   const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o077) !== 0 || !ownedByCurrentUser(metadata.uid)) {
+  if (!isOwnedDirectory(metadata) || (metadata.mode & 0o077) !== 0) {
     throw new Error(`${label} must be an owner-only, owned, non-symlink directory`);
   }
   return await realpath(root);
@@ -107,56 +160,66 @@ export async function requirePrivateDirectory(value: string, label: string): Pro
 export async function requireDirectory(value: string, label: string): Promise<string> {
   const root = requireAbsolute(value, label);
   const metadata = await lstat(root);
-  if (!metadata.isDirectory() || metadata.isSymbolicLink() || !ownedByCurrentUser(metadata.uid)) {
+  if (!isOwnedDirectory(metadata)) {
     throw new Error(`${label} must be an owned, non-symlink directory`);
   }
   return await realpath(root);
 }
 
+function isOwnedPrivateRegularFile(check: { stat: Stats; maxBytes: number }): boolean {
+  const { stat, maxBytes } = check;
+  if (!stat.isFile() || stat.nlink !== 1) return false;
+  if (stat.size > maxBytes || (stat.mode & 0o077) !== 0) return false;
+  return ownedByCurrentUser(stat.uid);
+}
+
+function isSameInode(expected: Stats, actual: Stats): boolean {
+  return expected.dev === actual.dev && expected.ino === actual.ino;
+}
+
+function isUnchangedPrivateFile(check: {
+  before: Stats;
+  after: Stats;
+  maxBytes: number;
+  byteLength?: number;
+}): boolean {
+  const { before, after, maxBytes, byteLength } = check;
+  if (after.isSymbolicLink() || !isOwnedPrivateRegularFile({ stat: after, maxBytes })) return false;
+  if (!isSameInode(before, after)) return false;
+  return byteLength === undefined || after.size === byteLength;
+}
+
+async function readAndVerifyOpenPrivateFile(request: {
+  file: FileHandle;
+  filePath: string;
+  before: Stats;
+  maxBytes: number;
+  label: string;
+}): Promise<Buffer> {
+  const { file, filePath, before, maxBytes, label } = request;
+  const after = await file.stat();
+  if (!isUnchangedPrivateFile({ before, after, maxBytes })) {
+    throw new Error(`${label} changed while being read`);
+  }
+  const bytes = await file.readFile();
+  if (bytes.length !== after.size) {
+    throw new Error(`${label} changed while being read`);
+  }
+  const finalStat = await lstat(filePath);
+  if (!isUnchangedPrivateFile({ before: after, after: finalStat, maxBytes, byteLength: bytes.length })) {
+    throw new Error(`${label} changed while being read`);
+  }
+  return bytes;
+}
+
 export async function readPrivateFile(value: string, maxBytes: number, label: string): Promise<Buffer> {
   const before = await lstat(value);
-  if (
-    !before.isFile() ||
-    before.isSymbolicLink() ||
-    before.nlink !== 1 ||
-    (before.mode & 0o077) !== 0 ||
-    !ownedByCurrentUser(before.uid) ||
-    before.size > maxBytes
-  ) {
+  if (before.isSymbolicLink() || !isOwnedPrivateRegularFile({ stat: before, maxBytes })) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
   }
   const file = await open(value, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const after = await file.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
-    const bytes = await file.readFile();
-    if (bytes.length !== after.size) {
-      throw new Error(`${label} changed while being read`);
-    }
-    const finalStat = await lstat(value);
-    if (
-      !finalStat.isFile() ||
-      finalStat.isSymbolicLink() ||
-      finalStat.nlink !== 1 ||
-      (finalStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalStat.uid) ||
-      finalStat.dev !== after.dev ||
-      finalStat.ino !== after.ino ||
-      finalStat.size !== bytes.length
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
-    return bytes;
+    return await readAndVerifyOpenPrivateFile({ file, filePath: value, before, maxBytes, label });
   } finally {
     await file.close();
   }
@@ -193,12 +256,17 @@ export async function syncTreeDirectories(root: string): Promise<void> {
   await syncDirectory(root);
 }
 
+function isEnoentError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  return 'code' in error && error.code === 'ENOENT';
+}
+
 export async function exists(value: string): Promise<boolean> {
   try {
     await lstat(value);
     return true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if (isEnoentError(error)) return false;
     throw error;
   }
 }
