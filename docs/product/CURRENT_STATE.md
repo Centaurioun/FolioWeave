@@ -20,3 +20,6 @@ Yeniden açılan INDD için dış bağlantıların kök sayımları ve eksik fon
 - npm run lint geçti. npm test ilk denemede Node yolundaki boşluk nedeniyle sahte PDF aracını başlatamadı. Aynı Node 22.23.3 çalıştırılabilir dosyası boşluksuz özel geçici yola kopyalanıp cmp ile doğrulandı. Tekrarda 1791/1791 geçti. Sentetik imzalı paketin CLI üzerinden yeni dizine çıkarılması da geçti.
 - İki yeni kökte yapısal açılış ve değişiklik denemeleri geçti. Yeni üretimde onaylı görselin zamanı yerleştirme öncesi ZIP hassasiyetine ayarlanır ve yeniden açılışta kıyaslanır. Yeni paket manifestinde saklanır. Yerel teslimde eski özel biçim bağımsız envanterle sınandı. Canlı Adobe açılışı, eski klasörden bağımsızlık, tüm şablon varlıklarının taşınması ve baskı onayı açık.
 - Bağlı MCP oturumu inceleme anında proposals ve inbox için false döndürdü. Uygulamayı P26 çalışma kopyasına bağlı izole pilotla eşleştirmeden mevcut oturumu bu sürümün kabulü olarak kullanma.
+
+
+735673b6 sürümünden üretim derlemesiyle izole yerel pilot başlatıldı. MCP gelen kutusu ve öneriler etkin. Üç Word kopyası ve bir IDML görüldü. Eşleştirme kullanıcı tarafından bildirildi. Proje talebini get_proposal_status üzerinden kontrol et. Yeni Word taraması 144 türev kopyayla çalıştı. 183 paragraf eşleşti.

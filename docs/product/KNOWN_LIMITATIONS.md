@@ -6,3 +6,6 @@
 4. Dizgi düzeltmeleri pilotun çerçeve ölçüleri ve kaynak boşluklarına özgüydü. Sayfa numaralarını, Story kimliklerini veya satır aralıklarını ürüne sabitleme. Paragraf veya imza silme. Kaynak imzası ve kenardaki yazar adı birlikte görünüyorsa editöre göster.
 5. Word derlemesi tam içerik sadakatini kanıtlamaz. 144 girdiden biri boş, 143 derlendi, bunların 56'sı inceleme istedi. Hangi dosyanın son editoryal sürüm olduğunu sıralamadan çıkarma.
 6. Mevcut 89. sayı görüldü. Gelecekteki kör denemede yalnızca önceki sayılardan kurallar çıkar. Mevcut eşlemeleri ve hedef sayfadaki verileri modele veya planlayıcıya girdi olarak verme. Tamamen bağımsız kabul için daha önce görülmemiş bir sayı da kullan.
+
+
+Yan parça metni ve yer imleri artık ayrı uyarı verir. Bu metinler için aktarım onayı verilmedi. Geçici pilotta eşleştirme, proje onayı ve yerel çalıştırma farklı işlemlerdir.

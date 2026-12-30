@@ -2,7 +2,7 @@
 
 Ürün tabanı [PR 392](https://github.com/Centaurioun/FolioWeave/pull/392) ile birleşen `acb4b720d03764df12850b0abe64a6c528ca4731`. Bu bir başlangıç kaydıdır. Önce AGENTS.md ve canlı Git durumunu kontrol et. Ana çalışma kopyasını, kullanıcı değişikliklerini ve başka dalları koru. Eski çalışmaların yetkileri devralınmaz.
 
-**Önce çalışma ağacını koru.** 65632c10 üzerinde commit edilmemiş ürün kodu, yeni modüller ve testler var. V01 ve V03–V08 için [yerel kanıtı](ACCEPTANCE_CRITERIA.md) ve [çalıştırma notunu](MCP_AND_CLI.md) kullan. P29–P31 hazırlığı yol haritasında. P26–P28 kapanmadı.
+**Önce çalışma ağacını koru.** İlk yerel dilim 735673b6. Sonraki dilimde Word yan parçaları ayrıştırıldı. İzole pilotun MCP ve editör süreçleri aynı veri dizinine bağlı. Bekleyen işlemi yeni anahtarla yineleme. V01 ve V03–V08 için [yerel kanıtı](ACCEPTANCE_CRITERIA.md) ve [çalıştırma notunu](MCP_AND_CLI.md) kullan. P29–P31 hazırlığı yol haritasında. P26–P28 kapanmadı.
 
 **Sıradaki iş P26.1 canlı kabul.** Eşlenmiş ve yeni sürüme bağlı izole pilotta onaylı türev için eski şablon bağlantılarının kimlik, kaynak ve hak eşlemesini tamamla. Mevcut yerel ZIP çıkarma yolu InDesign dosyasının bağlantılarını kendiliğinden değiştirmez. Kullanıcı onayı olmadan otomatik yeniden bağlama yapma.
 

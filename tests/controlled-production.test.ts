@@ -138,3 +138,23 @@ test('a formatted spacer remains at its source position without shifting the nex
   assert.deepEqual(report.issues.find(i=>i.code==='blank_paragraph')?.firstSourcePositions,[1]);
   assert.ok(!report.issues.some(i=>i.code==='paragraph_alignment'));
 });
+
+test('Word headers, footers and bookmarks stay visible without shifting body positions', async () => {
+  const {default:JSZip}=await import('jszip');
+  const {parseDocxBuffer}=await import('../packages/docx-core/src/index.ts');
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  zip.file('word/document.xml',`<w:document xmlns:w="${ns}"><w:body><w:p><w:bookmarkStart w:id="1" w:name="Keep"/><w:bookmarkEnd w:id="1"/></w:p><w:p><w:r><w:t>Body</w:t></w:r></w:p></w:body></w:document>`);
+  for (const [part,tag] of [['header1','hdr'],['footer1','ftr']]) {
+    zip.file('word/'+part+'.xml',`<w:${tag} xmlns:w="${ns}"><w:p><w:r><w:t>Private ${tag}</w:t></w:r></w:p></w:${tag}>`);
+  }
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'a.docx',articleId:'a',sourceFileId:'f'});
+  const report=await inspectManuscriptSource('f',article.sourceSha256,article,bytes);
+  const codes=report.issues.map(i=>i.code);
+  assert.equal(report.status,'blocked');
+  assert.ok(codes.includes('header_text') && codes.includes('footer_text') && codes.includes('bookmark'));
+  assert.ok(!codes.includes('paragraph_alignment'));
+  assert.ok(!JSON.stringify(report).includes('Private'));
+});

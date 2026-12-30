@@ -5,6 +5,7 @@ const groups = {
   paragraph_alignment:'alignment', table:'tables', note:'notes', media:'images', hyperlink:'links',
   revision:'revisions', field:'fields', paragraph_property:'styles', run_property:'styles',
   unsupported_content:'unsupported', editorial_structure:'structure', review_required:'review',
+  header_text:'headers', footer_text:'footers', other_part_text:'otherParts', bookmark:'bookmarks',
   character_style:'styles', blank_paragraph:'spacing',
 } as const satisfies Record<ManuscriptIssue,string>;
 

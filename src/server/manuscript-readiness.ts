@@ -169,7 +169,8 @@ export function isReviewSpacer(block: DocxFidelityBlock) {
   const markOnly = block.kind === 'paragraph' && block.text === '' && !block.runs.length &&
     !block.revisions.length && !block.media.length && !block.noteReferences.length &&
     !block.hyperlinks.length && !block.fieldReferences.length && block.classification !== 'unsupported' &&
-    block.unsupportedConstructs.every(c => c.startsWith('paragraph-property:'));
+    block.unsupportedConstructs.every(c => c.startsWith('paragraph-property:') ||
+      c.startsWith('run-property:') || /^unhandled-word-element:w:bookmark(Start|End)$/.test(c));
   return markOnly || !hasCompiledBlockContent(block);
 }
 
@@ -189,6 +190,17 @@ function inspectCompiledBlocks(params: {
   for (const [index, block] of ir.blocks.entries()) {
     const position = index + 1;
     positions.set(block.id, position);
+    // Extra package text is evidence, not a body segment. Keep it on hold even
+    // when the body is otherwise a character-for-character match.
+    if (block.sourcePart !== 'word/document.xml') {
+      const code = /^word\/header\d*\.xml$/i.test(block.sourcePart) ? 'header_text'
+        : /^word\/footer\d*\.xml$/i.test(block.sourcePart) ? 'footer_text' : 'other_part_text';
+      recordIssue(issues, code, position);
+      continue;
+    }
+    if (block.unsupportedConstructs.some(c => /^(?:unhandled-word-element:)?w:bookmark(Start|End)$/.test(c))) {
+      recordIssue(issues, 'bookmark', position);
+    }
     if (isReviewSpacer(block)) {
       recordIssue(issues, 'blank_paragraph', position);
       continue;

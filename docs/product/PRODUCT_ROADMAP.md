@@ -36,3 +36,6 @@ Bunlar çalışma paketleridir. Her pakette mevcut işlevi önce doğrula, eksik
 | P31 | `packages/issue-planner/src/article-classification.ts`, `packages/design-dna/src/retrieval/filters.ts` ve `engine.ts` | Eşit puan, uygun aday yokluğu ve aynı çerçeveye iki yazı durumunda gerekçeler korunmalı ve atama beklemeli. |
 
 İlk karşılaştırmada 86–88 referanslarını ayrı özet listesiyle dondur. 89 tasarımını, pilot eşlemelerini ve önceden ölçülmüş hedefleri sıralama girdisinden çıkar. Gerçek profil onayı alınmadı.
+
+
+P27 kapsamında üstbilgi, altbilgi ve yer imi grupları geldi. Sonraki kontrol desteklenmeyen ana gövde blokları. P29 için profilin yayıma ve referans baytlarına bağlılığını dizgi öncesi yeniden denetle.

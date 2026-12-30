@@ -30,3 +30,6 @@ Başlangıç durumları yalnız belirtilen kapsama aittir. Her koşu için sür�
 | V01 | 144 kaynak özeti, 143 derleme, 1 boş. 56 kapsam incelemesi dışında kalan 87 dosyadan 68'i şablon önizleme kontrolünü geçti, 19'u durdu. | Biçim, nesne, açıklanamayan uyumsuzluk ve editör kararları. Önizleme onay değildir. |
 | V03–V05 | Üç kaynağın 183 paragrafı eski altı Story beklentisiyle birebir karşılaştırıldı. Taşma ve kesinti sentetik testleri geçti. | Yeni yerel dizgi, sınırlı düzeltme, geri alma ve yeniden açma. |
 | V06–V08 | Önceki yerel paket iki yeni kökte 87 öğe ve 84 tarihle doğrulandı. Her iki kökte tarih değişimi ve eksik dosya denendi. InDesign durumu ve yanlış kök gözlemi simüle edildi. | Eski kaynak erişilemezken gerçek 105 bağlantı, font aralıkları, PDF, görsel inceleme ve iki yeni açılış. |
+
+
+V01 güncellemesi. 17 dosyada altbilgi, 3 dosyada üstbilgi, 101 dosyada yer imi var. Gruplar örtüşüyor. 13 dosyada hizalama incelemesi kaldı. Bunlardan 12 tanesinde desteklenmeyen içerik ve birinde görsel var. 68 şablon önizlemesi geçti. V13 için yalnızca izole gelen kutusu ve öneri gönderimi doğrulandı.
