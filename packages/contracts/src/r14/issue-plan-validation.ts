@@ -1,55 +1,74 @@
 import { z } from 'zod';
 
-export interface VersionedIssuePlanSectionConstraintInput {
+export interface IssuePlanValidationArticle {
+  articleId: string;
+  sectionLabel: string;
+  sectionId?: string;
+  targetIssueFileId?: string | null;
+}
+
+export interface IssuePlanValidationSectionConstraint {
   sectionId: string;
   sectionLabel: string;
   orderIndex?: number;
+  lockedStartPage?: number;
+  startPageParity?: 'recto' | 'verso' | 'any';
+  fixedPageCount?: number;
   minPageBudget?: number;
   maxPageBudget?: number;
-  fixedPageCount?: number;
-  lockedStartPage?: number;
-  startPageParity?: 'any' | 'recto' | 'verso';
 }
 
-export interface VersionedIssuePlanArticleInput {
-  articleId: string;
-  sectionId?: string;
-  sectionLabel: string;
-}
-
-export interface VersionedIssuePlanValidationInput {
+export interface IssuePlanValidationInput {
+  derivedFrom?: {
+    purpose: 'manuscript-revision' | 'continuation' | 'profile-template';
+  };
+  publicationTemplate?: {
+    layoutFileId: string;
+    layoutSha256: string;
+    referenceHashes: string[];
+  };
+  plannedImages?: ReadonlyArray<{
+    layoutFileId: string;
+    layoutSha256: string;
+  }>;
   status: string;
   nativeLayoutVerified: boolean;
   targetPageBudget: number;
-  articles: readonly VersionedIssuePlanArticleInput[];
-  sectionConstraints?: readonly VersionedIssuePlanSectionConstraintInput[];
+  articles: ReadonlyArray<IssuePlanValidationArticle>;
+  sectionConstraints?: ReadonlyArray<IssuePlanValidationSectionConstraint>;
 }
 
-export function validateVersionedIssuePlan(
-  plan: VersionedIssuePlanValidationInput,
-  ctx: z.RefinementCtx
-): void {
-  if (plan.status === 'native-verified' && !plan.nativeLayoutVerified) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['status'],
-      message: 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED',
-    });
+function validatePublicationTemplate(plan: IssuePlanValidationInput, ctx: z.RefinementCtx): void {
+  const template = plan.publicationTemplate;
+  if (plan.derivedFrom?.purpose === 'profile-template' && !template) {
+    ctx.addIssue({ code: 'custom', path: ['publicationTemplate'], message: 'PROFILE_TEMPLATE_REQUIRED' });
   }
+  if (!template) return;
 
-  const constraints = plan.sectionConstraints;
-  if (!constraints) {
-    plan.articles.forEach((article, index) => {
-      if (article.sectionId) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['articles', index, 'sectionId'], message: 'SECTION_CONSTRAINT_MISSING' });
-      }
-    });
-    return;
+  if (!template.referenceHashes.includes(template.layoutSha256) ||
+      new Set(template.referenceHashes).size !== template.referenceHashes.length) {
+    ctx.addIssue({ code: 'custom', path: ['publicationTemplate'], message: 'INVALID_PROFILE_REFERENCES' });
   }
+  plan.articles.forEach((article, index) => {
+    if (article.targetIssueFileId && article.targetIssueFileId !== template.layoutFileId) {
+      ctx.addIssue({ code: 'custom', path: ['articles', index, 'targetIssueFileId'], message: 'PROFILE_LAYOUT_MISMATCH' });
+    }
+  });
+  if (plan.plannedImages?.some((image) => image.layoutFileId !== template.layoutFileId ||
+      image.layoutSha256 !== template.layoutSha256)) {
+    ctx.addIssue({ code: 'custom', path: ['plannedImages'], message: 'PROFILE_IMAGE_LAYOUT_MISMATCH' });
+  }
+}
 
-  const sectionsById = new Map<string, VersionedIssuePlanSectionConstraintInput>();
-  const membership = new Map<string, string[]>();
-  const sectionLabels = new Set(constraints.map((section) => section.sectionLabel));
+function validateSectionConstraintEntries(
+  plan: IssuePlanValidationInput,
+  constraints: ReadonlyArray<IssuePlanValidationSectionConstraint>,
+  ctx: z.RefinementCtx,
+): {
+  sectionsById: Map<string, IssuePlanValidationSectionConstraint>;
+  minimumCommittedPages: number;
+} {
+  const sectionsById = new Map<string, IssuePlanValidationSectionConstraint>();
   let minimumCommittedPages = 0;
   const orderIndexes = new Set<number>();
 
@@ -91,9 +110,17 @@ export function validateVersionedIssuePlan(
     }
   });
 
-  if (minimumCommittedPages > plan.targetPageBudget) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints'], message: 'SECTION_MINIMUMS_EXCEED_ISSUE_BUDGET' });
-  }
+  return { sectionsById, minimumCommittedPages };
+}
+
+function validateArticleSectionMembership(
+  plan: IssuePlanValidationInput,
+  constraints: ReadonlyArray<IssuePlanValidationSectionConstraint>,
+  sectionsById: ReadonlyMap<string, IssuePlanValidationSectionConstraint>,
+  sectionLabels: ReadonlySet<string>,
+  ctx: z.RefinementCtx,
+): void {
+  const membership = new Map<string, string[]>();
 
   plan.articles.forEach((article, index) => {
     if (article.sectionId) {
@@ -118,7 +145,12 @@ export function validateVersionedIssuePlan(
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints', index, 'sectionId'], message: 'SECTION_WITHOUT_MEMBERS' });
     }
   });
+}
 
+function validateOrderedSectionStarts(
+  constraints: ReadonlyArray<IssuePlanValidationSectionConstraint>,
+  ctx: z.RefinementCtx,
+): void {
   const orderedSections = constraints
     .map((section, index) => ({ section, stableOrder: section.orderIndex ?? index }))
     .sort((a, b) => a.stableOrder - b.stableOrder);
@@ -131,4 +163,36 @@ export function validateVersionedIssuePlan(
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints'], message: 'SECTION_ORDER_START_CONFLICT' });
     }
   }
+}
+
+export function validateVersionedIssuePlan(plan: IssuePlanValidationInput, ctx: z.RefinementCtx): void {
+  if (plan.status === 'native-verified' && !plan.nativeLayoutVerified) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['status'],
+      message: 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED',
+    });
+  }
+
+  validatePublicationTemplate(plan, ctx);
+
+  const constraints = plan.sectionConstraints;
+  if (!constraints) {
+    plan.articles.forEach((article, index) => {
+      if (article.sectionId) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['articles', index, 'sectionId'], message: 'SECTION_CONSTRAINT_MISSING' });
+      }
+    });
+    return;
+  }
+
+  const sectionLabels = new Set(constraints.map((section) => section.sectionLabel));
+  const { sectionsById, minimumCommittedPages } = validateSectionConstraintEntries(plan, constraints, ctx);
+
+  if (minimumCommittedPages > plan.targetPageBudget) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['sectionConstraints'], message: 'SECTION_MINIMUMS_EXCEED_ISSUE_BUDGET' });
+  }
+
+  validateArticleSectionMembership(plan, constraints, sectionsById, sectionLabels, ctx);
+  validateOrderedSectionStarts(constraints, ctx);
 }
