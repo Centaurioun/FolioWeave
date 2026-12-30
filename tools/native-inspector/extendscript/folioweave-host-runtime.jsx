@@ -1488,6 +1488,10 @@
         if (readUniformTracking(edits[v].story) !== 0 || String(edits[v].story.contents) !== edits[v].original ||
             edits[v].story.overflows !== true) throw new Error("fit-restore-failed");
       }
+      if (failure && failure.message === "fit-limit-reached") {
+        return { ok:true, operation:"fit-limit-restored", documentId:docId,
+          position:edits[touched - 1].position, maximum:max };
+      }
       throw failure;
     }
   }

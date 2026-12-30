@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { NativeInspectionEnvelopeSchema } from './native-inspection-validation.ts';
 
+const TWO_BYTE_ESCAPE_CODES = new Set([0x22, 0x5c, 0x08, 0x09, 0x0a, 0x0c, 0x0d]);
+
 function boundedEnumerableKeys(value: object, limit: number): string[] | undefined {
   const keys: string[] = [];
   for (const key in value) {
@@ -10,18 +12,29 @@ function boundedEnumerableKeys(value: object, limit: number): string[] | undefin
   return keys;
 }
 
+function isValidSurrogatePair(value: string, index: number, code: number): boolean {
+  if (code < 0xd800 || code > 0xdbff || index + 1 >= value.length) return false;
+  const nextCode = value.charCodeAt(index + 1);
+  return nextCode >= 0xdc00 && nextCode <= 0xdfff;
+}
+
+function measureCodeUnitBytes(value: string, index: number, code: number): { bytes: number; skipNext: boolean } {
+  if (TWO_BYTE_ESCAPE_CODES.has(code)) return { bytes: 2, skipNext: false };
+  if (code < 0x20) return { bytes: 6, skipNext: false };
+  if (code < 0x80) return { bytes: 1, skipNext: false };
+  if (code < 0x800) return { bytes: 2, skipNext: false };
+  if (isValidSurrogatePair(value, index, code)) return { bytes: 4, skipNext: true };
+  if (code >= 0xd800 && code <= 0xdfff) return { bytes: 6, skipNext: false };
+  return { bytes: 3, skipNext: false };
+}
+
 function measureJsonStringBytes(value: string, maxBytes: number): number {
   if (value.length > maxBytes) return maxBytes + 1;
   let bytes = 2;
   for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) bytes += 2;
-    else if (code < 0x20) bytes += 6;
-    else if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i += 1; }
-    else if (code >= 0xd800 && code <= 0xdfff) bytes += 6;
-    else bytes += 3;
+    const step = measureCodeUnitBytes(value, i, value.charCodeAt(i));
+    bytes += step.bytes;
+    if (step.skipNext) i += 1;
     if (bytes > maxBytes) return maxBytes + 1;
   }
   return bytes;
@@ -35,18 +48,22 @@ interface JsonWalkState {
   serializedBytes: number;
 }
 
+function readOwnDataProperty(value: object, key: string): { ok: true; value: unknown } | { ok: false } {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (!descriptor || !('value' in descriptor)) return { ok: false };
+  return { ok: true, value: descriptor.value };
+}
+
 function pushBoundedArrayChildren(value: unknown[], depth: number, state: JsonWalkState): boolean {
   if (value.length > 10000) return false;
   const keys = boundedEnumerableKeys(value, 10000) ?? [];
-  if (keys.length !== value.length) return false;
-  if (keys.some((key, index) => key !== String(index))) return false;
+  if (keys.length !== value.length || keys.some((key, index) => key !== String(index))) return false;
   state.serializedBytes += 2 + Math.max(0, keys.length - 1);
   if (state.serializedBytes > state.maxBytes) return false;
   for (let i = keys.length - 1; i >= 0; i -= 1) {
-    const key = keys[i]!;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !('value' in descriptor)) return false;
-    state.stack.push({ value: descriptor.value, depth: depth + 1 });
+    const prop = readOwnDataProperty(value, keys[i]!);
+    if (!prop.ok) return false;
+    state.stack.push({ value: prop.value, depth: depth + 1 });
   }
   return true;
 }
@@ -59,13 +76,44 @@ function pushBoundedObjectChildren(value: object, depth: number, state: JsonWalk
   if (state.serializedBytes > state.maxBytes) return false;
   for (let i = boundedKeys.length - 1; i >= 0; i -= 1) {
     const key = boundedKeys[i]!;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !('value' in descriptor)) return false;
+    const prop = readOwnDataProperty(value, key);
+    if (!prop.ok) return false;
     state.serializedBytes += measureJsonStringBytes(key, state.maxBytes) + 1;
     if (state.serializedBytes > state.maxBytes) return false;
-    state.stack.push({ value: descriptor.value, depth: depth + 1 });
+    state.stack.push({ value: prop.value, depth: depth + 1 });
   }
   return true;
+}
+
+function accountPrimitiveBytes(value: unknown, state: JsonWalkState): 'handled' | 'invalid' | 'composite' {
+  if (value === null) {
+    state.serializedBytes += 4;
+    return 'handled';
+  }
+  if (typeof value === 'string') {
+    state.serializedBytes += measureJsonStringBytes(value, state.maxBytes);
+    return state.serializedBytes > state.maxBytes ? 'invalid' : 'handled';
+  }
+  if (typeof value === 'boolean') {
+    state.serializedBytes += value ? 4 : 5;
+    return 'handled';
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'invalid';
+    state.serializedBytes += String(value).length;
+    return 'handled';
+  }
+  return typeof value === 'object' ? 'composite' : 'invalid';
+}
+
+function enterCompositeValue(value: object, depth: number, state: JsonWalkState): boolean {
+  if (state.ancestors.has(value) || state.rejectObject?.(value)) return false;
+  if (Object.getOwnPropertySymbols(value).length > 0) return false;
+  state.ancestors.add(value);
+  state.stack.push({ value, depth, exit: true });
+  return Array.isArray(value)
+    ? pushBoundedArrayChildren(value, depth, state)
+    : pushBoundedObjectChildren(value, depth, state);
 }
 
 function inspectBoundedAcyclicJsonValue(
@@ -83,27 +131,15 @@ function inspectBoundedAcyclicJsonValue(
   let visited = 0;
   while (state.stack.length > 0) {
     const entry = state.stack.pop()!;
-    const value = entry.value;
-    if (entry.exit) { state.ancestors.delete(value as object); continue; }
-    if (entry.weight) state.serializedBytes += entry.weight;
-    if (++visited > 250000 || entry.depth > 32 || state.serializedBytes > state.maxBytes) return false;
-    if (value === null) { state.serializedBytes += 4; continue; }
-    if (typeof value === 'string') {
-      state.serializedBytes += measureJsonStringBytes(value, state.maxBytes);
-      if (state.serializedBytes > state.maxBytes) return false;
+    if (entry.exit) {
+      state.ancestors.delete(entry.value as object);
       continue;
     }
-    if (typeof value === 'boolean') { state.serializedBytes += value ? 4 : 5; continue; }
-    if (typeof value === 'number') { if (!Number.isFinite(value)) return false; state.serializedBytes += String(value).length; continue; }
-    if (typeof value !== 'object' || state.ancestors.has(value)) return false;
-    if (state.rejectObject?.(value)) return false;
-    if (Object.getOwnPropertySymbols(value).length > 0) return false;
-    state.ancestors.add(value);
-    state.stack.push({ value, depth: entry.depth, exit: true });
-    const ok = Array.isArray(value)
-      ? pushBoundedArrayChildren(value, entry.depth, state)
-      : pushBoundedObjectChildren(value, entry.depth, state);
-    if (!ok) return false;
+    if (entry.weight) state.serializedBytes += entry.weight;
+    if (++visited > 250000 || entry.depth > 32 || state.serializedBytes > state.maxBytes) return false;
+    const kind = accountPrimitiveBytes(entry.value, state);
+    if (kind === 'handled') continue;
+    if (kind === 'invalid' || !enterCompositeValue(entry.value as object, entry.depth, state)) return false;
   }
   return true;
 }
