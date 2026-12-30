@@ -19,7 +19,7 @@ export interface DesignDnaEraRouteDeps {
   isProjectWriterAuthorityError: (err: unknown) => boolean;
 }
 
-export function registerDesignDnaEraRoutes(
+export function registerDesignDnaActiveEraRoute(
   app: express.Express,
   deps: DesignDnaEraRouteDeps
 ): void {
@@ -29,28 +29,6 @@ export function registerDesignDnaEraRoutes(
     isStandardLoopbackApiRequest,
     isProjectWriterAuthorityError,
   } = deps;
-
-  app.post('/api/projects/:projectId/design-dna/extract', (req, res) => {
-    if (!isStandardLoopbackApiRequest(req)) {
-      return res.status(403).json({ error: 'DESIGN_DNA_LOCAL_ORIGIN_REQUIRED' });
-    }
-    res.setHeader('Cache-Control', 'no-store');
-    const parsed = DesignDnaExtractRequestSchema.safeParse(req.body ?? {});
-    if (!parsed.success) {
-      return res.status(400).json({
-        error: parsed.error.issues.map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`).join(' | '),
-      });
-    }
-    try {
-      const result = repository.extractDesignDna(req.params.projectId, parsed.data);
-      return res.json(result);
-    } catch (err) {
-      if (isProjectWriterAuthorityError(err)) throw err;
-      const message = (err as Error).message;
-      const status = message.startsWith('PROJE_BULUNAMADI') ? 404 : 422;
-      return res.status(status).json({ error: message });
-    }
-  });
 
   app.post('/api/projects/:projectId/design-dna/active-era', (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) {
