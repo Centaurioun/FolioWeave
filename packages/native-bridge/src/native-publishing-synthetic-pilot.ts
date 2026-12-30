@@ -143,32 +143,31 @@ export interface SyntheticNativePublishingPilotEvidence {
 
 type AcquiredDurableHostLock = Awaited<ReturnType<typeof acquireDurableHostLock>>;
 
-async function validateSyntheticPilotPreconditions(
+function assertNoUnauthenticatedHostClaimPromotion(
+  hostClaim: SyntheticHostObservationClaim | undefined,
+): void {
+  if (!hostClaim) return;
+
+  const wantsNativeVerified = hostClaim.requestedProofClassification === 'native-app-verified';
+  const isUnauthenticatedHostObserved =
+    hostClaim.trust === 'host-observed' && hostClaim.authenticatedWorkerVerified !== true;
+  if (wantsNativeVerified || isUnauthenticatedHostObserved) {
+    throw new SyntheticPilotError(
+      'ERR_UNAUTHENTICATED_HOST_CLAIM_PROMOTION',
+      'Unauthenticated or synthetic host-observed claims cannot be promoted to native-app-verified.',
+      {
+        trust: hostClaim.trust,
+        requestedProofClassification: hostClaim.requestedProofClassification ?? null,
+        authenticatedWorkerVerified: Boolean(hostClaim.authenticatedWorkerVerified),
+      },
+    );
+  }
+}
+
+function assertValidSyntheticPilotApproval(
   input: SyntheticNativePublishingPilotInput,
   nowMs: number,
-): Promise<{
-  readonly validatedHostIdentity: string;
-  readonly recoveryStore: DurableRecoveryStore;
-}> {
-  // 1. Refuse any attempt to promote unauthenticated/host-observed claims to native-app-verified.
-  if (input.hostClaim) {
-    const wantsNativeVerified = input.hostClaim.requestedProofClassification === 'native-app-verified';
-    const isUnauthenticatedHostObserved =
-      input.hostClaim.trust === 'host-observed' && input.hostClaim.authenticatedWorkerVerified !== true;
-    if (wantsNativeVerified || isUnauthenticatedHostObserved) {
-      throw new SyntheticPilotError(
-        'ERR_UNAUTHENTICATED_HOST_CLAIM_PROMOTION',
-        'Unauthenticated or synthetic host-observed claims cannot be promoted to native-app-verified.',
-        {
-          trust: input.hostClaim.trust,
-          requestedProofClassification: input.hostClaim.requestedProofClassification ?? null,
-          authenticatedWorkerVerified: Boolean(input.hostClaim.authenticatedWorkerVerified),
-        },
-      );
-    }
-  }
-
-  // 2. Validate approval status, expiration, actor, and scope (fail closed).
+): void {
   const { approval } = input;
   if (!approval || approval.status !== 'approved') {
     throw new SyntheticPilotError(
@@ -201,21 +200,27 @@ async function validateSyntheticPilotPreconditions(
       'Approval scope does not match the requested project, document, story, version, or fingerprint.',
     );
   }
+}
 
-  // 3. Validate host identity against approved allowlist (when provided).
-  let validatedHostIdentity: string;
+function assertAllowedPilotHostIdentity(
+  hostIdentity: string,
+  allowedHostIdentities?: readonly string[],
+): string {
   try {
-    validatedHostIdentity = validateHostIdentity(input.hostIdentity, input.allowedHostIdentities);
+    return validateHostIdentity(hostIdentity, allowedHostIdentities);
   } catch (err) {
     throw new SyntheticPilotError(
       'ERR_HOST_IDENTITY_NOT_ALLOWLISTED',
       err instanceof Error ? err.message : String(err),
     );
   }
+}
 
-  // 4. Refuse blind retry if a prior recovery barrier exists for this job.
-  const recoveryStore = input.recoveryStore ?? new DurableRecoveryStore(input.workspaceRoot);
-  const existingRecord = await recoveryStore.getJobRecord(input.jobId);
+async function assertNoPriorRecoveryRecord(
+  jobId: string,
+  recoveryStore: DurableRecoveryStore,
+): Promise<void> {
+  const existingRecord = await recoveryStore.getJobRecord(jobId);
   try {
     assertNoAutoRetryAllowed(existingRecord);
   } catch (err) {
@@ -227,19 +232,115 @@ async function validateSyntheticPilotPreconditions(
   if (existingRecord) {
     throw new SyntheticPilotError(
       'ERR_AUTO_RETRY_FORBIDDEN',
-      `Job ${input.jobId} already has a durable recovery record in state ${existingRecord.state}; replay is forbidden.`,
+      `Job ${jobId} already has a durable recovery record in state ${existingRecord.state}; replay is forbidden.`,
     );
   }
+}
+
+async function validateSyntheticPilotPreconditions(
+  input: SyntheticNativePublishingPilotInput,
+  nowMs: number,
+): Promise<{
+  readonly validatedHostIdentity: string;
+  readonly recoveryStore: DurableRecoveryStore;
+}> {
+  // 1. Refuse any attempt to promote unauthenticated/host-observed claims to native-app-verified.
+  assertNoUnauthenticatedHostClaimPromotion(input.hostClaim);
+
+  // 2. Validate approval status, expiration, actor, and scope (fail closed).
+  assertValidSyntheticPilotApproval(input, nowMs);
+
+  // 3. Validate host identity against approved allowlist (when provided).
+  const validatedHostIdentity = assertAllowedPilotHostIdentity(
+    input.hostIdentity,
+    input.allowedHostIdentities,
+  );
+
+  // 4. Refuse blind retry if a prior recovery barrier exists for this job.
+  const recoveryStore = input.recoveryStore ?? new DurableRecoveryStore(input.workspaceRoot);
+  await assertNoPriorRecoveryRecord(input.jobId, recoveryStore);
 
   return { validatedHostIdentity, recoveryStore };
 }
 
-type SyntheticBarrierRecorder = (params: {
+type SyntheticBarrierParams = {
   readonly primaryError: unknown;
   readonly reason: string;
   readonly stage: string;
   readonly extraRecordDetails?: Record<string, unknown>;
-}) => Promise<PostDispatchBarrierDiagnostics>;
+};
+
+type SyntheticBarrierRecorder = (params: SyntheticBarrierParams) => Promise<PostDispatchBarrierDiagnostics>;
+
+async function persistRecoveryBarrier(
+  recoveryStore: DurableRecoveryStore,
+  jobId: string,
+  params: SyntheticBarrierParams,
+): Promise<{ readonly persisted: boolean; readonly error?: string }> {
+  try {
+    await recoveryStore.recordTransition(jobId, 'UNKNOWN_RECOVERY_BARRIER', {
+      details: {
+        error: params.reason,
+        step: params.stage,
+        ...params.extraRecordDetails,
+      },
+    });
+    return { persisted: true };
+  } catch (storeErr) {
+    return {
+      persisted: false,
+      error: storeErr instanceof Error ? storeErr.message : String(storeErr),
+    };
+  }
+}
+
+async function notifyUnknownOutcomeHook(
+  claimHooks: SyntheticPilotClaimHooks | undefined,
+  reason: string,
+): Promise<{ readonly notified: boolean; readonly error?: string }> {
+  if (!claimHooks?.onUnknownOutcome) {
+    return { notified: false };
+  }
+  try {
+    await claimHooks.onUnknownOutcome(reason);
+    return { notified: true };
+  } catch (hookErr) {
+    return {
+      notified: false,
+      error: hookErr instanceof Error ? hookErr.message : String(hookErr),
+    };
+  }
+}
+
+async function escalateSyntheticHostLock(
+  lock: AcquiredDurableHostLock,
+  params: SyntheticBarrierParams,
+  recoveryBarrierPersisted: boolean,
+  recoveryBarrierError?: string,
+  unknownOutcomeHookError?: string,
+): Promise<{ readonly escalated: boolean; readonly error?: string }> {
+  try {
+    const lockDetails: Record<string, unknown> = {
+      error: params.reason,
+      step: params.stage,
+      recoveryBarrierPersisted,
+      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
+      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
+    };
+    if (lock.state === 'dispatched' || lock.state === 'response-received') {
+      await lock.transitionState('unknown-outcome', lockDetails);
+    }
+    if (lock.state === 'unknown-outcome') {
+      await lock.transitionState('reconciliation-required', lockDetails);
+    }
+    return { escalated: lock.state === 'reconciliation-required' };
+  } catch (escErr) {
+    return {
+      escalated: false,
+      error: escErr instanceof Error ? escErr.message : String(escErr),
+    };
+  }
+}
 
 function createSyntheticBarrierRecorder(context: {
   readonly input: SyntheticNativePublishingPilotInput;
@@ -251,66 +352,64 @@ function createSyntheticBarrierRecorder(context: {
 
   return async (params) => {
     markPreserveLock();
-    let recoveryBarrierPersisted = false;
-    let recoveryBarrierError: string | undefined;
-    try {
-      await recoveryStore.recordTransition(input.jobId, 'UNKNOWN_RECOVERY_BARRIER', {
-        details: {
-          error: params.reason,
-          step: params.stage,
-          ...params.extraRecordDetails,
-        },
-      });
-      recoveryBarrierPersisted = true;
-    } catch (storeErr) {
-      recoveryBarrierError = storeErr instanceof Error ? storeErr.message : String(storeErr);
-    }
-
-    let unknownOutcomeNotified = false;
-    let unknownOutcomeHookError: string | undefined;
-    if (input.claimHooks?.onUnknownOutcome) {
-      try {
-        await input.claimHooks.onUnknownOutcome(params.reason);
-        unknownOutcomeNotified = true;
-      } catch (hookErr) {
-        unknownOutcomeHookError = hookErr instanceof Error ? hookErr.message : String(hookErr);
-      }
-    }
-
-    let hostLockEscalated = false;
-    let hostLockEscalationError: string | undefined;
-    try {
-      const lockDetails: Record<string, unknown> = {
-        error: params.reason,
-        step: params.stage,
-        recoveryBarrierPersisted,
-        ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
-        ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
-      };
-      if (lock.state === 'dispatched' || lock.state === 'response-received') {
-        await lock.transitionState('unknown-outcome', lockDetails);
-      }
-      if (lock.state === 'unknown-outcome') {
-        await lock.transitionState('reconciliation-required', lockDetails);
-      }
-      hostLockEscalated = lock.state === 'reconciliation-required';
-    } catch (escErr) {
-      hostLockEscalationError = escErr instanceof Error ? escErr.message : String(escErr);
-    }
+    const barrier = await persistRecoveryBarrier(recoveryStore, input.jobId, params);
+    const notification = await notifyUnknownOutcomeHook(input.claimHooks, params.reason);
+    const escalation = await escalateSyntheticHostLock(
+      lock,
+      params,
+      barrier.persisted,
+      barrier.error,
+      notification.error,
+    );
 
     const diagnostics: PostDispatchBarrierDiagnostics = {
       stage: params.stage,
-      recoveryBarrierPersisted,
-      ...(recoveryBarrierError ? { recoveryBarrierError } : {}),
-      unknownOutcomeNotified,
-      ...(unknownOutcomeHookError ? { unknownOutcomeHookError } : {}),
-      hostLockEscalated,
+      recoveryBarrierPersisted: barrier.persisted,
+      ...(barrier.error ? { recoveryBarrierError: barrier.error } : {}),
+      unknownOutcomeNotified: notification.notified,
+      ...(notification.error ? { unknownOutcomeHookError: notification.error } : {}),
+      hostLockEscalated: escalation.escalated,
       hostLockStateAfter: lock.state,
-      ...(hostLockEscalationError ? { hostLockEscalationError } : {}),
+      ...(escalation.error ? { hostLockEscalationError: escalation.error } : {}),
     };
     attachBarrierDiagnostics(params.primaryError, diagnostics);
     return diagnostics;
   };
+}
+
+async function verifySingleFileImmutability(params: {
+  readonly filePath: string;
+  readonly before: FileDigestAndStat;
+  readonly label: 'Materialization' | 'Source DOCX';
+  readonly stage: string;
+  readonly recordSyntheticBarrier: SyntheticBarrierRecorder;
+}): Promise<FileDigestAndStat> {
+  const { filePath, before, label, stage, recordSyntheticBarrier } = params;
+  let after: FileDigestAndStat;
+  try {
+    after = await verifyAndHashRegularFile(filePath);
+  } catch (verifyErr) {
+    await recordSyntheticBarrier({
+      primaryError: verifyErr,
+      reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+      stage,
+    });
+    throw verifyErr;
+  }
+  if (after.sha256 !== before.sha256) {
+    const reason = `${label} byte tampering detected: before=${before.sha256}, after=${after.sha256}`;
+    const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
+      sha256Before: before.sha256,
+      sha256After: after.sha256,
+    });
+    await recordSyntheticBarrier({
+      primaryError: pilotErr,
+      reason,
+      stage,
+    });
+    throw pilotErr;
+  }
+  return after;
 }
 
 async function verifySyntheticPilotSourceImmutability(params: {
@@ -324,57 +423,24 @@ async function verifySyntheticPilotSourceImmutability(params: {
 }> {
   const { input, materializationBefore, sourceDocxBefore, recordSyntheticBarrier } = params;
 
-  let materializationAfter: FileDigestAndStat;
-  try {
-    materializationAfter = await verifyAndHashRegularFile(input.materializationPath);
-  } catch (verifyErr) {
-    await recordSyntheticBarrier({
-      primaryError: verifyErr,
-      reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
-      stage: 'source-integrity-check-failed',
-    });
-    throw verifyErr;
-  }
-  if (materializationAfter.sha256 !== materializationBefore.sha256) {
-    const reason = `Materialization byte tampering detected: before=${materializationBefore.sha256}, after=${materializationAfter.sha256}`;
-    const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
-      sha256Before: materializationBefore.sha256,
-      sha256After: materializationAfter.sha256,
-    });
-    await recordSyntheticBarrier({
-      primaryError: pilotErr,
-      reason,
-      stage: 'source-integrity-check-failed',
-    });
-    throw pilotErr;
-  }
+  const materializationAfter = await verifySingleFileImmutability({
+    filePath: input.materializationPath,
+    before: materializationBefore,
+    label: 'Materialization',
+    stage: 'source-integrity-check-failed',
+    recordSyntheticBarrier,
+  });
 
-  let sourceDocxAfter: FileDigestAndStat | null = null;
-  if (input.sourceDocxPath) {
-    try {
-      sourceDocxAfter = await verifyAndHashRegularFile(input.sourceDocxPath);
-    } catch (verifyErr) {
-      await recordSyntheticBarrier({
-        primaryError: verifyErr,
-        reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
-        stage: 'source-docx-integrity-check-failed',
-      });
-      throw verifyErr;
-    }
-  }
-  if (sourceDocxBefore && sourceDocxAfter && sourceDocxAfter.sha256 !== sourceDocxBefore.sha256) {
-    const reason = `Source DOCX byte tampering detected: before=${sourceDocxBefore.sha256}, after=${sourceDocxAfter.sha256}`;
-    const pilotErr = new SyntheticPilotError('ERR_SOURCE_TAMPERED', reason, {
-      sha256Before: sourceDocxBefore.sha256,
-      sha256After: sourceDocxAfter.sha256,
-    });
-    await recordSyntheticBarrier({
-      primaryError: pilotErr,
-      reason,
-      stage: 'source-docx-integrity-check-failed',
-    });
-    throw pilotErr;
-  }
+  const sourceDocxAfter =
+    input.sourceDocxPath && sourceDocxBefore
+      ? await verifySingleFileImmutability({
+          filePath: input.sourceDocxPath,
+          before: sourceDocxBefore,
+          label: 'Source DOCX',
+          stage: 'source-docx-integrity-check-failed',
+          recordSyntheticBarrier,
+        })
+      : null;
 
   return { materializationAfter, sourceDocxAfter };
 }
@@ -444,6 +510,185 @@ function buildSyntheticPilotEvidence(params: {
   });
 }
 
+function computeCatalogRequestDigest(params: {
+  readonly input: SyntheticNativePublishingPilotInput;
+  readonly runId: string;
+  readonly materializationBefore: FileDigestAndStat;
+  readonly sourceDocxBefore: FileDigestAndStat | null;
+}): string {
+  const { input, runId, materializationBefore, sourceDocxBefore } = params;
+  return createHash('sha256')
+    .update(JSON.stringify({
+      jobId: input.jobId,
+      runId,
+      approvalId: input.approval.approvalId,
+      actorId: input.actorId,
+      projectId: input.projectId,
+      documentId: input.documentId,
+      targetStoryId: input.targetStoryId,
+      issuePlanId: input.issuePlanId,
+      issuePlanVersion: input.issuePlanVersion,
+      materializationSha256: materializationBefore.sha256,
+      sourceDocxSha256: sourceDocxBefore?.sha256 ?? null,
+    }), 'utf8')
+    .digest('hex');
+}
+
+function computeSyntheticEvidenceDigest(params: {
+  readonly input: SyntheticNativePublishingPilotInput;
+  readonly runId: string;
+  readonly validatedHostIdentity: string;
+  readonly materializationBefore: FileDigestAndStat;
+  readonly sourceDocxBefore: FileDigestAndStat | null;
+  readonly workerRequestDigest: string;
+}): string {
+  const {
+    input,
+    runId,
+    validatedHostIdentity,
+    materializationBefore,
+    sourceDocxBefore,
+    workerRequestDigest,
+  } = params;
+  return createHash('sha256')
+    .update(JSON.stringify({
+      jobId: input.jobId,
+      runId,
+      claimId: input.claimHooks?.claimId ?? null,
+      evidenceMode: 'synthetic-pilot-only',
+      proofClassification: 'synthetic-mock-receipt',
+      nativeMutationEnabled: false,
+      nativeCommandDispatches: 0,
+      nativeLayoutVerified: false,
+      hostContacted: false,
+      hostIdentity: validatedHostIdentity,
+      actorId: input.actorId,
+      approvalId: input.approval.approvalId,
+      targetStoryId: input.targetStoryId,
+      materializationSha256: materializationBefore.sha256,
+      sourceDocxSha256: sourceDocxBefore?.sha256 ?? null,
+      workerRequestDigest,
+    }), 'utf8')
+    .digest('hex');
+}
+
+async function acquirePilotHostLock(params: {
+  readonly input: SyntheticNativePublishingPilotInput;
+  readonly workspaceRealRoot: string;
+  readonly validatedHostIdentity: string;
+}): Promise<AcquiredDurableHostLock> {
+  const { input, workspaceRealRoot, validatedHostIdentity } = params;
+  try {
+    return await acquireDurableHostLock(input.jobId, {
+      workspaceRoot: workspaceRealRoot,
+      lockFilePath: input.hostLockPath,
+      hostIdentity: validatedHostIdentity,
+      allowedHostIdentities: input.allowedHostIdentities,
+      heartbeatIntervalMs: 0,
+    });
+  } catch (err) {
+    throw new SyntheticPilotError(
+      'ERR_HOST_LOCK_UNAVAILABLE',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+async function executeSyntheticReadinessWorkerWithBarrier(params: {
+  readonly input: SyntheticNativePublishingPilotInput;
+  readonly runId: string;
+  readonly workspaceRealRoot: string;
+  readonly materializationBefore: FileDigestAndStat;
+  readonly sourceDocxBefore: FileDigestAndStat | null;
+  readonly catalogRequestDigest: string;
+  readonly lifecycleEvents: SyntheticLifecycleEvent[];
+  readonly recordSyntheticBarrier: SyntheticBarrierRecorder;
+}): Promise<SyntheticReadinessReceipt> {
+  const {
+    input,
+    runId,
+    workspaceRealRoot,
+    materializationBefore,
+    sourceDocxBefore,
+    catalogRequestDigest,
+    lifecycleEvents,
+    recordSyntheticBarrier,
+  } = params;
+
+  try {
+    return await runSyntheticReadinessWorker(
+      {
+        jobId: input.jobId,
+        scope: {
+          projectId: input.projectId,
+          documentId: input.documentId,
+          sourceArtifactId: sourceDocxBefore ? `src-${input.jobId}` : `mat-${input.jobId}`,
+          sourceSha256: sourceDocxBefore?.sha256 ?? materializationBefore.sha256,
+          derivativeArtifactId: input.materializationId,
+          issuePlanId: input.issuePlanId,
+          issuePlanVersion: input.issuePlanVersion,
+          catalogRequestDigest,
+        },
+        materialization: {
+          materializationId: input.materializationId,
+          fileName: path.basename(materializationBefore.canonicalPath),
+          sha256: materializationBefore.sha256,
+          sizeBytes: materializationBefore.sizeBytes,
+          device: materializationBefore.device,
+          inode: materializationBefore.inode,
+          linkCount: 1,
+          workspaceRoot: workspaceRealRoot,
+          absolutePath: materializationBefore.canonicalPath,
+        },
+        deadlineMs: input.deadlineMs ?? 10_000,
+      },
+      {
+        lockPath: input.workerLockPath,
+        spawn: input.workerOptions?.spawn,
+        timeoutMs: input.workerOptions?.timeoutMs,
+        signal: input.workerOptions?.signal,
+        sessionId: input.workerOptions?.sessionId,
+        nonce: input.workerOptions?.nonce,
+        now: input.workerOptions?.now,
+        onLifecycle: async (ev) => {
+          lifecycleEvents.push(ev);
+          await input.workerOptions?.onLifecycle?.(ev);
+        },
+      },
+    );
+  } catch (workerErr) {
+    const reason = workerErr instanceof Error ? workerErr.message : String(workerErr);
+    const diagnostics = await recordSyntheticBarrier({
+      primaryError: workerErr,
+      reason,
+      stage: 'synthetic-worker-unknown-outcome',
+      extraRecordDetails: { nativeCommandDispatches: 0 },
+    });
+    const barrierPhrase = diagnostics.recoveryBarrierPersisted
+      ? 'lock preserved and recovery barrier recorded'
+      : 'lock preserved (recovery barrier persistence failed; see diagnostics)';
+    const pilotErr = new SyntheticPilotError(
+      'ERR_SYNTHETIC_WORKER_UNKNOWN_OUTCOME',
+      `Synthetic worker failed or timed out after dispatch; ${barrierPhrase} (no auto-retry): ${reason}`,
+      { jobId: input.jobId, runId, barrierDiagnostics: diagnostics },
+    );
+    attachBarrierDiagnostics(pilotErr, diagnostics);
+    throw pilotErr;
+  }
+}
+
+function shouldReleasePilotHostLock(
+  preserveLock: boolean,
+  lockState: AcquiredDurableHostLock['state'],
+): boolean {
+  return (
+    !preserveLock &&
+    lockState !== 'dispatched' &&
+    lockState !== 'unknown-outcome' &&
+    lockState !== 'reconciliation-required'
+  );
+}
+
 /**
  * Runs a fail-closed synthetic end-to-end publishing pilot:
  * approval -> claim admission -> host allowlist -> recovery barrier check ->
@@ -468,38 +713,19 @@ export async function runSyntheticNativePublishingPilot(
     : null;
   const workspaceRealRoot = await realpath(path.resolve(input.workspaceRoot));
 
-  const catalogRequestDigest = createHash('sha256')
-    .update(JSON.stringify({
-      jobId: input.jobId,
-      runId,
-      approvalId: input.approval.approvalId,
-      actorId: input.actorId,
-      projectId: input.projectId,
-      documentId: input.documentId,
-      targetStoryId: input.targetStoryId,
-      issuePlanId: input.issuePlanId,
-      issuePlanVersion: input.issuePlanVersion,
-      materializationSha256: materializationBefore.sha256,
-      sourceDocxSha256: sourceDocxBefore?.sha256 ?? null,
-    }), 'utf8')
-    .digest('hex');
+  const catalogRequestDigest = computeCatalogRequestDigest({
+    input,
+    runId,
+    materializationBefore,
+    sourceDocxBefore,
+  });
 
   // 6. Acquire durable host lock (fails closed on contention, symlink, multi-link, corrupt, or dead-PID barrier).
-  let lock: AcquiredDurableHostLock;
-  try {
-    lock = await acquireDurableHostLock(input.jobId, {
-      workspaceRoot: workspaceRealRoot,
-      lockFilePath: input.hostLockPath,
-      hostIdentity: validatedHostIdentity,
-      allowedHostIdentities: input.allowedHostIdentities,
-      heartbeatIntervalMs: 0,
-    });
-  } catch (err) {
-    throw new SyntheticPilotError(
-      'ERR_HOST_LOCK_UNAVAILABLE',
-      err instanceof Error ? err.message : String(err),
-    );
-  }
+  const lock = await acquirePilotHostLock({
+    input,
+    workspaceRealRoot,
+    validatedHostIdentity,
+  });
 
   let preserveLock = false;
   const lifecycleEvents: SyntheticLifecycleEvent[] = [];
@@ -544,67 +770,16 @@ export async function runSyntheticNativePublishingPilot(
     });
 
     // 7. Run isolated synthetic readiness worker (hostContacted: false).
-    let workerReceipt: SyntheticReadinessReceipt;
-    try {
-      workerReceipt = await runSyntheticReadinessWorker(
-        {
-          jobId: input.jobId,
-          scope: {
-            projectId: input.projectId,
-            documentId: input.documentId,
-            sourceArtifactId: sourceDocxBefore ? `src-${input.jobId}` : `mat-${input.jobId}`,
-            sourceSha256: sourceDocxBefore?.sha256 ?? materializationBefore.sha256,
-            derivativeArtifactId: input.materializationId,
-            issuePlanId: input.issuePlanId,
-            issuePlanVersion: input.issuePlanVersion,
-            catalogRequestDigest,
-          },
-          materialization: {
-            materializationId: input.materializationId,
-            fileName: path.basename(materializationBefore.canonicalPath),
-            sha256: materializationBefore.sha256,
-            sizeBytes: materializationBefore.sizeBytes,
-            device: materializationBefore.device,
-            inode: materializationBefore.inode,
-            linkCount: 1,
-            workspaceRoot: workspaceRealRoot,
-            absolutePath: materializationBefore.canonicalPath,
-          },
-          deadlineMs: input.deadlineMs ?? 10_000,
-        },
-        {
-          lockPath: input.workerLockPath,
-          spawn: input.workerOptions?.spawn,
-          timeoutMs: input.workerOptions?.timeoutMs,
-          signal: input.workerOptions?.signal,
-          sessionId: input.workerOptions?.sessionId,
-          nonce: input.workerOptions?.nonce,
-          now: input.workerOptions?.now,
-          onLifecycle: async (ev) => {
-            lifecycleEvents.push(ev);
-            await input.workerOptions?.onLifecycle?.(ev);
-          },
-        },
-      );
-    } catch (workerErr) {
-      const reason = workerErr instanceof Error ? workerErr.message : String(workerErr);
-      const diagnostics = await recordSyntheticBarrier({
-        primaryError: workerErr,
-        reason,
-        stage: 'synthetic-worker-unknown-outcome',
-        extraRecordDetails: { nativeCommandDispatches: 0 },
-      });
-      const barrierPhrase = diagnostics.recoveryBarrierPersisted
-        ? 'lock preserved and recovery barrier recorded'
-        : 'lock preserved (recovery barrier persistence failed; see diagnostics)';
-      const pilotErr = new SyntheticPilotError(
-        'ERR_SYNTHETIC_WORKER_UNKNOWN_OUTCOME',
-        `Synthetic worker failed or timed out after dispatch; ${barrierPhrase} (no auto-retry): ${reason}`,
-        { jobId: input.jobId, runId, barrierDiagnostics: diagnostics },
-      );
-      attachBarrierDiagnostics(pilotErr, diagnostics);
-      throw pilotErr;
-    }
+    const workerReceipt = await executeSyntheticReadinessWorkerWithBarrier({
+      input,
+      runId,
+      workspaceRealRoot,
+      materializationBefore,
+      sourceDocxBefore,
+      catalogRequestDigest,
+      lifecycleEvents,
+      recordSyntheticBarrier,
+    });
 
     try {
       await input.afterWorkerHook?.();
@@ -627,27 +802,14 @@ export async function runSyntheticNativePublishingPilot(
 
     // 9. Build honestly labeled, deterministic synthetic evidence.
     const capturedAt = new Date((input.now ?? Date.now)()).toISOString();
-    const digestPayload = {
-      jobId: input.jobId,
+    const evidenceDigest = computeSyntheticEvidenceDigest({
+      input,
       runId,
-      claimId: input.claimHooks?.claimId ?? null,
-      evidenceMode: 'synthetic-pilot-only',
-      proofClassification: 'synthetic-mock-receipt',
-      nativeMutationEnabled: false,
-      nativeCommandDispatches: 0,
-      nativeLayoutVerified: false,
-      hostContacted: false,
-      hostIdentity: validatedHostIdentity,
-      actorId: input.actorId,
-      approvalId: input.approval.approvalId,
-      targetStoryId: input.targetStoryId,
-      materializationSha256: materializationBefore.sha256,
-      sourceDocxSha256: sourceDocxBefore?.sha256 ?? null,
+      validatedHostIdentity,
+      materializationBefore,
+      sourceDocxBefore,
       workerRequestDigest: workerReceipt.requestDigest,
-    };
-    const evidenceDigest = createHash('sha256')
-      .update(JSON.stringify(digestPayload), 'utf8')
-      .digest('hex');
+    });
 
     await recoveryStore.recordTransition(input.jobId, 'COMPLETED', {
       details: {
@@ -679,7 +841,7 @@ export async function runSyntheticNativePublishingPilot(
       capturedAt,
     });
   } finally {
-    if (!preserveLock && lock.state !== 'dispatched' && lock.state !== 'unknown-outcome' && lock.state !== 'reconciliation-required') {
+    if (shouldReleasePilotHostLock(preserveLock, lock.state)) {
       await lock.release('synthetic-pilot-complete');
     }
   }

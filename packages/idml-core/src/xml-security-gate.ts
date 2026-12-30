@@ -188,6 +188,28 @@ function decodeUtf16LeBytes(slice: Buffer, entryPath: string): string {
   return slice.toString('utf16le');
 }
 
+function isAsciiDeclaredEncoding(declared: string): boolean {
+  return declared === 'us-ascii' || declared === 'ascii';
+}
+
+function decodeUtf8Strict(slice: Buffer, entryPath: string): string {
+  try {
+    return utf8FatalDecoder.decode(slice);
+  } catch {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz UTF-8 bayt dizisi içeriyor.`,
+    );
+  }
+}
+
+function assertNoXmlNulBytes(text: string, entryPath: string): void {
+  if (text.includes('\0')) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
+    );
+  }
+}
+
 function validateDeclaredXmlEncoding(
   text: string,
   detectedEncoding: SupportedXmlEncoding,
@@ -198,8 +220,10 @@ function validateDeclaredXmlEncoding(
   if (!match) return;
   const declared = match[1]!.trim().toLowerCase();
   if (detectedEncoding === 'utf-8') {
-    const asciiDeclaration = declared === 'us-ascii' || declared === 'ascii';
-    if (!ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) || (asciiDeclaration && /[^\x00-\x7f]/.test(text))) {
+    if (
+      !ALLOWED_UTF8_DECLARED_ENCODINGS.has(declared) ||
+      (isAsciiDeclaredEncoding(declared) && /[^\x00-\x7f]/.test(text))
+    ) {
       throw new Error(
         `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen XML kodlaması bildiriyor ("${match[1]}").`,
       );
@@ -249,6 +273,41 @@ function validateXml10Characters(text: string, entryPath: string): void {
   }
 }
 
+function assertSupported4ByteEncodingPrefix(buf: Buffer, entryPath: string): void {
+  if (buf.byteLength < 4) return;
+  const b0 = buf[0]!;
+  const b1 = buf[1]!;
+  const b2 = buf[2]!;
+  const b3 = buf[3]!;
+
+  // UTF-32BE BOM (00 00 FE FF) or UTF-32LE BOM (FF FE 00 00)
+  if (
+    (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff) ||
+    (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00)
+  ) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`,
+    );
+  }
+
+  // BOM-less UTF-32BE (00 00 00 xx) or UTF-32LE (xx 00 00 00)
+  if (
+    (b0 === 0x00 && b1 === 0x00 && b2 === 0x00 && b3 !== 0x00) ||
+    (b0 !== 0x00 && b1 === 0x00 && b2 === 0x00 && b3 === 0x00)
+  ) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`,
+    );
+  }
+
+  // EBCDIC "<?xm" (4C 6F A7 94)
+  if (b0 === 0x4c && b1 === 0x6f && b2 === 0xa7 && b3 === 0x94) {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen EBCDIC XML kodlaması içeriyor.`,
+    );
+  }
+}
+
 /**
  * Detects UTF-8, UTF-16LE, and UTF-16BE BOMs or NUL-byte patterns, decodes to
  * a JS UTF-16 string, and rejects unsupported encodings (UTF-32, EBCDIC,
@@ -267,39 +326,7 @@ export function detectAndDecodeXmlBuffer(
   }
 
   // 1. Check 4-byte unsupported signatures BEFORE 2-byte BOMs (UTF-32LE starts with FF FE 00 00)
-  if (len >= 4) {
-    const b0 = buf[0]!;
-    const b1 = buf[1]!;
-    const b2 = buf[2]!;
-    const b3 = buf[3]!;
-
-    // UTF-32BE BOM (00 00 FE FF) or UTF-32LE BOM (FF FE 00 00)
-    if (
-      (b0 === 0x00 && b1 === 0x00 && b2 === 0xfe && b3 === 0xff) ||
-      (b0 === 0xff && b1 === 0xfe && b2 === 0x00 && b3 === 0x00)
-    ) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`,
-      );
-    }
-
-    // BOM-less UTF-32BE (00 00 00 xx) or UTF-32LE (xx 00 00 00)
-    if (
-      (b0 === 0x00 && b1 === 0x00 && b2 === 0x00 && b3 !== 0x00) ||
-      (b0 !== 0x00 && b1 === 0x00 && b2 === 0x00 && b3 === 0x00)
-    ) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen UTF-32 XML kodlaması içeriyor.`,
-      );
-    }
-
-    // EBCDIC "<?xm" (4C 6F A7 94)
-    if (b0 === 0x4c && b1 === 0x6f && b2 === 0xa7 && b3 === 0x94) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" desteklenmeyen EBCDIC XML kodlaması içeriyor.`,
-      );
-    }
-  }
+  assertSupported4ByteEncodingPrefix(buf, entryPath);
 
   let encoding: SupportedXmlEncoding = 'utf-8';
   let text: string;
@@ -309,13 +336,7 @@ export function detectAndDecodeXmlBuffer(
   if (len >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
     hasBom = true;
     encoding = 'utf-8';
-    try {
-      text = utf8FatalDecoder.decode(buf.subarray(3));
-    } catch {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz UTF-8 bayt dizisi içeriyor.`,
-      );
-    }
+    text = decodeUtf8Strict(buf.subarray(3), entryPath);
   } else if (len >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
     hasBom = true;
     encoding = 'utf-16be';
@@ -344,26 +365,91 @@ export function detectAndDecodeXmlBuffer(
     text = decodeUtf16LeBytes(buf, entryPath);
   } else {
     encoding = 'utf-8';
-    try {
-      text = utf8FatalDecoder.decode(buf);
-    } catch {
+    text = decodeUtf8Strict(buf, entryPath);
+  }
+
+  assertNoXmlNulBytes(text, entryPath);
+  validateXml10Characters(text, entryPath);
+  validateDeclaredXmlEncoding(text, encoding, entryPath, hasBom);
+
+  return { text, encoding };
+}
+
+function scanBangConstruct(xmlText: string, lt: number, entryPath: string): number {
+  const len = xmlText.length;
+  if (xmlText.startsWith('<!--', lt)) {
+    const end = xmlText.indexOf('-->', lt + 4);
+    if (end === -1) {
       throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" geçersiz UTF-8 bayt dizisi içeriyor.`,
+        `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML yorumu tespit edildi.`,
+      );
+    }
+    return end + 3;
+  }
+
+  if (xmlText.startsWith('<![CDATA[', lt)) {
+    const end = xmlText.indexOf(']]>', lt + 9);
+    if (end === -1) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış CDATA bölümü tespit edildi.`,
+      );
+    }
+    return end + 3;
+  }
+
+  // Check for forbidden DTD / entity declarations: <!DOCTYPE, <!ENTITY, <!ELEMENT, <!ATTLIST
+  let kwStart = lt + 2;
+  while (kwStart < len && isAsciiWhitespace(xmlText.charCodeAt(kwStart))) {
+    kwStart += 1;
+  }
+  let kwEnd = kwStart;
+  while (kwEnd < len && isAsciiLetter(xmlText.charCodeAt(kwEnd))) {
+    kwEnd += 1;
+  }
+  if (kwEnd > kwStart) {
+    const keyword = xmlText.slice(kwStart, kwEnd).toUpperCase();
+    const boundaryOk = kwEnd >= len || !isAsciiWordChar(xmlText.charCodeAt(kwEnd));
+    if (boundaryOk && FORBIDDEN_DTD_KEYWORDS.has(keyword)) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`,
       );
     }
   }
 
-  if (text.includes('\0')) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
-    );
+  const declEnd = xmlText.indexOf('>', lt + 2);
+  return declEnd === -1 ? -1 : declEnd + 1;
+}
+
+function scanOpeningOrSelfClosingTag(
+  xmlText: string,
+  lt: number,
+  nextCode: number,
+): { nextIndex: number; isSelfClosing: boolean } | null {
+  const len = xmlText.length;
+  let j = lt + 2;
+  let quote = 0;
+  let lastNonWsOutsideQuote = nextCode;
+
+  while (j < len) {
+    const ch = xmlText.charCodeAt(j);
+    if (quote !== 0) {
+      if (ch === quote) quote = 0;
+    } else if (ch === 0x22 /* " */ || ch === 0x27 /* ' */) {
+      quote = ch;
+      lastNonWsOutsideQuote = ch;
+    } else if (ch === 0x3e /* > */) {
+      break;
+    } else if (!isAsciiWhitespace(ch)) {
+      lastNonWsOutsideQuote = ch;
+    }
+    j += 1;
   }
 
-  validateXml10Characters(text, entryPath);
-
-  validateDeclaredXmlEncoding(text, encoding, entryPath, hasBom);
-
-  return { text, encoding };
+  if (j >= len) return null;
+  return {
+    nextIndex: j + 1,
+    isSelfClosing: lastNonWsOutsideQuote === 0x2f /* / */,
+  };
 }
 
 function validateXmlStructureAndDepth(
@@ -386,50 +472,9 @@ function validateXmlStructureAndDepth(
 
     // 1. Comment (`<!-- ... -->`), CDATA (`<![CDATA[ ... ]]>`), or DTD declaration (`<!...`)
     if (nextCode === 0x21 /* ! */) {
-      if (xmlText.startsWith('<!--', lt)) {
-        const end = xmlText.indexOf('-->', lt + 4);
-        if (end === -1) {
-          throw new Error(
-            `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML yorumu tespit edildi.`,
-          );
-        }
-        i = end + 3;
-        continue;
-      }
-
-      if (xmlText.startsWith('<![CDATA[', lt)) {
-        const end = xmlText.indexOf(']]>', lt + 9);
-        if (end === -1) {
-          throw new Error(
-            `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış CDATA bölümü tespit edildi.`,
-          );
-        }
-        i = end + 3;
-        continue;
-      }
-
-      // Check for forbidden DTD / entity declarations: <!DOCTYPE, <!ENTITY, <!ELEMENT, <!ATTLIST
-      let kwStart = lt + 2;
-      while (kwStart < len && isAsciiWhitespace(xmlText.charCodeAt(kwStart))) {
-        kwStart += 1;
-      }
-      let kwEnd = kwStart;
-      while (kwEnd < len && isAsciiLetter(xmlText.charCodeAt(kwEnd))) {
-        kwEnd += 1;
-      }
-      if (kwEnd > kwStart) {
-        const keyword = xmlText.slice(kwStart, kwEnd).toUpperCase();
-        const boundaryOk = kwEnd >= len || !isAsciiWordChar(xmlText.charCodeAt(kwEnd));
-        if (boundaryOk && FORBIDDEN_DTD_KEYWORDS.has(keyword)) {
-          throw new Error(
-            `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`,
-          );
-        }
-      }
-
-      const declEnd = xmlText.indexOf('>', lt + 2);
-      if (declEnd === -1) break;
-      i = declEnd + 1;
+      const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
+      if (nextIndex === -1) break;
+      i = nextIndex;
       continue;
     }
 
@@ -456,28 +501,9 @@ function validateXmlStructureAndDepth(
 
     // 4. Opening or self-closing tag (`<tag ...>` or `<tag .../>`)
     if (isTagNameStartChar(nextCode)) {
-      let j = lt + 2;
-      let quote = 0;
-      let lastNonWsOutsideQuote = nextCode;
+      const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, nextCode);
+      if (!tagScan) break;
 
-      while (j < len) {
-        const ch = xmlText.charCodeAt(j);
-        if (quote !== 0) {
-          if (ch === quote) quote = 0;
-        } else if (ch === 0x22 /* " */ || ch === 0x27 /* ' */) {
-          quote = ch;
-          lastNonWsOutsideQuote = ch;
-        } else if (ch === 0x3e /* > */) {
-          break;
-        } else if (!isAsciiWhitespace(ch)) {
-          lastNonWsOutsideQuote = ch;
-        }
-        j += 1;
-      }
-
-      if (j >= len) break;
-
-      const isSelfClosing = lastNonWsOutsideQuote === 0x2f /* / */;
       const effectiveDepth = depth + 1;
       if (effectiveDepth > maxDepth) {
         throw new Error(
@@ -485,11 +511,11 @@ function validateXmlStructureAndDepth(
         );
       }
 
-      if (!isSelfClosing) {
+      if (!tagScan.isSelfClosing) {
         depth = effectiveDepth;
       }
 
-      i = j + 1;
+      i = tagScan.nextIndex;
       continue;
     }
 
@@ -672,7 +698,6 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
         ? overrides.maxDepth
         : defaultMaxDepth;
       const effectiveMaxDepth = resolveXmlDepthLimit(requestedMaxDepth, entryPath);
-
       let xmlText: string;
       if (isValidatedXmlDocument(input)) {
         xmlText = input.text;
