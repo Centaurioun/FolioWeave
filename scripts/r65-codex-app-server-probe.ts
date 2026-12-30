@@ -11,7 +11,8 @@ import path from 'node:path';
 
 const CODEX = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const CODEX_BINARY = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
-const NODE = '/opt/homebrew/Cellar/node/26.12.1/bin/node';
+export const PINNED_NODE_RUNTIME_PATH = '/opt/homebrew/Cellar/node/26.12.1/bin/node';
+const NODE = PINNED_NODE_RUNTIME_PATH;
 const NODE_SHA256 = '9af7e24478e538455cf4af53a2607f1b79304bd5e25458b041fb855c3c167991';
 const CODEX_SHA256 = 'f1216cc853fff4bb8a82febef6aa2b6f5569741df1d35fd69c778127b9e1e268';
 const BRIDGE_ENV = 'FW_READ_IPC_CONFIG';
@@ -197,10 +198,15 @@ export interface IsolatedProbeOptions {
 
 function quote(value: string): string { return JSON.stringify(value); }
 
-/** The launcher always validates the actual pinned runtime before building a policy. */
-export function buildSandboxProfile(root: string, socketPath: string, home: string): string {
-  const node = realpathSync(process.execPath);
-  if (node !== NODE) throw new Error('INVALID_NODE_RUNTIME');
+/** Validate and authorize the actual pinned sandbox runtime, independent of the test host. */
+export async function buildSandboxProfile(root: string, socketPath: string, home: string): Promise<string> {
+  let node: string;
+  try {
+    node = await realpath(NODE);
+    if (node !== NODE || await fileSha256(NODE) !== NODE_SHA256) throw new Error('INVALID_NODE_RUNTIME');
+  } catch {
+    throw new Error('INVALID_NODE_RUNTIME');
+  }
   return formatSandboxProfile(root, socketPath, home, node);
 }
 
@@ -347,8 +353,9 @@ export async function runSandboxPreflight(root: string, socketPath: string, home
       if (r.status !== 0) process.exit(1);
       process.stdout.write(r.stdout);
     `;
+    const profile = await buildSandboxProfile(root, socketPath, home);
     const child = spawn('/usr/bin/sandbox-exec', [
-      '-p', buildSandboxProfile(root, socketPath, home), NODE, '-e', outer, nested,
+      '-p', profile, NODE, '-e', outer, nested,
       writeCanary, socketPath, canary, String(address.port),
     ], { cwd: root, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { PATH: '/usr/bin:/bin', OPENSSL_CONF: '/dev/null', HOME: root, TMPDIR: root + '/' } });
@@ -464,7 +471,7 @@ export async function runIsolatedCodexProbe(options: IsolatedProbeOptions) {
     'startup_timeout_sec = 10', 'tool_timeout_sec = 10', 'required = true', '',
   ].join('\n');
   await writeFile(path.join(codexHome, 'config.toml'), config, { mode: 0o600, flag: 'wx' });
-  const profile = buildSandboxProfile(root, socketPath, home);
+  const profile = await buildSandboxProfile(root, socketPath, home);
   const child = spawn('/usr/bin/sandbox-exec', ['-p', profile, CODEX_BINARY, 'app-server'], {
     cwd, env: {
       HOME: isolatedHome, CODEX_HOME: codexHome, TMPDIR: tmp + '/',
