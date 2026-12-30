@@ -1,3 +1,4 @@
+import { groupWordFindings } from '../production/word-findings.ts';
 import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
 import { ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
 import { planInboxTree, type InboxTreeEntry } from '../production/inbox-tree.ts';
@@ -321,7 +322,8 @@ async function handleInspectInboxManuscript(
         sourceFileId: input.reference,
         fileName: 'manuscript.docx',
       });
-      return result(await inspectManuscriptSource(input.reference, hash(bytes), article, bytes));
+      const report = await inspectManuscriptSource(input.reference, hash(bytes), article, bytes);
+      return result({ ...report, reviewGroups: groupWordFindings(report) });
     },
   );
 }

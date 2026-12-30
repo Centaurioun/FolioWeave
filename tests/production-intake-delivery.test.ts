@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rename, rm, realpath, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, realpath, symlink, writeFile, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -94,7 +94,10 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
   const doc = join(dir, 'derivative-' + runId + '.indd');
   await writeFile(doc, 'doc');
   await writeFile(join(dir, 'proof-' + runId + '.pdf'), 'pdf');
-  await writeFile(join(dir, 'Links', 'fw-' + digest('png') + '.png'), 'png');
+  const image = join(dir, 'Links', 'fw-' + digest('png') + '.png');
+  await writeFile(image, 'png');
+  const mtimeMs = 1700000000000;
+  await utimes(image,new Date(mtimeMs),new Date(mtimeMs));
   const body = JSON.stringify({
     runId,
     jobId,
@@ -103,7 +106,7 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
     graphicReview: null,
     indd: { sha256: digest('doc'), sizeBytes: 3 },
     pdf: { sha256: digest('pdf'), sizeBytes: 3 },
-    images: [{ sha256: digest('png'), pageIndex: 0, frameRef: digest('frame'), ext: 'png', fit: 'contain' }],
+    images: [{ mtimeMs, sha256: digest('png'), pageIndex: 0, frameRef: digest('frame'), ext: 'png', fit: 'contain' }],
     articles: [
       {
         position: 1,
@@ -121,6 +124,93 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
   const pack = () => readNativeDelivery(root, key, runId, jobId, composed, 'package');
   const output = await pack();
   assert.ok('verifiedEntries' in output && output.verifiedEntries === 4);
+  const {restoreDownloadedDelivery}=await import('../src/server/native-issue-delivery.ts');
+  const archive = join(root,'issue.zip');
+  assert.ok(output.file);
+  await writeFile(archive,output.file.bytes);
+  await assert.rejects(restoreDownloadedDelivery(archive,digest('changed')),/BYTES_CHANGED/);
+  const restored = await restoreDownloadedDelivery(archive,output.file.sha256);
+  t.after(()=>rm(restored.root,{recursive:true,force:true}));
+  assert.equal(restored.datedLinks,1);
+  assert.equal(restored.requiresNativeReopen,true);
+  await utimes(image,new Date(),new Date());
+  await assert.rejects(pack,/LINK_DATE_CHANGED/);
+  await utimes(image,new Date(mtimeMs),new Date(mtimeMs));
   await writeFile(doc, 'bad');
   await assert.rejects(pack);
+});
+
+import { diagnoseLink } from '../src/server/production/link-evidence.ts';
+
+test('native state, actual root, dates and inventory are independent', () => {
+  const expected = { sha256: digest('asset'), mtimeMs: 1000 };
+  const file = { ...expected, name: 'a.jpg' };
+  const native = { status: 'NORMAL', inside: true, name: file.name } as const;
+  assert.deepEqual(diagnoseLink(expected,[file],native), []);
+  assert.deepEqual(diagnoseLink(expected,[file],{...native, inside:false}), ['outside']);
+  assert.deepEqual(diagnoseLink(expected,[{...file,mtimeMs:2000}],{...native,status:'LINK_OUT_OF_DATE'}), ['date','stale']);
+  assert.deepEqual(diagnoseLink(expected,[],{...native,status:'LINK_MISSING'}), ['missing','offline']);
+  assert.deepEqual(diagnoseLink(expected,[file,{...file,name:'b.jpg'}],native), ['ambiguous']);
+  assert.deepEqual(diagnoseLink(expected,[file]), ['unmeasured']);
+  assert.deepEqual(diagnoseLink(expected,[{...file,sha256:digest('other')}],native), ['changed']);
+});
+
+test('restore verifies an independent inventory before dates and refuses changed, missing and ambiguous entries', async t => {
+  const {restoreDelivery} = await import('../src/server/production/restore-delivery.ts');
+  const {default:JSZip} = await import('jszip');
+  const {stat} = await import('node:fs/promises');
+  const row = {name:'Links/file.png',sha256:digest('a'),sizeBytes:1,mtimeMs:1700000001123};
+  const zip = new JSZip().file(row.name,'a',{createFolders:false});
+  const data = await zip.generateAsync({type:'nodebuffer'});
+  const roots = new Set();
+  for (let i=0;i<2;i++) {
+    const restored = await restoreDelivery(data,[row]);
+    t.after(()=>rm(restored.root,{recursive:true,force:true}));
+    roots.add(restored.root);
+    assert.equal(restored.relocationVerified,false);
+    assert.equal(Math.round((await stat(join(restored.root,row.name))).mtimeMs),row.mtimeMs);
+  }
+  assert.equal(roots.size,2);
+  await assert.rejects(restoreDelivery(data,[{...row,mtimeMs:0}]), /INVALID_LINK_DATE/);
+  await assert.rejects(restoreDelivery(data,[{...row,sha256:digest('b')}]), /INVENTORY/);
+  await assert.rejects(restoreDelivery(data,[row,{...row,name:'Links/B.png'}]), /INVENTORY/);
+  await assert.rejects(restoreDelivery(data,[row,{...row,name:'Links/FILE.png'}]), /NAMES/);
+  await assert.rejects(restoreDelivery(data.subarray(0,-1),[row]));
+});
+
+test('approved staging uses a fresh ZIP-compatible copy and refuses replay',async t=>{
+  const {stageImages,imageName,ImageInstruction}=await import('../packages/native-bridge/src/issue-images.ts');
+  const root=await temp();
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const row=ImageInstruction.parse({frameRef:digest('frame'),sha256:digest('image'),ext:'jpg',fit:'cover',pageIndex:0,originalName:'file.jpg',rect:[0,0,4,4]});
+  const images={instructions:[row,row],assets:new Map([[row.sha256,Buffer.from('image')]])};
+  await stageImages(root,images);
+  const {stat}=await import('node:fs/promises');
+  const file=join(root,'Links',imageName(row));
+  assert.equal((await stat(file)).mtimeMs%2000,0);
+  await assert.rejects(stageImages(root,images),/EEXIST/);
+});
+
+test('host measurements distinguish external NORMAL links and mixed font use without returning paths',async()=>{
+  const {readFile}=await import('node:fs/promises');
+  const {runInNewContext}=await import('node:vm');
+  const source=await readFile(new URL('../tools/native-inspector/extendscript/folioweave-host-runtime.jsx',import.meta.url),'utf8');
+  const start=source.indexOf('function measureLinkRoots(');
+  const end=source.indexOf('function handleInspectComposedDocument(',start);
+  assert.ok(start>0 && end>start);
+  const host=runInNewContext(source.slice(start,end)+';({measureLinkRoots,measureFontUse})',{
+    LinkStatus:{LINK_EMBEDDED:'embedded'},
+    File:class {parent;exists;constructor(path:string){this.parent={fsName:path.slice(0,path.lastIndexOf('/'))};this.exists=!path.endsWith('missing');}},
+    Folder:class {fsName;constructor(path:string){this.fsName=path;}},
+    readCollection:(rows:unknown[])=>rows,
+  });
+  const doc='/copy/file.indd';
+  const links=['/old/Links/a','/copy/Links/a','/copy/Links/missing'].map(filePath=>({filePath,status:'NORMAL'}));
+  const roots=host.measureLinkRoots([...links,{status:'embedded'}],doc);
+  assert.deepEqual({...roots},{inside:1,outside:1,unresolved:1});
+  const fonts=[{postScriptName:'Test',status:'missing-or-uninstalled'}];
+  const textStyleRanges=[1,0].map(status=>({appliedFont:{status,postScriptName:'Test',location:'/copy/Document fonts/font.otf'}}));
+  host.measureFontUse([{textStyleRanges}],fonts,1,doc,{});
+  assert.deepEqual(JSON.parse(JSON.stringify(fonts))[0].rangeUse,{installed:1,documentLocal:1,unavailable:1});
+  assert.equal(fonts[0].status,'missing-or-uninstalled');
 });

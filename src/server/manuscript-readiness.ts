@@ -163,6 +163,16 @@ function inspectVisibleBlock(ctx: VisibleBlockContext): void {
   recordParagraphIssues({ ...ctx, block });
 }
 
+export function isReviewSpacer(block: DocxFidelityBlock) {
+  // A paragraph mark can carry formatting without consuming a source segment.
+  // Retain its original position and loss findings for reviewed spacer placement.
+  const markOnly = block.kind === 'paragraph' && block.text === '' && !block.runs.length &&
+    !block.revisions.length && !block.media.length && !block.noteReferences.length &&
+    !block.hyperlinks.length && !block.fieldReferences.length && block.classification !== 'unsupported' &&
+    block.unsupportedConstructs.every(c => c.startsWith('paragraph-property:'));
+  return markOnly || !hasCompiledBlockContent(block);
+}
+
 function inspectCompiledBlocks(params: {
   ir: DocxFidelityIR;
   article: StructuredArticle;
@@ -171,24 +181,28 @@ function inspectCompiledBlocks(params: {
 }): Map<string, number> {
   const { ir, article, hasTrackedCoverage, issues } = params;
   const positions = new Map<string, number>();
+  // The parser emits notes as separate segments. The compiler accounts for them
+  // through ir.notes. Keep the note hold without shifting every subsequent paragraph.
+  const body = article.segments.filter(s => s.role !== 'footnote' && s.role !== 'endnote');
+  if (body.length !== article.segments.length && !hasIrNotes(ir)) recordIssue(issues, 'paragraph_alignment');
   let projected = 0;
   for (const [index, block] of ir.blocks.entries()) {
     const position = index + 1;
     positions.set(block.id, position);
-    if (!hasCompiledBlockContent(block)) {
+    if (isReviewSpacer(block)) {
       recordIssue(issues, 'blank_paragraph', position);
       continue;
     }
     inspectVisibleBlock({
       block,
-      segment: article.segments[projected++],
+      segment: body[projected++],
       position,
       hasTrackedCoverage,
       issues,
     });
   }
   if (!projected) recordIssue(issues, 'empty_manuscript');
-  if (projected !== article.segments.length) recordIssue(issues, 'paragraph_alignment');
+  if (projected !== body.length) recordIssue(issues, 'paragraph_alignment');
   return positions;
 }
 
@@ -265,6 +279,14 @@ async function compileAndAssessManuscript(params: {
   issues: IssueMap;
 }): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null }> {
   const { article, bytes, sourceSha256, issues } = params;
+  const seen = new Set<string>();
+  for (const [index, segment] of article.segments.entries()) {
+    if (segment.orderIndex !== index || seen.has(segment.sourceBlockId)) {
+      recordIssue(issues, 'identity_mismatch');
+      return { status: 'blocked', sourceBlocks: null };
+    }
+    seen.add(segment.sourceBlockId);
+  }
   const { compilation: { ir }, lossReport, coverage } = await compileArticleForComposition({
     article,
     sourceDocxBytes: bytes,

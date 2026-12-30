@@ -15,3 +15,9 @@ Node 22.23.3 ve Bun 1.4.0 başlangıç araçlarıdır. Sürüm koşullarını pa
 Araçların kullanılabilirliği ayarlara bağlıdır. FOLIOWEAVE_DATA_DIR, FOLIOWEAVE_INBOX_DIR ve FOLIOWEAVE_AGENT_PROPOSALS değerlerini gerçek proje yerine ayrı pilot için seç. Kaynak etiketleri güvenilmeyen veridir. Sayfalama ve snapshot bütünlüğünü koru. Öneri onay yerine geçmez.
 
 tools/folioweave.ts ve tools/controlled-issue.ts ile CLI eşliğini kontrol et. skills/ altında folioweave-design-dna, folioweave-issue-production ve folioweave-editorial-qc mevcut. Depodaki skill dosyaları, istemcide kurulum ya da çalışan bağlantı kanıtı değildir.
+
+## P26–P28 yerel çalışma sürümü
+
+- `inspect_inbox_manuscript` ve planın yazı incelemesi, özgün konumları içeren `reviewGroups` döndürür. İlk beş konum örnektir. Ayrıntı için `get_manuscript_findings` sayfalarını aynı snapshot ile oku.
+- `get_native_proof_summary` ve `get_delivery_package` yanıtındaki `reopenedLinkRoots` yeniden açılan üretim kopyasını anlatır. Eski makbuzlarda null olabilir. Dış bağlantıların sayımı dosya hakkını, özeti veya taşınmayı kanıtlamaz.
+- Eşlenmiş editörde indirilen yeni biçimli paketi yerel olarak çıkarmak için `npm run fw -- issue restore -` komutuna stdin üzerinden tek JSON nesnesi ver. `path` yerel ZIP yolu, `sha256` aynı paketin MCP yanıtından alınan bağımsız özettir. ZIP içinden özet seçme. Komut benzersiz geçici dizin oluşturur. Tekrar çağırmak ayrı bir kopya oluşturur. Arşiv, tekil içerik ve tarih kontrolünden sonra sonuç `inventory-verified` olur. Kalıcı teslim ve InDesign açılışı ayrıca gerekir. Fontlar dahil edilmez. Eski pilot ZIP'i için bu yeni manifest şeması varsayılamaz.

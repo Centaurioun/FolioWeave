@@ -26,3 +26,13 @@ Bunlar çalışma paketleridir. Her pakette mevcut işlevi önce doğrula, eksik
 - P26.2 için belge font listesi ile kullanılan metin aralıklarını karşılaştır. Font durumunu kanıtı ile sakla. Onaysız ikame yapma.
 - P26.3 için ölçülen taşma, düzen sınırları, yeniden açma ve iptal sonrası uzlaşma adımlarını ortak üretim yoluna bağla. Onaylı yerel kopyada V03–V08'i tekrarla.
 - P27 ve P28 ile bilgi kaybı ve taşınabilirlik risklerini kapat. Daha sonra 86–88 profiliyle 89'u üretme deneyine geç.
+
+## P29–P31 hazırlığı
+
+| İş | Mevcut giriş | İlk regresyon |
+|---|---|---|
+| P29 | `packages/design-dna/src/planning-compat.ts` içinde kısıt özeti ve doğrulama, `eras/barrier.ts` içinde dönem sınırı, `src/server/production/style-consensus.ts` içinde geçmiş seçimleri | Yayın kimliği, kaynak özetleri, dönem veya sürümden biri değiştiğinde eski onayla devam edilememeli. Aynı referans iki bağımsız oy sayılmamalı. |
+| P30 | `packages/design-dna/src/archetypes/derivation.ts` ve `src/server/production/linked-frames.ts` | Sentetik çift sayfada sabit alan, eski yazar, bağlı görsel, etkin ve yetim Story ayrılmalı. Açıklanamayan kalıntı yerleştirmeyi durdurmalı. |
+| P31 | `packages/issue-planner/src/article-classification.ts`, `packages/design-dna/src/retrieval/filters.ts` ve `engine.ts` | Eşit puan, uygun aday yokluğu ve aynı çerçeveye iki yazı durumunda gerekçeler korunmalı ve atama beklemeli. |
+
+İlk karşılaştırmada 86–88 referanslarını ayrı özet listesiyle dondur. 89 tasarımını, pilot eşlemelerini ve önceden ölçülmüş hedefleri sıralama girdisinden çıkar. Gerçek profil onayı alınmadı.

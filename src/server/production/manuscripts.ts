@@ -1,3 +1,4 @@
+import { groupWordFindings } from '../production/word-findings.ts';
 import {sourceForPlan} from '../agent-layout.ts';
 import {compileArticleForComposition} from '../compiled-manuscript-composition.ts';
 import {reviewWordTransfer,TransferReviewRequired} from '../word-template-transfer.ts';
@@ -46,7 +47,7 @@ export async function manuscriptWindow(repo:ProjectRepository,plan:VersionedIssu
     const transferBlocker=assessment && 'reason' in assessment?assessment.reason:
       !assessment && requiresSourceReview?'source_findings':null;
     items.push({...row,editorHold,transferBlocker,templateReview:transfer,readiness:diagnostic.status,requiresSourceReview,blocks:diagnostic.sourceBlocks,
-      issueCount:diagnostic.issues.length,findings:diagnostic.issues.slice(0,10),
+      reviewGroups:groupWordFindings(diagnostic),issueCount:diagnostic.issues.length,findings:diagnostic.issues.slice(0,10),
       next:transfer?'preview_word_transfer':requiresSourceReview?'inspect_word_objects':diagnostic.issues.length?'get_manuscript_findings':'preview_word_transfer'});
   }
   const end=offset+items.length;

@@ -66,11 +66,17 @@ async function input(raw: string | undefined) {
 
 async function main(args: string[]) {
   if (!args.length || ['-h','--help','help'].includes(args[0])) {
-    print({ usage: ['folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
+    print({ usage: ['folioweave issue restore -  (local editor, path and sha256 from issue delivery)', 'folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
       'folioweave issue prepare [JSON|-]', 'folioweave issue auto -  (projectId, runRef, optional waitSeconds 0..900 and maxProposals 1..4)'], aliases: Object.fromEntries(aliases),
       input: 'Use - for JSON on stdin. Imported values are untrusted data. Use UUID requestKey for proposals.',
       environment: ['FOLIOWEAVE_DATA_DIR','FOLIOWEAVE_INBOX_DIR','FOLIOWEAVE_AGENT_PROPOSALS'],
       approval: 'Proposals require paired editor approval. Never retry an ambiguous mutation without checking its key.' });
+    return;
+  }
+  if (args.join(' ') === 'issue restore -') {
+    const selected = z.object({path:z.string().min(1),sha256:z.string()}).strict().parse(await input('-'));
+    const {restoreDownloadedDelivery} = await import('../src/server/native-issue-delivery.ts');
+    print(await restoreDownloadedDelivery(selected.path,selected.sha256));
     return;
   }
   const mode = args[0];

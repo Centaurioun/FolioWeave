@@ -351,6 +351,6 @@ export async function runComposedIdmlPublishingStage(params: {
     ...(flowAdjustments ? {flowAdjustments}:{}),
     ...(fitChanges.length ? { fitChanges } : {}),
     ...(placed && request.issueImages ? { images: request.issueImages.instructions.map(
-      ({ sha256, ext, fit, pageIndex, frameRef }) => ({ sha256, ext, fit, pageIndex, frameRef })) } : {}) };
+      ({ sha256, ext, fit, pageIndex, frameRef }, index) => ({ sha256, ext, fit, pageIndex, frameRef, mtimeMs: placed[index].mtimeMs })) } : {}) };
   state.pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
 }

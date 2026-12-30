@@ -291,6 +291,8 @@ function buildProofPackageResponse(file: NativeDeliveryResult['file'], receipt: 
     indd: receipt.indd,
     pdf: receipt.pdf,
     approvedLinks: receipt.images.length,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
+    coverage: 'approved-images-only',
     inventory: 'extracted-and-rehashed',
     relocationVerified: false,
     fontsIncluded: false,
@@ -324,6 +326,7 @@ function buildProofSummaryResponse(
     proof: 'native-app-verified',
     overset: false,
     inddReopened: true,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
     indd: receipt.indd,
     pdf: receipt.pdf,
     articles: receipt.articles.slice(offset, end).map(({ occupiedPageIndices, ...article }) => ({

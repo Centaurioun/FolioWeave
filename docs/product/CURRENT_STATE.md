@@ -5,3 +5,18 @@ P0–P25 geliştirme ve refactoring döneminin ardından kabul çalışmaları b
 Mevcut bir sayının kopyasında üç şiir, altı aktif Story ve 183 paragraf üzerinde yerel pilot gerçekleştirildi. Word metinleri ve yeniden açılan türev eşleşti. Dört taşma özel müdahalelerle giderildi. 105 bağlantı ve 84 ayrı dosya değerlendirildi. Gerçek yerel PDF alındı. Kalan sayfalar kaynak tasarımdan geldi. Bu çalışma tam sayı üretimi veya standart MCP akışının kabulü değildir.
 
 Özel kabul dosyaları ve makine yolları depo dışında saklanır. Mevcut kaynakta P16–P25 işlevlerini bulmak için src/server/mcp/production-guide.ts ve tests/production-intake-delivery.test.ts ile başla. Açık alternatif PR'ları paketlerin devamı sayma. Kesişen kapsamı ve ataları yeniden incele.
+
+## P26 ara kontrolü • 65632c10 üzerindeki yerel değişiklikler
+
+Yeniden açılan INDD için dış bağlantıların kök sayımları ve eksik fontların kullanım aralığı sayımları eklendi. Font çelişkisi engel olmaya devam eder. V03–V07 için sentetik yayın, taşma ve kurtarma dahil 58 test geçti. Canlı çalıştırma ve eşlenmiş editör onayı yok. Sıradaki yerel adım, izinli türevde bağlantı ve font ölçümünü tekrar almak.
+
+## P27 kaynak denetimi
+
+65632c10 üzerindeki değişikliklerle 28 hedefli test geçti. 144 yerel özet doğrulandı. 1 boş belge, 56 kapsam incelemesi ve 42 hizalama bulgulu belge var. Biçimli boş paragraflar kaynak konumuyla tutuluyor. Sıkı kaynak denetiminde 144 kayıt da engelli. Kapsam incelemesi, şablon önizleme uygunluğu ve aktarım onayı ayrı. Sonraki adım kalan hizalama farklarını blok bazında ayırmak.
+
+## P28 ara kontrolü ve genel doğrulama
+
+- Yerel 65632c10 üzerine commit edilmemiş değişiklikler. GitHub main son kontrolde acb4b720. Ana kopyaya dokunulmadı. Yerel teslim için kayıtlı dört özet yeniden eşleşti.
+- npm run lint geçti. npm test ilk denemede Node yolundaki boşluk nedeniyle sahte PDF aracını başlatamadı. Aynı Node 22.23.3 çalıştırılabilir dosyası boşluksuz özel geçici yola kopyalanıp cmp ile doğrulandı. Tekrarda 1791/1791 geçti. Sentetik imzalı paketin CLI üzerinden yeni dizine çıkarılması da geçti.
+- İki yeni kökte yapısal açılış ve değişiklik denemeleri geçti. Yeni üretimde onaylı görselin zamanı yerleştirme öncesi ZIP hassasiyetine ayarlanır ve yeniden açılışta kıyaslanır. Yeni paket manifestinde saklanır. Yerel teslimde eski özel biçim bağımsız envanterle sınandı. Canlı Adobe açılışı, eski klasörden bağımsızlık, tüm şablon varlıklarının taşınması ve baskı onayı açık.
+- Bağlı MCP oturumu inceleme anında proposals ve inbox için false döndürdü. Uygulamayı P26 çalışma kopyasına bağlı izole pilotla eşleştirmeden mevcut oturumu bu sürümün kabulü olarak kullanma.

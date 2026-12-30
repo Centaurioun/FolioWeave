@@ -118,9 +118,12 @@ function collectInstalledFontsOrThrow(
     nativeReport.preflightSummary.hasMissingFonts ||
     nativeReport.preflightSummary.missingFonts.length > 0
   ) {
+    const usage = nativeReport.fonts.filter(f => f.rangeUse).map(f =>
+      [f.postScriptName, f.rangeUse?.installed, f.rangeUse?.documentLocal, f.rangeUse?.unavailable]);
     throw new ComposedIdmlVerificationError(
       'NATIVE_MISSING_FONTS',
-      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].`,
+      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].` +
+        (usage.length ? ' Ranges [PostScript,installed,local,unavailable] ' + JSON.stringify(usage.slice(0, 10)) : ''),
     );
   }
 

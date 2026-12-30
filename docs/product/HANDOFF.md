@@ -1,8 +1,12 @@
-# FolioWeave • P26 başlangıcı
+# FolioWeave • P26–P28 yerel ara sürüm
 
 Ürün tabanı [PR 392](https://github.com/Centaurioun/FolioWeave/pull/392) ile birleşen `acb4b720d03764df12850b0abe64a6c528ca4731`. Bu bir başlangıç kaydıdır. Önce AGENTS.md ve canlı Git durumunu kontrol et. Ana çalışma kopyasını, kullanıcı değişikliklerini ve başka dalları koru. Eski çalışmaların yetkileri devralınmaz.
 
-**Sıradaki iş P26.** Mevcut yerel pilotun özel betiklere bağımlılığını kaldır. İlk dilim, yerel teslimin açılışında kayıp, eski ve paket dışı bağlantıların gerçek InDesign üzerinden ayrıştırılması. Sadece dosya özeti ve bağlantı durumu yeterli olmadı. Aynı içerik farklı tarihle eski göründü. Sağlam görünen bağlantılar eski klasöre gidebildi.
+**Önce çalışma ağacını koru.** 65632c10 üzerinde commit edilmemiş ürün kodu, yeni modüller ve testler var. V01 ve V03–V08 için [yerel kanıtı](ACCEPTANCE_CRITERIA.md) ve [çalıştırma notunu](MCP_AND_CLI.md) kullan. P29–P31 hazırlığı yol haritasında. P26–P28 kapanmadı.
+
+**Sıradaki iş P26.1 canlı kabul.** Eşlenmiş ve yeni sürüme bağlı izole pilotta onaylı türev için eski şablon bağlantılarının kimlik, kaynak ve hak eşlemesini tamamla. Mevcut yerel ZIP çıkarma yolu InDesign dosyasının bağlantılarını kendiliğinden değiştirmez. Kullanıcı onayı olmadan otomatik yeniden bağlama yapma.
+
+**İlk devir hedefi.** Mevcut yerel pilotun özel betiklere bağımlılığını kaldır. İlk dilim, yerel teslimin açılışında kayıp, eski ve paket dışı bağlantıların gerçek InDesign üzerinden ayrıştırılması. Sadece dosya özeti ve bağlantı durumu yeterli olmadı. Aynı içerik farklı tarihle eski göründü. Sağlam görünen bağlantılar eski klasöre gidebildi.
 
 1. Makineye özel devir notundaki kanıtları oku. Gerçek veriyi Git dışında tut. Eski betikleri doğrudan çalıştırma.
 2. [Mevcut durum](CURRENT_STATE.md), [engeller](KNOWN_LIMITATIONS.md) ve [P26–P28](PRODUCT_ROADMAP.md) bölümlerini kullan. Önce sentetik bir tekrar üretim testi oluştur.

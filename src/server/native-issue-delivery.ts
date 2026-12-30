@@ -1,7 +1,5 @@
-import { readValidatedZipArchive } from '../../packages/idml-core/src/zip-reader.ts';
-import { compareDeliveryInventory, type DeliveryInventoryEntry } from './production/delivery-inventory.ts';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readDeliveryArchive, restoreDelivery, type PackageEntry } from './production/restore-delivery.ts';
+import { rm } from 'node:fs/promises';
 import JSZip from 'jszip';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -12,7 +10,9 @@ import type { NativePublishingEngineReceipt } from '../../packages/native-bridge
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const artifact = z.object({ sha256: hash, sizeBytes: z.number().int().positive() });
+import { LinkRoots } from '../../packages/native-bridge/src/r12/native-verification-contracts.ts';
 const delivery = z.object({
+  reopenedLinkRoots: LinkRoots.optional(),
   flowAdjustments: z.object({ balanced: z.number().int().nonnegative(), keeps: z.number().int().nonnegative(), rolledBack: z.boolean() }).optional(),
   fitChanges: z.array(z.object({
     position: z.number().int().positive(),
@@ -28,6 +28,7 @@ const delivery = z.object({
   pageLabels: z.array(z.string().nullable()).optional(),
   spreadPages: z.array(z.array(z.number().int().positive())).optional(),
   images: z.array(z.object({
+    mtimeMs: z.number().int().positive().optional(),
     sha256: hash,
     frameRef: hash,
     pageIndex: z.number().int().nonnegative(),
@@ -112,6 +113,7 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     runId: result.runId,
     jobId: result.jobId,
     composed: q.composedIdmlSha256Before,
+    reopenedLinkRoots: issue.links.roots,
     pages: issue.pages,
     pageLabels: issue.pageLabels,
     spreadPages: issue.spreadPages,
@@ -150,7 +152,7 @@ async function readExactHandleBytes(params: {
   return data;
 }
 
-async function readBounded(spec: { path: string; limit: number }): Promise<Buffer> {
+async function readBounded(spec: { path: string; limit: number; captureTime?: (ms:number) => void }): Promise<Buffer> {
   const handle = await open(spec.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
@@ -158,7 +160,9 @@ async function readBounded(spec: { path: string; limit: number }): Promise<Buffe
       throw new Error('INVALID_NATIVE_ARTIFACT');
     }
     const data = await readExactHandleBytes({ handle, size: stat.size });
-    if ((await handle.stat()).size !== stat.size) throw new Error('NATIVE_SIZE_CHANGED');
+    const after = await handle.stat();
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new Error('NATIVE_SIZE_CHANGED');
+    spec.captureTime?.(Math.round(stat.mtimeMs));
     return data;
   } finally {
     await handle.close();
@@ -196,33 +200,6 @@ async function readVerifiedDeliveryReceipt(scope: {
   return receipt;
 }
 
-// Only receives freshly generated STORE archives. Validate names before writing any path.
-async function checkGeneratedPackage(bytes: Buffer, expected: DeliveryInventoryEntry[]) {
-  if (!compareDeliveryInventory(expected, expected).ok) throw new Error('INVALID_DELIVERY_NAMES');
-  const archive = await readValidatedZipArchive(bytes, {
-    archiveLabel: 'DELIVERY', maxCompressedBytes: 386 * 1024 * 1024, maxUncompressedBytes: 385 * 1024 * 1024,
-    maxSingleEntryUncompressedBytes: 128 * 1024 * 1024, maxEntries: expected.length, maxCompressionRatio: 1,
-  });
-  const allowed = new Set(expected.map(entry => entry.name));
-  const root = await mkdtemp(join(tmpdir(), 'fw-delivery-'));
-  try {
-    await mkdir(join(root, 'Links'), { mode: 0o700 });
-    const observed: DeliveryInventoryEntry[] = [];
-    for (const entry of archive.entries.values()) {
-      if (!allowed.has(entry.path)) throw new Error('UNEXPECTED_ENTRY');
-      const target = join(root, entry.path);
-      await writeFile(target, entry.buffer, { flag: 'wx', mode: 0o600 });
-      const actual = await readFile(target);
-      observed.push({ name: entry.path, sizeBytes: actual.length, sha256: sha256Hex(actual) });
-    }
-    const comparison = compareDeliveryInventory(expected, observed);
-    if (!comparison.ok) throw new Error('DELIVERY_INVENTORY_CHANGED');
-    return comparison.matchedCount;
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-}
-
 async function buildNativeDeliveryPackage(params: {
   dir: string;
   runId: string;
@@ -231,21 +208,24 @@ async function buildNativeDeliveryPackage(params: {
   const { dir, runId, receipt } = params;
   const zip = new JSZip();
   const date = new Date('2000-01-01T00:00:00Z');
-  const expected: DeliveryInventoryEntry[] = [];
+  const expected: PackageEntry[] = [];
   const included = new Set<string>();
   let remaining = 384 * 1024 * 1024;
 
-  async function include(entry: { name: string; sha256: string; size?: number }) {
+  async function include(entry: { name: string; sha256: string; size?: number; mtimeMs?: number }) {
     if (included.has(entry.name)) return;
+    let mtimeMs: number | undefined;
     const bytes = await readBounded({
+      captureTime: ms => { if (entry.name.startsWith('Links/')) mtimeMs = ms; },
       path: join(dir, entry.name),
       limit: Math.min(remaining, entry.size ?? 128 * 1024 * 1024),
     });
     verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
+    if (entry.mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) throw new Error('LINK_DATE_CHANGED');
     remaining -= bytes.length;
     included.add(entry.name);
-    expected.push({ name: entry.name, sizeBytes: bytes.length, sha256: entry.sha256 });
-    zip.file(entry.name, bytes, { date, createFolders: false, compression: 'STORE' });
+    expected.push({ name: entry.name, mtimeMs, sizeBytes: bytes.length, sha256: entry.sha256 });
+    zip.file(entry.name, bytes, { date: mtimeMs === undefined ? date : new Date(mtimeMs), createFolders: false, compression: 'STORE' });
   }
 
   await include({ name: 'derivative-' + runId + '.indd', sha256: receipt.indd.sha256, size: receipt.indd.sizeBytes });
@@ -254,12 +234,13 @@ async function buildNativeDeliveryPackage(params: {
     throw new Error('UNSAFE_IMAGE_DIRECTORY');
   }
   for (const image of receipt.images) {
-    await include({ name: 'Links/fw-' + image.sha256 + '.' + image.ext, sha256: image.sha256 });
+    await include({ name: 'Links/fw-' + image.sha256 + '.' + image.ext, sha256: image.sha256, mtimeMs: image.mtimeMs });
   }
   const manifest = Buffer.from(JSON.stringify({
     ...receipt,
     validationStatus: 'native-app-verified',
     coverage: 'approved-images-only',
+    linkInventory: expected.filter(e => e.name.startsWith('Links/')),
     fontsIncluded: false,
     printReady: false,
     relocationVerified: false,
@@ -268,7 +249,8 @@ async function buildNativeDeliveryPackage(params: {
   expected.push({ name: 'manifest.json', sizeBytes: manifest.length, sha256: sha256Hex(manifest) });
   zip.file('manifest.json', manifest, { date });
   const bytes = await zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' });
-  const verifiedEntries = await checkGeneratedPackage(bytes, expected);
+  const { root, verifiedEntries } = await restoreDelivery(bytes, expected);
+  await rm(root, { recursive: true, force: true });
   return {
     receipt, verifiedEntries,
     file: { bytes, name: 'issue-' + runId + '.zip', sha256: sha256Hex(bytes) },
@@ -297,4 +279,39 @@ export async function readNativeDelivery(
   });
   verifyArtifactDigestAndSize({ bytes, sha256: expected.sha256, size: expected.sizeBytes });
   return { receipt, file: { bytes, name, sha256: expected.sha256 } };
+}
+
+
+// Local editor only. The package hash is supplied separately by get_delivery_package.
+export async function restoreDownloadedDelivery(path: string, expectedSha256: string) {
+  if (!hash.safeParse(expectedSha256).success) throw new Error('INVALID_PACKAGE_DIGEST');
+  const bytes = await readBounded({ path, limit: 386 * 1024 * 1024 });
+  if (sha256Hex(bytes) !== expectedSha256) throw new Error('DELIVERY_BYTES_CHANGED');
+  const manifest = (await readDeliveryArchive(bytes, 103)).entries.get('manifest.json')?.buffer;
+  if (!manifest || manifest.length > 1024 * 1024) throw new Error('INVALID_DELIVERY_MANIFEST');
+  const data = delivery.extend({
+    validationStatus: z.literal('native-app-verified'),
+    coverage: z.literal('approved-images-only'),
+    fontsIncluded: z.literal(false),
+    linkInventory: z.array(artifact.extend({
+      name: z.string().regex(/^Links\/fw-[a-f0-9]{64}\.(jpg|png)$/),
+      mtimeMs: z.number().int().positive(),
+    })).max(100),
+  }).parse(JSON.parse(manifest.toString('utf8')));
+  const approved = new Map(data.images.map(row => ['Links/fw-' + row.sha256 + '.' + row.ext, row]));
+  for (const link of data.linkInventory) {
+    const image = approved.get(link.name);
+    if (!image || link.sha256 !== image.sha256 ||
+        (image.mtimeMs !== undefined && image.mtimeMs !== link.mtimeMs)) throw new Error('LINK_SCOPE_CHANGED');
+    approved.delete(link.name);
+  }
+  if (approved.size) throw new Error('MISSING_APPROVED_LINK');
+  const restored = await restoreDelivery(bytes, [
+    { name: 'manifest.json', sha256: sha256Hex(manifest), sizeBytes: manifest.length },
+    { name: 'derivative-' + data.runId + '.indd', ...data.indd },
+    { name: 'proof-' + data.runId + '.pdf', ...data.pdf },
+    ...data.linkInventory,
+  ]);
+  return { ...restored, sha256: expectedSha256, validationStatus: 'inventory-verified',
+    coverage: data.coverage, fontsIncluded: false, printReady: false, requiresNativeReopen: true };
 }
