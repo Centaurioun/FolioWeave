@@ -227,6 +227,31 @@ function parseIdmlArchiveStructure(
   };
 }
 
+function lookupScopedArchiveSession(
+  scopeCache: Map<string, ValidatedArchiveSession> | undefined,
+  cacheKey: string | null
+): ValidatedArchiveSession | undefined {
+  if (!scopeCache || !cacheKey) {
+    return undefined;
+  }
+  return scopeCache.get(cacheKey);
+}
+
+function cacheScopedArchiveSession(
+  scopeCache: Map<string, ValidatedArchiveSession> | undefined,
+  cacheKey: string | null,
+  session: ValidatedArchiveSession
+): boolean {
+  if (!scopeCache || !cacheKey) {
+    return false;
+  }
+  if (scopeCache.size >= MAX_SCOPED_ARCHIVE_SESSIONS) {
+    return false;
+  }
+  scopeCache.set(cacheKey, session);
+  return true;
+}
+
 export async function inspectIdmlArchiveSession(
   buffer: Buffer,
   options: IdmlParseOptions
@@ -236,11 +261,9 @@ export async function inspectIdmlArchiveSession(
 
   const scopeCache = getActiveArchiveSessionScopeCache();
   const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
-  if (scopeCache && cacheKey) {
-    const cached = scopeCache.get(cacheKey);
-    if (cached) {
-      return projectCachedSessionForOptions(cached, options);
-    }
+  const cached = lookupScopedArchiveSession(scopeCache, cacheKey);
+  if (cached) {
+    return projectCachedSessionForOptions(cached, options);
   }
 
   const { entries, totalUncompressedBytes, zipManifest, rawFiles } =
@@ -275,8 +298,7 @@ export async function inspectIdmlArchiveSession(
     duplicateSpreadPageIds: parsed.duplicateSpreadPageIds,
   });
 
-  if (scopeCache && cacheKey && scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
-    scopeCache.set(cacheKey, session);
+  if (cacheScopedArchiveSession(scopeCache, cacheKey, session)) {
     return projectCachedSessionForOptions(session, options);
   }
 
