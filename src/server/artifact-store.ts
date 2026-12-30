@@ -55,6 +55,47 @@ export class LocalArtifactStore {
     this.fenceToken = options.fenceToken;
   }
 
+  // A reader must never initialize storage, reconcile jobs, or expose a writer handle.
+  static async openProductionReader(rootDir:string) {
+    const store=new LocalArtifactStore(rootDir);
+    const folders=[store.root,join(store.root,'objects'),...['source','derivative','report'].map(k=>join(store.root,'objects',k))];
+    const pins=await Promise.all(folders.map(async folder=>{
+      const stat=await lstat(folder);
+      if (!stat.isDirectory() || await realpath(folder)!==folder || (stat.mode & 0o077) || stat.uid!==process.getuid?.())
+        throw new Error('ARTIFACT_DIRECTORY_UNAVAILABLE');
+      return {folder,dev:stat.dev,ino:stat.ino};
+    }));
+    async function unchanged() {
+      for (const pin of pins) {
+        const current=await lstat(pin.folder);
+        if (!current.isDirectory() || current.dev!==pin.dev || current.ino!==pin.ino ||
+            (current.mode & 0o077) || current.uid!==process.getuid?.()) throw new Error('ARTIFACT_STORE_CHANGED');
+      }
+    }
+    const manifest=join(store.root,MANIFEST);
+    const stat=await lstat(manifest);
+    if (stat.size>32*1024*1024 || stat.uid!==process.getuid?.()) throw new Error('ARTIFACT_INDEX_UNAVAILABLE');
+    store.artifacts=await store.readManifest(manifest);
+    store.loaded=true;
+    await unchanged();
+    return {
+      get:(id:string)=>store.get(id),
+      async read(id:string) {
+        const meta=await store.get(id);
+        if (!meta || meta.cleanupState!=='active' || meta.sizeBytes>128*1024*1024) throw new Error('ARTIFACT_UNAVAILABLE');
+        await unchanged();
+        const before=await lstat(store.objectPath(meta));
+        if (before.size!==meta.sizeBytes || before.uid!==process.getuid?.()) throw new Error('ARTIFACT_CHANGED');
+        const bytes=await store.read(id);
+        await unchanged();
+        const current=await lstat(manifest);
+        if (current.ino!==stat.ino || current.dev!==stat.dev || current.mtimeMs!==stat.mtimeMs)
+          throw new Error('ARTIFACT_INDEX_CHANGED');
+        return bytes;
+      },
+    };
+  }
+
   async load(): Promise<void> {
     if (this.loaded) return;
     await this.ensureSafeDirectory(this.root);
