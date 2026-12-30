@@ -1,23 +1,25 @@
-import { registerProduction } from './production.ts';
-import { registerStyleHistory } from './style-history.ts';
-import { registerIssueWorkflow } from './issue-workflow.ts';
-import { registerImagePlanning } from './image-planning.ts';
-import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
-import { registerComposition } from './composition.ts';
 import { accessSync, constants as fsConstants, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
-import { registerIssuePlanning } from './issue-planning.ts';
-import { registerPublicationDesign } from './publication-design.ts';
-import { registerAgentProposals } from './agent-proposals.ts';
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import { registerAgentProposalWriteTools } from './agent-proposals.ts';
+import { registerCompositionWriteTools } from './composition.ts';
+import { loadHostMcpSession } from './host-read-ipc.ts';
+import { registerImagePlanningWriteTools } from './image-planning.ts';
 import { registerInbox } from './inbox.ts';
-import { registerManuscriptTools } from './manuscripts.ts';
-import { createFolioWeaveMcpServer } from './server.ts';
+import { createLoopbackWriteClient } from './loopback-write-client.ts';
+import { registerProductionDraftWriteTools } from './production-drafts.ts';
+import { registerProductionRunWriteTools } from './production-runs.ts';
+import { connectReadIpc } from './read-ipc-auth.ts';
+import { READ_IPC_SUITE_MAX_FRAME } from './read-ipc-contract.ts';
+import { createReadIpcRpcTransport } from './read-ipc-frames.ts';
 
 export type McpPreflightErrorCode =
   | 'DATA_DIR_MALFORMED'
@@ -27,7 +29,10 @@ export type McpPreflightErrorCode =
   | 'DATA_DIR_SYMLINK'
   | 'DATA_DIR_UNOWNED'
   | 'DATA_DIR_NOT_WRITABLE'
-  | 'WORKSPACE_NOT_INITIALIZED';
+  | 'DATA_DIR_INSECURE_PERMISSIONS'
+  | 'WORKSPACE_NOT_INITIALIZED'
+  | 'HOST_UNAVAILABLE'
+  | 'PROPOSAL_SESSION_REQUIRED';
 
 export type McpDataDirSource = 'env' | 'default';
 
@@ -151,6 +156,13 @@ function assertWritableOwnedDirectory(dirPath: string, stat: Stats, source: McpD
   }
   if ((stat.mode & 0o700) !== 0o700) {
     throw new McpPreflightError('DATA_DIR_NOT_WRITABLE', `${label} must grant owner read/write/execute permissions: ${dirPath}`, source);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new McpPreflightError(
+      'DATA_DIR_INSECURE_PERMISSIONS',
+      `${label} must not grant group or world permissions (mode 0700 required): ${dirPath}`,
+      source,
+    );
   }
   try {
     accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
@@ -278,6 +290,40 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
   };
 }
 
+function assertWorkspaceInitializedMarker(preflight: ValidatedMcpDataDir): void {
+  const manifestPath = path.join(preflight.projectsRoot, 'workspace-v1.json');
+  const blobsDir = path.join(preflight.projectsRoot, 'source-bytes');
+  try {
+    const manifestStat = lstatSync(manifestPath);
+    const blobsStat = lstatSync(blobsDir);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || !blobsStat.isDirectory() || blobsStat.isSymbolicLink()) {
+      throw new McpPreflightError(
+        'WORKSPACE_NOT_INITIALIZED',
+        'Workspace is not initialized. Open FolioWeave locally to initialize the selected workspace.',
+        preflight.source,
+      );
+    }
+  } catch (error) {
+    if (error instanceof McpPreflightError) throw error;
+    throw new McpPreflightError(
+      'WORKSPACE_NOT_INITIALIZED',
+      'Workspace is not initialized. Open FolioWeave locally to initialize the selected workspace.',
+      preflight.source,
+    );
+  }
+}
+
+async function listAllTools(client: Client): Promise<Tool[]> {
+  const tools: Tool[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await client.listTools(cursor ? { cursor } : {});
+    tools.push(...page.tools);
+    cursor = page.nextCursor;
+  } while (cursor && tools.length < 512);
+  return tools;
+}
+
 export function formatPreflightError(error: unknown): McpStdioErrorPayload {
   if (error instanceof McpPreflightError) {
     return {
@@ -291,54 +337,138 @@ export function formatPreflightError(error: unknown): McpStdioErrorPayload {
   return {
     error: 'MCP_STDIO_PREFLIGHT_FAILED',
     code: 'MCP_INIT_FAILED',
-    message: error instanceof Error ? error.message : String(error),
+    message: 'MCP stdio server failed to initialize.',
     envVar: 'FOLIOWEAVE_DATA_DIR',
   };
 }
 
 export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
-): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
-  const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
+): Promise<{ server: Server; preflight: ValidatedMcpDataDir; close: () => Promise<void> }> {
+  const env = options.env ?? process.env;
+  const preflight = preflightMcpDataDir({ env, homeDir: options.homeDir });
+  assertWorkspaceInitializedMarker(preflight);
+
+  const hostSession = loadHostMcpSession(preflight.canonicalDataDir);
+  if (!hostSession) {
+    throw new McpPreflightError(
+      'HOST_UNAVAILABLE',
+      'Local FolioWeave host is not running or has no active read-IPC session for this workspace.',
+      preflight.source,
+    );
+  }
+
+  const proposalsRequested = env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  if (proposalsRequested && (!hostSession.agentProposalsEnabled || !hostSession.proposalSessionToken)) {
+    throw new McpPreflightError(
+      'PROPOSAL_SESSION_REQUIRED',
+      'Agent proposal writes require a running local FolioWeave host with paired editor mode and a host-issued proposal session token.',
+      preflight.source,
+    );
+  }
+
+  let ipcChannel: Awaited<ReturnType<typeof connectReadIpc>>;
   try {
-    await repository.ensureInitialized();
-  } catch (error) {
-    if (error instanceof WorkspaceNotInitializedError) {
-      throw new McpPreflightError('WORKSPACE_NOT_INITIALIZED', error.message, preflight.source);
+    ipcChannel = await connectReadIpc(hostSession.suiteReadIpc, {
+      maxFrameBytes: READ_IPC_SUITE_MAX_FRAME,
+    });
+  } catch {
+    throw new McpPreflightError(
+      'HOST_UNAVAILABLE',
+      'Could not connect to the local FolioWeave host read-IPC socket.',
+      preflight.source,
+    );
+  }
+
+  const hostClient = new Client({ name: 'folioweave-stdio-read-bridge', version: '1.0.0' });
+  const localToolsServer = new McpServer({ name: 'folioweave-stdio-local-tools', version: '1.0.0' });
+  const localToolsClient = new Client({ name: 'folioweave-stdio-local-client', version: '1.0.0' });
+
+  const cleanupInternal = async () => {
+    await Promise.allSettled([
+      localToolsClient.close(),
+      localToolsServer.close(),
+      hostClient.close(),
+    ]);
+    ipcChannel.close();
+  };
+
+  try {
+    await hostClient.connect(createReadIpcRpcTransport(ipcChannel));
+    const discoveredHostTools = await listAllTools(hostClient);
+    const hostReadTools = discoveredHostTools.filter(
+      (tool) => tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true,
+    );
+    const hostReadToolNames = new Set(hostReadTools.map((tool) => tool.name));
+
+    const writeClient = proposalsRequested && hostSession.proposalSessionToken
+      ? createLoopbackWriteClient({
+          origin: hostSession.loopbackOrigin,
+          token: hostSession.proposalSessionToken,
+        })
+      : undefined;
+
+    if (writeClient) {
+      registerAgentProposalWriteTools(localToolsServer, writeClient);
+      registerProductionRunWriteTools(localToolsServer, writeClient);
+      registerProductionDraftWriteTools(localToolsServer, writeClient);
+      registerCompositionWriteTools(localToolsServer, writeClient);
+      registerImagePlanningWriteTools(localToolsServer, writeClient);
     }
+
+    const inbox = env.FOLIOWEAVE_INBOX_DIR;
+    if (inbox) {
+      await registerInbox(localToolsServer, inbox, preflight.canonicalDataDir, writeClient);
+    }
+
+    let localTools: Tool[] = [];
+    if (writeClient || inbox) {
+      const [localClientTransport, localServerTransport] = InMemoryTransport.createLinkedPair();
+      await localToolsServer.connect(localServerTransport);
+      await localToolsClient.connect(localClientTransport);
+      const discoveredLocalTools = await listAllTools(localToolsClient);
+      localTools = discoveredLocalTools.filter((tool) => !hostReadToolNames.has(tool.name));
+    }
+    const localToolNames = new Set(localTools.map((tool) => tool.name));
+
+    const allTools: Tool[] = [...hostReadTools, ...localTools];
+
+    const server = new Server(
+      { name: 'folioweave-mcp', version: '1.0.0' },
+      { capabilities: { tools: {} } },
+    );
+
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: allTools }));
+    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const toolName = request.params.name;
+      const args = request.params.arguments ?? {};
+      if (hostReadToolNames.has(toolName)) {
+        return await hostClient.callTool({ name: toolName, arguments: args });
+      }
+      if (localToolNames.has(toolName)) {
+        return await localToolsClient.callTool({ name: toolName, arguments: args });
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: 'UNKNOWN_TOOL' }) }],
+      };
+    });
+
+    const originalClose = server.close.bind(server);
+    let closePromise: Promise<void> | undefined;
+    const close = () =>
+      (closePromise ??= Promise.allSettled([originalClose(), cleanupInternal()]).then(() => undefined));
+    server.close = close;
+
+    const transport =
+      options.transport ??
+      (options.createTransport ? options.createTransport() : new StdioServerTransport());
+    await server.connect(transport);
+    return { server, preflight, close };
+  } catch (error) {
+    await cleanupInternal();
     throw error;
   }
-  // Pin the operator-selected root even when the process environment changes.
-  const rootIdentity = lstatSync(preflight.projectsRoot);
-  let loading: Promise<ProjectRepository> | undefined;
-  async function openSnapshot() {
-    const fresh = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: preflight.canonicalDataDir } });
-    const identity = lstatSync(fresh.projectsRoot);
-    if (fresh.projectsRoot !== preflight.projectsRoot || identity.dev !== rootIdentity.dev ||
-        identity.ino !== rootIdentity.ino) throw new Error('WORKSPACE_REPLACED');
-    const latest = new ProjectRepository(fresh.projectsRoot, undefined, { accessMode: 'read-only' });
-    await latest.ensureInitialized();
-    return latest;
-  }
-  const read = () => loading ??= openSnapshot().finally(() => { loading = undefined; });
-  const server = createFolioWeaveMcpServer(repository, read);
-  registerManuscriptTools(server, read);
-  registerPublicationDesign(server, read);
-  registerIssuePlanning(server, read);
-  registerEditorialDiagnostics(server, read);
-  const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
-  const submit = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS === '1'
-    ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
-  if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
-  registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
-  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
-  registerComposition(server, read, submit);
-  registerImagePlanning(server, read, submit);
-  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
-  const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
-  await server.connect(transport);
-  return { server, repository, preflight };
 }
 
 function isDirectRun(): boolean {
@@ -351,7 +481,7 @@ function isDirectRun(): boolean {
   }
 }
 
-if (isDirectRun() && !['folioweave.js','folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
+if (isDirectRun() && !['folioweave.js', 'folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
   startStdioMcpServer().catch((error: unknown) => {
     const payload = formatPreflightError(error);
     process.stderr.write(`${JSON.stringify(payload)}\n`);

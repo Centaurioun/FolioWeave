@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { IssueDraft, ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
+import { IssueDraft, ProposalHash, type ProposalAction } from '../../../../packages/contracts/src/agent-proposals.ts';
 import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
 import { fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
@@ -7,7 +7,16 @@ import { IssueError } from '../../production/issue.ts';
 import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { bounded } from '../production-responses.ts';
-import type { registerAgentProposals } from '../agent-proposals.ts';
+
+export type ProposalSubmitReply = {
+  isError?: boolean;
+  content: Array<{ type: 'text'; text: string }>;
+};
+
+export type ProposalSubmitFn = (
+  requestKey: string,
+  action: ProposalAction,
+) => Promise<ProposalSubmitReply>;
 
 export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
   importRequests: z.array(ProposalHash).min(1).max(10),
@@ -48,7 +57,7 @@ interface CollectedImportAssets {
 interface ControlledIssueLoopParams {
   root: string;
   read: () => Promise<ProjectRepository>;
-  submit: ReturnType<typeof registerAgentProposals>;
+  submit: ProposalSubmitFn;
   selection: z.infer<typeof RunSelection>;
   expectedFirstDigest?:string;
   allowedStages: ReadonlyArray<'create_issue' | 'bind_stories' | 'plan_images' | 'compose_idml'>;
@@ -345,7 +354,7 @@ function isUnchangedProposalStep(
 
 type LoopStepOutcome =
   | { kind: 'finish'; view: unknown }
-  | { kind: 'reply'; response: Awaited<ReturnType<ReturnType<typeof registerAgentProposals>>> }
+  | { kind: 'reply'; response: ProposalSubmitReply }
   | { kind: 'continue'; step: RunStepResult };
 
 async function advanceAwaitingEditorStep(

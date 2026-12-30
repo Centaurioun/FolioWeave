@@ -18,10 +18,10 @@ import type { ProjectRepository } from '../repository.ts';
 import { allocateStories, AllocationSelection } from '../story-allocation.ts';
 import { StoryFlowReviewService } from '../story-flow-service.ts';
 import { templateRemainders } from '../template-remainders.ts';
-import { proposalHints, proposalReply, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints, proposalReply, requestKey } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
-type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 type ProposalReply = ReturnType<typeof proposalReply>;
 type CompiledArticle = Awaited<ReturnType<typeof compileArticleForComposition>>;
 type LoadedLayout = ReturnType<typeof loadLayout>;
@@ -398,42 +398,30 @@ function registerPreviewCompositionTools(server: McpServer, read: RepoReader): v
   }, 'CONTINUATION_PREVIEW_UNAVAILABLE'));
 }
 
-function registerProposalCompositionTools(
+export function registerCompositionWriteTools(
   server: McpServer,
-  read: RepoReader,
-  submit: ProposalSubmitter,
+  writeClient: LoopbackWriteClient,
 ): void {
   server.registerTool('propose_continuation_draft', {
     title: 'Request a separate continuation-enabled plan',
     description: 'Use draftDigest from preview_story_continuation. No source plan changes or layout execution. After approval use the returned new plan ID, inspect styles and preview_idml_composition. Existing one-story producer limits apply.',
     annotations: proposalHints,
     inputSchema: LayoutSelection.extend({ expectedDigest: ProposalHash, requestKey }),
-  }, ({ requestKey: key, expectedDigest, ...selection }) => handleReply(async () => {
-    const { digest } = continuationDraft(await read(), selection);
-    if (digest !== expectedDigest) return proposalReply('CONTINUATION_CHANGED', true);
-    return submit(key, { ...selection, kind: 'continuation_draft', digest });
-  }, 'CONTINUATION_DRAFT_UNAVAILABLE'));
+  }, (input) => writeClient.submitProposal('propose_continuation_draft', input));
 
   server.registerTool('propose_issue_revision', {
     title: 'Request editor approval for a revised plan copy',
     description: 'Use preview_issue_revision digest and identical replacements. Original plan and documents remain untouched. New plan requires re-confirming changed targets and separate composition. Does not merge individual paragraphs.',
     annotations: proposalHints,
     inputSchema: RevisionDraft.extend({ requestKey, expectedDigest: ProposalHash }),
-  }, ({ requestKey: key, expectedDigest, ...draft }) => handleReply(async () => {
-    const { digest } = await prepareRevision(await read(), draft);
-    if (digest !== expectedDigest) return proposalReply('REVISION_PREVIEW_CHANGED', true);
-    return submit(key, { ...draft, kind: 'revise_issue', digest });
-  }, revisionFailure));
+  }, (input) => writeClient.submitProposal('propose_issue_revision', input));
 
   server.registerTool('propose_story_bindings', {
     title: 'Request editor confirmation of Story assignments',
     description: 'Propose assignments for unlocked and unconfirmed articles. The paired editor decides. No document is changed. After approval use the new plan version.',
     annotations: proposalHints,
     inputSchema: BindingDraft.extend({ requestKey }),
-  }, ({ requestKey: key, ...draft }) => handleReply(async () => {
-    prepareBindings(await read(), draft);
-    return submit(key, { kind: 'bind_stories', ...draft });
-  }, 'BINDING_PROPOSAL_REFUSED'));
+  }, (input) => writeClient.submitProposal('propose_story_bindings', input));
 
   server.registerTool('propose_idml_composition', {
     title: 'Request a new structural IDML derivative',
@@ -442,23 +430,17 @@ function registerProposalCompositionTools(
     inputSchema: CompositionDraft.extend({
       requestKey, expectedDigest: ProposalHash.optional().describe('Bind submission to the exact preview_idml_composition digest.'),
     }),
-  }, ({ requestKey: key, expectedDigest, ...draft }) => handleReply(async () => {
-    const { digest } = await prepareComposition(await read(), draft, key);
-    if (expectedDigest !== undefined && expectedDigest !== digest) {
-      return proposalReply('COMPOSITION_PREVIEW_CHANGED', true);
-    }
-    return submit(key, { kind: 'compose_idml', ...draft, digest });
-  }, (error) => allowlistedErrorReply(error, COMPOSITION_PROPOSAL_ERRORS, 'COMPOSITION_PROPOSAL_REFUSED', true)));
+  }, (input) => writeClient.submitProposal('propose_idml_composition', input));
 }
 
 export function registerComposition(
   server: McpServer,
   read: RepoReader,
-  submit?: ProposalSubmitter,
+  writeClient?: LoopbackWriteClient,
 ) {
   registerInspectionCompositionTools(server, read);
   registerPreviewCompositionTools(server, read);
-  if (submit) {
-    registerProposalCompositionTools(server, read, submit);
+  if (writeClient) {
+    registerCompositionWriteTools(server, writeClient);
   }
 }

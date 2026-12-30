@@ -7,7 +7,7 @@ import { manuscriptWindow } from '../production/manuscripts.ts';
 import { contentLedger, ContentSelection } from '../production/content.ts';
 import { measuredPagePlan } from '../production/native-pages.ts';
 import { registerProductionGuide } from './production-guide.ts';
-import { registerProductionRuns } from './production-runs.ts';
+import { registerProductionRunReadTools, registerProductionRuns } from './production-runs.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
@@ -29,7 +29,8 @@ import {
 import { PagePolicy, planPages } from '../production/pages.ts';
 import { ProofGrant, requestProof } from '../production/proof-channel.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { proposalReply, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalReply } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 import { registerProductionDrafts } from './production-drafts.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 import {
@@ -47,7 +48,6 @@ import {
 } from './neon106/production-tool-helpers.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
-type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 
 const TAIL_PAGES_PREVIEW_SCHEMA = TailPages.omit({ approvedDigest: true }).strict();
 const PLAN_ISSUE_PAGES_SCHEMA = IssueKey.extend({ ...Window, policy: PagePolicy });
@@ -476,9 +476,9 @@ function registerProofComparisonTools(
   read: RepoReader,
   settings: Settings,
   proof: ProofRequester,
-  submit?: ProposalSubmitter
+  proposalsEnabled?: boolean
 ): void {
-  if (submit) {
+  if (proposalsEnabled) {
     server.registerTool(
       'review_issue_run',
       {
@@ -621,11 +621,13 @@ export function registerProduction(
   server: McpServer,
   read: RepoReader,
   settings: Settings,
-  submit?: ProposalSubmitter
+  writeClient?: LoopbackWriteClient
 ) {
+  const proposalsEnabled = Boolean(settings.proposals || writeClient);
   registerProductionGuide(server, settings);
-  registerProductionDrafts(server, read, submit);
-  if (submit) registerProductionRuns(server, read, settings.root, submit);
+  registerProductionDrafts(server, read, proposalsEnabled, writeClient);
+  if (writeClient) registerProductionRuns(server, read, settings.root, writeClient);
+  else if (settings.proposals) registerProductionRunReadTools(server, read, settings.root);
   registerDoctorAndBriefTools(server, read, settings);
   registerManuscriptAndTailTools(server, read, settings);
   registerMediaAndLedgerTools(server, read, settings);
@@ -653,7 +655,7 @@ export function registerProduction(
     } catch(e) {return failure(e);}
   });
   registerProofSummaryTools(server, proof);
-  registerProofComparisonTools(server, read, settings, proof, submit);
+  registerProofComparisonTools(server, read, settings, proof, proposalsEnabled);
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
 }

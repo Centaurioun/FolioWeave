@@ -13,11 +13,11 @@ import { profileSummary } from '../publication-template.ts';
 import { returnedIdmlReview } from '../returned-idml-review.ts';
 import { AutomaticStyles, ImageBatch, OrderedLayout, imageBatch, orderedLayout, styleDraft } from '../production/drafts.ts';
 import { Window, windowOf, issue, IssueError } from '../production/issue.ts';
-import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints, requestKey } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
-type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 type ProfileSummaryRow = ReturnType<typeof profileSummary>['items'][number];
 type IssuePlan = ReturnType<typeof issue>;
 type IdmlReport = NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>;
@@ -105,7 +105,7 @@ function isStalePagination(
 async function handleRecommendIssueTemplate(
   read: RepoReader,
   input: z.infer<typeof ProfileSelection>,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
 ) {
   const result = profileSummary(await read(), input);
   const eligible = result.items.filter(isEligibleProfileRow);
@@ -120,7 +120,7 @@ async function handleRecommendIssueTemplate(
     eligible: eligible.length,
     recommended,
     requiresEditorApproval: true,
-    next: recommended && submit ? 'propose_profile_template' : 'compare_publication_templates',
+    next: recommended && proposalsEnabled ? 'propose_profile_template' : 'compare_publication_templates',
     nativeFitMeasured: false,
   });
 }
@@ -152,7 +152,7 @@ async function handlePreviewOrderedBindings(
 async function handlePreviewIssueStyles(
   read: RepoReader,
   input: z.infer<typeof ISSUE_STYLES_PREVIEW_SCHEMA>,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
 ) {
   const { offset, expectedSnapshot, view, requestKey: key, ...selection } = input;
   const result = await styleDraft(await read(), selection, key);
@@ -166,7 +166,7 @@ async function handlePreviewIssueStyles(
     expectedDigest: result.prepared?.digest ?? null,
     requiresTypographyConsent: Boolean(result.prepared?.review.typography),
     requiresEditorApproval: true,
-    next: result.prepared && submit ? 'propose_styled_issue' : 'review_issue_mappings',
+    next: result.prepared && proposalsEnabled ? 'propose_styled_issue' : 'review_issue_mappings',
   });
 }
 
@@ -210,7 +210,7 @@ async function handleListImageReplacementOptions(
 async function handlePreviewIssueImages(
   read: RepoReader,
   input: z.infer<typeof ISSUE_IMAGES_PREVIEW_SCHEMA>,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
 ) {
   const { offset, expectedSnapshot, ...selection } = input;
   const result = imageBatch(await read(), selection);
@@ -222,7 +222,7 @@ async function handlePreviewIssueImages(
     evidence: 'approximate-structural-idml',
     placementVerified: false,
     requiresEditorApproval: true,
-    next: result.draft && submit ? 'propose_issue_images' : 'list_image_replacement_options',
+    next: result.draft && proposalsEnabled ? 'propose_issue_images' : 'list_image_replacement_options',
   });
 }
 
@@ -324,58 +324,10 @@ async function handleReconcileIssueText(read: RepoReader, input: ReconcileInput)
   });
 }
 
-async function handleProposeRevisionReuse(
-  read: RepoReader,
-  submit: ProposalSubmitter,
-  { requestKey: key, expectedDigest, ...selection }: z.infer<typeof PROPOSE_REVISION_REUSE_SCHEMA>,
-) {
-  const { rows, proposal } = revisionReuse(await read(), selection);
-  if (!proposal || fingerprint([selection, proposal, rows]) !== expectedDigest) {
-    throw new IssueError('RESTART_REVISION_REVIEW');
-  }
-  return await submit(key, proposal);
-}
-
-async function handleProposeOrderedBindings(
-  read: RepoReader,
-  submit: ProposalSubmitter,
-  { requestKey: key, expectedDigest, ...selection }: z.infer<typeof PROPOSE_ORDERED_BINDINGS_SCHEMA>,
-) {
-  const { draft } = orderedLayout(await read(), selection);
-  if (!draft || fingerprint([selection, draft]) !== expectedDigest) {
-    throw new IssueError('RESTART_BINDING_PREVIEW');
-  }
-  return await submit(key, { kind: 'bind_stories', ...BindingDraft.parse(draft) });
-}
-
-async function handleProposeStyledIssue(
-  read: RepoReader,
-  submit: ProposalSubmitter,
-  { requestKey: key, expectedDigest, ...selection }: z.infer<typeof PROPOSE_STYLED_ISSUE_SCHEMA>,
-) {
-  const { prepared } = await styleDraft(await read(), selection, key);
-  if (!prepared || prepared.digest !== expectedDigest) {
-    throw new IssueError('RESTART_STYLE_PREVIEW');
-  }
-  return await submit(key, { kind: 'compose_idml', ...prepared.draft, digest: prepared.digest });
-}
-
-async function handleProposeIssueImages(
-  read: RepoReader,
-  submit: ProposalSubmitter,
-  { requestKey: key, expectedDigest, ...selection }: z.infer<typeof PROPOSE_ISSUE_IMAGES_SCHEMA>,
-) {
-  const result = imageBatch(await read(), selection);
-  if (!result.draft || result.digest !== expectedDigest) {
-    throw new IssueError('RESTART_IMAGE_PREVIEW');
-  }
-  return await submit(key, { kind: 'plan_images', ...result.draft, digest: result.digest });
-}
-
 function registerTemplateAndStylePreviewTools(
   server: McpServer,
   read: RepoReader,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
 ): void {
   server.registerTool('recommend_issue_template', {
     description: 'Use saved design era and approved profile evidence. Surface ties instead of choosing by filename. Never carries approval between issues.',
@@ -383,7 +335,7 @@ function registerTemplateAndStylePreviewTools(
     inputSchema: ProfileSelection,
   }, async (input) => {
     try {
-      return await handleRecommendIssueTemplate(read, input, submit);
+      return await handleRecommendIssueTemplate(read, input, proposalsEnabled);
     } catch (e) {
       return failure(e);
     }
@@ -407,7 +359,7 @@ function registerTemplateAndStylePreviewTools(
     inputSchema: ISSUE_STYLES_PREVIEW_SCHEMA,
   }, async (input) => {
     try {
-      return await handlePreviewIssueStyles(read, input, submit);
+      return await handlePreviewIssueStyles(read, input, proposalsEnabled);
     } catch (e) {
       return failure(e);
     }
@@ -417,7 +369,7 @@ function registerTemplateAndStylePreviewTools(
 function registerImageAndRevisionPreviewTools(
   server: McpServer,
   read: RepoReader,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
 ): void {
   server.registerTool('list_image_replacement_options', {
     description: 'List candidate empty graphic rectangles and linked JPEG or PNG frames for a specific article image. Existing links are never read. Choose a frameRef explicitly before requesting replacement in a working copy. File labels are untrusted.',
@@ -437,7 +389,7 @@ function registerImageAndRevisionPreviewTools(
     inputSchema: ISSUE_IMAGES_PREVIEW_SCHEMA,
   }, async (input) => {
     try {
-      return await handlePreviewIssueImages(read, input, submit);
+      return await handlePreviewIssueImages(read, input, proposalsEnabled);
     } catch (e) {
       return failure(e);
     }
@@ -468,68 +420,44 @@ function registerImageAndRevisionPreviewTools(
   });
 }
 
-function registerDraftProposalTools(
+export function registerProductionDraftWriteTools(
   server: McpServer,
-  read: RepoReader,
-  submit: ProposalSubmitter,
+  writeClient: LoopbackWriteClient,
 ): void {
   server.registerTool('propose_revision_reuse', {
     description: 'Submit the reviewed revision target choices to the paired editor. After approval reload the plan version and preview again for images.',
     annotations: proposalHints,
     inputSchema: PROPOSE_REVISION_REUSE_SCHEMA,
-  }, async (input) => {
-    try {
-      return await handleProposeRevisionReuse(read, submit, input);
-    } catch (e) {
-      return failure(e);
-    }
-  });
+  }, (input) => writeClient.submitProposal('propose_revision_reuse', input));
 
   server.registerTool('propose_ordered_bindings', {
     description: 'Recompute preview_ordered_bindings and submit exact assignments for paired review only. No partial match submission.',
     annotations: proposalHints,
     inputSchema: PROPOSE_ORDERED_BINDINGS_SCHEMA,
-  }, async (input) => {
-    try {
-      return await handleProposeOrderedBindings(read, submit, input);
-    } catch (e) {
-      return failure(e);
-    }
-  });
+  }, (input) => writeClient.submitProposal('propose_ordered_bindings', input));
 
   server.registerTool('propose_styled_issue', {
     description: 'Regenerate the exact style preview and request paired editor approval for a structural IDML copy. Never launches InDesign.',
     annotations: proposalHints,
     inputSchema: PROPOSE_STYLED_ISSUE_SCHEMA,
-  }, async (input) => {
-    try {
-      return await handleProposeStyledIssue(read, submit, input);
-    } catch (e) {
-      return failure(e);
-    }
-  });
+  }, (input) => writeClient.submitProposal('propose_styled_issue', input));
 
   server.registerTool('propose_issue_images', {
     description: 'Recompute preview_issue_images and submit the complete assignment set to the editor. No image bytes are modified.',
     annotations: proposalHints,
     inputSchema: PROPOSE_ISSUE_IMAGES_SCHEMA,
-  }, async (input) => {
-    try {
-      return await handleProposeIssueImages(read, submit, input);
-    } catch (e) {
-      return failure(e);
-    }
-  });
+  }, (input) => writeClient.submitProposal('propose_issue_images', input));
 }
 
 export function registerProductionDrafts(
   server: McpServer,
   read: RepoReader,
-  submit?: ProposalSubmitter,
+  proposalsEnabled?: boolean,
+  writeClient?: LoopbackWriteClient,
 ) {
-  registerTemplateAndStylePreviewTools(server, read, submit);
-  registerImageAndRevisionPreviewTools(server, read, submit);
-  if (submit) {
-    registerDraftProposalTools(server, read, submit);
+  registerTemplateAndStylePreviewTools(server, read, Boolean(proposalsEnabled || writeClient));
+  registerImageAndRevisionPreviewTools(server, read, Boolean(proposalsEnabled || writeClient));
+  if (writeClient) {
+    registerProductionDraftWriteTools(server, writeClient);
   }
 }

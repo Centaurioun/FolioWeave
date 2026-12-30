@@ -90,6 +90,7 @@ import {
   startStdioMcpServer,
   type McpStdioErrorPayload,
 } from '../src/server/mcp/stdio.ts';
+import { startHostReadIpc } from '../src/server/mcp/host-read-ipc.ts';
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix = 'folioweave-mcp-preflight-'): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -299,14 +300,22 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   const validDir = makeTempDir(t, 'folioweave-mcp-valid-');
   const appRepository = await createLeasedTestProjectRepository(validDir);
   await appRepository.ensureInitialized();
-  await releaseLeasedTestProjectRepository(appRepository);
+  const hostIpc = await startHostReadIpc({
+    dataRoot: validDir,
+    repository: appRepository,
+    port: 39101,
+    agentProposalsEnabled: false,
+  });
+  t.after(async () => {
+    await hostIpc.close();
+    await releaseLeasedTestProjectRepository(appRepository);
+  });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const started = await startStdioMcpServer({
     env: { FOLIOWEAVE_DATA_DIR: validDir },
     transport: serverTransport,
   });
-  assert.equal(started.repository.isReadOnly, true);
-  assert.equal(started.repository.accessMode, 'read-only');
+  assert.equal('repository' in started, false);
   const client = new Client({ name: 'preflight-inmemory-client', version: '1.0.0' });
   await client.connect(clientTransport);
   t.after(async () => {
@@ -372,7 +381,7 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
     { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY' },
     { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK' },
     { name: 'unwritable directory', dataDir: readOnlyDir, expectedCode: 'DATA_DIR_NOT_WRITABLE' },
-    { name: 'corrupt workspace manifest', dataDir: corruptRoot, expectedCode: 'MCP_INIT_FAILED' },
+    { name: 'initialized workspace without running host', dataDir: corruptRoot, expectedCode: 'HOST_UNAVAILABLE' },
   ];
 
   for (const testCase of cases) {
@@ -402,7 +411,16 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
   });
   const docxBuffer = await buildSyntheticDocxBuffer('simple-article');
   await repo.ingestBuffer(project.projectId, 'synthetic-article.docx', docxBuffer, false);
-  await releaseLeasedTestProjectRepository(repo);
+  const hostIpc = await startHostReadIpc({
+    dataRoot: dataDir,
+    repository: repo,
+    port: 39102,
+    agentProposalsEnabled: false,
+  });
+  t.after(async () => {
+    await hostIpc.close();
+    await releaseLeasedTestProjectRepository(repo);
+  });
 
   const manifestPath = path.join(projectsRoot, 'workspace-v1.json');
   const blobsDir = path.join(projectsRoot, 'source-bytes');
@@ -584,7 +602,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
 
   await assert.rejects(
     () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: loosePermDir } }),
-    /Unsafe project persistence root permissions/i,
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
   );
   assert.equal(lstatSync(looseProjectsRoot).mode & 0o777, 0o755, 'MCP read-only startup must not chmod/repair directory permissions');
 });
@@ -606,7 +624,16 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
 
   // Plant an unreferenced .blob to confirm MCP neither deletes nor mutates historical/orphan storage
   writeFileSync(path.join(blobsDir, 'file-deadbeef.blob'), Buffer.alloc(128, 0x33), { mode: 0o600 });
-  await releaseLeasedTestProjectRepository(appRepo);
+  const hostIpc = await startHostReadIpc({
+    dataRoot: dataDir,
+    repository: appRepo,
+    port: 39103,
+    agentProposalsEnabled: false,
+  });
+  t.after(async () => {
+    await hostIpc.close();
+    await releaseLeasedTestProjectRepository(appRepo);
+  });
 
   const manifestBytesBefore = readFileSync(manifestPath);
   const manifestHashBefore = crypto.createHash('sha256').update(manifestBytesBefore).digest('hex');
@@ -624,7 +651,7 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
     await started.server.close();
   });
 
-  assert.equal(started.repository.isReadOnly, true);
+  assert.equal('repository' in started, false);
 
   // Existing MCP tool admission policy remains unchanged
   const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
@@ -642,20 +669,8 @@ test('FW-STITCH-REF-004-R2 (b): opening an initialized workspace through MCP lea
   });
   assert.equal(overview.isError, undefined);
 
-  // Read-only repository rejects all direct write operations
-  assert.throws(
-    () => started.repository.createProject({ name: 'Blocked', publicationTitle: 'Blocked' }),
-    /REPOSITORY_READ_ONLY/,
-  );
-  await assert.rejects(
-    () => started.repository.ingestBuffer(project.projectId, 'blocked.docx', docxBuffer, false),
-    /REPOSITORY_READ_ONLY/,
-  );
-  const existingPlan = started.repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
-  assert.throws(
-    () => started.repository.saveIssuePlan({ ...existingPlan, version: existingPlan.version + 1 }),
-    /REPOSITORY_READ_ONLY/,
-  );
+  // Write tools are absent from the read-only stdio session
+  assert.equal((await client.callTool({ name: 'propose_project', arguments: {} })).isError, true);
 
   // Manifest and blob inventory/bytes are completely unchanged
   const manifestBytesAfter = readFileSync(manifestPath);

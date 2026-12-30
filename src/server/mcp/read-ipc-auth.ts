@@ -52,14 +52,17 @@ async function deadline<T>(socket: Socket, work: () => Promise<T>): Promise<T> {
   finally { if (timer) clearTimeout(timer); }
 }
 
-export async function connectReadIpc(input: ReadIpcClientConfig): Promise<ReadIpcFrameChannel> {
+export async function connectReadIpc(
+  input: ReadIpcClientConfig,
+  options?: { maxFrameBytes?: number },
+): Promise<ReadIpcFrameChannel> {
   const config = ReadIpcClientConfigSchema.parse(input);
   ReadIpcSecret.parse(config.secret);
   await privateDirectory(config.socketPath);
   const socket = createConnection(config.socketPath);
   // Keep socket errors contained even during the connection and handshake.
   socket.on('error', () => {});
-  const channel = createReadIpcFrameChannel(socket);
+  const channel = createReadIpcFrameChannel(socket, options?.maxFrameBytes);
   try {
     await deadline(socket, async () => {
       const clientNonce = randomBytes(32).toString('base64url');
@@ -106,7 +109,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
       sockets.delete(socket);
       if (session) { sessions.delete(session); void session.close().catch(() => {}); }
     });
-    const channel = createReadIpcFrameChannel(socket);
+    const channel = createReadIpcFrameChannel(socket, options.maxFrameBytes);
     void (async () => {
       let credential: string | undefined;
       let secret: string | undefined;
@@ -143,8 +146,11 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
           },
         }),
       };
-      const host = await createReadOnlyMcpHostSession({ authority, credential: initialCredential,
-        binding, source: options.source, work: sourceWork, transport: createReadIpcRpcTransport(channel) });
+      const transport = createReadIpcRpcTransport(channel);
+      const host = options.createReadOnlySession
+        ? await options.createReadOnlySession({ authority, credential: initialCredential, binding, transport })
+        : await createReadOnlyMcpHostSession({ authority, credential: initialCredential,
+            binding, source: options.source, work: sourceWork, transport });
       if (socket.destroyed || closing) { await host.close(); return; }
       session = host;
       sessions.add(host);

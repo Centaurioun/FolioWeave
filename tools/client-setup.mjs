@@ -96,6 +96,7 @@ async function writeCliSetup(env, mode) {
     unset: env.FOLIOWEAVE_INBOX_DIR ? [] : ['FOLIOWEAVE_INBOX_DIR'],
     input: 'stdin-json',
     firstCommands: [['doctor'], ['guide'], ['tools']],
+    hostSessionRequired: true,
     editorPairingRequired: mode === 'proposals',
     nativeExecution: 'editor-only',
   }, null, 2) + '\n');

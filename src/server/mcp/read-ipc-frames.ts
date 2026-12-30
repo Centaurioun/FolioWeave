@@ -11,8 +11,8 @@ const invalid = () => new Error('Invalid or closed read IPC channel');
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // Bound traversal before serialization, including strings, nesting and cyclic values.
-function encode(value: unknown): Buffer {
-  let budget = READ_IPC_MAX_FRAME;
+function encode(value: unknown, maxFrameBytes: number): Buffer {
+  let budget = maxFrameBytes;
   const seen = new Set<object>();
   function visit(item: unknown, depth: number): void {
     if (depth > 64 || --budget < 0) throw invalid();
@@ -42,7 +42,7 @@ function encode(value: unknown): Buffer {
   }
   visit(value, 0);
   const json = JSON.stringify(value);
-  if (typeof json !== 'string' || Buffer.byteLength(json, 'utf8') > READ_IPC_MAX_FRAME) throw invalid();
+  if (typeof json !== 'string' || Buffer.byteLength(json, 'utf8') > maxFrameBytes) throw invalid();
   const payload = Buffer.from(json);
   const frame = Buffer.allocUnsafe(4 + payload.length);
   frame.writeUInt32BE(payload.length);
@@ -50,7 +50,7 @@ function encode(value: unknown): Buffer {
   return frame;
 }
 
-export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
+export function createReadIpcFrameChannel(socket: Socket, maxFrameBytes: number = READ_IPC_MAX_FRAME): ReadIpcFrameChannel {
   const header = Buffer.alloc(4);
   let headerOffset = 0;
   let body: Buffer | undefined;
@@ -86,7 +86,7 @@ export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
           headerOffset += count;
           if (headerOffset < 4) continue;
           const size = header.readUInt32BE();
-          if (!size || size > READ_IPC_MAX_FRAME) throw invalid();
+          if (!size || size > maxFrameBytes) throw invalid();
           body = Buffer.allocUnsafe(size);
           bodyOffset = 0;
           headerOffset = 0;
@@ -127,7 +127,7 @@ export function createReadIpcFrameChannel(socket: Socket): ReadIpcFrameChannel {
         return Promise.reject(invalid());
       }
       let frame: Buffer;
-      try { frame = encode(value); } catch { close(); return Promise.reject(invalid()); }
+      try { frame = encode(value, maxFrameBytes); } catch { close(); return Promise.reject(invalid()); }
       return new Promise<void>((resolve, reject) => {
         const timer = setTimeout(close, READ_IPC_REQUEST_MS);
         writes.set(reject, timer);

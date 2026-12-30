@@ -65,6 +65,8 @@ import {
   registerAiDisclosureRoute,
   registerRenderAndAiRoutes,
 } from './r01/render-and-ai-routes.ts';
+import { registerMcpLoopbackWriteRoutes } from './src/server/mcp/loopback-write-routes.ts';
+import { startHostReadIpc, type HostReadIpcHandle } from './src/server/mcp/host-read-ipc.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
@@ -90,6 +92,10 @@ export interface AppServerOptions {
   port?: number;
   /** Optional explicit per-boot capability token (defaults to a random 256-bit token). */
   localApiToken?: string;
+  /** Optional explicit override for agent proposal write mode (defaults to env + pairing). */
+  agentProposalsEnabled?: boolean;
+  /** Optional explicit per-boot proposal session capability token for MCP loopback writes. */
+  proposalSessionToken?: string;
   /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
@@ -337,6 +343,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
     (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
     (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
+  const isMcpProposalWriteRoute = (req: express.Request): boolean =>
+    req.method === 'POST' && (
+      req.path.toLowerCase() === '/api/mcp/proposals' ||
+      req.path.toLowerCase() === '/api/mcp/recipes'
+    );
   const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
     req.method === 'GET' && (
       /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
@@ -429,7 +440,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    if (!isBearerNativeCallbackRoute(req)) {
+    if (!isBearerNativeCallbackRoute(req) && !isMcpProposalWriteRoute(req)) {
       if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
         return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
       }
@@ -515,7 +526,17 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   };
 
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
-  const agentProposalsEnabled = !readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  const agentProposalsEnabled = options.agentProposalsEnabled
+    ?? (!readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const proposalSessionToken = agentProposalsEnabled
+    ? (options.proposalSessionToken ?? generateLocalApiToken())
+    : undefined;
+  if (proposalSessionToken !== undefined && !isWellFormedLocalApiToken(proposalSessionToken)) {
+    throw new Error('proposalSessionToken must be a high-entropy URL-safe capability token');
+  }
+  app.locals.agentProposalsEnabled = agentProposalsEnabled;
+  app.locals.proposalSessionToken = proposalSessionToken;
+  app.locals.jobStore = jobStore;
 
   const routeContext: ServerRouteContext = {
     app,
@@ -564,6 +585,14 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   registerExecutionAuthorityDomainRoutes(routeContext);
   registerOperationsRoutes(routeContext);
   registerRenderAndAiRoutes(routeContext);
+  registerMcpLoopbackWriteRoutes({
+    app,
+    repository,
+    dataRoot,
+    agentProposalsEnabled,
+    proposalSessionToken,
+    isStandardLoopbackApiRequest,
+  });
 
   app.use((error: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
@@ -689,7 +718,17 @@ async function startServer() {
     const listener = listenLocalOnly(app, port, () => {
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
+    const hostReadIpc: HostReadIpcHandle = await startHostReadIpc({
+      dataRoot,
+      repository,
+      jobStore: app.locals.jobStore as NativeJobStore | undefined,
+      port,
+      agentProposalsEnabled: app.locals.agentProposalsEnabled === true,
+      proposalSessionToken: app.locals.proposalSessionToken as string | undefined,
+      inboxConfigured: Boolean(process.env.FOLIOWEAVE_INBOX_DIR),
+    });
     const cleanup = () => {
+      void hostReadIpc.close().catch(() => {});
       cleanupTokenFile();
       lease.releaseSync();
     };
@@ -701,7 +740,7 @@ async function startServer() {
       shutdownKeepAlive = setInterval(() => {
         console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
       }, 30_000);
-      void closeServerAndDrainWriter(listener, spa, lease).then(({ spaError }) => {
+      void hostReadIpc.close().catch(() => {}).then(() => closeServerAndDrainWriter(listener, spa, lease)).then(({ spaError }) => {
         if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
         cleanupTokenFile();
         if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
@@ -717,7 +756,10 @@ async function startServer() {
     const handleInterrupt = () => shutdown('SIGINT');
     process.on('SIGTERM', handleSignal);
     process.on('SIGINT', handleInterrupt);
-    listener.once('close', cleanupTokenFile);
+    listener.once('close', () => {
+      void hostReadIpc.close().catch(() => {});
+      cleanupTokenFile();
+    });
     process.once('exit', cleanup);
   } catch (error) {
     cleanupTokenFile();

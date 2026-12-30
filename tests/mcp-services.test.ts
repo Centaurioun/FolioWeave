@@ -80,12 +80,21 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
     repo.getProjectOverview = (() => ({ ...base, files: Array(files).fill(fakeFile), issuePlans: Array(plans).fill(fakePlan) })) as typeof repo.getProjectOverview;
   };
   const { client } = await connected(repo);
-  setCounts(MCP_OUTPUT_LIMITS.filesPerProject, MCP_OUTPUT_LIMITS.plansPerProject);
+  setCounts(25, 10);
   assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, undefined);
+  // Maximum array counts exceed the 32 KiB response byte cap and must fail closed with RESULT_TOO_LARGE
+  setCounts(MCP_OUTPUT_LIMITS.filesPerProject, MCP_OUTPUT_LIMITS.plansPerProject);
+  const byteCapped = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(byteCapped.isError, true);
+  assert.equal((byteCapped.content as Array<{ text: string }>)[0].text, 'RESULT_TOO_LARGE');
   setCounts(MCP_OUTPUT_LIMITS.filesPerProject + 1, 0);
-  assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  const overFiles = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(overFiles.isError, true);
+  assert.match((overFiles.content as Array<{ text: string }>)[0].text, /exceeds result limits/);
   setCounts(0, MCP_OUTPUT_LIMITS.plansPerProject + 1);
-  assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  const overPlans = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(overPlans.isError, true);
+  assert.match((overPlans.content as Array<{ text: string }>)[0].text, /exceeds result limits/);
   repo.getProjectOverview = original;
 }));
 
@@ -93,12 +102,16 @@ test('oversized and invalid repository output records fail closed', async () => 
   const { client } = await connected(repo);
   const original = repo.listProjects.bind(repo);
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
-  assert.equal((await client.callTool({ name: 'list_projects', arguments: {} })).isError, true);
+  const badList = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(badList.isError, true);
+  assert.equal((badList.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
   const base = repo.getProjectOverview(project.projectId)!;
   const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
   repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
-  assert.equal((await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } })).isError, true);
+  const badOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(badOverview.isError, true);
+  assert.equal((badOverview.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
   repo.listProjects = original;
 }));

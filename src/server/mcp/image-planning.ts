@@ -6,10 +6,19 @@ import { loadLayout } from '../agent-layout.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { layoutDependencies } from '../layout-dependencies.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { proposalHints, proposalReply, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints, proposalReply, requestKey } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
+
+export function registerImagePlanningWriteTools(server: McpServer, writeClient: LoopbackWriteClient): void {
+  server.registerTool('propose_image_plan', {
+    title: 'Request editor review of planned image placements',
+    description: 'Submit the same preview_image_plan input and digest. Approval updates only the plan version. No InDesign or IDML placement. Refresh version before requesting composition.',
+    annotations: proposalHints, inputSchema: ImagePlanDraft.extend({ expectedDigest: ProposalHash, requestKey }),
+  }, (input) => writeClient.submitProposal('propose_image_plan', input));
+}
 
 export function registerImagePlanning(server: McpServer, read: () => Promise<ProjectRepository>,
-  submit?: ReturnType<typeof registerAgentProposals>) {
+  writeClient?: LoopbackWriteClient) {
   const annotations = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   server.registerTool('inspect_image_plan', {
     title: 'Inspect image assignments and visible frame candidates',
@@ -72,16 +81,6 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
         placement: 'planned-only', requiresEditorApproval: true });
     } catch (error) { return refused(error); }
   });
-  if (!submit) return;
-  server.registerTool('propose_image_plan', {
-    title: 'Request editor review of planned image placements',
-    description: 'Submit the same preview_image_plan input and digest. Approval updates only the plan version. No InDesign or IDML placement. Refresh version before requesting composition.',
-    annotations: proposalHints, inputSchema: ImagePlanDraft.extend({ expectedDigest: ProposalHash, requestKey }),
-  }, async ({ requestKey, expectedDigest, ...draft }) => {
-    try {
-      const { digest } = prepareImagePlan(await read(), draft);
-      if (digest !== expectedDigest) return proposalReply('IMAGE_PLAN_CHANGED', true);
-      return await submit(requestKey, { ...draft, kind: 'plan_images', digest });
-    } catch (error) { return refused(error); }
-  });
+  if (!writeClient) return;
+  registerImagePlanningWriteTools(server, writeClient);
 }

@@ -7,6 +7,7 @@ import type { createReadSessionAuthority } from './read-session-authority.ts';
 // Synthetic local protocol. Frame length excludes the four-byte big-endian header.
 export const READ_IPC_VERSION = 1 as const;
 export const READ_IPC_MAX_FRAME = 40_960;
+export const READ_IPC_SUITE_MAX_FRAME = 512 * 1024;
 export const READ_IPC_MAX_PENDING = 16;
 export const READ_IPC_MAX_CONNECTIONS = 8;
 export const READ_IPC_HANDSHAKE_MS = 2_000;
@@ -24,10 +25,17 @@ export interface ReadIpcFrameChannel {
   close(): void;
 }
 // Implemented in read-ipc-frames.ts. Exactly one reader owns a socket.
-export type ReadIpcFrameFactory = (socket: Socket) => ReadIpcFrameChannel;
+export type ReadIpcFrameFactory = (socket: Socket, maxFrameBytes?: number) => ReadIpcFrameChannel;
 export type ReadIpcTransportFactory = (channel: ReadIpcFrameChannel) => Transport;
 export type ReadIpcHostOptions = {
   socketPath: string; binding: ReadBinding;
   authority: ReturnType<typeof createReadSessionAuthority>; source: ReadSnapshotSource;
   resolveSession(sessionId: string): ReadIpcSession | null | Promise<ReadIpcSession | null>;
+  maxFrameBytes?: number;
+  createReadOnlySession?: (options: {
+    authority: ReturnType<typeof createReadSessionAuthority>;
+    credential: string;
+    binding: ReadBinding;
+    transport: Transport;
+  }) => Promise<{ close(): Promise<void> }>;
 };

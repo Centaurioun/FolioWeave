@@ -2,9 +2,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { UploadedFileProofKindSchema } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
+import { READ_MAX_BYTES } from './read-contract.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
 export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
+export const MCP_MAX_RESPONSE_BYTES = READ_MAX_BYTES;
 const BoundedId = z.string().min(1).max(128);
 const ShortText = z.string().min(1).max(256);
 const LongText = z.string().min(1).max(512);
@@ -18,6 +20,18 @@ const OverviewOutput = z.object({
   issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: LongText, issueNumber: z.string().min(1).max(32), version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
+
+function boundedValidatedReply<T>(schema: z.ZodType<T>, candidate: unknown) {
+  const parsed = schema.safeParse(candidate);
+  if (!parsed.success) {
+    return { isError: true, content: [{ type: 'text' as const, text: 'INVALID_PROJECTION' }] };
+  }
+  const text = JSON.stringify(parsed.data);
+  if (Buffer.byteLength(text, 'utf8') > MCP_MAX_RESPONSE_BYTES) {
+    return { isError: true, content: [{ type: 'text' as const, text: 'RESULT_TOO_LARGE' }] };
+  }
+  return { content: [{ type: 'text' as const, text }] };
+}
 
 /** Create a read-only MCP facade over the existing project repository. */
 export function createFolioWeaveMcpServer(repository: ProjectRepository, read: () => Promise<ProjectRepository> = async () => repository): McpServer {
@@ -36,7 +50,7 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId, name, publicationTitle, createdAt, isSampleData,
     }));
-    return { content: [{ type: 'text', text: JSON.stringify(ProjectListOutput.parse(projects)) }] };
+    return boundedValidatedReply(ProjectListOutput, projects);
   });
 
   server.registerTool('get_project_overview', {
@@ -62,7 +76,7 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
       })),
       counts: overview.counts,
     };
-    return { content: [{ type: 'text', text: JSON.stringify(OverviewOutput.parse(result)) }] };
+    return boundedValidatedReply(OverviewOutput, result);
   });
   return server;
 }

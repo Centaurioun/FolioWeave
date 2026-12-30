@@ -91,6 +91,9 @@ async function main(args: string[]) {
       inDesignAvailability:'not-probed',proposalsRequested:process.env.FOLIOWEAVE_AGENT_PROPOSALS==='1',
       inboxConfigured:Boolean(process.env.FOLIOWEAVE_INBOX_DIR),
       next:code==='WORKSPACE_NOT_INITIALIZED'?'Open FolioWeave locally to initialize the selected workspace.':
+        code==='HOST_UNAVAILABLE'?'Start the local FolioWeave host server so MCP read-IPC is available for this workspace.':
+        code==='PROPOSAL_SESSION_REQUIRED'?'Start the local FolioWeave host server with paired editor mode and FOLIOWEAVE_AGENT_PROPOSALS=1.':
+        code==='DATA_DIR_INSECURE_PERMISSIONS'?'Restrict workspace directory permissions to owner-only (chmod 0700).':
         'Check the absolute workspace path, ownership, permissions and inbox configuration. No workspace was created.'});
     process.exitCode=2;
     return null;

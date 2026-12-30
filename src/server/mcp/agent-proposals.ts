@@ -2,16 +2,13 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   IssueDraft, ProfileTemplate, ProjectDraft, ProposalHash, ReferenceEraDraft,
-  type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
-import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
 import {
-  enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
+  interruptedRequests, lookupRequestKey, proposalStatus,
 } from '../agent-proposal-store.ts';
 import { observeProposal } from '../proposal-reconciliation.ts';
-import { profileDraft } from '../publication-template.ts';
-import { prepareReferenceEra } from '../reference-era.ts';
 import type { ProjectRepository } from '../repository.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 
 export function proposalReply(value: unknown, isError = false) {
   return { isError, content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
@@ -32,61 +29,39 @@ async function guardReply(
   }
 }
 
-export function registerAgentProposals(server: McpServer, root: string, read: () => Promise<ProjectRepository>) {
-  async function submit(key: string, action: ProposalAction) {
-    const repo = await read();
-    const before = proposalBaseline(repo, action);
-    const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-    const receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
-    return proposalReply({
-      ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: true, expiresInMinutesAtCreation: 15 } : {}),
-      ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),
-    });
-  }
-
-  const readReply = (run: () => Promise<unknown>, fallbackError: string) =>
-    guardReply(async () => proposalReply(await run()), fallbackError);
-
+export function registerAgentProposalWriteTools(server: McpServer, writeClient: LoopbackWriteClient): void {
   server.registerTool('propose_profile_template', {
     title: 'Request an independent issue draft using a publication template',
     description: 'Use a selectable candidate from compare_publication_templates and its draftDigest as expectedDigest. Requires paired editor approval. New story suggestions remain unconfirmed. No native composition or publication.',
     annotations: proposalHints, inputSchema: ProfileTemplate.extend({ requestKey, expectedDigest: ProposalHash }),
-  }, ({ requestKey, expectedDigest, ...input }) => guardReply(async () => {
-    const { digest } = profileDraft(await read(), input);
-    if (digest !== expectedDigest) return proposalReply('RESTART_TEMPLATE_COMPARISON', true);
-    return submit(requestKey, { ...input, kind: 'profile_template', digest });
-  }, 'PROFILE_DRAFT_UNAVAILABLE'));
+  }, (input) => writeClient.submitProposal('propose_profile_template', input));
 
   server.registerTool('propose_reference_era', {
     title: 'Request a separate design era from selected issues',
     description: 'Use two to six distinct IDML file identities from the same project and expectedStateVersion from get_publication_design (zero if absent). Creates a new active era only after editor approval. Derived rules are not approved automatically.',
     annotations: proposalHints, inputSchema: ReferenceEraDraft.extend({ requestKey }),
-  }, ({ requestKey, ...input }) => guardReply(async () => {
-    const { digest } = prepareReferenceEra(await read(), input);
-    return submit(requestKey, { ...input, kind: 'reference_era', digest });
-  }, error => (
-    error instanceof Error && error.message === 'REFERENCE_ERA_EXISTS'
-      ? 'REFERENCE_ERA_EXISTS' : 'REFERENCE_ERA_UNAVAILABLE'
-  )));
+  }, (input) => writeClient.submitProposal('propose_reference_era', input));
 
   server.registerTool('propose_project', {
     title: 'Request a publication project',
     description: 'Queue a new empty publication for paired editor approval. Pending is not created. Check get_proposal_status before continuing.',
     annotations: proposalHints, inputSchema: ProjectDraft.extend({ requestKey }),
-  }, ({ requestKey, ...draft }) => guardReply(
-    () => submit(requestKey, { kind: 'create_project', ...draft }),
-    'PROJECT_PROPOSAL_UNAVAILABLE',
-  ));
+  }, (input) => writeClient.submitProposal('propose_project', input));
 
   server.registerTool('propose_issue', {
     title: 'Request a new issue plan',
     description: 'Use ordered manuscript IDs and source hashes from list_manuscripts. Proposes a new plan with unassigned layouts. No article is edited or placed. Requires paired editor approval.',
     annotations: proposalHints, inputSchema: IssueDraft.extend({ requestKey }),
-  }, ({ requestKey, ...draft }) => guardReply(
-    () => submit(requestKey, { kind: 'create_issue', ...draft }),
-    'ISSUE_PROPOSAL_UNAVAILABLE',
-  ));
+  }, (input) => writeClient.submitProposal('propose_issue', input));
+}
 
+export function registerAgentProposalReadTools(
+  server: McpServer,
+  root: string,
+  read: () => Promise<ProjectRepository>,
+): void {
+  const readReply = (run: () => Promise<unknown>, fallbackError: string) =>
+    guardReply(async () => proposalReply(await run()), fallbackError);
   const readHints = { readOnlyHint: true, openWorldHint: false, destructiveHint: false };
 
   server.registerTool('lookup_proposal_key', {
@@ -110,9 +85,18 @@ export function registerAgentProposals(server: McpServer, root: string, read: ()
   server.registerTool('get_proposal_status', {
     title: 'Check editor decision',
     description: 'Only applied indicates completion. For partial, stale or uncertain outcomes reconcile project state with the editor. Never retry uncertain actions automatically.',
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    annotations: readHints,
     inputSchema: z.object({ requestId: ProposalHash }).strict(),
   }, ({ requestId }) => readReply(() => proposalStatus(root, requestId), 'PROPOSAL_UNAVAILABLE'));
+}
 
-  return submit;
+export function registerAgentProposals(
+  server: McpServer,
+  root: string,
+  read: () => Promise<ProjectRepository>,
+  writeClient: LoopbackWriteClient,
+): LoopbackWriteClient {
+  registerAgentProposalWriteTools(server, writeClient);
+  registerAgentProposalReadTools(server, root, read);
+  return writeClient;
 }

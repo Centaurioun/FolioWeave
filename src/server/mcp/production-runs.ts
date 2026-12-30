@@ -13,20 +13,18 @@ import {
   runHistory,
   RunSelection,
   savedRecipe,
-  saveRecipe,
 } from '../production/run.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
-import { proposalHints, proposalReply, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 import {
   buildImportedIssueSummary,
   buildInspectCategoryItems,
   ImportedIssueSchema,
-  runControlledIssueLoop,
-  validateImportedImageDispositions,
 } from './neon106/production-runs-helpers.ts';
 
-function registerStyleAndImportTools(
+function registerStyleAndImportReadTools(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
   root: string
@@ -107,98 +105,13 @@ function registerStyleAndImportTools(
       }
     }
   );
-
-  server.registerTool(
-    'start_imported_issue',
-    {
-      description:
-        'Save a resumable recipe from the complete reviewed inbox selection. Creates no document. Use resume_issue_run before advancing.',
-      annotations: proposalHints,
-      inputSchema: ImportedIssueSchema.extend({
-        ...Recipe.omit({ source: true, intake: true, parentRunRef: true }).shape,
-        expectedDigest: ProposalHash,
-        deferredImages: z
-          .array(
-            z
-              .object({
-                sourceSha256: ProposalHash,
-                reason: z.enum(['reference-only', 'alternate', 'not-for-this-issue']),
-              })
-              .strict()
-          )
-          .max(400)
-          .default([]),
-      }),
-    },
-    async (input) => {
-      try {
-        const repo = await read();
-        const { draft, expectedDigest, images: assets } = await buildImportedIssueSummary(
-          repo,
-          root,
-          input
-        );
-        if (!input.order && draft.manuscripts.length > 1) {
-          throw new IssueError('PREVIEW_EXPLICIT_ARTICLE_ORDER_FIRST');
-        }
-        if (expectedDigest !== input.expectedDigest) {
-          throw new IssueError('RESTART_IMPORT_PREVIEW');
-        }
-        validateImportedImageDispositions({
-          assignedSources: input.images?.sources ?? [],
-          deferredImages: input.deferredImages,
-          importedImages: assets,
-          manuscriptCount: draft.manuscripts.length,
-        });
-        const { requestKey, layout, references, policy, images, styleHistory, excludedStories, overrides } =
-          input;
-        const parsed = Recipe.parse({
-          requestKey,
-          layout,
-          references,
-          policy,
-          images,
-          styleHistory,
-          styleProfile:input.styleProfile,
-          excludedStories,
-          intake: {
-            receipts: input.importRequests,
-            digest: expectedDigest,
-            deferredImages: input.deferredImages,
-          },
-          overrides,
-          source: { ...draft, kind: 'new' },
-        });
-        return bounded(await saveRecipe(root, repo, parsed));
-      } catch (e) {
-        return failure(e);
-      }
-    }
-  );
 }
 
-function registerRunInspectionTools(
+function registerRunInspectionReadTools(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
   root: string
 ): void {
-  server.registerTool(
-    'start_issue_run',
-    {
-      description:
-        'Save immutable production choices for a new or existing issue. Supply an explicit layout or two to six pinned references. Does not authorize execution. Reuse the exact input after a lost response.',
-      annotations: proposalHints,
-      inputSchema: Recipe.omit({ intake: true, parentRunRef: true }),
-    },
-    async (input) => {
-      try {
-        return bounded(await saveRecipe(root, await read(), input));
-      } catch (e) {
-        return failure(e);
-      }
-    }
-  );
-
   server.registerTool(
     'list_issue_runs',
     {
@@ -281,14 +194,7 @@ function registerRunInspectionTools(
       }
     }
   );
-}
 
-function registerRunAdvancementTools(
-  server: McpServer,
-  read: () => Promise<ProjectRepository>,
-  root: string,
-  submit: ReturnType<typeof registerAgentProposals>
-): void {
   server.registerTool(
     'preview_issue_adjustment',
     {
@@ -302,74 +208,6 @@ function registerRunAdvancementTools(
         return bounded((await previewAdjustment(root, await read(), input)).view);
       } catch (e) {
         return failure(e);
-      }
-    }
-  );
-
-  server.registerTool(
-    'adjust_issue_run',
-    {
-      description:
-        'Save a reviewed alternative as a separate run. No prior approval applies to a new proposal. Continue using the new runRef.',
-      annotations: proposalHints,
-      inputSchema: RunAdjustment.extend({ expectedDigest: ProposalHash }),
-    },
-    async ({ expectedDigest, ...input }) => {
-      try {
-        const repo = await read();
-        const { recipe, view } = await previewAdjustment(root, repo, input);
-        if (expectedDigest !== view.expectedDigest) {
-          throw new IssueError('RESTART_ADJUSTMENT_PREVIEW');
-        }
-        return bounded({
-          ...(await saveRecipe(root, repo, recipe)),
-          parentRunRef: input.runRef,
-          next: 'resume_issue_run',
-        });
-      } catch (e) {
-        return failure(e);
-      }
-    }
-  );
-
-  const activeRuns = new Set<string>();
-  server.registerTool(
-    'run_controlled_issue',
-    {
-      description:
-        'Continue a saved issue through paired editor decisions. Submit only explicitly permitted proposal types. Stop at any unknown outcome, changed version, unsupported content or missing choice. Does not start Adobe or approve publication.',
-      annotations: proposalHints,
-      inputSchema: RunSelection.extend({
-        expectedFirstDigest:ProposalHash.optional(),
-        allowedStages: z
-          .array(z.enum(['create_issue', 'bind_stories', 'plan_images', 'compose_idml']))
-          .min(1)
-          .max(4),
-        waitSeconds: z.number().int().min(0).max(40).default(0),
-        maxProposals: z.number().int().positive().max(4).default(1),
-      }),
-    },
-    async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {
-      if (activeRuns.has(selection.projectId)) {
-        return proposalReply('PROJECT_ALREADY_ADVANCING', true);
-      }
-      activeRuns.add(selection.projectId);
-      try {
-        return await runControlledIssueLoop({
-          root,
-          read,
-          submit,
-          selection,
-          allowedStages,
-          expectedFirstDigest,
-          waitSeconds,
-          maxProposals,
-          signal: extra.signal,
-        });
-      } catch (e) {
-        return failure(e);
-      } finally {
-        activeRuns.delete(selection.projectId);
       }
     }
   );
@@ -390,6 +228,86 @@ function registerRunAdvancementTools(
       }
     }
   );
+}
+
+export function registerProductionRunReadTools(
+  server: McpServer,
+  read: () => Promise<ProjectRepository>,
+  root: string,
+): void {
+  registerStyleAndImportReadTools(server, read, root);
+  registerRunInspectionReadTools(server, read, root);
+}
+
+export function registerProductionRunWriteTools(
+  server: McpServer,
+  writeClient: LoopbackWriteClient,
+): void {
+  server.registerTool(
+    'start_imported_issue',
+    {
+      description:
+        'Save a resumable recipe from the complete reviewed inbox selection. Creates no document. Use resume_issue_run before advancing.',
+      annotations: proposalHints,
+      inputSchema: ImportedIssueSchema.extend({
+        ...Recipe.omit({ source: true, intake: true, parentRunRef: true }).shape,
+        expectedDigest: ProposalHash,
+        deferredImages: z
+          .array(
+            z
+              .object({
+                sourceSha256: ProposalHash,
+                reason: z.enum(['reference-only', 'alternate', 'not-for-this-issue']),
+              })
+              .strict()
+          )
+          .max(400)
+          .default([]),
+      }),
+    },
+    (input) => writeClient.saveRecipe('start_imported_issue', input),
+  );
+
+  server.registerTool(
+    'start_issue_run',
+    {
+      description:
+        'Save immutable production choices for a new or existing issue. Supply an explicit layout or two to six pinned references. Does not authorize execution. Reuse the exact input after a lost response.',
+      annotations: proposalHints,
+      inputSchema: Recipe.omit({ intake: true, parentRunRef: true }),
+    },
+    (input) => writeClient.saveRecipe('start_issue_run', input),
+  );
+
+  server.registerTool(
+    'adjust_issue_run',
+    {
+      description:
+        'Save a reviewed alternative as a separate run. No prior approval applies to a new proposal. Continue using the new runRef.',
+      annotations: proposalHints,
+      inputSchema: RunAdjustment.extend({ expectedDigest: ProposalHash }),
+    },
+    (input) => writeClient.saveRecipe('adjust_issue_run', input),
+  );
+
+  server.registerTool(
+    'run_controlled_issue',
+    {
+      description:
+        'Continue a saved issue through paired editor decisions. Submit only explicitly permitted proposal types. Stop at any unknown outcome, changed version, unsupported content or missing choice. Does not start Adobe or approve publication.',
+      annotations: proposalHints,
+      inputSchema: RunSelection.extend({
+        expectedFirstDigest:ProposalHash.optional(),
+        allowedStages: z
+          .array(z.enum(['create_issue', 'bind_stories', 'plan_images', 'compose_idml']))
+          .min(1)
+          .max(4),
+        waitSeconds: z.number().int().min(0).max(40).default(0),
+        maxProposals: z.number().int().positive().max(4).default(1),
+      }),
+    },
+    (input, extra) => writeClient.submitProposal('run_controlled_issue', input, extra.signal),
+  );
 
   server.registerTool(
     'advance_issue_run',
@@ -399,18 +317,7 @@ function registerRunAdvancementTools(
       annotations: proposalHints,
       inputSchema: RunSelection.extend({ expectedDigest: ProposalHash }),
     },
-    async ({ expectedDigest, ...input }) => {
-      try {
-        const { view, proposal } = await nextRunStep(root, await read(), input);
-        if (!proposal) return bounded(view);
-        if (proposal.expectedDigest !== expectedDigest) {
-          return proposalReply('STEP_CHANGED_RESUME_FIRST', true);
-        }
-        return await submit(proposal.key, proposal.action);
-      } catch (e) {
-        return failure(e);
-      }
-    }
+    (input) => writeClient.submitProposal('advance_issue_run', input),
   );
 }
 
@@ -418,9 +325,8 @@ export function registerProductionRuns(
   server: McpServer,
   read: () => Promise<ProjectRepository>,
   root: string,
-  submit: ReturnType<typeof registerAgentProposals>
-) {
-  registerStyleAndImportTools(server, read, root);
-  registerRunInspectionTools(server, read, root);
-  registerRunAdvancementTools(server, read, root, submit);
+  writeClient: LoopbackWriteClient,
+): void {
+  registerProductionRunReadTools(server, read, root);
+  registerProductionRunWriteTools(server, writeClient);
 }

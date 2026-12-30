@@ -1,4 +1,5 @@
-import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { proposalHints, requestKey } from './agent-proposals.ts';
+import type { LoopbackWriteClient } from './loopback-write-client.ts';
 import { ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
 import { planInboxTree, type InboxTreeEntry } from '../production/inbox-tree.ts';
 import { suggestArticleImages } from '../production/image-suggestions.ts';
@@ -17,7 +18,7 @@ const SHA_SCHEMA = z.string().regex(/^[a-f0-9]{64}$/);
 const MAX_DOCX_BYTES = 25 * 1024 * 1024;
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
-type SubmitProposal = ReturnType<typeof registerAgentProposals>;
+type SubmitProposal = LoopbackWriteClient;
 
 interface InboxRoot {
   readonly root: string;
@@ -271,7 +272,11 @@ async function handleProposeInboxImport(
       }
       const files = await collectImportFiles(runtime.inbox, current.rows, input.references);
       if (!files) return result('SOURCE_UNAVAILABLE', true);
-      return await submit(input.requestKey, { kind: 'import_files', projectId: input.projectId, files });
+      return await submit.submitProposal('propose_inbox_import', {
+        requestKey: input.requestKey,
+        projectId: input.projectId,
+        files,
+      });
     },
   );
 }
