@@ -144,6 +144,30 @@ function isApiRequestPath(requestPath: string): boolean {
   return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
 }
 
+const WRAPPED_ROUTE_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
+
+function installWriterRouteWrapping(
+  target: express.Express | express.Router,
+  allowSingleArgGet: boolean,
+  wrappedWriterHandlers: WeakSet<express.RequestHandler>,
+  wrapWriterRoute: (handler: express.RequestHandler) => express.RequestHandler,
+): void {
+  for (const method of WRAPPED_ROUTE_METHODS) {
+    const original = target[method].bind(target) as (...args: unknown[]) => unknown;
+    const isAppSettingGetter = allowSingleArgGet && method === 'get';
+    (target as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+      if (isAppSettingGetter && args.length === 1) return original(...args);
+      const last = args.length >= 2 ? args[args.length - 1] : undefined;
+      if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
+        const wrappedArgs = [...args];
+        wrappedArgs[args.length - 1] = wrapWriterRoute(last as express.RequestHandler);
+        return original(...wrappedArgs);
+      }
+      return original(...args);
+    };
+  }
+}
+
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
   if (options.readOnly === true) return createAppServerWithRepository(options, repository);
@@ -401,22 +425,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     return wrapped;
   };
   if (!readOnly) {
-    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
-    for (const target of [app, readOnlyApiRouter, readWriteApiRouter]) {
-      for (const method of routeMethods) {
-        const original = target[method].bind(target) as (...args: unknown[]) => unknown;
-        (target as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-          if (target === app && method === 'get' && args.length === 1) return original(...args);
-          const last = args.length >= 2 ? args[args.length - 1] : undefined;
-          if (typeof last === 'function' && !wrappedWriterHandlers.has(last as express.RequestHandler)) {
-            const wrappedArgs = [...args];
-            wrappedArgs[args.length - 1] = wrapWriterRoute(last as express.RequestHandler);
-            return original(...wrappedArgs);
-          }
-          return original(...args);
-        };
-      }
-    }
+    installWriterRouteWrapping(app, true, wrappedWriterHandlers, wrapWriterRoute);
+    installWriterRouteWrapping(readOnlyApiRouter, false, wrappedWriterHandlers, wrapWriterRoute);
+    installWriterRouteWrapping(readWriteApiRouter, false, wrappedWriterHandlers, wrapWriterRoute);
   }
   app.use((req, res, next) => {
     if (!isApiRequestPath(req.path)) return next();
