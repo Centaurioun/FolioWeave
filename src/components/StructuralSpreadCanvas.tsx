@@ -39,8 +39,60 @@ interface CanvasScaleMetrics {
   dashPattern: string;
 }
 
+interface CanvasLabelSpec {
+  key?: string;
+  x: number;
+  y: number;
+  fontSize: number;
+  fill: string;
+  fontWeight?: string;
+  monospace?: boolean;
+  text: string;
+}
+
+interface TextFrameRenderContext {
+  selectedFrameId: string | null;
+  onSelectFrame: (frameId: string, storyId?: string | null) => void;
+  layers: GeometryLayers;
+  findings: IdmlValidationFinding[];
+  metrics: CanvasScaleMetrics;
+}
+
+interface FooterNotice {
+  key: string;
+  ariaLabel: string;
+  className?: string;
+  text: string;
+}
+
+interface GeometryAvailabilityItem {
+  spreadType?: string;
+  worldBounds?: unknown;
+  geometry?: { geometryResolution?: string };
+}
+
+const MONO_FONT = 'IBM Plex Mono, monospace';
+const ACTIVATION_KEYS = new Set(['Enter', ' ', 'Spacebar']);
+
+function getBoundsSize(bounds: { top: number; left: number; bottom: number; right: number }) {
+  return {
+    width: Math.max(1, bounds.right - bounds.left),
+    height: Math.max(1, bounds.bottom - bounds.top),
+  };
+}
+
 function isLayerVisibleForSpread(spreadType: string | undefined, showMaster: boolean): boolean {
   return spreadType !== 'master-spread' || showMaster;
+}
+
+function isFrameUnavailable(item: GeometryAvailabilityItem, showMaster: boolean): boolean {
+  if (!isLayerVisibleForSpread(item.spreadType, showMaster)) return false;
+  if (!item.worldBounds) return true;
+  return item.geometry?.geometryResolution !== 'resolved';
+}
+
+function countUnavailableItems(items: ReadonlyArray<GeometryAvailabilityItem>, showMaster: boolean): number {
+  return items.filter((item) => isFrameUnavailable(item, showMaster)).length;
 }
 
 function collectPlacedImages(spreadImages: StructuralImage[], layers: GeometryLayers): PlacedImageEntry[] {
@@ -54,15 +106,18 @@ function collectPlacedImages(spreadImages: StructuralImage[], layers: GeometryLa
     .filter((entry): entry is PlacedImageEntry => Boolean(entry.bounds));
 }
 
+function isAmbiguousSpreadFrame(tf: StructuralTextFrame, layers: GeometryLayers): boolean {
+  if (!layers.ambiguous) return false;
+  return tf.geometry?.coordinateFrame === 'spread-world';
+}
+
 function resolveTextFrameBounds(
   tf: StructuralTextFrame,
   layers: GeometryLayers
 ): StructuralTextFrame['worldBounds'] | null {
   const resolution = tf.geometry?.geometryResolution;
-  if (resolution === 'resolved' && layers.resolved) return tf.worldBounds;
-  if (resolution === 'ambiguous' && layers.ambiguous && tf.geometry?.coordinateFrame === 'spread-world') {
-    return tf.worldBounds;
-  }
+  if (resolution === 'resolved') return layers.resolved ? tf.worldBounds : null;
+  if (resolution === 'ambiguous') return isAmbiguousSpreadFrame(tf, layers) ? tf.worldBounds : null;
   return null;
 }
 
@@ -90,6 +145,22 @@ function computeCanvasScaleMetrics(width: number, height: number): CanvasScaleMe
   };
 }
 
+function renderCanvasLabel(spec: CanvasLabelSpec): React.ReactElement {
+  return (
+    <text
+      key={spec.key}
+      x={spec.x}
+      y={spec.y}
+      fontSize={spec.fontSize}
+      fontFamily={spec.monospace === false ? undefined : MONO_FONT}
+      fill={spec.fill}
+      fontWeight={spec.fontWeight}
+    >
+      {spec.text}
+    </text>
+  );
+}
+
 function renderSpreadPage(
   page: StructuralSpread['pages'][number],
   pIdx: number,
@@ -101,30 +172,85 @@ function renderSpreadPage(
     bottom: 841.89,
     right: (pIdx + 1) * 595.28,
   };
-  const w = Math.max(1, b.right - b.left);
-  const h = Math.max(1, b.bottom - b.top);
+  const { width, height } = getBoundsSize(b);
   return (
     <g key={page.pageId}>
       <rect
         x={b.left}
         y={b.top}
-        width={w}
-        height={h}
+        width={width}
+        height={height}
         fill="#FBF9F5"
         stroke="#A8A29E"
         strokeWidth={metrics.strokeBase}
       />
-      <text
-        x={b.left + metrics.scaleMetric(24)}
-        y={b.bottom - metrics.scaleMetric(20)}
-        fontSize={metrics.scaleMetric(18)}
-        fontFamily="IBM Plex Mono, monospace"
-        fill="#57534E"
-      >
-        Sayfa {page.name} ({page.pageId})
-      </text>
+      {renderCanvasLabel({
+        x: b.left + metrics.scaleMetric(24),
+        y: b.bottom - metrics.scaleMetric(20),
+        fontSize: metrics.scaleMetric(18),
+        fill: '#57534E',
+        text: `Sayfa ${page.name} (${page.pageId})`,
+      })}
     </g>
   );
+}
+
+function formatImagePageLabel(im: StructuralImage): string {
+  const candidates = im.geometry?.pageAssignment?.candidatePageIds.join(', ');
+  if (candidates) return candidates;
+  return im.pageName ?? 'unassigned';
+}
+
+function buildImageFrameLabels(
+  entry: PlacedImageEntry,
+  layers: GeometryLayers,
+  metrics: CanvasScaleMetrics
+): CanvasLabelSpec[] {
+  const { im, bounds: b } = entry;
+  const x = b.left + metrics.scaleMetric(14);
+  const specs: CanvasLabelSpec[] = [];
+  if (layers.identity) {
+    specs.push(
+      {
+        key: 'id',
+        x,
+        y: b.top + metrics.scaleMetric(28),
+        fontSize: metrics.scaleMetric(16),
+        fill: '#1E3A8A',
+        fontWeight: '600',
+        text: `[Görsel Çerçevesi: ${im.frameId}]`,
+      },
+      {
+        key: 'uri',
+        x,
+        y: b.top + metrics.scaleMetric(50),
+        fontSize: metrics.scaleMetric(14),
+        fill: '#1E40AF',
+        text: im.linkedResourceUri ?? 'Bağlı URI Yok',
+      }
+    );
+  }
+  if (layers.pages) {
+    specs.push({
+      key: 'page',
+      x,
+      y: b.top + metrics.scaleMetric(70),
+      fontSize: metrics.scaleMetric(12),
+      fill: '#1E3A8A',
+      text: `Page: ${formatImagePageLabel(im)}`,
+    });
+  }
+  if (layers.findings) {
+    specs.push({
+      key: 'res',
+      x,
+      y: b.top + metrics.scaleMetric(88),
+      fontSize: metrics.scaleMetric(12),
+      fill: '#B45309',
+      text: im.geometry?.geometryResolution ?? 'unsupported',
+    });
+  }
+  return specs;
 }
 
 function renderSpreadImageFrame(
@@ -133,17 +259,14 @@ function renderSpreadImageFrame(
   metrics: CanvasScaleMetrics
 ): React.ReactElement {
   const { im, bounds: b } = entry;
-  const w = Math.max(1, b.right - b.left);
-  const h = Math.max(1, b.bottom - b.top);
-  const { scaleMetric } = metrics;
-  const pageLabel = im.geometry?.pageAssignment?.candidatePageIds.join(', ') || im.pageName || 'unassigned';
+  const { width, height } = getBoundsSize(b);
   return (
     <g key={im.frameId}>
       <rect
         x={b.left}
         y={b.top}
-        width={w}
-        height={h}
+        width={width}
+        height={height}
         fill="#DBEAFE"
         fillOpacity={0.65}
         stroke="#1E3A8A"
@@ -151,111 +274,154 @@ function renderSpreadImageFrame(
       />
       <line x1={b.left} y1={b.top} x2={b.right} y2={b.bottom} stroke="#93C5FD" strokeWidth={metrics.strokeThin} />
       <line x1={b.right} y1={b.top} x2={b.left} y2={b.bottom} stroke="#93C5FD" strokeWidth={metrics.strokeThin} />
-      {layers.identity && (
-        <text
-          x={b.left + scaleMetric(14)}
-          y={b.top + scaleMetric(28)}
-          fontSize={scaleMetric(16)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#1E3A8A"
-          fontWeight="600"
-        >
-          [Görsel Çerçevesi: {im.frameId}]
-        </text>
-      )}
-      {layers.identity && (
-        <text
-          x={b.left + scaleMetric(14)}
-          y={b.top + scaleMetric(50)}
-          fontSize={scaleMetric(14)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#1E40AF"
-        >
-          {im.linkedResourceUri ?? 'Bağlı URI Yok'}
-        </text>
-      )}
-      {layers.pages && (
-        <text
-          x={b.left + scaleMetric(14)}
-          y={b.top + scaleMetric(70)}
-          fontSize={scaleMetric(12)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#1E3A8A"
-        >
-          Page: {pageLabel}
-        </text>
-      )}
-      {layers.findings && (
-        <text
-          x={b.left + scaleMetric(14)}
-          y={b.top + scaleMetric(88)}
-          fontSize={scaleMetric(12)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#B45309"
-        >
-          {im.geometry?.geometryResolution ?? 'unsupported'}
-        </text>
-      )}
+      {buildImageFrameLabels(entry, layers, metrics).map(renderCanvasLabel)}
     </g>
   );
 }
 
-function getTextFrameColors(
+function getTextFrameStroke(tf: StructuralTextFrame, isSelected: boolean): string {
+  if (!tf.parentStoryResolved) return '#DC2626';
+  return isSelected ? '#9A3412' : '#15803D';
+}
+
+function getTextFrameFill(
   tf: StructuralTextFrame,
   resolution: PlacedFrameEntry['resolution'],
   isSelected: boolean
-): { strokeColor: string; fillColor: string } {
-  const strokeColor = !tf.parentStoryResolved ? '#DC2626' : isSelected ? '#9A3412' : '#15803D';
-  const fillColor =
-    resolution === 'ambiguous'
-      ? '#FEF3C7'
-      : !tf.parentStoryResolved
-      ? '#FEE2E2'
-      : isSelected
-      ? '#FFEDD5'
-      : '#DCFCE7';
-  return { strokeColor, fillColor };
+): string {
+  if (resolution === 'ambiguous') return '#FEF3C7';
+  if (!tf.parentStoryResolved) return '#FEE2E2';
+  return isSelected ? '#FFEDD5' : '#DCFCE7';
+}
+
+function formatTextFramePageLabel(tf: StructuralTextFrame): string {
+  if (tf.geometry?.pageAssignment?.status === 'resolved') {
+    const pageRef = tf.pageId ?? tf.pageName ?? '';
+    return `Page ${pageRef}`;
+  }
+  const candidates = tf.geometry?.pageAssignment?.candidatePageIds.join(', ') || 'none';
+  return `Candidates: ${candidates}`;
+}
+
+function formatStoryLabel(tf: StructuralTextFrame): string {
+  const storyId = tf.parentStoryId ?? 'n';
+  const status = tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)';
+  return `ParentStory: "${storyId}" ${status}`;
+}
+
+function formatChainLabel(tf: StructuralTextFrame): string | null {
+  if (!tf.previousFrameId && !tf.nextFrameId) return null;
+  return `Zincir: ${tf.previousFrameId ?? 'baş'} → ${tf.nextFrameId ?? 'son'}`;
+}
+
+function formatAmbiguousLabel(
+  tf: StructuralTextFrame,
+  resolution: PlacedFrameEntry['resolution'],
+  showAmbiguous: boolean
+): string | null {
+  if (!showAmbiguous || resolution !== 'ambiguous') return null;
+  return `Ambiguous: ${tf.geometry?.pageAssignment?.reason ?? 'reason unavailable'}`;
+}
+
+interface TextFrameLabels {
+  storyText: string;
+  pageText: string | null;
+  ambiguousText: string | null;
+  chainText: string | null;
+  ariaLabel: string;
 }
 
 function buildTextFrameLabels(
-  tf: StructuralTextFrame,
-  resolution: PlacedFrameEntry['resolution'],
+  entry: PlacedFrameEntry,
   layers: GeometryLayers,
   frameFindings: IdmlValidationFinding[]
-) {
-  const pageText =
-    tf.geometry?.pageAssignment?.status === 'resolved'
-      ? `Page ${tf.pageId ?? tf.pageName ?? ''}`
-      : `Candidates: ${tf.geometry?.pageAssignment?.candidatePageIds.join(', ') || 'none'}`;
-  const ambiguousText = `Ambiguous: ${tf.geometry?.pageAssignment?.reason ?? 'reason unavailable'}`;
-  const chainText = `Zincir: ${tf.previousFrameId ?? 'baş'} → ${tf.nextFrameId ?? 'son'}`;
-  const frameLabelParts = [
+): TextFrameLabels {
+  const { tf, resolution } = entry;
+  const storyText = formatStoryLabel(tf);
+  const pageText = layers.pages ? formatTextFramePageLabel(tf) : null;
+  const ambiguousText = formatAmbiguousLabel(tf, resolution, layers.ambiguous);
+  const chainText = formatChainLabel(tf);
+  const findingTexts = frameFindings.map((finding) => `${finding.severity}: ${finding.code}`);
+  const ariaParts = [
     `TextFrame: ${tf.frameId}`,
-    `ParentStory: "${tf.parentStoryId ?? 'n'}" ${tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}`,
-    ...(layers.pages ? [pageText] : []),
-    ...(layers.ambiguous && resolution === 'ambiguous' ? [ambiguousText] : []),
-    ...frameFindings.map((finding) => `${finding.severity}: ${finding.code}`),
-    ...(tf.previousFrameId || tf.nextFrameId ? [chainText] : []),
-  ];
-  return { pageText, ambiguousText, chainText, ariaLabel: frameLabelParts.join(' ') };
+    storyText,
+    pageText,
+    ambiguousText,
+    ...findingTexts,
+    chainText,
+  ].filter((part): part is string => Boolean(part));
+  return { storyText, pageText, ambiguousText, chainText, ariaLabel: ariaParts.join(' ') };
 }
 
-function renderSpreadTextFrame(
+function buildFindingLabelSpecs(
+  bounds: PlacedFrameEntry['bounds'],
+  frameFindings: IdmlValidationFinding[],
+  scaleMetric: CanvasScaleMetrics['scaleMetric']
+): CanvasLabelSpec[] {
+  const x = bounds.left + scaleMetric(12);
+  const y = bounds.bottom - scaleMetric(8);
+  const fontSize = scaleMetric(11);
+  return frameFindings.map((finding) => ({
+    key: finding.findingId,
+    x,
+    y,
+    fontSize,
+    fill: '#B45309',
+    monospace: false,
+    text: `${finding.severity}: ${finding.code} `,
+  }));
+}
+
+function buildTextFrameLabelSpecs(
   entry: PlacedFrameEntry,
-  selectedFrameId: string | null,
-  onSelectFrame: (frameId: string, storyId?: string | null) => void,
-  layers: GeometryLayers,
-  findings: IdmlValidationFinding[],
-  metrics: CanvasScaleMetrics
-): React.ReactElement {
+  labels: TextFrameLabels,
+  ctx: TextFrameRenderContext
+): CanvasLabelSpec[] {
+  const { tf, bounds: b } = entry;
+  const { scaleMetric } = ctx.metrics;
+  const x = b.left + scaleMetric(12);
+  const specs: CanvasLabelSpec[] = [];
+  if (ctx.layers.identity) {
+    specs.push(
+      { key: 'id', x, y: b.top + scaleMetric(26), fontSize: scaleMetric(16), fill: '#1C1917', fontWeight: '600', text: `TextFrame: ${tf.frameId} ` },
+      { key: 'story', x, y: b.top + scaleMetric(48), fontSize: scaleMetric(15), fill: tf.parentStoryResolved ? '#15803D' : '#DC2626', text: `${labels.storyText} ` }
+    );
+  }
+  if (labels.pageText) {
+    specs.push({ key: 'page', x, y: b.top + scaleMetric(88), fontSize: scaleMetric(12), fill: '#57534E', text: `${labels.pageText} ` });
+  }
+  if (labels.ambiguousText) {
+    specs.push({ key: 'ambiguous', x, y: b.top + scaleMetric(106), fontSize: scaleMetric(12), fill: '#92400E', monospace: false, text: `${labels.ambiguousText} ` });
+  }
+  if (labels.chainText) {
+    specs.push({ key: 'chain', x, y: b.top + scaleMetric(70), fontSize: scaleMetric(13), fill: '#57534E', text: `${labels.chainText} ` });
+  }
+  return specs;
+}
+
+function createFrameKeyDownHandler(
+  tf: StructuralTextFrame,
+  onSelectFrame: (frameId: string, storyId?: string | null) => void
+) {
+  return (event: React.KeyboardEvent<SVGGElement>) => {
+    if (!ACTIVATION_KEYS.has(event.key)) return;
+    event.preventDefault();
+    onSelectFrame(tf.frameId, tf.parentStoryId);
+  };
+}
+
+function renderSpreadTextFrame(entry: PlacedFrameEntry, ctx: TextFrameRenderContext): React.ReactElement {
   const { tf, resolution, bounds: b } = entry;
-  const w = Math.max(1, b.right - b.left);
-  const h = Math.max(1, b.bottom - b.top);
-  const isSelected = selectedFrameId === tf.frameId;
-  const { strokeColor, fillColor } = getTextFrameColors(tf, resolution, isSelected);
-  const frameFindings = layers.findings ? findings.filter((f) => f.targetId === tf.frameId) : [];
-  const { pageText, ambiguousText, chainText, ariaLabel } = buildTextFrameLabels(tf, resolution, layers, frameFindings);
-  const { scaleMetric } = metrics;
+  const { width, height } = getBoundsSize(b);
+  const isSelected = ctx.selectedFrameId === tf.frameId;
+  const strokeColor = getTextFrameStroke(tf, isSelected);
+  const fillColor = getTextFrameFill(tf, resolution, isSelected);
+  const frameFindings = ctx.layers.findings ? ctx.findings.filter((f) => f.targetId === tf.frameId) : [];
+  const labels = buildTextFrameLabels(entry, ctx.layers, frameFindings);
+  const labelSpecs = [
+    ...buildTextFrameLabelSpecs(entry, labels, ctx),
+    ...buildFindingLabelSpecs(b, frameFindings, ctx.metrics.scaleMetric),
+  ];
 
   return (
     <g
@@ -263,101 +429,69 @@ function renderSpreadTextFrame(
       tabIndex={0}
       role="button"
       aria-pressed={isSelected}
-      aria-label={ariaLabel}
-      onClick={() => onSelectFrame(tf.frameId, tf.parentStoryId)}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
-          event.preventDefault();
-          onSelectFrame(tf.frameId, tf.parentStoryId);
-        }
-      }}
+      aria-label={labels.ariaLabel}
+      onClick={() => ctx.onSelectFrame(tf.frameId, tf.parentStoryId)}
+      onKeyDown={createFrameKeyDownHandler(tf, ctx.onSelectFrame)}
       className="cursor-pointer focus:outline-none focus-visible:outline-2 focus-visible:outline-[#9A3412] focus-visible:outline-offset-2"
     >
       <rect
         x={b.left}
         y={b.top}
-        width={w}
-        height={h}
+        width={width}
+        height={height}
         fill={fillColor}
         fillOpacity={0.65}
         stroke={strokeColor}
-        strokeWidth={isSelected ? metrics.strokeSelected : metrics.strokeBase}
+        strokeWidth={isSelected ? ctx.metrics.strokeSelected : ctx.metrics.strokeBase}
       />
       {tf.columnCount === 2 && (
         <line
-          x1={b.left + w / 2}
+          x1={b.left + width / 2}
           y1={b.top}
-          x2={b.left + w / 2}
+          x2={b.left + width / 2}
           y2={b.bottom}
           stroke={strokeColor}
-          strokeDasharray={metrics.dashPattern}
-          strokeWidth={metrics.strokeThin}
+          strokeDasharray={ctx.metrics.dashPattern}
+          strokeWidth={ctx.metrics.strokeThin}
         />
       )}
-      {layers.identity && (
-        <text
-          x={b.left + scaleMetric(12)}
-          y={b.top + scaleMetric(26)}
-          fontSize={scaleMetric(16)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#1C1917"
-          fontWeight="600"
-        >
-          TextFrame: {tf.frameId}{' '}
-        </text>
-      )}
-      {layers.identity && (
-        <text
-          x={b.left + scaleMetric(12)}
-          y={b.top + scaleMetric(48)}
-          fontSize={scaleMetric(15)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill={!tf.parentStoryResolved ? '#DC2626' : '#15803D'}
-        >
-          ParentStory: &quot;{tf.parentStoryId ?? 'n'}&quot;{' '}
-          {tf.parentStoryResolved ? '(Aktif)' : '(KIRIK!)'}{' '}
-        </text>
-      )}
-      {layers.pages && (
-        <text
-          x={b.left + scaleMetric(12)}
-          y={b.top + scaleMetric(88)}
-          fontSize={scaleMetric(12)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#57534E"
-        >
-          {pageText}{' '}
-        </text>
-      )}
-      {layers.ambiguous && resolution === 'ambiguous' && (
-        <text x={b.left + scaleMetric(12)} y={b.top + scaleMetric(106)} fontSize={scaleMetric(12)} fill="#92400E">
-          {ambiguousText}{' '}
-        </text>
-      )}
-      {frameFindings.map((finding) => (
-        <text
-          key={finding.findingId}
-          x={b.left + scaleMetric(12)}
-          y={b.bottom - scaleMetric(8)}
-          fontSize={scaleMetric(11)}
-          fill="#B45309"
-        >
-          {finding.severity}: {finding.code}{' '}
-        </text>
-      ))}
-      {(tf.previousFrameId || tf.nextFrameId) && (
-        <text
-          x={b.left + scaleMetric(12)}
-          y={b.top + scaleMetric(70)}
-          fontSize={scaleMetric(13)}
-          fontFamily="IBM Plex Mono, monospace"
-          fill="#57534E"
-        >
-          {chainText}{' '}
-        </text>
-      )}
+      {labelSpecs.map(renderCanvasLabel)}
     </g>
   );
+}
+
+function buildCoordinateLegendText(layers: GeometryLayers): string | null {
+  const parts: string[] = [];
+  if (layers.raw) parts.push('Raw object coordinates are listed in inspector; no cross-frame transform inferred.');
+  if (layers.resolved) parts.push('Resolved overlays require resolved spread-world bounds.');
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+function buildFooterNotices(layers: GeometryLayers, unavailableCount: number): FooterNotice[] {
+  const notices: FooterNotice[] = [];
+  const legend = buildCoordinateLegendText(layers);
+  if (legend) notices.push({ key: 'legend', ariaLabel: 'Coordinate evidence legend', text: legend });
+  if (layers.ambiguous) {
+    notices.push({
+      key: 'ambiguous',
+      ariaLabel: 'Ambiguous geometry notice',
+      className: 'text-[#92400E]',
+      text: 'Ambiguous raw-object bounds remain in inspector; no spread placement inferred.',
+    });
+  }
+  if (unavailableCount > 0) {
+    notices.push({
+      key: 'unavailable',
+      ariaLabel: 'Unavailable geometry notice',
+      className: 'text-[#7C2D12]',
+      text: `Geometri kullanılamıyor: ${unavailableCount} nesne forma üzerinde konumlandırılamadı; kimlik ve ham koordinatlar denetçide listelenir.`,
+    });
+  }
+  return notices;
+}
+
+function formatFindingTarget(finding: IdmlValidationFinding): string {
+  return finding.targetId ?? finding.filePath ?? '';
 }
 
 function renderSpreadCanvasFooter(
@@ -365,43 +499,39 @@ function renderSpreadCanvasFooter(
   unavailableCount: number,
   spreadFindings: IdmlValidationFinding[]
 ): React.ReactElement | null {
-  const hasFooterNotices =
-    layers.raw || layers.resolved || layers.ambiguous || unavailableCount > 0 || spreadFindings.length > 0;
-  if (!hasFooterNotices) return null;
+  const notices = buildFooterNotices(layers, unavailableCount);
+  if (notices.length === 0 && spreadFindings.length === 0) return null;
 
   return (
     <footer
       aria-label="Yapısal şema koordinat ve bulgu özeti"
       className="mt-2 rounded border border-[#D6CEBE] bg-[#FBF9F5] px-3 py-2 space-y-1 text-[11px] font-mono text-[#44403C]"
     >
-      {(layers.raw || layers.resolved) && (
-        <p aria-label="Coordinate evidence legend">
-          {layers.raw ? 'Raw object coordinates are listed in inspector; no cross-frame transform inferred.' : ''}
-          {layers.raw && layers.resolved ? ' · ' : ''}
-          {layers.resolved ? 'Resolved overlays require resolved spread-world bounds.' : ''}
+      {notices.map((notice) => (
+        <p key={notice.key} aria-label={notice.ariaLabel} className={notice.className}>
+          {notice.text}
         </p>
-      )}
-      {layers.ambiguous && (
-        <p aria-label="Ambiguous geometry notice" className="text-[#92400E]">
-          Ambiguous raw-object bounds remain in inspector; no spread placement inferred.
-        </p>
-      )}
-      {unavailableCount > 0 && (
-        <p aria-label="Unavailable geometry notice" className="text-[#7C2D12]">
-          Geometri kullanılamıyor: {unavailableCount} nesne forma üzerinde konumlandırılamadı; kimlik ve ham koordinatlar denetçide listelenir.
-        </p>
-      )}
+      ))}
       {spreadFindings.length > 0 && (
         <ul aria-label="Validation findings" className="space-y-0.5 text-[#B45309]">
           {spreadFindings.map((finding) => (
             <li key={finding.findingId} aria-label="Validation finding">
-              Finding {finding.severity}: {finding.code} · {finding.targetId ?? finding.filePath ?? ''}
+              Finding {finding.severity}: {finding.code} · {formatFindingTarget(finding)}
             </li>
           ))}
         </ul>
       )}
     </footer>
   );
+}
+
+function collectSpreadFindings(
+  findings: IdmlValidationFinding[],
+  frameIds: ReadonlySet<string>,
+  showFindings: boolean
+): IdmlValidationFinding[] {
+  if (!showFindings) return [];
+  return findings.filter((finding) => Boolean(finding.targetId && frameIds.has(finding.targetId)));
 }
 
 export function StructuralSpreadCanvas({
@@ -414,13 +544,7 @@ export function StructuralSpreadCanvas({
   findings = [],
 }: StructuralSpreadCanvasProps) {
   const unavailableCount =
-    spreadImages.filter(
-      (im) => isLayerVisibleForSpread(im.spreadType, layers.master) && (!im.worldBounds || im.geometry?.geometryResolution !== 'resolved')
-    ).length +
-    spreadFrames.filter(
-      (tf) => isLayerVisibleForSpread(tf.spreadType, layers.master) && (!tf.worldBounds || tf.geometry?.geometryResolution !== 'resolved')
-    ).length;
-
+    countUnavailableItems(spreadImages, layers.master) + countUnavailableItems(spreadFrames, layers.master);
   const placedImages = collectPlacedImages(spreadImages, layers);
   const placedFrames = collectPlacedFrames(spreadFrames, layers);
   const envelope = computeSpreadCoordinateEnvelope({
@@ -428,13 +552,18 @@ export function StructuralSpreadCanvas({
     frames: [...placedImages.map(({ im }) => im), ...placedFrames.map(({ tf }) => tf)],
   });
   const metrics = computeCanvasScaleMetrics(envelope.width, envelope.height);
-  const spreadFindings = layers.findings
-    ? findings.filter(
-        (finding) =>
-          spreadFrames.some((frame) => frame.frameId === finding.targetId) ||
-          spreadImages.some((frame) => frame.frameId === finding.targetId)
-      )
-    : [];
+  const frameIds = new Set([
+    ...spreadFrames.map((frame) => frame.frameId),
+    ...spreadImages.map((image) => image.frameId),
+  ]);
+  const spreadFindings = collectSpreadFindings(findings, frameIds, layers.findings);
+  const textFrameContext: TextFrameRenderContext = {
+    selectedFrameId,
+    onSelectFrame,
+    layers,
+    findings,
+    metrics,
+  };
 
   return (
     <>
@@ -447,9 +576,7 @@ export function StructuralSpreadCanvas({
       >
         {activeSpread.pages.map((page, pIdx) => renderSpreadPage(page, pIdx, metrics))}
         {placedImages.map((entry) => renderSpreadImageFrame(entry, layers, metrics))}
-        {placedFrames.map((entry) =>
-          renderSpreadTextFrame(entry, selectedFrameId, onSelectFrame, layers, findings, metrics)
-        )}
+        {placedFrames.map((entry) => renderSpreadTextFrame(entry, textFrameContext))}
       </svg>
       {renderSpreadCanvasFooter(layers, unavailableCount, spreadFindings)}
     </>
