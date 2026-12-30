@@ -73,3 +73,8 @@ V01 ve V13 için 144 kayıt üzerinden 68 önizleme, 56 yapı incelemesi, 10 öz
 ### P28 — geçmiş teslimin kurtarılması
 
 V08 yapısal kanıtı iki kökte sağlandı. Kesik ZIP, yanlış özet, değiştirilmiş kaynak, geçersiz yol ve sembolik klasör reddedildi. CodeScene üç teslim modülünde 8,41–9,68.
+
+
+### P26.2 ve P37 — prova fontları
+
+V07 için iki PDF kopyasında aynı ölçüm, 1813 test ve lint geçti. Benzer aile önekleri ve kullanılamayan metin aralığı reddediliyor.

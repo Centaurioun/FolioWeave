@@ -49,3 +49,8 @@ Sentetik tarayıcı onayı gerçek talep için yetki vermez. Yerel sunucunun ark
 ### P28 — geçmiş teslimin kurtarılması
 
 Eski teslim için özgün tarihler ayrı güvenilir klasörden okunur. Kaynak olmadan Adobe açılışı ve başka bilgisayara taşıma kanıtlanmadı. Yeni paketlerin bağlantı kapsamı ayrıca sınırlıdır.
+
+
+### P26.2 ve P37 — prova fontları
+
+Gömme sayımı glif doğruluğunu, yerel font yüklemesini, sayfa bazında doğru kullanımı veya lisansı ispatlamaz. Önceki kaydın font uyarısı kaldırılmadı.

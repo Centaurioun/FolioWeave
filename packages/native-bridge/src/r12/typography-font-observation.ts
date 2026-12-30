@@ -97,6 +97,7 @@ function isFontFamilyInstalled(
   installedFonts: NativeComposedInspectionReport['fonts'],
   family: string,
 ): boolean {
+  if (!family.trim()) return false;
   const targetLower = family.toLowerCase();
   return installedFonts.some((font) => {
     const ff = font.fontFamily?.toLowerCase();
@@ -106,7 +107,7 @@ function isFontFamilyInstalled(
       ff === targetLower ||
       nm === targetLower ||
       (nm !== undefined && nm.startsWith(`${targetLower}\t`)) ||
-      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower)))
+      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower + '-')))
     );
   });
 }
@@ -115,6 +116,7 @@ function collectInstalledFontsOrThrow(
   nativeReport: NativeComposedInspectionReport,
 ): NativeComposedInspectionReport['fonts'] {
   if (
+    nativeReport.fonts.some(f => (f.rangeUse?.unavailable ?? 0) > 0) ||
     nativeReport.preflightSummary.hasMissingFonts ||
     nativeReport.preflightSummary.missingFonts.length > 0
   ) {

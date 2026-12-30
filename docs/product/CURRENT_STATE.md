@@ -65,3 +65,8 @@ Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı test
 ### P28 — geçmiş teslimin kurtarılması
 
 Gerçek arşiv ve başvuru dosyalarının doğrulanmış kopyalarından iki farklı köke çıkarma başarılı. Her kökte 87 ayrı dosya ve 84 bağlantı zamanı bağımsız ölçüldü. 1809 test ve lint geçti.
+
+
+### P26.2 ve P37 — prova fontları
+
+İki kurtarma kökündeki PDF kopyalarında 28 kaynağın tamamı alt küme olarak gömülü. Dört kayıtta açık Unicode haritası yok. Uyarıdaki PostScript adı iki kayıtta tam eşleşti ve ikisi de gömülü.

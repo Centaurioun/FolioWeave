@@ -524,7 +524,7 @@ function registerProofReviewAndSpreadTools(server: McpServer, proof: ProofReques
     'review_native_proof',
     {
       description:
-        'Prioritize measured frame and graphic findings from the reopened issue. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
+        'Prioritize measured frame and graphic findings from the reopened issue. Page one of findings includes PDF font embedding counts when available. Counts do not verify glyphs or licenses. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
       annotations: readHints,
       inputSchema: ProofSelection.extend({
         offset: Window.offset,

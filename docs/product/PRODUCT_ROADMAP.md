@@ -79,3 +79,8 @@ Sırada şablon önizlemesi durdurulan 19 kaynak için engel nedenlerinin incele
 ### P28 — geçmiş teslimin kurtarılması
 
 Yeni dizinde Adobe açılışı ve bağlantı kökü kanıtı hâlâ gerekli. Eski teslim için yeni yayın onayı üretme.
+
+
+### P26.2 ve P37 — prova fontları
+
+İlk sayfadaki kaynak sayımıyla yerel metin aralığı kanıtlarını ayrı değerlendir. Canlı uygulama ölçümü ve glif incelemesi açık.

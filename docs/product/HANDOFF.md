@@ -54,3 +54,8 @@ MCP review_inbox_manuscripts veya CLI inbox manuscripts ile preview_inbox snapsh
 ### P28 — geçmiş teslimin kurtarılması
 
 Yerel issue restore-reference - komutu ve girdileri docs/workflows/controlled-issue-production.md içinde. Yalnız güvenilir bağımsız klasör ve arşiv özetiyle çalışır. Yeni paketler için issue restore - geçerli.
+
+
+### P26.2 ve P37 — prova fontları
+
+review_native_proof ilk sonuç sayfasında doğrulanmış PDF baytlarından pdffonts ölçümü sunar. Eksik araç veya okunamayan çıktı unavailable döner. Font adları ve dosya yolları dışarı çıkmaz.
