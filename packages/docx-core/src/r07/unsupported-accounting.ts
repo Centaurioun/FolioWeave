@@ -53,10 +53,17 @@ interface NoteSegmentInput {
   notes: string[];
 }
 
+interface EmbeddedImageRecordInput {
+  rId: string;
+  rel: RelationshipEntry | undefined;
+  captionCandidate: string | null;
+  deduplicateExisting?: boolean;
+}
+
 export function createDocxAccountingState(
   relEntries: RelationshipMap,
   footnoteDataById: Map<string, ExtractedNoteData>,
-  endnoteDataById: Map<string, ExtractedNoteData>
+  endnoteDataById: Map<string, ExtractedNoteData>,
 ): DocxAccountingState {
   return {
     relEntries,
@@ -87,7 +94,7 @@ function countWords(text: string): number {
 
 function accumulateRevisionCounts(
   state: DocxAccountingState,
-  revisions: DocxTrackedRevision[]
+  revisions: DocxTrackedRevision[],
 ): { insertions: number; deletions: number } {
   let insertions = 0;
   let deletions = 0;
@@ -98,6 +105,12 @@ function accumulateRevisionCounts(
   state.trackedInsertionsCount += insertions;
   state.trackedDeletionsCount += deletions;
   return { insertions, deletions };
+}
+
+function escalateReviewRequired(
+  status: ContentSegment['preservationStatus'],
+): ContentSegment['preservationStatus'] {
+  return status === 'preserved' ? 'review-required' : status;
 }
 
 function appendNoteSegment(state: DocxAccountingState, input: NoteSegmentInput): void {
@@ -138,16 +151,12 @@ function appendNoteSegment(state: DocxAccountingState, input: NoteSegmentInput):
   });
 }
 
-function recordEmbeddedImage(
+function recordRelationshipWarnings(
   state: DocxAccountingState,
   rId: string,
   rel: RelationshipEntry | undefined,
-  captionCandidate: string | null,
-  deduplicateExisting = false
+  targetPath: string,
 ): void {
-  const targetPath = rel?.target ?? `word/media/${rId}`;
-  if (deduplicateExisting && state.recordedImageTargets.has(targetPath)) return;
-  state.recordedImageTargets.add(targetPath);
   if (rel?.ambiguous) {
     state.warnings.push(`Görsel ilişkisi belirsiz (yinelenen ilişki kimliği): ${rId} -> ${targetPath}`);
   }
@@ -157,6 +166,17 @@ function recordEmbeddedImage(
   if (rel && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
     state.warnings.push(`Beklenmeyen görsel ilişki türü (${rel.type ?? 'null'}): ${rId} -> ${targetPath}`);
   }
+}
+
+function recordEmbeddedImage(
+  state: DocxAccountingState,
+  input: EmbeddedImageRecordInput,
+): void {
+  const { rId, rel, captionCandidate, deduplicateExisting = false } = input;
+  const targetPath = rel?.target ?? `word/media/${rId}`;
+  if (deduplicateExisting && state.recordedImageTargets.has(targetPath)) return;
+  state.recordedImageTargets.add(targetPath);
+  recordRelationshipWarnings(state, rId, rel, targetPath);
   state.images.push({
     imageId: `img-${state.images.length + 1}`,
     targetPath,
@@ -168,42 +188,57 @@ function recordEmbeddedImage(
   });
 }
 
+function recordNoteEmbeddedImages(
+  state: DocxAccountingState,
+  noteData: ExtractedNoteData,
+): void {
+  const captionCandidate = noteData.text.trim() || null;
+  for (const rId of noteData.embedRelIds) {
+    const rel = noteData.rels.get(rId) ?? state.relEntries.get(rId);
+    recordEmbeddedImage(state, { rId, rel, captionCandidate });
+  }
+}
+
+function emitSingleLinkedFootnote(
+  state: DocxAccountingState,
+  parentBlockId: string,
+  fnId: string,
+): void {
+  if (state.consumedFootnoteIds.has(fnId)) return;
+  state.consumedFootnoteIds.add(fnId);
+  const fnData = state.footnoteDataById.get(fnId);
+  if (!fnData) {
+    state.warnings.push(
+      `${parentBlockId}: Paragraf içinde referans verilen #${fnId} numaralı dipnot "word/footnotes.xml" içinde bulunamadı.`,
+    );
+    return;
+  }
+  state.footnotesDetected++;
+  state.blockCounter++;
+  const fnBlockId = `block-${state.blockCounter}`;
+  accumulateRevisionCounts(state, fnData.revisions);
+  recordNoteEmbeddedImages(state, fnData);
+  appendNoteSegment(state, {
+    blockId: fnBlockId,
+    kind: 'footnote',
+    noteId: fnId,
+    styleName: `Footnote #${fnId}`,
+    noteData: fnData,
+    unsupportedFormattingFlags: fnData.unsupportedFlags,
+    parentBlockId,
+    notes: [`Üst blok ${parentBlockId} içindeki #${fnId} numaralı dipnot metni.`],
+  });
+}
+
 function emitLinkedNotes(
   state: DocxAccountingState,
   parentBlockId: string,
   footnoteIds: string[],
-  endnoteIds: string[]
+  endnoteIds: string[],
 ): void {
   for (const fnId of footnoteIds) {
-    if (state.consumedFootnoteIds.has(fnId)) continue;
-    state.consumedFootnoteIds.add(fnId);
-    const fnData = state.footnoteDataById.get(fnId);
-    if (fnData) {
-      state.footnotesDetected++;
-      state.blockCounter++;
-      const fnBlockId = `block-${state.blockCounter}`;
-      accumulateRevisionCounts(state, fnData.revisions);
-      for (const rId of fnData.embedRelIds) {
-        const rel = fnData.rels.get(rId) ?? state.relEntries.get(rId);
-        recordEmbeddedImage(state, rId, rel, fnData.text.trim() || null);
-      }
-
-      appendNoteSegment(state, {
-        blockId: fnBlockId,
-        kind: 'footnote',
-        noteId: fnId,
-        styleName: `Footnote #${fnId}`,
-        noteData: fnData,
-        unsupportedFormattingFlags: fnData.unsupportedFlags,
-        parentBlockId,
-        notes: [`Üst blok ${parentBlockId} içindeki #${fnId} numaralı dipnot metni.`],
-      });
-    } else {
-      const missingMsg = `${parentBlockId}: Paragraf içinde referans verilen #${fnId} numaralı dipnot "word/footnotes.xml" içinde bulunamadı.`;
-      state.warnings.push(missingMsg);
-    }
+    emitSingleLinkedFootnote(state, parentBlockId, fnId);
   }
-
   for (const enId of endnoteIds) {
     if (state.consumedEndnoteIds.has(enId)) continue;
     state.consumedEndnoteIds.add(enId);
@@ -211,18 +246,37 @@ function emitLinkedNotes(
   }
 }
 
+function applyParagraphUnsupportedFlags(
+  state: DocxAccountingState,
+  sourceBlockId: string,
+  acc: ParagraphExtraction,
+  notes: string[],
+  currentStatus: ContentSegment['preservationStatus'],
+): ContentSegment['preservationStatus'] {
+  if (acc.unsupportedFlags.size === 0) {
+    return acc.hasUnsupportedConstruct ? 'unsupported' : currentStatus;
+  }
+  const flagArray = Array.from(acc.unsupportedFlags);
+  const hasHardUnsupported =
+    acc.hasUnsupportedConstruct || flagArray.some(isUnsupportedConstructFlag);
+  const nextStatus = hasHardUnsupported ? 'unsupported' : escalateReviewRequired(currentStatus);
+  const msg = `${sourceBlockId}: Ek biçimlendirme/alan bayrakları tespit edildi (${flagArray.join(', ')}); inceleme önerilir.`;
+  notes.push(msg);
+  state.warnings.push(msg);
+  return nextStatus;
+}
+
 function evaluateParagraphAccounting(
   state: DocxAccountingState,
   sourceBlockId: string,
   acc: ParagraphExtraction,
-  rawText: string
+  rawText: string,
 ): { preservationStatus: ContentSegment['preservationStatus']; notes: string[] } {
   const notes: string[] = [];
   let preservationStatus: ContentSegment['preservationStatus'] = 'preserved';
-
   const { insertions: insCount, deletions: delCount } = accumulateRevisionCounts(
     state,
-    acc.revisions
+    acc.revisions,
   );
 
   if (acc.hasTrackedChanges || acc.revisions.length > 0) {
@@ -238,46 +292,41 @@ function evaluateParagraphAccounting(
     state.warnings.push(msg);
   }
   if (acc.hasDrawingOrImage) {
-    preservationStatus = preservationStatus === 'preserved' ? 'review-required' : preservationStatus;
-    const msg = `${sourceBlockId}: Paragraf içi gömülü görsel/çizim referansı tespit edildi.`;
-    notes.push(msg);
+    preservationStatus = escalateReviewRequired(preservationStatus);
+    notes.push(`${sourceBlockId}: Paragraf içi gömülü görsel/çizim referansı tespit edildi.`);
+    const captionCandidate = rawText.trim() || null;
     for (const rId of acc.embedRelIds) {
-      const rel = state.relEntries.get(rId);
-      recordEmbeddedImage(state, rId, rel, rawText.trim() || null);
+      recordEmbeddedImage(state, { rId, rel: state.relEntries.get(rId), captionCandidate });
     }
   }
   if (acc.hasFootnoteRefs) {
-    preservationStatus = preservationStatus === 'preserved' ? 'review-required' : preservationStatus;
+    preservationStatus = escalateReviewRequired(preservationStatus);
     notes.push(`${sourceBlockId}: Dipnot referansı (#${acc.footnoteIds.join(', #')}) içeriyor.`);
   }
   if (acc.hasEndnoteRefs) {
-    preservationStatus = preservationStatus === 'preserved' ? 'review-required' : preservationStatus;
+    preservationStatus = escalateReviewRequired(preservationStatus);
     notes.push(`${sourceBlockId}: Sonnot referansı (#${acc.endnoteIds.join(', #')}) içeriyor.`);
   }
-  if (acc.unsupportedFlags.size > 0) {
-    const flagArray = Array.from(acc.unsupportedFlags);
-    const hasHardUnsupported =
-      acc.hasUnsupportedConstruct || flagArray.some(isUnsupportedConstructFlag);
-    if (hasHardUnsupported) {
-      preservationStatus = 'unsupported';
-    } else {
-      preservationStatus = preservationStatus === 'preserved' ? 'review-required' : preservationStatus;
-    }
-    const flagList = flagArray.join(', ');
-    const msg = `${sourceBlockId}: Ek biçimlendirme/alan bayrakları tespit edildi (${flagList}); inceleme önerilir.`;
-    notes.push(msg);
-    state.warnings.push(msg);
-  } else if (acc.hasUnsupportedConstruct) {
-    preservationStatus = 'unsupported';
-  }
 
+  preservationStatus = applyParagraphUnsupportedFlags(
+    state,
+    sourceBlockId,
+    acc,
+    notes,
+    preservationStatus,
+  );
   return { preservationStatus, notes };
+}
+
+function resolveParagraphDisplayText(acc: ParagraphExtraction, rawText: string): string {
+  if (rawText.length > 0) return rawText;
+  return acc.revisions.some((r) => r.type === 'deletion') ? '' : '[Gömülü Nesne / Görsel Bloğu]';
 }
 
 export function accountParagraphBlock(
   state: DocxAccountingState,
   acc: ParagraphExtraction,
-  rawText: string
+  rawText: string,
 ): void {
   const sourceBlockId = formatDocxSourceBlockId(state.blockCounter);
   state.blockCounter++;
@@ -286,25 +335,17 @@ export function accountParagraphBlock(
     state,
     sourceBlockId,
     acc,
-    rawText
+    rawText,
   );
-
   const { role, headingLevel } = inferDocxParagraphRoleAndHeading(
     acc.styleVal,
     rawText,
-    state.nonEmptyParagraphIndex
+    state.nonEmptyParagraphIndex,
   );
   if (rawText.trim().length > 0) state.nonEmptyParagraphIndex++;
 
   const isPartialRunFormatting =
     acc.formattedTextRuns > 0 && acc.formattedTextRuns < acc.totalTextRuns;
-
-  const displayOrRawText =
-    rawText.length > 0
-      ? rawText
-      : acc.revisions.some((r) => r.type === 'deletion')
-      ? ''
-      : '[Gömülü Nesne / Görsel Bloğu]';
 
   state.segments.push({
     sourceBlockId,
@@ -312,7 +353,7 @@ export function accountParagraphBlock(
     role: acc.hasMath && rawText.length === 0 ? 'unsupported' : role,
     styleName: acc.styleVal,
     headingLevel,
-    text: displayOrRawText,
+    text: resolveParagraphDisplayText(acc, rawText),
     charCount: rawText.length,
     wordCount: countWords(rawText),
     inlineFormatting: {
@@ -346,21 +387,24 @@ export function accountParagraphBlock(
   emitLinkedNotes(state, sourceBlockId, acc.footnoteIds, acc.endnoteIds);
 }
 
-export function accountTableBlock(
+function collectTableNotesAndImages(
   state: DocxAccountingState,
-  tblSummary: TableExtractionSummary
-): void {
-  state.blockCounter++;
-  const sourceBlockId = `block-${state.blockCounter}`;
-  accumulateRevisionCounts(state, tblSummary.revisions);
+  sourceBlockId: string,
+  tblSummary: TableExtractionSummary,
+): string[] {
   const tableNotes: string[] = [];
   const warnMsg = `${sourceBlockId}: Tablo yapısı (${tblSummary.rows} satır x ${tblSummary.cols} sütun) tespit edildi. InDesign tablo stili eşleştirmesi için inceleme gerekir.`;
   state.warnings.push(warnMsg);
   tableNotes.push(warnMsg);
 
+  const captionCandidate = tblSummary.text.trim() || null;
   for (const rId of tblSummary.embedRelIds) {
-    const rel = state.relEntries.get(rId);
-    recordEmbeddedImage(state, rId, rel, tblSummary.text.trim() || null, true);
+    recordEmbeddedImage(state, {
+      rId,
+      rel: state.relEntries.get(rId),
+      captionCandidate,
+      deduplicateExisting: true,
+    });
   }
   if (tblSummary.hasMath) {
     const mathMsg = `${sourceBlockId}: Tablo hücresinde Word matematiksel denklem (oMath) öğesi tespit edildi; manuel kontrol gerekir.`;
@@ -372,13 +416,30 @@ export function accountTableBlock(
     state.warnings.push(flagMsg);
     tableNotes.push(flagMsg);
   }
+  return tableNotes;
+}
 
-  const tablePreservationStatus: ContentSegment['preservationStatus'] =
+function resolveTablePreservationStatus(
+  tblSummary: TableExtractionSummary,
+): ContentSegment['preservationStatus'] {
+  if (
     tblSummary.hasMath ||
     tblSummary.hasUnsupportedConstruct ||
     tblSummary.unsupportedFlags.some(isUnsupportedConstructFlag)
-      ? 'unsupported'
-      : 'review-required';
+  ) {
+    return 'unsupported';
+  }
+  return 'review-required';
+}
+
+export function accountTableBlock(
+  state: DocxAccountingState,
+  tblSummary: TableExtractionSummary,
+): void {
+  state.blockCounter++;
+  const sourceBlockId = `block-${state.blockCounter}`;
+  accumulateRevisionCounts(state, tblSummary.revisions);
+  const tableNotes = collectTableNotesAndImages(state, sourceBlockId, tblSummary);
 
   state.segments.push({
     sourceBlockId,
@@ -415,7 +476,7 @@ export function accountTableBlock(
       rows: tblSummary.rows,
       cols: tblSummary.cols,
     },
-    preservationStatus: tablePreservationStatus,
+    preservationStatus: resolveTablePreservationStatus(tblSummary),
     notes: tableNotes,
   });
 
@@ -425,7 +486,7 @@ export function accountTableBlock(
 
 export function accountUnsupportedTopLevelBlock(
   state: DocxAccountingState,
-  tag: string
+  tag: string,
 ): void {
   state.blockCounter++;
   const sourceBlockId = `block-${state.blockCounter}`;
@@ -464,28 +525,42 @@ export function accountUnsupportedTopLevelBlock(
   });
 }
 
-function emitUnlinkedFootnotes(state: DocxAccountingState): void {
-  // Account for any unreferenced footnotes in word/footnotes.xml so no footnote prose is silently lost
-  for (const [fnId, fnData] of state.footnoteDataById.entries()) {
-    if (!state.consumedFootnoteIds.has(fnId)) {
+function emitUnlinkedNotes(
+  state: DocxAccountingState,
+  kind: 'footnote' | 'endnote',
+): void {
+  const isFootnote = kind === 'footnote';
+  const noteMap = isFootnote ? state.footnoteDataById : state.endnoteDataById;
+  const consumedIds = isFootnote ? state.consumedFootnoteIds : state.consumedEndnoteIds;
+  const xmlPath = isFootnote ? 'word/footnotes.xml' : 'word/endnotes.xml';
+  const labelTr = isFootnote ? 'dipnot' : 'sonnot';
+  const stylePrefix = isFootnote ? 'Unlinked Footnote' : 'Unlinked Endnote';
+  const flagName = isFootnote ? 'unlinkedFootnote' : 'unlinkedEndnote';
+
+  for (const [noteId, noteData] of noteMap.entries()) {
+    if (consumedIds.has(noteId)) continue;
+    if (isFootnote) {
       state.unlinkedFootnotesCount++;
       state.footnotesDetected++;
-      state.blockCounter++;
-      const fnBlockId = `block-${state.blockCounter}`;
-      accumulateRevisionCounts(state, fnData.revisions);
-      const warnMsg = `${fnBlockId}: word/footnotes.xml içinde yer alan #${fnId} numaralı dipnot ana metindeki hiçbir paragraf tarafından referans alınmıyor (bağsız dipnot).`;
-      state.warnings.push(warnMsg);
-      appendNoteSegment(state, {
-        blockId: fnBlockId,
-        kind: 'footnote',
-        noteId: fnId,
-        styleName: `Unlinked Footnote #${fnId}`,
-        noteData: fnData,
-        unsupportedFormattingFlags: ['unlinkedFootnote', ...fnData.unsupportedFlags],
-        parentBlockId: null,
-        notes: [warnMsg],
-      });
+    } else {
+      state.unlinkedEndnotesCount++;
+      state.endnotesDetected++;
     }
+    state.blockCounter++;
+    const blockId = `block-${state.blockCounter}`;
+    accumulateRevisionCounts(state, noteData.revisions);
+    const warnMsg = `${blockId}: ${xmlPath} içinde yer alan #${noteId} numaralı ${labelTr} ana metindeki hiçbir paragraf tarafından referans alınmıyor (bağsız ${labelTr}).`;
+    state.warnings.push(warnMsg);
+    appendNoteSegment(state, {
+      blockId,
+      kind,
+      noteId,
+      styleName: `${stylePrefix} #${noteId}`,
+      noteData,
+      unsupportedFormattingFlags: [flagName, ...noteData.unsupportedFlags],
+      parentBlockId: null,
+      notes: [warnMsg],
+    });
   }
 }
 
@@ -493,101 +568,73 @@ function emitLinkedEndnotes(state: DocxAccountingState): void {
   // Emit linked endnotes at the end of the document in deterministic reference order
   for (const { parentBlockId, endnoteId: enId } of state.pendingEndnoteRefs) {
     const enData = state.endnoteDataById.get(enId);
-    if (enData) {
-      state.endnotesDetected++;
-      state.blockCounter++;
-      const enBlockId = `block-${state.blockCounter}`;
-      accumulateRevisionCounts(state, enData.revisions);
-      for (const rId of enData.embedRelIds) {
-        const rel = enData.rels.get(rId) ?? state.relEntries.get(rId);
-        recordEmbeddedImage(state, rId, rel, enData.text.trim() || null);
-      }
-
-      appendNoteSegment(state, {
-        blockId: enBlockId,
-        kind: 'endnote',
-        noteId: enId,
-        styleName: `Endnote #${enId}`,
-        noteData: enData,
-        unsupportedFormattingFlags: enData.unsupportedFlags,
-        parentBlockId,
-        notes: [`Üst blok ${parentBlockId} içindeki #${enId} numaralı sonnot metni.`],
-      });
-    } else {
-      const missingMsg = `${parentBlockId}: Paragraf içinde referans verilen #${enId} numaralı sonnot "word/endnotes.xml" içinde bulunamadı.`;
-      state.warnings.push(missingMsg);
+    if (!enData) {
+      state.warnings.push(
+        `${parentBlockId}: Paragraf içinde referans verilen #${enId} numaralı sonnot "word/endnotes.xml" içinde bulunamadı.`,
+      );
+      continue;
     }
-  }
-}
-
-function emitUnlinkedEndnotes(state: DocxAccountingState): void {
-  // Account for any unreferenced endnotes in word/endnotes.xml so no endnote prose is silently lost
-  for (const [enId, enData] of state.endnoteDataById.entries()) {
-    if (!state.consumedEndnoteIds.has(enId)) {
-      state.unlinkedEndnotesCount++;
-      state.endnotesDetected++;
-      state.blockCounter++;
-      const enBlockId = `block-${state.blockCounter}`;
-      accumulateRevisionCounts(state, enData.revisions);
-      const warnMsg = `${enBlockId}: word/endnotes.xml içinde yer alan #${enId} numaralı sonnot ana metindeki hiçbir paragraf tarafından referans alınmıyor (bağsız sonnot).`;
-      state.warnings.push(warnMsg);
-      appendNoteSegment(state, {
-        blockId: enBlockId,
-        kind: 'endnote',
-        noteId: enId,
-        styleName: `Unlinked Endnote #${enId}`,
-        noteData: enData,
-        unsupportedFormattingFlags: ['unlinkedEndnote', ...enData.unsupportedFlags],
-        parentBlockId: null,
-        notes: [warnMsg],
-      });
-    }
+    state.endnotesDetected++;
+    state.blockCounter++;
+    const enBlockId = `block-${state.blockCounter}`;
+    accumulateRevisionCounts(state, enData.revisions);
+    recordNoteEmbeddedImages(state, enData);
+    appendNoteSegment(state, {
+      blockId: enBlockId,
+      kind: 'endnote',
+      noteId: enId,
+      styleName: `Endnote #${enId}`,
+      noteData: enData,
+      unsupportedFormattingFlags: enData.unsupportedFlags,
+      parentBlockId,
+      notes: [`Üst blok ${parentBlockId} içindeki #${enId} numaralı sonnot metni.`],
+    });
   }
 }
 
 export function emitTrailingNotes(state: DocxAccountingState): void {
-  emitUnlinkedFootnotes(state);
+  emitUnlinkedNotes(state, 'footnote');
   emitLinkedEndnotes(state);
-  emitUnlinkedEndnotes(state);
+  emitUnlinkedNotes(state, 'endnote');
+}
+
+function isInterviewArticle(bodySegments: ContentSegment[], fullText: string): boolean {
+  const speakerLines = bodySegments.filter((s) =>
+    /^([A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ\s.]{1,28})\s*:\s+\S/.test(s.text.trim()),
+  );
+  return speakerLines.length >= 2 || /söyleşi|röportaj/i.test(fullText);
+}
+
+function isPoetryArticle(bodySegments: ContentSegment[]): boolean {
+  return (
+    bodySegments.length >= 4 &&
+    bodySegments.every((s) => s.wordCount > 0 && s.wordCount <= 14)
+  );
 }
 
 export function inferEditorialType(segments: ContentSegment[]): EditorialContentRole {
   const bodySegments = segments.filter((s) => s.role === 'body' || s.role === 'lead');
   const fullText = segments.map((s) => s.text).join('\n');
 
-  const speakerLines = bodySegments.filter((s) =>
-    /^([A-ZÇĞİÖŞÜ][a-zçğıöşüA-ZÇĞİÖŞÜ\s.]{1,28})\s*:\s+\S/.test(s.text.trim())
-  );
-  if (speakerLines.length >= 2 || /söyleşi|röportaj/i.test(fullText)) {
-    return 'interview';
-  }
-  if (
-    bodySegments.length >= 4 &&
-    bodySegments.every((s) => s.wordCount > 0 && s.wordCount <= 14)
-  ) {
-    return 'poetry';
-  }
-  if (/kitap incelemesi|eleştiri|isbn|yayınları/i.test(fullText)) {
-    return 'review';
-  }
-  if (/dosya|özel bölüm/i.test(fullText)) {
-    return 'dossier';
-  }
+  if (isInterviewArticle(bodySegments, fullText)) return 'interview';
+  if (isPoetryArticle(bodySegments)) return 'poetry';
+  if (/kitap incelemesi|eleştiri|isbn|yayınları/i.test(fullText)) return 'review';
+  if (/dosya|özel bölüm/i.test(fullText)) return 'dossier';
   return 'essay';
 }
 
 export function buildLossAccounting(
   state: DocxAccountingState,
-  embeddedMediaCount: number
+  embeddedMediaCount: number,
 ): StructuredArticle['lossAccounting'] {
   const preservedBlocks = state.segments.filter(
-    (s) => s.preservationStatus === 'preserved'
+    (s) => s.preservationStatus === 'preserved',
   ).length;
   const reviewRequiredBlocks = state.segments.filter(
-    (s) => s.preservationStatus === 'review-required'
+    (s) => s.preservationStatus === 'review-required',
   ).length;
   const unsupportedBlocks = state.segments.filter(
-    (s) => s.preservationStatus === 'unsupported'
+    (s) => s.preservationStatus === 'unsupported',
   ).length;
 
   const totalCharactersExtracted = state.segments.reduce((sum, s) => sum + s.charCount, 0);
