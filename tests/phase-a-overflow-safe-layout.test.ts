@@ -2523,12 +2523,15 @@ test('story-scoped continuation IDs are XML-safe, injective across distinct stor
 
 type InspectedIdmlReport = Awaited<ReturnType<typeof inspectIdmlBuffer>>;
 
-function toTestLayoutFrame(
-  frame: InspectedIdmlReport['textFrames'][number],
-  pageIndex: number,
-  fallbackPageId: string,
-  pageBoundsPt: NonNullable<InspectedIdmlReport['spreads'][number]['pages'][number]['rawBounds']>
-): LayoutFrameGeometry {
+interface ToTestLayoutFrameInput {
+  frame: InspectedIdmlReport['textFrames'][number];
+  pageIndex: number;
+  fallbackPageId: string;
+  pageBoundsPt: NonNullable<InspectedIdmlReport['spreads'][number]['pages'][number]['rawBounds']>;
+}
+
+function toTestLayoutFrame(input: ToTestLayoutFrameInput): LayoutFrameGeometry {
+  const { frame, pageIndex, fallbackPageId, pageBoundsPt } = input;
   const bounds = frame.bounds;
   return {
     frameId: frame.frameId,
@@ -2568,8 +2571,8 @@ function extractReversedStoryOverflowInputs(report: InspectedIdmlReport, storyId
   assert.ok(page.rawBounds);
   const pageBoundsPt = page.rawBounds;
 
-  const initialFrames = reversedFrames.map((f, idx) =>
-    toTestLayoutFrame(f, idx, firstFrame.pageId!, pageBoundsPt)
+  const initialFrames = reversedFrames.map((frame, pageIndex) =>
+    toTestLayoutFrame({ frame, pageIndex, fallbackPageId: firstFrame.pageId!, pageBoundsPt })
   );
   const existingLinks = reversedFrames.map((f) => ({
     frameId: f.frameId,
@@ -2586,13 +2589,16 @@ function extractReversedStoryOverflowInputs(report: InspectedIdmlReport, storyId
   };
 }
 
-async function composeOverflowStoryIntoArchive(
-  archiveBuf: Buffer,
-  storyId: string,
-  blocks: readonly EditorialFlowBlock[],
-  planRevision: number,
-  maxContinuationPages: number
-) {
+interface ComposeOverflowStoryInput {
+  archiveBuf: Buffer;
+  storyId: string;
+  blocks: readonly EditorialFlowBlock[];
+  planRevision: number;
+  maxContinuationPages: number;
+}
+
+async function composeOverflowStoryIntoArchive(input: ComposeOverflowStoryInput) {
+  const { archiveBuf, storyId, blocks, planRevision, maxContinuationPages } = input;
   const report = await inspectIdmlBuffer(archiveBuf, {
     fileId: `report-${storyId}-${planRevision}`,
     fileName: `report-${storyId}-${planRevision}.idml`,
@@ -2677,9 +2683,9 @@ test('sequential multi-story overflow composition and derivative re-composition 
   const blocks = makeTurkishFeatureBlocks();
 
   // Step 1: Compose overflowing Story 1 into base IDML
-  const step1 = await composeOverflowStoryIntoArchive(baseIdml, story1Id, blocks, 1, 6);
+  const step1 = await composeOverflowStoryIntoArchive({ archiveBuf: baseIdml, storyId: story1Id, blocks, planRevision: 1, maxContinuationPages: 6 });
   // Step 2: Compose overflowing Story 2 into the derivative IDML from Step 1
-  const step2 = await composeOverflowStoryIntoArchive(step1.composed.buffer, story2Id, blocks, 2, 6);
+  const step2 = await composeOverflowStoryIntoArchive({ archiveBuf: step1.composed.buffer, storyId: story2Id, blocks, planRevision: 2, maxContinuationPages: 6 });
 
   const afterStep2Report = await inspectIdmlBuffer(step2.composed.buffer, {
     fileId: 'after-step-2',
@@ -2702,7 +2708,7 @@ test('sequential multi-story overflow composition and derivative re-composition 
       orderIndex: blocks.length + i,
     })),
   ];
-  const step3 = await composeOverflowStoryIntoArchive(step2.composed.buffer, story1Id, longerBlocks, 3, 8);
+  const step3 = await composeOverflowStoryIntoArchive({ archiveBuf: step2.composed.buffer, storyId: story1Id, blocks: longerBlocks, planRevision: 3, maxContinuationPages: 8 });
   // Original head-to-tail order of Story 1 preserved as prefix before newly allocated continuation frames
   assert.deepEqual(
     step3.layout.binding.orderedFrameIds.slice(0, flow1!.orderedFrameIds.length),
