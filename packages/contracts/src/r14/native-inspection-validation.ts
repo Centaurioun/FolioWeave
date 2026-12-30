@@ -2,453 +2,480 @@ import { z } from 'zod';
 import {
   NativeInspectionEnvelopeBaseSchema,
   NativeMatrixSchema,
-  type NativeFieldValue,
   type NativeFrameRecord,
   type NativeObjectRecord,
   type NativePageRecord,
   type NativeSpreadRecord,
   type NativeStoryRecord,
-  type NativeStyleRecord,
   type NativeTarget,
 } from './native-inspection-schemas.ts';
-
-type EnvelopeBase = z.infer<typeof NativeInspectionEnvelopeBaseSchema>;
-type CollectionName = 'spreads' | 'pages' | 'objects' | 'frames' | 'stories' | 'styles';
-type UnresolvedReference = EnvelopeBase['unresolvedReferences'][number];
-
-interface EnvelopeIndexes {
-  spreads: Map<string, NativeSpreadRecord>;
-  pages: Map<string, NativePageRecord>;
-  objects: Map<string, NativeObjectRecord>;
-  frames: Map<string, NativeFrameRecord>;
-  stories: Map<string, NativeStoryRecord>;
-  styles: Map<string, NativeStyleRecord>;
-}
+import {
+  addIssue,
+  checkLinkList,
+  indexById,
+  measuredString,
+  measuredStrings,
+  recordMissingReference,
+  validateCandidatePages,
+  validateFieldAvailabilityCoverage,
+  validateGroupContainmentAcyclicity,
+  validateThreadCycles,
+  type EnvelopeBase,
+  type EnvelopeIndexes,
+  type UnresolvedReference,
+  type ValidationState,
+} from './neon106/native-inspection-helpers.ts';
 
 const IDENTITY_FIELDS: ReadonlyArray<keyof NativeTarget> = [
   'schemaVersion', 'projectId', 'sourceArtifactId', 'sourceSha256', 'derivativeArtifactId',
   'derivativeSha256', 'expectedIssuePlanId', 'expectedIssuePlanVersion', 'requestId', 'opaqueTargetId', 'nativeDocumentId',
 ];
 
-function measuredStrings(field: NativeFieldValue | undefined): string[] | undefined {
-  return field?.status === 'measured' && Array.isArray(field.value) && field.value.every((value) => typeof value === 'string')
-    ? field.value as string[]
-    : undefined;
-}
-
-function measuredString(field: NativeFieldValue): string | undefined {
-  return field.status === 'measured' && typeof field.value === 'string' ? field.value : undefined;
-}
-
-function indexById<T extends { id: string }>(
-  name: string,
-  rows: ReadonlyArray<T>,
-  ctx: z.RefinementCtx,
-): Map<string, T> {
-  const result = new Map<string, T>();
-  rows.forEach((row, i) => {
-    if (result.has(row.id)) ctx.addIssue({ code: 'custom', path: [name, i, 'id'], message: `Duplicate ${name} ID.` });
-    else result.set(row.id, row);
-  });
-  return result;
-}
-
-function checkLinkList(
-  envelope: EnvelopeBase,
-  unresolvedReferences: UnresolvedReference[],
-  ctx: z.RefinementCtx,
-  sourceCollection: CollectionName,
-  sourceId: string,
-  field: string,
-  path: (string | number)[],
-  values: readonly string[],
-  targetCollection: CollectionName,
-  target: Map<string, unknown>,
-): void {
-  const seen = new Set<string>();
-  values.forEach((id, i) => {
-    if (!target.has(id)) {
-      if (envelope.collections[targetCollection].completeness === 'complete') {
-        ctx.addIssue({ code: 'custom', path: [...path, i], message: `Dangling reference: ${id}` });
-      } else {
-        unresolvedReferences.push({ sourceCollection, sourceId, field, targetCollection, targetId: id });
-      }
-    }
-    if (seen.has(id)) ctx.addIssue({ code: 'custom', path: [...path, i], message: `Duplicate reference: ${id}` });
-    seen.add(id);
-  });
-}
-
-function validateIdentityAndCollectionSummary(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
+function validateRequestIdentity(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
   if (IDENTITY_FIELDS.some((field) => envelope.target[field] !== envelope.request[field])) {
-    ctx.addIssue({ code: 'custom', path: ['request'], message: 'IDENTITY_MISMATCH: request identity differs from the target.' });
+    addIssue(ctx, ['request'], 'IDENTITY_MISMATCH: request identity differs from the target.');
   }
   if (envelope.provenance.kind === 'mock' && envelope.target.nativeDocumentId !== undefined) {
-    ctx.addIssue({ code: 'custom', path: ['target', 'nativeDocumentId'], message: 'Mock inspection cannot claim a native document identifier.' });
+    addIssue(ctx, ['target', 'nativeDocumentId'], 'Mock inspection cannot claim a native document identifier.');
   }
   if (envelope.request.capabilities.some((c) => !envelope.provenance.capabilities.includes(c))) {
-    ctx.addIssue({ code: 'custom', path: ['request', 'capabilities'], message: 'UNSUPPORTED_CAPABILITY: response omits a requested capability.' });
+    addIssue(ctx, ['request', 'capabilities'], 'UNSUPPORTED_CAPABILITY: response omits a requested capability.');
   }
+}
+
+function validateCollectionCounts(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
   const records = [
-    ['spreads', envelope.spreads, envelope.collections.spreads], ['pages', envelope.pages, envelope.collections.pages],
-    ['objects', envelope.objects, envelope.collections.objects], ['frames', envelope.frames, envelope.collections.frames],
-    ['stories', envelope.stories, envelope.collections.stories], ['styles', envelope.styles, envelope.collections.styles],
+    ['spreads', envelope.spreads, envelope.collections.spreads],
+    ['pages', envelope.pages, envelope.collections.pages],
+    ['objects', envelope.objects, envelope.collections.objects],
+    ['frames', envelope.frames, envelope.collections.frames],
+    ['stories', envelope.stories, envelope.collections.stories],
+    ['styles', envelope.styles, envelope.collections.styles],
   ] as const;
   for (const [name, rows, collection] of records) {
     if (collection.observedCount !== rows.length) {
-      ctx.addIssue({ code: 'custom', path: ['collections', name], message: 'Collection count conflicts with records and completeness.' });
+      addIssue(ctx, ['collections', name], 'Collection count conflicts with records and completeness.');
     }
-  }
-  if (envelope.cursor !== null && Object.values(envelope.collections).every((c) => c.completeness === 'complete')) {
-    ctx.addIssue({ code: 'custom', path: ['cursor'], message: 'An envelope cursor cannot accompany only complete collections.' });
-  }
-  const partialCollections = Object.values(envelope.collections).filter((c) => c.completeness === 'partial');
-  if ((partialCollections.length > 0) !== (envelope.cursor !== null) ||
-      partialCollections.some((c) => c.cursor !== envelope.cursor)) {
-    ctx.addIssue({ code: 'custom', path: ['cursor'], message: 'Partial collection cursors must match the envelope cursor.' });
-  }
-  if (envelope.inspectionCompleteness !== (partialCollections.length ? 'partial' : 'complete')) {
-    ctx.addIssue({ code: 'custom', path: ['inspectionCompleteness'], message: 'Inspection completeness must summarize all collection completeness.' });
   }
 }
 
-function validateSpreadsAndPages(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
-  unresolvedReferences: UnresolvedReference[],
-  ctx: z.RefinementCtx,
+function validateCursorAndCompleteness(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
+  const allCollections = Object.values(envelope.collections);
+  if (envelope.cursor !== null && allCollections.every((c) => c.completeness === 'complete')) {
+    addIssue(ctx, ['cursor'], 'An envelope cursor cannot accompany only complete collections.');
+  }
+  const partialCollections = allCollections.filter((c) => c.completeness === 'partial');
+  const hasPartial = partialCollections.length > 0;
+  const hasCursor = envelope.cursor !== null;
+  if (hasPartial !== hasCursor || partialCollections.some((c) => c.cursor !== envelope.cursor)) {
+    addIssue(ctx, ['cursor'], 'Partial collection cursors must match the envelope cursor.');
+  }
+  if (envelope.inspectionCompleteness !== (hasPartial ? 'partial' : 'complete')) {
+    addIssue(ctx, ['inspectionCompleteness'], 'Inspection completeness must summarize all collection completeness.');
+  }
+}
+
+function validateIdentityAndCollectionSummary(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
+  validateRequestIdentity(envelope, ctx);
+  validateCollectionCounts(envelope, ctx);
+  validateCursorAndCompleteness(envelope, ctx);
+}
+
+function hasMismatchedSpreadPage(
+  spread: NativeSpreadRecord,
+  page: NativePageRecord,
+  declaredIndex: ReadonlyMap<string, number>,
+): boolean {
+  const expectedType = spread.type === 'master-spread' ? 'master-page' : 'document-page';
+  return page.index !== declaredIndex.get(page.id) || page.spreadId !== spread.id || page.type !== expectedType;
+}
+
+function validateSingleSpread(
+  state: ValidationState,
+  spread: NativeSpreadRecord,
+  pageIdsBySpread: Map<string, Set<string>>,
 ): void {
+  checkLinkList(state, {
+    sourceCollection: 'spreads',
+    sourceId: spread.id,
+    field: 'pageIds',
+    path: ['spreads', spread.id, 'pageIds'],
+    values: spread.pageIds,
+    targetCollection: 'pages',
+    target: state.indexes.pages,
+  });
+  pageIdsBySpread.set(spread.id, new Set(spread.pageIds));
+  const declaredIndex = new Map(spread.pageIds.map((id, index) => [id, index]));
+  const spreadPages = spread.pageIds
+    .map((id) => state.indexes.pages.get(id))
+    .filter((page): page is NonNullable<typeof page> => Boolean(page));
+  const completePageCountMismatch =
+    state.envelope.collections.pages.completeness === 'complete' && spreadPages.length !== spread.pageIds.length;
+  if (spread.pageCount !== spread.pageIds.length || completePageCountMismatch) {
+    addIssue(state.ctx, ['spreads', spread.id, 'pageCount'], 'Spread pageCount must equal its declared page links.');
+  }
+  if (spreadPages.some((page) => hasMismatchedSpreadPage(spread, page, declaredIndex))) {
+    addIssue(
+      state.ctx,
+      ['spreads', spread.id, 'pageIds'],
+      'Spread page links must match page ownership, kind, and stable zero-based order.',
+    );
+  }
+}
+
+function validateSpreadsAndPages(state: ValidationState): void {
   const pageIdsBySpread = new Map<string, Set<string>>();
-  for (const spread of envelope.spreads) {
-    checkLinkList(envelope, unresolvedReferences, ctx, 'spreads', spread.id, 'pageIds', ['spreads', spread.id, 'pageIds'], spread.pageIds, 'pages', indexes.pages);
-    pageIdsBySpread.set(spread.id, new Set(spread.pageIds));
-    const declaredIndex = new Map(spread.pageIds.map((id, index) => [id, index]));
-    const spreadPages = spread.pageIds.map((id) => indexes.pages.get(id)).filter((page): page is NonNullable<typeof page> => !!page);
-    if (spread.pageCount !== spread.pageIds.length || (envelope.collections.pages.completeness === 'complete' && spreadPages.length !== spread.pageIds.length)) {
-      ctx.addIssue({ code: 'custom', path: ['spreads', spread.id, 'pageCount'], message: 'Spread pageCount must equal its declared page links.' });
-    }
-    if (spreadPages.some((page) => page.index !== declaredIndex.get(page.id) || page.spreadId !== spread.id || page.type !== (spread.type === 'master-spread' ? 'master-page' : 'document-page'))) {
-      ctx.addIssue({ code: 'custom', path: ['spreads', spread.id, 'pageIds'], message: 'Spread page links must match page ownership, kind, and stable zero-based order.' });
-    }
+  for (const spread of state.envelope.spreads) {
+    validateSingleSpread(state, spread, pageIdsBySpread);
   }
-  envelope.pages.forEach((page, i) => {
-    if (!indexes.spreads.has(page.spreadId)) {
-      if (envelope.collections.spreads.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['pages', i, 'spreadId'], message: 'Page references an unknown spread.' });
-      else unresolvedReferences.push({ sourceCollection: 'pages', sourceId: page.id, field: 'spreadId', targetCollection: 'spreads', targetId: page.spreadId });
+  state.envelope.pages.forEach((page, i) => {
+    if (!state.indexes.spreads.has(page.spreadId)) {
+      recordMissingReference(state, {
+        sourceCollection: 'pages',
+        sourceId: page.id,
+        field: 'spreadId',
+        path: ['pages', i, 'spreadId'],
+        targetCollection: 'spreads',
+        targetId: page.spreadId,
+        message: 'Page references an unknown spread.',
+      });
     } else if (!pageIdsBySpread.get(page.spreadId)?.has(page.id)) {
-      ctx.addIssue({ code: 'custom', path: ['pages', i, 'spreadId'], message: 'Page/spread links must agree.' });
+      addIssue(state.ctx, ['pages', i, 'spreadId'], 'Page/spread links must agree.');
     }
   });
 }
 
-function validateGroupContainmentAcyclicity(
-  objects: ReadonlyArray<NativeObjectRecord>,
-  groupEdges: ReadonlyMap<string, string[]>,
-  ctx: z.RefinementCtx,
-): void {
-  const groupIndegree = new Map<string, number>(objects.map((object) => [object.id, 0]));
-  for (const groupIds of groupEdges.values()) {
-    for (const groupId of groupIds) {
-      if (groupIndegree.has(groupId)) groupIndegree.set(groupId, groupIndegree.get(groupId)! + 1);
-    }
-  }
-  const groupRoots = [...groupIndegree].filter(([, degree]) => degree === 0).map(([id]) => id);
-  let visitedGroupNodes = 0;
-  while (groupRoots.length > 0) {
-    const id = groupRoots.pop()!;
-    visitedGroupNodes += 1;
-    for (const groupId of groupEdges.get(id) ?? []) {
-      const degree = groupIndegree.get(groupId);
-      if (degree === undefined) continue;
-      const nextDegree = degree - 1;
-      groupIndegree.set(groupId, nextDegree);
-      if (nextDegree === 0) groupRoots.push(groupId);
-    }
-  }
-  if (visitedGroupNodes !== objects.length) {
-    ctx.addIssue({ code: 'custom', path: ['objects'], message: 'Group containment links must form an acyclic graph.' });
-  }
+function hasInvalidMeasuredVisibility(object: NativeObjectRecord): boolean {
+  const badVisible = object.visible.status === 'measured' && typeof object.visible.value !== 'boolean';
+  const badHidden = object.hidden.status === 'measured' && typeof object.hidden.value !== 'boolean';
+  return badVisible || badHidden;
 }
 
-function validateObjectsAndGroupGraph(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
-  unresolvedReferences: UnresolvedReference[],
-  ctx: z.RefinementCtx,
-): void {
-  const groupEdges = new Map<string, string[]>();
-  envelope.objects.forEach((object, i) => {
-    if (!indexes.spreads.has(object.spreadId)) {
-      if (envelope.collections.spreads.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['objects', i, 'spreadId'], message: 'Unknown spread.' });
-      else unresolvedReferences.push({ sourceCollection: 'objects', sourceId: object.id, field: 'spreadId', targetCollection: 'spreads', targetId: object.spreadId });
-    }
-    const candidatePages = measuredStrings(object.pageIds);
-    if (candidatePages) {
-      checkLinkList(envelope, unresolvedReferences, ctx, 'objects', object.id, 'pageIds', ['objects', i, 'pageIds'], candidatePages, 'pages', indexes.pages);
-      for (const id of candidatePages) {
-        if (indexes.pages.has(id) && indexes.pages.get(id)?.spreadId !== object.spreadId) {
-          ctx.addIssue({ code: 'custom', path: ['objects', i, 'pageIds'], message: `Mismatched candidate page: ${id}` });
-        }
-      }
-    }
-    if (object.transform.status === 'measured' && !NativeMatrixSchema.safeParse(object.transform.value).success) {
-      ctx.addIssue({ code: 'custom', path: ['objects', i, 'transform'], message: 'Measured object transform must be a finite affine matrix.' });
-    }
-    if ((object.visible.status === 'measured' && typeof object.visible.value !== 'boolean') || (object.hidden.status === 'measured' && typeof object.hidden.value !== 'boolean')) {
-      ctx.addIssue({ code: 'custom', path: ['objects', i], message: 'Measured visibility values must be boolean.' });
-    }
-    const groups = measuredStrings(object.groupIds);
-    if (groups) {
-      groupEdges.set(object.id, groups);
-      checkLinkList(envelope, unresolvedReferences, ctx, 'objects', object.id, 'groupIds', ['objects', i, 'groupIds'], groups, 'objects', indexes.objects);
-      for (const groupId of groups) {
-        const group = indexes.objects.get(groupId);
-        if (groupId === object.id || (group !== undefined && group.kind !== 'group')) {
-          ctx.addIssue({ code: 'custom', path: ['objects', i, 'groupIds'], message: 'Group references must point to a different group object.' });
-        } else if (group && group.spreadId !== object.spreadId) {
-          ctx.addIssue({ code: 'custom', path: ['objects', i, 'groupIds'], message: 'Containing groups must belong to the same spread.' });
-        }
-      }
-    }
-  });
-  validateGroupContainmentAcyclicity(envelope.objects, groupEdges, ctx);
-}
-
-function validateFrameThreading(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
-  frameStory: ReadonlyMap<string, string>,
-  unresolvedReferences: UnresolvedReference[],
-  frame: NativeFrameRecord,
+function validateObjectGroups(
+  state: ValidationState,
+  object: NativeObjectRecord,
   index: number,
-  storyId: string | undefined,
-  ctx: z.RefinementCtx,
+  groups: readonly string[],
 ): void {
-  for (const [field, linkedValue] of [['previousFrameId', frame.previousFrameId], ['nextFrameId', frame.nextFrameId]] as const) {
+  const path: (string | number)[] = ['objects', index, 'groupIds'];
+  checkLinkList(state, {
+    sourceCollection: 'objects',
+    sourceId: object.id,
+    field: 'groupIds',
+    path,
+    values: groups,
+    targetCollection: 'objects',
+    target: state.indexes.objects,
+  });
+  for (const groupId of groups) {
+    const group = state.indexes.objects.get(groupId);
+    if (groupId === object.id || (group !== undefined && group.kind !== 'group')) {
+      addIssue(state.ctx, path, 'Group references must point to a different group object.');
+    } else if (group && group.spreadId !== object.spreadId) {
+      addIssue(state.ctx, path, 'Containing groups must belong to the same spread.');
+    }
+  }
+}
+
+function validateSingleObject(
+  state: ValidationState,
+  object: NativeObjectRecord,
+  index: number,
+  groupEdges: Map<string, string[]>,
+): void {
+  if (!state.indexes.spreads.has(object.spreadId)) {
+    recordMissingReference(state, {
+      sourceCollection: 'objects',
+      sourceId: object.id,
+      field: 'spreadId',
+      path: ['objects', index, 'spreadId'],
+      targetCollection: 'spreads',
+      targetId: object.spreadId,
+      message: 'Unknown spread.',
+    });
+  }
+  const candidatePages = measuredStrings(object.pageIds);
+  if (candidatePages) {
+    validateCandidatePages(state, {
+      sourceCollection: 'objects',
+      sourceId: object.id,
+      index,
+      spreadId: object.spreadId,
+      candidatePages,
+    });
+  }
+  if (object.transform.status === 'measured' && !NativeMatrixSchema.safeParse(object.transform.value).success) {
+    addIssue(state.ctx, ['objects', index, 'transform'], 'Measured object transform must be a finite affine matrix.');
+  }
+  if (hasInvalidMeasuredVisibility(object)) {
+    addIssue(state.ctx, ['objects', index], 'Measured visibility values must be boolean.');
+  }
+  const groups = measuredStrings(object.groupIds);
+  if (groups) {
+    groupEdges.set(object.id, groups);
+    validateObjectGroups(state, object, index, groups);
+  }
+}
+
+function validateObjectsAndGroupGraph(state: ValidationState): void {
+  const groupEdges = new Map<string, string[]>();
+  state.envelope.objects.forEach((object, index) => validateSingleObject(state, object, index, groupEdges));
+  validateGroupContainmentAcyclicity(state.envelope.objects, groupEdges, state.ctx);
+}
+
+interface FrameThreadSpec {
+  frame: NativeFrameRecord;
+  index: number;
+  storyId: string | undefined;
+  frameStory: ReadonlyMap<string, string>;
+}
+
+function validateFrameThreading(state: ValidationState, spec: FrameThreadSpec): void {
+  const links = [
+    ['previousFrameId', spec.frame.previousFrameId],
+    ['nextFrameId', spec.frame.nextFrameId],
+  ] as const;
+  for (const [field, linkedValue] of links) {
     const linkedId = measuredString(linkedValue);
     if (!linkedId) continue;
-    const peer = indexes.frames.get(linkedId);
-    const reciprocal = peer ? measuredString(field === 'nextFrameId' ? peer.previousFrameId : peer.nextFrameId) : undefined;
+    const peer = state.indexes.frames.get(linkedId);
     if (!peer) {
-      if (envelope.collections.frames.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['frames', index, field], message: 'Thread reference must resolve.' });
-      else unresolvedReferences.push({ sourceCollection: 'frames', sourceId: frame.id, field, targetCollection: 'frames', targetId: linkedId });
-    } else if (reciprocal !== frame.id) {
-      ctx.addIssue({ code: 'custom', path: ['frames', index, field], message: 'Thread reference must be reciprocal.' });
+      recordMissingReference(state, {
+        sourceCollection: 'frames',
+        sourceId: spec.frame.id,
+        field,
+        path: ['frames', spec.index, field],
+        targetCollection: 'frames',
+        targetId: linkedId,
+        message: 'Thread reference must resolve.',
+      });
+      continue;
     }
-    if (peer && frameStory.get(peer.id) !== storyId) {
-      ctx.addIssue({ code: 'custom', path: ['frames', index, field], message: 'Threaded frames must belong to the same measured story.' });
+    const reciprocalField = field === 'nextFrameId' ? peer.previousFrameId : peer.nextFrameId;
+    if (measuredString(reciprocalField) !== spec.frame.id) {
+      addIssue(state.ctx, ['frames', spec.index, field], 'Thread reference must be reciprocal.');
+    }
+    if (spec.frameStory.get(peer.id) !== spec.storyId) {
+      addIssue(state.ctx, ['frames', spec.index, field], 'Threaded frames must belong to the same measured story.');
     }
   }
 }
 
-function validateFramesAndResolveStoryMap(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
-  unresolvedReferences: UnresolvedReference[],
-  ctx: z.RefinementCtx,
-): Map<string, string> {
+function resolveFrameStoryMap(state: ValidationState): Map<string, string> {
   const frameStory = new Map<string, string>();
-  for (const [i, frame] of envelope.frames.entries()) {
+  state.envelope.frames.forEach((frame, index) => {
     const storyId = measuredString(frame.storyId);
-    if (storyId) {
-      if (!indexes.stories.has(storyId)) {
-        if (envelope.collections.stories.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['frames', i, 'storyId'], message: 'Unknown story.' });
-        else unresolvedReferences.push({ sourceCollection: 'frames', sourceId: frame.id, field: 'storyId', targetCollection: 'stories', targetId: storyId });
-      } else {
-        frameStory.set(frame.id, storyId);
-      }
+    if (!storyId) return;
+    if (!state.indexes.stories.has(storyId)) {
+      recordMissingReference(state, {
+        sourceCollection: 'frames',
+        sourceId: frame.id,
+        field: 'storyId',
+        path: ['frames', index, 'storyId'],
+        targetCollection: 'stories',
+        targetId: storyId,
+        message: 'Unknown story.',
+      });
+      return;
     }
-  }
-  envelope.frames.forEach((frame, i) => {
-    const object = indexes.objects.get(frame.objectId);
-    if (!object) {
-      if (envelope.collections.objects.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['frames', i, 'objectId'], message: 'Unknown object.' });
-      else unresolvedReferences.push({ sourceCollection: 'frames', sourceId: frame.id, field: 'objectId', targetCollection: 'objects', targetId: frame.objectId });
-    } else if (object.kind !== 'text-frame' || object.spreadId !== frame.spreadId) {
-      ctx.addIssue({ code: 'custom', path: ['frames', i, 'objectId'], message: 'Frame owner must be a text-frame object on the same spread.' });
-    }
-    if (!indexes.spreads.has(frame.spreadId)) {
-      if (envelope.collections.spreads.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['frames', i, 'spreadId'], message: 'Unknown spread.' });
-      else unresolvedReferences.push({ sourceCollection: 'frames', sourceId: frame.id, field: 'spreadId', targetCollection: 'spreads', targetId: frame.spreadId });
-    }
-    const candidatePages = measuredStrings(frame.pageIds);
-    if (candidatePages) {
-      checkLinkList(envelope, unresolvedReferences, ctx, 'frames', frame.id, 'pageIds', ['frames', i, 'pageIds'], candidatePages, 'pages', indexes.pages);
-      for (const id of candidatePages) {
-        if (indexes.pages.has(id) && indexes.pages.get(id)?.spreadId !== frame.spreadId) {
-          ctx.addIssue({ code: 'custom', path: ['frames', i, 'pageIds'], message: `Mismatched candidate page: ${id}` });
-        }
-      }
-    }
-    const objectPages = measuredStrings(object?.pageIds);
-    if (candidatePages && objectPages && (candidatePages.length !== objectPages.length || candidatePages.some((id) => !objectPages.includes(id)))) {
-      ctx.addIssue({ code: 'custom', path: ['frames', i, 'pageIds'], message: 'Measured frame and owner page candidates must agree.' });
-    }
-    const storyId = frameStory.get(frame.id);
-    const ownerFrameIds = storyId ? measuredStrings(indexes.stories.get(storyId)?.frameIds) : undefined;
-    if (storyId && ownerFrameIds && !ownerFrameIds.includes(frame.id)) {
-      ctx.addIssue({ code: 'custom', path: ['frames', i, 'storyId'], message: 'Measured story/frame membership must agree in both directions.' });
-    }
-    const frameStyles = measuredStrings(frame.styleIds);
-    if (frameStyles) checkLinkList(envelope, unresolvedReferences, ctx, 'frames', frame.id, 'styleIds', ['frames', i, 'styleIds'], frameStyles, 'styles', indexes.styles);
-    validateFrameThreading(envelope, indexes, frameStory, unresolvedReferences, frame, i, storyId, ctx);
+    frameStory.set(frame.id, storyId);
   });
   return frameStory;
 }
 
-function validateThreadCycles(
-  frames: ReadonlyArray<NativeFrameRecord>,
-  frameIndex: ReadonlyMap<string, NativeFrameRecord>,
-  ctx: z.RefinementCtx,
+function validateFrameOwnerObject(state: ValidationState, frame: NativeFrameRecord, index: number): NativeObjectRecord | undefined {
+  const object = state.indexes.objects.get(frame.objectId);
+  if (!object) {
+    recordMissingReference(state, {
+      sourceCollection: 'frames',
+      sourceId: frame.id,
+      field: 'objectId',
+      path: ['frames', index, 'objectId'],
+      targetCollection: 'objects',
+      targetId: frame.objectId,
+      message: 'Unknown object.',
+    });
+    return undefined;
+  }
+  if (object.kind !== 'text-frame' || object.spreadId !== frame.spreadId) {
+    addIssue(state.ctx, ['frames', index, 'objectId'], 'Frame owner must be a text-frame object on the same spread.');
+  }
+  return object;
+}
+
+interface FrameMembershipInput {
+  frame: NativeFrameRecord;
+  index: number;
+  object: NativeObjectRecord | undefined;
+  storyId: string | undefined;
+}
+
+function validateFramePagesAndMembership(state: ValidationState, input: FrameMembershipInput): void {
+  const { frame, index, object, storyId } = input;
+  const candidatePages = measuredStrings(frame.pageIds);
+  if (candidatePages) {
+    validateCandidatePages(state, {
+      sourceCollection: 'frames',
+      sourceId: frame.id,
+      index,
+      spreadId: frame.spreadId,
+      candidatePages,
+    });
+  }
+  const objectPages = measuredStrings(object?.pageIds);
+  const pageSetMismatch =
+    candidatePages !== undefined &&
+    objectPages !== undefined &&
+    (candidatePages.length !== objectPages.length || candidatePages.some((id) => !objectPages.includes(id)));
+  if (pageSetMismatch) {
+    addIssue(state.ctx, ['frames', index, 'pageIds'], 'Measured frame and owner page candidates must agree.');
+  }
+  const ownerFrameIds = storyId ? measuredStrings(state.indexes.stories.get(storyId)?.frameIds) : undefined;
+  if (storyId && ownerFrameIds && !ownerFrameIds.includes(frame.id)) {
+    addIssue(state.ctx, ['frames', index, 'storyId'], 'Measured story/frame membership must agree in both directions.');
+  }
+}
+
+function validateSingleFrame(
+  state: ValidationState,
+  frame: NativeFrameRecord,
+  index: number,
+  frameStory: ReadonlyMap<string, string>,
 ): void {
-  const threadState = new Map<string, 1 | 2>();
-  for (const frame of frames) {
-    if (threadState.get(frame.id) === 2) continue;
-    const path: string[] = [];
-    let current: NativeFrameRecord | undefined = frame;
-    while (current && threadState.get(current.id) !== 2) {
-      if (threadState.get(current.id) === 1) { ctx.addIssue({ code: 'custom', path: ['frames'], message: 'Thread links cannot contain cycles.' }); break; }
-      threadState.set(current.id, 1);
-      path.push(current.id);
-      const nextId = measuredString(current.nextFrameId);
-      current = nextId ? frameIndex.get(nextId) : undefined;
+  const object = validateFrameOwnerObject(state, frame, index);
+  if (!state.indexes.spreads.has(frame.spreadId)) {
+    recordMissingReference(state, {
+      sourceCollection: 'frames',
+      sourceId: frame.id,
+      field: 'spreadId',
+      path: ['frames', index, 'spreadId'],
+      targetCollection: 'spreads',
+      targetId: frame.spreadId,
+      message: 'Unknown spread.',
+    });
+  }
+  const storyId = frameStory.get(frame.id);
+  validateFramePagesAndMembership(state, { frame, index, object, storyId });
+  const frameStyles = measuredStrings(frame.styleIds);
+  if (frameStyles) {
+    checkLinkList(state, {
+      sourceCollection: 'frames',
+      sourceId: frame.id,
+      field: 'styleIds',
+      path: ['frames', index, 'styleIds'],
+      values: frameStyles,
+      targetCollection: 'styles',
+      target: state.indexes.styles,
+    });
+  }
+  validateFrameThreading(state, { frame, index, storyId, frameStory });
+}
+
+function validateFramesAndResolveStoryMap(state: ValidationState): Map<string, string> {
+  const frameStory = resolveFrameStoryMap(state);
+  state.envelope.frames.forEach((frame, index) => validateSingleFrame(state, frame, index, frameStory));
+  return frameStory;
+}
+
+function isObservedActiveTextFrame(
+  state: ValidationState,
+  storyId: string,
+  frameId: string,
+  frameStory: ReadonlyMap<string, string>,
+): boolean {
+  const frame = state.indexes.frames.get(frameId);
+  if (!frame || frameStory.get(frame.id) !== storyId) return false;
+  const object = state.indexes.objects.get(frame.objectId);
+  const spread = state.indexes.spreads.get(frame.spreadId);
+  if (object?.kind !== 'text-frame' || spread?.type !== 'document-spread') return false;
+  const isVisible = object.visible.status === 'measured' && object.visible.value === true;
+  const isNotHidden = object.hidden.status === 'measured' && object.hidden.value === false;
+  return isVisible && isNotHidden;
+}
+
+function validateSingleStory(
+  state: ValidationState,
+  story: NativeStoryRecord,
+  index: number,
+  frameStory: ReadonlyMap<string, string>,
+): void {
+  const storyFrames = measuredStrings(story.frameIds);
+  if (storyFrames) {
+    checkLinkList(state, {
+      sourceCollection: 'stories',
+      sourceId: story.id,
+      field: 'frameIds',
+      path: ['stories', index, 'frameIds'],
+      values: storyFrames,
+      targetCollection: 'frames',
+      target: state.indexes.frames,
+    });
+    for (const frameId of storyFrames) {
+      const measuredStoryId = frameStory.get(frameId);
+      if (measuredStoryId !== undefined && measuredStoryId !== story.id) {
+        addIssue(state.ctx, ['stories', index, 'frameIds'], 'Measured story/frame references must agree.');
+      }
     }
-    for (const id of path) threadState.set(id, 2);
+  }
+  const storyStyles = measuredStrings(story.styleIds);
+  if (storyStyles) {
+    checkLinkList(state, {
+      sourceCollection: 'stories',
+      sourceId: story.id,
+      field: 'styleIds',
+      path: ['stories', index, 'styleIds'],
+      values: storyStyles,
+      targetCollection: 'styles',
+      target: state.indexes.styles,
+    });
+  }
+  if (story.context === 'document-active') {
+    const hasActiveFrame = storyFrames?.some((frameId) => isObservedActiveTextFrame(state, story.id, frameId, frameStory)) ?? false;
+    if (!hasActiveFrame) {
+      addIssue(
+        state.ctx,
+        ['stories', index, 'context'],
+        'A document-active Story requires an observed, bidirectional visible text frame on a document spread.',
+      );
+    }
+  }
+}
+
+function validateStylesAndUnresolvedRefs(state: ValidationState): void {
+  state.envelope.styles.forEach((style, index) => {
+    const basedOn = measuredString(style.basedOn);
+    if (basedOn && !state.indexes.styles.has(basedOn)) {
+      recordMissingReference(state, {
+        sourceCollection: 'styles',
+        sourceId: style.id,
+        field: 'basedOn',
+        path: ['styles', index, 'basedOn'],
+        targetCollection: 'styles',
+        targetId: basedOn,
+        message: 'Measured based-on style reference must resolve.',
+      });
+    }
+  });
+  const canonicalReferences = (refs: ReadonlyArray<UnresolvedReference>) => refs.map((ref) => JSON.stringify(ref)).sort();
+  if (canonicalReferences(state.envelope.unresolvedReferences).join('\n') !== canonicalReferences(state.unresolvedReferences).join('\n')) {
+    addIssue(
+      state.ctx,
+      ['unresolvedReferences'],
+      'Unresolved references must exactly enumerate links omitted by partial target collections.',
+    );
   }
 }
 
 function validateStoriesStylesAndThreadCycles(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
+  state: ValidationState,
   frameStory: ReadonlyMap<string, string>,
-  unresolvedReferences: UnresolvedReference[],
-  ctx: z.RefinementCtx,
 ): void {
-  envelope.stories.forEach((story, i) => {
-    const storyFrames = measuredStrings(story.frameIds);
-    if (storyFrames) checkLinkList(envelope, unresolvedReferences, ctx, 'stories', story.id, 'frameIds', ['stories', i, 'frameIds'], storyFrames, 'frames', indexes.frames);
-    const storyStyles = measuredStrings(story.styleIds);
-    if (storyStyles) checkLinkList(envelope, unresolvedReferences, ctx, 'stories', story.id, 'styleIds', ['stories', i, 'styleIds'], storyStyles, 'styles', indexes.styles);
-    if (storyFrames) {
-      for (const frameId of storyFrames) {
-        const measuredStoryId = frameStory.get(frameId);
-        if (measuredStoryId !== undefined && measuredStoryId !== story.id) {
-          ctx.addIssue({ code: 'custom', path: ['stories', i, 'frameIds'], message: 'Measured story/frame references must agree.' });
-        }
-      }
-    }
-    if (story.context === 'document-active') {
-      const hasObservedActiveTextFrame = storyFrames?.some((frameId) => {
-        const frame = indexes.frames.get(frameId);
-        const object = frame ? indexes.objects.get(frame.objectId) : undefined;
-        const spread = frame ? indexes.spreads.get(frame.spreadId) : undefined;
-        return frame !== undefined && frameStory.get(frame.id) === story.id &&
-          object?.kind === 'text-frame' && object.visible.status === 'measured' && object.visible.value === true &&
-          object.hidden.status === 'measured' && object.hidden.value === false &&
-          spread?.type === 'document-spread';
-      }) ?? false;
-      if (!hasObservedActiveTextFrame) {
-        ctx.addIssue({ code: 'custom', path: ['stories', i, 'context'], message: 'A document-active Story requires an observed, bidirectional visible text frame on a document spread.' });
-      }
-    }
-  });
-  envelope.styles.forEach((style, i) => {
-    const basedOn = measuredString(style.basedOn);
-    if (basedOn && !indexes.styles.has(basedOn)) {
-      if (envelope.collections.styles.completeness === 'complete') ctx.addIssue({ code: 'custom', path: ['styles', i, 'basedOn'], message: 'Measured based-on style reference must resolve.' });
-      else unresolvedReferences.push({ sourceCollection: 'styles', sourceId: style.id, field: 'basedOn', targetCollection: 'styles', targetId: basedOn });
-    }
-  });
-  const canonicalReferences = (refs: typeof unresolvedReferences) => refs.map((ref) => JSON.stringify(ref)).sort();
-  if (canonicalReferences(envelope.unresolvedReferences).join('\n') !== canonicalReferences(unresolvedReferences).join('\n')) {
-    ctx.addIssue({ code: 'custom', path: ['unresolvedReferences'], message: 'Unresolved references must exactly enumerate links omitted by partial target collections.' });
-  }
-  validateThreadCycles(envelope.frames, indexes.frames, ctx);
-}
-
-function collectExpectedFieldCoverage(envelope: EnvelopeBase): Map<string, NativeFieldValue['status']> {
-  const coverageStatuses = new Map<string, NativeFieldValue['status']>();
-  const addCoverage = (fieldId: string, recordId: string | undefined, status: NativeFieldValue['status']) =>
-    coverageStatuses.set(`${fieldId}:${recordId ?? ''}`, status);
-
-  for (const fieldId of ['units', 'origin', 'referenceFrame', 'xAxisDirection', 'yAxisDirection', 'transform'] as const) {
-    addCoverage(`coordinates.${fieldId}`, undefined, envelope.coordinates[fieldId].status);
-  }
-  for (const row of envelope.spreads) addCoverage('spread.bounds', row.id, row.bounds.status);
-  for (const row of envelope.pages) {
-    addCoverage('page.bounds', row.id, row.bounds.status);
-    if (row.name !== undefined) addCoverage('page.name', row.id, row.name.status);
-    if (row.appliedMasterId !== undefined) addCoverage('page.appliedMasterId', row.id, row.appliedMasterId.status);
-    if (row.appliedMasterName !== undefined) addCoverage('page.appliedMasterName', row.id, row.appliedMasterName.status);
-  }
-  for (const row of envelope.objects) {
-    for (const fieldId of ['pageIds', 'rawBounds', 'transform', 'visible', 'hidden', 'masterContext', 'groupIds'] as const) {
-      addCoverage(`object.${fieldId}`, row.id, row[fieldId].status);
-    }
-  }
-  for (const row of envelope.frames) {
-    for (const fieldId of ['pageIds', 'storyId', 'styleIds', 'previousFrameId', 'nextFrameId'] as const) {
-      addCoverage(`frame.${fieldId}`, row.id, row[fieldId].status);
-    }
-  }
-  for (const row of envelope.stories) {
-    for (const fieldId of ['name', 'overset', 'frameIds', 'styleIds'] as const) {
-      addCoverage(`story.${fieldId}`, row.id, row[fieldId].status);
-    }
-    addCoverage('story.context', row.id, row.context === 'unknown' ? 'unknown' : 'measured');
-  }
-  for (const row of envelope.styles) {
-    for (const fieldId of ['name', 'basedOn'] as const) {
-      addCoverage(`style.${fieldId}`, row.id, row[fieldId].status);
-    }
-  }
-  return coverageStatuses;
-}
-
-function validateFieldAvailabilityCoverage(
-  envelope: EnvelopeBase,
-  indexes: EnvelopeIndexes,
-  ctx: z.RefinementCtx,
-): void {
-  const coverageKeys = new Set<string>();
-  const coverageStatuses = collectExpectedFieldCoverage(envelope);
-  const mapsByPrefix: Record<string, Map<string, unknown>> = {
-    spread: indexes.spreads,
-    page: indexes.pages,
-    object: indexes.objects,
-    frame: indexes.frames,
-    story: indexes.stories,
-    style: indexes.styles,
-  };
-  envelope.fieldAvailability.forEach((field, i) => {
-    const key = `${field.fieldId}:${field.recordId ?? ''}`;
-    if (coverageKeys.has(key)) ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i], message: 'Duplicate field availability entry.' });
-    coverageKeys.add(key);
-    const prefix = field.fieldId.split('.')[0]!;
-    const expectedMap = mapsByPrefix[prefix];
-    if (expectedMap && (!field.recordId || !expectedMap.has(field.recordId))) {
-      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i, 'recordId'], message: 'Missing or mismatched record ID for field availability.' });
-    }
-    if (!expectedMap && field.recordId) {
-      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i, 'recordId'], message: 'Global coordinate coverage cannot name a record ID.' });
-    }
-    if (coverageStatuses.get(key) !== field.status) {
-      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i, 'status'], message: 'Field availability status disagrees with the field record.' });
-    }
-    if (field.status !== 'measured' && !field.reason) {
-      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i, 'reason'], message: 'Unknown, unsupported, and not-measured coverage requires a reason.' });
-    }
-    if (field.status === 'measured' && field.reason) {
-      ctx.addIssue({ code: 'custom', path: ['fieldAvailability', i, 'reason'], message: 'Measured coverage cannot carry an uncertainty reason.' });
-    }
-  });
-  for (const key of coverageStatuses.keys()) {
-    if (!coverageKeys.has(key)) ctx.addIssue({ code: 'custom', path: ['fieldAvailability'], message: `Missing field availability coverage: ${key}` });
-  }
+  state.envelope.stories.forEach((story, index) => validateSingleStory(state, story, index, frameStory));
+  validateStylesAndUnresolvedRefs(state);
+  validateThreadCycles(state.envelope.frames, state.indexes.frames, state.ctx);
 }
 
 function validateNativeInspectionEnvelope(envelope: EnvelopeBase, ctx: z.RefinementCtx): void {
-  const unresolvedReferences: UnresolvedReference[] = [];
   validateIdentityAndCollectionSummary(envelope, ctx);
 
   const indexes: EnvelopeIndexes = {
@@ -460,11 +487,12 @@ function validateNativeInspectionEnvelope(envelope: EnvelopeBase, ctx: z.Refinem
     styles: indexById('styles', envelope.styles, ctx),
   };
 
-  validateSpreadsAndPages(envelope, indexes, unresolvedReferences, ctx);
-  validateObjectsAndGroupGraph(envelope, indexes, unresolvedReferences, ctx);
-  const frameStory = validateFramesAndResolveStoryMap(envelope, indexes, unresolvedReferences, ctx);
-  validateStoriesStylesAndThreadCycles(envelope, indexes, frameStory, unresolvedReferences, ctx);
-  validateFieldAvailabilityCoverage(envelope, indexes, ctx);
+  const state: ValidationState = { envelope, indexes, unresolvedReferences: [], ctx };
+  validateSpreadsAndPages(state);
+  validateObjectsAndGroupGraph(state);
+  const frameStory = validateFramesAndResolveStoryMap(state);
+  validateStoriesStylesAndThreadCycles(state, frameStory);
+  validateFieldAvailabilityCoverage(state);
 }
 
 export const NativeInspectionEnvelopeSchema = NativeInspectionEnvelopeBaseSchema.superRefine(validateNativeInspectionEnvelope);
