@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
   SCHEMA_VERSION,
@@ -30,6 +31,11 @@ import type { ExhaustivePlacementGuardFields } from './placement-guard-builder.t
 import { DocxPlacementError } from './story-placement-service.ts';
 
 export interface ComposedIdmlPreDispatchResult {
+  readonly issueStories?: ReadonlyArray<{
+    position: number; storyId: string; frameIds: readonly string[];
+    blocks: ReadonlyArray<{ text: string; styleName: string | null }>;
+    sourceSha256: string;
+  }>;
   readonly composedReport: IdmlInspectionReport;
   readonly expectedOrderedFrameIds: readonly string[];
   readonly expectedBlocks: ReadonlyArray<{ readonly text: string; readonly styleName: string | null }>;
@@ -407,10 +413,29 @@ export async function runComposedIdmlPreDispatchGate(input: {
     styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
   }));
 
+  const checks = request.issueTextChecks ?? [];
+  if (checks.length && (!checks.some(c => c.storyId === request.targetStoryId && c.sourceSha256 === docxStat.sha256) ||
+      new Set(checks.map(c => c.storyId)).size !== checks.length ||
+      new Set(checks.map(c => c.position)).size !== checks.length)) throw new Error('NATIVE_ISSUE_SCOPE_INVALID');
+  const issueStories = [...checks].sort((a, b) => a.position - b.position).map(check => {
+    const stories = composedReport.stories.filter(s => s.storyId === check.storyId);
+    const flow = storyFlows.find(f => f.storyId === check.storyId);
+    if (stories.length !== 1 || !stories[0].isActive || stories[0].storyContext !== 'document-active' ||
+        stories[0].editSafety !== 'safe-editable' || !flow || flow.status !== 'verified-structural-chain' ||
+        !flow.orderedFrameIds.length) throw new Error('NATIVE_ISSUE_STORY_UNAVAILABLE');
+    const entry = entries.get(stories[0].filePath);
+    if (!entry) throw new Error('NATIVE_ISSUE_STORY_MISSING');
+    const blocks = extractStoryParagraphsFromXml(entry.buffer.toString('utf8')).map(p =>
+      ({ text: p.text, styleName: p.paragraphStyleId || null }));
+    if (!blocks.length || createHash('sha256').update(JSON.stringify(blocks.map(b => b.text))).digest('hex') !==
+        check.paragraphsSha256) throw new Error('NATIVE_ISSUE_SOURCE_TEXT_MISMATCH');
+    return { position: check.position, storyId: check.storyId, frameIds: flow.orderedFrameIds, blocks,
+      sourceSha256: check.sourceSha256 };
+  });
   const effectiveExpectedStyleMetrics = resolveAndValidateExpectedStyleMetrics({
     composedReport,
     requestedMetrics: request.expectedStyleMetrics,
-    expectedBlocks,
+    expectedBlocks: issueStories.length ? issueStories.flatMap(item => item.blocks) : expectedBlocks,
     targetStoryId: request.targetStoryId,
   });
 
@@ -420,6 +445,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
 
   return {
     composedReport,
+    issueStories,
     expectedOrderedFrameIds: targetFlow.orderedFrameIds,
     expectedBlocks,
     effectiveExpectedStyleMetrics,
