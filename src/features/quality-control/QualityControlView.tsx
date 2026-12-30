@@ -1,206 +1,33 @@
 import React from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Info,
-} from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import type {
   IdmlInspectionReport,
   StructuredArticle,
   VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
 import type { DesignerWorkspaceSelection } from '../../components/DesignerContextSummary.tsx';
+import {
+  isNonNegativeInt,
+  resolveFindingWorkspaceSelection,
+  summarizeDocxAccountability,
+} from '../workbench-shell/qualityIndicators.ts';
 
-export function resolveFindingWorkspaceSelection(
-  report: IdmlInspectionReport,
-  targetId?: string
-): DesignerWorkspaceSelection | null {
-  if (!targetId) return null;
-  const frame =
-    report.textFrames.find((candidate) => candidate.frameId === targetId) ??
-    report.imageFrames.find((candidate) => candidate.frameId === targetId);
-  if (frame) {
-    if (!report.spreads.some((candidate) => candidate.spreadId === frame.spreadId)) return null;
-    const story = report.stories.find(
-      (candidate) => candidate.storyId === ('parentStoryId' in frame ? frame.parentStoryId : undefined)
-    );
-    return {
-      fileId: report.fileId,
-      spreadId: frame.spreadId,
-      frameId: frame.frameId,
-      ...(story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable'
-        ? { storyId: story.storyId }
-        : {}),
-    };
-  }
-  const story = report.stories.find((candidate) => candidate.storyId === targetId);
-  if (story) {
-    const storyFrame = story.referencedByFrameIds
-      .map((frameId) => report.textFrames.find((candidate) => candidate.frameId === frameId))
-      .find(Boolean);
-    if (storyFrame && report.spreads.some((candidate) => candidate.spreadId === storyFrame.spreadId)) {
-      return {
-        fileId: report.fileId,
-        spreadId: storyFrame.spreadId,
-        frameId: storyFrame.frameId,
-        ...(story.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable'
-          ? { storyId: story.storyId }
-          : {}),
-      };
-    }
-    const storySpreadId = [...story.referencedOnSpreadIds, ...story.referencedOnMasterSpreadIds].find((spreadId) =>
-      report.spreads.some((candidate) => candidate.spreadId === spreadId)
-    );
-    if (!storySpreadId) return null;
-    return {
-      fileId: report.fileId,
-      spreadId: storySpreadId,
-      ...(story.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable'
-        ? { storyId: story.storyId }
-        : {}),
-    };
-  }
-  const spread = report.spreads.find(
-    (candidate) => candidate.spreadId === targetId || candidate.pages.some((page) => page.pageId === targetId)
-  );
-  return spread ? { fileId: report.fileId, spreadId: spread.spreadId } : null;
-}
-
-export interface DocxAccountabilitySummary {
-  articleCount: number;
-  totalSourceBlocks: number;
-  preservedBlocks: number;
-  reviewRequiredBlocks: number;
-  unsupportedBlocks: number;
-  unlinkedFootnotesCount: number;
-  warningsCount: number;
-  inconsistentArticlesCount: number;
-  hasIssues: boolean;
-  status: 'empty' | 'complete' | 'review-required';
-  label: string;
-  detail: string;
-  toneClass: string;
-}
-
-const isNonNegativeInt = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isInteger(value) && value >= 0;
-
-export function summarizeDocxAccountability(
-  articles: readonly StructuredArticle[],
-): DocxAccountabilitySummary {
-  if (articles.length === 0) {
-    return {
-      articleCount: 0,
-      totalSourceBlocks: 0,
-      preservedBlocks: 0,
-      reviewRequiredBlocks: 0,
-      unsupportedBlocks: 0,
-      unlinkedFootnotesCount: 0,
-      warningsCount: 0,
-      inconsistentArticlesCount: 0,
-      hasIssues: false,
-      status: 'empty',
-      label: 'Henüz DOCX yazması yok',
-      detail: '',
-      toneClass: 'text-[#625C56]',
-    };
-  }
-
-  let totalSourceBlocks = 0;
-  let preservedBlocks = 0;
-  let reviewRequiredBlocks = 0;
-  let unsupportedBlocks = 0;
-  let unlinkedFootnotesCount = 0;
-  let unlinkedEndnotesCount = 0;
-  let warningsCount = 0;
-  let inconsistentArticlesCount = 0;
-
-  for (const article of articles) {
-    const la = article?.lossAccounting as Partial<StructuredArticle['lossAccounting']> | undefined;
-    const hasValidTotals =
-      Boolean(la) &&
-      isNonNegativeInt(la?.totalSourceBlocks) &&
-      isNonNegativeInt(la?.preservedBlocks) &&
-      isNonNegativeInt(la?.reviewRequiredBlocks) &&
-      isNonNegativeInt(la?.unsupportedBlocks) &&
-      (la?.unlinkedFootnotesCount === undefined || isNonNegativeInt(la.unlinkedFootnotesCount)) &&
-      (la?.unlinkedEndnotesCount === undefined || isNonNegativeInt(la.unlinkedEndnotesCount)) &&
-      Array.isArray(la?.warnings);
-
-    if (isNonNegativeInt(la?.totalSourceBlocks)) totalSourceBlocks += la.totalSourceBlocks;
-    if (isNonNegativeInt(la?.preservedBlocks)) preservedBlocks += la.preservedBlocks;
-    if (isNonNegativeInt(la?.reviewRequiredBlocks)) reviewRequiredBlocks += la.reviewRequiredBlocks;
-    if (isNonNegativeInt(la?.unsupportedBlocks)) unsupportedBlocks += la.unsupportedBlocks;
-    if (isNonNegativeInt(la?.unlinkedFootnotesCount)) unlinkedFootnotesCount += la.unlinkedFootnotesCount;
-    if (isNonNegativeInt(la?.unlinkedEndnotesCount)) unlinkedEndnotesCount += la.unlinkedEndnotesCount;
-    if (Array.isArray(la?.warnings)) warningsCount += la.warnings.length;
-
-    if (!hasValidTotals) {
-      inconsistentArticlesCount += 1;
-      continue;
-    }
-
-    const accountedBlocks =
-      la!.preservedBlocks! + la!.reviewRequiredBlocks! + la!.unsupportedBlocks!;
-    if (la!.totalSourceBlocks! === 0 || accountedBlocks !== la!.totalSourceBlocks!) {
-      inconsistentArticlesCount += 1;
-    }
-  }
-
-  const issueParts: string[] = [];
-  if (unsupportedBlocks > 0) issueParts.push(`${unsupportedBlocks} desteklenmeyen blok`);
-  if (reviewRequiredBlocks > 0) issueParts.push(`${reviewRequiredBlocks} inceleme gereken blok`);
-  if (unlinkedFootnotesCount > 0) issueParts.push(`${unlinkedFootnotesCount} eşleşmemiş dipnot`);
-  if (unlinkedEndnotesCount > 0) issueParts.push(`${unlinkedEndnotesCount} eşleşmemiş sonnot`);
-  if (warningsCount > 0) issueParts.push(`${warningsCount} uyarı`);
-  if (inconsistentArticlesCount > 0) {
-    issueParts.push(`${inconsistentArticlesCount} makalede tutarsız blok muhasebesi`);
-  }
-
-  if (issueParts.length > 0 || totalSourceBlocks === 0 || preservedBlocks !== totalSourceBlocks) {
-    return {
-      articleCount: articles.length,
-      totalSourceBlocks,
-      preservedBlocks,
-      reviewRequiredBlocks,
-      unsupportedBlocks,
-      unlinkedFootnotesCount,
-      warningsCount,
-      inconsistentArticlesCount,
-      hasIssues: true,
-      status: 'review-required',
-      label: 'İnceleme Gerekli',
-      detail: issueParts.length > 0 ? issueParts.join(' · ') : 'Blok muhasebesi doğrulanamadı',
-      toneClass: 'text-[#B45309]',
-    };
-  }
-
-  return {
-    articleCount: articles.length,
-    totalSourceBlocks,
-    preservedBlocks,
-    reviewRequiredBlocks: 0,
-    unsupportedBlocks: 0,
-    unlinkedFootnotesCount: 0,
-    warningsCount: 0,
-    inconsistentArticlesCount: 0,
-    hasIssues: false,
-    status: 'complete',
-    label: '%100 (Sessiz silme yok)',
-    detail: '',
-    toneClass: 'text-[#137A3B]',
-  };
-}
-
-export const QualityControlView: React.FC<{
+export interface QualityControlViewProps {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
   plan: VersionedIssuePlan | null;
   onOpenFinding?: (selection: DesignerWorkspaceSelection) => void;
-}> = ({ idmlReports, articles, onOpenFinding }) => {
+}
+
+export const QualityControlView: React.FC<QualityControlViewProps> = ({
+  idmlReports,
+  articles,
+  plan: _plan,
+  onOpenFinding,
+}) => {
   const reportList = Object.values(idmlReports);
   const allFindings = reportList.flatMap((r) =>
-    r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r }))
+    r.findings.map((f) => ({ ...f, fileName: r.fileName, report: r })),
   );
   const totalOrphanStories = reportList.reduce((s, r) => s + r.counts.storiesOrphan, 0);
   const docxAccountability = summarizeDocxAccountability(articles);
@@ -267,33 +94,38 @@ export const QualityControlView: React.FC<{
           </p>
         ) : (
           <div className="space-y-2">
-            {allFindings.map((f, idx) => (
-              <div
-                key={`${f.fileName}-${f.findingId}-${idx}`}
-                className="p-3 bg-white border border-[#E7E2D8] rounded text-xs flex items-start gap-2.5"
-              >
-                <AlertTriangle
-                  className={`w-4 h-4 shrink-0 mt-0.5 ${
-                    f.severity === 'error' ? 'text-[#DC2626]' : 'text-[#D97706]'
-                  }`}
-                />
-                <div className="min-w-0">
-                  <div className="font-mono font-semibold text-[#1C1917]">
-                    {f.fileName} · [{f.severity.toUpperCase()}] {f.code}
+            {allFindings.map((f, idx) => {
+              const selection = onOpenFinding
+                ? resolveFindingWorkspaceSelection(f.report, f.targetId)
+                : null;
+              return (
+                <div
+                  key={`${f.fileName}-${f.findingId}-${idx}`}
+                  className="p-3 bg-white border border-[#E7E2D8] rounded text-xs flex items-start gap-2.5"
+                >
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      f.severity === 'error' ? 'text-[#DC2626]' : 'text-[#D97706]'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="font-mono font-semibold text-[#1C1917]">
+                      {f.fileName} · [{f.severity.toUpperCase()}] {f.code}
+                    </div>
+                    <p className="text-[#44403C] mt-0.5">{f.message}</p>
+                    {onOpenFinding && selection && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFinding(selection)}
+                        className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
+                      >
+                        Bulgunun nesnesini mizanpaj alanında aç
+                      </button>
+                    )}
                   </div>
-                  <p className="text-[#44403C] mt-0.5">{f.message}</p>
-                  {onOpenFinding && resolveFindingWorkspaceSelection(f.report, f.targetId) && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenFinding(resolveFindingWorkspaceSelection(f.report, f.targetId)!)}
-                      className="mt-2 rounded border border-[#D6CEBE] px-2 py-1 text-[#9A3412] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9A3412]"
-                    >
-                      Bulgunun nesnesini mizanpaj alanında aç
-                    </button>
-                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

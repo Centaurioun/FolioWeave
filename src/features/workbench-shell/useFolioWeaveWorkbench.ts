@@ -1,105 +1,345 @@
-import { useRef } from 'react';
-import { api } from '../../lib/api.ts';
-import { useDesignDnaState } from './useDesignDnaState.ts';
-import { useIssuePlanActions } from './useIssuePlanActions.ts';
-import { useRenderExportActions } from './useRenderExportActions.ts';
+import { useCallback, useRef, useState } from 'react';
+import type { AIArticleProposal } from '../../../packages/contracts/src/index.ts';
+import type { DesignerWorkspaceSelection } from '../../components/DesignerContextSummary.tsx';
+import { api, type WorkspaceSnapshot } from '../../lib/api.ts';
 import {
-  useWorkbenchSession,
-  type WorkbenchSessionResetHooks,
-} from './useWorkbenchSession.ts';
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  type NavSectionId,
+  type StatusBannerState,
+} from './workbenchMetadata.ts';
+import {
+  createEmptyWorkspaceFileSelection,
+  reconcileWorkspaceFileSelection,
+  resolveSafeDesignerSelection,
+} from './workspaceSelection.ts';
+import { useProjectLoader } from './useProjectLoader.ts';
+import { useDesignDnaLifecycle } from './useDesignDnaLifecycle.ts';
+import { useWorkbenchOperations } from './useWorkbenchOperations.ts';
 
-export * from './workbench-helpers.ts';
+export {
+  ACTIVE_PROJECT_STORAGE_KEY,
+  buildProductionSteps,
+  DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+  DIRTY_PLAN_NAV_BLOCKED_MESSAGE,
+  DIRTY_PLAN_PROJECT_SWITCH_BLOCKED_MESSAGE,
+  evaluateNavigationRequest,
+  evaluateProjectSwitch,
+  NAV_SECTIONS,
+  SYNTHETIC_FIXTURES,
+  TOP_NAV_LINKS,
+  type NavigationTransitionResult,
+  type NavSectionId,
+  type NavSectionMeta,
+  type ProductionStepItem,
+  type ProjectSwitchResult,
+  type StatusBannerState,
+  type SyntheticFixtureMeta,
+  type TopNavLinkMeta,
+} from './workbenchMetadata.ts';
+
+export {
+  createEmptyWorkspaceFileSelection,
+  reconcileWorkspaceFileSelection,
+  resolveArchiveFileSelection,
+  resolvePreferredProjectId,
+  resolveSafeDesignerSelection,
+  workspaceSnapshotForProject,
+  type WorkspaceFileSelection,
+} from './workspaceSelection.ts';
+
+export {
+  createWorkspaceSessionController,
+  type WorkspaceOperationHandle,
+  type WorkspaceRefreshHandle,
+  type WorkspaceSessionController,
+  type WorkspaceSessionToken,
+} from './workspaceSessionController.ts';
+
+export {
+  resolveViewedDesignDna,
+  validateNewDesignEraInput,
+  type ViewedDesignDnaState,
+} from './useDesignDnaLifecycle.ts';
 
 export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
-  const resetHooksRef = useRef<WorkbenchSessionResetHooks>({});
-  const session = useWorkbenchSession(apiClient, resetHooksRef);
-  const activeIssuePlan = session.activeSnapshot?.issuePlans[0] ?? null;
+  const [activeNav, setActiveNav] = useState<NavSectionId>('kontrol-merkezi');
+  const [hasUnsavedIssuePlanChanges, setHasUnsavedIssuePlanChanges] = useState(false);
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [selectedIdmlFileId, setSelectedIdmlFileId] = useState<string>('');
+  const [selectedPdfFileId, setSelectedPdfFileId] = useState<string>('');
+  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [designerSelection, setDesignerSelection] = useState<DesignerWorkspaceSelection | null>(null);
+  const [aiProposals, setAiProposals] = useState<Record<string, AIArticleProposal>>({});
+  const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
 
-  const designDna = useDesignDnaState({
+  // New project form state
+  const [showNewProjectForm, setShowNewProjectForm] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [newPubTitle, setNewPubTitle] = useState('');
+  const [newIssn, setNewIssn] = useState('');
+
+  const resetDesignDnaRef = useRef<() => void>(() => {});
+
+  const resetProjectSelectionState = useCallback(() => {
+    const empty = createEmptyWorkspaceFileSelection();
+    setSelectedFileId(empty.selectedFileId);
+    setSelectedIdmlFileId(empty.selectedIdmlFileId);
+    setSelectedPdfFileId(empty.selectedPdfFileId);
+    setSelectedArticleId(null);
+    setDesignerSelection(null);
+    resetDesignDnaRef.current();
+  }, []);
+
+  const handleResetProjectState = useCallback(() => {
+    setAiProposals({});
+    resetProjectSelectionState();
+  }, [resetProjectSelectionState]);
+
+  const handleSnapshotLoaded = useCallback((snap: WorkspaceSnapshot) => {
+    setSelectedFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: current,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: '',
+      }).selectedFileId
+    );
+    setSelectedIdmlFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: null,
+        selectedIdmlFileId: current,
+        selectedPdfFileId: '',
+      }).selectedIdmlFileId
+    );
+    setSelectedPdfFileId((current) =>
+      reconcileWorkspaceFileSelection(snap.files, {
+        selectedFileId: null,
+        selectedIdmlFileId: '',
+        selectedPdfFileId: current,
+      }).selectedPdfFileId
+    );
+    setSelectedArticleId((current) =>
+      current && snap.articles.some((article) => article.articleId === current)
+        ? current
+        : (snap.articles[0]?.articleId ?? null)
+    );
+    setDesignerSelection((current) =>
+      current ? resolveSafeDesignerSelection(snap, current) : null
+    );
+  }, []);
+
+  const {
+    health,
+    projects,
+    selectedProjectId,
+    activeSnapshot,
+    isBusy,
+    sessionController,
+    activateProjectSession,
+    refreshWorkspace,
+  } = useProjectLoader({
     apiClient,
-    selectedProjectId: session.selectedProjectId,
-    activeSnapshot: session.activeSnapshot,
-    sessionController: session.sessionController,
-    refreshWorkspace: session.refreshWorkspace,
-    setStatusBanner: session.setStatusBanner,
+    setStatusBanner,
+    onResetProjectState: handleResetProjectState,
+    onResetSelectionOnly: resetProjectSelectionState,
+    onSnapshotLoaded: handleSnapshotLoaded,
   });
 
-  const renderExport = useRenderExportActions({
+  const designDna = useDesignDnaLifecycle({
     apiClient,
-    health: session.health,
-    selectedProjectId: session.selectedProjectId,
-    activeIssuePlan,
-    sessionController: session.sessionController,
-    setStatusBanner: session.setStatusBanner,
+    sessionController,
+    selectedProjectId,
+    activeSnapshot,
+    refreshWorkspace,
+    setStatusBanner,
+  });
+  resetDesignDnaRef.current = designDna.resetDesignDnaState;
+
+  const operations = useWorkbenchOperations({
+    apiClient,
+    sessionController,
+    selectedProjectId,
+    activeSnapshot,
+    health,
+    isBusy,
+    hasUnsavedIssuePlanChanges,
+    refreshWorkspace,
+    resetProjectSelectionState,
+    activateProjectSession,
+    setStatusBanner,
+    setSelectedFileId,
+    setSelectedIdmlFileId,
+    setSelectedPdfFileId,
+    setSelectedArticleId,
+    setDesignerSelection,
+    setAiProposals,
+    newProjName,
+    newPubTitle,
+    newIssn,
+    setNewProjName,
+    setNewPubTitle,
+    setNewIssn,
+    setShowNewProjectForm,
   });
 
-  resetHooksRef.current.resetDesignDnaState = designDna.resetDesignDnaState;
-  resetHooksRef.current.clearAiProposals = renderExport.clearAiProposals;
+  const requestNavigation = useCallback(
+    (destination: NavSectionId): boolean => {
+      const outcome = evaluateNavigationRequest({
+        activeNav,
+        destination,
+        hasUnsavedIssuePlanChanges,
+      });
+      if (!outcome.allowed) {
+        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+        return false;
+      }
+      setStatusBanner(null);
+      setActiveNav(outcome.nextNav);
+      return true;
+    },
+    [activeNav, hasUnsavedIssuePlanChanges]
+  );
 
-  const issuePlanActions = useIssuePlanActions({
-    apiClient,
-    activeNav: session.activeNav,
-    hasUnsavedIssuePlanChanges: session.hasUnsavedIssuePlanChanges,
-    selectedProjectId: session.selectedProjectId,
-    activeSnapshot: session.activeSnapshot,
-    activeIssuePlan,
-    sessionController: session.sessionController,
-    refreshWorkspace: session.refreshWorkspace,
-    setStatusBanner: session.setStatusBanner,
-    setDesignerSelection: session.setDesignerSelection,
-    setSelectedArticleId: session.setSelectedArticleId,
-    setSelectedFileId: session.setSelectedFileId,
-    setSelectedIdmlFileId: session.setSelectedIdmlFileId,
-    requestNavigation: session.requestNavigation,
-  });
+  const selectArchiveFile = useCallback(
+    (fileId: string) => {
+      const files = activeSnapshot?.files ?? [];
+      const target = files.find((file) => file.fileId === fileId);
+      setSelectedFileId(fileId);
+      if (target?.kind === 'idml') {
+        setSelectedIdmlFileId(target.fileId);
+      } else if (target?.kind === 'pdf') {
+        setSelectedPdfFileId(target.fileId);
+      }
+    },
+    [activeSnapshot]
+  );
+
+  const selectIdmlFile = useCallback((fileId: string) => {
+    setSelectedIdmlFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
+    }
+  }, []);
+
+  const selectPdfFile = useCallback((fileId: string) => {
+    setSelectedPdfFileId(fileId);
+    if (fileId) {
+      setSelectedFileId(fileId);
+    }
+  }, []);
+
+  const selectProject = useCallback(
+    (nextProjectId: string): boolean => {
+      const outcome = evaluateProjectSwitch({
+        activeNav,
+        nextProjectId,
+        hasUnsavedIssuePlanChanges,
+      });
+      if (!outcome.allowed) {
+        setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+        return false;
+      }
+      if (outcome.nextProjectId !== selectedProjectId) {
+        resetProjectSelectionState();
+        setStatusBanner(null);
+        activateProjectSession(outcome.nextProjectId);
+      }
+      return true;
+    },
+    [
+      activateProjectSession,
+      activeNav,
+      hasUnsavedIssuePlanChanges,
+      resetProjectSelectionState,
+      selectedProjectId,
+    ]
+  );
+
+  const openNewProjectPanel = useCallback(
+    (mode: 'toggle' | 'open') => {
+      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+        requestNavigation('kontrol-merkezi');
+        return;
+      }
+      requestNavigation('kontrol-merkezi');
+      if (mode === 'toggle') {
+        setShowNewProjectForm((v) => !v);
+      } else {
+        setShowNewProjectForm(true);
+      }
+    },
+    [activeNav, hasUnsavedIssuePlanChanges, requestNavigation]
+  );
+
+  const openDesignerSelection = (target: DesignerWorkspaceSelection) => {
+    if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+      setStatusBanner({
+        type: 'info',
+        text: DIRTY_PLAN_DESIGNER_BLOCKED_MESSAGE,
+      });
+      return;
+    }
+    const resolved = resolveSafeDesignerSelection(activeSnapshot, target);
+    if (!resolved) return;
+
+    setDesignerSelection(resolved);
+    if (resolved.articleId) setSelectedArticleId(resolved.articleId);
+    setSelectedFileId(resolved.fileId);
+    setSelectedIdmlFileId(resolved.fileId);
+    requestNavigation('mizanpaj-calisma-alani');
+  };
 
   return {
-    activeNav: session.activeNav,
-    hasUnsavedIssuePlanChanges: session.hasUnsavedIssuePlanChanges,
-    setHasUnsavedIssuePlanChanges: session.setHasUnsavedIssuePlanChanges,
-    health: session.health,
-    projects: session.projects,
-    selectedProjectId: session.selectedProjectId,
-    snapshot: session.activeSnapshot,
-    selectedFileId: session.selectedFileId,
-    setSelectedFileId: session.setSelectedFileId,
-    selectArchiveFile: session.selectArchiveFile,
-    selectedIdmlFileId: session.selectedIdmlFileId,
-    setSelectedIdmlFileId: session.selectIdmlFile,
-    selectedPdfFileId: session.selectedPdfFileId,
-    setSelectedPdfFileId: session.selectPdfFile,
-    selectedArticleId: session.selectedArticleId,
-    setSelectedArticleId: session.setSelectedArticleId,
-    designerSelection: session.designerSelection,
-    setDesignerSelection: session.setDesignerSelection,
-    aiProposals: renderExport.aiProposals,
-    isBusy: session.isBusy,
-    statusBanner: session.statusBanner,
-    clearStatusBanner: () => session.setStatusBanner(null),
-    showNewProjectForm: session.showNewProjectForm,
-    setShowNewProjectForm: session.setShowNewProjectForm,
-    newProjName: session.newProjName,
-    setNewProjName: session.setNewProjName,
-    newPubTitle: session.newPubTitle,
-    setNewPubTitle: session.setNewPubTitle,
-    newIssn: session.newIssn,
-    setNewIssn: session.setNewIssn,
-    activeIssuePlan,
-    requestNavigation: session.requestNavigation,
-    selectProject: session.selectProject,
-    openNewProjectPanel: session.openNewProjectPanel,
-    handleUploadFile: session.handleUploadFile,
-    handleLoadFixture: session.handleLoadFixture,
-    handleCreateProject: session.handleCreateProject,
-    handleSaveIssuePlan: issuePlanActions.handleSaveIssuePlan,
-    handlePreviewIssuePlanOptimization: issuePlanActions.handlePreviewIssuePlanOptimization,
-    handleComposeIssue: issuePlanActions.handleComposeIssue,
-    handleValidateOperation: issuePlanActions.handleValidateOperation,
-    openDesignerSelection: issuePlanActions.openDesignerSelection,
-    handleRequestAISuggestion: renderExport.handleRequestAISuggestion,
-    runRenderJob: renderExport.runRenderJob,
-    generateProductionOutput: renderExport.generateProductionOutput,
-    loadJobHistory: renderExport.loadJobHistory,
+    activeNav,
+    hasUnsavedIssuePlanChanges,
+    setHasUnsavedIssuePlanChanges,
+    health,
+    projects,
+    selectedProjectId,
+    snapshot: activeSnapshot,
+    refreshAfterProposal: () => refreshWorkspace(selectedProjectId),
+    selectedFileId,
+    setSelectedFileId,
+    selectArchiveFile,
+    selectedIdmlFileId,
+    setSelectedIdmlFileId: selectIdmlFile,
+    selectedPdfFileId,
+    setSelectedPdfFileId: selectPdfFile,
+    selectedArticleId,
+    setSelectedArticleId,
+    designerSelection,
+    setDesignerSelection,
+    aiProposals,
+    isBusy,
+    statusBanner,
+    clearStatusBanner: () => setStatusBanner(null),
+    showNewProjectForm,
+    setShowNewProjectForm,
+    newProjName,
+    setNewProjName,
+    newPubTitle,
+    setNewPubTitle,
+    newIssn,
+    setNewIssn,
+    activeIssuePlan: operations.activeIssuePlan,
+    selectIssuePlan: operations.selectIssuePlan,
+    requestNavigation,
+    selectProject,
+    openNewProjectPanel,
+    handleUploadFile: operations.handleUploadFile,
+    handleImportFolder: operations.handleImportFolder,
+    handleLoadFixture: operations.handleLoadFixture,
+    handleCreateProject: operations.handleCreateProject,
+    handleSaveIssuePlan: operations.handleSaveIssuePlan,
+    handlePreviewIssuePlanOptimization: operations.handlePreviewIssuePlanOptimization,
+    handleComposeIssue: operations.handleComposeIssue,
+    handleValidateOperation: operations.handleValidateOperation,
+    openDesignerSelection,
+    handleRequestAISuggestion: operations.handleRequestAISuggestion,
+    runRenderJob: operations.runRenderJob,
+    generateProductionOutput: operations.generateProductionOutput,
+    loadJobHistory: operations.loadJobHistory,
     selectedDesignEraId: designDna.selectedDesignEraId,
     viewedDesignProfile: designDna.viewedDesignProfile,
     viewedDesignDna: designDna.viewedDesignDna,

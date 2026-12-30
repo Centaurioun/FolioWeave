@@ -4,9 +4,11 @@ import type { HealthResponse } from '../../lib/api.ts';
 import { normalizeHealthDiagnostics } from '../../lib/health-diagnostics.ts';
 import { OperatorStatusAndDiagnosticsPanel } from '../../components/OperatorStatusAndDiagnosticsPanel.tsx';
 
-export const SettingsView: React.FC<{
+export interface SettingsViewProps {
   health: HealthResponse | null;
-}> = ({ health }) => {
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({ health }) => {
   const healthVm = normalizeHealthDiagnostics(health);
 
   return (

@@ -1,44 +1,39 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, type CompiledManuscriptResponse } from '../../lib/api.ts';
-import type {
-  CompiledManuscriptCompositionContract,
-  ContentSegment,
-  IssueCompositionRequest,
-  StructuredArticle,
+import React from 'react';
+import {
+  type IdmlStoryRecord,
+  type IdmlStyleRecord,
+  type IssueCompositionRequest,
+  type StructuredArticle,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
 import { buildComposerMappingContextKey } from '../../components/composerEmphasisPalette.ts';
-import {
-  type BlockDirectEmphasisKey,
-  buildProposalInputsKey,
-  clearArticleCharacterStyleOverride,
-  clearArticleDirectEmphasisOverride,
-  COMPOSER_BLOCKS_PER_PAGE,
-  type ComposerArticleMappings,
-  computeOtherArticleStoryIds,
-  createEmptyIssueEmphasisPalette,
-  createSignedIssueCompositionRequest,
-  evaluateArticleReadiness,
-  filterArticleBlocks,
-  getActiveEditableStories,
-  type IssueEmphasisPaletteState,
-  seedArticleMappings,
-  setArticleCharacterStyleOverride,
-  setArticleDirectEmphasisOverride,
-  summarizeArticleRoles,
-  summarizeArticleStyleGroups,
-  summarizeIssueEmphasisRequirements,
-} from '../../components/composerModel.ts';
-import {
-  type EditableIssueComposerPanelProps,
-  type EnrichedArticleReadiness,
-  getInitialSelectedArticleIds,
-  type InspectedSourceBlockState,
-} from './composer-types.ts';
-import { ComposerColumnOneSource } from './ComposerColumnOneSource.tsx';
-import { ComposerColumnTwoMapping } from './ComposerColumnTwoMapping.tsx';
-import { ComposerColumnThreeReview } from './ComposerColumnThreeReview.tsx';
+import { ComposerDeliverySection } from './ComposerDeliverySection.tsx';
+import { ComposerDraftMappingSection } from './ComposerDraftMappingSection.tsx';
+import { ComposerDraftSourceSection } from './ComposerDraftSourceSection.tsx';
+import { COMPOSER_PANEL_CLASS } from './composerTypes.ts';
+import { ComposerValidationSummarySection } from './ComposerValidationSummarySection.tsx';
+import { useIssueComposerDraft } from './useIssueComposerDraft.ts';
 
-export type { EditableIssueComposerPanelProps } from './composer-types.ts';
+export interface EditableIssueComposerPanelProps {
+  projectId: string;
+  plan: VersionedIssuePlan;
+  idmlSources: UploadedFileRecord[];
+  sourceIdmlFileId: string;
+  onSourceIdmlFileIdChange: (fileId: string) => void;
+  articles: StructuredArticle[];
+  activeStories: IdmlStoryRecord[];
+  styles: IdmlStyleRecord[];
+  confirmed: boolean;
+  onConfirmationChange: (confirmed: boolean) => void;
+  onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
+  status?: 'idle' | 'loading' | 'refused' | 'success' | 'error';
+  statusMessage?: string;
+  structuralDownloadUrl?: string | null;
+  qcDownloadUrl?: string | null;
+  nativeDownloadUrl?: string | null;
+  disabled?: boolean;
+}
 
 const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps> = (props) => {
   const {
@@ -61,690 +56,29 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     disabled = false,
   } = props;
 
-  const activeEditableStories = useMemo(() => getActiveEditableStories(activeStories), [activeStories]);
-  const activeEditableStoryIds = useMemo(
-    () => new Set(activeEditableStories.map((story) => story.storyId)),
-    [activeEditableStories]
-  );
+  const draft = useIssueComposerDraft({
+    projectId,
+    plan,
+    idmlSources,
+    sourceIdmlFileId,
+    articles,
+    activeStories,
+    styles,
+    confirmed,
+    onConfirmationChange,
+    onCompose,
+    status,
+    disabled,
+  });
 
-  const plannedArticleIds = useMemo(
-    () => new Set(plan.articles.map((item) => item.articleId)),
-    [plan.articles]
-  );
-  const planByArticleId = useMemo(
-    () => new Map(plan.articles.map((item) => [item.articleId, item])),
-    [plan.articles]
-  );
-  const articlesById = useMemo(
-    () => new Map(articles.map((article) => [article.articleId, article])),
-    [articles]
-  );
-  const storiesById = useMemo(
-    () => new Map(activeStories.map((story) => [story.storyId, story])),
-    [activeStories]
-  );
-  const stylesById = useMemo(
-    () => new Map(styles.map((style) => [style.styleId, style])),
-    [styles]
-  );
-  const paragraphStyles = useMemo(
-    () => styles.filter((style) => style.kind === 'paragraph'),
-    [styles]
-  );
-  const characterStyles = useMemo(
-    () => styles.filter((style) => style.kind === 'character'),
-    [styles]
-  );
-  const plannedNonSampleArticles = useMemo(
-    () => articles.filter((article) => !article.isSampleData && plannedArticleIds.has(article.articleId)),
-    [articles, plannedArticleIds]
-  );
-
-  const [mode, setMode] = useState<'single' | 'issue'>('issue');
-  const [selectedArticleIds, setSelectedArticleIds] = useState<string[]>(() =>
-    getInitialSelectedArticleIds(articles, plan)
-  );
-  const [viewArticleId, setViewArticleId] = useState<string>(() => selectedArticleIds[0] ?? '');
-  const [articleMappings, setArticleMappings] = useState<ComposerArticleMappings>(() =>
-    seedArticleMappings({
-      selectedArticleIds,
-      plan,
-      sourceIdmlFileId,
-      activeEditableStoryIds,
-    })
-  );
-  const [issueEmphasisPalette, setIssueEmphasisPalette] = useState<IssueEmphasisPaletteState>(() =>
-    createEmptyIssueEmphasisPalette()
-  );
-
-  const [blockSearch, setBlockSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<string>('all');
-  const [blockedOnly, setBlockedOnly] = useState(false);
-  const [visibleBlockCount, setVisibleBlockCount] = useState(COMPOSER_BLOCKS_PER_PAGE);
-  const [inspectedSourceBlock, setInspectedSourceBlock] = useState<InspectedSourceBlockState | null>(null);
-  const [expandedArticleBlocks, setExpandedArticleBlocks] = useState<Record<string, number>>({});
-
-  const [proposalDigest, setProposalDigest] = useState('');
-  const [confirmedProposal, setConfirmedProposal] = useState<IssueCompositionRequest | null>(null);
-  const [confirmedProposalInputsKey, setConfirmedProposalInputsKey] = useState('');
-  const [digestPending, setDigestPending] = useState(false);
-  const [compiledReportsByKey, setCompiledReportsByKey] = useState<Record<string, CompiledManuscriptResponse>>({});
-  const [compiledErrorsByKey, setCompiledErrorsByKey] = useState<Record<string, string>>({});
-
-  const confirmedRef = useRef(confirmed);
-  confirmedRef.current = confirmed;
-  const mountedRef = useRef(true);
-
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    const allowed = new Set(plannedNonSampleArticles.map((article) => article.articleId));
-    setSelectedArticleIds((previous) => {
-      const filtered = previous.filter((articleId) => allowed.has(articleId));
-      return filtered.length === previous.length ? previous : filtered;
-    });
-  }, [plannedNonSampleArticles]);
-
-  useEffect(() => {
-    setArticleMappings((previous) => {
-      let needsUpdate = false;
-      for (const articleId of selectedArticleIds) {
-        const entry = previous[articleId];
-        if (!entry) {
-          needsUpdate = true;
-          break;
-        }
-        if (entry.targetStoryId && !activeEditableStoryIds.has(entry.targetStoryId)) {
-          needsUpdate = true;
-          break;
-        }
-      }
-      if (!needsUpdate) return previous;
-      return seedArticleMappings({
-        selectedArticleIds,
-        plan,
-        sourceIdmlFileId,
-        activeEditableStoryIds,
-        existingMappings: previous,
-      });
-    });
-  }, [selectedArticleIds, plan, sourceIdmlFileId, activeEditableStoryIds]);
-
-  const sourceIdml = useMemo(
-    () => idmlSources.find((file) => file.fileId === sourceIdmlFileId),
-    [idmlSources, sourceIdmlFileId]
-  );
-
-  const selectedArticles = useMemo(
-    () =>
-      selectedArticleIds
-        .map((id) => articlesById.get(id))
-        .filter((article): article is StructuredArticle => Boolean(article)),
-    [selectedArticleIds, articlesById]
-  );
-
-  const selectedArticleKeys = useMemo(
-    () =>
-      selectedArticles
-        .map((article) => `${projectId}:${article.articleId}:${article.sourceSha256}`)
-        .join('|'),
-    [projectId, selectedArticles]
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    const missing = selectedArticles.filter(
-      (article) => !compiledReportsByKey[`${projectId}:${article.articleId}:${article.sourceSha256}`]
-    );
-    if (missing.length === 0) return;
-    void Promise.all(
-      missing.map(async (article) => {
-        const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
-        try {
-          const compiled = await api.getCompiledManuscript(projectId, article.articleId);
-          return { cacheKey, compiled, error: null as string | null };
-        } catch (err) {
-          return {
-            cacheKey,
-            compiled: null as CompiledManuscriptResponse | null,
-            error: err instanceof Error ? err.message : 'Kayıp muhasebesi raporu alınamadı.',
-          };
-        }
-      })
-    ).then((results) => {
-      if (cancelled) return;
-      setCompiledReportsByKey((previous) => {
-        let changed = false;
-        const next = { ...previous };
-        for (const item of results) {
-          if (item.compiled) {
-            next[item.cacheKey] = item.compiled;
-            changed = true;
-          }
-        }
-        return changed ? next : previous;
-      });
-      setCompiledErrorsByKey((previous) => {
-        const next = { ...previous };
-        for (const item of results) {
-          if (item.compiled) {
-            delete next[item.cacheKey];
-          } else if (item.error) {
-            next[item.cacheKey] = item.error;
-          }
-        }
-        return next;
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId, selectedArticleKeys]);
-
-  const currentArticle = useMemo(
-    () => selectedArticles.find((article) => article.articleId === viewArticleId) ?? selectedArticles[0],
-    [selectedArticles, viewArticleId]
-  );
-
-  const sortedBlocksByArticleId = useMemo(() => {
-    const map = new Map<string, ContentSegment[]>();
-    for (const article of selectedArticles) {
-      map.set(
-        article.articleId,
-        [...article.segments].sort((a, b) => a.orderIndex - b.orderIndex)
-      );
-    }
-    return map;
-  }, [selectedArticles]);
-
-  const roleSummariesByArticleId = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof summarizeArticleRoles>>();
-    for (const article of selectedArticles) {
-      const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleRoles(blocks));
-    }
-    return map;
-  }, [selectedArticles, sortedBlocksByArticleId]);
-
-  const styleGroupsByArticleId = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof summarizeArticleStyleGroups>>();
-    for (const article of selectedArticles) {
-      const blocks = sortedBlocksByArticleId.get(article.articleId) ?? [];
-      map.set(article.articleId, summarizeArticleStyleGroups(blocks));
-    }
-    return map;
-  }, [selectedArticles, sortedBlocksByArticleId]);
-
-  const currentBlocks = useMemo(
-    () => (currentArticle ? sortedBlocksByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, sortedBlocksByArticleId]
-  );
-
-  const currentRoleSummaries = useMemo(
-    () => (currentArticle ? roleSummariesByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, roleSummariesByArticleId]
-  );
-
-  const currentStyleGroups = useMemo(
-    () => (currentArticle ? styleGroupsByArticleId.get(currentArticle.articleId) ?? [] : []),
-    [currentArticle, styleGroupsByArticleId]
-  );
-
-  const currentBlockedCount = useMemo(
-    () => currentRoleSummaries.reduce((sum, item) => sum + item.blockedCount, 0),
-    [currentRoleSummaries]
-  );
-
-  const filteredCurrentBlocks = useMemo(
-    () => filterArticleBlocks(currentBlocks, { searchQuery: blockSearch, roleFilter, blockedOnly }),
-    [currentBlocks, blockSearch, roleFilter, blockedOnly]
-  );
-
-  const visibleCurrentBlocks = useMemo(
-    () => filteredCurrentBlocks.slice(0, visibleBlockCount),
-    [filteredCurrentBlocks, visibleBlockCount]
-  );
-
-  const inspectedBlock =
-    inspectedSourceBlock?.projectId === projectId &&
-    inspectedSourceBlock.sourceIdmlFileId === sourceIdmlFileId &&
-    inspectedSourceBlock.articleId === currentArticle?.articleId &&
-    inspectedSourceBlock.blockSearch === blockSearch &&
-    inspectedSourceBlock.roleFilter === roleFilter &&
-    inspectedSourceBlock.blockedOnly === blockedOnly
-      ? filteredCurrentBlocks.find((block) => block.sourceBlockId === inspectedSourceBlock.sourceBlockId) ?? null
-      : null;
-
-  const openBlockForInspection = (sourceBlockId: string) => {
-    setInspectedSourceBlock({
-      projectId,
-      sourceIdmlFileId,
-      articleId: currentArticle!.articleId,
-      sourceBlockId,
-      blockSearch,
-      roleFilter,
-      blockedOnly,
-    });
-  };
-
-  const handleDetailScrollKeys = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const element = event.currentTarget;
-    const pageStep = Math.max(1, element.clientHeight - 32);
-    if (
-      event.key === 'PageDown' ||
-      event.key === 'PageUp' ||
-      event.key === 'Home' ||
-      event.key === 'End' ||
-      event.key === ' '
-    ) {
-      event.preventDefault();
-      if (event.key === 'Home') element.scrollTop = 0;
-      else if (event.key === 'End') element.scrollTop = element.scrollHeight;
-      else {
-        const direction = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey) ? -1 : 1;
-        element.scrollTop += direction * pageStep;
-      }
-    }
-  };
-
-  useEffect(() => {
-    setVisibleBlockCount(COMPOSER_BLOCKS_PER_PAGE);
-  }, [currentArticle?.articleId, blockSearch, roleFilter, blockedOnly]);
-
-  useEffect(() => {
-    if (roleFilter !== 'all' && !currentRoleSummaries.some((summary) => summary.role === roleFilter)) {
-      setRoleFilter('all');
-    }
-  }, [currentRoleSummaries, roleFilter]);
-
-  const otherArticleStoryIds = useMemo(
-    () => computeOtherArticleStoryIds(selectedArticleIds, currentArticle?.articleId, articleMappings),
-    [selectedArticleIds, currentArticle?.articleId, articleMappings]
-  );
-
-  const availableStoriesForCurrentArticle = useMemo(
-    () => activeEditableStories.filter((story) => !otherArticleStoryIds.has(story.storyId)),
-    [activeEditableStories, otherArticleStoryIds]
-  );
-
-  const compiledContractsByArticleId = useMemo(() => {
-    const map = new Map<string, CompiledManuscriptCompositionContract | null>();
-    for (const article of selectedArticles) {
-      const cacheKey = `${projectId}:${article.articleId}:${article.sourceSha256}`;
-      map.set(article.articleId, compiledReportsByKey[cacheKey]?.contract ?? null);
-    }
-    return map;
-  }, [selectedArticles, projectId, compiledReportsByKey]);
-
-  const issueEmphasisRequirements = useMemo(
-    () =>
-      summarizeIssueEmphasisRequirements({
-        selectedArticles,
-        sortedBlocksByArticleId,
-        styleGroupsByArticleId,
-        compiledContractsByArticleId,
-      }),
-    [selectedArticles, sortedBlocksByArticleId, styleGroupsByArticleId, compiledContractsByArticleId]
-  );
-
-  const articleReadiness: EnrichedArticleReadiness[] = useMemo(
-    () =>
-      evaluateArticleReadiness({
-        selectedArticles,
-        sortedBlocksByArticleId,
-        roleSummariesByArticleId,
-        styleGroupsByArticleId,
-        compiledContractsByArticleId,
-        issueEmphasisPalette,
-        articleMappings,
-        activeEditableStoryIds,
-      }).map((item) => {
-        const cacheKey = `${projectId}:${item.article.articleId}:${item.article.sourceSha256}`;
-        const compiledEntry = compiledReportsByKey[cacheKey] ?? null;
-        const compiledError = compiledErrorsByKey[cacheKey] ?? null;
-        const lossReportUnsupported = compiledEntry?.lossReport.overallDisposition === 'unsupported';
-        return {
-          ...item,
-          compiledEntry,
-          compiledError,
-          lossReportUnsupported,
-          ready: item.ready && !lossReportUnsupported && Boolean(compiledEntry),
-        };
-      }),
-    [
-      selectedArticles,
-      sortedBlocksByArticleId,
-      roleSummariesByArticleId,
-      styleGroupsByArticleId,
-      compiledContractsByArticleId,
-      issueEmphasisPalette,
-      articleMappings,
-      activeEditableStoryIds,
-      projectId,
-      compiledReportsByKey,
-      compiledErrorsByKey,
-    ]
-  );
-
-  const totalSelectedBlocks = useMemo(
-    () => articleReadiness.reduce((sum, item) => sum + item.blocks.length, 0),
-    [articleReadiness]
-  );
-
-  const readyArticleCount = useMemo(
-    () => articleReadiness.filter((item) => item.ready).length,
-    [articleReadiness]
-  );
-
-  const allTargetsDistinct = useMemo(
-    () => new Set(articleReadiness.map((item) => item.targetStoryId).filter(Boolean)).size === articleReadiness.length,
-    [articleReadiness]
-  );
-
-  const modeCountValid = mode === 'single' ? selectedArticles.length === 1 : selectedArticles.length >= 2;
-  const allLossReportsLoaded =
-    articleReadiness.length > 0 && articleReadiness.every((item) => Boolean(item.compiledEntry));
-  const allReady =
-    articleReadiness.length > 0 &&
-    readyArticleCount === articleReadiness.length &&
-    allTargetsDistinct &&
-    allLossReportsLoaded;
-  const busy = status === 'loading';
-
-  const proposalInputsKey = useMemo(
-    () =>
-      buildProposalInputsKey({
-        mode,
-        selectedArticleIds,
-        sourceIdmlFileId,
-        sourceHash: sourceIdml?.sha256,
-        projectId,
-        planId: plan.planId,
-        planVersion: plan.version,
-        articles: articleReadiness.map(
-          ({ article, compiledEntry, blocks, styleGroups, targetStoryId, resolvedEmphasis }) => ({
-            article,
-            lossReportDigest: compiledEntry?.lossReportDigest ?? null,
-            blocks,
-            styleGroups,
-            targetStoryId,
-            resolvedEmphasis,
-          })
-        ),
-        articleMappings,
-      }),
-    [
-      mode,
-      selectedArticleIds,
-      sourceIdmlFileId,
-      sourceIdml?.sha256,
-      projectId,
-      plan.planId,
-      plan.version,
-      articleReadiness,
-      articleMappings,
-    ]
-  );
-
-  useEffect(() => {
-    setProposalDigest('');
-    setConfirmedProposal(null);
-    setConfirmedProposalInputsKey('');
-    if (confirmedRef.current) {
-      onConfirmationChange(false);
-    }
-  }, [proposalInputsKey, onConfirmationChange]);
-
-  const canCompose = Boolean(
-    sourceIdml &&
-      modeCountValid &&
-      allReady &&
-      confirmed &&
-      proposalDigest &&
-      confirmedProposalInputsKey === proposalInputsKey &&
-      !digestPending &&
-      !busy &&
-      !disabled
-  );
-
-  const updateArticleStory = (articleId: string, targetStoryId: string) => {
-    const planStoryId = planByArticleId.get(articleId)?.targetStoryId ?? '';
-    setArticleMappings((previous) => {
-      const current = previous[articleId];
-      return {
-        ...previous,
-        [articleId]: {
-          targetStoryId,
-          seededFromPlan: Boolean(targetStoryId && targetStoryId === planStoryId && current?.seededFromPlan),
-          roleStyles: current?.roleStyles ?? {},
-          ...(current?.emphasisOverrides ? { emphasisOverrides: current.emphasisOverrides } : {}),
-          ...(current?.emphasisStyleMappings ? { emphasisStyleMappings: current.emphasisStyleMappings } : {}),
-        },
-      };
-    });
-  };
-
-  const updateIssueDirectEmphasis = (key: BlockDirectEmphasisKey, value: string) => {
-    setIssueEmphasisPalette((previous) => ({
-      ...previous,
-      direct: {
-        ...previous.direct,
-        [key]: value || null,
-      },
-    }));
-  };
-
-  const updateIssueCharacterStyleEmphasis = (styleName: string, value: string) => {
-    setIssueEmphasisPalette((previous) => ({
-      ...previous,
-      characterStyles: {
-        ...previous.characterStyles,
-        [styleName]: value || null,
-      },
-    }));
-  };
-
-  const toggleArticleDirectEmphasisOverride = (
-    articleId: string,
-    key: BlockDirectEmphasisKey,
-    enabled: boolean
-  ) => {
-    setArticleMappings((previous) =>
-      enabled
-        ? setArticleDirectEmphasisOverride(previous, articleId, key, issueEmphasisPalette.direct[key] ?? null)
-        : clearArticleDirectEmphasisOverride(previous, articleId, key)
-    );
-  };
-
-  const updateArticleDirectEmphasisOverride = (
-    articleId: string,
-    key: BlockDirectEmphasisKey,
-    value: string
-  ) => {
-    setArticleMappings((previous) =>
-      setArticleDirectEmphasisOverride(previous, articleId, key, value || null)
-    );
-  };
-
-  const toggleArticleCharacterStyleOverride = (
-    articleId: string,
-    styleName: string,
-    enabled: boolean
-  ) => {
-    setArticleMappings((previous) =>
-      enabled
-        ? setArticleCharacterStyleOverride(
-            previous,
-            articleId,
-            styleName,
-            issueEmphasisPalette.characterStyles[styleName] ?? null
-          )
-        : clearArticleCharacterStyleOverride(previous, articleId, styleName)
-    );
-  };
-
-  const updateArticleCharacterStyleOverride = (
-    articleId: string,
-    styleName: string,
-    value: string
-  ) => {
-    setArticleMappings((previous) =>
-      setArticleCharacterStyleOverride(previous, articleId, styleName, value || null)
-    );
-  };
-
-  const updateRoleStyle = (
-    articleId: string,
-    role: string,
-    field: 'paragraphStyleId' | 'characterStyleId',
-    value: string
-  ) => {
-    setArticleMappings((previous) => {
-      const current = previous[articleId] ?? {
-        targetStoryId: '',
-        seededFromPlan: false,
-        roleStyles: {},
-      };
-      const currentRole = current.roleStyles[role] ?? {
-        paragraphStyleId: null,
-        characterStyleId: null,
-      };
-      return {
-        ...previous,
-        [articleId]: {
-          ...current,
-          roleStyles: {
-            ...current.roleStyles,
-            [role]: {
-              ...currentRole,
-              [field]: value || null,
-            },
-          },
-        },
-      };
-    });
-  };
-
-  const toggleArticle = (articleId: string, checked: boolean) => {
-    const next = checked
-      ? selectedArticleIds.includes(articleId)
-        ? selectedArticleIds
-        : [...selectedArticleIds, articleId]
-      : selectedArticleIds.filter((id) => id !== articleId);
-    setSelectedArticleIds(next);
-    if (!next.includes(viewArticleId)) {
-      setViewArticleId(next[0] ?? '');
-    }
-  };
-
-  const handleModeChange = (nextMode: 'single' | 'issue') => {
-    setMode(nextMode);
-    if (nextMode === 'single') {
-      setSelectedArticleIds((ids) => ids.slice(0, 1));
-    }
-  };
-
-  const toggleExpandedArticleBlocks = (articleId: string) => {
-    setExpandedArticleBlocks((previous) => {
-      if (previous[articleId]) {
-        const next = { ...previous };
-        delete next[articleId];
-        return next;
-      }
-      return {
-        ...previous,
-        [articleId]: COMPOSER_BLOCKS_PER_PAGE,
-      };
-    });
-  };
-
-  const loadMoreExpandedArticleBlocks = (articleId: string) => {
-    setExpandedArticleBlocks((previous) => ({
-      ...previous,
-      [articleId]: (previous[articleId] ?? COMPOSER_BLOCKS_PER_PAGE) + COMPOSER_BLOCKS_PER_PAGE,
-    }));
-  };
-
-  const handleConfirm = async (checked: boolean) => {
-    if (!checked) {
-      setProposalDigest('');
-      setConfirmedProposal(null);
-      setConfirmedProposalInputsKey('');
-      onConfirmationChange(false);
-      return;
-    }
-    if (!sourceIdml || !modeCountValid || !allReady) return;
-    setDigestPending(true);
-    try {
-      const lossReportDigestsByArticleId = new Map<string, string>();
-      for (const { article, compiledEntry } of articleReadiness) {
-        if (!compiledEntry?.lossReportDigest) {
-          throw new Error('Kayıp muhasebesi raporu görüntülenmeden onaylanamaz.');
-        }
-        lossReportDigestsByArticleId.set(article.articleId, compiledEntry.lossReportDigest);
-      }
-      const created = await createSignedIssueCompositionRequest({
-        projectId,
-        sourceIdml,
-        plan,
-        mode,
-        articleReadiness,
-        articleMappings,
-        issueEmphasisPalette,
-        compiledContractsByArticleId,
-        lossReportDigestsByArticleId,
-      });
-      if (!mountedRef.current) return;
-      setConfirmedProposal(created.request);
-      setConfirmedProposalInputsKey(proposalInputsKey);
-      setProposalDigest(created.digest);
-      onConfirmationChange(true);
-    } catch {
-      if (!mountedRef.current) return;
-      setProposalDigest('');
-      setConfirmedProposal(null);
-      setConfirmedProposalInputsKey('');
-      onConfirmationChange(false);
-    } finally {
-      if (mountedRef.current) setDigestPending(false);
-    }
-  };
-
-  const buildProposal = async () => {
-    if (
-      !canCompose ||
-      !confirmedProposal ||
-      confirmedProposal.proposalDigest !== proposalDigest ||
-      confirmedProposalInputsKey !== proposalInputsKey
-    ) {
-      return;
-    }
-    await onCompose(confirmedProposal);
-  };
-
-  const currentArticleMapping = currentArticle ? articleMappings[currentArticle.articleId] : undefined;
-  const currentArticleReadiness = useMemo(
-    () =>
-      currentArticle
-        ? articleReadiness.find((item) => item.article.articleId === currentArticle.articleId)
-        : undefined,
-    [articleReadiness, currentArticle]
-  );
-  const currentArticleEmphasisRequirements = currentArticle
-    ? issueEmphasisRequirements.byArticleId.get(currentArticle.articleId)
-    : undefined;
-  const hasIssueEmphasisRequirements =
-    issueEmphasisRequirements.directEmphasisKeys.length > 0 ||
-    issueEmphasisRequirements.characterStyles.length > 0;
-  const currentTargetStoryId =
-    currentArticleMapping?.targetStoryId && activeEditableStoryIds.has(currentArticleMapping.targetStoryId)
-      ? currentArticleMapping.targetStoryId
-      : '';
+  const controlsDisabled = draft.busy || disabled;
+  const confirmDisabled =
+    !draft.allReady ||
+    !draft.modeCountValid ||
+    !draft.sourceIdml ||
+    disabled ||
+    draft.busy ||
+    draft.digestPending;
 
   return (
     <section className="space-y-4" aria-labelledby="editable-composer-title">
@@ -769,99 +103,102 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
       </header>
 
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-3">
-        <ComposerColumnOneSource
+        <ComposerDraftSourceSection
           idmlSources={idmlSources}
           sourceIdmlFileId={sourceIdmlFileId}
-          sourceIdml={sourceIdml}
+          sourceIdml={draft.sourceIdml}
           onSourceIdmlFileIdChange={onSourceIdmlFileIdChange}
-          mode={mode}
-          onModeChange={handleModeChange}
-          modeCountValid={modeCountValid}
-          plannedNonSampleArticles={plannedNonSampleArticles}
-          selectedArticleIds={selectedArticleIds}
-          selectedArticles={selectedArticles}
-          totalSelectedBlocks={totalSelectedBlocks}
-          articleMappings={articleMappings}
-          planByArticleId={planByArticleId}
-          currentArticle={currentArticle}
-          onToggleArticle={toggleArticle}
-          onViewArticleChange={setViewArticleId}
-          blockSearch={blockSearch}
-          onBlockSearchChange={setBlockSearch}
-          roleFilter={roleFilter}
-          onRoleFilterChange={setRoleFilter}
-          blockedOnly={blockedOnly}
-          onBlockedOnlyChange={setBlockedOnly}
-          currentRoleSummaries={currentRoleSummaries}
-          currentBlockedCount={currentBlockedCount}
-          filteredCurrentBlocks={filteredCurrentBlocks}
-          visibleCurrentBlocks={visibleCurrentBlocks}
-          inspectedBlock={inspectedBlock}
-          onOpenBlockForInspection={openBlockForInspection}
-          onCloseBlockInspection={() => setInspectedSourceBlock(null)}
-          onDetailScrollKeys={handleDetailScrollKeys}
-          onLoadMoreBlocks={() => setVisibleBlockCount((count) => count + COMPOSER_BLOCKS_PER_PAGE)}
-          disabled={busy || disabled}
+          mode={draft.mode}
+          onSelectMode={draft.selectMode}
+          plannedNonSampleArticles={draft.plannedNonSampleArticles}
+          selectedArticleIds={draft.selectedArticleIds}
+          selectedArticles={draft.selectedArticles}
+          totalSelectedBlocks={draft.totalSelectedBlocks}
+          articleMappings={draft.articleMappings}
+          planByArticleId={draft.planByArticleId}
+          onToggleArticle={draft.toggleArticle}
+          modeCountValid={draft.modeCountValid}
+          currentArticle={draft.currentArticle}
+          onViewArticleIdChange={draft.setViewArticleId}
+          blockSearch={draft.blockSearch}
+          onBlockSearchChange={draft.setBlockSearch}
+          roleFilter={draft.roleFilter}
+          onRoleFilterChange={draft.setRoleFilter}
+          blockedOnly={draft.blockedOnly}
+          onBlockedOnlyChange={draft.setBlockedOnly}
+          currentRoleSummaries={draft.currentRoleSummaries}
+          currentBlockedCount={draft.currentBlockedCount}
+          filteredCurrentBlocks={draft.filteredCurrentBlocks}
+          visibleCurrentBlocks={draft.visibleCurrentBlocks}
+          inspectedBlock={draft.inspectedBlock}
+          onOpenBlockForInspection={draft.openBlockForInspection}
+          onCloseBlockInspection={draft.closeBlockInspection}
+          onLoadMoreVisibleBlocks={draft.loadMoreVisibleBlocks}
+          controlsDisabled={controlsDisabled}
         />
 
-        <ComposerColumnTwoMapping
-          currentArticle={currentArticle}
-          currentArticleMapping={currentArticleMapping}
-          currentArticleReadiness={currentArticleReadiness}
-          currentTargetStoryId={currentTargetStoryId}
-          currentBlocks={currentBlocks}
-          currentRoleSummaries={currentRoleSummaries}
-          currentStyleGroups={currentStyleGroups}
-          activeEditableStories={activeEditableStories}
-          availableStoriesForCurrentArticle={availableStoriesForCurrentArticle}
-          paragraphStyles={paragraphStyles}
-          characterStyles={characterStyles}
-          stylesById={stylesById}
-          hasIssueEmphasisRequirements={hasIssueEmphasisRequirements}
-          issueEmphasisRequirements={issueEmphasisRequirements}
-          issueEmphasisPalette={issueEmphasisPalette}
-          currentArticleEmphasisRequirements={currentArticleEmphasisRequirements}
-          onUpdateArticleStory={updateArticleStory}
-          onUpdateRoleStyle={updateRoleStyle}
-          onUpdateIssueDirectEmphasis={updateIssueDirectEmphasis}
-          onUpdateIssueCharacterStyleEmphasis={updateIssueCharacterStyleEmphasis}
-          onToggleArticleDirectEmphasisOverride={toggleArticleDirectEmphasisOverride}
-          onUpdateArticleDirectEmphasisOverride={updateArticleDirectEmphasisOverride}
-          onToggleArticleCharacterStyleOverride={toggleArticleCharacterStyleOverride}
-          onUpdateArticleCharacterStyleOverride={updateArticleCharacterStyleOverride}
-          disabled={busy || disabled}
+        <ComposerDraftMappingSection
+          hasIssueEmphasisRequirements={draft.hasIssueEmphasisRequirements}
+          issueEmphasisRequirements={draft.issueEmphasisRequirements}
+          issueEmphasisPalette={draft.issueEmphasisPalette}
+          paragraphStyles={draft.paragraphStyles}
+          characterStyles={draft.characterStyles}
+          stylesById={draft.stylesById}
+          activeEditableStories={draft.activeEditableStories}
+          availableStoriesForCurrentArticle={draft.availableStoriesForCurrentArticle}
+          currentArticle={draft.currentArticle}
+          currentArticleMapping={draft.currentArticleMapping}
+          currentArticleReadiness={draft.currentArticleReadiness}
+          currentArticleEmphasisRequirements={draft.currentArticleEmphasisRequirements}
+          currentTargetStoryId={draft.currentTargetStoryId}
+          currentBlocks={draft.currentBlocks}
+          currentRoleSummaries={draft.currentRoleSummaries}
+          currentStyleGroups={draft.currentStyleGroups}
+          controlsDisabled={controlsDisabled}
+          onUpdateArticleStory={draft.updateArticleStory}
+          onUpdateRoleStyle={draft.updateRoleStyle}
+          onUpdateIssueDirectEmphasis={draft.updateIssueDirectEmphasis}
+          onUpdateIssueCharacterStyleEmphasis={draft.updateIssueCharacterStyleEmphasis}
+          onToggleArticleDirectEmphasisOverride={draft.toggleArticleDirectEmphasisOverride}
+          onUpdateArticleDirectEmphasisOverride={draft.updateArticleDirectEmphasisOverride}
+          onToggleArticleCharacterStyleOverride={draft.toggleArticleCharacterStyleOverride}
+          onUpdateArticleCharacterStyleOverride={draft.updateArticleCharacterStyleOverride}
         />
 
-        <ComposerColumnThreeReview
-          mode={mode}
-          plan={plan}
-          sourceIdml={sourceIdml}
-          selectedArticles={selectedArticles}
-          articleReadiness={articleReadiness}
-          articleMappings={articleMappings}
-          storiesById={storiesById}
-          stylesById={stylesById}
-          expandedArticleBlocks={expandedArticleBlocks}
-          onToggleExpandedArticleBlocks={toggleExpandedArticleBlocks}
-          onLoadMoreExpandedArticleBlocks={loadMoreExpandedArticleBlocks}
-          allReady={allReady}
-          readyArticleCount={readyArticleCount}
-          allTargetsDistinct={allTargetsDistinct}
-          modeCountValid={modeCountValid}
-          confirmed={confirmed}
-          digestPending={digestPending}
-          proposalDigest={proposalDigest}
-          canCompose={canCompose}
-          busy={busy}
-          disabled={disabled}
-          status={status}
-          statusMessage={statusMessage}
-          structuralDownloadUrl={structuralDownloadUrl}
-          qcDownloadUrl={qcDownloadUrl}
-          nativeDownloadUrl={nativeDownloadUrl}
-          onConfirmChange={(checked) => void handleConfirm(checked)}
-          onBuildProposal={() => void buildProposal()}
-        />
+        <section className={`${COMPOSER_PANEL_CLASS} space-y-3 p-4`} aria-labelledby="composer-review-heading">
+          <ComposerValidationSummarySection
+            mode={draft.mode}
+            planVersion={plan.version}
+            selectedArticles={draft.selectedArticles}
+            articleReadiness={draft.articleReadiness}
+            readyArticleCount={draft.readyArticleCount}
+            allReady={draft.allReady}
+            allTargetsDistinct={draft.allTargetsDistinct}
+            storiesById={draft.storiesById}
+            stylesById={draft.stylesById}
+            articleMappings={draft.articleMappings}
+            expandedArticleBlocks={draft.expandedArticleBlocks}
+            onToggleExpandedArticleBlocks={draft.toggleExpandedArticleBlocks}
+            onLoadMoreExpandedArticleBlocks={draft.loadMoreExpandedArticleBlocks}
+          />
+
+          <ComposerDeliverySection
+            mode={draft.mode}
+            confirmed={confirmed}
+            digestPending={draft.digestPending}
+            proposalDigest={draft.proposalDigest}
+            confirmDisabled={confirmDisabled}
+            canCompose={draft.canCompose}
+            busy={draft.busy}
+            status={status}
+            statusMessage={statusMessage}
+            structuralDownloadUrl={structuralDownloadUrl}
+            qcDownloadUrl={qcDownloadUrl}
+            nativeDownloadUrl={nativeDownloadUrl}
+            onConfirm={draft.handleConfirm}
+            onBuildProposal={draft.buildProposal}
+          />
+        </section>
       </div>
     </section>
   );

@@ -849,7 +849,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
     releaseFirstUpload.resolve();
     expect((await firstResponsePromise).status()).toBeLessThan(300);
     await expect(docxButton).toBeEnabled();
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
 
     // Same-file reselection: selecting the exact same synthetic file again must invoke the upload handler a second time
@@ -866,7 +866,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
 
     expect((await secondResponsePromise).status()).toBeLessThan(300);
     expect(uploadRequestCount).toBe(2);
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
     await page.unroute('**/api/projects/*/files');
