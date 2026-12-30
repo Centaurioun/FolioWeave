@@ -1,13 +1,11 @@
-export { DesignDnaView } from './DesignDnaView.tsx';
 export {
-  QualityControlView,
   resolveFindingWorkspaceSelection,
   summarizeDocxAccountability,
-  type DocxAccountabilitySummary,
-} from './QualityControlView.tsx';
-export {
-  ExportView,
   getRenderStatusPresentation,
+  type DocxAccountabilitySummary,
   type RenderStatusPresentation,
-} from './ExportView.tsx';
-export { SettingsView } from './SettingsView.tsx';
+} from './r25/qualityIndicators.ts';
+export { DesignDnaView } from './r25/DesignDnaWorkspaceView.tsx';
+export { QualityControlView } from './r25/QualityControlPanel.tsx';
+export { ExportView } from './r25/ExportWorkspaceView.tsx';
+export { SettingsView } from './r25/SettingsDetailView.tsx';
