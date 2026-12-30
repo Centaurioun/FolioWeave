@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
@@ -19,6 +19,20 @@ const CLAIM_WRITER_LOCK_ERRORS: StoreWriterLockErrorMessages = {
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
 
+const IGNORABLE_DIR_SYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS']);
+
+function isPrivateRegularStat(stat: Stats): boolean {
+  return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0;
+}
+
+function isPrivateRegularLstat(stat: Stats): boolean {
+  return !stat.isSymbolicLink() && isPrivateRegularStat(stat);
+}
+
+function isSameInode(before: Stats, after: Stats): boolean {
+  return before.dev === after.dev && before.ino === after.ino;
+}
+
 export function isMissingFileError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 }
@@ -33,14 +47,13 @@ export async function ensurePrivateJournalRoot(root: string): Promise<void> {
 
 export async function readPrivateClaimJournalFile(filePath: string): Promise<Buffer> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+  if (!isPrivateRegularLstat(before)) {
     throw new Error(`Approval claim journal file is not private and regular: ${path.basename(filePath)}`);
   }
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 ||
-        before.dev !== after.dev || before.ino !== after.ino) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error(`Approval claim journal file changed during read: ${path.basename(filePath)}`);
     }
     return await handle.readFile();
@@ -56,7 +69,7 @@ export async function syncJournalDirectory(root: string): Promise<void> {
       await dir.sync();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS'].includes(String(code))) throw error;
+      if (!IGNORABLE_DIR_SYNC_CODES.has(String(code))) throw error;
     }
   } finally {
     await dir.close();
@@ -107,8 +120,7 @@ export async function quarantineAndTruncateTornTail(params: {
   const handle = await open(params.journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino ||
-        after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error('Approval claim journal changed before torn-tail recovery');
     }
     await handle.truncate(params.completeLength);

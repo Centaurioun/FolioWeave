@@ -11,16 +11,16 @@ import {
 
 export type PreflightSummary = NativePdfProofReceipt['preflightSummary'];
 
+function toStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String) : [];
+}
+
 export function extractAndGuardPreflightSummary(rawPreflightInput: unknown): PreflightSummary {
   const rawPreflight = (rawPreflightInput ?? {}) as Record<string, any>;
-  const oversetStoryIds = Array.isArray(rawPreflight.oversetStoryIds) ? rawPreflight.oversetStoryIds.map(String) : [];
-  const oversetFrameIds = Array.isArray(rawPreflight.oversetFrameIds) ? rawPreflight.oversetFrameIds.map(String) : [];
-  const unmeasurableOversetStoryIds = Array.isArray(rawPreflight.unmeasurableOversetStoryIds)
-    ? rawPreflight.unmeasurableOversetStoryIds.map(String)
-    : [];
-  const unmeasurableOversetFrameIds = Array.isArray(rawPreflight.unmeasurableOversetFrameIds)
-    ? rawPreflight.unmeasurableOversetFrameIds.map(String)
-    : [];
+  const oversetStoryIds = toStringArray(rawPreflight.oversetStoryIds);
+  const oversetFrameIds = toStringArray(rawPreflight.oversetFrameIds);
+  const unmeasurableOversetStoryIds = toStringArray(rawPreflight.unmeasurableOversetStoryIds);
+  const unmeasurableOversetFrameIds = toStringArray(rawPreflight.unmeasurableOversetFrameIds);
   const preflightSummary: PreflightSummary = {
     hasOverset: Boolean(rawPreflight.hasOverset),
     oversetStoryIds,
@@ -28,7 +28,7 @@ export function extractAndGuardPreflightSummary(rawPreflightInput: unknown): Pre
     unmeasurableOversetStoryIds,
     unmeasurableOversetFrameIds,
     hasMissingFonts: Boolean(rawPreflight.hasMissingFonts),
-    missingFonts: Array.isArray(rawPreflight.missingFonts) ? rawPreflight.missingFonts.map(String) : [],
+    missingFonts: toStringArray(rawPreflight.missingFonts),
   };
 
   if (unmeasurableOversetStoryIds.length > 0 || unmeasurableOversetFrameIds.length > 0) {
@@ -114,22 +114,10 @@ export function buildNativePdfProofReceipt(
   };
 }
 
-function assertQualificationReceiptAndTrust(receipt: NativePdfProofReceipt): PdfInspectionSummary {
-  if (!receipt || receipt.ok !== true || receipt.proofClassification !== 'native-produced-unreviewed') {
-    throw new PdfProofExportError(
-      'PDF_QUALIFICATION_UNVERIFIED',
-      'Live PDF qualification requires a valid receipt with proofClassification === "native-produced-unreviewed".',
-    );
-  }
-
-  const inspection = receipt.pdfInspection;
-  if (!inspection) {
-    throw new PdfProofExportError(
-      'PDF_QUALIFICATION_UNVERIFIED',
-      'Live PDF qualification requires a populated pdfInspection summary.',
-    );
-  }
-
+function assertReceiptTrustAndTextStatus(
+  receipt: NativePdfProofReceipt,
+  inspection: PdfInspectionSummary,
+): void {
   if (
     receipt.extractorTrust !== 'full-capability-poppler' ||
     inspection.extractorTrust !== 'full-capability-poppler'
@@ -156,8 +144,57 @@ function assertQualificationReceiptAndTrust(receipt: NativePdfProofReceipt): Pdf
       `Live PDF qualification requires textCoverageVerified === true and orderedCoveragePassed === true (got textCoverageVerified=${String(inspection.textCoverageVerified)}, orderedCoveragePassed=${String(inspection.orderedCoveragePassed)}).`,
     );
   }
+}
 
+function assertQualificationReceiptAndTrust(receipt: NativePdfProofReceipt): PdfInspectionSummary {
+  if (!receipt || receipt.ok !== true || receipt.proofClassification !== 'native-produced-unreviewed') {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires a valid receipt with proofClassification === "native-produced-unreviewed".',
+    );
+  }
+
+  const inspection = receipt.pdfInspection;
+  if (!inspection) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      'Live PDF qualification requires a populated pdfInspection summary.',
+    );
+  }
+
+  assertReceiptTrustAndTextStatus(receipt, inspection);
   return inspection;
+}
+
+function assertSingleBlockPageSpan(
+  blockIndex: number,
+  blockPages: readonly number[] | undefined,
+  pageCount: number,
+): readonly number[] {
+  if (!Array.isArray(blockPages) || blockPages.length === 0) {
+    throw new PdfProofExportError(
+      'PDF_QUALIFICATION_UNVERIFIED',
+      `Block ${blockIndex} is not mapped to any PDF page in perBlockPageIndices.`,
+    );
+  }
+
+  for (let k = 0; k < blockPages.length; k += 1) {
+    const pageIdx = blockPages[k]!;
+    if (!Number.isSafeInteger(pageIdx) || pageIdx < 0 || pageIdx >= pageCount) {
+      throw new PdfProofExportError(
+        'PDF_QUALIFICATION_UNVERIFIED',
+        `Block ${blockIndex} contains out-of-range page index ${String(pageIdx)} (pageCount=${pageCount}).`,
+      );
+    }
+    if (k > 0 && pageIdx < blockPages[k - 1]!) {
+      throw new PdfProofExportError(
+        'PDF_QUALIFICATION_UNVERIFIED',
+        `Block ${blockIndex} has non-monotonic page span [${blockPages.join(', ')}].`,
+      );
+    }
+  }
+
+  return blockPages;
 }
 
 function assertQualificationBlockPageMappings(
@@ -174,68 +211,58 @@ function assertQualificationBlockPageMappings(
     );
   }
 
+  let prevLastPage: number | null = null;
   for (let i = 0; i < inspection.perBlockPageIndices.length; i += 1) {
-    const blockPages = inspection.perBlockPageIndices[i];
-    if (!Array.isArray(blockPages) || blockPages.length === 0) {
+    const blockPages = assertSingleBlockPageSpan(
+      i,
+      inspection.perBlockPageIndices[i],
+      inspection.pageCount,
+    );
+    if (prevLastPage !== null && blockPages[0]! < prevLastPage) {
       throw new PdfProofExportError(
         'PDF_QUALIFICATION_UNVERIFIED',
-        `Block ${i} is not mapped to any PDF page in perBlockPageIndices.`,
+        `Block ${i} starts on page ${blockPages[0]!} before previous block ${i - 1} ended on page ${prevLastPage}.`,
       );
     }
-    for (let k = 0; k < blockPages.length; k += 1) {
-      const pageIdx = blockPages[k]!;
-      if (!Number.isSafeInteger(pageIdx) || pageIdx < 0 || pageIdx >= inspection.pageCount) {
-        throw new PdfProofExportError(
-          'PDF_QUALIFICATION_UNVERIFIED',
-          `Block ${i} contains out-of-range page index ${String(pageIdx)} (pageCount=${inspection.pageCount}).`,
-        );
-      }
-      if (k > 0 && pageIdx < blockPages[k - 1]!) {
-        throw new PdfProofExportError(
-          'PDF_QUALIFICATION_UNVERIFIED',
-          `Block ${i} has non-monotonic page span [${blockPages.join(', ')}].`,
-        );
-      }
-    }
-    if (i > 0) {
-      const prevPages = inspection.perBlockPageIndices[i - 1]!;
-      const prevLastPage = prevPages[prevPages.length - 1]!;
-      if (blockPages[0]! < prevLastPage) {
-        throw new PdfProofExportError(
-          'PDF_QUALIFICATION_UNVERIFIED',
-          `Block ${i} starts on page ${blockPages[0]!} before previous block ${i - 1} ended on page ${prevLastPage}.`,
-        );
-      }
-    }
+    prevLastPage = blockPages[blockPages.length - 1]!;
   }
+}
+
+function hasTextCoverageViolation(inspection: PdfInspectionSummary): boolean {
+  const violationLists = [
+    inspection.missingParagraphIndices,
+    inspection.reorderedParagraphIndices,
+    inspection.duplicatedParagraphIndices,
+    inspection.unexpectedTextSegments,
+    inspection.ambiguousMatches,
+  ];
+  return violationLists.some((list) => list.length !== 0);
+}
+
+function hasPreflightViolation(preflight: PreflightSummary): boolean {
+  const flagViolation = preflight.hasOverset !== false || preflight.hasMissingFonts !== false;
+  const issueLists = [
+    preflight.oversetStoryIds,
+    preflight.oversetFrameIds,
+    preflight.missingFonts,
+    preflight.unmeasurableOversetStoryIds,
+    preflight.unmeasurableOversetFrameIds,
+  ];
+  return flagViolation || issueLists.some((list) => list.length !== 0);
 }
 
 function assertQualificationZeroViolationsAndPreflight(
   inspection: PdfInspectionSummary,
   preflight: PreflightSummary,
 ): void {
-  if (
-    inspection.missingParagraphIndices.length !== 0 ||
-    inspection.reorderedParagraphIndices.length !== 0 ||
-    inspection.duplicatedParagraphIndices.length !== 0 ||
-    inspection.unexpectedTextSegments.length !== 0 ||
-    inspection.ambiguousMatches.length !== 0
-  ) {
+  if (hasTextCoverageViolation(inspection)) {
     throw new PdfProofExportError(
       'PDF_QUALIFICATION_UNVERIFIED',
       'Live PDF qualification requires zero missing, reordered, duplicated, unexpected, or ambiguous text coverage findings.',
     );
   }
 
-  if (
-    preflight.hasOverset !== false ||
-    preflight.oversetStoryIds.length !== 0 ||
-    preflight.oversetFrameIds.length !== 0 ||
-    preflight.hasMissingFonts !== false ||
-    preflight.missingFonts.length !== 0 ||
-    preflight.unmeasurableOversetStoryIds.length !== 0 ||
-    preflight.unmeasurableOversetFrameIds.length !== 0
-  ) {
+  if (hasPreflightViolation(preflight)) {
     throw new PdfProofExportError(
       'PDF_QUALIFICATION_UNVERIFIED',
       'Live PDF qualification requires zero overset, zero missing fonts, and zero unmeasurable overset stories/frames.',
