@@ -13,6 +13,133 @@ export interface ClassifiedStoriesResult {
   readonly storyMap: Map<string, IdmlStoryRecord>;
 }
 
+function parseStoryXmlSafely(
+  xmlDoc: ValidatedXmlDocument,
+  entryPath: string,
+): ReturnType<typeof analyzeStoryXml> {
+  try {
+    return analyzeStoryXml(xmlDoc, entryPath);
+  } catch (err) {
+    const message = (err as Error).message;
+    if (message.includes('GUVENLIK_IHLALI_XXE')) {
+      throw err;
+    }
+    throw new Error(`XML_AYRISTIRMA_HATASI: "${entryPath}" ayrıştırılamadı (${message}).`);
+  }
+}
+
+function resolveStoryContext(
+  isActive: boolean,
+  hasDocFrames: boolean,
+  hasMasterFrames: boolean,
+): IdmlStoryRecord['storyContext'] {
+  if (isActive) return 'document-active';
+  if (hasDocFrames) return 'hidden-only';
+  if (hasMasterFrames) return 'master-spread-only';
+  return 'orphan';
+}
+
+function reportStoryContextFinding(input: {
+  storyContext: IdmlStoryRecord['storyContext'];
+  storyId: string;
+  entryPath: string;
+  referencedOnMasterSpreadIds: readonly string[];
+  addFinding: AddFindingFn;
+}): void {
+  const { storyContext, storyId, entryPath, referencedOnMasterSpreadIds, addFinding } = input;
+  if (storyContext === 'master-spread-only') {
+    addFinding(
+      'warning',
+      'MASTER_SPREAD_ONLY_STORY',
+      `Öykü (Self="${storyId}") yalnızca MasterSpread (${referencedOnMasterSpreadIds.join(', ')}) kalıp çerçeveleri tarafından referans alınıyor; belge sayfası makale hedefi olarak kullanılamaz.`,
+      storyId,
+      entryPath,
+    );
+  } else if (storyContext === 'hidden-only') {
+    addFinding(
+      'warning',
+      'HIDDEN_STORY_REFERENCE',
+      `Öykü (${storyId}) yalnızca gizli belge çerçevelerinde referans alınıyor; düzenleme hedefi olarak kullanılamaz.`,
+      storyId,
+      entryPath,
+    );
+  } else if (storyContext === 'orphan') {
+    addFinding(
+      'warning',
+      'ORPHAN_STORY',
+      `Öykü (Self="${storyId}") arşivde mevcut ancak belge yayılımındaki hiçbir TextFrame tarafından referans alınmıyor (yetim öykü). Düzenleme işlemlerinde hedef alınmamalıdır.`,
+      storyId,
+      entryPath,
+    );
+  }
+}
+
+function buildClassifiedStoryRecord(
+  entryPath: string,
+  analysis: NonNullable<ReturnType<typeof analyzeStoryXml>>,
+  storyReferences: StoryReferenceMaps,
+  addFinding: AddFindingFn,
+): IdmlStoryRecord {
+  const {
+    storyId,
+    storyTitle,
+    fullText,
+    paragraphRangeCount,
+    paragraphMarkCount,
+    appliedParagraphStyles,
+    appliedCharacterStyles,
+    unsupportedConstructs,
+  } = analysis;
+
+  const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
+  const referencedByFrameIds = Array.from(storyReferences.docStoryToFramesMap.get(storyId) ?? []);
+  const referencedOnSpreadIds = Array.from(storyReferences.docStoryToSpreadsMap.get(storyId) ?? []);
+  const referencedByMasterFrameIds = Array.from(storyReferences.masterStoryToFramesMap.get(storyId) ?? []);
+  const referencedOnMasterSpreadIds = Array.from(storyReferences.masterStoryToSpreadsMap.get(storyId) ?? []);
+
+  // A Story is active for document editorial operations ONLY if referenced on a document-spread
+  const isActive = (storyReferences.visibleDocStoryToFramesMap.get(storyId)?.size ?? 0) > 0;
+  const storyContext = resolveStoryContext(
+    isActive,
+    referencedByFrameIds.length > 0,
+    referencedByMasterFrameIds.length > 0,
+  );
+  reportStoryContextFinding({ storyContext, storyId, entryPath, referencedOnMasterSpreadIds, addFinding });
+
+  for (const construct of unsupportedConstructs) {
+    addFinding(
+      'warning',
+      'UNSUPPORTED_CONSTRUCT',
+      `Öykü (${storyId}) içinde karmaşık/desteklenmeyen InDesign yapısı tespit edildi: ${construct}. Otomatik öykü değiştirme için salt-okunur (unsupported-read-only) olarak işaretlendi.`,
+      storyId,
+      entryPath,
+    );
+  }
+
+  const editSafety: IdmlStoryRecord['editSafety'] =
+    !isActive || unsupportedConstructs.length > 0 ? 'unsupported-read-only' : 'safe-editable';
+
+  return {
+    storyId,
+    filePath: entryPath,
+    storyTitle,
+    characterCount: fullText.length,
+    wordCount: words.length,
+    paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
+    sampleExcerpt: fullText.slice(0, 260),
+    appliedParagraphStyles,
+    appliedCharacterStyles,
+    referencedByFrameIds,
+    referencedOnSpreadIds,
+    referencedByMasterFrameIds,
+    referencedOnMasterSpreadIds,
+    isActive,
+    storyContext,
+    editSafety,
+    unsupportedConstructs,
+  };
+}
+
 export function classifyIdmlStories(params: {
   zipManifest: readonly ZipManifestEntry[];
   validatedXmlDocs: ReadonlyMap<string, ValidatedXmlDocument>;
@@ -20,130 +147,40 @@ export function classifyIdmlStories(params: {
   addFinding: AddFindingFn;
 }): ClassifiedStoriesResult {
   const { zipManifest, validatedXmlDocs, storyReferences, addFinding } = params;
-  const {
-    docStoryToFramesMap,
-    docStoryToSpreadsMap,
-    visibleDocStoryToFramesMap,
-    masterStoryToFramesMap,
-    masterStoryToSpreadsMap,
-  } = storyReferences;
-
   const stories: IdmlStoryRecord[] = [];
   const storyMap = new Map<string, IdmlStoryRecord>();
-  const storyEntries = zipManifest.filter((e) => e.category === 'story');
 
-  for (const entry of storyEntries) {
+  for (const entry of zipManifest) {
+    if (entry.category !== 'story') continue;
     const xmlDoc = validatedXmlDocs.get(entry.path);
     if (!xmlDoc) continue;
-
-    let analysis: ReturnType<typeof analyzeStoryXml>;
-    try {
-      analysis = analyzeStoryXml(xmlDoc, entry.path);
-    } catch (err) {
-      const message = (err as Error).message;
-      if (message.includes('GUVENLIK_IHLALI_XXE')) {
-        throw err;
-      }
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${message}).`);
-    }
-
+    const analysis = parseStoryXmlSafely(xmlDoc, entry.path);
     if (!analysis) continue;
-
-    const {
-      storyId,
-      storyTitle,
-      fullText,
-      paragraphRangeCount,
-      paragraphMarkCount,
-      appliedParagraphStyles,
-      appliedCharacterStyles,
-      unsupportedConstructs,
-    } = analysis;
-
-    const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
-    const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
-    const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
-    const referencedByMasterFrameIds = Array.from(masterStoryToFramesMap.get(storyId) ?? []);
-    const referencedOnMasterSpreadIds = Array.from(masterStoryToSpreadsMap.get(storyId) ?? []);
-
-    // A Story is active for document editorial operations ONLY if referenced on a document-spread
-    const isActive = (visibleDocStoryToFramesMap.get(storyId)?.size ?? 0) > 0;
-    const isHiddenOnly = !isActive && referencedByFrameIds.length > 0;
-    const isMasterOnly = !isActive && !isHiddenOnly && referencedByMasterFrameIds.length > 0;
-    const storyContext: IdmlStoryRecord['storyContext'] = isActive
-      ? 'document-active'
-      : isMasterOnly
-      ? 'master-spread-only'
-      : isHiddenOnly
-      ? 'hidden-only'
-      : 'orphan';
-
-    if (storyContext === 'master-spread-only') {
-      addFinding(
-        'warning',
-        'MASTER_SPREAD_ONLY_STORY',
-        `Öykü (Self="${storyId}") yalnızca MasterSpread (${referencedOnMasterSpreadIds.join(', ')}) kalıp çerçeveleri tarafından referans alınıyor; belge sayfası makale hedefi olarak kullanılamaz.`,
-        storyId,
-        entry.path
-      );
-    } else if (storyContext === 'hidden-only') {
-      addFinding(
-        'warning',
-        'HIDDEN_STORY_REFERENCE',
-        `Öykü (${storyId}) yalnızca gizli belge çerçevelerinde referans alınıyor; düzenleme hedefi olarak kullanılamaz.`,
-        storyId,
-        entry.path
-      );
-    } else if (storyContext === 'orphan') {
-      addFinding(
-        'warning',
-        'ORPHAN_STORY',
-        `Öykü (Self="${storyId}") arşivde mevcut ancak belge yayılımındaki hiçbir TextFrame tarafından referans alınmıyor (yetim öykü). Düzenleme işlemlerinde hedef alınmamalıdır.`,
-        storyId,
-        entry.path
-      );
-    }
-
-    for (const construct of unsupportedConstructs) {
-      addFinding(
-        'warning',
-        'UNSUPPORTED_CONSTRUCT',
-        `Öykü (${storyId}) içinde karmaşık/desteklenmeyen InDesign yapısı tespit edildi: ${construct}. Otomatik öykü değiştirme için salt-okunur (unsupported-read-only) olarak işaretlendi.`,
-        storyId,
-        entry.path
-      );
-    }
-
-    const editSafety: IdmlStoryRecord['editSafety'] =
-      !isActive || unsupportedConstructs.length > 0
-        ? 'unsupported-read-only'
-        : 'safe-editable';
-
-    const record: IdmlStoryRecord = {
-      storyId,
-      filePath: entry.path,
-      storyTitle,
-      characterCount: fullText.length,
-      wordCount: words.length,
-      paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
-      sampleExcerpt: fullText.slice(0, 260),
-      appliedParagraphStyles,
-      appliedCharacterStyles,
-      referencedByFrameIds,
-      referencedOnSpreadIds,
-      referencedByMasterFrameIds,
-      referencedOnMasterSpreadIds,
-      isActive,
-      storyContext,
-      editSafety,
-      unsupportedConstructs,
-    };
-
+    const record = buildClassifiedStoryRecord(entry.path, analysis, storyReferences, addFinding);
     stories.push(record);
-    storyMap.set(storyId, record);
+    storyMap.set(record.storyId, record);
   }
 
   return { stories, storyMap };
+}
+
+function recordStoryThreadError(
+  storiesWithThreadErrors: Set<string>,
+  firstStoryId: string | null | undefined,
+  secondStoryId?: string | null,
+): void {
+  if (firstStoryId) storiesWithThreadErrors.add(firstStoryId);
+  if (secondStoryId) storiesWithThreadErrors.add(secondStoryId);
+}
+
+function appendTargetSource(
+  targetToSources: Map<string, string[]>,
+  targetId: string,
+  sourceId: string,
+): void {
+  const list = targetToSources.get(targetId) ?? [];
+  list.push(sourceId);
+  targetToSources.set(targetId, list);
 }
 
 function validateNextFrameLink(params: {
@@ -158,45 +195,38 @@ function validateNextFrameLink(params: {
 
   const nextFrame = frameById.get(tf.nextFrameId);
   if (!nextFrame) {
-    if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+    recordStoryThreadError(storiesWithThreadErrors, tf.parentStoryId);
     addFinding(
       'error',
       'BROKEN_THREAD_LINK',
       `TextFrame (${tf.frameId}) mevcut olmayan bir NextTextFrame ("${tf.nextFrameId}") çerçevesine işaret ediyor.`,
       tf.frameId,
-      tf.spreadId
+      tf.spreadId,
     );
     return;
   }
 
-  // Track duplicate next targets
-  const list = nextTargetToSources.get(tf.nextFrameId) ?? [];
-  list.push(tf.frameId);
-  nextTargetToSources.set(tf.nextFrameId, list);
+  appendTargetSource(nextTargetToSources, tf.nextFrameId, tf.frameId);
 
-  // Reciprocal check: nextFrame.previousFrameId must be tf.frameId
   if (nextFrame.previousFrameId !== tf.frameId) {
-    if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-    if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
+    recordStoryThreadError(storiesWithThreadErrors, tf.parentStoryId, nextFrame.parentStoryId);
     addFinding(
       'error',
       'NON_RECIPROCAL_THREAD',
       `TextFrame (${tf.frameId}) NextTextFrame olarak "${tf.nextFrameId}" gösteriyor, ancak "${tf.nextFrameId}" PreviousTextFrame olarak "${nextFrame.previousFrameId ?? 'n'}" gösteriyor.`,
       tf.frameId,
-      tf.spreadId
+      tf.spreadId,
     );
   }
 
-  // Story consistency check across thread
   if (tf.parentStoryId !== nextFrame.parentStoryId) {
-    if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-    if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
+    recordStoryThreadError(storiesWithThreadErrors, tf.parentStoryId, nextFrame.parentStoryId);
     addFinding(
       'error',
       'NON_RECIPROCAL_THREAD',
       `Zincirli TextFrame çifti (${tf.frameId} -> ${nextFrame.frameId}) farklı ParentStory kimliklerine sahip ("${tf.parentStoryId}" vs "${nextFrame.parentStoryId}").`,
       tf.frameId,
-      tf.spreadId
+      tf.spreadId,
     );
   }
 }
@@ -213,30 +243,27 @@ function validatePreviousFrameLink(params: {
 
   const prevFrame = frameById.get(tf.previousFrameId);
   if (!prevFrame) {
-    if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
+    recordStoryThreadError(storiesWithThreadErrors, tf.parentStoryId);
     addFinding(
       'error',
       'BROKEN_THREAD_LINK',
       `TextFrame (${tf.frameId}) mevcut olmayan bir PreviousTextFrame ("${tf.previousFrameId}") çerçevesine işaret ediyor.`,
       tf.frameId,
-      tf.spreadId
+      tf.spreadId,
     );
     return;
   }
 
-  const list = prevTargetToSources.get(tf.previousFrameId) ?? [];
-  list.push(tf.frameId);
-  prevTargetToSources.set(tf.previousFrameId, list);
+  appendTargetSource(prevTargetToSources, tf.previousFrameId, tf.frameId);
 
   if (prevFrame.nextFrameId !== tf.frameId) {
-    if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-    if (prevFrame.parentStoryId) storiesWithThreadErrors.add(prevFrame.parentStoryId);
+    recordStoryThreadError(storiesWithThreadErrors, tf.parentStoryId, prevFrame.parentStoryId);
     addFinding(
       'error',
       'NON_RECIPROCAL_THREAD',
       `TextFrame (${tf.frameId}) PreviousTextFrame olarak "${tf.previousFrameId}" gösteriyor, ancak "${tf.previousFrameId}" NextTextFrame olarak "${prevFrame.nextFrameId ?? 'n'}" gösteriyor.`,
       tf.frameId,
-      tf.spreadId
+      tf.spreadId,
     );
   }
 }
@@ -264,19 +291,16 @@ function validateFrameReferencesAndLinks(params: {
 
   for (const tf of textFrames) {
     if (tf.parentStoryId) {
-      if (storyMap.has(tf.parentStoryId)) {
-        tf.parentStoryResolved = true;
-      } else {
-        tf.parentStoryResolved = false;
+      tf.parentStoryResolved = storyMap.has(tf.parentStoryId);
+      if (!tf.parentStoryResolved) {
         addFinding(
           'error',
           'DANGLING_PARENT_STORY',
           `TextFrame (${tf.frameId}) mevcut olmayan bir ParentStory ("${tf.parentStoryId}") kimliğine referans veriyor.`,
           tf.frameId,
-          tf.spreadId
+          tf.spreadId,
         );
       }
-
       if (tf.resolutionConfidence !== 'exact') {
         storiesWithNestedOrAmbiguousFrames.add(tf.parentStoryId);
       }
@@ -296,76 +320,87 @@ function reportDuplicateThreadTargets(params: {
 }): void {
   const { targetToSources, frameById, storiesWithThreadErrors, linkLabel, addFinding } = params;
   for (const [targetFrameId, sources] of targetToSources.entries()) {
-    if (sources.length > 1) {
-      const targetFrame = frameById.get(targetFrameId);
-      if (targetFrame?.parentStoryId) storiesWithThreadErrors.add(targetFrame.parentStoryId);
-      addFinding(
-        'error',
-        'DUPLICATE_THREAD_TARGET',
-        `Birden fazla TextFrame (${sources.join(', ')}) aynı ${linkLabel} ("${targetFrameId}") hedefine işaret ediyor.`,
-        targetFrameId,
-        targetFrame?.spreadId
-      );
-    }
+    if (sources.length <= 1) continue;
+    const targetFrame = frameById.get(targetFrameId);
+    recordStoryThreadError(storiesWithThreadErrors, targetFrame?.parentStoryId);
+    addFinding(
+      'error',
+      'DUPLICATE_THREAD_TARGET',
+      `Birden fazla TextFrame (${sources.join(', ')}) aynı ${linkLabel} ("${targetFrameId}") hedefine işaret ediyor.`,
+      targetFrameId,
+      targetFrame?.spreadId,
+    );
   }
 }
 
-function detectThreadCycles(params: {
+function traceCycleFromFrame(params: {
+  startFrame: IdmlTextFrameRecord;
+  direction: 'next' | 'prev';
+  frameById: ReadonlyMap<string, IdmlTextFrameRecord>;
+  globallyVisited: Set<string>;
+}): IdmlTextFrameRecord | null {
+  const { startFrame, direction, frameById, globallyVisited } = params;
+  const pathVisited = new Set<string>();
+  let curr: IdmlTextFrameRecord | undefined = startFrame;
+  while (curr) {
+    const nextId = direction === 'next' ? curr.nextFrameId : curr.previousFrameId;
+    if (!nextId) return null;
+    if (pathVisited.has(curr.frameId)) return curr;
+    pathVisited.add(curr.frameId);
+    globallyVisited.add(curr.frameId);
+    curr = frameById.get(nextId);
+  }
+  return null;
+}
+
+function detectDirectedThreadCycles(params: {
   textFrames: readonly IdmlTextFrameRecord[];
   frameById: ReadonlyMap<string, IdmlTextFrameRecord>;
   storiesWithThreadErrors: Set<string>;
   findings: readonly IdmlValidationFinding[];
   addFinding: AddFindingFn;
+  direction: 'next' | 'prev';
 }): void {
-  const { textFrames, frameById, storiesWithThreadErrors, findings, addFinding } = params;
+  const { textFrames, frameById, storiesWithThreadErrors, findings, addFinding, direction } = params;
+  const globallyVisited = new Set<string>();
+  const label = direction === 'next' ? 'NextTextFrame' : 'PreviousTextFrame';
 
-  const globallyVisitedNext = new Set<string>();
   for (const tf of textFrames) {
-    if (globallyVisitedNext.has(tf.frameId)) continue;
-    const pathVisited = new Set<string>();
-    let curr: IdmlTextFrameRecord | undefined = tf;
-    while (curr && curr.nextFrameId) {
-      if (pathVisited.has(curr.frameId)) {
-        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
-        addFinding(
-          'error',
-          'THREAD_CYCLE_DETECTED',
-          `Metin zincirinde (NextTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
-          curr.frameId,
-          curr.spreadId
-        );
-        break;
-      }
-      pathVisited.add(curr.frameId);
-      globallyVisitedNext.add(curr.frameId);
-      curr = frameById.get(curr.nextFrameId);
+    if (globallyVisited.has(tf.frameId)) continue;
+    const cycleFrame = traceCycleFromFrame({ startFrame: tf, direction, frameById, globallyVisited });
+    if (!cycleFrame) continue;
+    recordStoryThreadError(storiesWithThreadErrors, cycleFrame.parentStoryId);
+    const alreadyReported =
+      direction === 'prev' &&
+      findings.some((f) => f.code === 'THREAD_CYCLE_DETECTED' && f.targetId === cycleFrame.frameId);
+    if (!alreadyReported) {
+      addFinding(
+        'error',
+        'THREAD_CYCLE_DETECTED',
+        `Metin zincirinde (${label} thread) döngü tespit edildi: ${cycleFrame.frameId}.`,
+        cycleFrame.frameId,
+        cycleFrame.spreadId,
+      );
     }
   }
+}
 
-  const globallyVisitedPrev = new Set<string>();
-  for (const tf of textFrames) {
-    if (globallyVisitedPrev.has(tf.frameId)) continue;
-    const pathVisited = new Set<string>();
-    let curr: IdmlTextFrameRecord | undefined = tf;
-    while (curr && curr.previousFrameId) {
-      if (pathVisited.has(curr.frameId)) {
-        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
-        if (!findings.some((f) => f.code === 'THREAD_CYCLE_DETECTED' && f.targetId === curr!.frameId)) {
-          addFinding(
-            'error',
-            'THREAD_CYCLE_DETECTED',
-            `Metin zincirinde (PreviousTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
-            curr.frameId,
-            curr.spreadId
-          );
-        }
-        break;
-      }
-      pathVisited.add(curr.frameId);
-      globallyVisitedPrev.add(curr.frameId);
-      curr = frameById.get(curr.previousFrameId);
-    }
+function resolveStoryEditSafety(
+  story: IdmlStoryRecord,
+  storiesWithThreadErrors: ReadonlySet<string>,
+  storiesWithNestedOrAmbiguousFrames: ReadonlySet<string>,
+): IdmlStoryRecord['editSafety'] {
+  if (
+    !story.isActive ||
+    story.unsupportedConstructs.length > 0 ||
+    storiesWithThreadErrors.has(story.storyId)
+  ) {
+    return 'unsupported-read-only';
   }
+  if (storiesWithNestedOrAmbiguousFrames.has(story.storyId)) {
+    return 'review-required';
+  }
+  return 'safe-editable';
 }
 
 export function validateStoryThreadingAndFinalizeSafety(params: {
@@ -376,12 +411,7 @@ export function validateStoryThreadingAndFinalizeSafety(params: {
   addFinding: AddFindingFn;
 }): void {
   const { stories, storyMap, textFrames, findings, addFinding } = params;
-
-  const frameById = new Map<string, IdmlTextFrameRecord>();
-  for (const tf of textFrames) {
-    frameById.set(tf.frameId, tf);
-  }
-
+  const frameById = new Map(textFrames.map((tf) => [tf.frameId, tf]));
   const storiesWithThreadErrors = new Set<string>();
   const storiesWithNestedOrAmbiguousFrames = new Set<string>();
   const nextTargetToSources = new Map<string, string[]>();
@@ -414,26 +444,29 @@ export function validateStoryThreadingAndFinalizeSafety(params: {
     addFinding,
   });
 
-  detectThreadCycles({
+  detectDirectedThreadCycles({
     textFrames,
     frameById,
     storiesWithThreadErrors,
     findings,
     addFinding,
+    direction: 'next',
   });
 
-  // Finalize Story editSafety after thread & frame resolution checks
+  detectDirectedThreadCycles({
+    textFrames,
+    frameById,
+    storiesWithThreadErrors,
+    findings,
+    addFinding,
+    direction: 'prev',
+  });
+
   for (const story of stories) {
-    if (
-      !story.isActive ||
-      story.unsupportedConstructs.length > 0 ||
-      storiesWithThreadErrors.has(story.storyId)
-    ) {
-      story.editSafety = 'unsupported-read-only';
-    } else if (storiesWithNestedOrAmbiguousFrames.has(story.storyId)) {
-      story.editSafety = 'review-required';
-    } else {
-      story.editSafety = 'safe-editable';
-    }
+    story.editSafety = resolveStoryEditSafety(
+      story,
+      storiesWithThreadErrors,
+      storiesWithNestedOrAmbiguousFrames,
+    );
   }
 }

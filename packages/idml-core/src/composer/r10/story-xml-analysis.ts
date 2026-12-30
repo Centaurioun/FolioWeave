@@ -2,6 +2,7 @@ import type { ValidatedXmlDocument } from '../../xml-security-gate.ts';
 import type { OrderedStoryAnalysis, OrderedXmlNode } from './types.ts';
 import {
   decodeXmlEntities,
+  getElementTagIfNotScalar,
   getLocalName,
   getOrderedChildren,
   getOrderedTagName,
@@ -20,22 +21,47 @@ interface StoryAnalysisAccumulator {
   paragraphMarkCount: number;
 }
 
+interface StyleRangeWalkSpec {
+  styleAttrKey: string;
+  getStyleSet: (acc: StoryAnalysisAccumulator) => Set<string>;
+  directTextCode: string;
+  primaryChildLocalName: 'Content' | 'CharacterStyleRange';
+  onPrimaryChild: (child: OrderedXmlNode, childTag: string, acc: StoryAnalysisAccumulator) => void;
+}
+
+const METADATA_FORBIDDEN_STORY_TAGS = new Set([
+  'ParagraphStyleRange',
+  'CharacterStyleRange',
+  'Content',
+]);
+
+function extractCdataItemText(item: unknown): string {
+  if (typeof item === 'string' || typeof item === 'number') return String(item);
+  if (!item || typeof item !== 'object') return '';
+  if ('#text' in item) {
+    return String((item as Record<string, unknown>)['#text'] ?? '');
+  }
+  return '';
+}
+
 function extractCdataText(cdataValue: unknown): string {
   if (typeof cdataValue === 'string' || typeof cdataValue === 'number') {
     return String(cdataValue);
   }
   if (Array.isArray(cdataValue)) {
-    return cdataValue
-      .map((item) => {
-        if (typeof item === 'string' || typeof item === 'number') return String(item);
-        if (item && typeof item === 'object' && '#text' in item) {
-          return String((item as Record<string, unknown>)['#text'] ?? '');
-        }
-        return '';
-      })
-      .join('');
+    return cdataValue.map(extractCdataItemText).join('');
   }
   return '';
+}
+
+function collectNonTriviaElements(nodes: OrderedXmlNode[]): Array<{ node: OrderedXmlNode; tagName: string }> {
+  const elements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
+  for (const node of nodes) {
+    if (isTriviaNode(node)) continue;
+    const tagName = getOrderedTagName(node);
+    if (tagName) elements.push({ node, tagName });
+  }
+  return elements;
 }
 
 function locateStoryNodeForAnalysis(ast: OrderedXmlNode[]): {
@@ -43,66 +69,44 @@ function locateStoryNodeForAnalysis(ast: OrderedXmlNode[]): {
   storyTagName: string;
   ambiguousRoot: boolean;
 } | null {
-  const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
-  for (const node of ast) {
-    if (isTriviaNode(node)) continue;
-    const tagName = getOrderedTagName(node);
-    if (tagName) rootElements.push({ node, tagName });
-  }
+  const rootElements = collectNonTriviaElements(ast);
   if (rootElements.length === 0) return null;
 
   let ambiguousRoot = rootElements.length !== 1;
   const firstRoot = rootElements[0]!;
   if (firstRoot.tagName === 'idPkg:Story') {
-    const storyElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
-    for (const child of getOrderedChildren(firstRoot.node, firstRoot.tagName)) {
-      if (isTriviaNode(child)) continue;
-      const childTag = getOrderedTagName(child);
-      if (childTag === 'Story') {
-        storyElements.push({ node: child, tagName: childTag });
-      } else if (childTag) {
-        ambiguousRoot = true;
-      }
+    const pkgElements = collectNonTriviaElements(getOrderedChildren(firstRoot.node, firstRoot.tagName));
+    const storyElements = pkgElements.filter((el) => el.tagName === 'Story');
+    if (pkgElements.length !== storyElements.length || storyElements.length > 1) {
+      ambiguousRoot = true;
     }
     if (storyElements.length === 0) return null;
-    if (storyElements.length > 1) ambiguousRoot = true;
     return {
       storyNode: storyElements[0]!.node,
       storyTagName: storyElements[0]!.tagName,
       ambiguousRoot,
     };
   }
-
   if (firstRoot.tagName === 'Story') {
-    return {
-      storyNode: firstRoot.node,
-      storyTagName: firstRoot.tagName,
-      ambiguousRoot,
-    };
+    return { storyNode: firstRoot.node, storyTagName: firstRoot.tagName, ambiguousRoot };
   }
-
   return null;
 }
 
+
 function scanAnalysisMetadataSubtree(nodes: OrderedXmlNode[], acc: StoryAnalysisAccumulator): void {
   for (const node of nodes) {
-    if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
-    const tagName = getOrderedTagName(node);
-    if (!tagName || tagName.startsWith('?')) continue;
+    const tagName = getElementTagIfNotScalar(node);
+    if (!tagName) continue;
     const localName = getLocalName(tagName);
-    if (
-      UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
-      localName === 'ParagraphStyleRange' ||
-      localName === 'CharacterStyleRange' ||
-      localName === 'Content'
-    ) {
+    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) || METADATA_FORBIDDEN_STORY_TAGS.has(localName)) {
       acc.unsupportedSet.add(localName);
     }
     scanAnalysisMetadataSubtree(getOrderedChildren(node, tagName), acc);
   }
 }
 
-function inspectAnalysisBrChildren(
+function recordAnalysisBreakNode(
   node: OrderedXmlNode,
   tagName: string,
   acc: StoryAnalysisAccumulator,
@@ -113,6 +117,28 @@ function inspectAnalysisBrChildren(
       break;
     }
   }
+  acc.paragraphMarkCount++;
+  acc.textChunks.push('\n');
+}
+
+function pushNonEmptyText(text: string, acc: StoryAnalysisAccumulator): void {
+  if (text) acc.textChunks.push(text);
+}
+
+function walkAnalysisContentChild(child: OrderedXmlNode, acc: StoryAnalysisAccumulator): void {
+  if ('__comment' in child) return;
+  if ('#text' in child) {
+    pushNonEmptyText(decodeXmlEntities(String(child['#text'] ?? '')), acc);
+    return;
+  }
+  if ('__cdata' in child) {
+    pushNonEmptyText(extractCdataText(child['__cdata']), acc);
+    return;
+  }
+  const childTag = getOrderedTagName(child);
+  if (!childTag || childTag.startsWith('?')) return;
+  acc.unsupportedSet.add(getLocalName(childTag));
+  walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
 }
 
 function walkAnalysisContent(
@@ -121,57 +147,81 @@ function walkAnalysisContent(
   acc: StoryAnalysisAccumulator,
 ): void {
   for (const child of getOrderedChildren(node, tagName)) {
-    if ('__comment' in child) continue;
-    if ('#text' in child) {
-      const raw = String(child['#text'] ?? '');
-      if (raw) acc.textChunks.push(decodeXmlEntities(raw));
-      continue;
-    }
-    if ('__cdata' in child) {
-      const raw = extractCdataText(child['__cdata']);
-      if (raw) acc.textChunks.push(raw);
-      continue;
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag || childTag.startsWith('?')) continue;
-    const localName = getLocalName(childTag);
+    walkAnalysisContentChild(child, acc);
+  }
+}
+
+function dispatchStyleRangeElement(
+  child: OrderedXmlNode,
+  childTag: string,
+  acc: StoryAnalysisAccumulator,
+  spec: StyleRangeWalkSpec,
+): void {
+  const localName = getLocalName(childTag);
+  if (localName === spec.primaryChildLocalName) {
+    spec.onPrimaryChild(child, childTag, acc);
+  } else if (localName === 'Br') {
+    recordAnalysisBreakNode(child, childTag, acc);
+  } else if (localName === 'Properties') {
+    scanAnalysisMetadataSubtree(getOrderedChildren(child, childTag), acc);
+  } else {
     acc.unsupportedSet.add(localName);
     walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
   }
 }
+
+function walkAnalysisStyleRangeChild(
+  child: OrderedXmlNode,
+  acc: StoryAnalysisAccumulator,
+  spec: StyleRangeWalkSpec,
+): void {
+  if (isTriviaNode(child)) return;
+  if ('#text' in child || '__cdata' in child) {
+    acc.unsupportedSet.add(spec.directTextCode);
+    return;
+  }
+  const childTag = getOrderedTagName(child);
+  if (!childTag) return;
+  dispatchStyleRangeElement(child, childTag, acc, spec);
+}
+
+function walkAnalysisStyleRange(
+  node: OrderedXmlNode,
+  tagName: string,
+  acc: StoryAnalysisAccumulator,
+  spec: StyleRangeWalkSpec,
+): void {
+  const styleVal = node[':@']?.[spec.styleAttrKey];
+  if (styleVal) spec.getStyleSet(acc).add(String(styleVal));
+
+  for (const child of getOrderedChildren(node, tagName)) {
+    walkAnalysisStyleRangeChild(child, acc, spec);
+  }
+}
+
+const CHARACTER_STYLE_RANGE_SPEC: StyleRangeWalkSpec = {
+  styleAttrKey: '@_AppliedCharacterStyle',
+  getStyleSet: (acc) => acc.appliedCStyles,
+  directTextCode: 'UncontainedCharacterText',
+  primaryChildLocalName: 'Content',
+  onPrimaryChild: walkAnalysisContent,
+};
 
 function walkAnalysisCharacterStyleRange(
   node: OrderedXmlNode,
   tagName: string,
   acc: StoryAnalysisAccumulator,
 ): void {
-  const attrs = node[':@'];
-  if (attrs?.['@_AppliedCharacterStyle']) {
-    acc.appliedCStyles.add(String(attrs['@_AppliedCharacterStyle']));
-  }
-  for (const child of getOrderedChildren(node, tagName)) {
-    if (isTriviaNode(child)) continue;
-    if ('#text' in child || '__cdata' in child) {
-      acc.unsupportedSet.add('UncontainedCharacterText');
-      continue;
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag) continue;
-    const localName = getLocalName(childTag);
-    if (localName === 'Content') {
-      walkAnalysisContent(child, childTag, acc);
-    } else if (localName === 'Br') {
-      inspectAnalysisBrChildren(child, childTag, acc);
-      acc.paragraphMarkCount++;
-      acc.textChunks.push('\n');
-    } else if (localName === 'Properties') {
-      scanAnalysisMetadataSubtree(getOrderedChildren(child, childTag), acc);
-    } else {
-      acc.unsupportedSet.add(localName);
-      walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
-    }
-  }
+  walkAnalysisStyleRange(node, tagName, acc, CHARACTER_STYLE_RANGE_SPEC);
 }
+
+const PARAGRAPH_STYLE_RANGE_SPEC: StyleRangeWalkSpec = {
+  styleAttrKey: '@_AppliedParagraphStyle',
+  getStyleSet: (acc) => acc.appliedPStyles,
+  directTextCode: 'DirectParagraphText',
+  primaryChildLocalName: 'CharacterStyleRange',
+  onPrimaryChild: walkAnalysisCharacterStyleRange,
+};
 
 function walkAnalysisParagraphStyleRange(
   node: OrderedXmlNode,
@@ -179,31 +229,32 @@ function walkAnalysisParagraphStyleRange(
   acc: StoryAnalysisAccumulator,
 ): void {
   acc.paragraphRangeCount++;
-  const attrs = node[':@'];
-  if (attrs?.['@_AppliedParagraphStyle']) {
-    acc.appliedPStyles.add(String(attrs['@_AppliedParagraphStyle']));
+  walkAnalysisStyleRange(node, tagName, acc, PARAGRAPH_STYLE_RANGE_SPEC);
+}
+
+function dispatchUnsupportedContainerNode(
+  node: OrderedXmlNode,
+  tagName: string,
+  acc: StoryAnalysisAccumulator,
+): void {
+  const localName = getLocalName(tagName);
+  if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+    acc.unsupportedSet.add(localName);
+    walkAnalysisUnsupportedContainer(getOrderedChildren(node, tagName), acc);
+    return;
   }
-  for (const child of getOrderedChildren(node, tagName)) {
-    if (isTriviaNode(child)) continue;
-    if ('#text' in child || '__cdata' in child) {
-      acc.unsupportedSet.add('DirectParagraphText');
-      continue;
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag) continue;
-    const localName = getLocalName(childTag);
-    if (localName === 'CharacterStyleRange') {
-      walkAnalysisCharacterStyleRange(child, childTag, acc);
-    } else if (localName === 'Br') {
-      inspectAnalysisBrChildren(child, childTag, acc);
-      acc.paragraphMarkCount++;
-      acc.textChunks.push('\n');
-    } else if (localName === 'Properties') {
-      scanAnalysisMetadataSubtree(getOrderedChildren(child, childTag), acc);
-    } else {
-      acc.unsupportedSet.add(localName);
-      walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
-    }
+  if (localName === 'ParagraphStyleRange') {
+    walkAnalysisParagraphStyleRange(node, tagName, acc);
+  } else if (localName === 'CharacterStyleRange') {
+    walkAnalysisCharacterStyleRange(node, tagName, acc);
+  } else if (localName === 'Content') {
+    walkAnalysisContent(node, tagName, acc);
+  } else if (localName === 'Br') {
+    recordAnalysisBreakNode(node, tagName, acc);
+  } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+    scanAnalysisMetadataSubtree(getOrderedChildren(node, tagName), acc);
+  } else {
+    walkAnalysisUnsupportedContainer(getOrderedChildren(node, tagName), acc);
   }
 }
 
@@ -212,29 +263,61 @@ function walkAnalysisUnsupportedContainer(
   acc: StoryAnalysisAccumulator,
 ): void {
   for (const node of nodes) {
-    if (isTriviaNode(node) || '#text' in node || '__cdata' in node) continue;
-    const tagName = getOrderedTagName(node);
-    if (!tagName || tagName.startsWith('?')) continue;
-    const localName = getLocalName(tagName);
-    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      acc.unsupportedSet.add(localName);
-      walkAnalysisUnsupportedContainer(getOrderedChildren(node, tagName), acc);
-    } else if (localName === 'ParagraphStyleRange') {
-      walkAnalysisParagraphStyleRange(node, tagName, acc);
-    } else if (localName === 'CharacterStyleRange') {
-      walkAnalysisCharacterStyleRange(node, tagName, acc);
-    } else if (localName === 'Content') {
-      walkAnalysisContent(node, tagName, acc);
-    } else if (localName === 'Br') {
-      inspectAnalysisBrChildren(node, tagName, acc);
-      acc.paragraphMarkCount++;
-      acc.textChunks.push('\n');
-    } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
-      scanAnalysisMetadataSubtree(getOrderedChildren(node, tagName), acc);
-    } else {
-      walkAnalysisUnsupportedContainer(getOrderedChildren(node, tagName), acc);
-    }
+    if (isTriviaNode(node)) continue;
+    const tagName = getElementTagIfNotScalar(node);
+    if (tagName) dispatchUnsupportedContainerNode(node, tagName, acc);
   }
+}
+
+interface StoryWalkState {
+  seenParagraph: boolean;
+  seenMetadataAfterParagraph: boolean;
+}
+
+function handleStoryParagraphRange(
+  child: OrderedXmlNode,
+  childTag: string,
+  state: StoryWalkState,
+  acc: StoryAnalysisAccumulator,
+): void {
+  if (state.seenMetadataAfterParagraph) acc.unsupportedSet.add('InterleavedStoryMetadata');
+  state.seenParagraph = true;
+  walkAnalysisParagraphStyleRange(child, childTag, acc);
+}
+
+function handleStoryMetadata(
+  child: OrderedXmlNode,
+  childTag: string,
+  state: StoryWalkState,
+  acc: StoryAnalysisAccumulator,
+): void {
+  if (state.seenParagraph) state.seenMetadataAfterParagraph = true;
+  scanAnalysisMetadataSubtree(getOrderedChildren(child, childTag), acc);
+}
+
+function processStoryChild(
+  child: OrderedXmlNode,
+  state: StoryWalkState,
+  acc: StoryAnalysisAccumulator,
+): void {
+  if (isTriviaNode(child)) return;
+  if ('#text' in child || '__cdata' in child) {
+    acc.unsupportedSet.add('DirectStoryText');
+    return;
+  }
+  const childTag = getOrderedTagName(child);
+  if (!childTag) return;
+  const localName = getLocalName(childTag);
+  if (localName === 'ParagraphStyleRange') {
+    handleStoryParagraphRange(child, childTag, state, acc);
+    return;
+  }
+  if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
+    handleStoryMetadata(child, childTag, state, acc);
+    return;
+  }
+  acc.unsupportedSet.add(localName);
+  walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
 }
 
 /**
@@ -243,6 +326,36 @@ function walkAnalysisUnsupportedContainer(
  * unsupported rich constructs (matching composer guards), and extracts `<Content>`
  * and `<Br/>` text in exact document order with XML entity decoding.
  */
+function createStoryAnalysisAccumulator(ambiguousRoot: boolean): StoryAnalysisAccumulator {
+  const unsupportedSet = new Set<string>();
+  if (ambiguousRoot) unsupportedSet.add('Story');
+  return {
+    appliedPStyles: new Set<string>(),
+    appliedCStyles: new Set<string>(),
+    unsupportedSet,
+    textChunks: [],
+    paragraphRangeCount: 0,
+    paragraphMarkCount: 0,
+  };
+}
+
+function toOrderedStoryAnalysis(
+  storyId: string,
+  storyAttrs: Record<string, string>,
+  acc: StoryAnalysisAccumulator,
+): OrderedStoryAnalysis {
+  return {
+    storyId,
+    storyTitle: storyAttrs['@_StoryTitle'] ? String(storyAttrs['@_StoryTitle']) : undefined,
+    fullText: acc.textChunks.join(''),
+    paragraphRangeCount: acc.paragraphRangeCount,
+    paragraphMarkCount: acc.paragraphMarkCount,
+    appliedParagraphStyles: Array.from(acc.appliedPStyles),
+    appliedCharacterStyles: Array.from(acc.appliedCStyles),
+    unsupportedConstructs: Array.from(acc.unsupportedSet),
+  };
+}
+
 export function analyzeStoryXml(
   sourceXml: string | ValidatedXmlDocument,
   entryPath = 'Story.xml',
@@ -255,60 +368,11 @@ export function analyzeStoryXml(
   const storyAttrs = storyNode[':@'] ?? {};
   const storyId = String(storyAttrs['@_Self'] || '');
   if (!storyId) return null;
-  const storyTitle = storyAttrs['@_StoryTitle'] ? String(storyAttrs['@_StoryTitle']) : undefined;
 
-  const acc: StoryAnalysisAccumulator = {
-    appliedPStyles: new Set<string>(),
-    appliedCStyles: new Set<string>(),
-    unsupportedSet: new Set<string>(),
-    textChunks: [],
-    paragraphRangeCount: 0,
-    paragraphMarkCount: 0,
-  };
-
-  if (ambiguousRoot) {
-    acc.unsupportedSet.add('Story');
+  const acc = createStoryAnalysisAccumulator(ambiguousRoot);
+  const walkState: StoryWalkState = { seenParagraph: false, seenMetadataAfterParagraph: false };
+  for (const child of getOrderedChildren(storyNode, storyTagName)) {
+    processStoryChild(child, walkState, acc);
   }
-
-  const storyChildren = getOrderedChildren(storyNode, storyTagName);
-  let seenParagraph = false;
-  let seenMetadataAfterParagraph = false;
-
-  for (const child of storyChildren) {
-    if (isTriviaNode(child)) continue;
-    if ('#text' in child || '__cdata' in child) {
-      acc.unsupportedSet.add('DirectStoryText');
-      continue;
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag) continue;
-    const localName = getLocalName(childTag);
-
-    if (localName === 'ParagraphStyleRange') {
-      if (seenMetadataAfterParagraph) {
-        acc.unsupportedSet.add('InterleavedStoryMetadata');
-      }
-      seenParagraph = true;
-      walkAnalysisParagraphStyleRange(child, childTag, acc);
-    } else if (STORY_METADATA_LOCAL_TAGS.has(localName)) {
-      if (seenParagraph) {
-        seenMetadataAfterParagraph = true;
-      }
-      scanAnalysisMetadataSubtree(getOrderedChildren(child, childTag), acc);
-    } else {
-      acc.unsupportedSet.add(localName);
-      walkAnalysisUnsupportedContainer(getOrderedChildren(child, childTag), acc);
-    }
-  }
-
-  return {
-    storyId,
-    storyTitle,
-    fullText: acc.textChunks.join(''),
-    paragraphRangeCount: acc.paragraphRangeCount,
-    paragraphMarkCount: acc.paragraphMarkCount,
-    appliedParagraphStyles: Array.from(acc.appliedPStyles),
-    appliedCharacterStyles: Array.from(acc.appliedCStyles),
-    unsupportedConstructs: Array.from(acc.unsupportedSet),
-  };
+  return toOrderedStoryAnalysis(storyId, storyAttrs, acc);
 }
