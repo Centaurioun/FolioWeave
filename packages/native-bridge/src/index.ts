@@ -25,3 +25,5 @@ export {
   inspectMockReadOnly,
   type NativeInspectionRequest,
 } from '@folioweave/renderer-contracts';
+export * from './controlled-fit.ts';
+export * from './issue-images.ts';

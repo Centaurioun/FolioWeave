@@ -1,3 +1,6 @@
+import { ComposedIdmlVerificationError } from '@folioweave/native-bridge';
+import { PdfProofExportError } from '@folioweave/native-bridge';
+import { TargetResolutionError } from '@folioweave/native-bridge';
 import { createHash } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import type { Express, Request, RequestHandler, Response } from 'express';
@@ -106,6 +109,18 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
         if (error instanceof Error && /^EXECUTION_AUTHORITY_[A-Z_]+$/.test(error.message)) {
           return sendFailure(res, 409, 'authority_refused');
+        }
+        if (action === 'execute') {
+          if (error instanceof ComposedIdmlVerificationError) {
+            if (error.message.includes('NATIVE_LINK_REVIEW_REQUIRED')) return sendFailure(res, 409, 'NATIVE_LINKS');
+            return sendFailure(res, 409, error.code);
+          }
+          if (error instanceof PdfProofExportError) return sendFailure(res, 409,
+            error.code === 'PDF_TEXT_COVERAGE_FAILED' ? 'PDF_TEXT_COVERAGE_FAILED' : 'NATIVE_PDF_FAILED');
+          if (error instanceof TargetResolutionError) return sendFailure(res, 409, 'NATIVE_HOST_UNAVAILABLE');
+          if (error instanceof Error && /^NATIVE_ISSUE_[A-Z_]+$/.test(error.message)) {
+            return sendFailure(res, 409, 'NATIVE_ISSUE_CHANGED');
+          }
         }
         return sendFailure(res, 500, 'authority_error');
       }

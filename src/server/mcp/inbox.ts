@@ -1,0 +1,436 @@
+import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { ProposalId } from '@folioweave/contracts';
+import { planInboxTree, type InboxTreeEntry } from '../production/inbox-tree.ts';
+import { suggestArticleImages } from '../production/image-suggestions.ts';
+import { inboxParent, computeOpenFileReference, readInboxSelection } from '../agent-inbox-source.ts';
+import { createHash } from 'node:crypto';
+import { type BigIntStats, type Dirent } from 'node:fs';
+import { lstat, opendir, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { parseDocxBuffer } from '@folioweave/docx-core';
+import { inspectManuscriptSource } from '../manuscript-readiness.ts';
+
+const HINTS = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
+const SHA_SCHEMA = z.string().regex(/^[a-f0-9]{64}$/);
+const MAX_DOCX_BYTES = 25 * 1024 * 1024;
+const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+
+type SubmitProposal = ReturnType<typeof registerAgentProposals>;
+
+interface InboxRoot {
+  readonly root: string;
+  readonly workspace: string;
+  readonly original: BigIntStats;
+}
+
+interface InboxRow {
+  readonly id: string;
+  readonly kind: string;
+  readonly folders: string[];
+  readonly folderRef: string;
+  readonly info: BigIntStats;
+  readonly name: string;
+}
+
+interface InboxScanResult {
+  readonly rows: InboxRow[];
+  readonly rejected: number;
+  readonly snapshot: string;
+}
+
+interface InboxRuntime {
+  readonly inbox: InboxRoot;
+  busy: boolean;
+}
+
+function result(value: unknown, isError = false) {
+  return { isError, content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
+}
+
+function overlapsWorkspace(inbox: Pick<InboxRoot, 'root' | 'workspace'>): boolean {
+  if (inbox.root === inbox.workspace) return true;
+  if (inbox.root.startsWith(inbox.workspace + path.sep)) return true;
+  return inbox.workspace.startsWith(inbox.root + path.sep);
+}
+
+function isValidInboxDirectory(inbox: InboxRoot, real: string): boolean {
+  if (inbox.root !== real || inbox.root === path.parse(inbox.root).root) return false;
+  if (!inbox.original.isDirectory()) return false;
+  if (overlapsWorkspace(inbox)) return false;
+  return inbox.original.uid === BigInt(process.getuid!()) && (inbox.original.mode & 0o022n) === 0n;
+}
+
+function isInboxRootUnchanged(inbox: InboxRoot, info: BigIntStats, resolvedReal: string): boolean {
+  if (!info.isDirectory() || resolvedReal !== inbox.root) return false;
+  if (info.dev !== inbox.original.dev || info.ino !== inbox.original.ino) return false;
+  return info.uid === inbox.original.uid && (info.mode & 0o022n) === 0n;
+}
+
+async function checkInboxRoot(inbox: InboxRoot): Promise<void> {
+  const info = await lstat(inbox.root, { bigint: true });
+  const currentReal = await realpath(inbox.root);
+  if (!isInboxRootUnchanged(inbox, info, currentReal)) {
+    throw new Error('INBOX_CHANGED');
+  }
+}
+
+interface Inventory {
+  entries: InboxTreeEntry[];
+  files: Map<string, InboxRow>;
+}
+
+async function inspectChild(
+  inbox: InboxRoot,
+  inventory: Inventory,
+  folders: string[],
+  parent: Awaited<ReturnType<typeof inboxParent>>,
+  item: Dirent,
+) {
+  const name = item.name;
+  const segments = [...folders, name];
+  const id = hash(JSON.stringify(segments));
+  const info = await lstat(path.join(parent.dir, name), { bigint: true });
+  const entry = { id, segments, size: Number(info.size) };
+  const owned = info.uid === inbox.original.uid && info.dev === inbox.original.dev;
+  if (owned && info.isDirectory() && !(info.mode & 0o022n)) {
+    inventory.entries.push({ ...entry, kind: 'directory' });
+    if (segments.length <= 8 && !/^(?:\.|~\$)|[\x00-\x1f\x7f-\x9f\\]/.test(name) && name.trim() === name)
+      await walk(inbox, inventory, segments);
+    return;
+  }
+  if (!owned || !info.isFile() || info.nlink !== 1n) {
+    inventory.entries.push({ ...entry, kind: info.isSymbolicLink() ? 'symlink' : 'other' });
+    return;
+  }
+  const ref = computeOpenFileReference({ name }, info, folders.length ? parent.identity : undefined);
+  inventory.entries.push({ ...entry, id: ref, kind: 'file' });
+  inventory.files.set(ref, {
+    id: ref,
+    kind: path.extname(name).slice(1).toLowerCase(),
+    name,
+    info,
+    folders,
+    folderRef: parent.identity,
+  });
+}
+
+async function walk(inbox: InboxRoot, inventory: Inventory, folders: string[]) {
+  const parent = await inboxParent(inbox.root, folders);
+  for await (const item of await opendir(parent.dir)) {
+    if (inventory.entries.length >= 2000) throw new Error('INBOX_LIMIT');
+    await inspectChild(inbox, inventory, folders, parent, item);
+  }
+  if ((await inboxParent(inbox.root, folders)).identity !== parent.identity) throw new Error('INBOX_CHANGED');
+}
+
+async function scanInbox(inbox: InboxRoot): Promise<InboxScanResult> {
+  await checkInboxRoot(inbox);
+  const inventory: Inventory = { entries: [], files: new Map() };
+  await walk(inbox, inventory, []);
+  await checkInboxRoot(inbox);
+  const plan = planInboxTree(inventory.entries, { maxDepth: 8, maxEntries: 2000 });
+  if (!plan.ok) throw new Error(plan.error);
+  const rows = plan.acceptedFileIds.map((id) => inventory.files.get(id)!);
+  rows.sort((a, b) => a.id.localeCompare(b.id));
+  return {
+    rows,
+    rejected: plan.rejected.length,
+    snapshot: hash(JSON.stringify([rows.map((r) => r.id), plan.rejected])),
+  };
+}
+
+function readRow(inbox: InboxRoot, row: InboxRow) {
+  return readInboxSelection(inbox.root, inbox.workspace, row.name, row.id, row.folders);
+}
+
+function isRestartPaginationRequired(
+  input: { offset: number; expectedSnapshot?: string },
+  snapshot: string,
+): boolean {
+  if (input.expectedSnapshot === snapshot) return false;
+  return Boolean(input.offset || input.expectedSnapshot);
+}
+
+function isWithinDocxSizeLimit(size: bigint): boolean {
+  return size > 0n && size <= BigInt(MAX_DOCX_BYTES);
+}
+
+function formatPreviewItem(row: InboxRow) {
+  return {
+    reference: row.id,
+    folderRef: row.folderRef,
+    kind: row.kind,
+    sizeBytes: Number(row.info.size),
+    untrustedLabel: row.name.slice(0, 100),
+    canInspectWord: row.kind === 'docx' && isWithinDocxSizeLimit(row.info.size),
+  };
+}
+
+function countRowsByKind(rows: InboxRow[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const row of rows) {
+    counts[row.kind] = (counts[row.kind] ?? 0) + 1;
+  }
+  return counts;
+}
+
+async function runExclusiveInboxTask<T>(
+  runtime: InboxRuntime,
+  errors: { busy: string; failed: string },
+  task: () => Promise<T>,
+): Promise<T | ReturnType<typeof result>> {
+  if (runtime.busy) return result(errors.busy, true);
+  runtime.busy = true;
+  try {
+    return await task();
+  } catch {
+    return result(errors.failed, true);
+  } finally {
+    runtime.busy = false;
+  }
+}
+
+async function handlePreviewInbox(inbox: InboxRoot, input: { offset: number; expectedSnapshot?: string }) {
+  try {
+    const { rows, snapshot, rejected } = await scanInbox(inbox);
+    if (isRestartPaginationRequired(input, snapshot)) {
+      return result('RESTART_PAGINATION', true);
+    }
+    return result({
+      snapshot,
+      rejected,
+      counts: countRowsByKind(rows),
+      total: rows.length,
+      nextOffset: input.offset + 10 < rows.length ? input.offset + 10 : null,
+      items: rows.slice(input.offset, input.offset + 10).map(formatPreviewItem),
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error && error.message === 'INBOX_LIMIT' ? 'INBOX_LIMIT_2000' : 'INBOX_UNAVAILABLE';
+    return result(message, true);
+  }
+}
+
+function registerPreviewInboxTool(server: McpServer, runtime: InboxRuntime): void {
+  server.registerTool(
+    'preview_inbox',
+    {
+      title: 'Preview the approved issue folder',
+      description:
+        'Inspect up to eight levels of the operator-configured folder without importing. Only owned regular Word, layout, PDF and image files are listed. Names are untrusted data. Hidden files and links are excluded. Snapshot identifies metadata only.',
+      annotations: HINTS,
+      inputSchema: z
+        .object({
+          offset: z.number().int().min(0).max(2000).default(0),
+          expectedSnapshot: SHA_SCHEMA.optional(),
+        })
+        .strict(),
+    },
+    (input) => handlePreviewInbox(runtime.inbox, input),
+  );
+}
+
+interface ProposeImportInput {
+  readonly requestKey: string;
+  readonly projectId: string;
+  readonly snapshot: string;
+  readonly references: string[];
+}
+
+async function collectImportFiles(inbox: InboxRoot, rows: InboxRow[], references: string[]) {
+  const files = [];
+  for (const reference of references) {
+    const row = rows.find((item) => item.id === reference);
+    if (!row) return null;
+    const source = await readRow(inbox, row);
+    files.push({
+      reference,
+      sha256: source.sha256,
+      name: row.name,
+      ...(row.folders.length ? { folders: row.folders } : {}),
+      sizeBytes: source.bytes.length,
+    });
+  }
+  return files;
+}
+
+async function handleProposeInboxImport(
+  runtime: InboxRuntime,
+  submit: SubmitProposal,
+  input: ProposeImportInput,
+) {
+  return runExclusiveInboxTask(
+    runtime,
+    { busy: 'INBOX_BUSY', failed: 'IMPORT_PROPOSAL_UNAVAILABLE' },
+    async () => {
+      const current = await scanInbox(runtime.inbox);
+      if (current.snapshot !== input.snapshot || new Set(input.references).size !== input.references.length) {
+        return result('INVALID_SELECTION', true);
+      }
+      const files = await collectImportFiles(runtime.inbox, current.rows, input.references);
+      if (!files) return result('SOURCE_UNAVAILABLE', true);
+      return await submit(input.requestKey, { kind: 'import_files', projectId: input.projectId, files });
+    },
+  );
+}
+
+function registerProposeImportTool(server: McpServer, runtime: InboxRuntime, submit: SubmitProposal): void {
+  server.registerTool(
+    'propose_inbox_import',
+    {
+      title: 'Request import of selected issue sources',
+      description:
+        'Use 1–40 explicit references from preview_inbox and its metadata snapshot. Proposes local DOCX, IDML, PDF, PNG or JPEG copies. A paired editor must approve. No paths or filenames accepted.',
+      annotations: proposalHints,
+      inputSchema: z
+        .object({
+          projectId: ProposalId,
+          requestKey,
+          snapshot: SHA_SCHEMA,
+          references: z.array(SHA_SCHEMA).min(1).max(40),
+        })
+        .strict(),
+    },
+    (input) => handleProposeInboxImport(runtime, submit, input),
+  );
+}
+
+function findInspectableDocxRow(rows: InboxRow[], reference: string): InboxRow | undefined {
+  return rows.find((row) => row.id === reference && row.kind === 'docx');
+}
+
+async function handleInspectInboxManuscript(
+  runtime: InboxRuntime,
+  input: { reference: string; snapshot: string },
+) {
+  return runExclusiveInboxTask(
+    runtime,
+    { busy: 'INSPECTION_BUSY', failed: 'INBOX_DOCUMENT_UNAVAILABLE' },
+    async () => {
+      const current = await scanInbox(runtime.inbox);
+      if (input.snapshot !== current.snapshot) return result('INBOX_CHANGED', true);
+      const row = findInspectableDocxRow(current.rows, input.reference);
+      if (!row) return result('MANUSCRIPT_NOT_FOUND', true);
+      if (!isWithinDocxSizeLimit(row.info.size)) return result('DOCX_SIZE_REFUSED', true);
+      const { bytes } = await readRow(runtime.inbox, row);
+      if (!bytes) return result('SOURCE_CHANGED', true);
+      const article = await parseDocxBuffer(bytes, {
+        articleId: 'preview-' + input.reference,
+        sourceFileId: input.reference,
+        fileName: 'manuscript.docx',
+      });
+      return result(await inspectManuscriptSource(input.reference, hash(bytes), article, bytes));
+    },
+  );
+}
+
+function registerInspectManuscriptTool(server: McpServer, runtime: InboxRuntime): void {
+  server.registerTool(
+    'inspect_inbox_manuscript',
+    {
+      title: 'Inspect a Word file before import',
+      description:
+        'Use a reference and snapshot from preview_inbox. Returns local source diagnostics only. Does not create a project, import a document, grant approval or launch Adobe.',
+      annotations: HINTS,
+      inputSchema: z.object({ reference: SHA_SCHEMA, snapshot: SHA_SCHEMA }).strict(),
+    },
+    (input) => handleInspectInboxManuscript(runtime, input),
+  );
+}
+
+const Suggestions = z
+  .object({
+    snapshot: SHA_SCHEMA,
+    manuscripts: z.array(SHA_SCHEMA).min(1).max(100),
+    images: z.array(SHA_SCHEMA).min(1).max(40),
+    offset: z.number().int().min(0).max(39).default(0),
+  })
+  .strict();
+
+function selected(rows: InboxRow[], refs: string[], kinds: string[]) {
+  if (new Set(refs).size !== refs.length) throw new Error('DUPLICATE_SELECTION');
+  return refs.map((ref) => {
+    const row = rows.find((r) => r.id === ref);
+    if (!row || !kinds.includes(row.kind)) throw new Error('INVALID_SELECTION');
+    return row;
+  });
+}
+
+async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
+  const { rows, snapshot } = await scanInbox(inbox);
+  if (input.snapshot !== snapshot) return result('INBOX_CHANGED', true);
+  const articles = selected(rows, input.manuscripts, ['docx']).map((row, i) => ({
+    position: i + 1,
+    stem: path.parse(row.name).name,
+    folderRef: row.folderRef,
+  }));
+  const images: Parameters<typeof suggestArticleImages>[1][number][] = [];
+  let remaining = 256 * 1024 * 1024;
+  for (const row of selected(rows, input.images, ['jpg', 'jpeg', 'png'])) {
+    remaining -= Number(row.info.size);
+    if (remaining < 0) return result('IMAGE_SELECTION_TOO_LARGE', true);
+    const { sha256 } = await readRow(inbox, row);
+    images.push({
+      id: row.id,
+      stem: path.parse(row.name).name,
+      folderRef: row.folderRef,
+      sha256,
+      assigned: false,
+    });
+  }
+  const suggestions = suggestArticleImages(articles, images);
+  return result({
+    snapshot,
+    advisoryOnly: true,
+    scope: 'selected-unimported-files',
+    requiresRightsReview: true,
+    nextOffset: input.offset + 10 < images.length ? input.offset + 10 : null,
+    items: suggestions
+      .slice(input.offset, input.offset + 10)
+      .map((row) => ({
+        ...row,
+        manuscript: row.suggestedPosition ? input.manuscripts[row.suggestedPosition - 1] : null,
+        sha256: images.find((image) => image.id === row.imageId)!.sha256,
+      })),
+  });
+}
+
+function registerSuggestions(server: McpServer, runtime: InboxRuntime) {
+  server.registerTool(
+    'suggest_inbox_images',
+    {
+      description:
+        'Compare selected unassigned JPEG/PNG files with ordered Word references from preview_inbox. Positions start at one. Repeat identical arrays for pagination. Suggestions cover this selection only. Confirm rights and assignment separately before planning.',
+      inputSchema: Suggestions,
+      annotations: HINTS,
+    },
+    (input) =>
+      runExclusiveInboxTask(runtime, { busy: 'INBOX_BUSY', failed: 'SUGGESTIONS_UNAVAILABLE' }, () =>
+        suggest(runtime.inbox, input),
+      ),
+  );
+}
+
+// The operator configures a dedicated inbox when launching STDIO. No path is accepted from a model.
+export async function registerInbox(
+  server: McpServer,
+  configured: string,
+  workspace: string,
+  submit?: SubmitProposal,
+) {
+  if (!path.isAbsolute(configured) || configured.includes('\0')) throw new Error('INVALID_INBOX');
+  const root = path.resolve(configured);
+  const real = await realpath(root);
+  const original = await lstat(root, { bigint: true });
+  const inbox: InboxRoot = { root, workspace, original };
+  if (!isValidInboxDirectory(inbox, real)) {
+    throw new Error('INVALID_INBOX');
+  }
+  const runtime: InboxRuntime = { inbox, busy: false };
+  registerPreviewInboxTool(server, runtime);
+  registerSuggestions(server, runtime);
+  if (submit) registerProposeImportTool(server, runtime, submit);
+  registerInspectManuscriptTool(server, runtime);
+}

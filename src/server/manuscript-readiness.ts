@@ -1,0 +1,322 @@
+import { createHash } from 'node:crypto';
+import {
+  ManuscriptReadinessSchema,
+  type ManuscriptIssue,
+  type ManuscriptReadiness,
+} from '@folioweave/contracts';
+import type { StructuredArticle, UploadedFileRecord } from '@folioweave/contracts';
+import type {
+  DocxFidelityBlock,
+  DocxFidelityIR,
+  DocxFidelityParagraphBlock,
+  DocxLossAccountingReport,
+  DocxLossFinding,
+} from '@folioweave/docx-core';
+import {
+  CompositionRefusalError,
+  compileArticleForComposition,
+  hasCompiledBlockContent,
+} from './compiled-manuscript-composition.ts';
+import type { ProjectRepository } from './repository.ts';
+
+type IssueMap = Map<ManuscriptIssue, ManuscriptReadiness['issues'][number]>;
+type CoverageReport = Awaited<ReturnType<typeof compileArticleForComposition>>['coverage'];
+
+const TRACKED_COVERAGE_KINDS = new Set([
+  'tracked_format',
+  'tracked_move',
+  'insertion',
+  'deletion',
+  'deleted_text',
+  'deleted_field',
+]);
+
+const PARAGRAPH_ARRAY_ISSUES: ReadonlyArray<{
+  key: 'noteReferences' | 'media' | 'hyperlinks' | 'fieldReferences';
+  issue: ManuscriptIssue;
+}> = [
+  { key: 'noteReferences', issue: 'note' },
+  { key: 'media', issue: 'media' },
+  { key: 'hyperlinks', issue: 'hyperlink' },
+  { key: 'fieldReferences', issue: 'field' },
+];
+
+function isInspectableDocxFile(
+  file: UploadedFileRecord | undefined,
+  projectId: string,
+): file is UploadedFileRecord {
+  if (!file) return false;
+  if (file.projectId !== projectId) return false;
+  return file.kind === 'docx';
+}
+
+export async function inspectProjectManuscript(
+  repository: ProjectRepository,
+  projectId: string,
+  fileId: string,
+) {
+  const file = repository.getFile(fileId);
+  if (!isInspectableDocxFile(file, projectId)) return null;
+  const available = file.status === 'parsed' || file.status === 'partially-parsed';
+  const bytes = available ? repository.getFileBuffer(fileId) : undefined;
+  const article = available ? repository.getArticleByFileId(fileId) : undefined;
+  const validBytes = bytes?.length === file.sizeBytes ? bytes : undefined;
+  return inspectManuscriptSource(fileId, file.sha256, article, validBytes);
+}
+
+function recordIssue(issues: IssueMap, code: ManuscriptIssue, position?: number): void {
+  const entry = issues.get(code) ?? { code, count: 0, firstSourcePositions: [] as number[] };
+  entry.count++;
+  issues.set(code, entry);
+  if (!position || entry.firstSourcePositions.length >= 5) return;
+  if (!entry.firstSourcePositions.includes(position)) {
+    entry.firstSourcePositions.push(position);
+  }
+}
+
+function buildReadinessResult(params: {
+  fileId: string;
+  sourceSha256: string;
+  status: ManuscriptReadiness['status'];
+  sourceBlocks: number | null;
+  articleBlocks: number;
+  issues: IssueMap;
+}): ManuscriptReadiness {
+  return ManuscriptReadinessSchema.parse({
+    fileId: params.fileId,
+    sourceSha256: params.sourceSha256,
+    status: params.status,
+    scope: 'docx-source-only',
+    sourceBlocks: params.sourceBlocks,
+    articleBlocks: params.articleBlocks,
+    issues: [...params.issues.values()],
+  });
+}
+
+function matchesSourceIdentity(params: {
+  fileId: string;
+  sourceSha256: string;
+  article: StructuredArticle;
+  bytes: Buffer;
+}): boolean {
+  const { fileId, sourceSha256, article, bytes } = params;
+  if (article.sourceFileId !== fileId) return false;
+  if (sourceSha256 !== article.sourceSha256) return false;
+  return createHash('sha256').update(bytes).digest('hex') === sourceSha256;
+}
+
+function aggregateCoverageEntry(
+  code: ManuscriptIssue,
+  findings: CoverageReport['findings'],
+): ManuscriptReadiness['issues'][number] {
+  const count = findings.reduce((total, finding) => total + finding.count, 0);
+  const firstSourcePositions = [...new Set(findings.flatMap((finding) => finding.positions))]
+    .sort((a, b) => a - b)
+    .slice(0, 5);
+  return { code, count, firstSourcePositions };
+}
+
+function recordCoverageIssues(issues: IssueMap, coverage: CoverageReport): boolean {
+  // A deletion-only paragraph may have no visible compiled content.
+  const tracked = coverage.findings.filter((finding) => TRACKED_COVERAGE_KINDS.has(finding.kind));
+  if (tracked.length) {
+    issues.set('revision', aggregateCoverageEntry('revision', tracked));
+  }
+  if (coverage.requiresReview) {
+    issues.set('editorial_structure', aggregateCoverageEntry('editorial_structure', coverage.findings));
+  }
+  return tracked.length > 0;
+}
+
+interface VisibleBlockContext<TBlock extends DocxFidelityBlock = DocxFidelityBlock> {
+  block: TBlock;
+  segment: StructuredArticle['segments'][number] | undefined;
+  position: number;
+  hasTrackedCoverage: boolean;
+  issues: IssueMap;
+}
+
+function hasParagraphRevisions(block: DocxFidelityParagraphBlock): boolean {
+  return block.revisions.length > 0 || block.runs.some((run) => run.revision != null);
+}
+
+function recordParagraphIssues(ctx: VisibleBlockContext<DocxFidelityParagraphBlock>): void {
+  const { block, segment, position, hasTrackedCoverage, issues } = ctx;
+  if (!segment || block.text !== segment.text) recordIssue(issues, 'paragraph_alignment', position);
+  for (const { key, issue } of PARAGRAPH_ARRAY_ISSUES) {
+    if (block[key].length) recordIssue(issues, issue, position);
+  }
+  if (!hasTrackedCoverage && hasParagraphRevisions(block)) recordIssue(issues, 'revision', position);
+  if (block.classification === 'unsupported') recordIssue(issues, 'unsupported_content', position);
+}
+
+function inspectVisibleBlock(ctx: VisibleBlockContext): void {
+  const { block, position, issues } = ctx;
+  if (block.kind === 'table') {
+    recordIssue(issues, 'table', position);
+    return;
+  }
+  if (block.kind !== 'paragraph') {
+    recordIssue(issues, 'unsupported_content', position);
+    return;
+  }
+  recordParagraphIssues({ ...ctx, block });
+}
+
+function inspectCompiledBlocks(params: {
+  ir: DocxFidelityIR;
+  article: StructuredArticle;
+  hasTrackedCoverage: boolean;
+  issues: IssueMap;
+}): Map<string, number> {
+  const { ir, article, hasTrackedCoverage, issues } = params;
+  const positions = new Map<string, number>();
+  let projected = 0;
+  for (const [index, block] of ir.blocks.entries()) {
+    const position = index + 1;
+    positions.set(block.id, position);
+    if (!hasCompiledBlockContent(block)) {
+      recordIssue(issues, 'blank_paragraph', position);
+      continue;
+    }
+    inspectVisibleBlock({
+      block,
+      segment: article.segments[projected++],
+      position,
+      hasTrackedCoverage,
+      issues,
+    });
+  }
+  if (!projected) recordIssue(issues, 'empty_manuscript');
+  if (projected !== article.segments.length) recordIssue(issues, 'paragraph_alignment');
+  return positions;
+}
+
+function hasIrNotes(ir: DocxFidelityIR): boolean {
+  if (ir.notes.references.length || ir.notes.definitions.length) return true;
+  return Boolean(ir.accounting.footnoteCount || ir.accounting.endnoteCount);
+}
+
+function hasIrMedia(ir: DocxFidelityIR): boolean {
+  return Boolean(ir.mediaLibrary.assets.length || ir.accounting.mediaAssetCount);
+}
+
+function recordDocumentAccountingIssues(ir: DocxFidelityIR, issues: IssueMap): void {
+  const checks: ReadonlyArray<[ManuscriptIssue, boolean]> = [
+    ['note', hasIrNotes(ir)],
+    ['media', hasIrMedia(ir)],
+    ['table', Boolean(ir.accounting.tableBlocks)],
+  ];
+  for (const [code, present] of checks) {
+    if (present && !issues.has(code)) recordIssue(issues, code);
+  }
+}
+
+function isCharacterStyleFinding(finding: DocxLossFinding): boolean {
+  if (finding.disposition !== 'review-required') return false;
+  return (
+    finding.construct.startsWith('character-style:') ||
+    finding.construct.startsWith('character-style-not-representable-in-native-placement:')
+  );
+}
+
+function classifyLossFinding(finding: DocxLossFinding): ManuscriptIssue {
+  if (isCharacterStyleFinding(finding)) return 'character_style';
+  const kind = finding.construct.split(':', 1)[0];
+  if (kind === 'paragraph-property') return 'paragraph_property';
+  if (kind === 'run-property') return 'run_property';
+  return finding.disposition === 'unsupported' ? 'unsupported_content' : 'review_required';
+}
+
+function recordLossReportIssues(params: {
+  lossReport: DocxLossAccountingReport;
+  ir: DocxFidelityIR;
+  positions: ReadonlyMap<string, number>;
+  issues: IssueMap;
+}): void {
+  const { lossReport, ir, positions, issues } = params;
+  for (const finding of lossReport.findings) {
+    if (finding.disposition === 'supported') continue;
+    const position = finding.blockId ? positions.get(finding.blockId) : undefined;
+    recordIssue(issues, classifyLossFinding(finding), position);
+  }
+  const hasUnsupported =
+    Boolean(ir.accounting.unsupportedBlocks) || lossReport.overallDisposition === 'unsupported';
+  if (hasUnsupported && !issues.has('unsupported_content')) {
+    recordIssue(issues, 'unsupported_content');
+  }
+}
+
+function resolveReadinessStatus(
+  issues: IssueMap,
+  overallDisposition: DocxLossAccountingReport['overallDisposition'],
+): ManuscriptReadiness['status'] {
+  const hasBlockingIssue = [...issues.keys()].some(
+    (code) => code !== 'character_style' && code !== 'blank_paragraph',
+  );
+  if (hasBlockingIssue) return 'blocked';
+  return issues.size || overallDisposition === 'review-required' ? 'review' : 'awaiting_layout';
+}
+
+async function compileAndAssessManuscript(params: {
+  article: StructuredArticle;
+  bytes: Buffer;
+  sourceSha256: string;
+  issues: IssueMap;
+}): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null }> {
+  const { article, bytes, sourceSha256, issues } = params;
+  const { compilation: { ir }, lossReport, coverage } = await compileArticleForComposition({
+    article,
+    sourceDocxBytes: bytes,
+  });
+  if (lossReport.sourceSha256 !== sourceSha256 || ir.fingerprints.sourceBytesSha256 !== sourceSha256) {
+    recordIssue(issues, 'identity_mismatch');
+    return { status: 'unavailable', sourceBlocks: null };
+  }
+  const hasTrackedCoverage = recordCoverageIssues(issues, coverage);
+  const positions = inspectCompiledBlocks({ ir, article, hasTrackedCoverage, issues });
+  recordDocumentAccountingIssues(ir, issues);
+  recordLossReportIssues({ lossReport, ir, positions, issues });
+  return {
+    status: resolveReadinessStatus(issues, lossReport.overallDisposition),
+    sourceBlocks: ir.blocks.length,
+  };
+}
+
+function resolveCompileErrorStatus(error: unknown, issues: IssueMap): ManuscriptReadiness['status'] {
+  if (error instanceof CompositionRefusalError && error.refusalCode === 'EMPTY_MANUSCRIPT') {
+    recordIssue(issues, 'empty_manuscript');
+    return 'blocked';
+  }
+  recordIssue(issues, 'compiler_error');
+  return 'unavailable';
+}
+
+// Never expose author text, XML names, paths, compiler exceptions or style values to an agent.
+export async function inspectManuscriptSource(
+  fileId: string,
+  sourceSha256: string,
+  article?: StructuredArticle,
+  bytes?: Buffer,
+): Promise<ManuscriptReadiness> {
+  const issues: IssueMap = new Map();
+  const articleBlocks = article?.segments.length ?? 0;
+  const finish = (status: ManuscriptReadiness['status'], sourceBlocks: number | null = null) =>
+    buildReadinessResult({ fileId, sourceSha256, status, sourceBlocks, articleBlocks, issues });
+
+  if (!bytes || !article) {
+    recordIssue(issues, 'source_unavailable');
+    return finish('unavailable');
+  }
+  if (!matchesSourceIdentity({ fileId, sourceSha256, article, bytes })) {
+    recordIssue(issues, 'identity_mismatch');
+    return finish('unavailable');
+  }
+
+  try {
+    const assessed = await compileAndAssessManuscript({ article, bytes, sourceSha256, issues });
+    return finish(assessed.status, assessed.sourceBlocks);
+  } catch (error) {
+    return finish(resolveCompileErrorStatus(error, issues));
+  }
+}

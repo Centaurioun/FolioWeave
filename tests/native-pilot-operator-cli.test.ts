@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -36,6 +36,7 @@ test('CLI token reader accepts only a private active token file and does not dis
   await rm(tokenPath);
   const unsafeToken = 'd'.repeat(64);
   await writeFile(tokenPath, `${unsafeToken}\n`, { mode: 0o644, flag: 'wx' });
+  await chmod(tokenPath, 0o644);
   await assert.rejects(readLocalApiToken(dataRoot), (error: unknown) => {
     assert.ok(error instanceof Error);
     assert.match(error.message, /unavailable or unsafe/);
@@ -69,7 +70,7 @@ test('pilot preparation fails closed before any request when the documented toke
   const targetPath = path.join(dataRoot, 'token-target');
   const cases: Array<{ name: string; setup: () => Promise<void> }> = [
     { name: 'absent token', setup: async () => undefined },
-    { name: 'group/world-readable token', setup: async () => { await writeFile(tokenPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o644, flag: 'wx' }); } },
+    { name: 'group/world-readable token', setup: async () => { await writeFile(tokenPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o644, flag: 'wx' }); await chmod(tokenPath, 0o644); } },
     { name: 'symlink token', setup: async () => { await writeFile(targetPath, `${LOCAL_API_TOKEN}\n`, { mode: 0o600, flag: 'wx' }); await symlink(targetPath, tokenPath); } },
     { name: 'malformed token content', setup: async () => { await writeFile(tokenPath, 'not-a-valid-token\n', { mode: 0o600, flag: 'wx' }); } },
   ];

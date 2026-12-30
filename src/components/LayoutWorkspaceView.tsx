@@ -531,7 +531,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
     .filter((record) => record.idmlSourceFileId === (activeReport?.fileId ?? ''))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const selectedPersistedComposition = completedCompositions.find((record) => record.compositionId === selectedCompositionId);
-  const activeComposedRecord = composedRecord?.projectId === projectId ? composedRecord.record : null;
+  const activeComposedRecord = composedRecord?.projectId === projectId && composedRecord.record.planId === plan?.planId && composedRecord.record.planVersion === plan?.version ? composedRecord.record : null;
   const shownComposition = activeComposedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
   const shownCompositionArticleCount = shownComposition && Array.isArray(shownComposition.articles) ? shownComposition.articles.length : 1;
 
