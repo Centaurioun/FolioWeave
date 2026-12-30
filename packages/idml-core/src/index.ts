@@ -169,6 +169,64 @@ function buildInspectionReport(params: {
   };
 }
 
+function parseIdmlArchiveStructure(
+  zipManifest: IdmlInspectionReport['zipManifest'],
+  rawFiles: ReadonlyMap<string, string>
+) {
+  const xmlParser = createSafeXmlParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+    parseTagValue: false,
+    trimValues: false,
+  });
+
+  const { findings, addFinding } = createFindingRecorder();
+  const { idmlVersion, layerVisibility, declaredSpreadOrder, declaredMasterOrder } =
+    parseDesignMapAndLayers(rawFiles, xmlParser, addFinding);
+
+  const spreadResolution = resolveSpreadsAndFrames({
+    zipManifest,
+    rawFiles,
+    xmlParser,
+    layerVisibility,
+    declaredSpreadOrder,
+    declaredMasterOrder,
+    addFinding,
+  });
+
+  const { stories, storyMap } = classifyIdmlStories({
+    zipManifest,
+    rawFiles,
+    storyReferences: spreadResolution.storyReferences,
+    addFinding,
+  });
+
+  validateStoryThreadingAndFinalizeSafety({
+    stories,
+    storyMap,
+    textFrames: spreadResolution.textFrames,
+    findings,
+    addFinding,
+  });
+
+  const { styles, swatches, fonts } = parseIdmlResources(rawFiles, xmlParser);
+
+  return {
+    idmlVersion,
+    spreads: spreadResolution.spreads,
+    textFrames: spreadResolution.textFrames,
+    imageFrames: spreadResolution.imageFrames,
+    spreadPageTransforms: spreadResolution.spreadPageTransforms,
+    duplicateSpreadPageIds: spreadResolution.duplicateSpreadPageIds,
+    nestedGroupFramesCount: spreadResolution.nestedGroupFramesCount,
+    stories,
+    styles,
+    swatches,
+    fonts,
+    findings,
+  };
+}
+
 export async function inspectIdmlArchiveSession(
   buffer: Buffer,
   options: IdmlParseOptions
@@ -187,68 +245,23 @@ export async function inspectIdmlArchiveSession(
 
   const { entries, totalUncompressedBytes, zipManifest, rawFiles } =
     await discoverIdmlArchive(buffer, limits);
-
-  const xmlParser = createSafeXmlParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    parseTagValue: false,
-    trimValues: false,
-  });
-
-  const { findings, addFinding } = createFindingRecorder();
-  const { idmlVersion, layerVisibility, declaredSpreadOrder, declaredMasterOrder } =
-    parseDesignMapAndLayers(rawFiles, xmlParser, addFinding);
-
-  const {
-    spreads,
-    textFrames,
-    imageFrames,
-    spreadPageTransforms,
-    duplicateSpreadPageIds,
-    storyReferences,
-    nestedGroupFramesCount,
-  } = resolveSpreadsAndFrames({
-    zipManifest,
-    rawFiles,
-    xmlParser,
-    layerVisibility,
-    declaredSpreadOrder,
-    declaredMasterOrder,
-    addFinding,
-  });
-
-  const { stories, storyMap } = classifyIdmlStories({
-    zipManifest,
-    rawFiles,
-    storyReferences,
-    addFinding,
-  });
-
-  validateStoryThreadingAndFinalizeSafety({
-    stories,
-    storyMap,
-    textFrames,
-    findings,
-    addFinding,
-  });
-
-  const { styles, swatches, fonts } = parseIdmlResources(rawFiles, xmlParser);
+  const parsed = parseIdmlArchiveStructure(zipManifest, rawFiles);
 
   const report = buildInspectionReport({
     options,
     sha256,
     totalUncompressedBytes,
-    idmlVersion,
+    idmlVersion: parsed.idmlVersion,
     zipManifest,
-    spreads,
-    stories,
-    textFrames,
-    imageFrames,
-    nestedGroupFramesCount,
-    styles,
-    swatches,
-    fonts,
-    findings,
+    spreads: parsed.spreads,
+    stories: parsed.stories,
+    textFrames: parsed.textFrames,
+    imageFrames: parsed.imageFrames,
+    nestedGroupFramesCount: parsed.nestedGroupFramesCount,
+    styles: parsed.styles,
+    swatches: parsed.swatches,
+    fonts: parsed.fonts,
+    findings: parsed.findings,
   });
 
   const validatedReport = IdmlInspectionReportSchema.parse(report);
@@ -258,15 +271,13 @@ export async function inspectIdmlArchiveSession(
     totalUncompressedBytes,
     entries,
     validatedReport,
-    spreadPageTransforms,
-    duplicateSpreadPageIds,
+    spreadPageTransforms: parsed.spreadPageTransforms,
+    duplicateSpreadPageIds: parsed.duplicateSpreadPageIds,
   });
 
-  if (scopeCache && cacheKey) {
-    if (scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
-      scopeCache.set(cacheKey, session);
-      return projectCachedSessionForOptions(session, options);
-    }
+  if (scopeCache && cacheKey && scopeCache.size < MAX_SCOPED_ARCHIVE_SESSIONS) {
+    scopeCache.set(cacheKey, session);
+    return projectCachedSessionForOptions(session, options);
   }
 
   return session;
