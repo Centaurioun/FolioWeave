@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -31,14 +31,14 @@ const SOURCES = 'source-bytes';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
-function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
-  return kind === 'source' || kind === 'derivative' || kind === 'report';
-}
-
 const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
 
 type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
+  return kind === 'source' || kind === 'derivative' || kind === 'report';
+}
 
 export interface VerifiedFileDigest {
   sizeBytes: number;
@@ -181,42 +181,79 @@ export async function pathExists(value: string): Promise<boolean> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
 
-export async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
-  const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
+type PrivateFileStat = Stats;
+
+function isPrivateRegularPathStat(stat: PrivateFileStat): boolean {
+  return (
+    stat.isFile() &&
+    !stat.isSymbolicLink() &&
+    stat.nlink === 1 &&
+    (stat.mode & 0o077) === 0 &&
+    ownedByCurrentUser(stat.uid)
+  );
+}
+
+function isPrivateRegularFdStat(stat: PrivateFileStat): boolean {
+  return (
+    stat.isFile() &&
+    stat.nlink === 1 &&
+    (stat.mode & 0o077) === 0 &&
+    ownedByCurrentUser(stat.uid)
+  );
+}
+
+function assertPrivateFileBeforeOpen(stat: PrivateFileStat, maxBytes: number, label: string): void {
+  if (!isPrivateRegularPathStat(stat) || stat.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
   }
+}
+
+function assertOpenedPrivateFileMatches(
+  before: PrivateFileStat,
+  after: PrivateFileStat,
+  maxBytes: number,
+  label: string,
+): void {
+  if (
+    !isPrivateRegularFdStat(after) ||
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    after.size > maxBytes
+  ) {
+    throw new Error(`${label} changed while being read`);
+  }
+}
+
+function assertFinalPrivateFileIdentity(
+  finalStat: PrivateFileStat,
+  expectedDev: number,
+  expectedIno: number,
+  expectedSize: number,
+  errorMessage: string,
+): void {
+  if (
+    !isPrivateRegularPathStat(finalStat) ||
+    finalStat.dev !== expectedDev ||
+    finalStat.ino !== expectedIno ||
+    finalStat.size !== expectedSize
+  ) {
+    throw new Error(errorMessage);
+  }
+}
+
+export async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
+  const before = await lstat(filePath);
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     const bytes = await handle.readFile();
     if (bytes.length !== after.size) {
       throw new Error(`${label} changed while being read`);
     }
     const finalPathStat = await lstat(filePath);
-    if (
-      !finalPathStat.isFile() ||
-      finalPathStat.isSymbolicLink() ||
-      finalPathStat.nlink !== 1 ||
-      (finalPathStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalPathStat.uid) ||
-      finalPathStat.dev !== after.dev ||
-      finalPathStat.ino !== after.ino ||
-      finalPathStat.size !== bytes.length
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalPathStat, after.dev, after.ino, bytes.length, `${label} changed while being read`);
     return bytes;
   } finally {
     await handle.close();
@@ -235,12 +272,7 @@ export async function writePrivateFileWithIdentity(filePath: string, bytes: Buff
   }
   await chmod(filePath, 0o600);
   const finalStat = await lstat(filePath);
-  if (
-    !finalStat.isFile() || finalStat.isSymbolicLink() || finalStat.nlink !== 1 || (finalStat.mode & 0o077) !== 0 ||
-    !ownedByCurrentUser(finalStat.uid) || finalStat.dev !== fdStat.dev || finalStat.ino !== fdStat.ino || finalStat.size !== bytes.length
-  ) {
-    throw new Error(`${filePath} changed while being written`);
-  }
+  assertFinalPrivateFileIdentity(finalStat, fdStat.dev, fdStat.ino, bytes.length, `${filePath} changed while being written`);
   return { sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), dev: fdStat.dev, ino: fdStat.ino };
 }
 
@@ -268,23 +300,11 @@ export async function streamHashPrivateFileWithIdentity(
   label: string,
 ): Promise<VerifiedFileIdentity> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
-    throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  }
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
     const hasher = createHash('sha256');
     let sizeBytes = 0;
@@ -301,18 +321,7 @@ export async function streamHashPrivateFileWithIdentity(
       throw new Error(`${label} changed while being read`);
     }
     const finalPathStat = await lstat(filePath);
-    if (
-      !finalPathStat.isFile() ||
-      finalPathStat.isSymbolicLink() ||
-      finalPathStat.nlink !== 1 ||
-      (finalPathStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalPathStat.uid) ||
-      finalPathStat.dev !== after.dev ||
-      finalPathStat.ino !== after.ino ||
-      finalPathStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalPathStat, after.dev, after.ino, sizeBytes, `${label} changed while being read`);
     return { sizeBytes, sha256: hasher.digest('hex'), dev: after.dev, ino: after.ino };
   } finally {
     await handle.close();
@@ -344,24 +353,12 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
   label: string,
 ): Promise<VerifiedFileIdentity> {
   const before = await lstat(sourcePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
-    throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  }
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const srcHandle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     const after = await srcHandle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     dstHandle = await open(
       destinationPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -392,18 +389,7 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
       throw new Error(`${label} changed while being read`);
     }
     const finalSrcStat = await lstat(sourcePath);
-    if (
-      !finalSrcStat.isFile() ||
-      finalSrcStat.isSymbolicLink() ||
-      finalSrcStat.nlink !== 1 ||
-      (finalSrcStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalSrcStat.uid) ||
-      finalSrcStat.dev !== after.dev ||
-      finalSrcStat.ino !== after.ino ||
-      finalSrcStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalSrcStat, after.dev, after.ino, sizeBytes, `${label} changed while being read`);
     await dstHandle.sync();
     const dstFdStat = await dstHandle.stat();
     if (!dstFdStat.isFile() || dstFdStat.nlink !== 1 || dstFdStat.size !== sizeBytes) {
@@ -413,18 +399,7 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
     dstHandle = undefined;
     await chmod(destinationPath, 0o600);
     const finalDstStat = await lstat(destinationPath);
-    if (
-      !finalDstStat.isFile() ||
-      finalDstStat.isSymbolicLink() ||
-      finalDstStat.nlink !== 1 ||
-      (finalDstStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalDstStat.uid) ||
-      finalDstStat.dev !== dstFdStat.dev ||
-      finalDstStat.ino !== dstFdStat.ino ||
-      finalDstStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being written`);
-    }
+    assertFinalPrivateFileIdentity(finalDstStat, dstFdStat.dev, dstFdStat.ino, sizeBytes, `${label} changed while being written`);
     return { sizeBytes, sha256: hasher.digest('hex'), dev: dstFdStat.dev, ino: dstFdStat.ino };
   } finally {
     if (dstHandle !== undefined) {
@@ -532,15 +507,13 @@ export async function verifyProjectStore(
 
   const manifestPath = join(root, WORKSPACE);
   const manifestBytes = await readPrivateManifestFile(manifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'workspace manifest');
-  const workspaceDigestKey = `${digestPrefix}${WORKSPACE}`;
-  const preVerifiedWorkspace = options.verifiedDigests?.get(workspaceDigestKey);
-  if (preVerifiedWorkspace !== undefined) {
-    const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
-    options.onFileHashed?.(workspaceDigestKey);
-    if (manifestBytes.length !== preVerifiedWorkspace.sizeBytes || actualSha256 !== preVerifiedWorkspace.sha256) {
-      throw new Error('Persisted workspace manifest integrity check failed');
-    }
-  }
+  verifyPreVerifiedManifestDigest(
+    manifestBytes,
+    `${digestPrefix}${WORKSPACE}`,
+    options.verifiedDigests,
+    options.onFileHashed,
+    'Persisted workspace manifest integrity check failed',
+  );
 
   const { projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
@@ -602,59 +575,38 @@ export async function verifyProjectStore(
   return { projectIds, filesById, verifiedBlobTotalBytes, dryRun };
 }
 
-/**
- * Standalone streaming cross-store verifier and normalizer for an application payload
- * (`projects-v1`, `artifacts-v1`, `native-jobs-v1`).
- *
- * Returns the exact relative paths modified or newly created during normalization so
- * callers can re-hash only the delta files instead of re-reading the entire corpus.
- */
-export async function verifyAndNormalizeApplicationPayload(
-  payload: string,
-  options: VerifyApplicationPayloadOptions = {},
-): Promise<ApplicationPayloadNormalizationResult> {
-  const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
-  for (const root of APP_STORE_ROOTS) {
-    await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
+function verifyPreVerifiedManifestDigest(
+  manifestBytes: Buffer,
+  digestKey: string,
+  verifiedDigests: ReadonlyMap<string, VerifiedFileDigest> | undefined,
+  onFileHashed: ((relativePath: string) => void) | undefined,
+  errorMessage: string,
+): void {
+  const preVerified = verifiedDigests?.get(digestKey);
+  if (preVerified === undefined) return;
+  const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+  onFileHashed?.(digestKey);
+  if (manifestBytes.length !== preVerified.sizeBytes || actualSha256 !== preVerified.sha256) {
+    throw new Error(errorMessage);
   }
+}
 
-  const modifiedPaths: string[] = [];
-  const addedPaths: string[] = [];
-
-  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
-  const projectRoot = join(payload, 'projects-v1');
-  const projectStoreResult = await verifyProjectStore(projectRoot, {
-    verifiedDigests: options.verifiedDigests,
-    digestKeyPrefix: 'projects-v1/',
-    maxFileBytes,
-    onFileHashed: options.onFileHashed,
-    dryRunRepositoryLoad: options.dryRunRepositoryLoad,
-    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
-    onRepositoryDryRun: options.onRepositoryDryRun,
-  });
-  const { projectIds } = projectStoreResult;
-
-  // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
-  const artifactRoot = join(payload, 'artifacts-v1');
-  const artifactManifestPath = join(artifactRoot, ARTIFACT_MANIFEST);
-  const artifactBytes = await readPrivateManifestFile(artifactManifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'artifact manifest');
-  const artifactManifestKey = `artifacts-v1/${ARTIFACT_MANIFEST}`;
-  const preVerifiedArtifactManifest = options.verifiedDigests?.get(artifactManifestKey);
-  if (preVerifiedArtifactManifest !== undefined) {
-    const actualSha256 = createHash('sha256').update(artifactBytes).digest('hex');
-    options.onFileHashed?.(artifactManifestKey);
-    if (artifactBytes.length !== preVerifiedArtifactManifest.sizeBytes || actualSha256 !== preVerifiedArtifactManifest.sha256) {
-      throw new Error('Artifact backup manifest integrity check failed');
-    }
-  }
-
+function parseAndIndexArtifactManifest(artifactBytes: Buffer): {
+  artifactRecords: NativeArtifactMetadata[];
+  artifactsById: Map<string, NativeArtifactMetadata>;
+  artifactsByKind: Map<ArtifactKind, Map<string, NativeArtifactMetadata>>;
+} {
   let artifactRecords: NativeArtifactMetadata[];
   try {
     const raw = JSON.parse(artifactBytes.toString('utf8')) as unknown;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
     const record = raw as Record<string, unknown>;
     const keys = Object.keys(record);
-    if (record.schemaVersion !== 1 || !Array.isArray(record.artifacts) || keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')) {
+    if (
+      record.schemaVersion !== 1 ||
+      !Array.isArray(record.artifacts) ||
+      keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')
+    ) {
       throw new Error();
     }
     artifactRecords = record.artifacts.map((item: unknown) => {
@@ -675,12 +627,41 @@ export async function verifyAndNormalizeApplicationPayload(
   ]);
 
   for (const entry of artifactRecords) {
-    if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
+    if (
+      !SAFE_ARTIFACT_ID.test(entry.artifactId) ||
+      !isSupportedArtifactKind(entry.kind) ||
+      artifactsById.has(entry.artifactId)
+    ) {
       throw new Error('Artifact backup manifest is invalid');
     }
     artifactsById.set(entry.artifactId, entry);
     artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
   }
+
+  return { artifactRecords, artifactsById, artifactsByKind };
+}
+
+async function verifyAndNormalizeArtifactStore(
+  artifactRoot: string,
+  projectIds: ReadonlySet<string>,
+  options: VerifyApplicationPayloadOptions,
+  maxFileBytes: number,
+  modifiedPaths: string[],
+): Promise<{
+  artifactsById: Map<string, NativeArtifactMetadata>;
+  sourceArtifacts: Map<string, NativeArtifactMetadata>;
+}> {
+  const artifactManifestPath = join(artifactRoot, ARTIFACT_MANIFEST);
+  const artifactBytes = await readPrivateManifestFile(artifactManifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'artifact manifest');
+  verifyPreVerifiedManifestDigest(
+    artifactBytes,
+    `artifacts-v1/${ARTIFACT_MANIFEST}`,
+    options.verifiedDigests,
+    options.onFileHashed,
+    'Artifact backup manifest integrity check failed',
+  );
+
+  const { artifactRecords, artifactsById, artifactsByKind } = parseAndIndexArtifactManifest(artifactBytes);
 
   const normalizedArtifactBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: artifactRecords }));
   if (Buffer.compare(normalizedArtifactBytes, artifactBytes) !== 0) {
@@ -734,25 +715,35 @@ export async function verifyAndNormalizeApplicationPayload(
     }
   }
 
-  // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
-  const nativeJobsRoot = join(payload, 'native-jobs-v1');
+  return { artifactsById, sourceArtifacts };
+}
+
+async function verifyAndNormalizeNativeJobStore(
+  nativeJobsRoot: string,
+  projectIds: ReadonlySet<string>,
+  artifactsById: ReadonlyMap<string, NativeArtifactMetadata>,
+  sourceArtifacts: ReadonlyMap<string, NativeArtifactMetadata>,
+  options: VerifyApplicationPayloadOptions,
+  maxFileBytes: number,
+  modifiedPaths: string[],
+  addedPaths: string[],
+): Promise<void> {
   const beforeNativeJobList = (await readdir(nativeJobsRoot)).sort();
   const beforeNativeJobNames = new Set(beforeNativeJobList);
   if (options.verifiedDigests !== undefined) {
     for (const name of beforeNativeJobList) {
       const relPath = `native-jobs-v1/${name}`;
       const preVerified = options.verifiedDigests.get(relPath);
-      if (preVerified !== undefined) {
-        let actual: VerifiedFileDigest;
-        try {
-          actual = await streamHashPrivateFile(join(nativeJobsRoot, name), maxFileBytes, relPath);
-        } catch {
-          throw new Error(`Native job backup integrity check failed: ${relPath}`);
-        }
-        options.onFileHashed?.(relPath);
-        if (actual.sizeBytes !== preVerified.sizeBytes || actual.sha256 !== preVerified.sha256) {
-          throw new Error(`Native job backup integrity check failed: ${relPath}`);
-        }
+      if (preVerified === undefined) continue;
+      let actual: VerifiedFileDigest;
+      try {
+        actual = await streamHashPrivateFile(join(nativeJobsRoot, name), maxFileBytes, relPath);
+      } catch {
+        throw new Error(`Native job backup integrity check failed: ${relPath}`);
+      }
+      options.onFileHashed?.(relPath);
+      if (actual.sizeBytes !== preVerified.sizeBytes || actual.sha256 !== preVerified.sha256) {
+        throw new Error(`Native job backup integrity check failed: ${relPath}`);
       }
     }
   }
@@ -804,6 +795,59 @@ export async function verifyAndNormalizeApplicationPayload(
       modifiedPaths.push(relPath);
     }
   }
+}
+
+/**
+ * Standalone streaming cross-store verifier and normalizer for an application payload
+ * (`projects-v1`, `artifacts-v1`, `native-jobs-v1`).
+ *
+ * Returns the exact relative paths modified or newly created during normalization so
+ * callers can re-hash only the delta files instead of re-reading the entire corpus.
+ */
+export async function verifyAndNormalizeApplicationPayload(
+  payload: string,
+  options: VerifyApplicationPayloadOptions = {},
+): Promise<ApplicationPayloadNormalizationResult> {
+  const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
+  for (const root of APP_STORE_ROOTS) {
+    await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
+  }
+
+  const modifiedPaths: string[] = [];
+  const addedPaths: string[] = [];
+
+  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
+  const projectStoreResult = await verifyProjectStore(join(payload, 'projects-v1'), {
+    verifiedDigests: options.verifiedDigests,
+    digestKeyPrefix: 'projects-v1/',
+    maxFileBytes,
+    onFileHashed: options.onFileHashed,
+    dryRunRepositoryLoad: options.dryRunRepositoryLoad,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
+  });
+  const { projectIds } = projectStoreResult;
+
+  // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
+  const { artifactsById, sourceArtifacts } = await verifyAndNormalizeArtifactStore(
+    join(payload, 'artifacts-v1'),
+    projectIds,
+    options,
+    maxFileBytes,
+    modifiedPaths,
+  );
+
+  // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
+  await verifyAndNormalizeNativeJobStore(
+    join(payload, 'native-jobs-v1'),
+    projectIds,
+    artifactsById,
+    sourceArtifacts,
+    options,
+    maxFileBytes,
+    modifiedPaths,
+    addedPaths,
+  );
 
   return {
     modifiedPaths: modifiedPaths.sort(),
