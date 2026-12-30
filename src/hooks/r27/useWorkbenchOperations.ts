@@ -47,6 +47,72 @@ function persistIssuePlanId(storageKey: string, planId: string): void {
   }
 }
 
+function resolvePreferredIssuePlanId(
+  issueSelection: { projectId: string; planId: string } | null,
+  selectedProjectId: string,
+  issueStorageKey: string
+): string | null {
+  if (issueSelection?.projectId === selectedProjectId) return issueSelection.planId;
+  if (!selectedProjectId) return null;
+  return readStoredIssuePlanId(issueStorageKey);
+}
+
+function findFirstPlanArticleId(plan: VersionedIssuePlan): string | null {
+  const first = [...plan.articles].sort((a, b) => a.position - b.position)[0];
+  return first?.articleId ?? null;
+}
+
+function resolveSingleTargetLayout(
+  plan: VersionedIssuePlan,
+  activeSnapshot: WorkspaceSnapshot | null
+): string | undefined {
+  const layouts = new Set(
+    plan.articles.flatMap((article) =>
+      article.targetIssueFileId ? [article.targetIssueFileId] : []
+    )
+  );
+  if (layouts.size !== 1) return undefined;
+  const [layout] = layouts;
+  return layout && activeSnapshot?.idmlReports[layout] ? layout : undefined;
+}
+
+function isPlanAndLayoutAligned(
+  activeIssuePlan: VersionedIssuePlan | null,
+  targetProjectId: string,
+  input: IssueCompositionRequest,
+  layout: UploadedFileRecord | undefined
+): boolean {
+  if (!activeIssuePlan || !layout) return false;
+  if (activeIssuePlan.projectId !== targetProjectId || input.projectId !== targetProjectId) {
+    return false;
+  }
+  if (activeIssuePlan.planId !== input.planId || activeIssuePlan.version !== input.planVersion) {
+    return false;
+  }
+  return layout.sha256 === input.idmlSourceSha256;
+}
+
+function assertArticleMatchesSnapshot(
+  activeSnapshot: WorkspaceSnapshot,
+  item: IssueCompositionRequest['articles'][number]
+): void {
+  const article = activeSnapshot.articles.find(
+    (candidate) => candidate.articleId === item.articleId
+  );
+  const docx = activeSnapshot.files.find(
+    (file) => file.fileId === item.docxFileId && file.kind === 'docx'
+  );
+  const mismatch =
+    !article ||
+    !docx ||
+    article.sourceFileId !== item.docxFileId ||
+    article.sourceSha256 !== item.docxSha256 ||
+    docx.sha256 !== item.docxSha256;
+  if (mismatch) {
+    throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
+  }
+}
+
 function assertComposeIssuePreconditions(
   activeSnapshot: WorkspaceSnapshot | null,
   activeIssuePlan: VersionedIssuePlan | null,
@@ -59,33 +125,77 @@ function assertComposeIssuePreconditions(
   const layout = activeSnapshot.files.find(
     (file) => file.fileId === input.idmlSourceFileId && file.kind === 'idml'
   );
-  if (
-    !activeIssuePlan ||
-    activeIssuePlan.projectId !== targetProjectId ||
-    activeIssuePlan.planId !== input.planId ||
-    activeIssuePlan.version !== input.planVersion ||
-    input.projectId !== targetProjectId ||
-    !layout ||
-    layout.sha256 !== input.idmlSourceSha256
-  ) {
+  if (!isPlanAndLayoutAligned(activeIssuePlan, targetProjectId, input, layout)) {
     throw new Error('Proje, kaynak IDML veya sayı planı onaylanan tekliften sonra değişti.');
   }
   for (const item of input.articles) {
-    const article = activeSnapshot.articles.find(
-      (candidate) => candidate.articleId === item.articleId
-    );
-    const docx = activeSnapshot.files.find(
-      (file) => file.fileId === item.docxFileId && file.kind === 'docx'
-    );
-    if (
-      !article ||
-      !docx ||
-      article.sourceFileId !== item.docxFileId ||
-      article.sourceSha256 !== item.docxSha256 ||
-      docx.sha256 !== item.docxSha256
-    ) {
-      throw new Error(`Makale ${item.articleId} kaynağı onaylanan tekliften sonra değişti.`);
+    assertArticleMatchesSnapshot(activeSnapshot, item);
+  }
+}
+
+type ImportFolderItem = Parameters<ImportFolder>[1][number];
+type ImportFolderNotify = Parameters<ImportFolder>[3];
+
+async function readStableFileCopy(item: ImportFolderItem): Promise<File | null> {
+  try {
+    const copy = new File([await item.file.arrayBuffer()], item.file.name, {
+      type: item.file.type,
+    });
+    return (await folderDigest(copy)) === item.sha256 ? copy : null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyUploadOutcome(result: {
+  file: UploadedFileRecord;
+  artifactStorage?: { status?: string };
+}): 'rejected' | 'storage' | 'partial' | 'added' {
+  if (result.file.status !== 'parsed' && result.file.status !== 'partially-parsed') {
+    return 'rejected';
+  }
+  if (result.artifactStorage?.status === 'failed') return 'storage';
+  if (result.file.status === 'partially-parsed') return 'partial';
+  return 'added';
+}
+
+async function importSingleFolderItem(
+  context: {
+    apiClient: typeof api;
+    projectId: string;
+    op: WorkspaceOperationHandle;
+    signal: AbortSignal;
+    known: Set<string>;
+    notify: ImportFolderNotify;
+  },
+  item: ImportFolderItem
+): Promise<boolean> {
+  const { apiClient, projectId, op, signal, known, notify } = context;
+  if (signal.aborted || !op.isCurrent()) return false;
+  if (known.has(item.sha256)) {
+    notify(item.position, 'duplicate');
+    return true;
+  }
+  const copy = await readStableFileCopy(item);
+  if (!copy) {
+    notify(item.position, 'changed');
+    return true;
+  }
+  if (signal.aborted || !op.isCurrent()) return false;
+  try {
+    const result = await apiClient.uploadFile(projectId, copy);
+    if (!op.isCurrent()) return false;
+    if (result.file.projectId !== projectId || result.file.sha256 !== item.sha256) {
+      notify(item.position, 'uncertain');
+      return false;
     }
+    const outcome = classifyUploadOutcome(result);
+    if (outcome !== 'rejected') known.add(item.sha256);
+    notify(item.position, outcome);
+    return true;
+  } catch {
+    if (op.isCurrent()) notify(item.position, 'uncertain');
+    return false;
   }
 }
 
@@ -195,48 +305,10 @@ export function useWorkbenchOperations({
           .filter((file) => file.status === 'parsed' || file.status === 'partially-parsed')
           .map((file) => file.sha256)
       );
+      const context = { apiClient, projectId, op, signal, known, notify };
       for (const item of items) {
-        if (signal.aborted || !op.isCurrent()) break;
-        if (known.has(item.sha256)) {
-          notify(item.position, 'duplicate');
-          continue;
-        }
-        let copy: File;
-        try {
-          copy = new File([await item.file.arrayBuffer()], item.file.name, { type: item.file.type });
-          if ((await folderDigest(copy)) !== item.sha256) {
-            notify(item.position, 'changed');
-            continue;
-          }
-        } catch {
-          notify(item.position, 'changed');
-          continue;
-        }
-        if (signal.aborted || !op.isCurrent()) break;
-        try {
-          const result = await apiClient.uploadFile(projectId, copy);
-          if (!op.isCurrent()) break;
-          if (result.file.projectId !== projectId || result.file.sha256 !== item.sha256) {
-            notify(item.position, 'uncertain');
-            break;
-          }
-          if (result.file.status !== 'parsed' && result.file.status !== 'partially-parsed') {
-            notify(item.position, 'rejected');
-            continue;
-          }
-          known.add(item.sha256);
-          notify(
-            item.position,
-            result.artifactStorage?.status === 'failed'
-              ? 'storage'
-              : result.file.status === 'partially-parsed'
-                ? 'partial'
-                : 'added'
-          );
-        } catch {
-          if (op.isCurrent()) notify(item.position, 'uncertain');
-          break;
-        }
+        const shouldContinue = await importSingleFolderItem(context, item);
+        if (!shouldContinue) break;
       }
     } finally {
       try {
@@ -327,12 +399,11 @@ export function useWorkbenchOperations({
     planId: string;
   } | null>(null);
   const issueStorageKey = 'folioweave.activeIssue.' + selectedProjectId;
-  const preferredId =
-    issueSelection?.projectId === selectedProjectId
-      ? issueSelection.planId
-      : selectedProjectId
-        ? readStoredIssuePlanId(issueStorageKey)
-        : null;
+  const preferredId = resolvePreferredIssuePlanId(
+    issueSelection,
+    selectedProjectId,
+    issueStorageKey
+  );
   const activeIssuePlan =
     activeSnapshot?.issuePlans.find((plan) => plan.planId === preferredId) ??
     activeSnapshot?.issuePlans[0] ??
@@ -347,13 +418,9 @@ export function useWorkbenchOperations({
     setIssueSelection({ projectId: selectedProjectId, planId });
     persistIssuePlanId(issueStorageKey, planId);
     setDesignerSelection(null);
-    const first = [...plan.articles].sort((a, b) => a.position - b.position)[0];
-    setSelectedArticleId(first?.articleId ?? null);
-    const layouts = new Set(
-      plan.articles.flatMap((a) => (a.targetIssueFileId ? [a.targetIssueFileId] : []))
-    );
-    const layout = layouts.size === 1 ? [...layouts][0] : undefined;
-    if (layout && activeSnapshot?.idmlReports[layout]) setSelectedIdmlFileId(layout);
+    setSelectedArticleId(findFirstPlanArticleId(plan));
+    const singleLayout = resolveSingleTargetLayout(plan, activeSnapshot);
+    if (singleLayout) setSelectedIdmlFileId(singleLayout);
     setSelectedPdfFileId('');
   }
 
@@ -424,16 +491,13 @@ export function useWorkbenchOperations({
       });
     } catch (err) {
       if (!op.isCurrent()) return;
-      if ((err as Error).message === 'AI_CONSENT_CANCELLED') {
-        setStatusBanner({
-          type: 'info',
-          text: 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.',
-        });
-        return;
-      }
+      const message = (err as Error).message;
       setStatusBanner({
         type: 'info',
-        text: (err as Error).message,
+        text:
+          message === 'AI_CONSENT_CANCELLED'
+            ? 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.'
+            : message,
       });
     } finally {
       op.finish();
