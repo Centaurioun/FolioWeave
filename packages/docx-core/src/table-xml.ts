@@ -1,7 +1,22 @@
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
+
 const MAX_XML_WALK_NODES = 500_000;
 const MAX_XML_WALK_DEPTH = 64;
+
+const IGNORED_PARAGRAPH_TAGS = new Set(['pPr', 'rPr', 'del', 'moveFrom', 'delText']);
+const UNSUPPORTED_PARAGRAPH_TAGS = new Set(['AlternateContent', 'drawing', 'pict', 'instrText']);
+const NOTE_REFERENCE_TAGS = new Set(['footnoteReference', 'endnoteReference']);
+const INLINE_TEXT_BY_TAG: Readonly<Record<string, string>> = {
+  tab: '\t',
+  ptab: '\t',
+  br: '\n',
+  cr: '\n',
+  softHyphen: '\u00ad',
+  noBreakHyphen: '\u2011',
+};
+
 export type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+
 export interface ResourceBudget {
   nodesVisited: number;
   exceeded: boolean;
@@ -16,7 +31,20 @@ export interface RawParagraphNoteRef {
   anchorUtf16: number;
 }
 
-interface ExtractedParagraphInfo {
+export interface ExtractedParagraphInfo {
+  text: string;
+  noteRefs: RawParagraphNoteRef[];
+  issues: string[];
+}
+
+export interface RootTableInspection {
+  tables: XmlNode[];
+  hasUnexpectedSiblings: boolean;
+}
+
+interface ParagraphWalkState {
+  path: string;
+  budget: ResourceBudget;
   text: string;
   noteRefs: RawParagraphNoteRef[];
   issues: string[];
@@ -24,6 +52,13 @@ interface ExtractedParagraphInfo {
 
 export function nodeTag(node: XmlNode): string | null {
   return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null;
+}
+
+export function localTagName(node: XmlNode): string | null {
+  const name = nodeTag(node);
+  if (!name) return null;
+  const separatorIndex = name.lastIndexOf(':');
+  return separatorIndex === -1 ? name : name.slice(separatorIndex + 1);
 }
 
 export function children(node: XmlNode): XmlNode[] {
@@ -34,8 +69,7 @@ export function children(node: XmlNode): XmlNode[] {
 }
 
 export function is(node: XmlNode, localName: string): boolean {
-  const name = nodeTag(node);
-  return name === localName || name?.endsWith(`:${localName}`) === true;
+  return localTagName(node) === localName;
 }
 
 export function attr(node: XmlNode, localName: string): string | null {
@@ -47,6 +81,10 @@ export function attr(node: XmlNode, localName: string): string | null {
 
 export function unique(values: string[]): string[] {
   return [...new Set(values)];
+}
+
+export function hasNonEmptyText(node: XmlNode): boolean {
+  return '#text' in node && String(node['#text'] ?? '').trim().length > 0;
 }
 
 export function consumeNode(budget: ResourceBudget, path: string, unsupported: string[]): boolean {
@@ -66,14 +104,19 @@ export function parseStrictNonNegativeInt(raw: string | null): number | null {
   return Number.isSafeInteger(value) ? value : null;
 }
 
+function isSeparatorNoteType(typeAttr: string | null): boolean {
+  if (typeAttr === null) return false;
+  return typeAttr === 'separator' || typeAttr.includes('Separator');
+}
+
+function isInvalidNoteIdValue(rawId: string | null): boolean {
+  if (rawId === null || rawId.length === 0) return true;
+  if (rawId !== rawId.trim()) return true;
+  return rawId === '0' || rawId === '-1';
+}
+
 function isReservedOrInvalidNoteId(rawId: string | null, typeAttr: string | null): boolean {
-  if (rawId === null) return true;
-  if (rawId.length === 0 || rawId !== rawId.trim()) return true;
-  if (rawId === '0' || rawId === '-1') return true;
-  if (typeAttr === 'separator' || typeAttr === 'continuationSeparator' || Boolean(typeAttr?.includes('Separator'))) {
-    return true;
-  }
-  return false;
+  return isInvalidNoteIdValue(rawId) || isSeparatorNoteType(typeAttr);
 }
 
 function extractDirectText(nodes: XmlNode[]): string {
@@ -87,12 +130,70 @@ function extractDirectText(nodes: XmlNode[]): string {
 }
 
 function isValidSymbolCodePoint(codePoint: number): boolean {
-  return (
-    Number.isInteger(codePoint) &&
-    codePoint > 0 &&
-    codePoint <= 0x10ffff &&
-    !(codePoint >= 0xd800 && codePoint <= 0xdfff)
-  );
+  if (!Number.isInteger(codePoint)) return false;
+  if (codePoint <= 0 || codePoint > 0x10ffff) return false;
+  return codePoint < 0xd800 || codePoint > 0xdfff;
+}
+
+function appendSymbolCharacter(node: XmlNode, state: ParagraphWalkState): void {
+  const rawChar = attr(node, 'char');
+  const isHex = rawChar !== null && /^[0-9a-fA-F]+$/.test(rawChar);
+  const codePoint = isHex ? Number.parseInt(rawChar, 16) : NaN;
+  if (isValidSymbolCodePoint(codePoint)) {
+    state.text += String.fromCodePoint(codePoint);
+    return;
+  }
+  state.issues.push(`table-cell-symbol-invalid:${state.path}`);
+}
+
+function appendNoteReference(node: XmlNode, local: string, state: ParagraphWalkState): void {
+  const kind = local === 'endnoteReference' ? 'endnote' : 'footnote';
+  const rawId = attr(node, 'id');
+  const typeAttr = attr(node, 'type');
+  state.noteRefs.push({
+    kind,
+    noteId: isReservedOrInvalidNoteId(rawId, typeAttr) ? null : rawId,
+    anchorUtf16: state.text.length,
+  });
+}
+
+function visitParagraphNode(node: XmlNode, depth: number, state: ParagraphWalkState): void {
+  const local = localTagName(node);
+  if (local === null || IGNORED_PARAGRAPH_TAGS.has(local)) return;
+  if (UNSUPPORTED_PARAGRAPH_TAGS.has(local)) {
+    state.issues.push(`table-cell-paragraph-unsupported:${nodeTag(node) ?? 'unknown'}:${state.path}`);
+    return;
+  }
+  if (local === 't') {
+    state.text += extractDirectText(children(node));
+    return;
+  }
+  if (local in INLINE_TEXT_BY_TAG) {
+    state.text += INLINE_TEXT_BY_TAG[local];
+    return;
+  }
+  if (local === 'sym') {
+    appendSymbolCharacter(node, state);
+    return;
+  }
+  if (NOTE_REFERENCE_TAGS.has(local)) {
+    appendNoteReference(node, local, state);
+    return;
+  }
+  walkParagraphNodes(children(node), depth + 1, state);
+}
+
+function walkParagraphNodes(nodes: XmlNode[], depth: number, state: ParagraphWalkState): void {
+  if (state.budget.exceeded) return;
+  if (depth > MAX_XML_WALK_DEPTH) {
+    state.issues.push(`table-paragraph-xml-depth-exceeded:${state.path}`);
+    return;
+  }
+  for (const node of nodes) {
+    if (!consumeNode(state.budget, state.path, state.issues)) return;
+    if ('#text' in node) continue;
+    visitParagraphNode(node, depth, state);
+  }
 }
 
 export function extractAcceptedParagraphInfo(
@@ -100,87 +201,38 @@ export function extractAcceptedParagraphInfo(
   path: string,
   budget: ResourceBudget,
 ): ExtractedParagraphInfo {
-  let text = '';
-  const noteRefs: RawParagraphNoteRef[] = [];
-  const issues: string[] = [];
-
-  const walk = (nodes: XmlNode[], depth: number): void => {
-    if (budget.exceeded) return;
-    if (depth > MAX_XML_WALK_DEPTH) {
-      issues.push(`table-paragraph-xml-depth-exceeded:${path}`);
-      return;
-    }
-    for (const node of nodes) {
-      if (!consumeNode(budget, path, issues)) return;
-      if ('#text' in node) continue;
-      if (is(node, 'pPr') || is(node, 'rPr') || is(node, 'del') || is(node, 'moveFrom') || is(node, 'delText')) {
-        continue;
-      }
-      if (is(node, 'AlternateContent') || is(node, 'drawing') || is(node, 'pict') || is(node, 'instrText')) {
-        issues.push(`table-cell-paragraph-unsupported:${nodeTag(node) ?? 'unknown'}:${path}`);
-        continue;
-      }
-      if (is(node, 't')) {
-        text += extractDirectText(children(node));
-      } else if (is(node, 'tab') || is(node, 'ptab')) {
-        text += '\t';
-      } else if (is(node, 'br') || is(node, 'cr')) {
-        text += '\n';
-      } else if (is(node, 'softHyphen')) {
-        text += '\u00ad';
-      } else if (is(node, 'noBreakHyphen')) {
-        text += '\u2011';
-      } else if (is(node, 'sym')) {
-        const rawChar = attr(node, 'char');
-        const codePoint = rawChar && /^[0-9a-fA-F]+$/.test(rawChar) ? Number.parseInt(rawChar, 16) : NaN;
-        if (isValidSymbolCodePoint(codePoint)) {
-          text += String.fromCodePoint(codePoint);
-        } else {
-          issues.push(`table-cell-symbol-invalid:${path}`);
-        }
-      } else if (is(node, 'footnoteReference') || is(node, 'endnoteReference')) {
-        const kind = is(node, 'endnoteReference') ? 'endnote' : 'footnote';
-        const rawId = attr(node, 'id');
-        const typeAttr = attr(node, 'type');
-        noteRefs.push({
-          kind,
-          noteId: isReservedOrInvalidNoteId(rawId, typeAttr) ? null : rawId,
-          anchorUtf16: text.length,
-        });
-      } else {
-        walk(children(node), depth + 1);
-      }
-    }
-  };
-
-  walk(children(paragraphNode), 0);
-  return { text, noteRefs, issues };
+  const state: ParagraphWalkState = { path, budget, text: '', noteRefs: [], issues: [] };
+  walkParagraphNodes(children(paragraphNode), 0, state);
+  return { text: state.text, noteRefs: state.noteRefs, issues: state.issues };
 }
 
-export function getRootTableInspection(xml: string): { tables: XmlNode[]; hasUnexpectedSiblings: boolean } {
+function inspectWrapperChildren(wrapper: XmlNode, result: RootTableInspection): void {
+  for (const child of children(wrapper)) {
+    if ('#text' in child) {
+      if (hasNonEmptyText(child)) result.hasUnexpectedSiblings = true;
+      continue;
+    }
+    if (is(child, 'tbl')) {
+      result.tables.push(child);
+    } else if (!is(child, 'sectPr')) {
+      result.hasUnexpectedSiblings = true;
+    }
+  }
+}
+
+export function getRootTableInspection(xml: string): RootTableInspection {
   const roots = parseSafeDocxXml<XmlNode[]>(xml, 'word/document.xml#table');
-  const tables: XmlNode[] = [];
-  let hasUnexpectedSiblings = false;
+  const result: RootTableInspection = { tables: [], hasUnexpectedSiblings: false };
   for (const root of roots) {
     if ('#text' in root) {
-      if (String(root['#text'] ?? '').trim().length > 0) hasUnexpectedSiblings = true;
+      if (hasNonEmptyText(root)) result.hasUnexpectedSiblings = true;
       continue;
     }
     if (is(root, 'tbl')) {
-      tables.push(root);
+      result.tables.push(root);
       continue;
     }
-    for (const child of children(root)) {
-      if ('#text' in child) {
-        if (String(child['#text'] ?? '').trim().length > 0) hasUnexpectedSiblings = true;
-        continue;
-      }
-      if (is(child, 'tbl')) {
-        tables.push(child);
-      } else if (!is(child, 'sectPr')) {
-        hasUnexpectedSiblings = true;
-      }
-    }
+    inspectWrapperChildren(root, result);
   }
-  return { tables, hasUnexpectedSiblings };
+  return result;
 }
