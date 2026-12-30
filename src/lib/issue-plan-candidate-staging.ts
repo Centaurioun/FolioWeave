@@ -84,6 +84,97 @@ export function serializeOptimizePreviewInputs(inputs: OptimizePreviewDraftInput
   );
 }
 
+function findMissingLockedArticles(
+  currentItems: ReadonlyArray<IssuePlanArticleItem>,
+  keptArticleIds: ReadonlySet<string>
+): { missingLockedArticleIds: string[]; issues: string[] } {
+  const missingLockedArticleIds: string[] = [];
+  const issues: string[] = [];
+
+  for (const currentItem of currentItems) {
+    if (!currentItem.locked || keptArticleIds.has(currentItem.articleId)) {
+      continue;
+    }
+    missingLockedArticleIds.push(currentItem.articleId);
+    issues.push(
+      `Kilitli makale "${currentItem.articleId}" seçili aday planda eksik; kilitli makaleler ertelenemez.`
+    );
+  }
+
+  return { missingLockedArticleIds, issues };
+}
+
+function findUnknownSections(
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>,
+  constraintIds: ReadonlySet<string>
+): { unknownSectionIds: string[]; issues: string[] } {
+  const unknownSectionIdSet = new Set<string>();
+  const issues: string[] = [];
+
+  for (const candidateItem of candidateArticles) {
+    const { sectionId, articleId } = candidateItem;
+    if (!sectionId || constraintIds.has(sectionId)) {
+      continue;
+    }
+    unknownSectionIdSet.add(sectionId);
+    issues.push(
+      `Aday plandaki "${articleId}" makalesi mevcut kısıtlarda bulunmayan "${sectionId}" bölümüne referans veriyor.`
+    );
+  }
+
+  return { unknownSectionIds: Array.from(unknownSectionIdSet), issues };
+}
+
+function findEmptySections(
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>,
+  sectionConstraints: ReadonlyArray<IssueSectionConstraint>
+): { emptySectionIds: string[]; emptySectionLabels: string[]; issues: string[] } {
+  const keptSectionIds = new Set(
+    candidateArticles.map((item) => item.sectionId).filter((id): id is string => Boolean(id))
+  );
+  const emptySectionIds: string[] = [];
+  const emptySectionLabels: string[] = [];
+  const issues: string[] = [];
+
+  for (const section of sectionConstraints) {
+    if (keptSectionIds.has(section.sectionId)) {
+      continue;
+    }
+    emptySectionIds.push(section.sectionId);
+    emptySectionLabels.push(section.sectionLabel);
+    issues.push(
+      `"${section.sectionLabel}" (${section.sectionId}) bölümü bu aday aktarılırsa üyesiz kalır; en az bir makale korunmalıdır.`
+    );
+  }
+
+  return { emptySectionIds, emptySectionLabels, issues };
+}
+
+function collectPreservedBindings(
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>,
+  currentByArticleId: ReadonlyMap<string, IssuePlanArticleItem>
+): PreservedBindingSummary[] {
+  const preservedBindings: PreservedBindingSummary[] = [];
+
+  for (const candidateItem of candidateArticles) {
+    const existing = currentByArticleId.get(candidateItem.articleId);
+    const targetIssueFileId = existing?.targetIssueFileId ?? candidateItem.targetIssueFileId ?? null;
+    const targetStoryId = existing?.targetStoryId ?? candidateItem.targetStoryId ?? null;
+    if (!targetIssueFileId || !targetStoryId) {
+      continue;
+    }
+    preservedBindings.push({
+      articleId: candidateItem.articleId,
+      targetIssueFileId,
+      targetStoryId,
+      bindingStatus: existing?.targetStoryId ? existing.bindingStatus : candidateItem.bindingStatus,
+      locked: candidateItem.locked,
+    });
+  }
+
+  return preservedBindings;
+}
+
 /**
  * Evaluates whether staging a candidate plan preserves section constraints and reports
  * existing IDML story bindings that will be preserved on kept articles.
@@ -97,68 +188,36 @@ export function evaluateCandidateSectionCompatibility(
   const keptArticleIds = new Set(candidate.plan.articles.map((item) => item.articleId));
   const constraintIds = new Set(sectionConstraints.map((section) => section.sectionId));
 
-  const emptySectionIds: string[] = [];
-  const emptySectionLabels: string[] = [];
-  const missingLockedArticleIds: string[] = [];
-  const unknownSectionIds: string[] = [];
-  const issues: string[] = [];
+  const missingLocked = findMissingLockedArticles(currentItems, keptArticleIds);
+  const unknownSections = findUnknownSections(candidate.plan.articles, constraintIds);
+  const emptySections = findEmptySections(candidate.plan.articles, sectionConstraints);
+  const preservedBindings = collectPreservedBindings(candidate.plan.articles, currentByArticleId);
 
-  for (const currentItem of currentItems) {
-    if (currentItem.locked && !keptArticleIds.has(currentItem.articleId)) {
-      missingLockedArticleIds.push(currentItem.articleId);
-      issues.push(
-        `Kilitli makale "${currentItem.articleId}" seçili aday planda eksik; kilitli makaleler ertelenemez.`
-      );
-    }
-  }
-
-  for (const candidateItem of candidate.plan.articles) {
-    if (candidateItem.sectionId && !constraintIds.has(candidateItem.sectionId)) {
-      if (!unknownSectionIds.includes(candidateItem.sectionId)) {
-        unknownSectionIds.push(candidateItem.sectionId);
-      }
-      issues.push(
-        `Aday plandaki "${candidateItem.articleId}" makalesi mevcut kısıtlarda bulunmayan "${candidateItem.sectionId}" bölümüne referans veriyor.`
-      );
-    }
-  }
-
-  for (const section of sectionConstraints) {
-    const hasKeptMember = candidate.plan.articles.some((item) => item.sectionId === section.sectionId);
-    if (!hasKeptMember) {
-      emptySectionIds.push(section.sectionId);
-      emptySectionLabels.push(section.sectionLabel);
-      issues.push(
-        `"${section.sectionLabel}" (${section.sectionId}) bölümü bu aday aktarılırsa üyesiz kalır; en az bir makale korunmalıdır.`
-      );
-    }
-  }
-
-  const preservedBindings: PreservedBindingSummary[] = [];
-  for (const candidateItem of candidate.plan.articles) {
-    const existing = currentByArticleId.get(candidateItem.articleId);
-    const targetIssueFileId = existing?.targetIssueFileId ?? candidateItem.targetIssueFileId ?? null;
-    const targetStoryId = existing?.targetStoryId ?? candidateItem.targetStoryId ?? null;
-    if (targetIssueFileId && targetStoryId) {
-      preservedBindings.push({
-        articleId: candidateItem.articleId,
-        targetIssueFileId,
-        targetStoryId,
-        bindingStatus: existing?.targetStoryId ? existing.bindingStatus : candidateItem.bindingStatus,
-        locked: candidateItem.locked,
-      });
-    }
-  }
+  const issues = [
+    ...missingLocked.issues,
+    ...unknownSections.issues,
+    ...emptySections.issues,
+  ];
 
   return {
     compatible: issues.length === 0,
-    emptySectionIds,
-    emptySectionLabels,
-    missingLockedArticleIds,
-    unknownSectionIds,
+    emptySectionIds: emptySections.emptySectionIds,
+    emptySectionLabels: emptySections.emptySectionLabels,
+    missingLockedArticleIds: missingLocked.missingLockedArticleIds,
+    unknownSectionIds: unknownSections.unknownSectionIds,
     issues,
     preservedBindings,
   };
+}
+
+function hasPreviewInputDrift(input: CandidateStagingGateInput): boolean {
+  const keyDrifted =
+    input.previewInputKey !== null && input.previewInputKey !== input.currentInputKey;
+  const digestDrifted =
+    input.expectedInputDigest !== undefined &&
+    input.previewInputDigest !== undefined &&
+    input.expectedInputDigest !== input.previewInputDigest;
+  return keyDrifted || digestDrifted;
 }
 
 /**
@@ -174,8 +233,9 @@ export function evaluateCandidateStagingGate(
     input.currentPlanVersion !== null &&
     input.previewPlanVersion !== input.currentPlanVersion;
   if (isStalePlanVersion) {
+    const previewLabel = input.previewPlanVersion !== null ? `v${input.previewPlanVersion}` : 'yok';
     blockingReasons.push(
-      `Plan sürümü değişmiş (önizleme: ${input.previewPlanVersion !== null ? `v${input.previewPlanVersion}` : 'yok'}, aktif plan: v${input.currentPlanVersion}). Güncel planı yükleyin veya önizlemeyi yeniden çalıştırın.`
+      `Plan sürümü değişmiş (önizleme: ${previewLabel}, aktif plan: v${input.currentPlanVersion}). Güncel planı yükleyin veya önizlemeyi yeniden çalıştırın.`
     );
   }
 
@@ -185,14 +245,7 @@ export function evaluateCandidateStagingGate(
     );
   }
 
-  const keyDrifted =
-    input.previewInputKey !== null && input.previewInputKey !== input.currentInputKey;
-  const digestDrifted =
-    input.expectedInputDigest !== undefined &&
-    input.previewInputDigest !== undefined &&
-    input.expectedInputDigest !== input.previewInputDigest;
-  const hasDraftInputDrift = keyDrifted || digestDrifted;
-
+  const hasDraftInputDrift = hasPreviewInputDrift(input);
   if (hasDraftInputDrift) {
     blockingReasons.push(
       'Önizleme hesaplandıktan sonra taslak girdileri değişti. Güncel taslakla önizlemeyi yeniden çalıştırın.'
@@ -219,6 +272,24 @@ export function evaluateCandidateStagingGate(
   };
 }
 
+function resolveStagedBinding(
+  candidateItem: IssuePlanArticleItem,
+  existing: IssuePlanArticleItem | undefined
+): Pick<IssuePlanArticleItem, 'targetIssueFileId' | 'targetStoryId' | 'bindingStatus'> {
+  if (existing?.targetIssueFileId && existing?.targetStoryId) {
+    return {
+      targetIssueFileId: existing.targetIssueFileId,
+      targetStoryId: existing.targetStoryId,
+      bindingStatus: existing.bindingStatus,
+    };
+  }
+  return {
+    targetIssueFileId: candidateItem.targetIssueFileId ?? existing?.targetIssueFileId,
+    targetStoryId: candidateItem.targetStoryId ?? existing?.targetStoryId,
+    bindingStatus: candidateItem.bindingStatus,
+  };
+}
+
 /**
  * Stages a candidate plan's article list into local draft items while preserving existing
  * IDML story bindings (`targetIssueFileId`, `targetStoryId`, `bindingStatus`) on kept articles,
@@ -231,40 +302,26 @@ export function stageCandidateIntoDraftItems(
   const currentByArticleId = new Map(currentItems.map((item) => [item.articleId, item]));
 
   return candidate.plan.articles.map((candidateItem, index) => {
-    const existing = currentByArticleId.get(candidateItem.articleId);
-    const hasExistingBinding = Boolean(existing?.targetIssueFileId && existing?.targetStoryId);
+    const resolved = resolveStagedBinding(
+      candidateItem,
+      currentByArticleId.get(candidateItem.articleId)
+    );
 
-    const targetIssueFileId = hasExistingBinding
-      ? existing!.targetIssueFileId
-      : candidateItem.targetIssueFileId !== undefined
-      ? candidateItem.targetIssueFileId
-      : existing?.targetIssueFileId;
-
-    const targetStoryId = hasExistingBinding
-      ? existing!.targetStoryId
-      : candidateItem.targetStoryId !== undefined
-      ? candidateItem.targetStoryId
-      : existing?.targetStoryId;
-
-    const bindingStatus = hasExistingBinding
-      ? existing!.bindingStatus
-      : candidateItem.bindingStatus;
-
-    const staged: IssuePlanArticleItem = {
+    return {
       articleId: candidateItem.articleId,
       position: index + 1,
       sectionLabel: candidateItem.sectionLabel,
       ...(candidateItem.sectionId !== undefined ? { sectionId: candidateItem.sectionId } : {}),
       archetypeCandidates: [...candidateItem.archetypeCandidates],
       estimatedPages: { ...candidateItem.estimatedPages },
-      ...(targetIssueFileId !== undefined ? { targetIssueFileId } : {}),
-      ...(targetStoryId !== undefined ? { targetStoryId } : {}),
-      bindingStatus,
+      ...(resolved.targetIssueFileId !== undefined
+        ? { targetIssueFileId: resolved.targetIssueFileId }
+        : {}),
+      ...(resolved.targetStoryId !== undefined ? { targetStoryId: resolved.targetStoryId } : {}),
+      bindingStatus: resolved.bindingStatus,
       locked: candidateItem.locked,
       reviewRequired: candidateItem.reviewRequired,
       ...(candidateItem.notes !== undefined ? { notes: candidateItem.notes } : {}),
     };
-
-    return staged;
   });
 }
