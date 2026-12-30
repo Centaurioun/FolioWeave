@@ -35,7 +35,7 @@ const aliases = new Map(Object.entries({
   'issue preflight': 'inspect_production_readiness', 'issue proof': 'get_native_proof_summary',
   'issue overflow':'review_measured_overflow','issue fit': 'plan_controlled_fit', 'issue compare': 'compare_returned_idml',
   'issue delivery': 'get_delivery_package', 'issue scenarios':'compare_issue_schedules','issue pages': 'plan_issue_pages',
-  'inbox preview': 'preview_inbox', 'inbox import': 'propose_inbox_import',
+  'inbox suggest': 'suggest_inbox_images', 'inbox preview': 'preview_inbox', 'inbox import': 'propose_inbox_import',
   'references analyze': 'compare_layout_references', 'templates rank': 'rank_issue_templates',
   'images preview': 'preview_image_plan', 'images propose': 'propose_image_plan',
   'proposal lookup':'lookup_proposal_key','issue apply-revision':'propose_issue_revision',

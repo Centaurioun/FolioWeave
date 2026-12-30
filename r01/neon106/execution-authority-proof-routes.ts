@@ -291,6 +291,8 @@ function buildProofPackageResponse(file: NativeDeliveryResult['file'], receipt: 
     indd: receipt.indd,
     pdf: receipt.pdf,
     approvedLinks: receipt.images.length,
+    inventory: 'extracted-and-rehashed',
+    relocationVerified: false,
     fontsIncluded: false,
     download: 'paired-editor-only',
     printReady: false,

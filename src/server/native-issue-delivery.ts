@@ -1,3 +1,7 @@
+import { readValidatedZipArchive } from '../../packages/idml-core/src/zip-reader.ts';
+import { compareDeliveryInventory, type DeliveryInventoryEntry } from './production/delivery-inventory.ts';
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import JSZip from 'jszip';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -192,6 +196,33 @@ async function readVerifiedDeliveryReceipt(scope: {
   return receipt;
 }
 
+// Only receives freshly generated STORE archives. Validate names before writing any path.
+async function checkGeneratedPackage(bytes: Buffer, expected: DeliveryInventoryEntry[]) {
+  if (!compareDeliveryInventory(expected, expected).ok) throw new Error('INVALID_DELIVERY_NAMES');
+  const archive = await readValidatedZipArchive(bytes, {
+    archiveLabel: 'DELIVERY', maxCompressedBytes: 386 * 1024 * 1024, maxUncompressedBytes: 385 * 1024 * 1024,
+    maxSingleEntryUncompressedBytes: 128 * 1024 * 1024, maxEntries: expected.length, maxCompressionRatio: 1,
+  });
+  const allowed = new Set(expected.map(entry => entry.name));
+  const root = await mkdtemp(join(tmpdir(), 'fw-delivery-'));
+  try {
+    await mkdir(join(root, 'Links'), { mode: 0o700 });
+    const observed: DeliveryInventoryEntry[] = [];
+    for (const entry of archive.entries.values()) {
+      if (!allowed.has(entry.path)) throw new Error('UNEXPECTED_ENTRY');
+      const target = join(root, entry.path);
+      await writeFile(target, entry.buffer, { flag: 'wx', mode: 0o600 });
+      const actual = await readFile(target);
+      observed.push({ name: entry.path, sizeBytes: actual.length, sha256: sha256Hex(actual) });
+    }
+    const comparison = compareDeliveryInventory(expected, observed);
+    if (!comparison.ok) throw new Error('DELIVERY_INVENTORY_CHANGED');
+    return comparison.matchedCount;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 async function buildNativeDeliveryPackage(params: {
   dir: string;
   runId: string;
@@ -200,6 +231,7 @@ async function buildNativeDeliveryPackage(params: {
   const { dir, runId, receipt } = params;
   const zip = new JSZip();
   const date = new Date('2000-01-01T00:00:00Z');
+  const expected: DeliveryInventoryEntry[] = [];
   const included = new Set<string>();
   let remaining = 384 * 1024 * 1024;
 
@@ -212,6 +244,7 @@ async function buildNativeDeliveryPackage(params: {
     verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
     remaining -= bytes.length;
     included.add(entry.name);
+    expected.push({ name: entry.name, sizeBytes: bytes.length, sha256: entry.sha256 });
     zip.file(entry.name, bytes, { date, createFolders: false, compression: 'STORE' });
   }
 
@@ -223,7 +256,7 @@ async function buildNativeDeliveryPackage(params: {
   for (const image of receipt.images) {
     await include({ name: 'Links/fw-' + image.sha256 + '.' + image.ext, sha256: image.sha256 });
   }
-  zip.file('manifest.json', JSON.stringify({
+  const manifest = Buffer.from(JSON.stringify({
     ...receipt,
     validationStatus: 'native-app-verified',
     coverage: 'approved-images-only',
@@ -231,10 +264,13 @@ async function buildNativeDeliveryPackage(params: {
     printReady: false,
     relocationVerified: false,
     requiresEditorialApproval: true,
-  }, null, 2), { date });
+  }, null, 2));
+  expected.push({ name: 'manifest.json', sizeBytes: manifest.length, sha256: sha256Hex(manifest) });
+  zip.file('manifest.json', manifest, { date });
   const bytes = await zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' });
+  const verifiedEntries = await checkGeneratedPackage(bytes, expected);
   return {
-    receipt,
+    receipt, verifiedEntries,
     file: { bytes, name: 'issue-' + runId + '.zip', sha256: sha256Hex(bytes) },
   };
 }

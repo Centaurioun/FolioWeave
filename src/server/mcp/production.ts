@@ -1,3 +1,4 @@
+import { FolioInput, printedFolios } from '../production/printed-folios.ts';
 import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
 import { retouchedLayout } from '../production/retouched-layout.ts';
@@ -51,7 +52,7 @@ type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 const TAIL_PAGES_PREVIEW_SCHEMA = TailPages.omit({ approvedDigest: true }).strict();
 const PLAN_ISSUE_PAGES_SCHEMA = IssueKey.extend({ ...Window, policy: PagePolicy });
 const LAYOUT_WINDOW_SCHEMA = LayoutSelection.extend(Window);
-const COMPARE_NATIVE_PAGES_SCHEMA = ProofSelection.extend({ ...Window, policy: PagePolicy });
+const COMPARE_NATIVE_PAGES_SCHEMA = ProofSelection.extend({ ...Window, policy: PagePolicy, folios: FolioInput.optional() });
 const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
   page: z.number().int().positive().max(10000),
 });
@@ -147,6 +148,11 @@ async function handleCompareNativePages(
   const evidence = await proof(input, 'pagination');
   const plan = issue(await read(), input);
   const { rows, summary } = measuredPagePlan(plan, input.policy, evidence.data);
+  if (input.folios) {
+    const report = printedFolios(evidence.data, input.folios);
+    return bounded({ pdfSha256: input.folios.pdfSha256, scope: 'caller-supplied-editor-observations',
+      printReady: false, ...report.summary, ...windowOf([...report.findings], input, [plan, summary, input.folios]) });
+  }
   return bounded({ ...summary, ...windowOf(rows, input, [plan, input.policy, summary]) });
 }
 
@@ -497,7 +503,7 @@ function registerProofComparisonTools(
     'compare_native_pages',
     {
       description:
-        'Compare actual composition pages to the reviewed policy. Report physical article starts for contents review, reservation collisions, fixed sections and differences from estimates. Printed folios are not inferred.',
+        'Compare actual composition pages to the reviewed policy. Report physical article starts for contents review, reservation collisions, fixed sections and differences from estimates. Optional folios returns findings instead. Supply only explicit editor observations bound to this PDF digest, null for observed blank, omit unobserved pages. Printed folios are not inferred.',
       annotations: readHints,
       inputSchema: COMPARE_NATIVE_PAGES_SCHEMA,
     },

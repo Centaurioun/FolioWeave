@@ -92,28 +92,30 @@ export function alignStory<T extends Observed>(ctx: {
   if (!templates.size) conflict(-1);
   const expected: T[] = [];
   let size = 0;
-  const ranges = after.map((p, i) => {
-    const original = index.get(p.text);
-    let donor = original;
-    if (donor === undefined) {
-      const candidates = templates.get(format(p));
-      if (!candidates?.length) return conflict(i);
-      donor = candidates[0];
-      const first = current[donor];
-      if (
-        candidates.some(
-          (j) =>
-            current[j].paragraphStyleId !== first.paragraphStyleId ||
-            current[j].characterStyleId !== first.characterStyleId,
-        )
-      )
-        return conflict(i);
-      record(i, '', p.text);
-    } else {
+  function selectDonor(p: Paragraph, i: number, original: number | undefined): number {
+    if (original !== undefined) {
+      const donor = original;
       if (format(before[donor]) !== format(p)) return conflict(i);
       if (current[donor].text !== p.text) preserved.push({ position, paragraph: i + 1 });
       if (donor !== i) record(i, current[donor].text, current[donor].text, donor);
+      return donor;
     }
+    const candidates = templates.get(format(p));
+    if (!candidates?.length) return conflict(i);
+    const donor = candidates[0];
+    const first = current[donor];
+    const mixed = candidates.some(
+      (j) =>
+        current[j].paragraphStyleId !== first.paragraphStyleId ||
+        current[j].characterStyleId !== first.characterStyleId,
+    );
+    if (mixed) return conflict(i);
+    record(i, '', p.text);
+    return donor;
+  }
+  const ranges = after.map((p, i) => {
+    const original = index.get(p.text);
+    const donor = selectDonor(p, i, original);
     const text = original === undefined ? p.text : current[donor].text;
     expected.push({ ...current[donor], text });
     let range = spans[donor][0];
