@@ -35,7 +35,7 @@ import {
   injectLocalApiTokenIntoHtml,
   isValidLocalApiToken,
   isWellFormedLocalApiToken,
-  LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER_LOWER, writeLocalApiTokenFile, type LocalApiTokenFileHandle,
+  LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER_LOWER, writeLocalApiTokenFile,
 } from './src/server/local-api-token.ts';
 import { IssueCompositionService } from './src/server/issue-composition-service.ts';
 import { validateAndResolveCompiledArticle } from './src/server/compiled-manuscript-composition.ts';
@@ -223,7 +223,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     now: options.now,
   });
   const materializationWorkspace = path.resolve(options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'));
-  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, writerFenceToken ? { fenceToken: writerFenceToken } : {});
+  const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, { fenceToken: writerFenceToken });
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
     jobs: jobStore,
@@ -237,7 +237,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const nativeDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
     now: options.now,
     enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    fenceToken: writerFenceToken,
   });
   if (!readOnly) {
     await nativeDiscovery.load();
@@ -651,8 +651,7 @@ async function startServer() {
   bindProjectRepository(lease, repository);
   let approvalKey: string | undefined;
   const writerFenceToken = getLeaseWriterFenceToken(lease);
-  let tokenFile: LocalApiTokenFileHandle | null = null;
-  const cleanupTokenFile = () => { tokenFile?.cleanupSync(); };
+  let cleanupTokenFile: () => void = () => {};
   try {
     approvalKey = await loadNativeApprovalKey({ dataRoot });
     if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
@@ -669,7 +668,8 @@ async function startServer() {
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
     const localApiToken = app.locals.localApiToken as string;
-    tokenFile = await writeLocalApiTokenFile({ dataRoot, token: localApiToken, fenceToken: writerFenceToken });
+    const tokenFile = await writeLocalApiTokenFile({ dataRoot, token: localApiToken, fenceToken: writerFenceToken });
+    cleanupTokenFile = tokenFile.cleanupSync;
 
     let spa: { close: () => Promise<void> };
     if (process.env.NODE_ENV !== 'production') {
