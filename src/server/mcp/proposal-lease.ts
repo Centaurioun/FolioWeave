@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants, unlinkSync, type Stats } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 
@@ -10,6 +10,7 @@ export const MAX_PROPOSAL_LEASE_TTL_MS = 15 * 60_000;
 const CLOCK_SKEW_TOLERANCE_MS = 5_000;
 const MAX_LEASE_FILE_BYTES = 4096;
 const LEASE_KEY_HEX_LENGTH = 64;
+const HEX_64_PATTERN = /^[a-f0-9]{64}$/;
 
 export type ProposalLeaseErrorCode =
   | 'PROPOSAL_LEASE_REQUIRED'
@@ -26,16 +27,80 @@ const ProposalSessionLeaseSchema = z
   .object({
     version: z.literal(1),
     leaseId: z.string().uuid(),
-    workspaceHash: z.string().regex(/^[a-f0-9]{64}$/),
+    workspaceHash: z.string().regex(HEX_64_PATTERN),
     hostPid: z.number().int().positive(),
     issuedAt: z.number().int().positive(),
     expiresAt: z.number().int().positive(),
     capabilities: z.tuple([z.literal('proposals')]),
-    mac: z.string().regex(/^[a-f0-9]{64}$/),
+    mac: z.string().regex(HEX_64_PATTERN),
   })
   .strict();
 
 type ProposalSessionLeaseRecord = z.infer<typeof ProposalSessionLeaseSchema>;
+type UnsignedProposalLease = Omit<ProposalSessionLeaseRecord, 'mac'>;
+
+interface LeaseDirLocation {
+  readonly canonicalRoot: string;
+  readonly dir: string;
+}
+
+interface LeaseDirCheck {
+  readonly stat: Stats;
+  readonly expectedPath: string;
+  readonly resolvedPath: string;
+}
+
+interface PrivateFileWrite {
+  readonly dir: string;
+  readonly name: string;
+  readonly content: string;
+}
+
+interface PrivateFileSpec {
+  readonly filePath: string;
+  readonly maxBytes: number;
+}
+
+interface LeaseMacInput {
+  readonly keyHex: string;
+  readonly payload: UnsignedProposalLease;
+}
+
+interface LeaseValidationContext {
+  readonly lease: ProposalSessionLeaseRecord;
+  readonly keyHex: string;
+  readonly expectedWorkspaceHash: string;
+  readonly nowMs: number;
+  readonly checkHostPid: boolean;
+}
+
+interface LeaseDirResolutionSuccess {
+  readonly ok: true;
+  readonly location: LeaseDirLocation;
+}
+
+interface LeaseFailure {
+  readonly ok: false;
+  readonly code: ProposalLeaseErrorCode;
+}
+
+interface LeaseBundleSuccess {
+  readonly ok: true;
+  readonly lease: ProposalSessionLeaseRecord;
+  readonly keyHex: string;
+}
+
+export interface HostProposalLeaseOptions {
+  readonly ttlMs?: number;
+  readonly now?: () => number;
+  readonly hostPid?: number;
+}
+
+export interface HostProposalLeaseStartupConfig {
+  readonly enabled: boolean;
+  readonly dataRoot: string;
+  readonly now?: () => number;
+}
 
 function hashWorkspace(canonicalRoot: string): string {
   return createHash('sha256').update(canonicalRoot, 'utf8').digest('hex');
@@ -48,10 +113,22 @@ function isOwnedPrivateStat(stat: Stats): boolean {
 }
 
 function isSafePrivateFileStat(stat: Stats, maxBytes: number): boolean {
-  return stat.isFile() && stat.nlink === 1 && stat.size > 0 && stat.size <= maxBytes && isOwnedPrivateStat(stat);
+  if (!stat.isFile()) return false;
+  if (stat.nlink !== 1) return false;
+  if (stat.size <= 0) return false;
+  if (stat.size > maxBytes) return false;
+  return isOwnedPrivateStat(stat);
 }
 
-function computeLeaseMac(keyHex: string, payload: Omit<ProposalSessionLeaseRecord, 'mac'>): Buffer {
+function isSafeLeaseDir(check: LeaseDirCheck): boolean {
+  if (!check.stat.isDirectory()) return false;
+  if (check.stat.isSymbolicLink()) return false;
+  if (check.resolvedPath !== check.expectedPath) return false;
+  return isOwnedPrivateStat(check.stat);
+}
+
+function computeLeaseMac(input: LeaseMacInput): Buffer {
+  const { payload, keyHex } = input;
   const body = JSON.stringify([
     'fw-proposal-lease-v1',
     payload.version,
@@ -74,31 +151,35 @@ function isHostPidAlive(pid: number): boolean {
   }
 }
 
-async function ensurePrivateLeaseDir(root: string): Promise<{ canonicalRoot: string; dir: string }> {
+async function ensurePrivateLeaseDir(root: string): Promise<LeaseDirLocation> {
   const canonicalRoot = await realpath(root);
   const dir = path.join(canonicalRoot, PROPOSAL_LEASE_DIR);
   await mkdir(dir, { mode: 0o700 }).catch((error) => {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   });
   const stat = await lstat(dir);
-  const resolved = await realpath(dir);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || resolved !== dir || !isOwnedPrivateStat(stat)) {
+  const resolvedPath = await realpath(dir);
+  if (!isSafeLeaseDir({ stat, expectedPath: dir, resolvedPath })) {
     throw new Error('PROPOSAL_LEASE_DIR_UNSAFE');
   }
   return { canonicalRoot, dir };
 }
 
-async function writePrivateFileAtomically(dir: string, name: string, content: string): Promise<void> {
-  const tmp = path.join(dir, `.tmp-${randomUUID()}`);
-  const target = path.join(dir, name);
+async function writeAndCloseFile(fd: FileHandle, content: string): Promise<void> {
+  try {
+    await fd.writeFile(content, 'utf8');
+    await fd.sync();
+  } finally {
+    await fd.close();
+  }
+}
+
+async function writePrivateFileAtomically(spec: PrivateFileWrite): Promise<void> {
+  const tmp = path.join(spec.dir, `.tmp-${randomUUID()}`);
+  const target = path.join(spec.dir, spec.name);
   const fd = await open(tmp, 'wx', 0o600);
   try {
-    try {
-      await fd.writeFile(content, 'utf8');
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
+    await writeAndCloseFile(fd, spec.content);
     await rename(tmp, target);
   } catch (error) {
     await unlink(tmp).catch(() => {});
@@ -106,17 +187,21 @@ async function writePrivateFileAtomically(dir: string, name: string, content: st
   }
 }
 
-async function readPrivateFile(filePath: string, maxBytes: number): Promise<string | null> {
-  let fd: Awaited<ReturnType<typeof open>>;
+async function openPrivateReadOnly(filePath: string): Promise<FileHandle | null> {
   try {
-    fd = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    return await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
+}
+
+async function readPrivateFile(spec: PrivateFileSpec): Promise<string | null> {
+  const fd = await openPrivateReadOnly(spec.filePath);
+  if (fd === null) return null;
   try {
     const stat = await fd.stat();
-    if (!isSafePrivateFileStat(stat, maxBytes)) throw new Error('UNSAFE_LEASE_FILE');
+    if (!isSafePrivateFileStat(stat, spec.maxBytes)) throw new Error('UNSAFE_LEASE_FILE');
     return await fd.readFile('utf8');
   } finally {
     await fd.close();
@@ -129,12 +214,6 @@ function safeUnlinkSync(filePath: string): void {
   } catch {
     /* ignore if already removed */
   }
-}
-
-export interface HostProposalLeaseOptions {
-  readonly ttlMs?: number;
-  readonly now?: () => number;
-  readonly hostPid?: number;
 }
 
 /**
@@ -162,7 +241,8 @@ export class HostProposalLeaseManager {
   }
 
   get isActive(): boolean {
-    return !this.revoked && this.currentExpiresAt !== null && this.currentExpiresAt > this.now();
+    if (this.revoked || this.currentExpiresAt === null) return false;
+    return this.currentExpiresAt > this.now();
   }
 
   get expiresAt(): number | null {
@@ -175,19 +255,19 @@ export class HostProposalLeaseManager {
     this.leaseDir = dir;
     const issuedAt = this.now();
     const expiresAt = issuedAt + this.ttlMs;
-    const unsigned = {
-      version: 1 as const,
+    const unsigned: UnsignedProposalLease = {
+      version: 1,
       leaseId: randomUUID(),
       workspaceHash: hashWorkspace(canonicalRoot),
       hostPid: this.hostPid,
       issuedAt,
       expiresAt,
-      capabilities: ['proposals'] as ['proposals'],
+      capabilities: ['proposals'],
     };
-    const mac = computeLeaseMac(this.signingKeyHex, unsigned).toString('hex');
+    const mac = computeLeaseMac({ keyHex: this.signingKeyHex, payload: unsigned }).toString('hex');
     const record: ProposalSessionLeaseRecord = { ...unsigned, mac };
-    await writePrivateFileAtomically(dir, 'lease.key', this.signingKeyHex);
-    await writePrivateFileAtomically(dir, 'lease.json', JSON.stringify(record));
+    await writePrivateFileAtomically({ dir, name: 'lease.key', content: this.signingKeyHex });
+    await writePrivateFileAtomically({ dir, name: 'lease.json', content: JSON.stringify(record) });
     this.currentExpiresAt = expiresAt;
     this.scheduleRenewal();
     return { expiresAt };
@@ -216,40 +296,92 @@ export class HostProposalLeaseManager {
   }
 }
 
-function validateLeaseTimingAndSignature(
-  lease: ProposalSessionLeaseRecord,
-  keyHex: string,
-  expectedWorkspaceHash: string,
-  nowMs: number,
-  checkHostPid: boolean,
-): ProposalLeaseVerificationResult {
-  if (lease.workspaceHash !== expectedWorkspaceHash) {
-    return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
-  }
+export async function issueHostProposalLeaseIfEnabled(
+  config: HostProposalLeaseStartupConfig,
+): Promise<HostProposalLeaseManager | undefined> {
+  if (!config.enabled) return undefined;
+  const manager = new HostProposalLeaseManager(config.dataRoot, { now: config.now });
+  await manager.issue();
+  return manager;
+}
+
+function hasValidLeaseTiming(lease: ProposalSessionLeaseRecord, nowMs: number): boolean {
   const ttl = lease.expiresAt - lease.issuedAt;
-  if (ttl <= 0 || ttl > MAX_PROPOSAL_LEASE_TTL_MS || lease.issuedAt > nowMs + CLOCK_SKEW_TOLERANCE_MS) {
+  if (ttl <= 0) return false;
+  if (ttl > MAX_PROPOSAL_LEASE_TTL_MS) return false;
+  return lease.issuedAt <= nowMs + CLOCK_SKEW_TOLERANCE_MS;
+}
+
+function hasValidLeaseSignature(lease: ProposalSessionLeaseRecord, keyHex: string): boolean {
+  const { mac, ...payload } = lease;
+  const expectedMac = computeLeaseMac({ keyHex, payload });
+  const providedMac = Buffer.from(mac, 'hex');
+  if (providedMac.length !== expectedMac.length) return false;
+  return timingSafeEqual(expectedMac, providedMac);
+}
+
+function isLeaseExpired(ctx: LeaseValidationContext): boolean {
+  if (ctx.lease.expiresAt <= ctx.nowMs) return true;
+  if (!ctx.checkHostPid) return false;
+  return !isHostPidAlive(ctx.lease.hostPid);
+}
+
+function validateLease(ctx: LeaseValidationContext): ProposalLeaseVerificationResult {
+  if (ctx.lease.workspaceHash !== ctx.expectedWorkspaceHash) {
     return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
   }
-  const expectedMac = computeLeaseMac(keyHex, {
-    version: lease.version,
-    leaseId: lease.leaseId,
-    workspaceHash: lease.workspaceHash,
-    hostPid: lease.hostPid,
-    issuedAt: lease.issuedAt,
-    expiresAt: lease.expiresAt,
-    capabilities: lease.capabilities,
-  });
-  const providedMac = Buffer.from(lease.mac, 'hex');
-  if (providedMac.length !== expectedMac.length || !timingSafeEqual(expectedMac, providedMac)) {
+  if (!hasValidLeaseTiming(ctx.lease, ctx.nowMs)) {
     return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
   }
-  if (lease.expiresAt <= nowMs) {
+  if (!hasValidLeaseSignature(ctx.lease, ctx.keyHex)) {
+    return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
+  }
+  if (isLeaseExpired(ctx)) {
     return { ok: false, code: 'PROPOSAL_LEASE_EXPIRED' };
   }
-  if (checkHostPid && !isHostPidAlive(lease.hostPid)) {
-    return { ok: false, code: 'PROPOSAL_LEASE_EXPIRED' };
+  return { ok: true, expiresAt: ctx.lease.expiresAt };
+}
+
+async function statExistingDir(dir: string): Promise<Stats | ProposalLeaseErrorCode> {
+  try {
+    return await lstat(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? 'PROPOSAL_LEASE_REQUIRED' : 'PROPOSAL_LEASE_INVALID';
   }
-  return { ok: true, expiresAt: lease.expiresAt };
+}
+
+async function resolveExistingLeaseDir(root: string): Promise<LeaseDirResolutionSuccess | LeaseFailure> {
+  const canonicalRoot = await realpath(root);
+  const dir = path.join(canonicalRoot, PROPOSAL_LEASE_DIR);
+  const dirStat = await statExistingDir(dir);
+  if (typeof dirStat === 'string') {
+    return { ok: false, code: dirStat };
+  }
+  const resolvedPath = await realpath(dir);
+  if (!isSafeLeaseDir({ stat: dirStat, expectedPath: dir, resolvedPath })) {
+    return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
+  }
+  return { ok: true, location: { canonicalRoot, dir } };
+}
+
+async function loadLeaseBundle(dir: string): Promise<LeaseBundleSuccess | LeaseFailure> {
+  const [rawLease, rawKey] = await Promise.all([
+    readPrivateFile({ filePath: path.join(dir, 'lease.json'), maxBytes: MAX_LEASE_FILE_BYTES }),
+    readPrivateFile({ filePath: path.join(dir, 'lease.key'), maxBytes: LEASE_KEY_HEX_LENGTH + 2 }),
+  ]);
+  if (rawLease === null || rawKey === null) {
+    return { ok: false, code: 'PROPOSAL_LEASE_REQUIRED' };
+  }
+  const keyHex = rawKey.trim();
+  if (!HEX_64_PATTERN.test(keyHex)) {
+    return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
+  }
+  const parsed = ProposalSessionLeaseSchema.safeParse(JSON.parse(rawLease));
+  if (!parsed.success) {
+    return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
+  }
+  return { ok: true, lease: parsed.data, keyHex };
 }
 
 export async function verifyProposalSessionLease(
@@ -259,43 +391,17 @@ export async function verifyProposalSessionLease(
   const nowMs = (options.now ?? Date.now)();
   const checkHostPid = options.checkHostPid ?? true;
   try {
-    const canonicalRoot = await realpath(root);
-    const dir = path.join(canonicalRoot, PROPOSAL_LEASE_DIR);
-    let dirStat: Stats;
-    try {
-      dirStat = await lstat(dir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { ok: false, code: 'PROPOSAL_LEASE_REQUIRED' };
-      }
-      return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
-    }
-    const resolvedDir = await realpath(dir);
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink() || resolvedDir !== dir || !isOwnedPrivateStat(dirStat)) {
-      return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
-    }
-    const [rawLease, rawKey] = await Promise.all([
-      readPrivateFile(path.join(dir, 'lease.json'), MAX_LEASE_FILE_BYTES),
-      readPrivateFile(path.join(dir, 'lease.key'), LEASE_KEY_HEX_LENGTH + 2),
-    ]);
-    if (rawLease === null || rawKey === null) {
-      return { ok: false, code: 'PROPOSAL_LEASE_REQUIRED' };
-    }
-    const keyHex = rawKey.trim();
-    if (!/^[a-f0-9]{64}$/.test(keyHex)) {
-      return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
-    }
-    const parsed = ProposalSessionLeaseSchema.safeParse(JSON.parse(rawLease));
-    if (!parsed.success) {
-      return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
-    }
-    return validateLeaseTimingAndSignature(
-      parsed.data,
-      keyHex,
-      hashWorkspace(canonicalRoot),
+    const dirResult = await resolveExistingLeaseDir(root);
+    if (!dirResult.ok) return dirResult;
+    const bundle = await loadLeaseBundle(dirResult.location.dir);
+    if (!bundle.ok) return bundle;
+    return validateLease({
+      lease: bundle.lease,
+      keyHex: bundle.keyHex,
+      expectedWorkspaceHash: hashWorkspace(dirResult.location.canonicalRoot),
       nowMs,
       checkHostPid,
-    );
+    });
   } catch {
     return { ok: false, code: 'PROPOSAL_LEASE_INVALID' };
   }
