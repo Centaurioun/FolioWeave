@@ -1,3 +1,4 @@
+import { reconcileEditorialContent } from './editorial-reconciliation.ts';
 import crypto from 'node:crypto';
 import {
   buildDocxContentLedger,
@@ -17,7 +18,6 @@ import {
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
   solveOverflowLayout,
   type ExistingFrameThreadLink,
-  type LayoutFrameGeometry,
   type OverflowLayoutResult,
   type TypographyLockSpec,
 } from '../../packages/story-flow/src/index.ts';
@@ -27,8 +27,6 @@ import {
   type CompositionProfileCatalogItem,
   type CompositionProfileRef,
   type IdmlInspectionReport,
-  type IdmlStyleRecord,
-  type IdmlTextFrameRecord,
   type IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
@@ -39,8 +37,14 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
+import {
+  buildInitialLayoutFrameGeometries,
+  resolveIdmlDerivedTypography,
+  resolveOrderedInitialFrames,
+  type ResolvedIdmlDerivedTypography,
+} from './overflow-profile-geometry.ts';
 
-export { CompositionRefusalError };
+export { CompositionRefusalError, resolveIdmlDerivedTypography, type ResolvedIdmlDerivedTypography };
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -161,138 +165,6 @@ export function resolveOverflowSafeProfile(reference: CompositionProfileRef): Ov
   throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
 }
 
-export interface ResolvedIdmlDerivedTypography {
-  typography: TypographyLockSpec;
-  bodyStyleId: string | null;
-  bodyStyleName: string | null;
-  fontSizeSource: 'idml-style' | 'default-fallback';
-  leadingSource: 'idml-style' | 'default-fallback';
-  frameColumnGuttersPt: number[];
-  warnings: string[];
-}
-
-function resolveStyleChainNumericValues(
-  stylesById: ReadonlyMap<string, IdmlStyleRecord>,
-  startStyleId: string | null,
-): { styleName: string | null; pointSize: number | null; leadingPt: number | null } {
-  if (!startStyleId) return { styleName: null, pointSize: null, leadingPt: null };
-  const visited = new Set<string>();
-  let currentId: string | null = startStyleId;
-  let styleName: string | null = null;
-  let pointSize: number | null = null;
-  let leadingPt: number | null = null;
-
-  while (currentId && !visited.has(currentId)) {
-    visited.add(currentId);
-    const style = stylesById.get(currentId);
-    if (!style) break;
-    if (styleName === null) styleName = style.name;
-    if (pointSize === null && typeof style.pointSize === 'number' && Number.isFinite(style.pointSize) && style.pointSize > 0) {
-      pointSize = style.pointSize;
-    }
-    if (leadingPt === null && typeof style.leading === 'string') {
-      const trimmed = style.leading.trim();
-      if (trimmed.length > 0 && trimmed.toLowerCase() !== 'auto') {
-        const parsed = Number(trimmed);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          leadingPt = parsed;
-        }
-      }
-    }
-    if (pointSize !== null && leadingPt !== null) break;
-    currentId = style.basedOn;
-  }
-  return { styleName, pointSize, leadingPt };
-}
-
-export function resolveIdmlDerivedTypography(input: {
-  report: IdmlInspectionReport;
-  articleItem: IssueCompositionRequest['articles'][number];
-  orderedFrames: readonly IdmlTextFrameRecord[];
-  templatePageBounds: { top: number; left: number; bottom: number; right: number };
-  templateFrameBounds: { top: number; left: number; bottom: number; right: number };
-}): ResolvedIdmlDerivedTypography {
-  const { report, articleItem, orderedFrames, templatePageBounds, templateFrameBounds } = input;
-  const warnings: string[] = [];
-  const paragraphStylesById = new Map<string, IdmlStyleRecord>(
-    report.styles.filter((style) => style.kind === 'paragraph').map((style) => [style.styleId, style]),
-  );
-
-  const bodyMapping =
-    articleItem.roleStyleMappings.find((mapping) => mapping.role === 'body') ??
-    articleItem.roleStyleMappings[0];
-  const bodyStyleId = bodyMapping?.paragraphStyleId ?? null;
-  const resolvedStyle = resolveStyleChainNumericValues(paragraphStylesById, bodyStyleId);
-
-  let fontSizePt = DEFAULT_TURKISH_TYPOGRAPHY_LOCK.fontSizePt;
-  let fontSizeSource: 'idml-style' | 'default-fallback' = 'default-fallback';
-  if (resolvedStyle.pointSize !== null) {
-    fontSizePt = resolvedStyle.pointSize;
-    fontSizeSource = 'idml-style';
-  } else {
-    warnings.push(
-      `IDML paragraph style "${bodyStyleId ?? 'unknown'}" omits numeric pointSize; falling back to DEFAULT_TURKISH_TYPOGRAPHY_LOCK.fontSizePt (${DEFAULT_TURKISH_TYPOGRAPHY_LOCK.fontSizePt}pt).`,
-    );
-  }
-
-  let leadingPt = DEFAULT_TURKISH_TYPOGRAPHY_LOCK.leadingPt;
-  let leadingSource: 'idml-style' | 'default-fallback' = 'default-fallback';
-  if (resolvedStyle.leadingPt !== null) {
-    leadingPt = resolvedStyle.leadingPt;
-    leadingSource = 'idml-style';
-  } else {
-    warnings.push(
-      `IDML paragraph style "${bodyStyleId ?? 'unknown'}" omits numeric leading; falling back to DEFAULT_TURKISH_TYPOGRAPHY_LOCK.leadingPt (${DEFAULT_TURKISH_TYPOGRAPHY_LOCK.leadingPt}pt).`,
-    );
-  }
-
-  // Keep continuation safe-box margins compatible with the inspected template frame geometry.
-  const pageWidthPt = templatePageBounds.right - templatePageBounds.left;
-  const pageHeightPt = templatePageBounds.bottom - templatePageBounds.top;
-  const frameWidthPt = templateFrameBounds.right - templateFrameBounds.left;
-  const frameHeightPt = templateFrameBounds.bottom - templateFrameBounds.top;
-  const maxHorizontalMargin = Math.max(0, Number(((pageWidthPt - frameWidthPt) / 2).toFixed(4)));
-  const maxVerticalMargin = Math.max(0, Number(((pageHeightPt - frameHeightPt) / 2).toFixed(4)));
-  const defaultMargins = DEFAULT_TURKISH_TYPOGRAPHY_LOCK.marginsPt;
-  const marginsPt = {
-    top: Math.min(defaultMargins.top, maxVerticalMargin),
-    right: Math.min(defaultMargins.right, maxHorizontalMargin),
-    bottom: Math.min(defaultMargins.bottom, maxVerticalMargin),
-    left: Math.min(defaultMargins.left, maxHorizontalMargin),
-  };
-
-  const fallbackGutter = OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.geometry.fallbackColumnGutterPt;
-  const frameColumnGuttersPt = orderedFrames.map((frame) => {
-    const columns = frame.columnCount ?? 1;
-    if (columns <= 1) return 0;
-    if (typeof frame.columnGutterPt === 'number' && Number.isFinite(frame.columnGutterPt) && frame.columnGutterPt >= 0) {
-      return frame.columnGutterPt;
-    }
-    warnings.push(
-      `IDML TextFrame "${frame.frameId}" has ${columns} columns without TextColumnGutter; falling back to ${fallbackGutter}pt gutter.`,
-    );
-    return fallbackGutter;
-  });
-
-  const typography: TypographyLockSpec = {
-    ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-    fontSizePt,
-    leadingPt,
-    marginsPt,
-    insetPt: { ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt },
-  };
-
-  return {
-    typography,
-    bodyStyleId,
-    bodyStyleName: resolvedStyle.styleName,
-    fontSizeSource,
-    leadingSource,
-    frameColumnGuttersPt,
-    warnings,
-  };
-}
-
 export function assertCompiledBlocksMatchProjection(
   compiled: Pick<ValidatedCompiledArticle, 'compilation' | 'contract' | 'paragraphs'>,
   projection: DocxLedgerProjectionResult,
@@ -330,6 +202,8 @@ export function assertCompiledBlocksMatchProjection(
 }
 
 export interface OverflowSafeCompositionResult {
+  editorialReconciliation: ReturnType<typeof reconcileEditorialContent>;
+  overflowLayoutJson: string;
   buffer: Buffer;
   outputSha256: string;
   sourceTextHash: string;
@@ -482,21 +356,6 @@ function validateArticleStyleMappingsAgainstReport(
   }
 }
 
-function buildDocumentPageIndexMap(report: IdmlInspectionReport): Map<string, number> {
-  const pageIndexById = new Map<string, number>();
-  let nextIndex = 0;
-  for (const spread of report.spreads) {
-    if (spread.spreadType !== 'document-spread') continue;
-    for (const page of spread.pages) {
-      if (!pageIndexById.has(page.pageId)) {
-        pageIndexById.set(page.pageId, nextIndex);
-        nextIndex += 1;
-      }
-    }
-  }
-  return pageIndexById;
-}
-
 function allocateCollisionFreePrefix(report: IdmlInspectionReport, articleIndex: number): string {
   const existingIds = new Set<string>([
     ...report.spreads.map((spread) => spread.spreadId),
@@ -595,40 +454,23 @@ export async function composeOverflowSafe(input: {
           frame.isVisible &&
           frame.spreadType === 'document-spread',
       );
-      if (!isV2) {
-        if (story.length !== 1 || activeFrames.length !== 1) {
-          throw new CompositionRefusalError('OVERFLOW_REQUIRES_ONE_ACTIVE_SOURCE_FRAME');
-        }
-      } else {
-        if (story.length !== 1 || activeFrames.length === 0) {
-          throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-        }
-      }
       const sourceFlow = sourceFlows.find((candidate) => candidate.storyId === entry.item.targetStoryId);
-      if (!isV2) {
-        if (
-          !sourceFlow ||
-          sourceFlow.status !== 'verified-structural-chain' ||
-          sourceFlow.orderedFrameIds.length !== 1 ||
-          sourceFlow.pageIds.length !== 1
-        ) {
-          throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-        }
-      } else {
-        if (
-          !sourceFlow ||
-          sourceFlow.status !== 'verified-structural-chain' ||
-          sourceFlow.orderedFrameIds.length === 0 ||
-          sourceFlow.pageIds.length === 0
-        ) {
-          throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-        }
+      if (
+        story.length !== 1 ||
+        !sourceFlow ||
+        sourceFlow.status !== 'verified-structural-chain' ||
+        activeFrames.length === 0 ||
+        activeFrames.length !== sourceFlow.orderedFrameIds.length ||
+        activeFrames.length !== story[0]!.referencedByFrameIds.length
+      ) {
+        throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
       }
     }
 
     let currentBytes = sourceIdmlBytes;
     let currentSession = sourceSession;
     const perArticleLayouts: OverflowLayoutResult[] = [];
+    const perArticleInitialFrameIds: string[][] = [];
     const collectedWarnings: string[] = [];
 
     for (let index = 0; index < validatedArticles.length; index++) {
@@ -636,49 +478,33 @@ export async function composeOverflowSafe(input: {
       const { item, blocks, compiled } = entry;
       const currentReport = currentSession.report;
       const currentFlow = analyzeStoryFlows(currentReport).find((candidate) => candidate.storyId === item.targetStoryId);
-      if (!currentFlow || currentFlow.status !== 'verified-structural-chain' || currentFlow.orderedFrameIds.length === 0) {
+      const activeFrames = currentReport.textFrames.filter(
+        (frame) =>
+          frame.parentStoryId === item.targetStoryId &&
+          frame.isVisible &&
+          frame.spreadType === 'document-spread',
+      );
+      if (
+        !currentFlow ||
+        currentFlow.status !== 'verified-structural-chain' ||
+        currentFlow.orderedFrameIds.length === 0 ||
+        activeFrames.length !== currentFlow.orderedFrameIds.length
+      ) {
         throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
       }
-      const framesById = new Map(currentReport.textFrames.map((frame) => [frame.frameId, frame]));
-      const orderedFrames = currentFlow.orderedFrameIds.map((frameId) => {
-        const frame = framesById.get(frameId);
-        if (!frame || frame.parentStoryId !== item.targetStoryId || !frame.isVisible || frame.spreadType !== 'document-spread') {
-          throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-        }
-        return frame;
+
+      const resolvedFrames = resolveOrderedInitialFrames({
+        report: currentReport,
+        designmapBuffer: currentSession.entries.get('designmap.xml')?.buffer,
+        orderedFrameIds: currentFlow.orderedFrameIds,
+        activeFrames,
       });
-
-      const pageIndexById = buildDocumentPageIndexMap(currentReport);
-      const frameGeometries: Array<{
-        frame: IdmlTextFrameRecord;
-        pageBounds: { top: number; left: number; bottom: number; right: number };
-        frameBounds: { top: number; left: number; bottom: number; right: number };
-        pageIndex: number;
-      }> = [];
-
-      for (const frame of orderedFrames) {
-        if (!frame.bounds || !frame.pageId || !frame.spreadId) {
-          throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-        }
-        const spread = currentReport.spreads.find((candidate) => candidate.spreadId === frame.spreadId);
-        const page = spread?.pages.find((candidate) => candidate.pageId === frame.pageId);
-        if (!page?.rawBounds) {
-          throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-        }
-        const pageIndex = isV2 ? (pageIndexById.get(frame.pageId) ?? 0) : 0;
-        frameGeometries.push({
-          frame,
-          pageBounds: page.rawBounds,
-          frameBounds: frame.bounds,
-          pageIndex,
-        });
-      }
-
-      const templateGeom = frameGeometries[frameGeometries.length - 1]!;
-      const frameWidthPt = Number((templateGeom.frameBounds.right - templateGeom.frameBounds.left).toFixed(4));
-      const frameHeightPt = Number((templateGeom.frameBounds.bottom - templateGeom.frameBounds.top).toFixed(4));
-      const pageWidthPt = Number((templateGeom.pageBounds.right - templateGeom.pageBounds.left).toFixed(4));
-      const pageHeightPt = Number((templateGeom.pageBounds.bottom - templateGeom.pageBounds.top).toFixed(4));
+      const orderedFrames = resolvedFrames.map((resolved) => resolved.frame);
+      const templateGeom = isV2 ? resolvedFrames[resolvedFrames.length - 1]! : resolvedFrames[0]!;
+      const frameWidthPt = templateGeom.widthPt;
+      const frameHeightPt = templateGeom.heightPt;
+      const pageWidthPt = templateGeom.pageBoundsPt.right - templateGeom.pageBoundsPt.left;
+      const pageHeightPt = templateGeom.pageBoundsPt.bottom - templateGeom.pageBoundsPt.top;
 
       let typography: TypographyLockSpec;
       let frameGuttersPt: number[];
@@ -695,27 +521,17 @@ export async function composeOverflowSafe(input: {
           report: currentReport,
           articleItem: item,
           orderedFrames,
-          templatePageBounds: templateGeom.pageBounds,
-          templateFrameBounds: templateGeom.frameBounds,
+          templatePageBounds: templateGeom.pageBoundsPt,
+          templateFrameBounds: templateGeom.frameBoundsPt,
+          fallbackColumnGutterPt: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.geometry.fallbackColumnGutterPt,
         });
         typography = derived.typography;
         frameGuttersPt = derived.frameColumnGuttersPt;
         collectedWarnings.push(...derived.warnings);
       }
 
-      const initialFrames: LayoutFrameGeometry[] = frameGeometries.map((fg, frameIdx) => ({
-        frameId: fg.frame.frameId,
-        pageIndex: fg.pageIndex,
-        pageId: fg.frame.pageId!,
-        spreadId: fg.frame.spreadId!,
-        widthPt: Number((fg.frameBounds.right - fg.frameBounds.left).toFixed(4)),
-        heightPt: Number((fg.frameBounds.bottom - fg.frameBounds.top).toFixed(4)),
-        columnCount: fg.frame.columnCount ?? 1,
-        columnGutterPt: frameGuttersPt[frameIdx] ?? 0,
-        topPt: fg.frameBounds.top,
-        leftPt: fg.frameBounds.left,
-        pageBoundsPt: fg.pageBounds,
-      }));
+      const initialFrames = buildInitialLayoutFrameGeometries(resolvedFrames, frameGuttersPt);
+      perArticleInitialFrameIds.push(initialFrames.map((frame) => frame.frameId));
 
       const existingLinks: ExistingFrameThreadLink[] | undefined =
         initialFrames.length > 1
@@ -741,7 +557,7 @@ export async function composeOverflowSafe(input: {
         ...(existingLinks ? { existingLinks } : {}),
         typography,
         existingTotalPageCount: currentReport.counts.pages,
-        pageBoundsPt: templateGeom.pageBounds,
+        pageBoundsPt: templateGeom.pageBoundsPt,
         planRevision: request.planVersion,
         sourceDocumentSha256: currentReport.sha256,
         ...(generatedIdPrefix ? { generatedIdPrefix } : {}),
@@ -772,6 +588,9 @@ export async function composeOverflowSafe(input: {
         throw new CompositionRefusalError(
           `OVERFLOW_LAYOUT_REFUSED:${layout.diagnostics.map((diag) => diag.code).join(',') || layout.status}`,
         );
+      }
+      if (initialFrames.some((frame, frameIdx) => layout.binding.orderedFrameIds[frameIdx] !== frame.frameId)) {
+        throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
       }
 
       const composed = await composeMultiFrameIdmlFromOverflowLayout(currentBytes, layout, {
@@ -827,10 +646,12 @@ export async function composeOverflowSafe(input: {
           candidate.editSafety === 'safe-editable',
       );
       const outputFlow = outputFlows.find((candidate) => candidate.storyId === item.targetStoryId);
+      const initialFrameIds = perArticleInitialFrameIds[index] ?? [];
       if (
         outStory.length !== 1 ||
         !outputFlow ||
         outputFlow.status !== 'verified-structural-chain' ||
+        initialFrameIds.some((frameId, frameIdx) => outputFlow.orderedFrameIds[frameIdx] !== frameId) ||
         outputFlow.orderedFrameIds.length !== layout.totalFramesUsed ||
         outputFlow.pageIds.length !== layout.totalPagesUsed
       ) {
@@ -901,9 +722,10 @@ export async function composeOverflowSafe(input: {
     const typographyHash = isSingleLayout
       ? firstLayout.binding.typographyHash
       : sha256(perArticleLayouts.map((layout) => layout.binding.typographyHash).join(':'));
-    const overflowLayoutSha256 = isSingleLayout
-      ? sha256(JSON.stringify(firstLayout))
-      : sha256(JSON.stringify(perArticleLayouts));
+    const overflowLayoutJson = isSingleLayout
+      ? JSON.stringify(firstLayout)
+      : JSON.stringify(perArticleLayouts);
+    const overflowLayoutSha256 = sha256(overflowLayoutJson);
     const orderedFrameIds = perArticleLayouts.flatMap((layout) => layout.binding.orderedFrameIds);
     const totalPagesUsed = isSingleLayout ? firstLayout.totalPagesUsed : outputReport.counts.pages;
     const totalFramesUsed = perArticleLayouts.reduce((sum, layout) => sum + layout.totalFramesUsed, 0);
@@ -924,6 +746,11 @@ export async function composeOverflowSafe(input: {
     };
 
     return {
+      editorialReconciliation: reconcileEditorialContent(
+        validatedArticles.map((entry) => entry.compiled),
+        outputSession,
+      ),
+      overflowLayoutJson,
       buffer: currentBytes,
       outputSha256,
       sourceTextHash,
