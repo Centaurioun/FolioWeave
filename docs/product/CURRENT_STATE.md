@@ -33,3 +33,10 @@ Profil özeti yayın kimliği, dönem, sürüm, kural ve gerçek referans baytla
 ### P32–P35 ve P37 • ölçüm
 
 Bölüm sırası, sayfa maliyetleri, taşma geri alımı ve görsel kanıt denetimleri eklendi. Tip kontrolü ve 36 hedefli test geçti.
+
+
+### P36, P38–P40 • yerel deneme
+
+Yerel STDIO MCP üç yazıyı 51, 78, 54 blokla okudu. Aynı istek anahtarı dolu kuyrukta da çözüldü. 35 sentetik tarayıcı testi geçti. Kurtarma kaydının milisaniye ayırıcı farkı düzeltildi. Pilot IDML incelemesi 112 görsel çerçevede 105 kayıt ve 84 ayrı ad buldu.
+
+Birleşik yerel koşu 1803/1803 birim ve sözleşme testi, 35/35 tarayıcı testi ve tip denetimi geçti. Node 22.23.3 boşluksuz geçici konumda doğrulandı. Yerel CodeScene incelemesinde puan verilebilen seçili değişikliklerde alt sınır 7,9 oldu.

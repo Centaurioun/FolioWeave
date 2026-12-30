@@ -49,3 +49,8 @@ P29 referans değişimi denetimi, P30 rol ve kalıntı özeti, P31 eşitlik ve �
 ### P32–P35 ve P37 • ölçüm
 
 P32 plan maliyetleri, P33 geri alınan özellik doğrulaması, P34 bağlantı ve çözünürlük uyarıları, P35 makale aralıkları, P37 prova uyarıları için ilk ekler.
+
+
+### P36, P38–P40 • yerel deneme
+
+P36 yeniden başlama, P38 sabit komşulu kıta boşlukları, P39 eski yedekleri tarama ve P40 Türkçe eşleştirme akışı eklendi. Gerçek ikinci cihaz, yayın ve kullanıcı kabulü açık.

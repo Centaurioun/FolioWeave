@@ -19,3 +19,8 @@ Eski profile dayalı planlar yeni profil özeti olmadan yeniden onay ister. Ger�
 ### P32–P35 ve P37 • ölçüm
 
 Yapısal boşluk maliyetleri dizgi kanıtı değildir. Bir fiziksel sayfayı paylaşan yazılar mümkün. Yayın kararı editörde kalır.
+
+
+### P36, P38–P40 • yerel deneme
+
+P39 recover-latest her çağrıda en fazla 12 nesli dener. nextCursor verilirse aynı kasa ve ayrı hedef ile devam edilir. Kasa ad listesi değişirse baştan tara. Kurtarılan dizin etkinleştirilmez, eski yetkiler kullanılmaz.

@@ -302,3 +302,12 @@ test('paragraph flow cannot report rollback if the host silently refused a prope
     /flow-property-restore-failed/);
   assert.equal(story.contents,'Unaffected');
 });
+
+test('P38 preserves anchored stanza breaks on insertion and refuses ambiguous spacer changes',()=>{
+  const before=['A','','B','C','','D'];
+  const after=['Intro',...before];
+  assert.deepEqual(revise(['A!','','B','C','','D'],before,after),['Intro','A!','','B','C','','D']);
+  assert.throws(()=>revise(before,before,['Intro','A','B','C','','D']),/MANUAL_REVISION/);
+  assert.throws(()=>revise(before,before,['A','','C','B','','D']),/MANUAL_REVISION/);
+  assert.throws(()=>revise(['A','manual','B','C','','D'],before,after),/MANUAL_REVISION/);
+});

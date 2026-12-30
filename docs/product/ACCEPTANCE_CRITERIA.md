@@ -43,3 +43,8 @@ V09–V10 için 110 hedefli sentetik test ve tip denetimi geçti. İlk MCP testi
 ### P32–P35 ve P37 • ölçüm
 
 V05–V07 ve V11 sentetik denetimler. Kabul edilmiş yerel Adobe koşusu yok. Birbirine geçen yazı aralıkları incelemeye ayrılır.
+
+
+### P36, P38–P40 • yerel deneme
+
+V12 sentetik kıta boşlukları ve elle düzeltmeler, V13 yerel MCP incelemesi, V14 12 eksik nesilden sonra bir sağlam sentetik çalışma alanı geri yüklendi. V15 ve V16 için gerçek kullanıcı ölçümü yapılmadı.

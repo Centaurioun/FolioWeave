@@ -24,3 +24,8 @@ P26–P28 açık. P29–P31 için e74d176f üzerine ilk korumalar eklendi. Sıra
 ### P32–P35 ve P37 • ölçüm
 
 Sıradaki açık P36 kusuru, proje talebi beklerken next_issue_step aracının yeni proje önermesi.
+
+
+### P36, P38–P40 • yerel deneme
+
+İzole pilotta yeni talep göndermeden önce mevcut proje talebini doğrula. Yalnızca applied durumunda içe aktarma talebi üret. Uygulama sunucusunu kullanıcı eşleştirmesi sırasında yeniden başlatma.

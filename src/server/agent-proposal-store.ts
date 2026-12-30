@@ -141,6 +141,24 @@ export async function pendingProposals(root: string) {
   return pending.sort((a, b) => a.proposal.created - b.proposal.created);
 }
 
+// A project creation has no projectId yet. Include surviving claims so a
+// restart cannot turn an uncertain creation back into a fresh recommendation.
+export async function unresolvedProjectCreations(root: string) {
+  const dir = await privateDir(root);
+  const requests = [];
+  for await (const file of await opendir(dir)) {
+    if (!file.isFile() || !/^[a-f0-9]{64}\.request$/.test(file.name)) continue;
+    const requestId = file.name.slice(0,64);
+    const {state} = await proposalStatus(root,requestId);
+    if (state !== 'pending' && !INTERRUPTED_STATES.has(state)) continue;
+    const proposal = await loadProposal(root,requestId);
+    if (proposal.action.kind !== 'create_project') continue;
+    requests.push({requestId, state, operation:proposal.action.kind, expiresAt:proposal.created+lifetime});
+    if (requests.length === 32) break;
+  }
+  return requests.sort((a,b)=>a.expiresAt-b.expiresAt);
+}
+
 async function resolveExistingEnqueueKey(
   root: string,
   dir: string,
@@ -161,7 +179,13 @@ export async function enqueueProposal(root: string, value: AgentProposal) {
   const requestId = fingerprint(proposal);
   const key = fingerprint(proposal.requestKey);
   const request = { requestId, intent: fingerprint(proposal.action) };
-  if ((await pendingProposals(root)).length >= 32) throw new Error('QUEUE_FULL');
+  if ((await pendingProposals(root)).length >= 32) {
+    try { return await resolveExistingEnqueueKey(root,dir,{...request,key,requestKey:proposal.requestKey}); }
+    catch (error) {
+      if (!isErrorCode(error,'ENOENT')) throw error;
+      throw new Error('QUEUE_FULL');
+    }
+  }
   try {
     await publish(dir, key + '.key', request);
   } catch (error) {
