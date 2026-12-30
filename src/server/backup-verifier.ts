@@ -1,39 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import {
-  DesignProfileSchema,
-  IdmlInspectionReportSchema,
-  IssueCompositionRecordSchema,
-  IssuePlanTransitionAuditRecordSchema,
   NativeArtifactMetadataSchema,
-  ProjectRecordSchema,
-  StructuredArticleSchema,
-  UploadedFileRecordSchema,
-  VersionedIssuePlanSchema,
-  type IssuePlanTransitionAuditRecord,
   type NativeArtifactMetadata,
   type NativeJobRecord,
-  type ProjectRecord,
-  type StructuredArticle,
   type UploadedFileRecord,
 } from '../../packages/contracts/src/index.ts';
-import {
-  PersistedProjectDesignDnaStateSchema,
-  validatePersistedProjectDesignDnaState,
-  type PersistedProjectDesignDnaState,
-} from './design-dna-state.ts';
 import { NativeJobStore } from './native-job-store.ts';
 import {
-  PROJECT_SOURCE_FILE_ID,
   classifySourceBlobEntries,
   isSourceBlobRequired,
   parseAndValidatePersistedWorkspace,
   projectSourceBlobFileName,
 } from './project-store-contract.ts';
+import { verifySqliteProjectStore } from './r03/sqlite-project-verifier.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
@@ -49,18 +31,17 @@ export interface RepositoryDryRunResult {
 const WORKSPACE = 'workspace-v1.json';
 const WORKSPACE_DB = 'workspace-v1.sqlite';
 const SOURCES = 'source-bytes';
-const EMBEDDED_ARTIFACTS = 'artifacts-v1';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
-function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
-  return kind === 'source' || kind === 'derivative' || kind === 'report';
-}
-
 const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
 
 type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+
+function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
+  return kind === 'source' || kind === 'derivative' || kind === 'report';
+}
 
 export interface VerifiedFileDigest {
   sizeBytes: number;
@@ -187,42 +168,79 @@ async function syncDirectory(value: string): Promise<void> {
   }
 }
 
-async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
-  const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
+type PrivateFileStat = Stats;
+
+function isPrivateRegularPathStat(stat: PrivateFileStat): boolean {
+  return (
+    stat.isFile() &&
+    !stat.isSymbolicLink() &&
+    stat.nlink === 1 &&
+    (stat.mode & 0o077) === 0 &&
+    ownedByCurrentUser(stat.uid)
+  );
+}
+
+function isPrivateRegularFdStat(stat: PrivateFileStat): boolean {
+  return (
+    stat.isFile() &&
+    stat.nlink === 1 &&
+    (stat.mode & 0o077) === 0 &&
+    ownedByCurrentUser(stat.uid)
+  );
+}
+
+function assertPrivateFileBeforeOpen(stat: PrivateFileStat, maxBytes: number, label: string): void {
+  if (!isPrivateRegularPathStat(stat) || stat.size > maxBytes) {
     throw new Error(`${label} is unsafe or exceeds the supported size limit`);
   }
+}
+
+function assertOpenedPrivateFileMatches(
+  before: PrivateFileStat,
+  after: PrivateFileStat,
+  maxBytes: number,
+  label: string,
+): void {
+  if (
+    !isPrivateRegularFdStat(after) ||
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    after.size > maxBytes
+  ) {
+    throw new Error(`${label} changed while being read`);
+  }
+}
+
+function assertFinalPrivateFileIdentity(
+  finalStat: PrivateFileStat,
+  expectedDev: number,
+  expectedIno: number,
+  expectedSize: number,
+  errorMessage: string,
+): void {
+  if (
+    !isPrivateRegularPathStat(finalStat) ||
+    finalStat.dev !== expectedDev ||
+    finalStat.ino !== expectedIno ||
+    finalStat.size !== expectedSize
+  ) {
+    throw new Error(errorMessage);
+  }
+}
+
+async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
+  const before = await lstat(filePath);
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     const bytes = await handle.readFile();
     if (bytes.length !== after.size) {
       throw new Error(`${label} changed while being read`);
     }
     const finalPathStat = await lstat(filePath);
-    if (
-      !finalPathStat.isFile() ||
-      finalPathStat.isSymbolicLink() ||
-      finalPathStat.nlink !== 1 ||
-      (finalPathStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalPathStat.uid) ||
-      finalPathStat.dev !== after.dev ||
-      finalPathStat.ino !== after.ino ||
-      finalPathStat.size !== bytes.length
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalPathStat, after.dev, after.ino, bytes.length, `${label} changed while being read`);
     return bytes;
   } finally {
     await handle.close();
@@ -253,23 +271,11 @@ export async function streamHashPrivateFileWithIdentity(
   label: string,
 ): Promise<VerifiedFileIdentity> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
-    throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  }
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
     const hasher = createHash('sha256');
     let sizeBytes = 0;
@@ -286,18 +292,7 @@ export async function streamHashPrivateFileWithIdentity(
       throw new Error(`${label} changed while being read`);
     }
     const finalPathStat = await lstat(filePath);
-    if (
-      !finalPathStat.isFile() ||
-      finalPathStat.isSymbolicLink() ||
-      finalPathStat.nlink !== 1 ||
-      (finalPathStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalPathStat.uid) ||
-      finalPathStat.dev !== after.dev ||
-      finalPathStat.ino !== after.ino ||
-      finalPathStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalPathStat, after.dev, after.ino, sizeBytes, `${label} changed while being read`);
     return { sizeBytes, sha256: hasher.digest('hex'), dev: after.dev, ino: after.ino };
   } finally {
     await handle.close();
@@ -329,24 +324,12 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
   label: string,
 ): Promise<VerifiedFileIdentity> {
   const before = await lstat(sourcePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0 || !ownedByCurrentUser(before.uid) || before.size > maxBytes) {
-    throw new Error(`${label} is unsafe or exceeds the supported size limit`);
-  }
+  assertPrivateFileBeforeOpen(before, maxBytes, label);
   const srcHandle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   let dstHandle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     const after = await srcHandle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(after.uid) ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.size > maxBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertOpenedPrivateFileMatches(before, after, maxBytes, label);
     dstHandle = await open(
       destinationPath,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -377,18 +360,7 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
       throw new Error(`${label} changed while being read`);
     }
     const finalSrcStat = await lstat(sourcePath);
-    if (
-      !finalSrcStat.isFile() ||
-      finalSrcStat.isSymbolicLink() ||
-      finalSrcStat.nlink !== 1 ||
-      (finalSrcStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalSrcStat.uid) ||
-      finalSrcStat.dev !== after.dev ||
-      finalSrcStat.ino !== after.ino ||
-      finalSrcStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being read`);
-    }
+    assertFinalPrivateFileIdentity(finalSrcStat, after.dev, after.ino, sizeBytes, `${label} changed while being read`);
     await dstHandle.sync();
     const dstFdStat = await dstHandle.stat();
     if (!dstFdStat.isFile() || dstFdStat.nlink !== 1 || dstFdStat.size !== sizeBytes) {
@@ -398,18 +370,7 @@ export async function streamCopyAndHashPrivateFileWithIdentity(
     dstHandle = undefined;
     await chmod(destinationPath, 0o600);
     const finalDstStat = await lstat(destinationPath);
-    if (
-      !finalDstStat.isFile() ||
-      finalDstStat.isSymbolicLink() ||
-      finalDstStat.nlink !== 1 ||
-      (finalDstStat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(finalDstStat.uid) ||
-      finalDstStat.dev !== dstFdStat.dev ||
-      finalDstStat.ino !== dstFdStat.ino ||
-      finalDstStat.size !== sizeBytes
-    ) {
-      throw new Error(`${label} changed while being written`);
-    }
+    assertFinalPrivateFileIdentity(finalDstStat, dstFdStat.dev, dstFdStat.ino, sizeBytes, `${label} changed while being written`);
     return { sizeBytes, sha256: hasher.digest('hex'), dev: dstFdStat.dev, ino: dstFdStat.ino };
   } finally {
     if (dstHandle !== undefined) {
@@ -519,431 +480,6 @@ async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function verifyEmbeddedArtifactStore(
-  artifactRoot: string,
-  digestPrefix: string,
-  options: {
-    verifiedDigests?: ReadonlyMap<string, VerifiedFileDigest>;
-    maxFileBytes: number;
-    onFileHashed?: (relativePath: string) => void;
-  },
-): Promise<Map<string, NativeArtifactMetadata>> {
-  const root = await requirePrivateDirectory(artifactRoot, 'project artifacts directory');
-  const manifestPath = join(root, ARTIFACT_MANIFEST);
-  const manifestBytes = await readPrivateManifestFile(manifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'project artifact manifest');
-  const manifestKey = `${digestPrefix}${ARTIFACT_MANIFEST}`;
-  const preVerifiedManifest = options.verifiedDigests?.get(manifestKey);
-  if (preVerifiedManifest !== undefined) {
-    const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
-    options.onFileHashed?.(manifestKey);
-    if (manifestBytes.length !== preVerifiedManifest.sizeBytes || actualSha256 !== preVerifiedManifest.sha256) {
-      throw new Error('Artifact backup manifest integrity check failed');
-    }
-  } else {
-    options.onFileHashed?.(manifestKey);
-  }
-
-  let artifactRecords: NativeArtifactMetadata[];
-  try {
-    const raw = JSON.parse(manifestBytes.toString('utf8')) as unknown;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
-    const record = raw as Record<string, unknown>;
-    const keys = Object.keys(record);
-    if (record.schemaVersion !== 1 || !Array.isArray(record.artifacts) || keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')) {
-      throw new Error();
-    }
-    artifactRecords = record.artifacts.map((item: unknown) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error();
-      return NativeArtifactMetadataSchema.parse(item);
-    });
-  } catch {
-    throw new Error('Artifact backup manifest is invalid');
-  }
-
-  const artifactsById = new Map<string, NativeArtifactMetadata>();
-  const artifactsByKind = new Map<ArtifactKind, Map<string, NativeArtifactMetadata>>([
-    ['source', new Map()],
-    ['derivative', new Map()],
-    ['report', new Map()],
-  ]);
-  for (const entry of artifactRecords) {
-    if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
-      throw new Error('Artifact backup manifest is invalid');
-    }
-    artifactsById.set(entry.artifactId, entry);
-    artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
-  }
-
-  const objectsRoot = join(root, 'objects');
-  if (await pathExists(objectsRoot)) {
-    await requirePrivateDirectory(objectsRoot, 'project artifact objects directory');
-    for (const kind of ARTIFACT_KINDS) {
-      const kindDir = join(objectsRoot, kind);
-      const expected = artifactsByKind.get(kind)!;
-      if (!(await pathExists(kindDir))) {
-        if (expected.size > 0) {
-          throw new Error('Project backup is incomplete or contains untracked source bytes');
-        }
-        continue;
-      }
-      await requirePrivateDirectory(kindDir, `project artifact ${kind} directory`);
-      const names = await readdir(kindDir);
-      if (names.length !== expected.size) {
-        throw new Error('Project backup is incomplete or contains untracked source bytes');
-      }
-      for (const name of names) {
-        const match = ARTIFACT_BLOB_NAME.exec(name);
-        if (!match || !expected.has(match[1]!)) {
-          throw new Error('Project backup is incomplete or contains untracked source bytes');
-        }
-      }
-    }
-  } else if (artifactsById.size > 0) {
-    throw new Error('Project backup is incomplete or contains untracked source bytes');
-  }
-
-  for (const artifact of artifactsById.values()) {
-    const relPath = `${digestPrefix}objects/${artifact.kind}/${artifact.artifactId}.blob`;
-    const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
-    let valid: boolean;
-    try {
-      valid = await verifyPrivateBlobDigest(blobPath, artifact.sizeBytes, artifact.sha256, relPath, {
-        verifiedDigests: options.verifiedDigests,
-        maxFileBytes: options.maxFileBytes,
-        label: relPath,
-        onFileHashed: options.onFileHashed,
-      });
-    } catch {
-      throw new Error(`Persisted source integrity check failed: ${artifact.artifactId}`);
-    }
-    if (!valid) {
-      throw new Error(`Persisted source integrity check failed: ${artifact.artifactId}`);
-    }
-  }
-
-  return artifactsById;
-}
-
-async function verifySqliteProjectStore(
-  root: string,
-  dbPath: string,
-  options: VerifyProjectStoreOptions,
-): Promise<VerifyProjectStoreResult> {
-  const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
-  const digestPrefix = options.digestKeyPrefix ?? '';
-  const dbDigestKey = `${digestPrefix}${WORKSPACE_DB}`;
-
-  const actualDb = await streamHashPrivateFile(dbPath, maxFileBytes, 'workspace database');
-  const preVerifiedDb = options.verifiedDigests?.get(dbDigestKey);
-  if (preVerifiedDb !== undefined) {
-    if (actualDb.sizeBytes !== preVerifiedDb.sizeBytes || actualDb.sha256 !== preVerifiedDb.sha256) {
-      throw new Error('Persisted workspace manifest integrity check failed');
-    }
-  }
-
-  const walPath = `${dbPath}-wal`;
-  const shmPath = `${dbPath}-shm`;
-  const walExists = await pathExists(walPath);
-  const shmExists = await pathExists(shmPath);
-  if (options.verifiedDigests !== undefined && (walExists || shmExists)) {
-    throw new Error('Persisted workspace database contains unexpected SQLite WAL sidecar files');
-  }
-
-  let hasNonEmptyWal = false;
-  if (walExists) {
-    const walStat = await lstat(walPath);
-    if (!walStat.isFile() || walStat.isSymbolicLink() || (walStat.mode & 0o077) !== 0 || !ownedByCurrentUser(walStat.uid)) {
-      throw new Error('Unsafe persisted project database');
-    }
-    hasNonEmptyWal = walStat.size > 0;
-  }
-
-  const dbTarget = hasNonEmptyWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`;
-  let db: DatabaseSync;
-  try {
-    db = new DatabaseSync(dbTarget, { readOnly: true });
-  } catch {
-    throw new Error('Invalid project workspace manifest');
-  }
-
-  const projectIds = new Set<string>();
-  const projectsById = new Map<string, ProjectRecord>();
-  const filesById = new Map<string, UploadedFileRecord>();
-  const fileArtifactIds = new Map<string, string | null>();
-  const idmlReports: Array<[string, ReturnType<typeof IdmlInspectionReportSchema.parse>]> = [];
-  const articlesById = new Map<string, StructuredArticle>();
-  const issuePlans: Array<[string, ReturnType<typeof VersionedIssuePlanSchema.parse>]> = [];
-  const designProfiles: Array<[string, ReturnType<typeof DesignProfileSchema.parse>]> = [];
-  const issueCompositions: Array<[string, ReturnType<typeof IssueCompositionRecordSchema.parse>]> = [];
-  const issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
-  const designDnaStates: Array<[string, PersistedProjectDesignDnaState]> = [];
-
-  try {
-    let schemaRow: Record<string, unknown> | undefined;
-    try {
-      schemaRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as Record<string, unknown> | undefined;
-    } catch {
-      throw new Error('Invalid project workspace manifest');
-    }
-    if (!schemaRow || schemaRow.value !== '1') {
-      throw new Error('Invalid project workspace manifest');
-    }
-
-    const projectRows = db.prepare('SELECT project_id, record_json FROM projects').all() as Array<Record<string, unknown>>;
-    for (const row of projectRows) {
-      let project: ProjectRecord;
-      try {
-        project = ProjectRecordSchema.parse(JSON.parse(String(row.record_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      if (project.projectId !== row.project_id || projectIds.has(project.projectId)) {
-        throw new Error('Persisted project manifest contains duplicate project IDs');
-      }
-      projectIds.add(project.projectId);
-      projectsById.set(project.projectId, project);
-    }
-
-    const fileRows = db.prepare('SELECT file_id, project_id, artifact_id, sha256, size_bytes, kind, record_json FROM files').all() as Array<Record<string, unknown>>;
-    for (const row of fileRows) {
-      let file: UploadedFileRecord;
-      try {
-        file = UploadedFileRecordSchema.parse(JSON.parse(String(row.record_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const artifactId = row.artifact_id === null || row.artifact_id === undefined ? null : String(row.artifact_id);
-      const blobRequired = isSourceBlobRequired(file.status);
-      if (
-        !PROJECT_SOURCE_FILE_ID.test(file.fileId) ||
-        (artifactId !== null ? !SAFE_ARTIFACT_ID.test(artifactId) : blobRequired) ||
-        file.fileId !== row.file_id ||
-        file.projectId !== row.project_id ||
-        file.sha256 !== row.sha256 ||
-        file.sizeBytes !== row.size_bytes ||
-        file.kind !== row.kind ||
-        !projectIds.has(file.projectId) ||
-        filesById.has(file.fileId)
-      ) {
-        throw new Error('Persisted source file identity or project reference is invalid');
-      }
-      filesById.set(file.fileId, file);
-      fileArtifactIds.set(file.fileId, artifactId);
-    }
-
-    const reportRows = db.prepare('SELECT file_id, sha256, report_json FROM idml_reports').all() as Array<Record<string, unknown>>;
-    for (const row of reportRows) {
-      let report: ReturnType<typeof IdmlInspectionReportSchema.parse>;
-      try {
-        report = IdmlInspectionReportSchema.parse(JSON.parse(String(row.report_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      idmlReports.push([String(row.file_id), report]);
-    }
-
-    const articleRows = db.prepare('SELECT article_id, source_file_id, source_sha256, article_json FROM articles').all() as Array<Record<string, unknown>>;
-    for (const row of articleRows) {
-      let article: StructuredArticle;
-      try {
-        article = StructuredArticleSchema.parse(JSON.parse(String(row.article_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      const source = filesById.get(article.sourceFileId);
-      if (
-        String(row.article_id) !== article.articleId ||
-        String(row.source_file_id) !== article.sourceFileId ||
-        String(row.source_sha256) !== article.sourceSha256 ||
-        source?.kind !== 'docx' ||
-        source.sha256 !== article.sourceSha256
-      ) {
-        throw new Error('Persisted DOCX article reference is invalid');
-      }
-      articlesById.set(article.articleId, article);
-    }
-
-    const planRows = db.prepare('SELECT plan_id, project_id, version, plan_json FROM issue_plans').all() as Array<Record<string, unknown>>;
-    for (const row of planRows) {
-      let plan: ReturnType<typeof VersionedIssuePlanSchema.parse>;
-      try {
-        plan = VersionedIssuePlanSchema.parse(JSON.parse(String(row.plan_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      issuePlans.push([String(row.plan_id), plan]);
-    }
-
-    const profileRows = db.prepare('SELECT project_id, profile_json FROM design_profiles').all() as Array<Record<string, unknown>>;
-    for (const row of profileRows) {
-      let profile: ReturnType<typeof DesignProfileSchema.parse>;
-      try {
-        profile = DesignProfileSchema.parse(JSON.parse(String(row.profile_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      designProfiles.push([String(row.project_id), profile]);
-    }
-
-    const compRows = db.prepare('SELECT composition_id, project_id, record_json FROM issue_compositions').all() as Array<Record<string, unknown>>;
-    for (const row of compRows) {
-      let comp: ReturnType<typeof IssueCompositionRecordSchema.parse>;
-      try {
-        comp = IssueCompositionRecordSchema.parse(JSON.parse(String(row.record_json)));
-      } catch {
-        throw new Error('Invalid project workspace manifest');
-      }
-      issueCompositions.push([String(row.composition_id), comp]);
-    }
-
-    const hasTransitionsTable = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issue_plan_transitions'").get(),
-    );
-    if (hasTransitionsTable) {
-      const transitionRows = db.prepare('SELECT transition_id, plan_id, project_id, record_json FROM issue_plan_transitions').all() as Array<Record<string, unknown>>;
-      for (const row of transitionRows) {
-        let transition: IssuePlanTransitionAuditRecord;
-        try {
-          transition = IssuePlanTransitionAuditRecordSchema.parse(JSON.parse(String(row.record_json)));
-        } catch {
-          throw new Error('Invalid project workspace manifest');
-        }
-        if (
-          transition.transitionId !== String(row.transition_id) ||
-          transition.planId !== String(row.plan_id) ||
-          transition.projectId !== String(row.project_id)
-        ) {
-          throw new Error('Persisted issue plan transition reference is invalid');
-        }
-        issuePlanTransitions.push(transition);
-      }
-    }
-
-    const hasDesignDnaTable = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'design_dna_states'").get(),
-    );
-    if (hasDesignDnaTable) {
-      const dnaRows = db.prepare('SELECT project_id, state_json FROM design_dna_states').all() as Array<Record<string, unknown>>;
-      for (const row of dnaRows) {
-        let state: PersistedProjectDesignDnaState;
-        try {
-          state = PersistedProjectDesignDnaStateSchema.parse(JSON.parse(String(row.state_json)));
-        } catch {
-          throw new Error('Invalid project workspace manifest');
-        }
-        designDnaStates.push([String(row.project_id), state]);
-      }
-    }
-  } finally {
-    db.close();
-  }
-  options.onFileHashed?.(dbDigestKey);
-
-  for (const [id, value] of idmlReports) {
-    const source = filesById.get(id);
-    if (id !== value.fileId || source?.kind !== 'idml' || source.sha256 !== value.sha256) {
-      throw new Error('Persisted IDML report reference is invalid');
-    }
-  }
-
-  const issuePlansById = new Map<string, ReturnType<typeof VersionedIssuePlanSchema.parse>>();
-  for (const [id, value] of issuePlans) {
-    if (id !== value.planId || !projectIds.has(value.projectId)) {
-      throw new Error('Persisted issue plan reference is invalid');
-    }
-    for (const item of value.articles) {
-      const article = articlesById.get(item.articleId);
-      if (!article || filesById.get(article.sourceFileId)?.projectId !== value.projectId) {
-        throw new Error('Persisted issue plan contains a foreign or missing article');
-      }
-      if (item.targetIssueFileId && filesById.get(item.targetIssueFileId)?.projectId !== value.projectId) {
-        throw new Error('Persisted issue plan contains a foreign layout target');
-      }
-    }
-    issuePlansById.set(id, value);
-  }
-
-  for (const [id, value] of designProfiles) {
-    if (!projectIds.has(id) || value.profileId.length === 0) {
-      throw new Error('Persisted design profile reference is invalid');
-    }
-  }
-
-  for (const [id, value] of issueCompositions) {
-    if (id !== value.compositionId || !projectIds.has(value.projectId)) {
-      throw new Error('Persisted composition reference is invalid');
-    }
-  }
-
-  for (const transition of issuePlanTransitions) {
-    const plan = issuePlansById.get(transition.planId);
-    if (!projectIds.has(transition.projectId) || !plan || plan.projectId !== transition.projectId) {
-      throw new Error('Persisted issue plan transition reference is invalid');
-    }
-  }
-
-  const seenDesignDnaProjectIds = new Set<string>();
-  for (const [id, value] of designDnaStates) {
-    if (seenDesignDnaProjectIds.has(id)) {
-      throw new Error(`Persisted Design DNA state contains duplicate project key: ${id}`);
-    }
-    const ownerProject = projectsById.get(id);
-    if (!ownerProject) {
-      throw new Error('Persisted Design DNA state project reference is invalid');
-    }
-    seenDesignDnaProjectIds.add(id);
-    const ownedIdmlReports = idmlReports
-      .map(([, report]) => report)
-      .filter((report) => filesById.get(report.fileId)?.projectId === id);
-    validatePersistedProjectDesignDnaState({
-      projectId: ownerProject.projectId,
-      publicationName: ownerProject.publicationTitle,
-      isSampleData: ownerProject.isSampleData,
-      ownedIdmlReports,
-      state: value,
-    });
-  }
-
-  const embeddedArtifactsRoot = join(root, EMBEDDED_ARTIFACTS);
-  const embeddedArtifacts = (await pathExists(embeddedArtifactsRoot))
-    ? await verifyEmbeddedArtifactStore(embeddedArtifactsRoot, `${digestPrefix}${EMBEDDED_ARTIFACTS}/`, {
-        verifiedDigests: options.verifiedDigests,
-        maxFileBytes,
-        onFileHashed: options.onFileHashed,
-      })
-    : new Map<string, NativeArtifactMetadata>();
-
-  const externalArtifactRefs: Array<{ file: UploadedFileRecord; artifactId: string }> = [];
-  let verifiedBlobTotalBytes = 0;
-  for (const [fileId, file] of filesById) {
-    const artifactId = fileArtifactIds.get(fileId) ?? null;
-    if (artifactId === null) {
-      continue;
-    }
-    const embedded = embeddedArtifacts.get(artifactId);
-    if (embedded) {
-      if (embedded.kind !== 'source' || embedded.projectId !== file.projectId || embedded.sizeBytes !== file.sizeBytes || embedded.sha256 !== file.sha256) {
-        throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-      }
-      verifiedBlobTotalBytes += file.sizeBytes;
-    } else if (options.allowExternalArtifacts) {
-      externalArtifactRefs.push({ file, artifactId });
-      verifiedBlobTotalBytes += file.sizeBytes;
-    } else {
-      throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-    }
-  }
-
-  const dryRun = await runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
-    enabled: options.dryRunRepositoryLoad ?? false,
-    sourceBytesDirectoryAvailable: true,
-    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
-    onRepositoryDryRun: options.onRepositoryDryRun,
-  });
-
-  return { projectIds, filesById, externalArtifactRefs, verifiedBlobTotalBytes, dryRun };
-}
-
 /**
  * Standalone streaming verifier for a `projects-v1` store.
  * Enforces strict schema, lineage, orphan, and SHA-256 parity with
@@ -957,7 +493,16 @@ export async function verifyProjectStore(
   const root = await requirePrivateDirectory(projectRoot, 'project store');
   const dbPath = join(root, WORKSPACE_DB);
   if (await pathExists(dbPath)) {
-    return await verifySqliteProjectStore(root, dbPath, options);
+    return await verifySqliteProjectStore(root, dbPath, options, {
+      maxManifestBytes: MAX_VERIFIER_MANIFEST_BYTES,
+      ownedByCurrentUser,
+      pathExists,
+      requirePrivateDirectory,
+      readPrivateManifestFile,
+      streamHashPrivateFile,
+      verifyPrivateBlobDigest,
+      runReadOnlyRepositoryDryRun,
+    });
   }
 
   const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
@@ -965,15 +510,13 @@ export async function verifyProjectStore(
 
   const manifestPath = join(root, WORKSPACE);
   const manifestBytes = await readPrivateManifestFile(manifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'workspace manifest');
-  const workspaceDigestKey = `${digestPrefix}${WORKSPACE}`;
-  const preVerifiedWorkspace = options.verifiedDigests?.get(workspaceDigestKey);
-  if (preVerifiedWorkspace !== undefined) {
-    const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
-    options.onFileHashed?.(workspaceDigestKey);
-    if (manifestBytes.length !== preVerifiedWorkspace.sizeBytes || actualSha256 !== preVerifiedWorkspace.sha256) {
-      throw new Error('Persisted workspace manifest integrity check failed');
-    }
-  }
+  verifyPreVerifiedManifestDigest(
+    manifestBytes,
+    `${digestPrefix}${WORKSPACE}`,
+    options.verifiedDigests,
+    options.onFileHashed,
+    'Persisted workspace manifest integrity check failed',
+  );
 
   const { projectIds, filesById } = parseAndValidatePersistedWorkspace(manifestBytes);
 
@@ -1035,60 +578,38 @@ export async function verifyProjectStore(
   return { projectIds, filesById, externalArtifactRefs: [], verifiedBlobTotalBytes, dryRun };
 }
 
-/**
- * Standalone streaming cross-store verifier and normalizer for an application payload
- * (`projects-v1`, `artifacts-v1`, `native-jobs-v1`).
- *
- * Returns the exact relative paths modified or newly created during normalization so
- * callers can re-hash only the delta files instead of re-reading the entire corpus.
- */
-export async function verifyAndNormalizeApplicationPayload(
-  payload: string,
-  options: VerifyApplicationPayloadOptions = {},
-): Promise<ApplicationPayloadNormalizationResult> {
-  const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
-  for (const root of APP_STORE_ROOTS) {
-    await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
+function verifyPreVerifiedManifestDigest(
+  manifestBytes: Buffer,
+  digestKey: string,
+  verifiedDigests: ReadonlyMap<string, VerifiedFileDigest> | undefined,
+  onFileHashed: ((relativePath: string) => void) | undefined,
+  errorMessage: string,
+): void {
+  const preVerified = verifiedDigests?.get(digestKey);
+  if (preVerified === undefined) return;
+  const actualSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+  onFileHashed?.(digestKey);
+  if (manifestBytes.length !== preVerified.sizeBytes || actualSha256 !== preVerified.sha256) {
+    throw new Error(errorMessage);
   }
+}
 
-  const modifiedPaths: string[] = [];
-  const addedPaths: string[] = [];
-
-  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
-  const projectRoot = join(payload, 'projects-v1');
-  const projectStoreResult = await verifyProjectStore(projectRoot, {
-    verifiedDigests: options.verifiedDigests,
-    digestKeyPrefix: 'projects-v1/',
-    maxFileBytes,
-    onFileHashed: options.onFileHashed,
-    allowExternalArtifacts: true,
-    dryRunRepositoryLoad: options.dryRunRepositoryLoad,
-    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
-    onRepositoryDryRun: options.onRepositoryDryRun,
-  });
-  const { projectIds, externalArtifactRefs } = projectStoreResult;
-
-  // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
-  const artifactRoot = join(payload, 'artifacts-v1');
-  const artifactManifestPath = join(artifactRoot, ARTIFACT_MANIFEST);
-  const artifactBytes = await readPrivateManifestFile(artifactManifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'artifact manifest');
-  const artifactManifestKey = `artifacts-v1/${ARTIFACT_MANIFEST}`;
-  const preVerifiedArtifactManifest = options.verifiedDigests?.get(artifactManifestKey);
-  if (preVerifiedArtifactManifest !== undefined) {
-    const actualSha256 = createHash('sha256').update(artifactBytes).digest('hex');
-    options.onFileHashed?.(artifactManifestKey);
-    if (artifactBytes.length !== preVerifiedArtifactManifest.sizeBytes || actualSha256 !== preVerifiedArtifactManifest.sha256) {
-      throw new Error('Artifact backup manifest integrity check failed');
-    }
-  }
-
+function parseAndIndexArtifactManifest(artifactBytes: Buffer): {
+  artifactRecords: NativeArtifactMetadata[];
+  artifactsById: Map<string, NativeArtifactMetadata>;
+  artifactsByKind: Map<ArtifactKind, Map<string, NativeArtifactMetadata>>;
+} {
   let artifactRecords: NativeArtifactMetadata[];
   try {
     const raw = JSON.parse(artifactBytes.toString('utf8')) as unknown;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
     const record = raw as Record<string, unknown>;
     const keys = Object.keys(record);
-    if (record.schemaVersion !== 1 || !Array.isArray(record.artifacts) || keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')) {
+    if (
+      record.schemaVersion !== 1 ||
+      !Array.isArray(record.artifacts) ||
+      keys.some((key) => key !== 'schemaVersion' && key !== 'artifacts')
+    ) {
       throw new Error();
     }
     artifactRecords = record.artifacts.map((item: unknown) => {
@@ -1109,12 +630,41 @@ export async function verifyAndNormalizeApplicationPayload(
   ]);
 
   for (const entry of artifactRecords) {
-    if (!SAFE_ARTIFACT_ID.test(entry.artifactId) || !isSupportedArtifactKind(entry.kind) || artifactsById.has(entry.artifactId)) {
+    if (
+      !SAFE_ARTIFACT_ID.test(entry.artifactId) ||
+      !isSupportedArtifactKind(entry.kind) ||
+      artifactsById.has(entry.artifactId)
+    ) {
       throw new Error('Artifact backup manifest is invalid');
     }
     artifactsById.set(entry.artifactId, entry);
     artifactsByKind.get(entry.kind)!.set(entry.artifactId, entry);
   }
+
+  return { artifactRecords, artifactsById, artifactsByKind };
+}
+
+async function verifyAndNormalizeArtifactStore(
+  artifactRoot: string,
+  projectIds: ReadonlySet<string>,
+  options: VerifyApplicationPayloadOptions,
+  maxFileBytes: number,
+  modifiedPaths: string[],
+): Promise<{
+  artifactsById: Map<string, NativeArtifactMetadata>;
+  sourceArtifacts: Map<string, NativeArtifactMetadata>;
+}> {
+  const artifactManifestPath = join(artifactRoot, ARTIFACT_MANIFEST);
+  const artifactBytes = await readPrivateManifestFile(artifactManifestPath, MAX_VERIFIER_MANIFEST_BYTES, 'artifact manifest');
+  verifyPreVerifiedManifestDigest(
+    artifactBytes,
+    `artifacts-v1/${ARTIFACT_MANIFEST}`,
+    options.verifiedDigests,
+    options.onFileHashed,
+    'Artifact backup manifest integrity check failed',
+  );
+
+  const { artifactRecords, artifactsById, artifactsByKind } = parseAndIndexArtifactManifest(artifactBytes);
 
   const normalizedArtifactBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: artifactRecords }));
   if (Buffer.compare(normalizedArtifactBytes, artifactBytes) !== 0) {
@@ -1168,32 +718,35 @@ export async function verifyAndNormalizeApplicationPayload(
     }
   }
 
-  for (const ref of externalArtifactRefs) {
-    const source = sourceArtifacts.get(ref.artifactId);
-    if (!source || source.projectId !== ref.file.projectId || source.sizeBytes !== ref.file.sizeBytes || source.sha256 !== ref.file.sha256) {
-      throw new Error(`Persisted source integrity check failed: ${ref.file.fileId}`);
-    }
-  }
+  return { artifactsById, sourceArtifacts };
+}
 
-  // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
-  const nativeJobsRoot = join(payload, 'native-jobs-v1');
+async function verifyAndNormalizeNativeJobStore(
+  nativeJobsRoot: string,
+  projectIds: ReadonlySet<string>,
+  artifactsById: ReadonlyMap<string, NativeArtifactMetadata>,
+  sourceArtifacts: ReadonlyMap<string, NativeArtifactMetadata>,
+  options: VerifyApplicationPayloadOptions,
+  maxFileBytes: number,
+  modifiedPaths: string[],
+  addedPaths: string[],
+): Promise<void> {
   const beforeNativeJobList = (await readdir(nativeJobsRoot)).sort();
   const beforeNativeJobNames = new Set(beforeNativeJobList);
   if (options.verifiedDigests !== undefined) {
     for (const name of beforeNativeJobList) {
       const relPath = `native-jobs-v1/${name}`;
       const preVerified = options.verifiedDigests.get(relPath);
-      if (preVerified !== undefined) {
-        let actual: VerifiedFileDigest;
-        try {
-          actual = await streamHashPrivateFile(join(nativeJobsRoot, name), maxFileBytes, relPath);
-        } catch {
-          throw new Error(`Native job backup integrity check failed: ${relPath}`);
-        }
-        options.onFileHashed?.(relPath);
-        if (actual.sizeBytes !== preVerified.sizeBytes || actual.sha256 !== preVerified.sha256) {
-          throw new Error(`Native job backup integrity check failed: ${relPath}`);
-        }
+      if (preVerified === undefined) continue;
+      let actual: VerifiedFileDigest;
+      try {
+        actual = await streamHashPrivateFile(join(nativeJobsRoot, name), maxFileBytes, relPath);
+      } catch {
+        throw new Error(`Native job backup integrity check failed: ${relPath}`);
+      }
+      options.onFileHashed?.(relPath);
+      if (actual.sizeBytes !== preVerified.sizeBytes || actual.sha256 !== preVerified.sha256) {
+        throw new Error(`Native job backup integrity check failed: ${relPath}`);
       }
     }
   }
@@ -1245,6 +798,67 @@ export async function verifyAndNormalizeApplicationPayload(
       modifiedPaths.push(relPath);
     }
   }
+}
+
+/**
+ * Standalone streaming cross-store verifier and normalizer for an application payload
+ * (`projects-v1`, `artifacts-v1`, `native-jobs-v1`).
+ *
+ * Returns the exact relative paths modified or newly created during normalization so
+ * callers can re-hash only the delta files instead of re-reading the entire corpus.
+ */
+export async function verifyAndNormalizeApplicationPayload(
+  payload: string,
+  options: VerifyApplicationPayloadOptions = {},
+): Promise<ApplicationPayloadNormalizationResult> {
+  const maxFileBytes = options.maxFileBytes ?? 1024 * 1024 * 1024;
+  for (const root of APP_STORE_ROOTS) {
+    await requirePrivateDirectory(join(payload, root), `restored ${root} store`);
+  }
+
+  const modifiedPaths: string[] = [];
+  const addedPaths: string[] = [];
+
+  // 1. Verify persisted project bytes first; an optional read-only repository load follows.
+  const projectStoreResult = await verifyProjectStore(join(payload, 'projects-v1'), {
+    verifiedDigests: options.verifiedDigests,
+    digestKeyPrefix: 'projects-v1/',
+    maxFileBytes,
+    onFileHashed: options.onFileHashed,
+    allowExternalArtifacts: true,
+    dryRunRepositoryLoad: options.dryRunRepositoryLoad,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
+  });
+  const { projectIds, externalArtifactRefs } = projectStoreResult;
+
+  // 2. Verify and normalize artifacts-v1 using pre-indexed Maps and one readdir per objects/<kind>.
+  const { artifactsById, sourceArtifacts } = await verifyAndNormalizeArtifactStore(
+    join(payload, 'artifacts-v1'),
+    projectIds,
+    options,
+    maxFileBytes,
+    modifiedPaths,
+  );
+
+  for (const ref of externalArtifactRefs) {
+    const source = sourceArtifacts.get(ref.artifactId);
+    if (!source || source.projectId !== ref.file.projectId || source.sizeBytes !== ref.file.sizeBytes || source.sha256 !== ref.file.sha256) {
+      throw new Error(`Persisted source integrity check failed: ${ref.file.fileId}`);
+    }
+  }
+
+  // 3. Verify and normalize native-jobs-v1 using pre-indexed Map lookups.
+  await verifyAndNormalizeNativeJobStore(
+    join(payload, 'native-jobs-v1'),
+    projectIds,
+    artifactsById,
+    sourceArtifacts,
+    options,
+    maxFileBytes,
+    modifiedPaths,
+    addedPaths,
+  );
 
   return {
     modifiedPaths: modifiedPaths.sort(),
