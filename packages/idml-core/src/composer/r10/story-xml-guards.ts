@@ -10,6 +10,22 @@ import type {
   OrderedXmlNode,
 } from './types.ts';
 
+interface TaggedOrderedNode {
+  node: OrderedXmlNode;
+  tagName: string;
+}
+
+const NAMED_XML_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+};
+
+const NON_ELEMENT_KEYS = new Set([':@', '#text', '__cdata', '__comment']);
+const STORY_STRUCTURE_LOCAL_TAGS = new Set(['ParagraphStyleRange', 'CharacterStyleRange', 'Content']);
+
 export function escapeXml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -19,29 +35,23 @@ export function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
+function isValidUnicodeScalar(cp: number): boolean {
+  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff);
+}
+
+function decodeNumericEntity(digits: string, radix: number, fallback: string): string {
+  const cp = Number.parseInt(digits, radix);
+  return isValidUnicodeScalar(cp) ? String.fromCodePoint(cp) : fallback;
+}
+
 export function decodeXmlEntities(value: string): string {
   return value.replace(
     /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
     (match, entity: string) => {
-      if (entity === 'lt') return '<';
-      if (entity === 'gt') return '>';
-      if (entity === 'quot') return '"';
-      if (entity === 'apos') return "'";
-      if (entity === 'amp') return '&';
-      if (entity.startsWith('#x')) {
-        const cp = Number.parseInt(entity.slice(2), 16);
-        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
-          return String.fromCodePoint(cp);
-        }
-        return match;
-      }
-      if (entity.startsWith('#')) {
-        const cp = Number.parseInt(entity.slice(1), 10);
-        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
-          return String.fromCodePoint(cp);
-        }
-        return match;
-      }
+      const named = NAMED_XML_ENTITIES[entity];
+      if (named !== undefined) return named;
+      if (entity.startsWith('#x')) return decodeNumericEntity(entity.slice(2), 16, match);
+      if (entity.startsWith('#')) return decodeNumericEntity(entity.slice(1), 10, match);
       return match;
     },
   );
@@ -50,9 +60,6 @@ export function decodeXmlEntities(value: string): string {
 const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
 
 export function normalizeStyleIdForXmlAttribute(styleId: string): string {
-  // If the caller already decoded the style ID and it contains raw unescaped XML
-  // characters (`<`, `"`, or a bare `&`), escape directly without decoding
-  // entity-like substrings so literal `&amp;` / `&lt;` sequences are not corrupted.
   if (RAW_UNESCAPED_XML_ATTR_CHAR.test(styleId)) {
     return escapeXml(styleId);
   }
@@ -60,8 +67,6 @@ export function normalizeStyleIdForXmlAttribute(styleId: string): string {
 }
 
 export function toIdmlText(value: string): string {
-  // OOXML forced line breaks are extracted as LF; IDML represents an in-paragraph
-  // line break as U+2028 and a tab as U+0009 inside Content.
   return value.replace(/\r\n?|\n/g, '\u2028');
 }
 
@@ -165,7 +170,7 @@ export const STORY_METADATA_LOCAL_TAGS: ReadonlySet<string> = new Set([
 
 export function getOrderedTagName(node: OrderedXmlNode): string | null {
   for (const key of Object.keys(node)) {
-    if (key !== ':@' && key !== '#text' && key !== '__cdata' && key !== '__comment') {
+    if (!NON_ELEMENT_KEYS.has(key)) {
       return key;
     }
   }
@@ -187,10 +192,21 @@ function isWhitespaceTextNode(node: OrderedXmlNode): boolean {
 }
 
 export function isTriviaNode(node: OrderedXmlNode): boolean {
-  if (isWhitespaceTextNode(node)) return true;
-  if ('__comment' in node) return true;
+  if (isWhitespaceTextNode(node) || '__comment' in node) return true;
   const tagName = getOrderedTagName(node);
   return tagName !== null && tagName.startsWith('?');
+}
+
+function isScalarOrCommentNode(node: OrderedXmlNode): boolean {
+  if ('#text' in node || '__cdata' in node) return true;
+  return '__comment' in node;
+}
+
+export function getElementTagIfNotScalar(node: OrderedXmlNode): string | null {
+  if (isScalarOrCommentNode(node)) return null;
+  const tagName = getOrderedTagName(node);
+  if (!tagName || tagName.startsWith('?')) return null;
+  return tagName;
 }
 
 export function assertNoUnsupportedRichDescendants(
@@ -198,36 +214,30 @@ export function assertNoUnsupportedRichDescendants(
   disallowStoryStructure = true,
 ): void {
   for (const node of nodes) {
-    if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
-    const tagName = getOrderedTagName(node);
-    if (!tagName || tagName.startsWith('?')) continue;
+    const tagName = getElementTagIfNotScalar(node);
+    if (!tagName) continue;
     const localName = getLocalName(tagName);
-    if (
+    const forbidden =
       UNSUPPORTED_STORY_LOCAL_TAGS.has(localName) ||
-      (disallowStoryStructure &&
-        (localName === 'ParagraphStyleRange' ||
-          localName === 'CharacterStyleRange' ||
-          localName === 'Content'))
-    ) {
+      (disallowStoryStructure && STORY_STRUCTURE_LOCAL_TAGS.has(localName));
+    if (forbidden) {
       throw new ComposerRichObjectGuardError(tagName, localName);
     }
     assertNoUnsupportedRichDescendants(getOrderedChildren(node, tagName), disallowStoryStructure);
   }
 }
 
-function validateBrNode(node: OrderedXmlNode, tagName: string): void {
-  const children = getOrderedChildren(node, tagName);
-  for (const child of children) {
+function validateBrNode(entry: TaggedOrderedNode): void {
+  for (const child of getOrderedChildren(entry.node, entry.tagName)) {
     if (!isTriviaNode(child)) {
       throw new Error('Target Story Br element contains unsupported child content.');
     }
   }
 }
 
-function validateContentNode(node: OrderedXmlNode, tagName: string): void {
-  const children = getOrderedChildren(node, tagName);
-  for (const child of children) {
-    if ('#text' in child || '__cdata' in child || '__comment' in child) continue;
+function validateContentNode(entry: TaggedOrderedNode): void {
+  for (const child of getOrderedChildren(entry.node, entry.tagName)) {
+    if (isScalarOrCommentNode(child)) continue;
     const childTag = getOrderedTagName(child);
     if (childTag) {
       throw new Error(`Target Story character range contains unsupported content (${childTag}).`);
@@ -235,113 +245,153 @@ function validateContentNode(node: OrderedXmlNode, tagName: string): void {
   }
 }
 
-function validateCharacterStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
-  const children = getOrderedChildren(node, tagName);
+function validateCharacterRangeElement(entry: TaggedOrderedNode): boolean {
+  const localName = getLocalName(entry.tagName);
+  if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+    throw new ComposerRichObjectGuardError(entry.tagName, localName);
+  }
+  if (localName === 'Content') {
+    validateContentNode(entry);
+    return true;
+  }
+  if (localName === 'Br') {
+    validateBrNode(entry);
+    return true;
+  }
+  if (localName === 'Properties') {
+    assertNoUnsupportedRichDescendants(getOrderedChildren(entry.node, entry.tagName), true);
+    return false;
+  }
+  throw new Error(`Target Story character range contains unsupported content (${entry.tagName}).`);
+}
+
+function validateCharacterRangeChild(child: OrderedXmlNode): boolean {
+  if ('#text' in child || '__cdata' in child) {
+    throw new Error('Target Story character range contains uncontained text outside Content.');
+  }
+  const childTag = getOrderedTagName(child);
+  if (!childTag) throw new Error('Target Story character range is malformed.');
+  return validateCharacterRangeElement({ node: child, tagName: childTag });
+}
+
+function validateCharacterStyleRangeNode(entry: TaggedOrderedNode): void {
   let hasContentOrBr = false;
-  for (const child of children) {
+  for (const child of getOrderedChildren(entry.node, entry.tagName)) {
     if (isTriviaNode(child)) continue;
-    if ('#text' in child || '__cdata' in child) {
-      throw new Error('Target Story character range contains uncontained text outside Content.');
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag) throw new Error('Target Story character range is malformed.');
-    const localName = getLocalName(childTag);
-    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      throw new ComposerRichObjectGuardError(childTag, localName);
-    }
-    if (localName === 'Content') {
-      validateContentNode(child, childTag);
-      hasContentOrBr = true;
-    } else if (localName === 'Br') {
-      validateBrNode(child, childTag);
-      hasContentOrBr = true;
-    } else if (localName === 'Properties') {
-      assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
-    } else {
-      throw new Error(`Target Story character range contains unsupported content (${childTag}).`);
-    }
+    if (validateCharacterRangeChild(child)) hasContentOrBr = true;
   }
   if (!hasContentOrBr) {
     throw new Error('Target Story character range contains no Content or Br nodes.');
   }
 }
 
-export function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
-  const children = getOrderedChildren(node, tagName);
-  let charRangeCount = 0;
-  let brCount = 0;
-  for (const child of children) {
-    if (isTriviaNode(child)) continue;
-    if ('#text' in child || '__cdata' in child) {
-      throw new Error('Target Story paragraph has unsupported direct text.');
-    }
-    const childTag = getOrderedTagName(child);
-    if (!childTag) throw new Error('Target Story paragraph structure is unsupported.');
-    const localName = getLocalName(childTag);
-    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-      throw new ComposerRichObjectGuardError(childTag, localName);
-    }
-    if (localName === 'CharacterStyleRange') {
-      validateCharacterStyleRangeNode(child, childTag);
-      charRangeCount++;
-    } else if (localName === 'Properties') {
-      assertNoUnsupportedRichDescendants(getOrderedChildren(child, childTag), true);
-    } else if (localName === 'Br') {
-      validateBrNode(child, childTag);
-      brCount++;
-    } else {
-      throw new Error(`Target Story paragraph has unsupported child markup (${childTag}).`);
-    }
+function validateParagraphRangeElement(entry: TaggedOrderedNode): 'char' | 'br' | 'props' {
+  const localName = getLocalName(entry.tagName);
+  if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+    throw new ComposerRichObjectGuardError(entry.tagName, localName);
   }
-  if (charRangeCount === 0 && brCount === 0) {
+  if (localName === 'CharacterStyleRange') {
+    validateCharacterStyleRangeNode(entry);
+    return 'char';
+  }
+  if (localName === 'Properties') {
+    assertNoUnsupportedRichDescendants(getOrderedChildren(entry.node, entry.tagName), true);
+    return 'props';
+  }
+  if (localName === 'Br') {
+    validateBrNode(entry);
+    return 'br';
+  }
+  throw new Error(`Target Story paragraph has unsupported child markup (${entry.tagName}).`);
+}
+
+function validateParagraphRangeChild(child: OrderedXmlNode): 'char' | 'br' | 'props' {
+  if ('#text' in child || '__cdata' in child) {
+    throw new Error('Target Story paragraph has unsupported direct text.');
+  }
+  const childTag = getOrderedTagName(child);
+  if (!childTag) throw new Error('Target Story paragraph structure is unsupported.');
+  return validateParagraphRangeElement({ node: child, tagName: childTag });
+}
+
+export function validateParagraphStyleRangeNode(node: OrderedXmlNode, tagName: string): void {
+  let hasRunsOrBreaks = false;
+  for (const child of getOrderedChildren(node, tagName)) {
+    if (isTriviaNode(child)) continue;
+    const kind = validateParagraphRangeChild(child);
+    if (kind === 'char' || kind === 'br') hasRunsOrBreaks = true;
+  }
+  if (!hasRunsOrBreaks) {
     throw new Error('Target Story paragraph has no character runs.');
   }
+}
+
+function resolveRequiredElementNode(
+  node: OrderedXmlNode,
+  requiredTag?: string,
+): TaggedOrderedNode {
+  if ('#text' in node || '__cdata' in node) {
+    throw new Error('Target Story XML boundaries are ambiguous.');
+  }
+  const tagName = getOrderedTagName(node);
+  if (!tagName) {
+    throw new Error('Target Story XML boundaries are ambiguous.');
+  }
+  if (requiredTag && tagName !== requiredTag) {
+    throw new Error('Target Story XML boundaries are ambiguous.');
+  }
+  return { node, tagName };
+}
+
+function extractSingleElement(
+  nodes: OrderedXmlNode[],
+  requiredTag?: string,
+): TaggedOrderedNode {
+  const elements: TaggedOrderedNode[] = [];
+  for (const node of nodes) {
+    if (isTriviaNode(node)) continue;
+    elements.push(resolveRequiredElementNode(node, requiredTag));
+  }
+  if (elements.length !== 1) {
+    throw new Error('Target Story XML boundaries are ambiguous.');
+  }
+  return elements[0]!;
 }
 
 export function locateSingleStoryNode(ast: OrderedXmlNode[]): {
   storyNode: OrderedXmlNode;
   storyTagName: string;
 } {
-  const rootElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
-  for (const node of ast) {
-    if (isTriviaNode(node)) continue;
-    if ('#text' in node || '__cdata' in node) {
-      throw new Error('Target Story XML boundaries are ambiguous.');
-    }
-    const tagName = getOrderedTagName(node);
-    if (!tagName) throw new Error('Target Story XML boundaries are ambiguous.');
-    rootElements.push({ node, tagName });
-  }
-  if (rootElements.length !== 1) {
-    throw new Error('Target Story XML boundaries are ambiguous.');
-  }
-
-  const root = rootElements[0]!;
+  const root = extractSingleElement(ast);
   if (root.tagName === 'idPkg:Story') {
-    const pkgChildren = getOrderedChildren(root.node, root.tagName);
-    const storyElements: Array<{ node: OrderedXmlNode; tagName: string }> = [];
-    for (const child of pkgChildren) {
-      if (isTriviaNode(child)) continue;
-      if ('#text' in child || '__cdata' in child) {
-        throw new Error('Target Story XML boundaries are ambiguous.');
-      }
-      const childTag = getOrderedTagName(child);
-      if (!childTag || childTag !== 'Story') {
-        throw new Error('Target Story XML boundaries are ambiguous.');
-      }
-      storyElements.push({ node: child, tagName: childTag });
-    }
-    if (storyElements.length !== 1) {
-      throw new Error('Target Story XML boundaries are ambiguous.');
-    }
-    return { storyNode: storyElements[0]!.node, storyTagName: storyElements[0]!.tagName };
+    const story = extractSingleElement(getOrderedChildren(root.node, root.tagName), 'Story');
+    return { storyNode: story.node, storyTagName: story.tagName };
   }
-
   if (root.tagName === 'Story') {
     return { storyNode: root.node, storyTagName: root.tagName };
   }
-
   throw new Error('Target Story XML boundaries are ambiguous.');
+}
+
+function scanUnsupportedRichNodes(
+  nodes: OrderedXmlNode[],
+  unsupportedEntries: IdmlRichObjectGuardEntry[],
+): void {
+  for (const node of nodes) {
+    const tagName = getElementTagIfNotScalar(node);
+    if (!tagName) continue;
+    const localName = getLocalName(tagName);
+    if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
+      unsupportedEntries.push({
+        elementName: tagName,
+        localName,
+        reasonCode: classifyUnsupportedStoryTag(localName),
+        disposition: 'unsupported',
+        nativePlacement: 'blocked-goal-a',
+      });
+    }
+    scanUnsupportedRichNodes(getOrderedChildren(node, tagName), unsupportedEntries);
+  }
 }
 
 /**
@@ -359,27 +409,7 @@ export function inspectStoryRichObjectGuards(sourceXml: string): IdmlRichObjectG
   const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, 'Story.xml');
   const { storyNode, storyTagName } = locateSingleStoryNode(ast);
   const unsupportedEntries: IdmlRichObjectGuardEntry[] = [];
-
-  const scan = (nodes: OrderedXmlNode[]): void => {
-    for (const node of nodes) {
-      if ('#text' in node || '__cdata' in node || '__comment' in node) continue;
-      const tagName = getOrderedTagName(node);
-      if (!tagName || tagName.startsWith('?')) continue;
-      const localName = getLocalName(tagName);
-      if (UNSUPPORTED_STORY_LOCAL_TAGS.has(localName)) {
-        unsupportedEntries.push({
-          elementName: tagName,
-          localName,
-          reasonCode: classifyUnsupportedStoryTag(localName),
-          disposition: 'unsupported',
-          nativePlacement: 'blocked-goal-a',
-        });
-      }
-      scan(getOrderedChildren(node, tagName));
-    }
-  };
-
-  scan(getOrderedChildren(storyNode, storyTagName));
+  scanUnsupportedRichNodes(getOrderedChildren(storyNode, storyTagName), unsupportedEntries);
 
   return {
     contractId: 'FW-05-006',
