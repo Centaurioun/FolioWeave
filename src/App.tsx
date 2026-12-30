@@ -7,7 +7,7 @@ import { IssueImagePicker } from './components/IssueImagePicker.tsx';
 import { IssueImageReview } from './components/IssueImageReview.tsx';
 import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
 import { EditorProposals } from './components/EditorProposals.tsx';
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { FileUploadButton } from './components/FileUploadButton.tsx';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
-import type { StoryFlowContinuationHandoffContext } from './components/StoryFlowContinuationBanner.tsx';
+import { useStoryFlowContinuationHandoff } from './hooks/useStoryFlowContinuationHandoff.ts';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -127,17 +127,11 @@ export default function App({ initialHealth }: AppProps) {
     handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
 
-  const [continuationHandoff, setContinuationHandoff] = useState<StoryFlowContinuationHandoffContext | null>(null);
-
-  useEffect(() => {
-    setContinuationHandoff(null);
-  }, [selectedProjectId]);
-
-  const handleOpenIssuePlannerFromContinuation = (context: StoryFlowContinuationHandoffContext) => {
-    setSelectedArticleId(context.articleId);
-    setContinuationHandoff(context);
-    requestNavigation('sayi-planlayici');
-  };
+  const {
+    continuationHandoff,
+    dismissContinuationHandoff,
+    openIssuePlannerFromContinuation,
+  } = useStoryFlowContinuationHandoff(selectedProjectId, setSelectedArticleId, requestNavigation);
 
   const effectiveHealth = health ?? initialHealth ?? null;
   const healthVm = normalizeHealthDiagnostics(effectiveHealth);
@@ -714,7 +708,7 @@ export default function App({ initialHealth }: AppProps) {
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
               continuationHandoff={continuationHandoff}
-              onDismissContinuationHandoff={() => setContinuationHandoff(null)}
+              onDismissContinuationHandoff={dismissContinuationHandoff}
               isBusy={isBusy}
             /></Suspense>
           )}
@@ -739,7 +733,7 @@ export default function App({ initialHealth }: AppProps) {
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
-              onOpenIssuePlannerFromContinuation={handleOpenIssuePlannerFromContinuation}
+              onOpenIssuePlannerFromContinuation={openIssuePlannerFromContinuation}
             /></Suspense>
           )}
 
