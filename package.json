@@ -8,12 +8,15 @@
     "bun": "1.4.0"
   },
   "type": "module",
+  "bin": { "folioweave": "dist-server/folioweave.js" },
   "scripts": {
+    "fw": "tsx tools/folioweave.ts",
     "dev": "tsx server.ts",
+    "setup:client": "node tools/client-setup.mjs",
     "mcp:stdio": "node dist-server/mcp-stdio.js",
     "mcp:stdio:dev": "tsx src/server/mcp/stdio.ts",
     "start": "NODE_ENV=production node dist-server/server.js",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && esbuild src/server/mcp/stdio.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/mcp-stdio.js && esbuild tools/local-backup.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/local-backup.js && esbuild tools/local-artifact-remediate.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/local-artifact-remediate.js && esbuild tools/native-inspector/provision-execution-authority.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/provision-execution-authority.js && esbuild tools/native-inspector/run-coordinated-recovery.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/run-coordinated-recovery.js && esbuild tools/native-inspector/init-native-approval-key.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/init-native-approval-key.js",
+    "build:server": "esbuild tools/folioweave.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/folioweave.js && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && esbuild src/server/mcp/stdio.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/mcp-stdio.js && esbuild tools/local-backup.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/local-backup.js && esbuild tools/local-artifact-remediate.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/local-artifact-remediate.js && esbuild tools/native-inspector/provision-execution-authority.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/provision-execution-authority.js && esbuild tools/native-inspector/run-coordinated-recovery.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/run-coordinated-recovery.js && esbuild tools/native-inspector/init-native-approval-key.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/init-native-approval-key.js",
     "build": "vite build && npm run build:server",
     "pilot:preflight": "tsx tools/native-inspector/preflight.ts",
     "pilot:prepare": "tsx tools/native-inspector/prepare-synthetic-pilot.ts",
