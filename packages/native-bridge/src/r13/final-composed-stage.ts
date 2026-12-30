@@ -1,4 +1,4 @@
-import { adjustParagraphFlow, correctMeasuredOverset, verifyFitChanges, type FitChange } from '../controlled-fit.ts';
+import { requireMeasuredFit, adjustParagraphFlow, correctMeasuredOverset, verifyFitChanges, type FitChange } from '../controlled-fit.ts';
 import { performance } from 'node:perf_hooks';
 import type {
   AppleEventScriptRunner,
@@ -258,6 +258,7 @@ export async function runComposedIdmlPublishingStage(params: {
     if (preSaveReport.recomposed !== true) throw new Error('FIT_RECOMPOSITION_UNCONFIRMED');
     verifyFitChanges(preSaveReport, composedPreDispatch, fitChanges);
   }
+  requireMeasuredFit(preSaveReport,composedPreDispatch);
   const issueBeforeSave = measureIssueContinuity(preSaveReport);
   const articleChecks = reconcileNativeIssue(composedPreDispatch, preSaveReport, 'pre-save');
   verifyAndRecordComposedStageSnapshot({
