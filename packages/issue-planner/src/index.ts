@@ -285,100 +285,132 @@ function assertValidIdmlStoryBinding(
   }
 }
 
-export function validateIssuePlanProposal(
-  plan: VersionedIssuePlan,
+function assertDesignDnaBundleDigestMatches(
+  parsed: VersionedIssuePlan,
   context: IssuePlanValidationContext
-): { valid: true; warnings: string[] } {
-  // 1. Validate schema
-  const parsed = VersionedIssuePlanSchema.parse(plan);
-  const warnings: string[] = [];
+): void {
+  if (!parsed.designDnaBundleSha256 || !context.expectedDesignDnaBundleSha256) return;
+  if (parsed.designDnaBundleSha256.toLowerCase() === context.expectedDesignDnaBundleSha256.toLowerCase()) {
+    return;
+  }
+  throw new Error(
+    `DESIGN_DNA_BUNDLE_DIGEST_DRIFT: Planın bağlı olduğu Tasarım DNA paket özeti (${parsed.designDnaBundleSha256.slice(0, 12)}) güncel dönem paketiyle (${context.expectedDesignDnaBundleSha256.slice(0, 12)}) uyuşmuyor. Planı güncel pakete yeniden bağlayın.`
+  );
+}
 
-  // 1b. Enforce persisted Design DNA bundle digest match when provided
-  if (
-    parsed.designDnaBundleSha256 &&
-    context.expectedDesignDnaBundleSha256 &&
-    parsed.designDnaBundleSha256.toLowerCase() !== context.expectedDesignDnaBundleSha256.toLowerCase()
-  ) {
+function assertDesignDnaArchetypePolicy(
+  archId: string,
+  parsed: VersionedIssuePlan,
+  designDnaProvider: DesignDnaProvider | undefined
+): void {
+  if (!parsed.targetDesignEraId || !designDnaProvider?.isAvailable()) return;
+  designDnaProvider.assertEraCompatibility(parsed.targetDesignEraId, [archId]);
+  if (parsed.designDnaPolicy !== 'strict-approved-only') return;
+  const dnaArch = designDnaProvider.getArchetype(archId);
+  if (!dnaArch || dnaArch.provenance.reviewLifecycleStatus !== 'approved') {
     throw new Error(
-      `DESIGN_DNA_BUNDLE_DIGEST_DRIFT: Planın bağlı olduğu Tasarım DNA paket özeti (${parsed.designDnaBundleSha256.slice(0, 12)}) güncel dönem paketiyle (${context.expectedDesignDnaBundleSha256.slice(0, 12)}) uyuşmuyor. Planı güncel pakete yeniden bağlayın.`
+      `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${archId}" arketipi onaylı değil; strict-approved-only politikasındaki sayı planında kullanılamaz.`
+    );
+  }
+}
+
+function validateArticleArchetypeCandidate(
+  item: IssuePlanArticleItem,
+  archId: string,
+  parsed: VersionedIssuePlan,
+  context: IssuePlanValidationContext,
+  warnings: string[]
+): void {
+  if (archId === UNASSIGNED_ARCHETYPE_ID) {
+    warnings.push(
+      `Sıra #${item.position} (${item.articleId}): Henüz onaylanmış bir mizanpaj arketipi atanmadı (${UNASSIGNED_ARCHETYPE_ID}).`
+    );
+    return;
+  }
+  if (!context.knownArchetypeIds.has(archId)) {
+    throw new Error(
+      `BILINMEYEN_ARKETIP_ADAYI: "${item.articleId}" makalesi için belirtilen "${archId}" mizanpaj arketipi kayıtlı değil.`
+    );
+  }
+  assertDesignDnaArchetypePolicy(archId, parsed, context.designDnaProvider);
+}
+
+function validateIssuePlanArticleItem(
+  item: IssuePlanArticleItem,
+  parsed: VersionedIssuePlan,
+  context: IssuePlanValidationContext,
+  seenArticles: Set<string>,
+  seenPositions: Set<number>,
+  warnings: string[]
+): void {
+  if (!context.knownArticleIds.has(item.articleId)) {
+    throw new Error(
+      `BILINMEYEN_MAKALE_REFERANSI: Sayı planındaki "${item.articleId}" kimlikli makale projede bulunamadı.`
+    );
+  }
+  if (seenArticles.has(item.articleId)) {
+    throw new Error(`TEKRARLANAN_MAKALE: "${item.articleId}" sayı planına birden fazla kez eklenmiş.`);
+  }
+  seenArticles.add(item.articleId);
+
+  if (seenPositions.has(item.position)) {
+    throw new Error(`TEKRARLANAN_SIRA_NO: Sayı planında ${item.position}. sıra birden fazla öğeye atanmış.`);
+  }
+  seenPositions.add(item.position);
+
+  for (const archId of item.archetypeCandidates) {
+    validateArticleArchetypeCandidate(item, archId, parsed, context, warnings);
+  }
+
+  if (item.estimatedPages.min > item.estimatedPages.max) {
+    throw new Error(
+      `GECERSIZ_SAYFA_ARALIGI: "${item.articleId}" için minimum sayfa (${item.estimatedPages.min}) maksimum sayfadan (${item.estimatedPages.max}) büyük olamaz.`
     );
   }
 
-  // 2. Check duplicate positions or duplicate articleIds
-  const seenArticles = new Set<string>();
-  const seenPositions = new Set<number>();
-
-  for (const item of parsed.articles) {
-    if (!context.knownArticleIds.has(item.articleId)) {
-      throw new Error(
-        `BILINMEYEN_MAKALE_REFERANSI: Sayı planındaki "${item.articleId}" kimlikli makale projede bulunamadı.`
-      );
-    }
-    if (seenArticles.has(item.articleId)) {
-      throw new Error(`TEKRARLANAN_MAKALE: "${item.articleId}" sayı planına birden fazla kez eklenmiş.`);
-    }
-    seenArticles.add(item.articleId);
-
-    if (seenPositions.has(item.position)) {
-      throw new Error(`TEKRARLANAN_SIRA_NO: Sayı planında ${item.position}. sıra birden fazla öğeye atanmış.`);
-    }
-    seenPositions.add(item.position);
-
-    for (const archId of item.archetypeCandidates) {
-      if (archId === UNASSIGNED_ARCHETYPE_ID) {
-        warnings.push(
-          `Sıra #${item.position} (${item.articleId}): Henüz onaylanmış bir mizanpaj arketipi atanmadı (${UNASSIGNED_ARCHETYPE_ID}).`
-        );
-        continue;
-      }
-      if (!context.knownArchetypeIds.has(archId)) {
-        throw new Error(
-          `BILINMEYEN_ARKETIP_ADAYI: "${item.articleId}" makalesi için belirtilen "${archId}" mizanpaj arketipi kayıtlı değil.`
-        );
-      }
-      if (parsed.targetDesignEraId && context.designDnaProvider?.isAvailable()) {
-        context.designDnaProvider.assertEraCompatibility(parsed.targetDesignEraId, [archId]);
-        if (parsed.designDnaPolicy === 'strict-approved-only') {
-          const dnaArch = context.designDnaProvider.getArchetype(archId);
-          if (!dnaArch || dnaArch.provenance.reviewLifecycleStatus !== 'approved') {
-            throw new Error(
-              `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${archId}" arketipi onaylı değil; strict-approved-only politikasındaki sayı planında kullanılamaz.`
-            );
-          }
-        }
-      }
-    }
-
-    if (item.estimatedPages.min > item.estimatedPages.max) {
-      throw new Error(
-        `GECERSIZ_SAYFA_ARALIGI: "${item.articleId}" için minimum sayfa (${item.estimatedPages.min}) maksimum sayfadan (${item.estimatedPages.max}) büyük olamaz.`
-      );
-    }
-
-    // 3. Check optional IDML Story binding
-    if (item.targetIssueFileId && item.targetStoryId) {
-      assertValidIdmlStoryBinding(item.targetIssueFileId, item.targetStoryId, context.inspectedIdmlByFileId);
-    }
-
-    if (item.reviewRequired) {
-      warnings.push(
-        `Sıra #${item.position} (${item.articleId}): Tasarımcı/editör incelemesi bekliyor.`
-      );
-    }
+  if (item.targetIssueFileId && item.targetStoryId) {
+    assertValidIdmlStoryBinding(item.targetIssueFileId, item.targetStoryId, context.inspectedIdmlByFileId);
   }
 
+  if (item.reviewRequired) {
+    warnings.push(
+      `Sıra #${item.position} (${item.articleId}): Tasarımcı/editör incelemesi bekliyor.`
+    );
+  }
+}
+
+function appendPageBudgetWarnings(parsed: VersionedIssuePlan, warnings: string[]): void {
   const totalMin = parsed.articles.reduce((s, a) => s + a.estimatedPages.min, 0);
   const totalMax = parsed.articles.reduce((s, a) => s + a.estimatedPages.max, 0);
   if (totalMin > parsed.targetPageBudget) {
     warnings.push(
       `Sezgisel en düşük sayfa toplamı (${totalMin} s.), hedef sayı bütçesini (${parsed.targetPageBudget} s.) aşıyor.`
     );
-  } else if (totalMax > parsed.targetPageBudget) {
+    return;
+  }
+  if (totalMax > parsed.targetPageBudget) {
     warnings.push(
       `Sezgisel üst sayfa sınırı (${totalMax} s.), hedef sayı bütçesini (${parsed.targetPageBudget} s.) aşabilir.`
     );
   }
+}
 
+export function validateIssuePlanProposal(
+  plan: VersionedIssuePlan,
+  context: IssuePlanValidationContext
+): { valid: true; warnings: string[] } {
+  const parsed = VersionedIssuePlanSchema.parse(plan);
+  const warnings: string[] = [];
+
+  assertDesignDnaBundleDigestMatches(parsed, context);
+
+  const seenArticles = new Set<string>();
+  const seenPositions = new Set<number>();
+  for (const item of parsed.articles) {
+    validateIssuePlanArticleItem(item, parsed, context, seenArticles, seenPositions, warnings);
+  }
+
+  appendPageBudgetWarnings(parsed, warnings);
   return { valid: true, warnings };
 }
 
@@ -486,23 +518,110 @@ function hasMaterialSectionChange(a: VersionedIssuePlan, b: VersionedIssuePlan):
   return JSON.stringify(oldMembership) !== JSON.stringify(newMembership);
 }
 
+type IssuePlanUpdatePatch = {
+  issueTitle?: string;
+  issueNumber?: string;
+  targetPageBudget?: number;
+  status?: VersionedIssuePlan['status'];
+  articles?: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+  compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
+  targetDesignEraId?: string;
+  designDnaBundleSha256?: string;
+  designDnaPolicy?: IssuePlanDesignDnaPolicy;
+  designDnaRebind?: IssuePlanDesignDnaRebind;
+  reviewedTransition?: ReviewedSectionTransition;
+};
+
+interface ResolvedDesignDnaBindingUpdate {
+  targetDesignEraId?: string;
+  designDnaBundleSha256?: string;
+  designDnaPolicy?: IssuePlanDesignDnaPolicy;
+  changed: boolean;
+}
+
+function resolveDesignDnaBindingUpdate(
+  existing: VersionedIssuePlan,
+  patch: IssuePlanUpdatePatch
+): ResolvedDesignDnaBindingUpdate {
+  if (patch.designDnaRebind !== undefined) {
+    const parsedRebind = IssuePlanDesignDnaRebindSchema.parse(patch.designDnaRebind);
+    const changed =
+      parsedRebind.targetDesignEraId !== existing.targetDesignEraId ||
+      parsedRebind.designDnaBundleSha256.toLowerCase() !==
+        existing.designDnaBundleSha256?.toLowerCase();
+    return {
+      targetDesignEraId: parsedRebind.targetDesignEraId,
+      designDnaBundleSha256: parsedRebind.designDnaBundleSha256,
+      designDnaPolicy: parsedRebind.designDnaPolicy ?? patch.designDnaPolicy ?? existing.designDnaPolicy,
+      changed,
+    };
+  }
+
+  const eraMutationAttempted =
+    patch.targetDesignEraId !== undefined &&
+    patch.targetDesignEraId !== existing.targetDesignEraId;
+  const digestMutationAttempted =
+    patch.designDnaBundleSha256 !== undefined &&
+    patch.designDnaBundleSha256.toLowerCase() !==
+      existing.designDnaBundleSha256?.toLowerCase();
+  if (eraMutationAttempted || digestMutationAttempted) {
+    throw new Error(
+      'DESIGN_DNA_REBIND_REQUIRED: Planın Tasarım DNA dönem veya paket özeti bağı yalnızca açık yeniden bağlama (designDnaRebind) yoluyla değiştirilebilir.'
+    );
+  }
+
+  return {
+    targetDesignEraId: existing.targetDesignEraId,
+    designDnaBundleSha256: existing.designDnaBundleSha256,
+    designDnaPolicy: patch.designDnaPolicy ?? existing.designDnaPolicy,
+    changed: false,
+  };
+}
+
+function resolvePatchedCompositionProfileRef(
+  existing: VersionedIssuePlan,
+  patch: IssuePlanUpdatePatch
+): VersionedIssuePlan['compositionProfileRef'] | undefined {
+  if (patch.compositionProfileRef === null) return undefined;
+  if (patch.compositionProfileRef !== undefined) return patch.compositionProfileRef;
+  return existing.compositionProfileRef;
+}
+
+function buildUpdatedIssuePlanCandidate(
+  existing: VersionedIssuePlan,
+  patch: IssuePlanUpdatePatch,
+  binding: ResolvedDesignDnaBindingUpdate
+): VersionedIssuePlan {
+  const sectionConstraints = patch.sectionConstraints ?? existing.sectionConstraints;
+  const compositionProfileRef = resolvePatchedCompositionProfileRef(existing, patch);
+  const articles = patch.articles
+    ? patch.articles.map((item, idx) => ({ ...item, position: idx + 1 }))
+    : existing.articles;
+
+  return {
+    ...existing,
+    issueTitle: patch.issueTitle ?? existing.issueTitle,
+    issueNumber: patch.issueNumber ?? existing.issueNumber,
+    targetPageBudget: patch.targetPageBudget ?? existing.targetPageBudget,
+    status: patch.status ?? existing.status,
+    articles,
+    ...(sectionConstraints !== undefined ? { sectionConstraints } : {}),
+    ...(compositionProfileRef ? { compositionProfileRef } : {}),
+    ...(binding.targetDesignEraId ? { targetDesignEraId: binding.targetDesignEraId } : {}),
+    ...(binding.designDnaBundleSha256 ? { designDnaBundleSha256: binding.designDnaBundleSha256 } : {}),
+    ...(binding.designDnaPolicy ? { designDnaPolicy: binding.designDnaPolicy } : {}),
+    version: existing.version + 1,
+    updatedAt: new Date().toISOString(),
+    schemaVersion: SCHEMA_VERSION,
+    nativeLayoutVerified: false,
+  };
+}
+
 export function applyIssuePlanUpdate(
   existing: VersionedIssuePlan,
   expectedVersion: number,
-  patch: {
-    issueTitle?: string;
-    issueNumber?: string;
-    targetPageBudget?: number;
-    status?: VersionedIssuePlan['status'];
-    articles?: IssuePlanArticleItem[];
-    sectionConstraints?: IssueSectionConstraint[];
-    compositionProfileRef?: VersionedIssuePlan['compositionProfileRef'] | null;
-    targetDesignEraId?: string;
-    designDnaBundleSha256?: string;
-    designDnaPolicy?: IssuePlanDesignDnaPolicy;
-    designDnaRebind?: IssuePlanDesignDnaRebind;
-    reviewedTransition?: ReviewedSectionTransition;
-  },
+  patch: IssuePlanUpdatePatch,
   context: IssuePlanValidationContext
 ): { plan: VersionedIssuePlan; warnings: string[]; reviewedTransition?: ReviewedSectionTransition } {
   if (existing.version !== expectedVersion) {
@@ -511,78 +630,20 @@ export function applyIssuePlanUpdate(
     );
   }
 
-  let nextTargetDesignEraId = existing.targetDesignEraId;
-  let nextDesignDnaBundleSha256 = existing.designDnaBundleSha256;
-  let nextDesignDnaPolicy = patch.designDnaPolicy ?? existing.designDnaPolicy;
-  let designDnaBindingChanged = false;
-
-  if (patch.designDnaRebind !== undefined) {
-    const parsedRebind = IssuePlanDesignDnaRebindSchema.parse(patch.designDnaRebind);
-    designDnaBindingChanged =
-      parsedRebind.targetDesignEraId !== existing.targetDesignEraId ||
-      parsedRebind.designDnaBundleSha256.toLowerCase() !==
-        existing.designDnaBundleSha256?.toLowerCase();
-    nextTargetDesignEraId = parsedRebind.targetDesignEraId;
-    nextDesignDnaBundleSha256 = parsedRebind.designDnaBundleSha256;
-    if (parsedRebind.designDnaPolicy !== undefined) {
-      nextDesignDnaPolicy = parsedRebind.designDnaPolicy;
-    }
-  } else {
-    const eraMutationAttempted =
-      patch.targetDesignEraId !== undefined &&
-      patch.targetDesignEraId !== existing.targetDesignEraId;
-    const digestMutationAttempted =
-      patch.designDnaBundleSha256 !== undefined &&
-      patch.designDnaBundleSha256.toLowerCase() !==
-        existing.designDnaBundleSha256?.toLowerCase();
-    if (eraMutationAttempted || digestMutationAttempted) {
-      throw new Error(
-        'DESIGN_DNA_REBIND_REQUIRED: Planın Tasarım DNA dönem veya paket özeti bağı yalnızca açık yeniden bağlama (designDnaRebind) yoluyla değiştirilebilir.'
-      );
-    }
-  }
-
-  const candidate: VersionedIssuePlan = {
-    ...existing,
-    issueTitle: patch.issueTitle ?? existing.issueTitle,
-    issueNumber: patch.issueNumber ?? existing.issueNumber,
-    targetPageBudget: patch.targetPageBudget ?? existing.targetPageBudget,
-    status: patch.status ?? existing.status,
-    articles: patch.articles
-      ? patch.articles.map((item, idx) => ({
-          ...item,
-          position: idx + 1,
-        }))
-      : existing.articles,
-    ...(patch.sectionConstraints !== undefined
-      ? { sectionConstraints: patch.sectionConstraints }
-      : existing.sectionConstraints !== undefined
-        ? { sectionConstraints: existing.sectionConstraints }
-        : {}),
-    ...(patch.compositionProfileRef === undefined
-      ? (existing.compositionProfileRef ? { compositionProfileRef: existing.compositionProfileRef } : {})
-      : patch.compositionProfileRef === null
-        ? {}
-        : { compositionProfileRef: patch.compositionProfileRef }),
-    ...(nextTargetDesignEraId ? { targetDesignEraId: nextTargetDesignEraId } : {}),
-    ...(nextDesignDnaBundleSha256 ? { designDnaBundleSha256: nextDesignDnaBundleSha256 } : {}),
-    ...(nextDesignDnaPolicy ? { designDnaPolicy: nextDesignDnaPolicy } : {}),
-    version: existing.version + 1,
-    updatedAt: new Date().toISOString(),
-    schemaVersion: SCHEMA_VERSION,
-    nativeLayoutVerified: false,
-  };
+  const binding = resolveDesignDnaBindingUpdate(existing, patch);
+  const candidate = buildUpdatedIssuePlanCandidate(existing, patch, binding);
 
   const validatedTransition = validateSectionConstraintTransition(existing, candidate, patch.reviewedTransition);
   const sectionChanged = hasMaterialSectionChange(existing, candidate);
-  const materialGovernanceChange = sectionChanged || designDnaBindingChanged;
+  const materialGovernanceChange = sectionChanged || binding.changed;
   if (materialGovernanceChange && patch.status === 'approved') {
     throw new Error('APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE');
   }
-  const updated: VersionedIssuePlan = materialGovernanceChange &&
-      ['approved', 'processing', 'structurally-validated', 'native-verified'].includes(existing.status)
-    ? { ...candidate, status: 'proposed' }
-    : candidate;
+
+  const shouldResetStatus =
+    materialGovernanceChange &&
+    ['approved', 'processing', 'structurally-validated', 'native-verified'].includes(existing.status);
+  const updated: VersionedIssuePlan = shouldResetStatus ? { ...candidate, status: 'proposed' } : candidate;
 
   const { warnings } = validateIssuePlanProposal(updated, context);
   return {

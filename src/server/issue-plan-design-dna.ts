@@ -21,6 +21,7 @@ import {
   toOfflinePlanningLibrary,
 } from '../../packages/design-dna/src/index.ts';
 import {
+  type DesignDnaArchetypeLike,
   type DesignDnaLibraryLike,
   LiveDesignDnaAdapter,
   UNASSIGNED_ARCHETYPE_ID,
@@ -81,6 +82,54 @@ function classifyParagraphStyleRole(styleName: string): ContentSegmentRole | nul
   return null;
 }
 
+type RoleStyleCount = { approvedCount: number; totalCount: number };
+type RoleStyleCountMap = Map<ContentSegmentRole, Map<string, RoleStyleCount>>;
+
+function incrementRoleStyleCount(
+  countsByRole: RoleStyleCountMap,
+  role: ContentSegmentRole,
+  styleId: string,
+  isApproved: boolean
+): void {
+  let styleMap = countsByRole.get(role);
+  if (!styleMap) {
+    styleMap = new Map();
+    countsByRole.set(role, styleMap);
+  }
+  const prev = styleMap.get(styleId) ?? { approvedCount: 0, totalCount: 0 };
+  styleMap.set(styleId, {
+    approvedCount: prev.approvedCount + (isApproved ? 1 : 0),
+    totalCount: prev.totalCount + 1,
+  });
+}
+
+function recordArchetypeRoleStyleCounts(
+  arch: ProvenanceRichLayoutArchetype,
+  countsByRole: RoleStyleCountMap
+): void {
+  const isApproved =
+    arch.status === 'approved' && arch.provenance.reviewLifecycleStatus === 'approved';
+  const seenForArch = new Set<string>();
+  for (const rawStyle of arch.typography.appliedParagraphStyles) {
+    const styleId = rawStyle.trim();
+    if (!styleId || seenForArch.has(styleId)) continue;
+    seenForArch.add(styleId);
+    const role = classifyParagraphStyleRole(styleId);
+    if (!role) continue;
+    incrementRoleStyleCount(countsByRole, role, styleId, isApproved);
+  }
+}
+
+function selectBestStyleIdForRole(styleMap: ReadonlyMap<string, RoleStyleCount>): string | null {
+  const ranked = [...styleMap.entries()].sort(
+    ([styleA, scoreA], [styleB, scoreB]) =>
+      scoreB.approvedCount - scoreA.approvedCount ||
+      scoreB.totalCount - scoreA.totalCount ||
+      styleA.localeCompare(styleB)
+  );
+  return ranked[0]?.[0] ?? null;
+}
+
 /**
  * Deterministically derives canonical roleStyleMappings from non-rejected era
  * archetypes so DesignDnaConstraintBundle.contentSha256 covers layout archetypes,
@@ -89,11 +138,7 @@ function classifyParagraphStyleRole(styleName: string): ContentSegmentRole | nul
 export function deriveDesignDnaRoleStyleMappings(
   archetypes: ReadonlyArray<ProvenanceRichLayoutArchetype>
 ): DesignDnaRoleStyleMapping[] {
-  const countsByRole = new Map<
-    ContentSegmentRole,
-    Map<string, { approvedCount: number; totalCount: number }>
-  >();
-
+  const countsByRole: RoleStyleCountMap = new Map();
   const ordered = [...archetypes]
     .filter(
       (arch) =>
@@ -102,43 +147,15 @@ export function deriveDesignDnaRoleStyleMappings(
     .sort((a, b) => a.archetypeId.localeCompare(b.archetypeId));
 
   for (const arch of ordered) {
-    const isApproved =
-      arch.status === 'approved' && arch.provenance.reviewLifecycleStatus === 'approved';
-    const seenForArch = new Set<string>();
-    for (const rawStyle of arch.typography.appliedParagraphStyles) {
-      const styleId = rawStyle.trim();
-      if (!styleId || seenForArch.has(styleId)) continue;
-      seenForArch.add(styleId);
-      const role = classifyParagraphStyleRole(styleId);
-      if (!role) continue;
-      let styleMap = countsByRole.get(role);
-      if (!styleMap) {
-        styleMap = new Map();
-        countsByRole.set(role, styleMap);
-      }
-      const prev = styleMap.get(styleId) ?? { approvedCount: 0, totalCount: 0 };
-      styleMap.set(styleId, {
-        approvedCount: prev.approvedCount + (isApproved ? 1 : 0),
-        totalCount: prev.totalCount + 1,
-      });
-    }
+    recordArchetypeRoleStyleCounts(arch, countsByRole);
   }
 
-  const mappings: DesignDnaRoleStyleMapping[] = [];
-  for (const [role, styleMap] of countsByRole.entries()) {
-    const ranked = [...styleMap.entries()].sort(
-      ([styleA, scoreA], [styleB, scoreB]) =>
-        scoreB.approvedCount - scoreA.approvedCount ||
-        scoreB.totalCount - scoreA.totalCount ||
-        styleA.localeCompare(styleB)
-    );
-    const best = ranked[0];
-    if (best) {
-      mappings.push({ role, paragraphStyleId: best[0] });
-    }
-  }
-
-  return mappings.sort((a, b) => a.role.localeCompare(b.role));
+  return [...countsByRole.entries()]
+    .flatMap(([role, styleMap]) => {
+      const paragraphStyleId = selectBestStyleIdForRole(styleMap);
+      return paragraphStyleId ? [{ role, paragraphStyleId }] : [];
+    })
+    .sort((a, b) => a.role.localeCompare(b.role));
 }
 
 export interface ResolvedProjectDesignDnaPlannerContext {
@@ -146,6 +163,22 @@ export interface ResolvedProjectDesignDnaPlannerContext {
   targetDesignEraId: string;
   designDnaBundleSha256: string;
   designDnaProvider: LiveDesignDnaAdapter;
+}
+
+function projectForeignEraArchetype(
+  foreign: ProvenanceRichLayoutArchetype | undefined
+): DesignDnaArchetypeLike | undefined {
+  if (!foreign) return undefined;
+  if (foreign.status === 'rejected' || foreign.provenance.reviewLifecycleStatus === 'rejected') {
+    const { status: _ignoredStatus, ...rest } = foreign;
+    return {
+      ...rest,
+      status: 'rejected' as const,
+      calibratedNativeMeasurement: false,
+    };
+  }
+  const projected = toOfflinePlanningArchetype(foreign);
+  return projected ? { ...projected, calibratedNativeMeasurement: false } : undefined;
 }
 
 /**
@@ -172,18 +205,7 @@ export function resolveProjectDesignDnaPlannerContext(params: {
       if (targetEraHit) return targetEraHit;
       // Expose cross-era records solely for assertEraCompatibility so cross-era
       // assignments fail closed with CROSS_ERA_CONTAMINATION_PREVENTED.
-      const foreign = fullStore.getArchetype(archetypeId);
-      if (!foreign) return undefined;
-      if (foreign.status === 'rejected' || foreign.provenance.reviewLifecycleStatus === 'rejected') {
-        const { status: _ignoredStatus, ...rest } = foreign;
-        return {
-          ...rest,
-          status: 'rejected' as const,
-          calibratedNativeMeasurement: false,
-        };
-      }
-      const projected = toOfflinePlanningArchetype(foreign);
-      return projected ? { ...projected, calibratedNativeMeasurement: false } : undefined;
+      return projectForeignEraArchetype(fullStore.getArchetype(archetypeId));
     },
     queryArchetypes: offlineLibrary.queryArchetypes,
   };
@@ -194,6 +216,34 @@ export function resolveProjectDesignDnaPlannerContext(params: {
     designDnaBundleSha256: bundle.contentSha256,
     designDnaProvider: new LiveDesignDnaAdapter(libraryForAdapter),
   };
+}
+
+function assertStrictApprovedArchetypes(
+  designDnaProvider: LiveDesignDnaAdapter,
+  candidates: readonly string[]
+): void {
+  for (const archId of candidates) {
+    const arch = designDnaProvider.getArchetype(archId);
+    if (!arch || arch.provenance.reviewLifecycleStatus !== 'approved') {
+      throw new Error(
+        `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${archId}" arketipi onaylı değil; strict-approved-only politikasında kullanılamaz.`
+      );
+    }
+  }
+}
+
+function assertArticleArchetypeBinding(
+  item: { articleId: string; archetypeCandidates: readonly string[] },
+  targetDesignEraId: string,
+  designDnaPolicy: IssuePlanDesignDnaPolicy | undefined,
+  designDnaProvider: LiveDesignDnaAdapter
+): void {
+  const candidates = item.archetypeCandidates.filter((id) => id !== UNASSIGNED_ARCHETYPE_ID);
+  if (candidates.length === 0) return;
+  designDnaProvider.assertEraCompatibility(targetDesignEraId, candidates);
+  if (designDnaPolicy === 'strict-approved-only') {
+    assertStrictApprovedArchetypes(designDnaProvider, candidates);
+  }
 }
 
 export function assertDesignDnaBindingForPlan(params: {
@@ -218,19 +268,12 @@ export function assertDesignDnaBindingForPlan(params: {
     );
   }
   for (const item of articles) {
-    const candidates = item.archetypeCandidates.filter((id) => id !== UNASSIGNED_ARCHETYPE_ID);
-    if (candidates.length === 0) continue;
-    resolved.designDnaProvider.assertEraCompatibility(targetDesignEraId, candidates);
-    if (designDnaPolicy === 'strict-approved-only') {
-      for (const archId of candidates) {
-        const arch = resolved.designDnaProvider.getArchetype(archId);
-        if (!arch || arch.provenance.reviewLifecycleStatus !== 'approved') {
-          throw new Error(
-            `STRICT_APPROVED_ARCHETYPE_REQUIRED: "${archId}" arketipi onaylı değil; strict-approved-only politikasında kullanılamaz.`
-          );
-        }
-      }
-    }
+    assertArticleArchetypeBinding(
+      item,
+      targetDesignEraId,
+      designDnaPolicy,
+      resolved.designDnaProvider
+    );
   }
   return resolved;
 }
@@ -241,14 +284,12 @@ export function enrichNewIssuePlanWithDesignDna(params: {
 }): VersionedIssuePlan {
   const { plan, resolved } = params;
   if (plan.isSampleData) return plan;
-  if (!resolved) {
-    if (plan.targetDesignEraId) {
-      throw new Error(
-        `DESIGN_DNA_ERA_NOT_FOUND: "${plan.targetDesignEraId}" tasarım dönemi için doğrulanabilir Design DNA kısıt paketi bulunamadı.`
-      );
-    }
-    return plan;
+  if (!resolved && plan.targetDesignEraId) {
+    throw new Error(
+      `DESIGN_DNA_ERA_NOT_FOUND: "${plan.targetDesignEraId}" tasarım dönemi için doğrulanabilir Design DNA kısıt paketi bulunamadı.`
+    );
   }
+  if (!resolved) return plan;
 
   assertDesignDnaBindingForPlan({
     targetDesignEraId: resolved.targetDesignEraId,
