@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import JSZip from 'jszip';
+import {buildSyntheticDocxBuffer} from '../packages/fixtures/src/index.ts';
+import {parseDocxBuffer} from '../packages/docx-core/src/index.ts';
+import {compileArticleForComposition} from '../src/server/compiled-manuscript-composition.ts';
+import {reviewWordTransfer} from '../src/server/word-template-transfer.ts';
+
+const point='<w:bookmarkStart w:id="2" w:name="_GoBack"/><w:bookmarkEnd w:id="2"/>';
+async function review(props:string, before='', after=''){
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>${before}<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve"> Şiir İğüş </w:t></w:r>${after}</w:p></w:body></w:document>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'source.docx',articleId:'a',sourceFileId:'f'});
+  const c=await compileArticleForComposition({article,sourceDocxBytes:bytes});
+  const result=await reviewWordTransfer(article,bytes,c.compilation,c.lossReportDigest,null,true);
+  const b=c.compilation.ir.blocks[0];
+  assert.ok(b.kind==='paragraph');
+  assert.equal(b.text,' Şiir İğüş ');
+  return {result,format:b.runs[0].formatting};
+}
+test('retain authored emphasis and account for matching script toggles and Word cursor',async()=>{
+  const {result,format}=await review('<w:b/><w:bCs/><w:i/><w:iCs/>',point);
+  assert.equal(format.bold,true);
+  assert.equal(format.italic,true);
+  assert.ok(result.properties.includes('metadata/GoBack'));
+});
+test('never authorize ambiguous script formatting or semantic bookmarks as cursor metadata',async()=>{
+  for(const props of ['<w:bCs/>','<w:b/><w:bCs w:val="0"/>','<w:b/><w:bCs/><w:bCs/>','<w:i/><w:iCs w:val="bad"/>'])
+    await assert.rejects(review(props),/WORD_TEMPLATE_TRANSFER/);
+  for(const mark of [point.replace('_GoBack','chapter'),point.replace('End w:id="2"','End w:id="3"'),point+point])
+    await assert.rejects(review('',mark),/WORD_TEMPLATE_TRANSFER/);
+  await assert.rejects(review('',point.split('/>')[0]+'/>','<w:bookmarkEnd w:id="2"/>'),/WORD_TEMPLATE_TRANSFER/);
+});
+
+test('Word tab stops are metadata but literal tabs and hidden text survive',async()=>{
+  const {collectAllText,collectAcceptedText}=await import('../packages/docx-core/src/ooxml-traversal.ts');
+  const stop={'w:tab':[],':@':{'@_w:pos':'720','@_w:val':'left'}};
+  for(const extract of [collectAllText,collectAcceptedText]){
+    assert.equal(extract([{'w:tabs':[stop]},{'w:r':[{'w:tab':[]}]}]),'\t');
+    assert.equal(extract([{'w:tabs':[stop,{'w:t':[{'#text':'Ş'}]}]}]),'Ş');
+  }
+});
+test('only an empty Word bibliography container is metadata',async()=>{
+  const {editorialCoverage}=await import('../packages/docx-core/src/editorial-coverage.ts');
+  const z=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  for(const content of ['','<b:Source/>','text']){
+    z.file('customXml/item1.xml',`<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">${content}</b:Sources>`);
+    const result=await editorialCoverage(await z.generateAsync({type:'nodebuffer'}),[]);
+    assert.equal(result.findings.some(f=>f.kind==='bibliography'),Boolean(content));
+  }
+});
+test('tab stops do not create text and only supported presentation is reviewable',async()=>{
+  const tabs='<w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>';
+  const shade='<w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/>';
+  const {result}=await review(shade,tabs);
+  assert.ok(result.properties.includes('paragraph/left-tab-stops-twips/720'));
+  assert.ok(result.properties.includes('run/white-background'));
+  await assert.rejects(review(shade.replace('FFFFFF','FF0000')),/WORD_TEMPLATE_TRANSFER/);
+  await assert.rejects(review('',tabs.replace('left','decimal')),/WORD_TEMPLATE_TRANSFER/);
+  await assert.rejects(review('',tabs.replace('/>','><w:t>hidden</w:t></w:tab>')),/WORD_TEMPLATE_TRANSFER/);
+});
+test('import diagnostics separate literal quotes and nonbreaking spans from ordinary spaces',async()=>{
+  const {wordImportRisks}=await import('../src/server/word-review-material.ts');
+  assert.deepEqual(wordImportRisks("“Ş” 'a' \"b\" a\u00a0b\u202fc\tD"),{straightQuotes:4,maxNonbreakingSpan:5});
+  assert.deepEqual(wordImportRisks('Ali’nin şiiri'),{straightQuotes:0,maxNonbreakingSpan:0});
+});
+test('note review retains escaped text and refuses unresolved or active content',async()=>{
+  const {reviewedNoteRuns}=await import('../src/server/production/editable-word.ts');
+  const {buildDocxContentLedger}=await import('../packages/docx-core/src/content-ledger.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  zip.file('word/document.xml',`<w:document xmlns:w="${ns}"><w:body><w:p><w:r><w:t>Test</w:t><w:footnoteReference w:id="2"/></w:r></w:p></w:body></w:document>`);
+  zip.file('word/footnotes.xml',`<w:footnotes xmlns:w="${ns}"><w:footnote w:id="2"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>Ş{a}</w:t></w:r></w:p></w:footnote></w:footnotes>`);
+  const [note]=(await buildDocxContentLedger(await zip.generateAsync({type:'nodebuffer'}))).notes;
+  assert.ok(reviewedNoteRuns(note,'Ş{a}')?.includes('\\i \\u350?\\{a\\}'));
+  assert.equal(reviewedNoteRuns(note,'Ş'),null);
+  assert.equal(reviewedNoteRuns({...note,referencedBy:[]},note.text),null);
+  assert.equal(reviewedNoteRuns({...note,unsupportedConstructs:[...note.unsupportedConstructs,'complex-field-instruction']},note.text),null);
+});
