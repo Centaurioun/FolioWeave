@@ -133,6 +133,25 @@ export type DocxFidelityMediaOccurrence = z.infer<typeof DocxFidelityMediaOccurr
 export const MergeStateSchema = z.enum(['none', 'restart', 'continue']);
 export type MergeState = z.infer<typeof MergeStateSchema>;
 
+const indexValue = z.number().int().nonnegative();
+const cellNote = z.object({
+  kind:z.enum(['footnote','endnote']), noteId:z.string(), anchorUtf16:indexValue,
+  contentOrder:indexValue, paragraphIndex:indexValue, sourcePath:z.string(), tableCoordinates:z.array(indexValue),
+});
+const cellParagraph = z.object({
+  sourceOrder:indexValue, contentOrder:indexValue, sourcePath:z.string(), text:z.string(),
+  isEmpty:z.boolean(), noteReferences:z.array(cellNote),
+});
+const cellMap = z.object({
+  cellPath:z.string(),tablePath:z.string(),nestingDepth:indexValue,rowIndex:indexValue,cellIndex:indexValue,
+  gridStart:indexValue,gridEnd:indexValue,gridSpan:z.number().int().positive(),rowSpan:indexValue,
+  horizontalMerge:MergeStateSchema,verticalMerge:MergeStateSchema,mergeOriginCellPath:z.string().nullable(),
+  isEmpty:z.boolean(),text:z.string(),sourceOrderPath:z.array(indexValue),
+  contentOrder:z.array(z.object({kind:z.enum(['paragraph','table']),sourceOrder:indexValue,sourcePath:z.string()})),
+  paragraphs:z.array(cellParagraph),nestedTablePaths:z.array(z.string()),noteReferences:z.array(cellNote),
+  mappingStatus:z.enum(['mapped','ambiguous']),ambiguousReasons:z.array(z.string()),
+});
+
 export const PreparedDocxTableCellSchema: z.ZodType<PreparedDocxTableCell> = z.lazy(() =>
   z.object({
     sourceOrder: z.number().int().nonnegative(),
@@ -148,6 +167,8 @@ export const PreparedDocxTableCellSchema: z.ZodType<PreparedDocxTableCell> = z.l
       }),
     ),
     nestedTables: z.array(PreparedDocxTableSchema),
+    cellPath:z.string().optional(), rowSpan:indexValue.optional(), mergeOriginCellPath:z.string().nullable().optional(),
+    isEmpty:z.boolean().optional(), paragraphs:z.array(cellParagraph).optional(), noteReferences:z.array(cellNote).optional(),
   }),
 );
 
@@ -155,6 +176,7 @@ export const PreparedDocxTableSchema: z.ZodType<PreparedDocxTable> = z.lazy(() =
   z.object({
     classification: z.enum(['preparation-ready', 'review-required', 'unsupported']),
     nativePlacement: z.literal('blocked-goal-a'),
+    gridColumnCount:indexValue.optional(),cellSourceMap:z.array(cellMap).optional(),
     rows: z.array(
       z.object({
         sourceOrder: z.number().int().nonnegative(),
