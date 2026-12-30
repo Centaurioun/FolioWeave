@@ -70,3 +70,8 @@ Gerçek arşiv ve başvuru dosyalarının doğrulanmış kopyalarından iki fark
 ### P26.2 ve P37 — prova fontları
 
 İki kurtarma kökündeki PDF kopyalarında 28 kaynağın tamamı alt küme olarak gömülü. Dört kayıtta açık Unicode haritası yok. Uyarıdaki PostScript adı iki kayıtta tam eşleşti ve ikisi de gömülü.
+
+
+### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
+
+1815 test ve lint geçti. Önceki tarayıcı denetiminde 35 standart ve bir boş pilot senaryosu geçti. Son P38 diliminden sonra tarayıcı testleri yinelenmedi.

@@ -78,3 +78,8 @@ V08 yapısal kanıtı iki kökte sağlandı. Kesik ZIP, yanlış özet, değişt
 ### P26.2 ve P37 — prova fontları
 
 V07 için iki PDF kopyasında aynı ölçüm, 1813 test ve lint geçti. Benzer aile önekleri ve kullanılamayan metin aralığı reddediliyor.
+
+
+### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
+
+V12 için 68 metnin yeniden paketlenmiş kopyalarında 3408 paragraf aynı, 19 ek kaynak incelemede kaldı. Ayrı rötuşun korunması, eşzamanlı değişiklik, girinti ve stil parçası farkı sentetik olarak sınandı.

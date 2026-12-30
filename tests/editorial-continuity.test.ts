@@ -311,3 +311,37 @@ test('P38 preserves anchored stanza breaks on insertion and refuses ambiguous sp
   assert.throws(()=>revise(before,before,['A','','C','B','','D']),/MANUAL_REVISION/);
   assert.throws(()=>revise(['A','manual','B','C','','D'],before,after),/MANUAL_REVISION/);
 });
+
+test('Word run splitting preserves an independent retouch and refuses overlapping style or prose edits',async()=>{
+  const {patchStoryParagraphs}=await import('../src/server/production/neon106/retouched-layout-helpers.ts');
+  const block=(parts:string[])=>{
+    const text=parts.join('');
+    return {kind:'paragraph',text,styleName:'Body',codePointCount:Array.from(text).length,
+      revisions:[],fieldReferences:[],hyperlinks:[],media:[],noteReferences:[],unsupportedConstructs:[],
+      runs:parts.map(text=>({text,formatting:{bold:false}}))};
+  };
+  const beforeBlocks=[block(['Baş','lık']),block(['Dize 😃'])];
+  const afterBlocks=[block(['Başlık']),block(['Dize ','& yeni 😃'])];
+  const original=structuredClone(beforeBlocks);
+  const xml='<Story Self="s">'+['Elle düzeltildi','Dize 😃'].map((text,i)=>
+    '<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Body"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Base"><Content>'+
+    text+'</Content>'+(i?'':'<Br/>')+'</CharacterStyleRange></ParagraphStyleRange>').join('')+'</Story>';
+  const apply=(source=xml)=>{
+    const params:Parameters<typeof patchStoryParagraphs>[0]={
+      xml:source,beforeBlocks,afterBlocks,position:1,edits:[],preserved:[],localReview:false,reviewBytes:0,
+      spans:[...source.matchAll(/<ParagraphStyleRange[^>]*>[\s\S]*?<\/ParagraphStyleRange>/g)],
+      current:extractStoryParagraphsFromXml(source)};
+    const result=patchStoryParagraphs(params);
+    assert.deepEqual(params.preserved,[{position:1,paragraph:1}]);
+    assert.deepEqual(params.edits,[{position:1,paragraph:2,before:6,after:13}]);
+    return result.xml;
+  };
+  assert.equal(apply(),xml.replace('Dize 😃','Dize &amp; yeni 😃'));
+  assert.deepEqual(beforeBlocks,original);
+  assert.throws(()=>apply(xml.replace('Dize 😃','Rötuş')),/MANUAL_REVISION_REQUIRED_1_2/);
+  afterBlocks[1].runs[1].formatting.bold=true;
+  assert.throws(()=>apply(),/MANUAL_REVISION_REQUIRED_1_2/);
+  afterBlocks[1].runs[1].formatting.bold=false;
+  afterBlocks[1].runs[0].text='tutarsız';
+  assert.throws(()=>apply(),/MANUAL_REVISION_REQUIRED_1_2/);
+});

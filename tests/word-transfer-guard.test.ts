@@ -128,3 +128,26 @@ test('conflicting Word alternatives remain blocked with the exact affected parag
   assert.deepEqual(report.issues.find(i=>i.code==='alternate_content')?.firstSourcePositions,[2]);
   assert.ok(report.issues.some(i=>i.code==='paragraph_alignment'));
 });
+
+test('revision compares real compiled Word styles and refuses even a single changed indentation or style part',async()=>{
+  const {revisionParagraphs}=await import('../src/server/production/retouched-layout.ts');
+  const make=async(text:string,indent=240,extra=false)=>{
+    const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+    if(extra) zip.file('word/styles.xml','<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>');
+    zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:pPr><w:ind w:left="${indent}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`);
+    const bytes=await zip.generateAsync({type:'nodebuffer'});
+    const article=await parseDocxBuffer(bytes,{fileName:'revision.docx',articleId:'a',sourceFileId:'f'});
+    const compiled=await compileArticleForComposition({article,sourceDocxBytes:bytes});
+    return {article,bytes,compiled};
+  };
+  const old=await make('İlk dize');
+  const compare=(next:typeof old)=>revisionParagraphs(old,next,old.compiled,next.compiled,1);
+  const next=await make('İkinci dize');
+  const [a,b]=await compare(next);
+  assert.equal(a[0].text,'İlk dize');
+  assert.equal(b[0].text,'İkinci dize');
+  assert.ok(old.compiled.compilation.ir.blocks[0].unsupportedConstructs.includes('paragraph-property:w:ind'));
+  await assert.rejects(compare(await make('İkinci dize',480)),/MANUAL_REVISION_REQUIRED/);
+  await assert.rejects(compare(await make('İkinci dize',240,true)),/MANUAL_REVISION_REQUIRED/);
+});

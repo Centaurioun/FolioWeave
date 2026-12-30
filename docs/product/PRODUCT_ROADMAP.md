@@ -84,3 +84,8 @@ Yeni dizinde Adobe açılışı ve bağlantı kökü kanıtı hâlâ gerekli. Es
 ### P26.2 ve P37 — prova fontları
 
 İlk sayfadaki kaynak sayımıyla yerel metin aralığı kanıtlarını ayrı değerlendir. Canlı uygulama ölçümü ve glif incelemesi açık.
+
+
+### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
+
+P26.1 canlı kabul öncelikli. P38 için gerçek editör revizyonunu ve rötuşlu IDML kopyasını ayrı onaylı belge çifti ile doğrula. P26–P40 ve V01–V16 genel hedefi açık.

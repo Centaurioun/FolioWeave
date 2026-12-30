@@ -54,3 +54,8 @@ Eski teslim için özgün tarihler ayrı güvenilir klasörden okunur. Kaynak ol
 ### P26.2 ve P37 — prova fontları
 
 Gömme sayımı glif doğruluğunu, yerel font yüklemesini, sayfa bazında doğru kullanımı veya lisansı ispatlamaz. Önceki kaydın font uyarısı kaldırılmadı.
+
+
+### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
+
+Yeniden paketleme gerçek editör revizyonu değildir. İki proje talebi de süresi dolarak kapandı. Canlı Adobe kabulü ve gerçek proje kurtarması bekliyor.

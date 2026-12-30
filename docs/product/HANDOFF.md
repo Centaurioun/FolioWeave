@@ -1,5 +1,7 @@
 # FolioWeave • P26–P28 yerel ara sürüm
 
+**31 Aralık 2026 • Kullanıcı isteğiyle duraklatıldı.** Devam talimatı geldiğinde bu çalışma ağacında Git durumunu kontrol et. Son yerel dilim P38. 1815 test ve lint geçti. Önceki iki proje önerisinin durumu expired. Örnek dışında pilot proje yoktu. Yerel sunucu eşleştirmeyi korumak için açık bırakıldı. Güncel durumu yeniden ölç. Kullanıcı hazır olmadan süreli öneri gönderme. Gerçek işlem için eşleştirilmiş editörün açık kararı gerekli. P26.1 için sıradaki adım proje, ardından ayrı içe aktarma önerisi ve yalnızca izinli türevde Adobe bağlantı doğrulaması. Özel pilot dizinindeki PAUSE-20261231.md çalışma ayrıntılarını içerir. Gönderim veya main ile birleştirme yapılmadı.
+
 Ürün tabanı [PR 392](https://github.com/Centaurioun/FolioWeave/pull/392) ile birleşen `acb4b720d03764df12850b0abe64a6c528ca4731`. Bu bir başlangıç kaydıdır. Önce AGENTS.md ve canlı Git durumunu kontrol et. Ana çalışma kopyasını, kullanıcı değişikliklerini ve başka dalları koru. Eski çalışmaların yetkileri devralınmaz.
 
 **Önce çalışma ağacını koru.** İlk yerel dilim 735673b6. Sonraki dilimde Word yan parçaları ayrıştırıldı. İzole pilotun MCP ve editör süreçleri aynı veri dizinine bağlı. Bekleyen işlemi yeni anahtarla yineleme. V01 ve V03–V08 için [yerel kanıtı](ACCEPTANCE_CRITERIA.md) ve [çalıştırma notunu](MCP_AND_CLI.md) kullan. P29–P31 hazırlığı yol haritasında. P26–P28 kapanmadı.
@@ -59,3 +61,8 @@ Yerel issue restore-reference - komutu ve girdileri docs/workflows/controlled-is
 ### P26.2 ve P37 — prova fontları
 
 review_native_proof ilk sonuç sayfasında doğrulanmış PDF baytlarından pdffonts ölçümü sunar. Eksik araç veya okunamayan çıktı unavailable döner. Font adları ve dosya yolları dışarı çıkmaz.
+
+
+### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
+
+Aynı konumdaki Word revizyonlarında biçim özellikleri, diğer parçalar ve metin aralığı sınırları korunuyor. Belirsiz durumlar duruyor. Kaynak ve inceleme kararlarını koru.

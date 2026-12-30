@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseSafeDocxXml } from '../../../packages/docx-core/src/safe-xml-parser.ts';
 import { getChildren, getTagName, type OrderedXmlNode } from '../../../packages/docx-core/src/ooxml-traversal.ts';
@@ -257,7 +258,7 @@ function inspectParagraphElement(paragraphNode: OrderedXmlNode, state: TransferI
   return text;
 }
 
-export async function inspectTransferXml(bytes: Buffer) {
+async function openTransferXml(bytes: Buffer) {
   const { entries } = await loadAndValidateZipArchive(bytes, {
     archiveLabel: 'DOCX',
     maxCompressedBytes: 25 * 1024 * 1024,
@@ -274,12 +275,39 @@ export async function inspectTransferXml(bytes: Buffer) {
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
   if (bodies.length !== 1) refuseTransfer();
 
+  return { entries, body: bodies[0], document: roots[0] };
+}
+
+// Bind every non-body part, all properties and run boundaries. Mask only
+// direct text of w:t nodes in body paragraphs, never fields or metadata.
+export async function revisionStructure(bytes: Buffer) {
+  const { entries, body, document } = await openTransferXml(bytes);
+  for (const paragraph of childElements(body)) {
+    if (getTagName(paragraph) !== 'w:p') continue;
+    for (const run of childElements(paragraph)) {
+      if (getTagName(run) !== 'w:r') continue;
+      for (const part of childElements(run)) {
+        if (getTagName(part) !== 'w:t') continue;
+        for (const text of getChildren(part)) {
+          if (typeof text['#text'] !== 'string') refuseTransfer();
+          text['#text'] = '';
+        }
+      }
+    }
+  }
+  const parts = [...entries.keys()].sort().filter(name => name !== 'word/document.xml')
+    .map(name => [name, createHash('sha256').update(entries.get(name)!.buffer).digest('hex')]);
+  return createHash('sha256').update(JSON.stringify([document,parts])).digest('hex');
+}
+
+export async function inspectTransferXml(bytes: Buffer) {
+  const {body} = await openTransferXml(bytes);
   const state: TransferInspectionState = {
     allowed: new Set<string>(),
     properties: new Set<string>(),
     paragraphs: [],
   };
-  for (const node of childElements(bodies[0])) {
+  for (const node of childElements(body)) {
     const tag = getTagName(node);
     if (tag === 'w:sectPr') continue;
     if (tag !== 'w:p') refuseTransfer();
