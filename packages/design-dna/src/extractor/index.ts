@@ -18,7 +18,7 @@ export { extractWhitespaceMetrics } from './whitespace.ts';
 export { extractTypographyHierarchy } from './typography.ts';
 export { extractImageOccupancy } from './occupancy.ts';
 export { extractTitlePlacementZones } from './zones.ts';
-export { extractStoryThreading } from './threading.ts';
+export { extractStoryThreading, computeWordsPerPt2 } from './threading.ts';
 
 export function extractPublicationLayoutFeatures(
   report: IdmlInspectionReport
@@ -27,7 +27,16 @@ export function extractPublicationLayoutFeatures(
 
   // Filter spreads: only document-spreads for layout archetypes
   const docSpreads = report.spreads.filter((s) => s.spreadType === 'document-spread');
-  const publicationThreads = extractStoryThreading(report.stories, report.textFrames);
+  const publicationTypography = extractTypographyHierarchy(
+    report.stories,
+    report.styles,
+    report.textFrames,
+  );
+  const publicationThreads = extractStoryThreading(
+    report.stories,
+    report.textFrames,
+    publicationTypography,
+  );
 
   for (let spreadIdx = 0; spreadIdx < docSpreads.length; spreadIdx++) {
     const spread = docSpreads[spreadIdx];
@@ -52,7 +61,7 @@ export function extractPublicationLayoutFeatures(
         }
         const threadFrameIds = new Set(thread.frameIdsOrdered);
         const spreadThreadFrames = textFrames.filter((f) => threadFrameIds.has(f.frameId));
-        const spreadCapacity = estimateFrameCapacity(spreadThreadFrames);
+        const spreadCapacity = estimateFrameCapacity(spreadThreadFrames, typography);
         return {
           ...thread,
           spreadWordCapacity: spreadCapacity.wordCapacity,
