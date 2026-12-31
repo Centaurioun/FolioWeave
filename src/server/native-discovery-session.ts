@@ -162,6 +162,7 @@ export class NativeDiscoverySessionStore {
       enabled?: boolean;
       fault?: (point: string) => void;
       fenceToken?: WriterFenceToken;
+      readOnly?: boolean;
     } = {},
   ) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
@@ -287,7 +288,9 @@ export class NativeDiscoverySessionStore {
       if (!record) return null;
       if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
         record.state = 'expired';
-        await this.tryPersistRecordOrMarkUncertain(record);
+        if (!this.options.readOnly) {
+          await this.tryPersistRecordOrMarkUncertain(record);
+        }
       }
       return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
     });
@@ -332,6 +335,7 @@ export class NativeDiscoverySessionStore {
     try { await this.persist(); return refused(reason); } catch { this.blocked = true; return refused('discovery-outcome-uncertain'); }
   }
   private async persist(): Promise<void> {
+    if (this.options.readOnly) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
     assertWriterFenceToken(this.options.fenceToken);
     const dir = path.dirname(this.journalPath); await mkdir(dir, { recursive: true, mode: 0o700 });
     const dirStat = await lstat(dir);

@@ -272,6 +272,20 @@ export function assertWriterFenceToken(token?: WriterFenceToken): void {
   assertRecordWritable(binding.record, binding.leaseEpoch);
 }
 
+/** Create an opaque fence token that always fails closed with PROJECT_WRITER_AUTHORITY_REQUIRED. */
+export function createReadOnlyDenyFenceToken(): WriterFenceToken {
+  return Object.freeze({
+    [WRITER_FENCE_TOKEN_BRAND]: true as const,
+    leaseEpoch: 0,
+    assertWritable(): never {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    },
+    toJSON(): never {
+      throw new Error('PROJECT_WRITER_FENCE_TOKEN_NOT_SERIALIZABLE');
+    },
+  });
+}
+
 function getOrCreateFenceToken(record: LeaseRecord): WriterFenceToken {
   const existing = recordTokens.get(record);
   if (existing) return existing;

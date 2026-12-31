@@ -27,6 +27,7 @@ import { inspectAuthorityStorage } from '../src/server/execution-authority-files
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import {
   assertProjectRepositoryWritable,
+  createReadOnlyDenyFenceToken,
   isProjectWriterAuthorityError,
   type WriterFenceToken,
 } from '../src/server/writer-authority.ts';
@@ -266,7 +267,8 @@ async function loadAndRecoverBoundStores(
 
 export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   const { dataRoot, readOnly, writerFenceToken, repository, now } = inputs;
-  const fenceOption = writerFenceToken ? { fenceToken: writerFenceToken } : {};
+  const effectiveFenceToken = readOnly ? createReadOnlyDenyFenceToken() : writerFenceToken;
+  const fenceOption = effectiveFenceToken ? { fenceToken: effectiveFenceToken } : {};
   const nowOption = now ? { now } : {};
   const jobStore = inputs.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {
     ...nowOption,
@@ -288,8 +290,10 @@ export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   });
 
   const stores = { jobStore, artifactStore, approvalStore, claimJournal };
-  bindStoreFenceTokens(stores, writerFenceToken);
-  if (!readOnly) await loadAndRecoverBoundStores(stores, repository);
+  if (!readOnly) {
+    bindStoreFenceTokens(stores, writerFenceToken);
+    await loadAndRecoverBoundStores(stores, repository);
+  }
   return stores;
 }
 
