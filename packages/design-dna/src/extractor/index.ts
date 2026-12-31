@@ -18,7 +18,7 @@ export { extractWhitespaceMetrics } from './whitespace.ts';
 export { extractTypographyHierarchy } from './typography.ts';
 export { extractImageOccupancy } from './occupancy.ts';
 export { extractTitlePlacementZones } from './zones.ts';
-export { extractStoryThreading } from './threading.ts';
+export { extractStoryThreading, computeWordsPerPt2 } from './threading.ts';
 
 function averageMeasured(values: Array<number | null>): number | null {
   const observed = values.filter((value): value is number => value !== null && Number.isFinite(value));
