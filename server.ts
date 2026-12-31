@@ -12,14 +12,13 @@ import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import type { LocalApprovalStore } from './src/server/approval-store.ts';
 import type { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
-import { LocalPairing, resolveLocalExecutionMode, type LocalExecutionMode } from './src/server/local-pairing.ts';
+import { resolveLocalExecutionMode, type LocalExecutionMode } from './src/server/local-pairing.ts';
 import type { LocalArtifactStore } from './src/server/artifact-store.ts';
 import {
   acquireProjectWriterLease,
   assertProjectRepositoryWritable,
   bindProjectRepository,
   getLeaseWriterFenceToken,
-  getProjectWriterFenceToken,
   getProjectWriterLockIdentity,
   isProjectRepositoryBound,
   withProjectWriterOperation,
@@ -27,8 +26,6 @@ import {
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import type { NativeJobStore } from './src/server/native-job-store.ts';
-import { createFencedStorageFacade } from './src/server/fenced-storage-facade.ts';
-import { NativeHostChannelService } from './src/server/native-channel-service.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
 import {
@@ -56,9 +53,13 @@ import { registerAiDisclosureRoute, registerRenderAndAiRoutes } from './r01/rend
 import {
   createArtifactPersistenceHelpers,
   createServerCompositionService,
+  createServerLocalPairing,
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
+  initializeNativeRuntimeServices,
+  prepareServerRepository,
+  resolveAgentProposalsEnabled,
   resolveApprovalStorePath,
   resolveDefaultExecutionAuthorityRoot,
 } from './r01/server-startup-helpers.ts';
@@ -148,11 +149,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
   const automaticLocal = modeResolution.automaticLocal;
 
-  if (!readOnly) assertProjectRepositoryWritable(repository);
-  await repository.ensureInitialized();
-  if (!readOnly) assertProjectRepositoryWritable(repository);
-
-  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
+  const writerFenceToken = await prepareServerRepository(repository, readOnly);
   const approvalHmacKey = await initializeAutoModeAuthority({
     dataRoot,
     executionAuthorityRoot,
@@ -176,45 +173,24 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     claimJournal: options.claimJournal,
   });
 
-  const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
-  const localPairing = new LocalPairing(
-    bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
-    { now: options.now },
-  );
-  const materializationWorkspace = path.resolve(
-    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
-  );
-  const fencedStorage = createFencedStorageFacade({
+  const { bootSecret, localPairing } = createServerLocalPairing({
+    automaticLocal,
+    pairingSecret: options.pairingSecret,
+    now: options.now,
+  });
+  const { fencedStorage, materializer, nativeChannel, nativeDiscovery } = await initializeNativeRuntimeServices({
     repository,
+    artifactStore,
+    jobStore,
     dataRoot,
     executionAuthorityRoot,
-    fenceToken: writerFenceToken,
+    writerFenceToken,
     readOnly,
-  });
-  const materializer = fencedStorage.createDerivativeMaterializer({
-    workspace: materializationWorkspace,
-    artifacts: artifactStore,
-    jobs: jobStore,
-    registry: artifactStore,
-  });
-  const nativeChannel = new NativeHostChannelService({
-    artifacts: artifactStore,
-    jobs: jobStore,
-    lookupCurrent: async (projectId) => {
-      const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
-      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
-    },
-    materializationWorkspace,
+    materializationWorkspace: options.materializationWorkspace,
+    nativeDiscoveryEnabled: options.nativeDiscoveryEnabled,
+    readinessSnapshotLookup: options.readinessSnapshotLookup,
     now: options.now,
   });
-  const nativeDiscovery = fencedStorage.createDiscoverySessionStore({
-    now: options.now,
-    enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-  });
-  if (!readOnly) {
-    await nativeDiscovery.load();
-    assertProjectRepositoryWritable(repository);
-  }
 
   const issueCompositionService = createServerCompositionService({
     repository,
@@ -254,12 +230,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled({
+    readOnly,
+    pairingEnabled: localPairing.enabled,
+    automaticLocal,
+  });
 
   const routeContext: ServerRouteContext = {
     app,

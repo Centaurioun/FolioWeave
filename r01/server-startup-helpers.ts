@@ -27,10 +27,17 @@ import { inspectAuthorityStorage } from '../src/server/execution-authority-files
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import {
   assertProjectRepositoryWritable,
+  getProjectWriterFenceToken,
   isProjectWriterAuthorityError,
   type WriterFenceToken,
 } from '../src/server/writer-authority.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
+import { LocalPairing } from '../src/server/local-pairing.ts';
+import { generateLocalApiToken } from '../src/server/local-api-token.ts';
+import { createFencedStorageFacade, type FencedStorageFacade } from '../src/server/fenced-storage-facade.ts';
+import type { NativeDerivativeMaterializer } from '../src/server/native-derivative-materializer.ts';
+import { NativeHostChannelService } from '../src/server/native-channel-service.ts';
+import type { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { IssueCompositionService } from '../src/server/issue-composition-service.ts';
 import { validateAndResolveCompiledArticle } from '../src/server/compiled-manuscript-composition.ts';
 import { composeOverflowSafeV1 } from '../src/server/overflow-composition-profile.ts';
@@ -471,4 +478,93 @@ export function createArtifactPersistenceHelpers(params: {
   };
 
   return { persistCommittedSourceArtifact, ensureSourceArtifactForFile };
+}
+
+export async function prepareServerRepository(
+  repository: ProjectRepository,
+  readOnly: boolean,
+): Promise<WriterFenceToken | undefined> {
+  if (!readOnly) assertProjectRepositoryWritable(repository);
+  await repository.ensureInitialized();
+  if (readOnly) return undefined;
+  assertProjectRepositoryWritable(repository);
+  return getProjectWriterFenceToken(repository);
+}
+
+export function createServerLocalPairing(params: {
+  automaticLocal: boolean;
+  pairingSecret?: string;
+  now?: () => number;
+}): { bootSecret: string | undefined; localPairing: LocalPairing } {
+  const bootSecret = params.automaticLocal ? generateLocalApiToken() : undefined;
+  const secret = bootSecret ?? params.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET;
+  return { bootSecret, localPairing: new LocalPairing(secret, { now: params.now }) };
+}
+
+export function resolveAgentProposalsEnabled(params: {
+  readOnly: boolean;
+  pairingEnabled: boolean;
+  automaticLocal: boolean;
+}): boolean {
+  if (params.readOnly || !params.pairingEnabled) return false;
+  const envFlag = process.env.FOLIOWEAVE_AGENT_PROPOSALS;
+  return params.automaticLocal ? envFlag !== '0' : envFlag === '1';
+}
+
+export interface NativeRuntimeServicesParams {
+  repository: ProjectRepository;
+  artifactStore: LocalArtifactStore;
+  jobStore: NativeJobStore;
+  dataRoot: string;
+  executionAuthorityRoot: string;
+  writerFenceToken?: WriterFenceToken;
+  readOnly: boolean;
+  materializationWorkspace?: string;
+  nativeDiscoveryEnabled?: boolean;
+  readinessSnapshotLookup?: ProjectRepository['getWorkspaceSnapshot'];
+  now?: () => number;
+}
+
+export async function initializeNativeRuntimeServices(params: NativeRuntimeServicesParams): Promise<{
+  fencedStorage: FencedStorageFacade;
+  materializer: NativeDerivativeMaterializer;
+  nativeChannel: NativeHostChannelService;
+  nativeDiscovery: NativeDiscoverySessionStore;
+}> {
+  const materializationWorkspace = path.resolve(
+    params.materializationWorkspace ?? path.join(params.dataRoot, 'native-materializations'),
+  );
+  const fencedStorage = createFencedStorageFacade({
+    repository: params.repository,
+    dataRoot: params.dataRoot,
+    executionAuthorityRoot: params.executionAuthorityRoot,
+    fenceToken: params.writerFenceToken,
+    readOnly: params.readOnly,
+  });
+  const materializer = fencedStorage.createDerivativeMaterializer({
+    workspace: materializationWorkspace,
+    artifacts: params.artifactStore,
+    jobs: params.jobStore,
+    registry: params.artifactStore,
+  });
+  const lookupSnapshot = params.readinessSnapshotLookup ?? params.repository.getWorkspaceSnapshot.bind(params.repository);
+  const nativeChannel = new NativeHostChannelService({
+    artifacts: params.artifactStore,
+    jobs: params.jobStore,
+    lookupCurrent: async (projectId) => {
+      const snapshot = lookupSnapshot(projectId);
+      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+    },
+    materializationWorkspace,
+    now: params.now,
+  });
+  const nativeDiscovery = fencedStorage.createDiscoverySessionStore({
+    now: params.now,
+    enabled: params.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+  });
+  if (!params.readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(params.repository);
+  }
+  return { fencedStorage, materializer, nativeChannel, nativeDiscovery };
 }
