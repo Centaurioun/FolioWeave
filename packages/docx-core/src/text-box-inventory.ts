@@ -47,10 +47,44 @@ function describeNativeAnchor(node: OrderedXmlNode | null) {
   };
 }
 
+function readSolidRgb(element: OrderedXmlNode | undefined) {
+  const solid = element && getChildren(element).find(node => getTagName(node) === 'a:solidFill');
+  if (!solid) return null;
+  const children = getChildren(solid);
+  if (children.length !== 1 || getTagName(children[0]!) !== 'a:srgbClr' || getChildren(children[0]!).length) return null;
+  const value = getAttr(children[0]!, 'val');
+  return value && /^[a-f0-9]{6}$/i.test(value) ? value.toUpperCase() : null;
+}
+
+function readBoxPaint(shape: OrderedXmlNode) {
+  const props = getChildren(shape).find(node => getTagName(node) === 'wps:spPr');
+  if (!props) return null;
+  const line = getChildren(props).find(node => getTagName(node) === 'a:ln');
+  const geometry = getChildren(props).find(node => getTagName(node) === 'a:prstGeom');
+  return {
+    rectangular: geometry ? getAttr(geometry, 'prst') === 'rect' : null,
+    fillRgb: readSolidRgb(props),
+    strokeRgb: readSolidRgb(line),
+    strokeWidthEmu: line ? emu(getAttr(line, 'w')) : null,
+  };
+}
+
+function readBoxSourceGeometry(shape: OrderedXmlNode | undefined) {
+  if (!shape) return null;
+  const body = getChildren(shape).find(node => getTagName(node) === 'wps:bodyPr');
+  return {
+    insetsEmu: body ? ['tIns', 'lIns', 'bIns', 'rIns'].map(side => emu(getAttr(body, side))) : null,
+    rotationUnits: body ? emu(getAttr(body, 'rot')) : null,
+    paint: readBoxPaint(shape),
+  };
+}
+
 type Variant = 'choice' | 'fallback' | 'direct';
 type BoxScope = {
   part: string;
   bodyPosition: number | null;
+  bodyAnchorUtf16: number | null;
+  shape: OrderedXmlNode | null;
   alternative: number | null;
   variant: Variant;
   anchor: OrderedXmlNode | null;
@@ -64,9 +98,13 @@ function describeBox(node: OrderedXmlNode, scope: BoxScope, ordinal: number) {
     ordinal,
     part: scope.part,
     bodyPosition: scope.bodyPosition,
+    bodyAnchorUtf16: scope.bodyAnchorUtf16,
     alternativeGroup: scope.alternative,
     variant: scope.variant,
     anchor: describeNativeAnchor(scope.anchor),
+    wrapMode: scope.anchor && getChildren(scope.anchor).some(child => getTagName(child) === 'wp:wrapNone')
+      ? 'none' as const : null,
+    geometry: readBoxSourceGeometry(scope.shape ?? undefined),
     paragraphCount: paragraphs.length,
     contentSha256: digest(JSON.stringify(texts)),
     structureSha256: digest(JSON.stringify(node)),
@@ -77,6 +115,7 @@ function descendScope(node: OrderedXmlNode, scope: BoxScope, state: InventorySta
   switch (getTagName(node)) {
     case 'wp:anchor':
     case 'wp:inline': return { ...scope, anchor: node };
+    case 'wps:wsp': return { ...scope, shape: node };
     case 'mc:AlternateContent': return { ...scope, alternative: ++state.alternatives };
     case 'mc:Choice': return { ...scope, variant: 'choice' };
     case 'mc:Fallback': return { ...scope, variant: 'fallback' };
@@ -100,6 +139,57 @@ function scanBoxes(root: OrderedXmlNode, scope: BoxScope, state: InventoryState)
   }
 }
 
+const RUN_LAYOUT_METADATA = new Set(['w:rPr', 'w:lastRenderedPageBreak', 'w:footnoteReference', 'w:endnoteReference']);
+const PARAGRAPH_LAYOUT_METADATA = new Set(['w:pPr', 'w:bookmarkStart', 'w:bookmarkEnd', 'w:proofErr']);
+const BODY_TEXT_PARTS = new Set(['w:t', 'w:tab', 'w:ptab', 'w:br', 'w:cr', 'w:softHyphen', 'w:noBreakHyphen']);
+const DRAWING_PARTS = new Set(['w:drawing', 'w:pict']);
+const ALTERNATIVE_BRANCHES = new Set(['mc:Choice', 'mc:Fallback']);
+
+function isDrawingOnly(node: OrderedXmlNode, tag: string) {
+  if (DRAWING_PARTS.has(tag)) return true;
+  if (tag !== 'mc:AlternateContent') return false;
+  const branches = getChildren(node);
+  return branches.length > 0 && branches.every(branch =>
+    ALTERNATIVE_BRANCHES.has(getTagName(branch) ?? '') &&
+    getChildren(branch).every(child => DRAWING_PARTS.has(getTagName(child) ?? '')));
+}
+
+function scanParagraphRun(
+  run: OrderedXmlNode,
+  scope: BoxScope,
+  state: InventoryState,
+  start: number | null,
+) {
+  let anchor = start;
+  for (const part of getChildren(run)) {
+    const name = getTagName(part);
+    if (!name || RUN_LAYOUT_METADATA.has(name)) continue;
+    if (BODY_TEXT_PARTS.has(name)) {
+      if (anchor !== null) anchor += collectAcceptedText([part]).length;
+    } else if (isDrawingOnly(part, name)) {
+      scanBoxes(part, { ...scope, bodyAnchorUtf16: anchor }, state);
+    } else {
+      scanBoxes(part, { ...scope, bodyAnchorUtf16: null }, state);
+      anchor = null;
+    }
+  }
+  return anchor;
+}
+
+function scanBodyParagraph(block: OrderedXmlNode, scope: BoxScope, state: InventoryState) {
+  let anchor: number | null = 0;
+  for (const child of getChildren(block)) {
+    const name = getTagName(child);
+    if (!name || PARAGRAPH_LAYOUT_METADATA.has(name)) continue;
+    if (name === 'w:r') {
+      anchor = scanParagraphRun(child, scope, state, anchor);
+    } else {
+      scanBoxes(child, { ...scope, bodyAnchorUtf16: null }, state);
+      anchor = null;
+    }
+  }
+}
+
 function scanMainBody(parts: ReadonlyMap<string, string>, state: InventoryState, scope: BoxScope) {
   const document = parseDocxDocumentBody(parts).find(node => getTagName(node) === 'w:document');
   const body = document && getChildren(document).find(node => getTagName(node) === 'w:body');
@@ -107,7 +197,10 @@ function scanMainBody(parts: ReadonlyMap<string, string>, state: InventoryState,
   let bodyPosition = 0;
   for (const block of getChildren(body)) {
     const tag = getTagName(block);
-    if (tag && tag !== 'w:sectPr') scanBoxes(block, { ...scope, bodyPosition: ++bodyPosition }, state);
+    if (!tag || tag === 'w:sectPr') continue;
+    const blockScope = { ...scope, bodyPosition: ++bodyPosition };
+    if (tag === 'w:p') scanBodyParagraph(block, blockScope, state);
+    else scanBoxes(block, blockScope, state);
   }
 }
 
@@ -120,7 +213,7 @@ export function inventoryWordTextBoxes(parts: ReadonlyMap<string, string>) {
   const state: InventoryState = { rows: [], alternatives: 0, omitted: 0 };
   for (const [part, xml] of parts) {
     if (!/txbxContent/.test(xml)) continue;
-    const scope: BoxScope = { part, bodyPosition: null, alternative: null, variant: 'direct', anchor: null };
+    const scope: BoxScope = { part, bodyPosition: null, bodyAnchorUtf16: null, alternative: null, variant: 'direct', anchor: null, shape: null };
     if (part === MAIN) scanMainBody(parts, state, scope);
     else scanAuxiliaryBoxes(part, xml, scope, state);
   }

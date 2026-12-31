@@ -636,6 +636,39 @@
     settings.spineRelative = false;
   }
 
+  function nativeRgbMatches(color, rgb) {
+    if (!color || !color.isValid || color.space !== ColorSpace.RGB || color.model !== ColorModel.PROCESS) return false;
+    var values = color.colorValue;
+    for (var i = 0; i < 3; i++) {
+      if (!rt.isFiniteNum(values[i]) || Math.abs(values[i] - parseInt(rgb.substr(i * 2, 2), 16)) > 0.01) return false;
+    }
+    return true;
+  }
+
+  function ensureTextBoxColor(doc, rgb) {
+    var name = "FolioWeave Box RGB " + rgb;
+    var color = doc.colors.itemByName(name);
+    if (color.isValid) {
+      if (!nativeRgbMatches(color, rgb)) throw new Error("native-text-box-color-conflict");
+      return color;
+    }
+    return doc.colors.add({
+      name: name, model: ColorModel.PROCESS, space: ColorSpace.RGB,
+      colorValue: [parseInt(rgb.substr(0, 2), 16), parseInt(rgb.substr(2, 2), 16), parseInt(rgb.substr(4, 2), 16)]
+    });
+  }
+
+  function applyTextBoxDecoration(frame, decoration) {
+    if (!decoration) return;
+    var doc = app.documents.item(0);
+    frame.fillColor = ensureTextBoxColor(doc, decoration.fillRgb);
+    frame.strokeColor = ensureTextBoxColor(doc, decoration.strokeRgb);
+    frame.strokeWeight = decoration.strokeWidthPt + " pt";
+    var insets = [];
+    for (var i = 0; i < 4; i++) insets.push(decoration.insetPt[i] + " pt");
+    frame.textFramePreferences.insetSpacing = insets;
+  }
+
   function placeAnchoredTextBox(story, start, text, box) {
     var offset = noteAnchorOffset(text, box);
     verifyNoteAnchorPrefix(story, start, offset, nativeParagraphText(text.slice(0, box.anchorUtf16)));
@@ -644,6 +677,7 @@
       label: INLINE_TEXT_BOX_LABEL
     });
     applyTextBoxPosition(frame, box.placement);
+    applyTextBoxDecoration(frame, box.decoration);
     frame.contents = textBoxBody(box);
     if (frame.parent.index !== start + offset || frame.parentStory.contents !== textBoxBody(box)) {
       throw new Error("native-text-box-readback-mismatch");
@@ -780,6 +814,20 @@
     }
   }
 
+  function assertTextBoxDecoration(decoration, index) {
+    if (typeof decoration === "undefined") return;
+    if (!decoration || !/^[A-F0-9]{6}$/.test(decoration.fillRgb) || !/^[A-F0-9]{6}$/.test(decoration.strokeRgb) ||
+        !rt.isFiniteNum(decoration.strokeWidthPt) || decoration.strokeWidthPt < 0 || decoration.strokeWidthPt > 50 ||
+        !rt.isArray(decoration.insetPt) || decoration.insetPt.length !== 4) {
+      throw new Error("native-text-box-decoration-invalid:" + index);
+    }
+    for (var i = 0; i < 4; i++) {
+      if (!rt.isFiniteNum(decoration.insetPt[i]) || decoration.insetPt[i] < 0 || decoration.insetPt[i] > 100) {
+        throw new Error("native-text-box-inset-invalid:" + index);
+      }
+    }
+  }
+
   function assertInlineBoxShape(box, index) {
     if (!box || !rt.isFiniteNum(box.widthPt) || !rt.isFiniteNum(box.heightPt) ||
         Math.min(box.widthPt, box.heightPt) <= 0 || Math.max(box.widthPt, box.heightPt) > 2000 ||
@@ -803,6 +851,7 @@
       var box = block.textBoxes[i];
       assertInlineBoxShape(box, index);
       assertTextBoxPlacement(box.placement, index);
+      assertTextBoxDecoration(box.decoration, index);
       var offset = box.anchorUtf16, code = block.text.charCodeAt(offset);
       if (!rt.isSafeInt(offset) || offset < 0 || offset > block.text.length || anchors[offset] ||
           (code >= 0xDC00 && code <= 0xDFFF) || block.text.slice(offset - 1, offset + 1) === "\r\n") {
@@ -1291,11 +1340,27 @@
         Math.abs(settings.anchorYoffset - placement.yPt) > 0.05) throw new Error("native-text-box-offset-mismatch:" + anchor);
   }
 
+  function verifyTextBoxDecoration(frame, decoration, anchor) {
+    if (!decoration) return;
+    if (!nativeRgbMatches(frame.fillColor, decoration.fillRgb) || !nativeRgbMatches(frame.strokeColor, decoration.strokeRgb) ||
+        Math.abs(frame.strokeWeight - decoration.strokeWidthPt) > 0.05) {
+      throw new Error("native-reopened-text-box-paint-mismatch:" + anchor);
+    }
+    var inset = frame.textFramePreferences.insetSpacing;
+    for (var i = 0; i < 4; i++) {
+      var actual = rt.isArray(inset) ? inset[i] : inset;
+      if (!rt.isFiniteNum(actual) || Math.abs(actual - decoration.insetPt[i]) > 0.05) {
+        throw new Error("native-reopened-text-box-inset-mismatch:" + anchor);
+      }
+    }
+  }
+
   function verifyReopenedInlineTextBox(frame, box, anchor) {
     if (!frame || frame.parentStory.contents !== textBoxBody(box) || frame.overflows !== false) {
       throw new Error("native-reopened-text-box-mismatch:" + anchor);
     }
     verifyTextBoxPosition(frame, box.placement, anchor);
+    verifyTextBoxDecoration(frame, box.decoration, anchor);
     var bounds = frame.geometricBounds;
     if (Math.abs(bounds[3] - bounds[1] - box.widthPt) > 0.05 ||
         Math.abs(bounds[2] - bounds[0] - box.heightPt) > 0.05) {

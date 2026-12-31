@@ -126,6 +126,12 @@ export interface ComposeMultiArticleBlockInput {
     readonly widthPt: number;
     readonly heightPt: number;
     readonly paragraphs: readonly string[];
+    readonly decoration?: {
+      readonly insetPt: readonly [number, number, number, number];
+      readonly fillRgb: string;
+      readonly strokeRgb: string;
+      readonly strokeWidthPt: number;
+    };
     readonly placement?: {
       readonly kind: 'column-leading-offset';
       readonly xPt: number;
