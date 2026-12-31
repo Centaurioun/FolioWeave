@@ -1,4 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { proposalBaseline } from '../../src/server/agent-proposal-actions.ts';
+import { enqueueProposal } from '../../src/server/agent-proposal-store.ts';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
@@ -29,6 +32,8 @@ async function start() {
     const activeLease = lease;
     const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
     bindProjectRepository(activeLease, repository);
+    const pilot = process.env.E2E_EMPTY_PILOT === '1';
+    if (pilot) process.env.FOLIOWEAVE_AGENT_PROPOSALS = '1';
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
@@ -38,9 +43,18 @@ async function start() {
       nativeDiscoveryEnabled: true,
       approvalStore: new LocalApprovalStore(path.join(dataRoot, 'approvals-v1.json')),
     });
+    app.get('/tests/e2e/composer-context-harness.html', (_request, response) => {
+      const html = readFileSync(path.resolve('tests/e2e/composer-context-harness.html'), 'utf8');
+      const token = app.locals.localApiToken as string;
+      response.type('html').send(html.replace('<head>', `<head><meta name="folioweave-local-token" content="${token}" />`));
+    });
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
-    await withProjectWriterOperation(repository, async () => {
+    if (pilot) {
+      const action = {kind: 'create_project' as const, name: 'Synthetic pilot', publicationTitle: 'Test edition'};
+      await enqueueProposal(dataRoot, {version: 1, created: Date.now(), requestKey: randomUUID(),
+        before: proposalBaseline(repository, action), action});
+    } else await withProjectWriterOperation(repository, async () => {
       const project = repository.createProject({
         name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
         publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',

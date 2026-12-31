@@ -1,13 +1,68 @@
-import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { access, chmod, lstat, open, readFile, realpath } from 'node:fs/promises';
+import { spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { types as nodeTypes } from 'node:util';
-import type { DurableHostLockHandle } from './durable-host-lock.ts';
-import { buildScrubbedChildEnv } from './child-env.ts';
+import {
+  DEFAULT_ALLOWED_RUNNER_BINARIES,
+  DEFAULT_INDESIGN_APP_NAME,
+  DEFAULT_MAX_STDERR_BYTES,
+  DEFAULT_MAX_STDOUT_BYTES,
+  DEFAULT_OSASCRIPT_PATH,
+  MAX_APPLEEVENT_TIMEOUT_MS,
+  MAX_IPC_RESULT_BYTES,
+  MAX_PARAMS_BYTES,
+  RunnerSandboxError,
+  createSingleFlightQueue,
+  type AppleEventDispatchInput,
+  type AppleEventDispatchOutput,
+  type AppleEventScriptRunner,
+  type CreateOsascriptRunnerOptions,
+  type FileDigestAndStat,
+  type RunnerLifecycleEmitter,
+  type RunnerLifecycleEvent,
+  type RunnerSandboxErrorCode,
+  type SingleFlightQueue,
+} from './r04/runner-types.ts';
+import {
+  validateRunnerPreflight,
+  verifyAndHashRegularFile,
+  writePrivateFileExclusive,
+} from './r04/param-validation.ts';
+import {
+  runBoundedOsascriptSubprocess,
+  stageRunnerIpcArtifacts,
+  type SubprocessDispatchState,
+} from './r04/subprocess-lifecycle.ts';
+import { decodeRunnerIpcResponse } from './r04/response-decoding.ts';
+import {
+  runGoalATask02NativeExperiment,
+  type GoalATask02ExperimentOptions,
+  type GoalATask02ExperimentResult,
+} from './r04/goal-a-task-02-experiment.ts';
+
+export {
+  DEFAULT_ALLOWED_RUNNER_BINARIES,
+  DEFAULT_INDESIGN_APP_NAME,
+  DEFAULT_MAX_STDERR_BYTES,
+  DEFAULT_MAX_STDOUT_BYTES,
+  DEFAULT_OSASCRIPT_PATH,
+  MAX_APPLEEVENT_TIMEOUT_MS,
+  MAX_IPC_RESULT_BYTES,
+  MAX_PARAMS_BYTES,
+  RunnerSandboxError,
+  createSingleFlightQueue,
+  verifyAndHashRegularFile,
+  writePrivateFileExclusive,
+  type AppleEventDispatchInput,
+  type AppleEventDispatchOutput,
+  type AppleEventScriptRunner,
+  type CreateOsascriptRunnerOptions,
+  type FileDigestAndStat,
+  type GoalATask02ExperimentOptions,
+  type GoalATask02ExperimentResult,
+  type RunnerLifecycleEvent,
+  type RunnerSandboxErrorCode,
+  type SingleFlightQueue,
+};
 
 const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_WORKSPACE_ROOT = path.basename(PACKAGE_DIR) === 'dist-server'
@@ -20,365 +75,8 @@ export const DEFAULT_HOST_RUNTIME_JSX_PATH = path.join(
   'extendscript',
   'folioweave-host-runtime.jsx',
 );
-export const DEFAULT_INDESIGN_APP_NAME = 'Adobe InDesign 2026';
-export const DEFAULT_OSASCRIPT_PATH = '/usr/bin/osascript';
-export const DEFAULT_ALLOWED_RUNNER_BINARIES = Object.freeze([DEFAULT_OSASCRIPT_PATH] as const);
-export const MAX_APPLEEVENT_TIMEOUT_MS = 60_000;
-export const DEFAULT_MAX_STDOUT_BYTES = 256 * 1024;
-export const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
-export const MAX_IPC_RESULT_BYTES = 512 * 1024;
-export const MAX_PARAMS_BYTES = 512 * 1024;
-
-export type RunnerSandboxErrorCode =
-  | 'RUNNER_INVALID_INPUT'
-  | 'RUNNER_INVALID_PATH'
-  | 'RUNNER_INVALID_BINARY'
-  | 'RUNNER_INVALID_TIMEOUT'
-  | 'RUNNER_ABORTED_PRE_DISPATCH'
-  | 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME'
-  | 'RUNNER_CANCELLED_UNKNOWN_OUTCOME'
-  | 'RUNNER_OUTPUT_LIMIT_EXCEEDED'
-  | 'RUNNER_PROCESS_FAILED';
-
-export class RunnerSandboxError extends Error {
-  readonly code: RunnerSandboxErrorCode;
-  readonly details?: Record<string, unknown>;
-
-  constructor(code: RunnerSandboxErrorCode, message: string, details?: Record<string, unknown>) {
-    super(`${code}: ${message}`);
-    this.name = 'RunnerSandboxError';
-    this.code = code;
-    this.details = details;
-  }
-}
-
-export interface FileDigestAndStat {
-  readonly canonicalPath: string;
-  readonly sha256: string;
-  readonly sizeBytes: number;
-  readonly device: number;
-  readonly inode: number;
-  readonly links: number;
-}
-
-export interface AppleEventDispatchInput {
-  readonly runDir: string;
-  readonly stepName: string;
-  readonly params: Record<string, unknown>;
-  readonly timeoutMs?: number;
-  readonly signal?: AbortSignal;
-}
-
-export interface AppleEventDispatchOutput {
-  readonly stdout: string;
-  readonly resultJson: string;
-  readonly parsedResult: Record<string, any>;
-  readonly durationMs: number;
-  readonly paramsPath: string;
-  readonly resultPath: string;
-  readonly bootstrapPath: string;
-  readonly heartbeatPath: string;
-}
-
-export type AppleEventScriptRunner = (input: AppleEventDispatchInput) => Promise<AppleEventDispatchOutput>;
-
-export interface RunnerLifecycleEvent {
-  readonly state:
-    | 'preflight-validated'
-    | 'locked'
-    | 'dispatched'
-    | 'cancellation-requested'
-    | 'termination-acknowledged'
-    | 'response-received'
-    | 'unknown-outcome'
-    | 'refused';
-  readonly stepName: string;
-  readonly occurredAt: string;
-  readonly pid?: number;
-  readonly exitCode?: number | null;
-  readonly exitSignal?: NodeJS.Signals | null;
-  readonly reason?: string;
-}
-
-export interface CreateOsascriptRunnerOptions {
-  /** Synchronous trusted gate immediately before spawning the host command. */
-  readonly beforeSpawn?: (input: AppleEventDispatchInput) => void;
-  readonly appName?: string;
-  readonly hostRuntimeJsxPath?: string;
-  readonly queue?: SingleFlightQueue;
-  readonly executablePath?: string;
-  readonly allowedBinaries?: readonly string[];
-  readonly allowedScriptRoot?: string;
-  readonly spawn?: typeof nodeSpawn;
-  readonly durableLock?: DurableHostLockHandle;
-  readonly onLifecycle?: (event: RunnerLifecycleEvent) => void | Promise<void>;
-  readonly signal?: AbortSignal;
-  readonly maxStdoutBytes?: number;
-  readonly maxStderrBytes?: number;
-}
-
-export interface SingleFlightQueue {
-  enqueue<T>(task: () => Promise<T>): Promise<T>;
-  readonly pendingCount: number;
-}
-
-export function createSingleFlightQueue(): SingleFlightQueue {
-  let chain: Promise<unknown> = Promise.resolve();
-  let pending = 0;
-  return {
-    enqueue<T>(task: () => Promise<T>): Promise<T> {
-      pending += 1;
-      const next = chain.then(task, task).finally(() => {
-        pending -= 1;
-      });
-      chain = next.then(
-        () => undefined,
-        () => undefined,
-      );
-      return next;
-    },
-    get pendingCount(): number {
-      return pending;
-    },
-  };
-}
 
 const defaultHostQueue = createSingleFlightQueue();
-
-function hasControlOrNul(value: string): boolean {
-  return /[\u0000-\u001f\u007f]/.test(value);
-}
-
-function hasTraversalSegment(rawPath: string): boolean {
-  return rawPath.split(/[\\/]/).includes('..');
-}
-
-function assertSafeIdentifierString(value: unknown, label: string, maxLength: number): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || hasControlOrNul(value)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `${label} must be a non-empty printable string (max ${maxLength} chars).`);
-  }
-  return value;
-}
-
-function assertSafeAbsolutePathString(rawPath: unknown, label: string, code: 'RUNNER_INVALID_PATH' | 'RUNNER_INVALID_BINARY' = 'RUNNER_INVALID_PATH'): string {
-  if (typeof rawPath !== 'string' || rawPath.length === 0 || rawPath.length > 2048 || hasControlOrNul(rawPath)) {
-    throw new RunnerSandboxError(code, `${label} must be a non-empty printable path (max 2048 chars).`);
-  }
-  if (!path.isAbsolute(rawPath)) {
-    throw new RunnerSandboxError(code, `${label} must be an absolute path: ${rawPath}`);
-  }
-  if (hasTraversalSegment(rawPath)) {
-    throw new RunnerSandboxError(code, `${label} must not contain traversal segments ('..'): ${rawPath}`);
-  }
-  return path.resolve(rawPath);
-}
-
-function sanitizeDiagnosticSnippet(text: string, maxChars = 512): string {
-  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').trim().slice(0, maxChars);
-}
-
-const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function validateParamsValue(value: unknown, depth: number, seen: Set<object>): void {
-  if (depth > 32) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params exceed maximum nesting depth.');
-  }
-  if (value === null || typeof value === 'boolean') return;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must not contain non-finite numbers.');
-    }
-    return;
-  }
-  if (typeof value === 'string') {
-    if (value.includes('\u0000')) {
-      throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must not contain NUL bytes.');
-    }
-    return;
-  }
-  if (typeof value !== 'object') {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Dispatch params contain unsupported value type: ${typeof value}`);
-  }
-  if (nodeTypes.isProxy(value) || seen.has(value)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must be acyclic non-proxy JSON values.');
-  }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      validateParamsValue(item, depth + 1, seen);
-    }
-    seen.delete(value);
-    return;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must use plain objects.');
-  }
-  for (const key of Object.keys(value)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key) || key.includes('\u0000')) {
-      throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Dispatch params contain disallowed key: ${key}`);
-    }
-    validateParamsValue((value as Record<string, unknown>)[key], depth + 1, seen);
-  }
-  seen.delete(value);
-}
-
-function validateAndSerializeParams(params: unknown): string {
-  if (params === null || typeof params !== 'object' || Array.isArray(params)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must be a plain object.');
-  }
-  validateParamsValue(params, 0, new Set());
-  const serialized = `${JSON.stringify(params, null, 2)}\n`;
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_PARAMS_BYTES) {
-    throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Dispatch params exceed ${MAX_PARAMS_BYTES} bytes.`);
-  }
-  return serialized;
-}
-
-async function assertNoSymlinkAncestors(
-  absolutePath: string,
-  leafMustBeDirectory: boolean,
-  code: 'RUNNER_INVALID_PATH' | 'RUNNER_INVALID_BINARY',
-): Promise<string> {
-  const root = path.parse(absolutePath).root;
-  const parts = absolutePath.slice(root.length).split(path.sep).filter(Boolean);
-  let current = root;
-  for (let i = 0; i < parts.length; i += 1) {
-    current = path.resolve(current, parts[i]!);
-    let st;
-    try {
-      st = await lstat(current);
-    } catch (error) {
-      throw new RunnerSandboxError(code, `Path component unavailable at ${current}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const isLast = i === parts.length - 1;
-    if (st.isSymbolicLink() || ((!isLast || leafMustBeDirectory) && !st.isDirectory())) {
-      throw new RunnerSandboxError(code, `Unsafe path component (symlink or non-directory) at ${current}`);
-    }
-  }
-  const canonicalPath = await realpath(absolutePath);
-  if (canonicalPath !== absolutePath) {
-    throw new RunnerSandboxError(code, `Path alias mismatch: ${absolutePath} !== ${canonicalPath}`);
-  }
-  return canonicalPath;
-}
-
-async function verifyExecutableBinary(
-  rawBinaryPath: string,
-  rawAllowedBinaries: readonly string[],
-  skipDiskCheck: boolean,
-): Promise<string> {
-  if (!Array.isArray(rawAllowedBinaries) || rawAllowedBinaries.length === 0) {
-    throw new RunnerSandboxError('RUNNER_INVALID_BINARY', 'Runner binary allowlist must be non-empty.');
-  }
-  const normalizedAllowlist = rawAllowedBinaries.map((entry, idx) =>
-    assertSafeAbsolutePathString(entry, `allowedBinaries[${idx}]`, 'RUNNER_INVALID_BINARY'),
-  );
-  const resolvedBinary = assertSafeAbsolutePathString(rawBinaryPath, 'executablePath', 'RUNNER_INVALID_BINARY');
-  if (!normalizedAllowlist.includes(resolvedBinary)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_BINARY', `Disallowed runner binary: ${resolvedBinary}`);
-  }
-  if (skipDiskCheck) {
-    return resolvedBinary;
-  }
-  const canonical = await assertNoSymlinkAncestors(resolvedBinary, false, 'RUNNER_INVALID_BINARY');
-  const st = await lstat(canonical);
-  if (!st.isFile() || st.isSymbolicLink()) {
-    throw new RunnerSandboxError('RUNNER_INVALID_BINARY', `Runner binary is not a regular file: ${canonical}`);
-  }
-  try {
-    await access(canonical, fsConstants.X_OK);
-  } catch {
-    throw new RunnerSandboxError('RUNNER_INVALID_BINARY', `Runner binary is not executable: ${canonical}`);
-  }
-  return canonical;
-}
-
-async function verifySafeRunDirectory(rawRunDir: string): Promise<string> {
-  const resolved = assertSafeAbsolutePathString(rawRunDir, 'runDir', 'RUNNER_INVALID_PATH');
-  const canonical = await assertNoSymlinkAncestors(resolved, true, 'RUNNER_INVALID_PATH');
-  const st = await lstat(canonical);
-  if (!st.isDirectory() || st.isSymbolicLink()) {
-    throw new RunnerSandboxError('RUNNER_INVALID_PATH', `runDir must be a non-symlink directory: ${canonical}`);
-  }
-  const currentUid = process.getuid?.();
-  if (currentUid !== undefined && st.uid !== currentUid) {
-    throw new RunnerSandboxError('RUNNER_INVALID_PATH', `runDir must be owned by current user: ${canonical}`);
-  }
-  if ((st.mode & 0o022) !== 0) {
-    throw new RunnerSandboxError('RUNNER_INVALID_PATH', `runDir must not be group- or world-writable: ${canonical}`);
-  }
-  return canonical;
-}
-
-export async function verifyAndHashRegularFile(filePath: string): Promise<FileDigestAndStat> {
-  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 2048 || hasControlOrNul(filePath)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_PATH', 'Target file path must be a non-empty printable string.');
-  }
-  const absolute = path.resolve(filePath);
-  const root = path.parse(absolute).root;
-  const parts = absolute.slice(root.length).split(path.sep).filter(Boolean);
-  let current = root;
-  for (let i = 0; i < parts.length; i += 1) {
-    current = path.resolve(current, parts[i]!);
-    const st = await lstat(current);
-    if (st.isSymbolicLink() || (i < parts.length - 1 && !st.isDirectory())) {
-      throw new Error(`Unsafe path component (symlink or non-directory) at ${current}`);
-    }
-  }
-  const canonicalPath = await realpath(absolute);
-  if (canonicalPath !== absolute) {
-    throw new Error(`Path alias mismatch: ${absolute} !== ${canonicalPath}`);
-  }
-  const initial = await lstat(absolute);
-  if (!initial.isFile() || initial.isSymbolicLink() || initial.nlink !== 1) {
-    throw new Error(`Target is not a single-linked regular file: ${absolute}`);
-  }
-  const handle = await open(absolute, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
-    const opened = await handle.stat();
-    if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino || opened.nlink !== 1) {
-      throw new Error(`Opened file identity changed for ${absolute}`);
-    }
-    const bytes = await handle.readFile();
-    const after = await handle.stat();
-    if (after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1 || after.size !== bytes.byteLength) {
-      throw new Error(`File changed during read: ${absolute}`);
-    }
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    return {
-      canonicalPath,
-      sha256,
-      sizeBytes: bytes.byteLength,
-      device: opened.dev,
-      inode: opened.ino,
-      links: opened.nlink,
-    };
-  } finally {
-    await handle.close();
-  }
-}
-
-export async function writePrivateFileExclusive(filePath: string, content: string): Promise<void> {
-  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 2048 || hasControlOrNul(filePath)) {
-    throw new RunnerSandboxError('RUNNER_INVALID_PATH', 'Private output file path must be a non-empty printable string.');
-  }
-  const handle = await open(
-    filePath,
-    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
-  try {
-    await handle.writeFile(content, { encoding: 'utf8' });
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
-function escapeExtendScriptString(value: string): string {
-  return JSON.stringify(value);
-}
 
 export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerOptions): AppleEventScriptRunner {
   const rawAppName = options?.appName ?? DEFAULT_INDESIGN_APP_NAME;
@@ -393,10 +91,7 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
 
   return async (input: AppleEventDispatchInput): Promise<AppleEventDispatchOutput> => {
     return queue.enqueue(async () => {
-      const emit = async (
-        state: RunnerLifecycleEvent['state'],
-        fields: Partial<Omit<RunnerLifecycleEvent, 'state' | 'stepName' | 'occurredAt'>> = {},
-      ): Promise<void> => {
+      const emit: RunnerLifecycleEmitter = async (state, fields = {}) => {
         await options?.onLifecycle?.({
           state,
           stepName: typeof input?.stepName === 'string' ? input.stepName : 'unknown',
@@ -412,384 +107,61 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
         throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before dispatch.');
       }
 
-      let dispatched = false;
-      let unknownOutcomeEmitted = false;
+      const dispatchState: SubprocessDispatchState = {
+        dispatched: false,
+        unknownOutcomeEmitted: false,
+      };
 
       try {
-        const appName = assertSafeIdentifierString(rawAppName, 'appName', 128);
-        if (!Number.isSafeInteger(maxStdoutBytes) || maxStdoutBytes < 1024 || maxStdoutBytes > 4 * 1024 * 1024) {
-          throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'maxStdoutBytes must be an integer between 1024 and 4194304.');
-        }
-        if (!Number.isSafeInteger(maxStderrBytes) || maxStderrBytes < 1024 || maxStderrBytes > 1024 * 1024) {
-          throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'maxStderrBytes must be an integer between 1024 and 1048576.');
-        }
-        const timeoutMs = input?.timeoutMs ?? 15_000;
-        if (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_APPLEEVENT_TIMEOUT_MS) {
-          throw new RunnerSandboxError(
-            'RUNNER_INVALID_TIMEOUT',
-            `timeoutMs must be an integer between 1 and ${MAX_APPLEEVENT_TIMEOUT_MS} ms (got ${String(timeoutMs)}).`,
-          );
-        }
-        const stepName = assertSafeIdentifierString(input?.stepName, 'stepName', 128);
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(stepName) || stepName.includes('..')) {
-          throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Invalid stepName: ${stepName}`);
-        }
-        const serializedParams = validateAndSerializeParams(input?.params);
-
         const skipDefaultBinaryDiskCheck =
           options?.executablePath === undefined && options?.spawn !== undefined && process.platform !== 'darwin';
-        const verifiedExecutable = await verifyExecutableBinary(
-          rawExecutablePath,
-          rawAllowedBinaries,
-          skipDefaultBinaryDiskCheck,
+
+        const preflight = await validateRunnerPreflight(
+          {
+            rawAppName,
+            rawHostRuntimeJsxPath,
+            rawExecutablePath,
+            rawAllowedBinaries,
+            rawAllowedScriptRoot,
+            maxStdoutBytes,
+            maxStderrBytes,
+            skipDefaultBinaryDiskCheck,
+            durableLock: options?.durableLock,
+          },
+          input,
+          combinedSignal,
         );
-
-        const resolvedJsxPath = assertSafeAbsolutePathString(rawHostRuntimeJsxPath, 'hostRuntimeJsxPath', 'RUNNER_INVALID_PATH');
-        if (path.extname(resolvedJsxPath) !== '.jsx') {
-          throw new RunnerSandboxError('RUNNER_INVALID_PATH', `hostRuntimeJsxPath must be a .jsx file: ${resolvedJsxPath}`);
-        }
-        let verifiedJsx: FileDigestAndStat;
-        try {
-          verifiedJsx = await verifyAndHashRegularFile(resolvedJsxPath);
-        } catch (error) {
-          if (error instanceof RunnerSandboxError) throw error;
-          throw new RunnerSandboxError(
-            'RUNNER_INVALID_PATH',
-            `Unsafe or missing hostRuntimeJsxPath (${resolvedJsxPath}): ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-        if (rawAllowedScriptRoot !== undefined) {
-          const resolvedRoot = assertSafeAbsolutePathString(rawAllowedScriptRoot, 'allowedScriptRoot', 'RUNNER_INVALID_PATH');
-          const canonicalRoot = await assertNoSymlinkAncestors(resolvedRoot, true, 'RUNNER_INVALID_PATH');
-          const rel = path.relative(canonicalRoot, verifiedJsx.canonicalPath);
-          if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-            throw new RunnerSandboxError(
-              'RUNNER_INVALID_PATH',
-              `hostRuntimeJsxPath (${verifiedJsx.canonicalPath}) escapes allowedScriptRoot (${canonicalRoot}).`,
-            );
-          }
-        }
-
-        const safeRunDir = await verifySafeRunDirectory(input?.runDir);
-        const durableLock = options?.durableLock;
-        if (durableLock) {
-          if (durableLock.isReleased || (durableLock.state !== 'reserved' && durableLock.state !== 'response-received' && durableLock.state !== 'dispatched')) {
-            throw new RunnerSandboxError(
-              'RUNNER_INVALID_INPUT',
-              `Durable host lock is not in a dispatchable state (${durableLock.state}, released=${String(durableLock.isReleased)}).`,
-            );
-          }
-        }
-
-        if (combinedSignal?.aborted) {
-          throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before writing IPC artifacts.');
-        }
 
         await emit('preflight-validated');
 
-        const stepSlug = stepName.replace(/[^a-zA-Z0-9_-]/g, '_');
-        const paramsPath = path.join(safeRunDir, `${stepSlug}-params.json`);
-        const resultPath = path.join(safeRunDir, `${stepSlug}-result.json`);
-        const heartbeatPath = path.join(safeRunDir, `${stepSlug}-heartbeat.json`);
-        const bootstrapPath = path.join(safeRunDir, `${stepSlug}-bootstrap.jsx`);
-        const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+        const staged = await stageRunnerIpcArtifacts(preflight);
 
-        // Reserve the result path before dispatch. A pre-existing result must
-        // never be accepted as evidence from this invocation.
-        await writePrivateFileExclusive(resultPath, '');
-        await writePrivateFileExclusive(paramsPath, serializedParams);
-        const bootstrapCode = [
-          `var __FW_PARAMS_PATH = ${escapeExtendScriptString(paramsPath)};`,
-          `var __FW_RESULT_PATH = ${escapeExtendScriptString(resultPath)};`,
-          `var __FW_HEARTBEAT_PATH = ${escapeExtendScriptString(heartbeatPath)};`,
-          `$.evalFile(new File(${escapeExtendScriptString(verifiedJsx.canonicalPath)}));`,
-          '',
-        ].join('\n');
-        await writePrivateFileExclusive(bootstrapPath, bootstrapCode);
-
-        const appleScriptLines = [
-          `with timeout of ${timeoutSeconds} seconds`,
-          `  tell application ${JSON.stringify(appName)}`,
-          `    do script POSIX file ${JSON.stringify(bootstrapPath)} language javascript`,
-          `  end tell`,
-          `end timeout`,
-        ];
-        const osascriptArgs = appleScriptLines.flatMap((line) => ['-e', line]);
-
+        const durableLock = options?.durableLock;
         if (durableLock && (durableLock.state === 'reserved' || durableLock.state === 'response-received')) {
-          await durableLock.transitionState('dispatched', { stepName, appName });
+          await durableLock.transitionState('dispatched', { stepName: preflight.stepName, appName: preflight.appName });
         }
         if (durableLock) {
           await emit('locked');
         }
 
-        let child: ChildProcess | undefined;
-        let stdoutBytes = Buffer.alloc(0);
-        let stderrBytes = Buffer.alloc(0);
-        let outputLimitError: RunnerSandboxError | undefined;
-        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-        const abortCleanups: Array<() => void> = [];
-
-        const createAbortRace = (
-          code: 'RUNNER_CANCELLED_UNKNOWN_OUTCOME',
-          message: string,
-        ): Promise<never> => {
-          return new Promise<never>((_, reject) => {
-            if (!combinedSignal) return;
-            if (combinedSignal.aborted) {
-              reject(new RunnerSandboxError(code, message));
-              return;
-            }
-            const onAbort = (): void => reject(new RunnerSandboxError(code, message));
-            combinedSignal.addEventListener('abort', onAbort, { once: true });
-            abortCleanups.push(() => combinedSignal.removeEventListener('abort', onAbort));
-          });
-        };
-
-        const cleanupAbortListeners = (): void => {
-          while (abortCleanups.length > 0) {
-            abortCleanups.pop()?.();
-          }
-        };
-
-        const startMs = performance.now();
-        const deadlineAt = startMs + timeoutMs;
-
-        options?.beforeSpawn?.(input);
-        const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose, rejectClose) => {
-          try {
-            child = spawnFn(verifiedExecutable, osascriptArgs, {
-              shell: false,
-              stdio: ['ignore', 'pipe', 'pipe'],
-              windowsHide: true,
-              env: buildScrubbedChildEnv(),
-            });
-          } catch (error) {
-            rejectClose(error);
-            return;
-          }
-
-          child.stdout?.on('data', (chunk: Buffer | string) => {
-            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            if (stdoutBytes.byteLength + buffer.byteLength > maxStdoutBytes) {
-              outputLimitError = new RunnerSandboxError(
-                'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-                `Runner stdout exceeded ${maxStdoutBytes} bytes.`,
-              );
-              try { child?.kill('SIGKILL'); } catch { /* process close remains authority */ }
-              return;
-            }
-            stdoutBytes = Buffer.concat([stdoutBytes, buffer]);
-          });
-          child.stderr?.on('data', (chunk: Buffer | string) => {
-            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            if (stderrBytes.byteLength + buffer.byteLength > maxStderrBytes) {
-              outputLimitError = new RunnerSandboxError(
-                'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-                `Runner stderr exceeded ${maxStderrBytes} bytes.`,
-              );
-              try { child?.kill('SIGKILL'); } catch { /* process close remains authority */ }
-              return;
-            }
-            stderrBytes = Buffer.concat([stderrBytes, buffer]);
-          });
-          child.on('error', rejectClose);
-          child.on('close', (code, signal) => resolveClose({ code, signal }));
+        return await runBoundedOsascriptSubprocess({
+          preflight,
+          staged,
+          input,
+          maxStdoutBytes,
+          maxStderrBytes,
+          spawnFn,
+          beforeSpawn: options?.beforeSpawn,
+          durableLock,
+          combinedSignal,
+          emit,
+          dispatchState,
+          decodeResponse: decodeRunnerIpcResponse,
         });
-
-        try {
-          if (!child) {
-            throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Runner child process failed to initialize.');
-          }
-          const spawned = new Promise<void>((resolveSpawn, rejectSpawn) => {
-            child!.once('spawn', resolveSpawn);
-            child!.once('error', rejectSpawn);
-          });
-
-          const startupRemaining = Math.max(1, Math.ceil(deadlineAt - performance.now()));
-          const startupAbort = createAbortRace('RUNNER_CANCELLED_UNKNOWN_OUTCOME', 'Runner cancelled during startup; outcome unknown.');
-          await Promise.race([
-            spawned,
-            startupAbort,
-            new Promise<never>((_, reject) => {
-              timeoutHandle = setTimeout(
-                () => reject(new RunnerSandboxError('RUNNER_TIMEOUT_UNKNOWN_OUTCOME', 'Runner startup deadline elapsed; outcome unknown.')),
-                startupRemaining,
-              );
-            }),
-          ]);
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-          timeoutHandle = undefined;
-          cleanupAbortListeners();
-
-          dispatched = true;
-          await emit('dispatched', { pid: child.pid });
-
-          const remaining = Math.max(1, Math.ceil(deadlineAt - performance.now()));
-          const cancellation = createAbortRace('RUNNER_CANCELLED_UNKNOWN_OUTCOME', 'Runner cancelled after dispatch; outcome unknown.');
-
-          const close = await Promise.race([
-            closePromise,
-            cancellation,
-            new Promise<never>((_, reject) => {
-              timeoutHandle = setTimeout(
-                () => reject(new RunnerSandboxError('RUNNER_TIMEOUT_UNKNOWN_OUTCOME', `Runner timed out after ${timeoutMs}ms; outcome unknown.`)),
-                remaining,
-              );
-            }),
-          ]);
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-          timeoutHandle = undefined;
-          cleanupAbortListeners();
-
-          const durationMs = Math.max(0, Math.round((performance.now() - startMs) * 1000) / 1000);
-
-          if (outputLimitError) {
-            throw outputLimitError;
-          }
-          if (close.code !== 0 || close.signal !== null) {
-            throw new RunnerSandboxError(
-              'RUNNER_PROCESS_FAILED',
-              `Runner exited abnormally (code=${String(close.code)}, signal=${String(close.signal)}).`,
-              {
-                exitCode: close.code,
-                exitSignal: close.signal,
-                stderrSnippet: sanitizeDiagnosticSnippet(stderrBytes.toString('utf8')),
-              },
-            );
-          }
-
-          if (stdoutBytes.toString('utf8').trim().startsWith('ERR:')) {
-            throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Host runtime reported an IPC error.');
-          }
-
-          await chmod(resultPath, 0o600).catch(() => undefined);
-          await chmod(heartbeatPath, 0o600).catch(() => undefined);
-          let resultStat: FileDigestAndStat;
-          try {
-            resultStat = await verifyAndHashRegularFile(resultPath);
-          } catch (error) {
-            throw new RunnerSandboxError(
-              'RUNNER_PROCESS_FAILED',
-              `Failed to verify IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
-              {
-                resultPath,
-                ...(error instanceof RunnerSandboxError ? { causeCode: error.code } : {}),
-              },
-            );
-          }
-          if (resultStat.sizeBytes === 0 || resultStat.sizeBytes > MAX_IPC_RESULT_BYTES) {
-            throw new RunnerSandboxError(
-              'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-              `Invalid IPC result file size (${resultStat.sizeBytes} bytes) at ${resultPath}`,
-            );
-          }
-          let resultJson: string;
-          try {
-            resultJson = await readFile(resultPath, 'utf8');
-          } catch (error) {
-            throw new RunnerSandboxError(
-              'RUNNER_PROCESS_FAILED',
-              `Failed to read IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
-              { resultPath },
-            );
-          }
-          let parsedResult: Record<string, any>;
-          try {
-            parsedResult = JSON.parse(resultJson) as Record<string, any>;
-          } catch (error) {
-            throw new RunnerSandboxError(
-              'RUNNER_PROCESS_FAILED',
-              `Malformed JSON in IPC result file at ${resultPath}: ${error instanceof Error ? error.message : String(error)}`,
-              { resultPath },
-            );
-          }
-          if (!parsedResult || typeof parsedResult !== 'object' || Array.isArray(parsedResult)) {
-            throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'IPC result file did not contain a JSON object.');
-          }
-
-          await emit('response-received', { pid: child.pid, exitCode: close.code });
-          if (durableLock && durableLock.state === 'dispatched') {
-            await durableLock.transitionState('response-received', { stepName, durationMs });
-          }
-
-          return {
-            stdout: stdoutBytes.toString('utf8').trim(),
-            resultJson,
-            parsedResult,
-            durationMs,
-            paramsPath,
-            resultPath,
-            bootstrapPath,
-            heartbeatPath,
-          };
-        } catch (error) {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-          cleanupAbortListeners();
-
-          const isTimeoutOrAbort =
-            error instanceof RunnerSandboxError &&
-            (error.code === 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME' || error.code === 'RUNNER_CANCELLED_UNKNOWN_OUTCOME');
-
-          if (dispatched || durableLock?.state === 'dispatched') {
-            const reason = error instanceof Error ? error.message : String(error);
-            if (isTimeoutOrAbort) {
-              try {
-                await emit('cancellation-requested', { pid: child?.pid, reason });
-              } catch {
-                /* telemetry failure must not skip kill/lock preservation */
-              }
-            }
-            if (child && child.exitCode === null && child.signalCode === null) {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                /* close event remains authority */
-              }
-            }
-            const observedExit = await Promise.race([
-              closePromise,
-              new Promise<undefined>((resolveClose) => setTimeout(() => resolveClose(undefined), 1000)),
-            ]).catch(() => undefined);
-
-            if (isTimeoutOrAbort && observedExit !== undefined) {
-              try {
-                await emit('termination-acknowledged', {
-                  pid: child?.pid,
-                  exitCode: observedExit.code,
-                  exitSignal: observedExit.signal,
-                });
-              } catch {
-                /* preserve lock */
-              }
-            }
-
-            if (durableLock && durableLock.state === 'dispatched') {
-              // Never auto-release an ambiguous/dispatched durable host lock.
-              await durableLock.transitionState('unknown-outcome', {
-                stepName,
-                reason,
-                terminationAcknowledged: observedExit !== undefined,
-              }).catch(() => undefined);
-            }
-            unknownOutcomeEmitted = true;
-            try {
-              await emit('unknown-outcome', {
-                pid: child?.pid,
-                exitCode: observedExit?.code,
-                exitSignal: observedExit?.signal,
-                reason,
-              });
-            } catch {
-              /* preserve lock and rethrow */
-            }
-          }
-          throw error;
-        }
       } catch (outerError) {
         if (
-          !dispatched &&
-          !unknownOutcomeEmitted &&
+          !dispatchState.dispatched &&
+          !dispatchState.unknownOutcomeEmitted &&
           (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
             outerError.code === 'RUNNER_INVALID_PATH' || outerError.code === 'RUNNER_INVALID_BINARY' ||
             outerError.code === 'RUNNER_INVALID_TIMEOUT')
@@ -804,8 +176,12 @@ export function createOsascriptAppleEventRunner(options?: CreateOsascriptRunnerO
   };
 }
 
-export {
-  executeGoalATask02NativeExperiment,
-  type GoalATask02ExperimentOptions,
-  type GoalATask02ExperimentResult,
-} from './goal-a-experiment.ts';
+export async function executeGoalATask02NativeExperiment(
+  options?: GoalATask02ExperimentOptions,
+): Promise<GoalATask02ExperimentResult> {
+  return runGoalATask02NativeExperiment(options, {
+    defaultWorkspaceRoot: DEFAULT_WORKSPACE_ROOT,
+    defaultHostRuntimeJsxPath: DEFAULT_HOST_RUNTIME_JSX_PATH,
+    createDefaultRunner: createOsascriptAppleEventRunner,
+  });
+}
