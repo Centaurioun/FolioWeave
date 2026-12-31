@@ -79,9 +79,10 @@ export interface WorkingDocumentStageResult {
 
 export interface PublishingStageMutableState {
   issueContinuity?: ReturnType<typeof measureIssueContinuity> & {
+    linkRepairs?: import('../staged-link-guard.ts').StagedLinkRepairs;
     flowAdjustments?: Awaited<ReturnType<typeof adjustParagraphFlow>>;
     fitChanges?: FitChange[];
-    images?: Array<{ sha256: string; ext: 'png' | 'jpg'; fit: 'contain' | 'cover'; pageIndex: number; frameRef: string }>;
+    images?: Array<{ mtimeMs?: number; sha256: string; ext: 'png' | 'jpg'; fit: 'contain' | 'cover'; pageIndex: number; frameRef: string }>;
     articles: ReturnType<typeof reconcileNativeIssue> };
   placementReceipt: NativeDocxPlacementReceipt | null;
   derivativeReceipt: InddDerivativeReceipt | null;
