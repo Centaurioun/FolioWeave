@@ -1634,7 +1634,7 @@ test('restoreApplicationBackup fails closed on post-verification mutation, inode
           }
         },
       }),
-      /changed unexpectedly before publication|untracked/i,
+      /unexpected or missing root entries|changed unexpectedly before publication|untracked/i,
     );
     assert.equal(injected, true);
     await assertRestoreFailureLeavesNoResidue(root, target);
