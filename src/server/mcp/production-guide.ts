@@ -6,7 +6,7 @@ import type { Settings } from '../production/issue.ts';
 const stages = {
   workspace:['production_doctor','list_projects','get_project_overview'],
   intake:['preview_inbox','review_inbox_manuscripts','inspect_inbox_links','suggest_inbox_images','inspect_word_objects','compare_returned_word_story','inspect_inbox_manuscript','propose_inbox_import','get_proposal_status'],
-  references:['compare_layout_references','recommend_issue_template','rank_issue_templates','preview_issue_style_history'],
+  references:['review_inbox_references','inspect_design_recurrence','compare_layout_references','recommend_issue_template','rank_issue_templates','preview_issue_style_history'],
   plan:['preview_imported_issue','start_imported_issue','start_issue_run','plan_issue_pages','compare_issue_schedules','review_issue_manuscripts'],
   production:['list_issue_runs','run_controlled_issue','review_issue_run','inspect_issue_run','resume_issue_run','advance_issue_run'],
   exceptions:['preview_issue_adjustment','adjust_issue_run','preview_ordered_bindings','list_image_replacement_options','preview_issue_images','preview_issue_styles','inspect_template_remainders','plan_controlled_fit','review_measured_overflow'],

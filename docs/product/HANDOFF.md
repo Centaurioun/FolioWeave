@@ -73,3 +73,8 @@ Aynı konumdaki Word revizyonlarında biçim özellikleri, diğer parçalar ve m
 ### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
 
 Yeniden başlatılan pilot başlangıçta fab7177c üzerinden derlendi. Güncel değişiklikleri canlı çalıştırmadan önce sunucu sürümünü denetle. Önceki eşleştirme sunucu kapanınca kayboldu. Son iki talep expired, yeni proje için kullanıcı hazır olana dek bekle.
+
+
+### P29–P30 — önceki sayı adayları
+
+MCP review_inbox_references ve CLI inbox references sayı ve dosya referanslarını güncel snapshot ile ölçer. Kalibrasyon ve değerlendirme numaralarını reservedIssues içinde tut. Varsayılan baskıyı dosya adından çıkarma.

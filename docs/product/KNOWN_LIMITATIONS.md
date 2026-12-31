@@ -64,3 +64,8 @@ Yeniden paketleme gerçek editör revizyonu değildir. İki proje talebi de sür
 ### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
 
 Kurtarma, aynı çalışma içinde onaylı baytları mevcut ve Links klasörü değişmemiş türevlerle sınırlıdır. Dışarıdaki dosyalar değiştirilmez. Kayıp klasör veya değişmiş içerik otomatik düzeltilmez. Gerçek Adobe koşusu yapılmadı.
+
+
+### P29–P30 — önceki sayı adayları
+
+Aynı sayının alternatif sürümü, farklı sayıda aynı dosya ve değerlendirme kopyası kanıt olarak kabul edilmez. Envanter yalnız belirtilen adayları kapsar. INDD aktarma izni vermez.

@@ -216,3 +216,11 @@ export function fingerprintInboxLink(
   return withInboxFile(LINK_EXTENSION_PATTERN, MAX_LINK_BYTES, hashLink,
     root, workspace, name, reference, folders);
 }
+
+// Native layouts are fingerprinted as opaque data. This does not enable INDD import.
+export function fingerprintInboxLayout(
+  root: string, workspace: string, name: string, reference: string, folders: readonly string[],
+) {
+  return withInboxFile(/\.(indd|idml)$/i, MAX_LINK_BYTES, hashLink,
+    root, workspace, name, reference, folders);
+}

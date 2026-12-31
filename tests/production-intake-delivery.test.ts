@@ -379,3 +379,33 @@ test('reference recovery binds two independent hashes and refuses unsafe or chan
   await writeFile(manifestFile,invalid);
   await assert.rejects(restoreReferenceCopy({...request,manifestSha256:digest(invalid)}));
 });
+
+test('reference intake keeps competing editions, reserved hashes and copies separate without INDD import', async t=>{
+  const root=await temp();
+  const workspace=root+'-workspace';
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const spec = [
+    [86,'same'],[86,'same'],[87,'other'],[88,'draft'],[88,'final'],
+    [89,'reserved'],[90,'reserved'],[91,'cross'],[92,'cross'],
+  ] as const;
+  for (const [i,[,value]] of spec.entries()) await writeFile(join(root,i+'.indd'),value);
+  const query=await connectInbox(t,root,workspace);
+  const {snapshot,items}=await query('preview_inbox',{});
+  const candidates=spec.map(([issue],i)=>({issue,reference:items.find((r:{untrustedLabel:string})=>r.untrustedLabel===i+'.indd').reference}));
+  const args={snapshot,candidates,reservedIssues:[89]};
+  const reply=await query('review_inbox_references',args);
+  assert.equal(reply.approved,false);
+  assert.equal(reply.nativeOpened,false);
+  assert.equal(reply.distinctFiles,6);
+  assert.equal(reply.items[0].copies,2);
+  assert.deepEqual(reply.items.map((row:{state:string})=>row.state),[
+    'requires-idml-export','requires-idml-export','requires-idml-export','edition-review','edition-review',
+    'reserved','reserved','shared-across-issues','shared-across-issues',
+  ]);
+  assert.doesNotMatch(JSON.stringify(reply),/0\.indd/);
+  assert.equal(reply.selectionDigest,(await query('review_inbox_references',args)).selectionDigest);
+  await assert.rejects(readInboxSelection(root,workspace,'0.indd',candidates[0].reference));
+  await assert.rejects(query('review_inbox_references',{...args,candidates:[candidates[0],candidates[0]]}));
+  await writeFile(join(root,'0.indd'),'edit');
+  await assert.rejects(query('review_inbox_references',args),/INBOX_CHANGED/);
+});

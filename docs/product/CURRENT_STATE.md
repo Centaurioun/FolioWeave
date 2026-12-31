@@ -80,3 +80,8 @@ Gerçek arşiv ve başvuru dosyalarının doğrulanmış kopyalarından iki fark
 ### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
 
 Yalnız bu işte hazırlanmış JPEG ve PNG kopyaları için kapatmadan önce ve yeniden açılışta kimlik, bayt ve tarih doğrulaması eklendi. Kayıp dosya ve tarih geri kazanım sayıları imzalı kayda ve prova incelemesine taşındı.
+
+
+### P29–P30 — önceki sayı adayları
+
+86–88 için 15 INDD kopyası dokuz farklı özete sahip. Tüm adaylarda sırasıyla 2, 3 ve 4 farklı içerik var. Yalnız ana adı taşıyan altı kayıtta 1, 1 ve 2 farklı içerik var. 89 analize alınmadı.

@@ -23,3 +23,9 @@ tools/folioweave.ts ve tools/controlled-issue.ts ile CLI eşliğini kontrol et. 
 - Eşlenmiş editörde indirilen yeni biçimli paketi yerel olarak çıkarmak için `npm run fw -- issue restore -` komutuna stdin üzerinden tek JSON nesnesi ver. `path` yerel ZIP yolu, `sha256` aynı paketin MCP yanıtından alınan bağımsız özettir. ZIP içinden özet seçme. Komut benzersiz geçici dizin oluşturur. Tekrar çağırmak ayrı bir kopya oluşturur. Arşiv, tekil içerik ve tarih kontrolünden sonra sonuç `inventory-verified` olur. Kalıcı teslim ve InDesign açılışı ayrıca gerekir. Fontlar dahil edilmez. Eski pilot ZIP'i için bu yeni manifest şeması varsayılamaz.
 
 Yeni proje açıldığında tek bir requestKey üret ve aynı anahtarı sakla. Proje kimliği henüz yokken next_issue_step bekleyen talebi await-editor, sonucu belirsiz talebi reconcile-creation ile döndürür. get_proposal_status ile kesin sonucu oku. Eşleştirme izin verir, projeyi oluşturmaz. Yerel eşleştirme ekranından ana sayfaya dönüp Bekleyen önerileri getir düğmesiyle karar verilir.
+
+### Kaynak ve teslim denetimleri
+
+- Önce preview_inbox ile bütün sayfaları aynı snapshot üzerinde oku. review_inbox_references (CLI inbox references) en fazla 24 aday ve toplam 1 GiB ölçer. Her aday için issue ve reference, ayrıca reservedIssues dizisi gerekli. Dosya adı tek başına sürüm kanıtı sağlamaz.
+- inspect_inbox_links (CLI inbox links) measure seçeneğiyle içerik ve tarih ölçer. review_inbox_manuscripts (CLI inbox manuscripts) sekizli sayfalarda Word engellerini listeler.
+- Yerel açılışta yapılan dosya ve tarih onarımları get_native_proof_summary ve get_delivery_package içindeki linkRepairs alanında bulunur. Salt bağlantı sayısına bakarak yayın onayı verme.

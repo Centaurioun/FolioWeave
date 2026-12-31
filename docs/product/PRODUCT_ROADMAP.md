@@ -94,3 +94,8 @@ P26.1 canlı kabul öncelikli. P38 için gerçek editör revizyonunu ve rötuşl
 ### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
 
 Eski şablondan gelen PDF, AI ve PSD için yetkili kaynak eşleştirmesi hâlâ açık. V06 canlı kabulde türev kimliği, klasör ve bağlantı durumunu birlikte ölç.
+
+
+### P29–P30 — önceki sayı adayları
+
+Yetkili iç sayı seçimi ve izinli IDML dışa aktarımı ardından inspect_design_recurrence. 88 için sürüm belirsiz. Otomatik seçilmedi.

@@ -1,3 +1,5 @@
+import { ReferenceIntake, reviewReferenceIntake } from '../production/reference-intake.ts';
+import { fingerprintInboxLayout } from '../agent-inbox-source.ts';
 import { inspectIdmlArchiveSession } from '../../../packages/idml-core/src/index.ts';
 import { inspectInboxLinks } from '../production/inbox-links.ts';
 import { groupWordFindings } from '../production/word-findings.ts';
@@ -471,6 +473,7 @@ export async function registerInbox(
   registerPreviewInboxTool(server, runtime);
   registerSuggestions(server, runtime);
   registerLinkInspection(server, runtime);
+  registerReferenceIntake(server, runtime);
   if (submit) registerProposeImportTool(server, runtime, submit);
   registerInspectManuscriptTool(server, runtime);
 }
@@ -534,5 +537,28 @@ function registerLinkInspection(server: McpServer, runtime: InboxRuntime) {
     });
     return result({ snapshot: current.snapshot, sha256, summary, items, measurements, comparisons,
       nextOffset: end < rows.length ? end : null });
+  }));
+}
+
+function registerReferenceIntake(server: McpServer, runtime: InboxRuntime) {
+  server.registerTool('review_inbox_references', {
+    title: 'Compare candidate issues before design extraction',
+    description: 'Use a preview_inbox snapshot, explicit issue numbers and INDD/IDML references. Include all candidate editions and list reserved evaluation and calibration issues. Compares bytes only. Never selects a canonical edition or opens Adobe.',
+    annotations: HINTS,
+    inputSchema: ReferenceIntake,
+  }, input => runExclusiveInboxTask(runtime, {busy:'INSPECTION_BUSY',failed:'REFERENCE_SCAN_UNAVAILABLE'}, async()=>{
+    const {inbox} = runtime;
+    const scan = await scanInbox(inbox);
+    if (scan.snapshot !== input.snapshot) return result('INBOX_CHANGED', true);
+    const refs = input.candidates.map(c=>c.reference);
+    const layouts = selected(scan.rows,refs,['indd','idml']);
+    if (layouts.reduce((sum,row)=>sum+row.info.size,0n) > 1024n**3n) return result('REFERENCE_SIZE_LIMIT',true);
+    const measured = [];
+    for (const [index,row] of layouts.entries()) {
+      const {sha256,size} = await fingerprintInboxLayout(inbox.root,inbox.workspace,row.name,row.id,row.folders);
+      measured.push({...input.candidates[index],kind:row.kind,sha256,size});
+    }
+    if ((await scanInbox(inbox)).snapshot !== scan.snapshot) return result('INBOX_CHANGED',true);
+    return result(reviewReferenceIntake(input,measured));
   }));
 }

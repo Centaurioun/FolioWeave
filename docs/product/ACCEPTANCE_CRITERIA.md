@@ -88,3 +88,8 @@ V12 için 68 metnin yeniden paketlenmiş kopyalarında 3408 paragraf aynı, 19 e
 ### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
 
 V06 kapsamında 61 gerçek JPEG kopyasında bir kayıp ve bir tarih düzeltmesi, 61 özet ve zaman eşleşmesi. Kaydetme, kapatma ve yeniden açma simülasyonunda değişmiş içerik, yanlış yol ve kirli belge reddedildi. 1823 test geçti. Son raporlama ekleri için 11 hedefli test, lint ve ön yüz derlemesi geçti.
+
+
+### P29–P30 — önceki sayı adayları
+
+V09 hazırlığı için 15 özel kopyanın SHA-256 ölçümü kaynak envanteriyle eşleşti. 26 hedefli test ve lint geçti. Native içerik açılmadı.
