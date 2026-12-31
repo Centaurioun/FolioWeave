@@ -947,6 +947,21 @@ export class ProjectRepository {
     });
   }
 
+  private buildWorkspaceManifest(): PersistedWorkspace {
+    return {
+      schemaVersion: 1,
+      projects: [...this.projects.values()],
+      files: [...this.files.values()],
+      idmlReports: [...this.idmlReports.entries()],
+      articles: [...this.articles.entries()],
+      issuePlans: [...this.issuePlans.entries()],
+      designProfiles: [...this.designProfiles.entries()],
+      issueCompositions: [...this.issueCompositions.entries()],
+      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
+      designDnaStates: [...this.designDnaStates.entries()],
+    };
+  }
+
   private persist(): void {
     try {
       this.assertWritable();
@@ -959,18 +974,7 @@ export class ProjectRepository {
       this.restoreCommittedWorkspace();
       throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
     }
-    const workspace: PersistedWorkspace = {
-      schemaVersion: 1,
-      projects: [...this.projects.values()],
-      files: [...this.files.values()],
-      idmlReports: [...this.idmlReports.entries()],
-      articles: [...this.articles.entries()],
-      issuePlans: [...this.issuePlans.entries()],
-      designProfiles: [...this.designProfiles.entries()],
-      issueCompositions: [...this.issueCompositions.entries()],
-      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
-      designDnaStates: [...this.designDnaStates.entries()],
-    };
+    const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
       this.restoreCommittedWorkspace();

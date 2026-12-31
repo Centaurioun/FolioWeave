@@ -49,20 +49,37 @@ export function inspectTableProperties(ctx: TableBuildContext, acc: TableAccumul
   }
 }
 
-export function inspectTableChildren(ctx: TableBuildContext, acc: TableAccumulator): void {
-  for (const child of children(ctx.tableNode)) {
-    if (!consumeNode(ctx.budget, ctx.path, acc.localUnsupported)) return;
+function inspectAllowedChildren(params: {
+  parent: XmlNode;
+  allowed: ReadonlySet<string>;
+  issuePrefix: string;
+  budget: TableBuildContext['budget'];
+  path: string;
+  localUnsupported: string[];
+}): void {
+  const { parent, allowed, issuePrefix, budget, path, localUnsupported } = params;
+  for (const child of children(parent)) {
+    if (!consumeNode(budget, path, localUnsupported)) return;
     if ('#text' in child) {
-      if (hasNonEmptyText(child)) {
-        acc.localUnsupported.push(`table-child-unsupported:#text:${ctx.path}`);
-      }
+      if (hasNonEmptyText(child)) localUnsupported.push(`${issuePrefix}:#text:${path}`);
       continue;
     }
     const local = localTagName(child);
-    if (local === null || !ALLOWED_TABLE_CHILDREN.has(local)) {
-      acc.localUnsupported.push(`table-child-unsupported:${nodeTag(child) ?? 'unknown'}:${ctx.path}`);
+    if (local === null || !allowed.has(local)) {
+      localUnsupported.push(`${issuePrefix}:${nodeTag(child) ?? 'unknown'}:${path}`);
     }
   }
+}
+
+export function inspectTableChildren(ctx: TableBuildContext, acc: TableAccumulator): void {
+  inspectAllowedChildren({
+    parent: ctx.tableNode,
+    allowed: ALLOWED_TABLE_CHILDREN,
+    issuePrefix: 'table-child-unsupported',
+    budget: ctx.budget,
+    path: ctx.path,
+    localUnsupported: acc.localUnsupported,
+  });
 }
 
 function inspectSingleTableGrid(
@@ -106,32 +123,35 @@ export function readDeclaredGridColumns(ctx: TableBuildContext, acc: TableAccumu
 
 export function inspectRowChildren(rowCtx: RowBuildContext): void {
   const { rowNode, rowPath, tableCtx, tableAcc } = rowCtx;
-  for (const rowChild of children(rowNode)) {
-    if (!consumeNode(tableCtx.budget, rowPath, tableAcc.localUnsupported)) return;
-    if ('#text' in rowChild) {
-      if (hasNonEmptyText(rowChild)) {
-        tableAcc.localUnsupported.push(`table-row-child-unsupported:#text:${rowPath}`);
-      }
-      continue;
-    }
-    const local = localTagName(rowChild);
-    if (local === null || !ALLOWED_ROW_CHILDREN.has(local)) {
-      tableAcc.localUnsupported.push(`table-row-child-unsupported:${nodeTag(rowChild) ?? 'unknown'}:${rowPath}`);
-    }
-  }
+  inspectAllowedChildren({
+    parent: rowNode,
+    allowed: ALLOWED_ROW_CHILDREN,
+    issuePrefix: 'table-row-child-unsupported',
+    budget: tableCtx.budget,
+    path: rowPath,
+    localUnsupported: tableAcc.localUnsupported,
+  });
+}
+
+function isEnabledHeaderToggle(prop: XmlNode): boolean {
+  const val = attr(prop, 'val');
+  return val !== '0' && val !== 'false' && val !== 'off';
 }
 
 function inspectSingleRowProperty(prop: XmlNode, rowCtx: RowBuildContext): void {
-  const { rowPath, tableAcc } = rowCtx;
+  const { rowIndex, rowPath, tableAcc } = rowCtx;
   const local = localTagName(prop);
   if (local === null) return;
+  if (local === 'tblHeader') {
+    if (isEnabledHeaderToggle(prop) && !tableAcc.headerRowIndices.includes(rowIndex)) {
+      tableAcc.headerRowIndices.push(rowIndex);
+    }
+    return;
+  }
   if (ROW_GRID_OFFSET_TAGS.has(local)) {
     const value = parseStrictNonNegativeInt(attr(prop, 'val'));
-    if (value === null) {
-      tableAcc.localUnsupported.push(`invalid-row-${local}:${rowPath}`);
-    } else if (value > 0) {
-      tableAcc.localUnsupported.push(`row-grid-offset-unsupported:${rowPath}:${local}`);
-    }
+    if (value === null) tableAcc.localUnsupported.push(`invalid-row-${local}:${rowPath}`);
+    else if (value > 0) tableAcc.localUnsupported.push(`row-grid-offset-unsupported:${rowPath}:${local}`);
     return;
   }
   if (TRACKED_ROW_CHANGE_TAGS.has(local)) {
