@@ -1,6 +1,7 @@
+import { privateDirectory, privateDatabase } from './execution-authority-files.js';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { CanonicalizationError, canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.js';
@@ -90,17 +91,23 @@ CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SE
 CREATE TRIGGER immutable_retirement_delete BEFORE DELETE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
 `;
 
-function privateDirectory(path: string) {
-  const s = lstatSync(path);
-  if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) !== 0 ||
-      (typeof process.getuid === 'function' && s.uid !== process.getuid()) || realpathSync(path) !== path) fail('UNSAFE_ROOT');
-  return s;
-}
-function privateDatabase(path: string) {
-  const s = lstatSync(path);
-  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || (s.mode & 0o077) !== 0 ||
-      (typeof process.getuid === 'function' && s.uid !== process.getuid())) fail('UNSAFE_DATABASE');
-  return s;
+function validateOpenOptions(options: {
+  dataRoot: string;
+  initialize?: boolean;
+  now?: () => number;
+  recoveryVerifier?: TrustedRecoveryVerifier;
+  preIntentVerifier?: TrustedPreIntentVerifier;
+  fenceToken?: WriterFenceToken;
+  beforeCommitHook?: () => void;
+}): void {
+  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier', 'fenceToken', 'beforeCommitHook']);
+  if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
+      resolve(options.dataRoot) !== options.dataRoot ||
+      (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
+      (options.now !== undefined && typeof options.now !== 'function') ||
+      (options.beforeCommitHook !== undefined && typeof options.beforeCommitHook !== 'function')) {
+    fail('INVALID_OPTIONS');
+  }
 }
 
 export function openExecutionAuthority(options: {
@@ -112,12 +119,7 @@ export function openExecutionAuthority(options: {
   fenceToken?: WriterFenceToken;
   beforeCommitHook?: () => void;
 }) {
-  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier', 'fenceToken', 'beforeCommitHook']);
-  if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
-      resolve(options.dataRoot) !== options.dataRoot ||
-      (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
-      (options.now !== undefined && typeof options.now !== 'function') ||
-      (options.beforeCommitHook !== undefined && typeof options.beforeCommitHook !== 'function')) fail('INVALID_OPTIONS');
+  validateOpenOptions(options);
   const root = options.dataRoot;
   if (!existsSync(root)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
@@ -220,6 +222,32 @@ export function openExecutionAuthority(options: {
     return row ?? fail('RESERVATION_NOT_FOUND');
   }
   function setRun(runId: string, state: RunState) { run('UPDATE runs SET state=? WHERE run_id=?', state, runId); }
+  function currentGeneration(): string {
+    return String(get('SELECT generation FROM identity WHERE singleton=1')!.generation);
+  }
+
+  function assertRetirableState(
+    row: Row,
+    runId: string,
+    p: Row,
+    a: Row | undefined,
+    r: Row | undefined,
+    completingPreIntent: boolean,
+  ): void {
+    if (!a) {
+      if (row.state !== 'approved' || p.used !== 0 || r) fail('NOT_RETIRABLE');
+      return;
+    }
+    if (p.used !== 1 || a.approval_id !== p.approval_id || a.run_id !== runId) fail('NOT_RETIRABLE');
+    if (!r) {
+      if (row.state !== 'queued' || a.state !== 'queued') fail('NOT_RETIRABLE');
+      return;
+    }
+    if (!completingPreIntent && (row.state !== 'reserved' || r.state !== 'reserved' || a.state !== 'reserved')) {
+      fail('NOT_RETIRABLE');
+    }
+    if (r.host_slot !== 1 || r.admission_id !== a.admission_id) fail('NOT_RETIRABLE');
+  }
 
   function retireInternal(runId: string, actorId: string, p: Row, a: Row | undefined, r: Row | undefined,
     at: number, reason: 'revoked' | 'expired' | 'cancelled' | 'reservation-recovered', verifiedPreIntent = false) {
@@ -231,15 +259,8 @@ export function openExecutionAuthority(options: {
     if (prebound && !completingPreIntent) fail('PRE_INTENT_RECOVERY_REQUIRED');
     if (p.run_id !== runId || p.actor_id !== actorId || p.scope_digest !== row.scope_digest ||
         p.retirement_digest !== row.retirement_digest) fail('INVALID_APPROVAL');
-    if (!a) {
-      if (row.state !== 'approved' || p.used !== 0 || r) fail('NOT_RETIRABLE');
-    } else {
-      if (p.used !== 1 || a.approval_id !== p.approval_id || a.run_id !== runId ||
-          (r ? (!completingPreIntent && (row.state !== 'reserved' || r.state !== 'reserved' || a.state !== 'reserved')) || r.host_slot !== 1 ||
-            r.admission_id !== a.admission_id
-            : row.state !== 'queued' || a.state !== 'queued')) fail('NOT_RETIRABLE');
-    }
-    const record = { generation: get('SELECT generation FROM identity WHERE singleton=1')!.generation, runId, actorId,
+    assertRetirableState(row, runId, p, a, r, completingPreIntent);
+    const record = { generation: currentGeneration(), runId, actorId,
       approvalId: p.approval_id, predecessorRetirementDigest: p.retirement_digest, reason,
       admissionId: a?.admission_id ?? null, reservationId: r?.reservation_id ?? null,
       scopeDigest: row.scope_digest, at, nonce: randomUUID() };
@@ -264,23 +285,103 @@ export function openExecutionAuthority(options: {
     return retireInternal(runId, actorId, p, a, r, at, reason);
   }
 
+  function assertReservedHostSlotActive(r: Row): void {
+    if (r.state !== 'reserved' || r.admission_state !== 'reserved' || r.host_slot !== 1) fail('STALE_RESERVATION');
+  }
+
+  function assertPreparedHostBindingMatches(
+    prepared: PreIntentBinding,
+    hostBinding: DispatchHostBinding,
+    runId: string,
+    reservationId: string,
+  ): void {
+    if (prepared.ownerPid !== process.pid ||
+        prepared.jobId !== hostBinding.jobId ||
+        prepared.hostLockId !== hostBinding.hostLockId ||
+        prepared.runDir !== hostBinding.runDir ||
+        prepared.runId !== runId ||
+        prepared.reservationId !== reservationId) {
+      fail('HOST_BINDING_MISMATCH');
+    }
+  }
+
+  function assertRecoveryBindingMatches(
+    binding: RecoveryBinding,
+    expected: {
+      generation: string;
+      runId: string;
+      actorId: string;
+      reservationId: string;
+      admissionId: string | number | null;
+      jobId: string | number | null;
+      scopeDigest: string | number | null;
+    },
+  ): void {
+    if (binding.generation !== expected.generation ||
+        binding.runId !== expected.runId ||
+        binding.actorId !== expected.actorId ||
+        binding.reservationId !== expected.reservationId ||
+        binding.admissionId !== expected.admissionId ||
+        binding.jobId !== expected.jobId ||
+        binding.scopeDigest !== expected.scopeDigest ||
+        binding.lockPath !== COORDINATED_HOST_LOCK_PATH) {
+      fail('RECOVERY_BINDING_MISMATCH');
+    }
+  }
+
+  function assertRecoveryStateMatches(row: Row, r: Row, terminal: boolean): void {
+    if (terminal) {
+      if (r.host_slot !== null || !['succeeded', 'failed'].includes(String(r.state)) ||
+          row.state !== r.state || r.admission_state !== r.state) {
+        fail('RECOVERY_STATE_MISMATCH');
+      }
+      return;
+    }
+    if (!['dispatching', 'unknown'].includes(String(r.state)) ||
+        r.admission_state !== r.state || row.state !== r.state || r.host_slot !== 1) {
+      fail('RECOVERY_STATE_MISMATCH');
+    }
+  }
+
+  function assertPreIntentBindingMatches(
+    binding: PreIntentBinding,
+    expected: {
+      runId: string;
+      actorId: string;
+      reservationId: string;
+      admissionId: string | number | null;
+      scopeDigest: string | number | null;
+    },
+  ): void {
+    if (binding.runId !== expected.runId ||
+        binding.actorId !== expected.actorId ||
+        binding.reservationId !== expected.reservationId ||
+        binding.admissionId !== expected.admissionId ||
+        binding.scopeDigest !== expected.scopeDigest ||
+        binding.lockPath !== COORDINATED_HOST_LOCK_PATH ||
+        binding.generation !== currentGeneration()) {
+      fail('RECOVERY_BINDING_MISMATCH');
+    }
+  }
+
   function recoverySnapshot(runId: string, actorId: string, reservationId: string) {
     const row = owned(runId, actorId), r = reservation(runId, reservationId);
     const stored = get('SELECT binding_json FROM dispatch_bindings WHERE reservation_id=?', reservationId) ?? fail('RECOVERY_BINDING_MISSING');
     const binding = JSON.parse(String(stored.binding_json)) as RecoveryBinding;
-    const generation = String(get('SELECT generation FROM identity WHERE singleton=1')!.generation);
+    const generation = currentGeneration();
     const a = admission(runId, String(r.admission_id));
-    if (binding.generation !== generation || binding.runId !== runId || binding.actorId !== actorId ||
-        binding.reservationId !== reservationId || binding.admissionId !== r.admission_id ||
-        binding.jobId !== a.job_id || binding.scopeDigest !== row.scope_digest ||
-        binding.lockPath !== COORDINATED_HOST_LOCK_PATH) fail('RECOVERY_BINDING_MISMATCH');
+    assertRecoveryBindingMatches(binding, {
+      generation,
+      runId,
+      actorId,
+      reservationId,
+      admissionId: r.admission_id,
+      jobId: a.job_id,
+      scopeDigest: row.scope_digest,
+    });
     const receipt = get('SELECT * FROM recovery_receipts WHERE reservation_id=?', reservationId);
     const terminal = receipt?.release_json !== null && receipt?.release_json !== undefined;
-    if (terminal) {
-      if (r.host_slot !== null || !['succeeded', 'failed'].includes(String(r.state)) ||
-          row.state !== r.state || r.admission_state !== r.state) fail('RECOVERY_STATE_MISMATCH');
-    } else if (!['dispatching', 'unknown'].includes(String(r.state)) ||
-        r.admission_state !== r.state || row.state !== r.state || r.host_slot !== 1) fail('RECOVERY_STATE_MISMATCH');
+    assertRecoveryStateMatches(row, r, terminal);
     return { binding: Object.freeze(binding), receipt, terminal };
   }
 
@@ -371,14 +472,14 @@ export function openExecutionAuthority(options: {
       const hostBinding = validateDispatchHostBinding(input.hostBinding);
       return transaction(() => {
         const r = reservation(runId, reservationId);
-        if (r.state !== 'reserved' || r.admission_state !== 'reserved' || r.host_slot !== 1) fail('STALE_RESERVATION');
+        assertReservedHostSlotActive(r);
         if (Number(r.expires_at) <= now()) fail('EXPIRED');
         const a = admission(runId, String(r.admission_id));
         const row = get('SELECT * FROM runs WHERE run_id=?', runId) ?? fail('RUN_NOT_FOUND');
         if (hostBinding.jobId !== a.job_id) fail('HOST_BINDING_MISMATCH');
         if (get('SELECT reservation_id FROM pre_intent_bindings WHERE reservation_id=?', reservationId)) fail('HOST_LOCK_ALREADY_PREPARED');
         const binding: PreIntentBinding = {
-          ...hostBinding, generation: String(get('SELECT generation FROM identity WHERE singleton=1')!.generation),
+          ...hostBinding, generation: currentGeneration(),
           runId, actorId: String(row.actor_id), admissionId: String(r.admission_id), reservationId,
           scopeDigest: String(row.scope_digest), lockPath: COORDINATED_HOST_LOCK_PATH, ownerPid: process.pid,
         };
@@ -392,18 +493,16 @@ export function openExecutionAuthority(options: {
       const hostBinding = validateDispatchHostBinding(input.hostBinding);
       transaction(() => {
         const at = now(), r = reservation(runId, reservationId);
-        if (r.state !== 'reserved' || r.admission_state !== 'reserved' || r.host_slot !== 1) fail('STALE_RESERVATION');
+        assertReservedHostSlotActive(r);
         if (Number(r.expires_at) <= at) fail('EXPIRED');
         const row = get('SELECT * FROM runs WHERE run_id=?', runId) ?? fail('RUN_NOT_FOUND');
         const a = admission(runId, String(r.admission_id));
         if (hostBinding.jobId !== a.job_id) fail('HOST_BINDING_MISMATCH');
         const pre = get('SELECT binding_json FROM pre_intent_bindings WHERE reservation_id=?', reservationId) ?? fail('HOST_LOCK_NOT_PREPARED');
         const prepared = JSON.parse(String(pre.binding_json)) as PreIntentBinding;
-        if (prepared.ownerPid !== process.pid || prepared.jobId !== hostBinding.jobId ||
-            prepared.hostLockId !== hostBinding.hostLockId || prepared.runDir !== hostBinding.runDir ||
-            prepared.runId !== runId || prepared.reservationId !== reservationId) fail('HOST_BINDING_MISMATCH');
+        assertPreparedHostBindingMatches(prepared, hostBinding, runId, reservationId);
         const binding: RecoveryBinding = {
-          ...hostBinding, generation: String(get('SELECT generation FROM identity WHERE singleton=1')!.generation),
+          ...hostBinding, generation: currentGeneration(),
           runId, actorId: String(row.actor_id), admissionId: String(r.admission_id), reservationId,
           scopeDigest: String(row.scope_digest), lockPath: COORDINATED_HOST_LOCK_PATH,
         };
@@ -520,10 +619,13 @@ export function openExecutionAuthority(options: {
         if (!['reserved', 'retiring'].includes(String(r.state)) || row.state !== r.state ||
             r.admission_state !== r.state || r.host_slot !== 1) fail('NOT_RETIRABLE');
         const binding = JSON.parse(String(pre.binding_json)) as PreIntentBinding;
-        if (binding.runId !== runId || binding.actorId !== actorId || binding.reservationId !== reservationId ||
-            binding.admissionId !== r.admission_id || binding.scopeDigest !== row.scope_digest ||
-            binding.lockPath !== COORDINATED_HOST_LOCK_PATH ||
-            binding.generation !== get('SELECT generation FROM identity WHERE singleton=1')!.generation) fail('RECOVERY_BINDING_MISMATCH');
+        assertPreIntentBindingMatches(binding, {
+          runId,
+          actorId,
+          reservationId,
+          admissionId: r.admission_id,
+          scopeDigest: row.scope_digest,
+        });
         if (r.state === 'reserved') {
           run("UPDATE reservations SET state='retiring' WHERE reservation_id=?", reservationId);
           run("UPDATE admissions SET state='retiring' WHERE admission_id=?", r.admission_id);
@@ -571,12 +673,16 @@ export function openExecutionAuthority(options: {
     getRunStatus(runId: string, actorId: string) {
       return readTransaction(() => {
         const row = owned(runId, actorId);
+        const pending = row.state === 'approved' ? get(
+          'SELECT approval_id,expires_at FROM approvals WHERE run_id=? AND actor_id=? AND used=0 ORDER BY rowid DESC LIMIT 1',
+          runId, actorId) : undefined;
         const a = get('SELECT admission_id,job_id,state FROM admissions WHERE run_id=? ORDER BY rowid DESC LIMIT 1', runId);
         const r = a ? get('SELECT reservation_id,state FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
         return {
           runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
           scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
           retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest),
+          ...(pending ? { pendingApprovalId: String(pending.approval_id), approvalExpiresAt: Number(pending.expires_at) } : {}),
           admissionId: a ? String(a.admission_id) : null, jobId: a ? String(a.job_id) : null,
           admissionState: a ? String(a.state) : null,
           reservationId: r ? String(r.reservation_id) : null, reservationState: r ? String(r.state) : null,

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import type { UnifiedSqliteLedger } from './sqlite-ledger.ts';
@@ -70,13 +70,27 @@ const NATIVE_SCOPE_KEYS = ['nativeCompositionId', 'nativeSourceDocxSha256', 'nat
 const OPTIONAL_SCOPE_KEYS = [LINEAGE_SCOPE_KEY, SOURCE_ARTIFACT_ID_KEY, RESOLVED_TARGET_DIGEST_KEY, NATIVE_PUBLISH_SCOPE_KEY, ...NATIVE_SCOPE_KEYS] as const;
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
 function requireNonEmpty(value: unknown, name: string): asserts value is string {
-  if (typeof value !== 'string' || !value.trim()) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
+  if (!isNonEmptyString(value)) throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
 }
 
 function requireTimestamp(value: unknown, name: string): asserts value is string {
-  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
+  if (!isValidTimestamp(value)) {
     throw new Error(`INVALID_APPROVAL_${name.toUpperCase()}`);
+  }
+}
+
+function requireSha256(value: unknown, errorCode: string): asserts value is string {
+  if (typeof value !== 'string' || !HEX_SHA256.test(value)) {
+    throw new Error(errorCode);
   }
 }
 
@@ -85,6 +99,41 @@ function exactKeys(value: Record<string, unknown>, keys: string[], name: string)
   const expected = [...keys].sort();
   if (actual.length !== expected.length || actual.some((key, i) => key !== expected[i])) {
     throw new Error(`INVALID_APPROVAL_${name}_FIELDS`);
+  }
+}
+
+function validateCapabilities(capabilities: unknown): string[] {
+  if (!Array.isArray(capabilities) || capabilities.length === 0 ||
+      capabilities.some((capability) => typeof capability !== 'string' || !capability.trim()) ||
+      new Set(capabilities).size !== capabilities.length) {
+    throw new Error('INVALID_APPROVAL_CAPABILITIES');
+  }
+  return capabilities as string[];
+}
+
+function validateNativePublishScope(
+  value: Record<string, unknown>,
+  keys: string[],
+  capabilities: readonly string[],
+  hasNativePublish: boolean,
+): void {
+  if (hasNativePublish) {
+    if (value[NATIVE_PUBLISH_SCOPE_KEY] !== true || !capabilities.includes('native-publish')) {
+      throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+    }
+    for (const key of ['nativeCompositionId', 'nativeRunId', 'nativePdfExportPreset']) {
+      requireNonEmpty(value[key], key);
+    }
+    for (const key of ['nativeSourceDocxSha256', 'nativeComposedIdmlSha256']) {
+      requireSha256(value[key], `INVALID_APPROVAL_${key.toUpperCase()}`);
+    }
+    if (value.nativeProducerBindingSha256 !== undefined) {
+      requireSha256(value.nativeProducerBindingSha256, 'INVALID_APPROVAL_NATIVE_PRODUCER_BINDING_SHA256');
+    }
+    return;
+  }
+  if (NATIVE_SCOPE_KEYS.some((key) => keys.includes(key)) || capabilities.includes('native-publish')) {
+    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
   }
 }
 
@@ -97,48 +146,29 @@ function validateScope(input: unknown): ApprovalScope {
   const hasSourceArtifactId = optionalPresent.includes(SOURCE_ARTIFACT_ID_KEY);
   const hasResolvedTargetDigest = optionalPresent.includes(RESOLVED_TARGET_DIGEST_KEY);
   const hasNativePublish = optionalPresent.includes(NATIVE_PUBLISH_SCOPE_KEY);
+
   exactKeys(value, [...SCOPE_KEYS, ...optionalPresent], 'SCOPE');
   for (const key of ['projectId', 'documentId', 'documentFingerprint', 'planId']) {
     requireNonEmpty(value[key], key);
   }
   for (const key of ['sourceSha256', 'operationDigest']) {
-    if (typeof value[key] !== 'string' || !HEX_SHA256.test(value[key])) {
-      throw new Error(`INVALID_APPROVAL_${key.toUpperCase()}`);
-    }
+    requireSha256(value[key], `INVALID_APPROVAL_${key.toUpperCase()}`);
   }
   if (!Number.isSafeInteger(value.planVersion) || (value.planVersion as number) < 1) {
     throw new Error('INVALID_APPROVAL_PLAN_VERSION');
   }
-  if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 ||
-      value.capabilities.some((capability) => typeof capability !== 'string' || !capability.trim()) ||
-      new Set(value.capabilities).size !== value.capabilities.length) {
-    throw new Error('INVALID_APPROVAL_CAPABILITIES');
-  }
-  if (hasLineageDigest && (typeof value[LINEAGE_SCOPE_KEY] !== 'string' || !HEX_SHA256.test(value[LINEAGE_SCOPE_KEY] as string))) {
-    throw new Error('INVALID_APPROVAL_IDML_INDD_LINEAGE_SCOPE_DIGEST');
+  const capabilities = validateCapabilities(value.capabilities);
+  if (hasLineageDigest) {
+    requireSha256(value[LINEAGE_SCOPE_KEY], 'INVALID_APPROVAL_IDML_INDD_LINEAGE_SCOPE_DIGEST');
   }
   if (hasSourceArtifactId) {
     requireNonEmpty(value[SOURCE_ARTIFACT_ID_KEY], 'source_artifact_id');
   }
-  if (hasNativePublish && value[NATIVE_PUBLISH_SCOPE_KEY] !== true) throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
-  if (hasNativePublish) {
-    if (!value.capabilities.includes('native-publish')) throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
-    for (const key of ['nativeCompositionId', 'nativeRunId', 'nativePdfExportPreset']) requireNonEmpty(value[key], key);
-    for (const key of ['nativeSourceDocxSha256', 'nativeComposedIdmlSha256']) {
-      if (typeof value[key] !== 'string' || !HEX_SHA256.test(value[key] as string)) throw new Error(`INVALID_APPROVAL_${key.toUpperCase()}`);
-    }
-    if (value.nativeProducerBindingSha256 !== undefined &&
-        (typeof value.nativeProducerBindingSha256 !== 'string' || !HEX_SHA256.test(value.nativeProducerBindingSha256 as string))) {
-      throw new Error('INVALID_APPROVAL_NATIVE_PRODUCER_BINDING_SHA256');
-    }
-  } else if (NATIVE_SCOPE_KEYS.some((key) => keys.includes(key))) {
-    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
-  } else if (value.capabilities.includes('native-publish')) {
-    throw new Error('INVALID_APPROVAL_NATIVE_PUBLISH_SCOPE');
+  validateNativePublishScope(value, keys, capabilities, hasNativePublish);
+  if (hasResolvedTargetDigest) {
+    requireSha256(value[RESOLVED_TARGET_DIGEST_KEY], 'INVALID_APPROVAL_RESOLVED_TARGET_DIGEST');
   }
-  if (hasResolvedTargetDigest && (typeof value[RESOLVED_TARGET_DIGEST_KEY] !== 'string' || !HEX_SHA256.test(value[RESOLVED_TARGET_DIGEST_KEY] as string))) {
-    throw new Error('INVALID_APPROVAL_RESOLVED_TARGET_DIGEST');
-  }
+
   return {
     projectId: value.projectId as string,
     documentId: value.documentId as string,
@@ -147,7 +177,7 @@ function validateScope(input: unknown): ApprovalScope {
     operationDigest: (value.operationDigest as string).toLowerCase(),
     planId: value.planId as string,
     planVersion: value.planVersion as number,
-    capabilities: [...value.capabilities] as string[],
+    capabilities: [...capabilities],
     ...(hasLineageDigest ? { idmlInddLineageScopeDigest: (value[LINEAGE_SCOPE_KEY] as string).toLowerCase() } : {}),
     ...(hasSourceArtifactId ? { sourceArtifactId: value[SOURCE_ARTIFACT_ID_KEY] as string } : {}),
     ...(hasResolvedTargetDigest ? { resolvedTargetDigest: (value[RESOLVED_TARGET_DIGEST_KEY] as string).toLowerCase() } : {}),
@@ -185,22 +215,194 @@ function cloneRecord(record: ApprovalRecord): ApprovalRecord {
   return { ...record, scope: { ...record.scope, capabilities: [...record.scope.capabilities] } };
 }
 
-function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
-  return a.projectId === b.projectId && a.documentId === b.documentId &&
-    a.sourceSha256 === b.sourceSha256 && a.documentFingerprint === b.documentFingerprint &&
-    a.operationDigest === b.operationDigest && a.planId === b.planId &&
-    a.planVersion === b.planVersion && a.capabilities.length === b.capabilities.length &&
-    a.capabilities.every((capability, index) => capability === b.capabilities[index]) &&
-    a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest &&
-    a.sourceArtifactId === b.sourceArtifactId &&
-    a.resolvedTargetDigest === b.resolvedTargetDigest &&
-    a.nativePublish === b.nativePublish &&
+function sameCapabilities(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((capability, index) => capability === b[index]);
+}
+
+function sameNativeScope(a: ApprovalScope, b: ApprovalScope): boolean {
+  return a.nativePublish === b.nativePublish &&
     a.nativeCompositionId === b.nativeCompositionId &&
     a.nativeSourceDocxSha256 === b.nativeSourceDocxSha256 &&
     a.nativeComposedIdmlSha256 === b.nativeComposedIdmlSha256 &&
     a.nativeProducerBindingSha256 === b.nativeProducerBindingSha256 &&
     a.nativeRunId === b.nativeRunId &&
     a.nativePdfExportPreset === b.nativePdfExportPreset;
+}
+
+function sameScope(a: ApprovalScope, b: ApprovalScope): boolean {
+  return a.projectId === b.projectId &&
+    a.documentId === b.documentId &&
+    a.sourceSha256 === b.sourceSha256 &&
+    a.documentFingerprint === b.documentFingerprint &&
+    a.operationDigest === b.operationDigest &&
+    a.planId === b.planId &&
+    a.planVersion === b.planVersion &&
+    sameCapabilities(a.capabilities, b.capabilities) &&
+    a.idmlInddLineageScopeDigest === b.idmlInddLineageScopeDigest &&
+    a.sourceArtifactId === b.sourceArtifactId &&
+    a.resolvedTargetDigest === b.resolvedTargetDigest &&
+    sameNativeScope(a, b);
+}
+
+
+function assertRevocable(record: ApprovalRecord, actorId: string): void {
+  if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+  if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
+  if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+}
+
+function assertConsumable(
+  record: ApprovalRecord,
+  expectedScope: ApprovalScope,
+  actorId: string,
+  now: () => number,
+): void {
+  if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
+  if (!sameScope(record.scope, expectedScope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
+  if (Date.parse(record.expiresAt) <= now()) throw new Error('APPROVAL_EXPIRED');
+  if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
+  if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+}
+
+function hasValidConsumedLineageFields(expected: ConsumedLineageApprovalExpectation): boolean {
+  return isNonEmptyString(expected.approvalId) &&
+    isNonEmptyString(expected.actorId) &&
+    isValidTimestamp(expected.approvedAt) &&
+    isValidTimestamp(expected.expiresAt) &&
+    isValidTimestamp(expected.consumedAt);
+}
+
+function matchesConsumedLineageRecord(
+  record: ApprovalRecord,
+  expected: ConsumedLineageApprovalExpectation,
+  now: () => number,
+): boolean {
+  if (record.actorId !== expected.actorId ||
+      record.revokedAt !== null ||
+      !record.consumedAt ||
+      record.createdAt !== expected.approvedAt ||
+      record.expiresAt !== expected.expiresAt ||
+      record.consumedAt !== expected.consumedAt) {
+    return false;
+  }
+  const consumedAt = Date.parse(record.consumedAt);
+  return consumedAt >= Date.parse(record.createdAt) &&
+    consumedAt < Date.parse(record.expiresAt) &&
+    consumedAt <= now();
+}
+
+interface PublishedWriterLock {
+  readonly handle: FileHandle;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+type InspectedPidLock =
+  | { readonly status: 'missing' }
+  | { readonly status: 'unsafe' }
+  | { readonly status: 'unreadable' }
+  | { readonly status: 'present'; readonly rawText: string; readonly dev: number; readonly ino: number };
+
+async function publishPidLockFile(lockPath: string): Promise<PublishedWriterLock> {
+  const tempPath = path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.tmp.${process.pid}.${crypto.randomUUID()}`);
+  let handle: FileHandle | undefined;
+  let published = false;
+  try {
+    handle = await open(
+      tempPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+      throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+    }
+    await handle.writeFile(`${process.pid}\n`);
+    await handle.sync();
+    await link(tempPath, lockPath);
+    published = true;
+    return { handle, dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    if (!published && handle) {
+      await handle.close().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    await unlink(tempPath).catch(() => undefined);
+  }
+}
+
+async function inspectPidLockFile(lockPath: string): Promise<InspectedPidLock> {
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      lockPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'ELOOP') return { status: 'unsafe' };
+    return { status: 'unreadable' };
+  }
+  try {
+    const stat = await handle.stat();
+    if (stat.nlink === 0) return { status: 'missing' };
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.nlink > 2) {
+      return { status: 'unsafe' };
+    }
+    const rawText = await handle.readFile('utf8');
+    return { status: 'present', rawText, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function unlinkLockIfSameInode(
+  lockPath: string,
+  expected: { readonly dev: number; readonly ino: number },
+): Promise<boolean> {
+  let current;
+  try {
+    current = await lstat(lockPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!current.isFile() || current.isSymbolicLink() || current.dev !== expected.dev || current.ino !== expected.ino) {
+    return false;
+  }
+  try {
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function parseLockOwnerPid(rawPid: string): number {
+  const trimmed = rawPid.trim();
+  if (trimmed.length === 0) return 0;
+  const ownerPid = Number(trimmed);
+  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
+    throw new Error('APPROVAL_WRITER_LOCK_INVALID');
+  }
+  return ownerPid;
+}
+
+function isLockOwnerAlive(ownerPid: number): boolean {
+  try {
+    process.kill(ownerPid, 0);
+    return true;
+  } catch (probeError) {
+    if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
+      return false;
+    }
+    throw new Error('APPROVAL_WRITER_LOCK_UNVERIFIABLE');
+  }
 }
 
 type PersistenceHook = (commitSnapshot: () => Promise<void>) => Promise<void>;
@@ -378,9 +580,7 @@ export class LocalApprovalStore {
       return this.withWriterLock(async () => {
         requireNonEmpty(actorId, 'actor_id');
         const record = this.findRecord(approvalId);
-        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
-        if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
-        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        assertRevocable(record, actorId);
         const nextRecords = this.records.map(cloneRecord);
         const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
         nextRecord.revokedAt = new Date(this.now()).toISOString();
@@ -413,7 +613,7 @@ export class LocalApprovalStore {
       } catch {
         return false;
       }
-      if (typeof actorId !== 'string' || !actorId.trim()) return false;
+      if (!isNonEmptyString(actorId)) return false;
       const record = this.records.find((row) => row.approvalId === approvalId);
       if (!record || record.actorId !== actorId || !sameScope(record.scope, scope)) return false;
       if (Date.parse(record.expiresAt) <= this.now()) return false;
@@ -445,20 +645,18 @@ export class LocalApprovalStore {
     }
     return this.serialized(async () => {
       if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
-          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return false;
+          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) {
+        return false;
+      }
       let expectedScope: ApprovalScope;
-      try { expectedScope = validateScope(expected.scope); } catch { return false; }
-      for (const value of [expected.approvalId, expected.actorId]) {
-        if (typeof value !== 'string' || !value.trim()) return false;
+      try {
+        expectedScope = validateScope(expected.scope);
+      } catch {
+        return false;
       }
-      for (const value of [expected.approvedAt, expected.expiresAt, expected.consumedAt]) {
-        if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return false;
-      }
+      if (!hasValidConsumedLineageFields(expected)) return false;
       const record = this.records.find((row) => row.approvalId === expected.approvalId);
-      if (!record || record.actorId !== expected.actorId || record.revokedAt !== null || !record.consumedAt ||
-          record.createdAt !== expected.approvedAt || record.expiresAt !== expected.expiresAt || record.consumedAt !== expected.consumedAt) return false;
-      const consumedAt = Date.parse(record.consumedAt);
-      if (consumedAt < Date.parse(record.createdAt) || consumedAt >= Date.parse(record.expiresAt) || consumedAt > this.now()) return false;
+      if (!record || !matchesConsumedLineageRecord(record, expected, this.now)) return false;
       return sameScope(record.scope, expectedScope);
     });
   }
@@ -489,11 +687,7 @@ export class LocalApprovalStore {
         const scope = validateScope(expectedScope);
         requireNonEmpty(actorId, 'actor_id');
         const record = this.findRecord(approvalId);
-        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
-        if (!sameScope(record.scope, scope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
-        if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
-        if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
-        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        assertConsumable(record, scope, actorId, this.now);
         const nextRecords = this.records.map(cloneRecord);
         const nextRecord = nextRecords.find((row) => row.approvalId === approvalId)!;
         nextRecord.consumedAt = new Date(this.now()).toISOString();
@@ -505,66 +699,40 @@ export class LocalApprovalStore {
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
     assertWriterFenceToken(this.fenceToken);
-    const lockHandle = await this.acquireWriterLock();
+    const lock = await this.acquireWriterLock();
     try {
       this.records = await this.readStore();
       this.loaded = true;
       return await action();
     } finally {
-      await lockHandle.close().catch(() => undefined);
-      await rm(this.lockPath, { force: true }).catch(() => undefined);
+      try {
+        await unlinkLockIfSameInode(this.lockPath, lock).catch(() => false);
+      } finally {
+        await lock.handle.close().catch(() => undefined);
+      }
     }
   }
 
-  private async acquireWriterLock() {
+  private async acquireWriterLock(): Promise<PublishedWriterLock> {
     await mkdir(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockTimeoutMs;
     while (true) {
       try {
-        const handle = await open(
-          this.lockPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-          0o600
-        );
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-          await handle.close().catch(() => undefined);
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        await handle.writeFile(`${process.pid}\n`);
-        await handle.sync();
-        return handle;
+        return await publishPidLockFile(this.lockPath);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== 'EEXIST') {
           if (error instanceof Error && error.message.startsWith('APPROVAL_WRITER_LOCK_')) throw error;
           throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
         }
-        const lockInfo = await lstat(this.lockPath).catch(() => null);
-        if (!lockInfo) continue;
-        if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        const rawPid = await readFile(this.lockPath, 'utf8').catch(() => '');
-        const ownerPid = Number(rawPid.trim());
-        if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-          throw new Error('APPROVAL_WRITER_LOCK_INVALID');
-        }
-        if (ownerPid > 0 && ownerPid !== process.pid) {
-          let alive = true;
-          try {
-            process.kill(ownerPid, 0);
-          } catch (probeError) {
-            if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-              alive = false;
-            } else {
-              throw new Error('APPROVAL_WRITER_LOCK_UNVERIFIABLE');
-            }
-          }
-          if (!alive) {
-            await rm(this.lockPath, { force: true }).catch(() => undefined);
-            continue;
-          }
+        const inspected = await inspectPidLockFile(this.lockPath);
+        if (inspected.status === 'missing') continue;
+        if (inspected.status === 'unsafe') throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+        if (inspected.status === 'unreadable') throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
+        const ownerPid = parseLockOwnerPid(inspected.rawText);
+        if (ownerPid > 0 && ownerPid !== process.pid && !isLockOwnerAlive(ownerPid)) {
+          await unlinkLockIfSameInode(this.lockPath, inspected).catch(() => false);
+          continue;
         }
         if (Date.now() >= deadline) {
           throw new Error('APPROVAL_WRITER_LOCK_HELD');
@@ -659,27 +827,23 @@ export class LocalApprovalStore {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryPath = `${this.storagePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     const bytes = Buffer.from(JSON.stringify({ schemaVersion: SCHEMA_VERSION, records }, null, 2) + '\n');
-    try {
-      await fencedAtomicReplaceFile({
-        targetPath: this.storagePath,
-        tempPath: temporaryPath,
-        content: bytes,
-        directoryPath: directory,
-        fenceToken: this.fenceToken,
-        chmodTarget: true,
-        onBeforeRename: () => this.beforeRenameHook?.(),
-        onAfterRename: () => this.afterRenameHook?.(),
-        onFailure: ({ error, renamed }) => {
-          if (renamed) {
-            const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
-            Object.assign(uncertain, { approvalStoreStateUncertain: true });
-            throw uncertain;
-          }
-        },
-      });
-    } catch (error) {
-      throw error;
-    }
+    await fencedAtomicReplaceFile({
+      targetPath: this.storagePath,
+      tempPath: temporaryPath,
+      content: bytes,
+      directoryPath: directory,
+      fenceToken: this.fenceToken,
+      chmodTarget: true,
+      onBeforeRename: () => this.beforeRenameHook?.(),
+      onAfterRename: () => this.afterRenameHook?.(),
+      onFailure: ({ error, renamed }) => {
+        if (renamed) {
+          const uncertain = error instanceof Error ? error : new Error('APPROVAL_STORE_COMMIT_STATE_UNCERTAIN');
+          Object.assign(uncertain, { approvalStoreStateUncertain: true });
+          throw uncertain;
+        }
+      },
+    });
   }
 }
 

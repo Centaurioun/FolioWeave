@@ -1,6 +1,13 @@
 import { assertXmlTraversalDepth, DEFAULT_MAX_XML_DEPTH } from '../../idml-core/src/xml-security-gate.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
 
+export {
+  traverseTableNode,
+  type TraversedTable,
+  type TraversedTableCell,
+  type TraverseTableCallbacks,
+} from './ooxml-table-traversal.ts';
+
 export interface OrderedXmlNode {
   [tagName: string]: any;
   ':@'?: Record<string, string>;
@@ -74,29 +81,66 @@ export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
   return value !== '0' && value !== 'false' && value !== 'none';
 }
 
+// A tab stop in paragraph properties configures a position, not a text character.
+function isConfigTabStop(node: OrderedXmlNode): boolean {
+  return (
+    getTagName(node) === 'w:tab' &&
+    getChildren(node).length === 0 &&
+    getAttr(node, 'w:pos') !== null &&
+    getAttr(node, 'w:val') !== null
+  );
+}
+
+function textChildren(node: OrderedXmlNode): OrderedXmlNode[] {
+  const children = getChildren(node);
+  if (getTagName(node) !== 'w:tabs') return children;
+  return children.filter((child) => !isConfigTabStop(child));
+}
+
+function getTraversalControlChar(node: OrderedXmlNode): string | null {
+  if (isTag(node, 'tab') || isTag(node, 'ptab')) return '\t';
+  if (isTag(node, 'br') || isTag(node, 'cr')) return '\n';
+  if (isTag(node, 'softHyphen')) return '\u00ad';
+  if (isTag(node, 'noBreakHyphen')) return '\u2011';
+  return null;
+}
+
+function isExcludedRevisionNode(node: OrderedXmlNode, includeDeleted: boolean): boolean {
+  if (includeDeleted) return false;
+  return isTag(node, 'del') || isTag(node, 'moveFrom') || isTag(node, 'delText');
+}
+
+function isCapturedTextTag(node: OrderedXmlNode, includeDeleted: boolean): boolean {
+  return isTag(node, 't') || (includeDeleted && isTag(node, 'delText'));
+}
+
+function collectTextNodes(
+  nodes: OrderedXmlNode[],
+  includeDeleted: boolean,
+  depth: number,
+  maxDepth: number,
+): string {
+  const label = includeDeleted ? 'OOXML text traversal' : 'OOXML accepted text traversal';
+  assertXmlTraversalDepth(depth, maxDepth, label);
+  let text = '';
+  for (const node of nodes) {
+    if (isExcludedRevisionNode(node, includeDeleted)) continue;
+    if (isCapturedTextTag(node, includeDeleted)) {
+      text += extractDirectText(getChildren(node));
+      continue;
+    }
+    const controlChar = getTraversalControlChar(node);
+    text += controlChar ?? collectTextNodes(textChildren(node), includeDeleted, depth + 1, maxDepth);
+  }
+  return text;
+}
+
 export function collectAllText(
   nodes: OrderedXmlNode[],
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  assertXmlTraversalDepth(depth, maxDepth, 'OOXML text traversal');
-  let text = '';
-  for (const node of nodes) {
-    if (isTag(node, 't') || isTag(node, 'delText')) {
-      text += extractDirectText(getChildren(node));
-    } else if (isTag(node, 'tab') || isTag(node, 'ptab')) {
-      text += '\t';
-    } else if (isTag(node, 'br') || isTag(node, 'cr')) {
-      text += '\n';
-    } else if (isTag(node, 'softHyphen')) {
-      text += '\u00ad';
-    } else if (isTag(node, 'noBreakHyphen')) {
-      text += '\u2011';
-    } else {
-      text += collectAllText(getChildren(node), depth + 1, maxDepth);
-    }
-  }
-  return text;
+  return collectTextNodes(nodes, true, depth, maxDepth);
 }
 
 export function collectAcceptedText(
@@ -104,25 +148,26 @@ export function collectAcceptedText(
   depth = 0,
   maxDepth = DEFAULT_MAX_XML_DEPTH
 ): string {
-  assertXmlTraversalDepth(depth, maxDepth, 'OOXML accepted text traversal');
-  let text = '';
-  for (const node of nodes) {
-    if (isTag(node, 'del') || isTag(node, 'moveFrom') || isTag(node, 'delText')) continue;
-    if (isTag(node, 't')) {
-      text += extractDirectText(getChildren(node));
-    } else if (isTag(node, 'tab') || isTag(node, 'ptab')) {
-      text += '\t';
-    } else if (isTag(node, 'br') || isTag(node, 'cr')) {
-      text += '\n';
-    } else if (isTag(node, 'softHyphen')) {
-      text += '\u00ad';
-    } else if (isTag(node, 'noBreakHyphen')) {
-      text += '\u2011';
-    } else {
-      text += collectAcceptedText(getChildren(node), depth + 1, maxDepth);
+  return collectTextNodes(nodes, false, depth, maxDepth);
+}
+
+function recordRelationshipNodes(nodes: OrderedXmlNode[], output: RelationshipMap): void {
+  for (const root of nodes) {
+    for (const relationship of getChildren(root)) {
+      if (!isTag(relationship, 'Relationship')) continue;
+      const id = getAttr(relationship, 'Id');
+      const target = getAttr(relationship, 'Target');
+      if (!id || !target) continue;
+      const previous = output.get(id);
+      const targetMode = getAttr(relationship, 'TargetMode');
+      output.set(id, {
+        target,
+        external: targetMode?.toLowerCase() === 'external',
+        type: getAttr(relationship, 'Type'),
+        ...(previous ? { ambiguous: true } : {}),
+      });
     }
   }
-  return text;
 }
 
 export function parseRelationships(entries: ArchiveEntries, partPath: string): RelationshipMap {
@@ -133,37 +178,14 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
       : `_rels/${partPath}.rels`;
   const targetLower = relPath.toLowerCase();
 
-  const matchedEntries: Array<[string, { buffer: Buffer }]> = [];
-  for (const [entryPath, entry] of entries.entries()) {
-    if (entryPath.toLowerCase() === targetLower) {
-      matchedEntries.push([entryPath, entry]);
-    }
-  }
+  const matchedEntries = [...entries.entries()]
+    .filter(([entryPath]) => entryPath.toLowerCase() === targetLower)
+    .sort(([a], [b]) => (a === relPath ? -1 : b === relPath ? 1 : a.localeCompare(b)));
+
   if (matchedEntries.length === 0) return new Map();
-
-  // Deterministic ordering: exact-case path first, then lexicographical
-  matchedEntries.sort(([a], [b]) => (a === relPath ? -1 : b === relPath ? 1 : a.localeCompare(b)));
-
   const output: RelationshipMap = new Map();
   for (const [matchedPath, entry] of matchedEntries) {
-    const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath);
-    for (const root of tree) {
-      for (const relationship of getChildren(root)) {
-        if (!isTag(relationship, 'Relationship')) continue;
-        const id = getAttr(relationship, 'Id');
-        const target = getAttr(relationship, 'Target');
-        if (id && target) {
-          const previous = output.get(id);
-          const targetMode = getAttr(relationship, 'TargetMode');
-          output.set(id, {
-            target,
-            external: targetMode?.toLowerCase() === 'external',
-            type: getAttr(relationship, 'Type'),
-            ...(previous ? { ambiguous: true } : {}),
-          });
-        }
-      }
-    }
+    recordRelationshipNodes(parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath), output);
   }
   return output;
 }
@@ -190,6 +212,39 @@ export interface SpecialInlineTokenResult {
   disposition: 'review-required' | 'unsupported' | null;
 }
 
+function isValidSymbolCodePoint(codePoint: number): boolean {
+  return (
+    Number.isInteger(codePoint) &&
+    codePoint > 0 &&
+    codePoint <= 0x10ffff &&
+    !(codePoint >= 0xd800 && codePoint <= 0xdfff)
+  );
+}
+
+const SIMPLE_INLINE_CHAR_MAP: Readonly<Record<string, string>> = {
+  tab: '\t',
+  cr: '\n',
+  softHyphen: '\u00ad',
+  noBreakHyphen: '\u2011',
+};
+
+function resolveSymbolToken(node: OrderedXmlNode): SpecialInlineTokenResult {
+  const rawChar = getAttr(node, 'char');
+  const codePoint = rawChar ? Number.parseInt(rawChar, 16) : NaN;
+  if (isValidSymbolCodePoint(codePoint)) {
+    return {
+      text: String.fromCodePoint(codePoint),
+      flag: 'symbol-font-dependent-character',
+      disposition: 'review-required',
+    };
+  }
+  return {
+    text: '',
+    flag: 'symbol-character-invalid',
+    disposition: 'unsupported',
+  };
+}
+
 /**
  * Shared OOXML inline character token extractor used by both `parseDocxBuffer`
  * and `buildDocxContentLedger`. Preserves `w:tab`, `w:br`/`w:cr`, `w:softHyphen`,
@@ -197,47 +252,61 @@ export interface SpecialInlineTokenResult {
  */
 export function extractSpecialInlineToken(node: OrderedXmlNode): SpecialInlineTokenResult | null {
   const tag = getTagName(node);
-  if (matchesTag(tag, 'tab')) {
-    return { text: '\t', flag: null, disposition: null };
+  if (!tag) return null;
+  if (matchesTag(tag, 'br')) {
+    const breakType = getAttr(node, 'type');
+    const isLayoutBreak = breakType === 'page' || breakType === 'column';
+    return {
+      text: '\n',
+      flag: isLayoutBreak ? `layout-break:${breakType}` : null,
+      disposition: isLayoutBreak ? 'review-required' : null,
+    };
   }
-  if (matchesTag(tag, 'br') || matchesTag(tag, 'cr')) {
-    return { text: '\n', flag: null, disposition: null };
-  }
-  if (matchesTag(tag, 'softHyphen')) {
-    return { text: '\u00ad', flag: null, disposition: null };
-  }
-  if (matchesTag(tag, 'noBreakHyphen')) {
-    return { text: '\u2011', flag: null, disposition: null };
+  for (const [local, char] of Object.entries(SIMPLE_INLINE_CHAR_MAP)) {
+    if (matchesTag(tag, local)) return { text: char, flag: null, disposition: null };
   }
   if (matchesTag(tag, 'ptab')) {
-    return {
-      text: '\t',
-      flag: 'positional-tab-layout',
-      disposition: 'review-required',
-    };
+    return { text: '\t', flag: 'positional-tab-layout', disposition: 'review-required' };
   }
-  if (matchesTag(tag, 'sym')) {
-    const rawChar = getAttr(node, 'char');
-    const codePoint = rawChar ? Number.parseInt(rawChar, 16) : NaN;
-    if (
-      Number.isInteger(codePoint) &&
-      codePoint > 0 &&
-      codePoint <= 0x10ffff &&
-      !(codePoint >= 0xd800 && codePoint <= 0xdfff)
-    ) {
-      return {
-        text: String.fromCodePoint(codePoint),
-        flag: 'symbol-font-dependent-character',
-        disposition: 'review-required',
-      };
-    }
-    return {
-      text: '',
-      flag: 'symbol-character-invalid',
-      disposition: 'unsupported',
-    };
-  }
+  if (matchesTag(tag, 'sym')) return resolveSymbolToken(node);
   return null;
+}
+
+export interface DrawingObjectMetadata {
+  altText: string | null;
+  objectTitle: string | null;
+  objectName: string | null;
+}
+
+function mergeDrawingMetadata(target: DrawingObjectMetadata, incoming: DrawingObjectMetadata): void {
+  target.altText ??= incoming.altText;
+  target.objectTitle ??= incoming.objectTitle;
+  target.objectName ??= incoming.objectName;
+}
+
+/**
+ * Extracts bounded alt-text / object-label metadata from `wp:docPr` or `pic:cNvPr`
+ * inside a `w:drawing` or `w:pict` container without mutating or mixing into prose.
+ */
+export function extractDrawingObjectMetadata(
+  nodes: OrderedXmlNode[],
+  depth = 0,
+  maxDepth = DEFAULT_MAX_XML_DEPTH,
+): DrawingObjectMetadata {
+  assertXmlTraversalDepth(depth, maxDepth, 'OOXML drawing object metadata traversal');
+  const found: DrawingObjectMetadata = { altText: null, objectTitle: null, objectName: null };
+  for (const node of nodes) {
+    if ('#text' in node) continue;
+    if (isTag(node, 'docPr') || isTag(node, 'cNvPr')) {
+      mergeDrawingMetadata(found, {
+        altText: getAttr(node, 'descr')?.trim() || null,
+        objectTitle: getAttr(node, 'title')?.trim() || null,
+        objectName: getAttr(node, 'name')?.trim() || null,
+      });
+    }
+    mergeDrawingMetadata(found, extractDrawingObjectMetadata(getChildren(node), depth + 1, maxDepth));
+  }
+  return found;
 }
 
 export interface AlternateContentSelection {
@@ -257,36 +326,21 @@ export function selectAlternateContentBranch(
   let choice: OrderedXmlNode | null = null;
   for (const child of altContentChildren) {
     if ('#text' in child) continue;
-    if (!fallback && isTag(child, 'Fallback')) {
-      fallback = child;
-    } else if (!choice && isTag(child, 'Choice')) {
-      choice = child;
-    }
+    if (!fallback && isTag(child, 'Fallback')) fallback = child;
+    else if (!choice && isTag(child, 'Choice')) choice = child;
   }
   if (fallback) {
-    return {
-      branch: 'fallback',
-      children: getChildren(fallback),
-      hasBothBranches: Boolean(choice),
-    };
+    return { branch: 'fallback', children: getChildren(fallback), hasBothBranches: Boolean(choice) };
   }
   if (choice) {
-    return {
-      branch: 'choice',
-      children: getChildren(choice),
-      hasBothBranches: false,
-    };
+    return { branch: 'choice', children: getChildren(choice), hasBothBranches: false };
   }
-  return {
-    branch: 'none',
-    children: [],
-    hasBothBranches: false,
-  };
+  return { branch: 'none', children: [], hasBothBranches: false };
 }
 
 export function isUnsupportedConstructFlag(flag: string): boolean {
   return (
-    /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing|symbol-character-invalid)$/.test(
+    /(?:^|:)(object|oMath|oMathPara|sdt|AlternateContent|complex-field-instruction|simple-field-instruction-missing|symbol-character-invalid|text_box|txbxContent)$/.test(
       flag
     ) ||
     flag.startsWith('merged-or-spanned-table-cell:') ||
@@ -300,6 +354,17 @@ export interface RawNoteEntry {
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml';
   paragraphs: OrderedXmlNode[];
   rels: RelationshipMap;
+}
+
+function isSeparatorOrReservedNote(id: string | null, typeAttr: string | null): boolean {
+  return (
+    !id ||
+    id === '0' ||
+    id === '-1' ||
+    typeAttr === 'separator' ||
+    typeAttr === 'continuationSeparator' ||
+    Boolean(typeAttr?.includes('Separator'))
+  );
 }
 
 /**
@@ -321,169 +386,10 @@ export function extractRawNotes(
       if (!isTag(note, kind)) continue;
       const id = getAttr(note, 'id');
       const typeAttr = getAttr(note, 'type');
-      if (
-        !id ||
-        id === '0' ||
-        id === '-1' ||
-        typeAttr === 'separator' ||
-        typeAttr === 'continuationSeparator' ||
-        typeAttr?.includes('Separator')
-      ) {
-        continue;
-      }
+      if (isSeparatorOrReservedNote(id, typeAttr)) continue;
       const paragraphs = getChildren(note).filter((item) => isTag(item, 'p'));
-      output.push({ kind, id, partPath, paragraphs, rels });
+      output.push({ kind, id: id!, partPath, paragraphs, rels });
     }
   }
   return output;
-}
-
-export interface TraversedTableCell<TParagraph> {
-  sourceOrder: number;
-  paragraphs: TParagraph[];
-  nestedTables: TraversedTable<TParagraph>[];
-  contents: Array<
-    | { kind: 'paragraph'; sourceOrder: number; paragraph: TParagraph }
-    | { kind: 'table'; sourceOrder: number; table: TraversedTable<TParagraph> }
-  >;
-}
-
-export interface TraversedTable<TParagraph> {
-  rows: Array<{ sourceOrder: number; cells: TraversedTableCell<TParagraph>[] }>;
-  rowCount: number;
-  maxCols: number;
-  unsupportedFlags: string[];
-  hasUnsupportedConstruct: boolean;
-}
-
-export interface TraverseTableCallbacks<TParagraph> {
-  parseParagraph: (
-    node: OrderedXmlNode,
-    pPath: string,
-    pIndex: number
-  ) => {
-    paragraph: TParagraph;
-    unsupportedFlags: string[];
-    hasUnsupportedConstruct: boolean;
-  };
-  onIssue?: (
-    sourcePath: string,
-    construct: string,
-    disposition: 'review-required' | 'unsupported',
-    evidenceText: string | null
-  ) => void;
-}
-
-/**
- * Shared recursive OOXML table traversal (`w:tbl` -> `w:tr` -> `w:tc` -> `w:p` | nested `w:tbl` | `w:tcPr`).
- * Propagates nested tables, cell metadata, and unsupported cell children/merges consistently.
- */
-export function traverseTableNode<TParagraph>(
-  tblNode: OrderedXmlNode,
-  prefix: string,
-  callbacks: TraverseTableCallbacks<TParagraph>,
-  depth = 0,
-  maxDepth = DEFAULT_MAX_XML_DEPTH
-): TraversedTable<TParagraph> {
-  assertXmlTraversalDepth(depth, maxDepth, 'OOXML table traversal');
-  const rows: TraversedTable<TParagraph>['rows'] = [];
-  const localUnsupported: string[] = [];
-  let hasUnsupportedConstruct = false;
-  let rowIndex = 0;
-  let maxCols = 0;
-
-  for (const row of getChildren(tblNode).filter((item) => isTag(item, 'tr'))) {
-    const cells: TraversedTableCell<TParagraph>[] = [];
-    let cellIndex = 0;
-
-    for (const cell of getChildren(row).filter((item) => isTag(item, 'tc'))) {
-      const paragraphs: TParagraph[] = [];
-      const nestedTables: TraversedTable<TParagraph>[] = [];
-      const contents: TraversedTableCell<TParagraph>['contents'] = [];
-      const cellPath = `${prefix}/tr[${rowIndex}]/tc[${cellIndex}]`;
-
-      for (const item of getChildren(cell)) {
-        if ('#text' in item) {
-          const directText = String(item['#text'] ?? '');
-          if (directText.trim()) {
-            const construct = 'table-cell-child-unsupported:#text';
-            localUnsupported.push(construct);
-            hasUnsupportedConstruct = true;
-            callbacks.onIssue?.(cellPath, construct, 'unsupported', directText);
-          }
-        } else if (isTag(item, 'p')) {
-          const pIndex = paragraphs.length;
-          const pPath = `${cellPath}/p[${pIndex}]`;
-          const parsed = callbacks.parseParagraph(item, pPath, pIndex);
-          paragraphs.push(parsed.paragraph);
-          contents.push({ kind: 'paragraph', sourceOrder: contents.length, paragraph: parsed.paragraph });
-          localUnsupported.push(...parsed.unsupportedFlags);
-          if (parsed.hasUnsupportedConstruct) {
-            hasUnsupportedConstruct = true;
-          }
-        } else if (isTag(item, 'tbl')) {
-          const nested = traverseTableNode(
-            item,
-            `${cellPath}/tbl[${nestedTables.length}]`,
-            callbacks,
-            depth + 1,
-            maxDepth
-          );
-          nestedTables.push(nested);
-          contents.push({ kind: 'table', sourceOrder: contents.length, table: nested });
-          localUnsupported.push(...nested.unsupportedFlags);
-          if (nested.hasUnsupportedConstruct) {
-            hasUnsupportedConstruct = true;
-          }
-        } else if (isTag(item, 'tcPr')) {
-          for (const property of getChildren(item)) {
-            if (isTag(property, 'gridSpan') || isTag(property, 'vMerge') || isTag(property, 'hMerge')) {
-              const construct = `merged-or-spanned-table-cell:${getTagName(property)}`;
-              localUnsupported.push(construct);
-              hasUnsupportedConstruct = true;
-              callbacks.onIssue?.(cellPath, construct, 'unsupported', null);
-            } else if (!('#text' in property) && getTagName(property)) {
-              const construct = `table-cell-property-review:${getTagName(property)}`;
-              localUnsupported.push(construct);
-              callbacks.onIssue?.(cellPath, construct, 'review-required', null);
-            }
-          }
-        } else {
-          const childTag = getTagName(item) ?? 'unknown';
-          const construct = `table-cell-child-unsupported:${childTag}`;
-          localUnsupported.push(construct);
-          hasUnsupportedConstruct = true;
-          callbacks.onIssue?.(
-            cellPath,
-            construct,
-            'unsupported',
-            collectAllText(getChildren(item)) || null
-          );
-        }
-      }
-
-      cells.push({
-        sourceOrder: cellIndex++,
-        paragraphs,
-        nestedTables,
-        contents,
-      });
-    }
-
-    if (cells.length > maxCols) maxCols = cells.length;
-    rows.push({ sourceOrder: rowIndex++, cells });
-  }
-
-  const uniqueUnsupported = [...new Set(localUnsupported)];
-  if (!hasUnsupportedConstruct && uniqueUnsupported.some(isUnsupportedConstructFlag)) {
-    hasUnsupportedConstruct = true;
-  }
-
-  return {
-    rows,
-    rowCount: rows.length,
-    maxCols,
-    unsupportedFlags: uniqueUnsupported,
-    hasUnsupportedConstruct,
-  };
 }

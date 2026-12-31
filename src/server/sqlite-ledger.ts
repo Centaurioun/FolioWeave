@@ -1,13 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import { types as nodeTypes } from 'node:util';
 import { z } from 'zod';
 import {
-  ApprovalClaimStateSchema,
-  assertNoDuplicateRawJsonKeys,
   canonicalizeUtf8NfcJson,
   isAllowedApprovalClaimTransition,
   isAllowedNativeJobTransition,
@@ -20,43 +17,17 @@ import type { ApprovalRecord, ApprovalScope } from './approval-store.ts';
 import type { ApprovalClaimEvent, ApprovalClaimRecord } from './approval-claim-journal.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
+import { LegacyClaimEventSchema } from './sqlite-ledger-import.ts';
+export {
+  importLegacyLedgersIntoSqlite,
+  type LegacyImportOptions,
+  type LegacyImportResult,
+} from './sqlite-ledger-import.ts';
+
 export const LEDGER_FILENAME = 'ledger-v1.sqlite';
-const ZERO_DIGEST = '0'.repeat(64);
-const SHA256_HEX = /^[a-f0-9]{64}$/;
+export const ZERO_DIGEST = '0'.repeat(64);
 
-const DiskJobEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
-const LegacyJobSnapshotSchema = z.object({
-  schemaVersion: z.literal(1),
-  sequence: z.number().int().nonnegative(),
-  lastDigest: z.string().regex(SHA256_HEX),
-  jobs: z.array(NativeJobRecordSchema),
-}).strict();
-
-const LegacyClaimEventSchema = z.object({
-  schemaVersion: z.literal(1),
-  sequence: z.number().int().positive(),
-  eventId: z.string().min(1).max(128),
-  claimId: z.string().min(1).max(128),
-  approvalId: z.string().min(1).max(128),
-  actorId: z.string().min(1).max(128),
-  projectId: z.string().min(1).max(128),
-  idempotencyKey: z.string().min(1).max(256),
-  requestDigest: z.string().regex(SHA256_HEX),
-  mode: z.enum(['mutate', 'inspect', 'compose-idml']).optional(),
-  nativeAuthorityVersion: z.union([z.literal(1), z.literal(2)]).optional(),
-  bindingDigest: z.string().regex(SHA256_HEX),
-  operationDigest: z.string().regex(SHA256_HEX),
-  resolvedTargetDigest: z.string().regex(SHA256_HEX),
-  sourceArtifactId: z.string().min(1).max(128),
-  expiresAt: z.string().datetime(),
-  state: ApprovalClaimStateSchema,
-  occurredAt: z.string().datetime(),
-  previousDigest: z.string().regex(SHA256_HEX),
-  digest: z.string().regex(SHA256_HEX),
-  jobId: z.string().min(1).max(128).optional(),
-  reason: z.string().min(1).max(256).optional(),
-  approvalStorePath: z.string().min(1).max(4096).optional(),
-}).strict();
+export const DiskJobEventSchema = NativeJobEventSchema.extend({ job: NativeJobRecordSchema }).strict();
 
 export type DiskJobEvent = z.infer<typeof DiskJobEventSchema>;
 
@@ -159,7 +130,7 @@ CREATE TRIGGER IF NOT EXISTS immutable_job_events_update BEFORE UPDATE ON job_ev
 CREATE TRIGGER IF NOT EXISTS immutable_job_events_delete BEFORE DELETE ON job_events BEGIN SELECT RAISE(ABORT, 'IMMUTABLE_JOB_EVENTS'); END;
 `;
 
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>;
@@ -168,11 +139,11 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function sha256Hex(value: string): string {
+export function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function sha256Utf8Nfc(value: unknown): string {
+export function sha256Utf8Nfc(value: unknown): string {
   const canonical = canonicalizeUtf8NfcJson(value, { isProxy: nodeTypes.isProxy, allowNegativeZero: false });
   return createHash('sha256').update(Buffer.from(canonical, 'utf8')).digest('hex');
 }
@@ -252,22 +223,6 @@ export interface LedgerIntegritySummary {
   sqliteIntegrityOk: boolean;
   jobEvents: ChainAuditSummary;
   claimEvents: ChainAuditSummary;
-}
-
-export interface LegacyImportOptions {
-  ledger: UnifiedSqliteLedger;
-  jobsRoot?: string;
-  claimsRoot?: string;
-  approvalStorePath?: string;
-}
-
-export interface LegacyImportResult {
-  imported: boolean;
-  approvalsImported: number;
-  jobEventsImported: number;
-  jobsImported: number;
-  claimEventsImported: number;
-  claimsImported: number;
 }
 
 export interface UnifiedSqliteLedgerOptions {
@@ -880,355 +835,112 @@ export class UnifiedSqliteLedger {
       this.closed = true;
     }
   }
-}
 
-async function readPrivateLegacyFileOptional(filePath: string): Promise<Buffer | null> {
-  let before;
-  try {
-    before = await lstat(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
-    throw new Error(`LEGACY_IMPORT_UNSAFE_FILE: ${path.basename(filePath)}`);
-  }
-  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  try {
-    const after = await handle.stat();
-    if (
-      !after.isFile() ||
-      after.nlink !== 1 ||
-      (after.mode & 0o077) !== 0 ||
-      before.dev !== after.dev ||
-      before.ino !== after.ino
-    ) {
-      throw new Error(`LEGACY_IMPORT_FILE_CHANGED: ${path.basename(filePath)}`);
-    }
-    return await handle.readFile();
-  } finally {
-    await handle.close();
-  }
-}
-
-/**
- * Deterministic one-time importer from legacy `jobs.journal`, `approval-claims.journal`,
- * and `approval-records-v1.json` into a `UnifiedSqliteLedger`.
- * Verifies every schema and SHA-256 hash chain before committing atomically to SQLite.
- */
-export async function importLegacyLedgersIntoSqlite(options: LegacyImportOptions): Promise<LegacyImportResult> {
-  const { ledger, jobsRoot, claimsRoot, approvalStorePath } = options;
-
-  if (ledger.getMeta('legacy_import_completed')) {
-    return {
-      imported: false,
-      approvalsImported: 0,
-      jobEventsImported: 0,
-      jobsImported: 0,
-      claimEventsImported: 0,
-      claimsImported: 0,
-    };
-  }
-
-  // If the SQLite ledger already contains live data, do not overwrite it.
-  const existingCounts = ledger.readTransaction(() => ({
-    approvals: ledger.listApprovals().length,
-    jobs: ledger.listJobs().length,
-    claims: ledger.listClaims().length,
-  }));
-  if (existingCounts.approvals > 0 || existingCounts.jobs > 0 || existingCounts.claims > 0) {
-    ledger.transaction(() => {
-      ledger.setMeta('legacy_import_completed', JSON.stringify({ skipped: 'non-empty-ledger' }));
+  importLegacyRecordsInTx(records: {
+    approvals: readonly ApprovalRecord[];
+    jobs: readonly NativeJobRecord[];
+    jobEvents: readonly DiskJobEvent[];
+    claims: readonly ApprovalClaimRecord[];
+    claimEvents: readonly ApprovalClaimEvent[];
+  }): void {
+    this.transaction(() => {
+      for (const approval of records.approvals) {
+        this.insertApproval(approval);
+      }
+      const insertJob = this.stmt(
+        `INSERT INTO native_jobs(job_id, project_id, idempotency_key, request_digest, state, job_version, approval_id, created_at, updated_at, job_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const job of records.jobs) {
+        insertJob.run(
+          job.jobId,
+          job.projectId,
+          job.idempotencyKey,
+          job.requestDigest,
+          job.state,
+          job.jobVersion,
+          job.approvalId ?? null,
+          job.createdAt,
+          job.updatedAt,
+          JSON.stringify(job),
+        );
+      }
+      const insertJobEvent = this.stmt(
+        `INSERT INTO job_events(sequence, event_id, event_type, job_id, job_version, state, occurred_at, previous_digest, digest, event_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const event of records.jobEvents) {
+        insertJobEvent.run(
+          event.sequence,
+          event.eventId,
+          event.eventType,
+          event.jobId,
+          event.jobVersion,
+          event.state,
+          event.occurredAt,
+          event.previousDigest,
+          event.digest,
+          JSON.stringify(event),
+        );
+      }
+      const insertClaim = this.stmt(
+        `INSERT INTO approval_claims(
+           claim_id, approval_id, actor_id, project_id, idempotency_key, request_digest,
+           mode, native_authority_version, binding_digest, operation_digest, resolved_target_digest,
+           source_artifact_id, expires_at, state, sequence, last_digest, updated_at, job_id, reason, approval_store_path
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const claim of records.claims) {
+        insertClaim.run(
+          claim.claimId,
+          claim.approvalId,
+          claim.actorId,
+          claim.projectId,
+          claim.idempotencyKey,
+          claim.requestDigest,
+          claim.mode ?? null,
+          claim.nativeAuthorityVersion ?? null,
+          claim.bindingDigest,
+          claim.operationDigest,
+          claim.resolvedTargetDigest,
+          claim.sourceArtifactId,
+          claim.expiresAt,
+          claim.state,
+          claim.sequence,
+          claim.lastDigest,
+          claim.updatedAt,
+          claim.jobId ?? null,
+          claim.reason ?? null,
+          claim.approvalStorePath ?? null,
+        );
+      }
+      const insertClaimEvent = this.stmt(
+        `INSERT INTO claim_events(sequence, event_id, claim_id, approval_id, state, occurred_at, previous_digest, digest, event_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const event of records.claimEvents) {
+        insertClaimEvent.run(
+          event.sequence,
+          event.eventId,
+          event.claimId,
+          event.approvalId,
+          event.state,
+          event.occurredAt,
+          event.previousDigest,
+          event.digest,
+          JSON.stringify(event),
+        );
+      }
+      this.setMeta(
+        'legacy_import_completed',
+        JSON.stringify({
+          approvals: records.approvals.length,
+          jobs: records.jobs.length,
+          jobEvents: records.jobEvents.length,
+          claims: records.claims.length,
+          claimEvents: records.claimEvents.length,
+        }),
+      );
     });
-    return {
-      imported: false,
-      approvalsImported: 0,
-      jobEventsImported: 0,
-      jobsImported: 0,
-      claimEventsImported: 0,
-      claimsImported: 0,
-    };
   }
-
-  // 1. Parse and validate legacy approvals JSON
-  const approvals: ApprovalRecord[] = [];
-  if (approvalStorePath) {
-    const bytes = await readPrivateLegacyFileOptional(approvalStorePath);
-    if (bytes) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bytes.toString('utf8'));
-      } catch {
-        throw new Error('LEGACY_IMPORT_APPROVALS_CORRUPT_JSON');
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('LEGACY_IMPORT_APPROVALS_INVALID_SCHEMA');
-      }
-      const doc = parsed as { schemaVersion?: unknown; records?: unknown };
-      if (doc.schemaVersion !== 1 || !Array.isArray(doc.records)) {
-        throw new Error('LEGACY_IMPORT_APPROVALS_UNSUPPORTED_SCHEMA');
-      }
-      const seenIds = new Set<string>();
-      for (const raw of doc.records) {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-          throw new Error('LEGACY_IMPORT_APPROVAL_RECORD_INVALID');
-        }
-        const rec = raw as ApprovalRecord;
-        if (typeof rec.approvalId !== 'string' || !rec.approvalId.trim() || seenIds.has(rec.approvalId)) {
-          throw new Error('LEGACY_IMPORT_APPROVAL_DUPLICATE_OR_INVALID_ID');
-        }
-        seenIds.add(rec.approvalId);
-        approvals.push(rec);
-      }
-    }
-  }
-
-  // 2. Parse and hash-chain verify legacy jobs.journal (+ optional jobs.snapshot check)
-  const jobEvents: DiskJobEvent[] = [];
-  const jobsMap = new Map<string, NativeJobRecord>();
-  if (jobsRoot) {
-    const snapshotBytes = await readPrivateLegacyFileOptional(path.join(jobsRoot, 'jobs.snapshot'));
-    let checkpoint: z.infer<typeof LegacyJobSnapshotSchema> | undefined;
-    if (snapshotBytes) {
-      try {
-        checkpoint = LegacyJobSnapshotSchema.parse(JSON.parse(snapshotBytes.toString('utf8')));
-      } catch {
-        throw new Error('LEGACY_IMPORT_JOB_SNAPSHOT_CORRUPT');
-      }
-    }
-    const journalBytes = await readPrivateLegacyFileOptional(path.join(jobsRoot, 'jobs.journal'));
-    if (!journalBytes) {
-      if (checkpoint && checkpoint.sequence > 0) {
-        throw new Error('LEGACY_IMPORT_JOB_SNAPSHOT_WITHOUT_JOURNAL');
-      }
-    } else {
-      const completeLength = journalBytes.lastIndexOf(0x0a) + 1;
-      const completeBytes = journalBytes.subarray(0, completeLength);
-      let seq = 0;
-      let prevDigest = ZERO_DIGEST;
-      let checkpointMatched = checkpoint?.sequence === 0;
-      if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) {
-        throw new Error('LEGACY_IMPORT_JOB_SNAPSHOT_GENESIS_MISMATCH');
-      }
-      for (const line of completeBytes.toString('utf8').split('\n').filter(Boolean)) {
-        let event: DiskJobEvent;
-        try {
-          event = DiskJobEventSchema.parse(JSON.parse(line));
-        } catch {
-          throw new Error('LEGACY_IMPORT_JOB_EVENT_INVALID');
-        }
-        if (event.sequence !== seq + 1) throw new Error('LEGACY_IMPORT_JOB_SEQUENCE_GAP');
-        if (event.previousDigest !== prevDigest) throw new Error('LEGACY_IMPORT_JOB_PREDECESSOR_MISMATCH');
-        const { digest, ...body } = event;
-        if (sha256Hex(canonicalJson(body)) !== digest) throw new Error('LEGACY_IMPORT_JOB_DIGEST_MISMATCH');
-        const prior = jobsMap.get(event.jobId);
-        if (event.eventType === 'job-created') {
-          if (prior || event.job.jobVersion !== 1) throw new Error('LEGACY_IMPORT_JOB_INVALID_CREATE');
-        } else {
-          if (!prior || event.job.jobVersion !== prior.jobVersion + 1) throw new Error('LEGACY_IMPORT_JOB_INVALID_TRANSITION');
-          if (
-            event.eventType !== 'worker-lifecycle' &&
-            event.eventType !== 'host-channel-session' &&
-            event.eventType !== 'idml-indd-lineage' &&
-            !isAllowedNativeJobTransition(prior.state, event.job.state)
-          ) {
-            throw new Error('LEGACY_IMPORT_JOB_ILLEGAL_TRANSITION');
-          }
-        }
-        jobsMap.set(event.jobId, event.job);
-        jobEvents.push(event);
-        seq = event.sequence;
-        prevDigest = event.digest;
-        if (checkpoint?.sequence === seq) {
-          if (checkpoint.lastDigest !== prevDigest) {
-            throw new Error('LEGACY_IMPORT_JOB_SNAPSHOT_MISMATCH');
-          }
-          checkpointMatched = true;
-        }
-      }
-      if (checkpoint && !checkpointMatched) {
-        throw new Error('LEGACY_IMPORT_JOB_SNAPSHOT_BEYOND_JOURNAL');
-      }
-    }
-  }
-
-  // 3. Parse and hash-chain verify legacy approval-claims.journal
-  const claimEvents: ApprovalClaimEvent[] = [];
-  const claimsMap = new Map<string, ApprovalClaimRecord>();
-  if (claimsRoot) {
-    const journalBytes = await readPrivateLegacyFileOptional(path.join(claimsRoot, 'approval-claims.journal'));
-    if (journalBytes) {
-      const completeLength = journalBytes.lastIndexOf(0x0a) + 1;
-      const completeBytes = journalBytes.subarray(0, completeLength);
-      let seq = 0;
-      let prevDigest = ZERO_DIGEST;
-      for (const line of completeBytes.toString('utf8').split('\n').filter(Boolean)) {
-        let parsedRaw: unknown;
-        try {
-          assertNoDuplicateRawJsonKeys(line);
-          parsedRaw = JSON.parse(line);
-        } catch {
-          throw new Error('LEGACY_IMPORT_CLAIM_INVALID_JSON');
-        }
-        let event: ApprovalClaimEvent;
-        try {
-          event = LegacyClaimEventSchema.parse(parsedRaw);
-        } catch {
-          throw new Error('LEGACY_IMPORT_CLAIM_INVALID_SCHEMA');
-        }
-        if (event.sequence !== seq + 1) throw new Error('LEGACY_IMPORT_CLAIM_SEQUENCE_GAP');
-        if (event.previousDigest !== prevDigest) throw new Error('LEGACY_IMPORT_CLAIM_PREDECESSOR_MISMATCH');
-        const { digest, ...body } = event;
-        if (sha256Utf8Nfc(body) !== digest) throw new Error('LEGACY_IMPORT_CLAIM_DIGEST_MISMATCH');
-        const prior = claimsMap.get(event.claimId);
-        if (!prior) {
-          if (event.state !== 'claim_pending') throw new Error('LEGACY_IMPORT_CLAIM_INVALID_INITIAL_STATE');
-        } else if (!isAllowedApprovalClaimTransition(prior.state, event.state)) {
-          throw new Error('LEGACY_IMPORT_CLAIM_ILLEGAL_TRANSITION');
-        }
-        claimsMap.set(event.claimId, {
-          claimId: event.claimId,
-          approvalId: event.approvalId,
-          actorId: event.actorId,
-          projectId: event.projectId,
-          idempotencyKey: event.idempotencyKey,
-          requestDigest: event.requestDigest,
-          ...(event.mode !== undefined ? { mode: event.mode } : {}),
-          ...(event.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: event.nativeAuthorityVersion } : {}),
-          bindingDigest: event.bindingDigest,
-          operationDigest: event.operationDigest,
-          resolvedTargetDigest: event.resolvedTargetDigest,
-          sourceArtifactId: event.sourceArtifactId,
-          expiresAt: event.expiresAt,
-          state: event.state,
-          sequence: event.sequence,
-          lastDigest: event.digest,
-          updatedAt: event.occurredAt,
-          ...(event.jobId !== undefined ? { jobId: event.jobId } : prior?.jobId !== undefined ? { jobId: prior.jobId } : {}),
-          ...(event.reason !== undefined ? { reason: event.reason } : prior?.reason !== undefined ? { reason: prior.reason } : {}),
-          ...(event.approvalStorePath !== undefined
-            ? { approvalStorePath: event.approvalStorePath }
-            : prior?.approvalStorePath !== undefined
-              ? { approvalStorePath: prior.approvalStorePath }
-              : {}),
-        });
-        claimEvents.push(event);
-        seq = event.sequence;
-        prevDigest = event.digest;
-      }
-    }
-  }
-
-  const hasAnyLegacy = approvals.length > 0 || jobEvents.length > 0 || claimEvents.length > 0;
-  ledger.transaction(() => {
-    for (const approval of approvals) {
-      ledger.insertApproval(approval);
-    }
-    const insertJob = ledger['stmt'](
-      `INSERT INTO native_jobs(job_id, project_id, idempotency_key, request_digest, state, job_version, approval_id, created_at, updated_at, job_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const job of jobsMap.values()) {
-      insertJob.run(
-        job.jobId,
-        job.projectId,
-        job.idempotencyKey,
-        job.requestDigest,
-        job.state,
-        job.jobVersion,
-        job.approvalId ?? null,
-        job.createdAt,
-        job.updatedAt,
-        JSON.stringify(job),
-      );
-    }
-    const insertJobEvent = ledger['stmt'](
-      `INSERT INTO job_events(sequence, event_id, event_type, job_id, job_version, state, occurred_at, previous_digest, digest, event_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const event of jobEvents) {
-      insertJobEvent.run(
-        event.sequence,
-        event.eventId,
-        event.eventType,
-        event.jobId,
-        event.jobVersion,
-        event.state,
-        event.occurredAt,
-        event.previousDigest,
-        event.digest,
-        JSON.stringify(event),
-      );
-    }
-    const insertClaim = ledger['stmt'](
-      `INSERT INTO approval_claims(
-         claim_id, approval_id, actor_id, project_id, idempotency_key, request_digest,
-         mode, native_authority_version, binding_digest, operation_digest, resolved_target_digest,
-         source_artifact_id, expires_at, state, sequence, last_digest, updated_at, job_id, reason, approval_store_path
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const claim of claimsMap.values()) {
-      insertClaim.run(
-        claim.claimId,
-        claim.approvalId,
-        claim.actorId,
-        claim.projectId,
-        claim.idempotencyKey,
-        claim.requestDigest,
-        claim.mode ?? null,
-        claim.nativeAuthorityVersion ?? null,
-        claim.bindingDigest,
-        claim.operationDigest,
-        claim.resolvedTargetDigest,
-        claim.sourceArtifactId,
-        claim.expiresAt,
-        claim.state,
-        claim.sequence,
-        claim.lastDigest,
-        claim.updatedAt,
-        claim.jobId ?? null,
-        claim.reason ?? null,
-        claim.approvalStorePath ?? null,
-      );
-    }
-    const insertClaimEvent = ledger['stmt'](
-      `INSERT INTO claim_events(sequence, event_id, claim_id, approval_id, state, occurred_at, previous_digest, digest, event_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const event of claimEvents) {
-      insertClaimEvent.run(
-        event.sequence,
-        event.eventId,
-        event.claimId,
-        event.approvalId,
-        event.state,
-        event.occurredAt,
-        event.previousDigest,
-        event.digest,
-        JSON.stringify(event),
-      );
-    }
-    ledger.setMeta(
-      'legacy_import_completed',
-      JSON.stringify({
-        approvals: approvals.length,
-        jobs: jobsMap.size,
-        jobEvents: jobEvents.length,
-        claims: claimsMap.size,
-        claimEvents: claimEvents.length,
-      }),
-    );
-  });
-
-  // Verify post-migration integrity and hash chains before activating.
-  ledger.verifyIntegrity();
-
-  return {
-    imported: hasAnyLegacy,
-    approvalsImported: approvals.length,
-    jobEventsImported: jobEvents.length,
-    jobsImported: jobsMap.size,
-    claimEventsImported: claimEvents.length,
-    claimsImported: claimsMap.size,
-  };
 }
