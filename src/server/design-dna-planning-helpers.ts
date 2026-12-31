@@ -12,8 +12,48 @@ import {
   type DesignDnaRoleStyleMapping,
 } from '../../packages/design-dna/src/index.ts';
 import { LiveDesignDnaAdapter } from '../../packages/issue-planner/src/design-dna-adapter.ts';
-import { UNASSIGNED_ARCHETYPE_ID } from '../../packages/issue-planner/src/index.ts';
-import type { ProjectRepository } from './repository.ts';
+
+interface StyleRoleRule {
+  role: ContentSegmentRole;
+  namePattern?: RegExp;
+  collapsedPattern?: RegExp;
+}
+
+const STYLE_ROLE_RULES: ReadonlyArray<StyleRoleRule> = [
+  {
+    role: 'caption',
+    namePattern: /(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/,
+    collapsedPattern: /(?:resimalti|altyazi|fotografalti|caption|cutline)/,
+  },
+  { role: 'endnote', namePattern: /(?:sonnot|endnote)/, collapsedPattern: /(?:sonnot|endnote)/ },
+  { role: 'footnote', namePattern: /(?:dipnot|footnote)/, collapsedPattern: /(?:dipnot|footnote)/ },
+  { role: 'table', namePattern: /(?:tablo|table)/, collapsedPattern: /(?:tablo|table)/ },
+  { role: 'pullQuote', collapsedPattern: /(?:alinti|pullquote|blockquote|quote)/ },
+  { role: 'byline', namePattern: /(?:yazar|imza|byline|author)/ },
+  { role: 'subtitle', collapsedPattern: /(?:altbaslik|subtitle|subhead|deck|dek)/ },
+  {
+    role: 'lead',
+    namePattern: /\b(?:spot|giris|lead|intro)\b/,
+    collapsedPattern: /(?:spotgiris|leadparagraph)/,
+  },
+  { role: 'heading', namePattern: /\b(?:ara|h[2-6])\b/, collapsedPattern: /(?:arabaslik|heading)/ },
+  { role: 'headline', namePattern: /\bhead\b/, collapsedPattern: /(?:baslik|headline|title)/ },
+  { role: 'body', namePattern: /(?:govde|metin|body|normal|paragraf|text)/ },
+];
+
+function matchesStyleRoleRule(rule: StyleRoleRule, name: string, collapsed: string): boolean {
+  if (rule.namePattern?.test(name)) return true;
+  return Boolean(rule.collapsedPattern?.test(collapsed));
+}
+
+function classifyRoleByPointSize(pointSize?: number | null): ContentSegmentRole | null {
+  if (typeof pointSize !== 'number') return null;
+  if (!Number.isFinite(pointSize) || pointSize <= 0) return null;
+  if (pointSize >= 20) return 'headline';
+  if (pointSize >= 12) return 'subtitle';
+  if (pointSize < 8.5) return 'caption';
+  return null;
+}
 
 /**
  * Classifies a paragraph style name (and optional point size) into a valid
@@ -29,48 +69,82 @@ export function classifyParagraphStyleRole(
   const collapsed = collapseStyleName(styleName);
   if (!name && !collapsed) return null;
 
-  if (
-    /(?:resim ?alti|alt ?yazi|fotograf ?alti|caption|cutline)/.test(name) ||
-    /(?:resimalti|altyazi|fotografalti|caption|cutline)/.test(collapsed)
-  ) {
-    return 'caption';
+  const matched = STYLE_ROLE_RULES.find((rule) => matchesStyleRoleRule(rule, name, collapsed));
+  return matched ? matched.role : classifyRoleByPointSize(pointSize);
+}
+
+function compareRoleStyleMappings(
+  a: DesignDnaRoleStyleMapping,
+  b: DesignDnaRoleStyleMapping
+): number {
+  const byRole = a.role.localeCompare(b.role);
+  if (byRole !== 0) return byRole;
+  const bySource = (a.sourceStyleName ?? '').localeCompare(b.sourceStyleName ?? '');
+  if (bySource !== 0) return bySource;
+  return (a.paragraphStyleId ?? '').localeCompare(b.paragraphStyleId ?? '');
+}
+
+function normalizeExplicitRoleStyleMappings(
+  entries: ReadonlyArray<DesignDnaRoleStyleMapping>
+): DesignDnaRoleStyleMapping[] {
+  return entries
+    .map((entry) => IssueCompositionRoleStyleMappingSchema.parse(entry))
+    .sort(compareRoleStyleMappings);
+}
+
+function recordRoleStyleMapping(
+  byRole: Map<ContentSegmentRole, DesignDnaRoleStyleMapping>,
+  role: ContentSegmentRole | null,
+  paragraphStyleId: string
+): void {
+  if (!role || byRole.has(role)) return;
+  byRole.set(
+    role,
+    IssueCompositionRoleStyleMappingSchema.parse({ role, paragraphStyleId })
+  );
+}
+
+function collectReportRoleStyleMappings(
+  report: IdmlInspectionReport,
+  byRole: Map<ContentSegmentRole, DesignDnaRoleStyleMapping>
+): void {
+  const paragraphStyles = report.styles
+    .filter((style) => style.kind === 'paragraph' && style.styleId.trim().length > 0)
+    .sort((a, b) => a.styleId.localeCompare(b.styleId));
+
+  for (const style of paragraphStyles) {
+    recordRoleStyleMapping(byRole, classifyParagraphStyleRole(style.name, style.pointSize), style.styleId);
   }
-  if (/(?:sonnot|endnote)/.test(name) || /(?:sonnot|endnote)/.test(collapsed)) {
-    return 'endnote';
+}
+
+function collectIdmlRoleStyleMappings(
+  idmlReports: ReadonlyArray<IdmlInspectionReport>,
+  allowedHashes: ReadonlySet<string>,
+  byRole: Map<ContentSegmentRole, DesignDnaRoleStyleMapping>
+): void {
+  const eraReports = idmlReports
+    .filter((report) => allowedHashes.has(report.sha256.toLowerCase()))
+    .sort((a, b) => a.fileId.localeCompare(b.fileId));
+
+  for (const report of eraReports) {
+    collectReportRoleStyleMappings(report, byRole);
   }
-  if (/(?:dipnot|footnote)/.test(name) || /(?:dipnot|footnote)/.test(collapsed)) {
-    return 'footnote';
+}
+
+function collectArchetypeRoleStyleMappings(
+  eraArchetypes: ReadonlyArray<ProvenanceRichLayoutArchetype>,
+  byRole: Map<ContentSegmentRole, DesignDnaRoleStyleMapping>
+): void {
+  const styleNames = new Set(
+    eraArchetypes
+      .flatMap((arch) => arch.typography.appliedParagraphStyles)
+      .map((styleName) => styleName.trim())
+      .filter((styleName) => styleName.length > 0)
+  );
+
+  for (const styleName of [...styleNames].sort((a, b) => a.localeCompare(b))) {
+    recordRoleStyleMapping(byRole, classifyParagraphStyleRole(styleName), styleName);
   }
-  if (/(?:tablo|table)/.test(name) || /(?:tablo|table)/.test(collapsed)) {
-    return 'table';
-  }
-  if (/(?:alinti|pullquote|blockquote|quote)/.test(collapsed)) {
-    return 'pullQuote';
-  }
-  if (/(?:yazar|imza|byline|author)/.test(name)) {
-    return 'byline';
-  }
-  if (/(?:altbaslik|subtitle|subhead|deck|dek)/.test(collapsed)) {
-    return 'subtitle';
-  }
-  if (/\b(?:spot|giris|lead|intro)\b/.test(name) || /(?:spotgiris|leadparagraph)/.test(collapsed)) {
-    return 'lead';
-  }
-  if (/(?:arabaslik|heading)/.test(collapsed) || /\b(?:ara|h[2-6])\b/.test(name)) {
-    return 'heading';
-  }
-  if (/(?:baslik|headline|title)/.test(collapsed) || /\bhead\b/.test(name)) {
-    return 'headline';
-  }
-  if (/(?:govde|metin|body|normal|paragraf|text)/.test(name)) {
-    return 'body';
-  }
-  if (typeof pointSize === 'number' && Number.isFinite(pointSize) && pointSize > 0) {
-    if (pointSize >= 20) return 'headline';
-    if (pointSize >= 12 && pointSize < 20) return 'subtitle';
-    if (pointSize < 8.5) return 'caption';
-  }
-  return null;
 }
 
 /**
@@ -86,99 +160,21 @@ export function deriveEraRoleStyleMappings(params: {
   idmlReports?: ReadonlyArray<IdmlInspectionReport>;
   explicitRoleStyleMappings?: ReadonlyArray<DesignDnaRoleStyleMapping>;
 }): DesignDnaRoleStyleMapping[] {
-  if (params.explicitRoleStyleMappings && params.explicitRoleStyleMappings.length > 0) {
-    return params.explicitRoleStyleMappings
-      .map((entry) => IssueCompositionRoleStyleMappingSchema.parse(entry))
-      .sort((a, b) =>
-        a.role.localeCompare(b.role) ||
-        (a.sourceStyleName ?? '').localeCompare(b.sourceStyleName ?? '') ||
-        (a.paragraphStyleId ?? '').localeCompare(b.paragraphStyleId ?? '')
-      );
+  if (params.explicitRoleStyleMappings?.length) {
+    return normalizeExplicitRoleStyleMappings(params.explicitRoleStyleMappings);
   }
 
   const byRole = new Map<ContentSegmentRole, DesignDnaRoleStyleMapping>();
   const allowedHashes = new Set(params.sourceCorpusHashes.map((h) => h.toLowerCase()));
 
-  if (params.idmlReports && params.idmlReports.length > 0) {
-    const eraReports = [...params.idmlReports]
-      .filter((report) => allowedHashes.has(report.sha256.toLowerCase()))
-      .sort((a, b) => a.fileId.localeCompare(b.fileId));
-
-    for (const report of eraReports) {
-      const paragraphStyles = [...report.styles]
-        .filter((style) => style.kind === 'paragraph' && style.styleId.trim().length > 0)
-        .sort((a, b) => a.styleId.localeCompare(b.styleId));
-
-      for (const style of paragraphStyles) {
-        const role = classifyParagraphStyleRole(style.name, style.pointSize);
-        if (!role || byRole.has(role)) continue;
-        byRole.set(
-          role,
-          IssueCompositionRoleStyleMappingSchema.parse({
-            role,
-            paragraphStyleId: style.styleId,
-          })
-        );
-      }
-    }
+  if (params.idmlReports?.length) {
+    collectIdmlRoleStyleMappings(params.idmlReports, allowedHashes, byRole);
   }
-
   if (byRole.size === 0) {
-    const styleNames = new Set<string>();
-    for (const arch of params.eraArchetypes) {
-      for (const styleName of arch.typography.appliedParagraphStyles) {
-        if (styleName.trim().length > 0) styleNames.add(styleName.trim());
-      }
-    }
-    for (const styleName of [...styleNames].sort((a, b) => a.localeCompare(b))) {
-      const role = classifyParagraphStyleRole(styleName);
-      if (!role || byRole.has(role)) continue;
-      byRole.set(
-        role,
-        IssueCompositionRoleStyleMappingSchema.parse({
-          role,
-          paragraphStyleId: styleName,
-        })
-      );
-    }
+    collectArchetypeRoleStyleMappings(params.eraArchetypes, byRole);
   }
 
   return [...byRole.values()].sort((a, b) => a.role.localeCompare(b.role));
-}
-
-/**
- * Read-only check verifying that none of the supplied archetype candidate IDs
- * belong to a different Design DNA era of the same project. Returns a
- * `CROSS_ERA_CONTAMINATION_PREVENTED` error message on violation, or `null`.
- */
-export function findCrossEraArchetypeViolation(
-  repository: ProjectRepository,
-  projectId: string,
-  targetDesignEraId: string,
-  archetypeIds: Iterable<string>
-): string | null {
-  const candidates = new Set<string>();
-  for (const id of archetypeIds) {
-    if (id && id !== UNASSIGNED_ARCHETYPE_ID) candidates.add(id);
-  }
-  if (candidates.size === 0) return null;
-
-  const summary = repository.getDesignDnaSummary(projectId);
-  const availableEraIds = summary?.availableEraIds ?? [];
-  if (!summary || availableEraIds.length <= 1) return null;
-
-  const activeArchetypeIds = new Set(summary.archetypes.map((arch) => arch.archetypeId));
-  for (const otherEraId of availableEraIds) {
-    if (otherEraId === targetDesignEraId) continue;
-    const otherSummary = repository.getDesignDnaSummary(projectId, otherEraId);
-    if (!otherSummary) continue;
-    for (const arch of otherSummary.archetypes) {
-      if (candidates.has(arch.archetypeId) && !activeArchetypeIds.has(arch.archetypeId)) {
-        return `CROSS_ERA_CONTAMINATION_PREVENTED: "${arch.archetypeId}" arketipi "${arch.designEraId}" tasarım dönemine aittir; hedef sayı dönemi ("${targetDesignEraId}") ile karıştırılamaz.`;
-      }
-    }
-  }
-  return null;
 }
 
 export interface ProjectDesignDnaPlanningContext {
