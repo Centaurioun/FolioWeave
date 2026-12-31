@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
@@ -378,4 +379,146 @@ export async function runOptionalStoryFlowSpatialBenchmarks(
     return { storyFlowGraphBenchmarks: [], overflowLayoutBenchmarks: [] };
   }
   return runStoryFlowSpatialBenchmarks(deps);
+}
+
+export interface StoryFlowFlagDefaults {
+  readonly warmupRunsPerTrial: number;
+  readonly measuredRunsPerTrial: number;
+  readonly freshProcessTrials: number;
+}
+
+export interface ResolvedStoryFlowFlags {
+  readonly isWorker: boolean;
+  readonly storyFlowOnly: boolean;
+  readonly trialIndex: number;
+  readonly warmupRuns: number;
+  readonly measuredRuns: number;
+  readonly freshProcessTrials: number;
+}
+
+export interface ResolvedBenchmarkModes {
+  readonly runLegacy: boolean;
+  readonly runMultiArticle: boolean;
+  readonly runStoryFlowPagination: boolean;
+  readonly outputMode: 'story-flow' | 'all' | 'multi-article' | 'legacy';
+}
+
+export interface BenchmarkReportPayloadInput {
+  readonly baselineSha: string;
+  readonly mode: 'story-flow' | 'all' | 'multi-article' | 'legacy';
+  readonly results: readonly unknown[];
+  readonly multiArticleResults: readonly unknown[];
+  readonly spatialBenchmarks: {
+    readonly storyFlowGraphBenchmarks: readonly StoryFlowGraphBenchmarkResult[];
+    readonly overflowLayoutBenchmarks: readonly OverflowLayoutBenchmarkResult[];
+  };
+  readonly option1PromotionDecision: unknown;
+  readonly workspaceSnapshot?: unknown;
+  readonly storyFlowBenchmarks: readonly unknown[];
+  readonly storyFlowRun: {
+    readonly methodology: unknown;
+    readonly trials: readonly unknown[];
+    readonly pooled: readonly unknown[];
+  } | null;
+  readonly option1PromotionGate: unknown;
+}
+
+function parseNonNegativeIntFlag(
+  args: readonly string[],
+  prefix: string,
+  fallback: number
+): number {
+  const match = args.find((arg) => arg.startsWith(prefix));
+  if (!match) return fallback;
+  const parsed = Number.parseInt(match.slice(prefix.length), 10);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid integer flag value for ${prefix}: ${match}`);
+  }
+  return parsed;
+}
+
+export function resolveStoryFlowFlags(
+  rawArgs: readonly string[],
+  defaults: StoryFlowFlagDefaults
+): ResolvedStoryFlowFlags {
+  const args = new Set(rawArgs);
+  return {
+    isWorker: args.has('--story-flow-worker'),
+    storyFlowOnly: args.has('--story-flow-only'),
+    trialIndex: parseNonNegativeIntFlag(rawArgs, '--story-flow-trial-index=', 1),
+    warmupRuns: parseNonNegativeIntFlag(rawArgs, '--story-flow-warmup=', defaults.warmupRunsPerTrial),
+    measuredRuns: parseNonNegativeIntFlag(rawArgs, '--story-flow-runs=', defaults.measuredRunsPerTrial),
+    freshProcessTrials: parseNonNegativeIntFlag(
+      rawArgs,
+      '--story-flow-trials=',
+      defaults.freshProcessTrials
+    ),
+  };
+}
+
+export function resolveBenchmarkModes(
+  storyFlowOnly: boolean,
+  cliMode: 'all' | 'multi-article' | 'legacy'
+): ResolvedBenchmarkModes {
+  if (storyFlowOnly) {
+    return {
+      runLegacy: false,
+      runMultiArticle: false,
+      runStoryFlowPagination: true,
+      outputMode: 'story-flow',
+    };
+  }
+  return {
+    runLegacy: cliMode === 'all' || cliMode === 'legacy',
+    runMultiArticle: cliMode === 'all' || cliMode === 'multi-article',
+    runStoryFlowPagination: cliMode === 'all',
+    outputMode: cliMode,
+  };
+}
+
+function buildBenchmarkEnvironment() {
+  const cpus = os.cpus();
+  return {
+    nodeVersion: process.version,
+    platform: os.platform(),
+    arch: os.arch(),
+    cpuModel: cpus[0]?.model ?? 'unknown',
+    cpuCount: cpus.length,
+    totalMemoryMb: Math.round(os.totalmem() / (1024 * 1024)),
+  };
+}
+
+export function buildBenchmarkReportPayload(input: BenchmarkReportPayloadInput) {
+  const storyFlowFields = input.storyFlowRun
+    ? {
+        storyFlowPaginationMethodology: input.storyFlowRun.methodology,
+        storyFlowPaginationTrials: input.storyFlowRun.trials,
+        storyFlowPagination: input.storyFlowRun.pooled,
+        option1PromotionGate: input.option1PromotionGate,
+      }
+    : {};
+  const workspaceSnapshotField = input.workspaceSnapshot
+    ? { workspaceSnapshot: input.workspaceSnapshot }
+    : {};
+
+  return {
+    schemaVersion: 3,
+    benchmarkId: 'FW-6.5.1-synthetic-multi-article-with-story-flow-pagination',
+    baselineSha: input.baselineSha,
+    mode: input.mode,
+    measuredAt: new Date().toISOString(),
+    environment: buildBenchmarkEnvironment(),
+    unmeasuredOperations: {
+      nativeInDesignOpenAndPlace: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
+      nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
+      option1CandidateComparison: 'NOT_MEASURED — current engine only; Option 1 not implemented in this PR',
+    },
+    results: input.results,
+    multiArticleResults: input.multiArticleResults,
+    ...input.spatialBenchmarks,
+    option1PromotionDecision: input.option1PromotionDecision,
+    ...workspaceSnapshotField,
+    storyFlowBenchmarks: input.storyFlowBenchmarks,
+    ...storyFlowFields,
+  };
 }

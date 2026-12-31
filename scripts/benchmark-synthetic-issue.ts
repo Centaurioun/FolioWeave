@@ -44,7 +44,14 @@ import {
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
-import { runOptionalStoryFlowSpatialBenchmarks, type SummaryStats } from './benchmark-story-flow-spatial.ts';
+import {
+  buildBenchmarkReportPayload,
+  resolveBenchmarkModes,
+  resolveStoryFlowFlags,
+  runOptionalStoryFlowSpatialBenchmarks,
+  type ResolvedStoryFlowFlags,
+  type SummaryStats,
+} from './benchmark-story-flow-spatial.ts';
 
 export type { SummaryStats };
 
@@ -2218,135 +2225,97 @@ export function evaluateOption1PromotionGate(
   };
 }
 
-function parseIntFlag(args: readonly string[], prefix: string, fallback: number): number {
-  const match = args.find((a) => a.startsWith(prefix));
-  if (!match) return fallback;
-  const parsed = Number.parseInt(match.slice(prefix.length), 10);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new Error(`Invalid integer flag value for ${prefix}: ${match}`);
+async function runStoryFlowWorker(flags: ResolvedStoryFlowFlags): Promise<void> {
+  const corpora: StoryFlowPaginationCorpusResult[] = [];
+  for (const corpus of STORY_FLOW_SYNTHETIC_CORPORA) {
+    corpora.push(
+      await benchmarkStoryFlowCorpus(corpus, {
+        warmupRuns: flags.warmupRuns,
+        measuredRuns: flags.measuredRuns,
+      })
+    );
   }
-  return parsed;
+  const trialPayload: StoryFlowTrialResult = {
+    trialIndex: flags.trialIndex,
+    pid: process.pid,
+    warmupRuns: flags.warmupRuns,
+    measuredRuns: flags.measuredRuns,
+    corpora,
+  };
+  console.log(JSON.stringify(trialPayload));
+}
+
+async function runLegacyBenchmarks(warmRuns: number): Promise<{
+  results: IssueBenchmarkResult[];
+  workspaceSnapshot: WorkspaceSnapshotBenchmarkResult;
+  storyFlowBenchmarks: StoryFlowBenchmarkResult[];
+}> {
+  const results: IssueBenchmarkResult[] = [];
+  for (const pageCount of [48, 96]) {
+    results.push(await benchmarkPageCount(pageCount, warmRuns));
+  }
+  const workspaceSnapshot = await benchmarkWorkspaceSnapshot(warmRuns);
+  const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
+  for (const scenario of STORY_FLOW_SCENARIOS) {
+    storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
+  }
+  return { results, workspaceSnapshot, storyFlowBenchmarks };
+}
+
+async function runMultiArticleBenchmarks(
+  storyCounts: readonly number[],
+  warmRuns: number
+): Promise<MultiArticleBenchmarkResult[]> {
+  const multiArticleResults: MultiArticleBenchmarkResult[] = [];
+  for (const storyCount of storyCounts) {
+    multiArticleResults.push(await benchmarkMultiArticleCorpus(storyCount, { warmRuns }));
+  }
+  return multiArticleResults;
 }
 
 async function main() {
   const rawArgs = process.argv.slice(2);
-  const args = new Set(rawArgs);
-  const warmupRuns = parseIntFlag(
-    rawArgs,
-    '--story-flow-warmup=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial
-  );
-  const measuredRuns = parseIntFlag(
-    rawArgs,
-    '--story-flow-runs=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial
-  );
-  const freshProcessTrials = parseIntFlag(
-    rawArgs,
-    '--story-flow-trials=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.freshProcessTrials
-  );
-
-  if (args.has('--story-flow-worker')) {
-    const trialIndex = parseIntFlag(rawArgs, '--story-flow-trial-index=', 1);
-    const corpora: StoryFlowPaginationCorpusResult[] = [];
-    for (const corpus of STORY_FLOW_SYNTHETIC_CORPORA) {
-      corpora.push(await benchmarkStoryFlowCorpus(corpus, { warmupRuns, measuredRuns }));
-    }
-    const trialPayload: StoryFlowTrialResult = {
-      trialIndex,
-      pid: process.pid,
-      warmupRuns,
-      measuredRuns,
-      corpora,
-    };
-    console.log(JSON.stringify(trialPayload));
+  const flags = resolveStoryFlowFlags(rawArgs, STORY_FLOW_BENCHMARK_DEFAULTS);
+  if (flags.isWorker) {
+    await runStoryFlowWorker(flags);
     return;
   }
-  const storyFlowOnly = args.has('--story-flow-only');
+
   const cli = parseCliArgs(rawArgs);
-  const runLegacy = !storyFlowOnly && (cli.mode === 'all' || cli.mode === 'legacy');
-  const runMultiArticle = !storyFlowOnly && (cli.mode === 'all' || cli.mode === 'multi-article');
-  const runStoryFlowPagination = storyFlowOnly || cli.mode === 'all';
-
-  const results: IssueBenchmarkResult[] = [];
-  const multiArticleResults: MultiArticleBenchmarkResult[] = [];
-  let workspaceSnapshot: WorkspaceSnapshotBenchmarkResult | undefined;
-
-  if (runLegacy) {
-    for (const pageCount of [48, 96]) {
-      results.push(await benchmarkPageCount(pageCount, cli.warmRuns));
-    }
-    workspaceSnapshot = await benchmarkWorkspaceSnapshot(cli.warmRuns);
-  }
-
-  if (runMultiArticle) {
-    for (const storyCount of cli.storyCounts) {
-      multiArticleResults.push(
-        await benchmarkMultiArticleCorpus(storyCount, { warmRuns: cli.warmRuns })
-      );
-    }
-  }
-
-  const spatialBenchmarks = await runOptionalStoryFlowSpatialBenchmarks(runStoryFlowPagination, { buildScaledSyntheticIdml, summarize, warmRuns: WARM_RUNS });
-
-  const option1PromotionDecision =
-    multiArticleResults.length > 0
-      ? evaluateOption1PromotionTriggers(multiArticleResults)
-      : null;
-
-  const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
-  if (runLegacy) {
-    for (const scenario of STORY_FLOW_SCENARIOS) {
-      storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
-    }
-  }
-
-  const storyFlowRun = runStoryFlowPagination
+  const modes = resolveBenchmarkModes(flags.storyFlowOnly, cli.mode);
+  const legacy = modes.runLegacy
+    ? await runLegacyBenchmarks(cli.warmRuns)
+    : { results: [], workspaceSnapshot: undefined, storyFlowBenchmarks: [] };
+  const multiArticleResults = modes.runMultiArticle
+    ? await runMultiArticleBenchmarks(cli.storyCounts, cli.warmRuns)
+    : [];
+  const spatialBenchmarks = await runOptionalStoryFlowSpatialBenchmarks(
+    modes.runStoryFlowPagination,
+    { buildScaledSyntheticIdml, summarize, warmRuns: WARM_RUNS }
+  );
+  const storyFlowRun = modes.runStoryFlowPagination
     ? runStoryFlowFreshProcessTrials({
-        trials: freshProcessTrials,
-        warmupRuns,
-        measuredRuns,
+        trials: flags.freshProcessTrials,
+        warmupRuns: flags.warmupRuns,
+        measuredRuns: flags.measuredRuns,
       })
     : null;
-  const option1PromotionGate = storyFlowRun
-    ? evaluateOption1PromotionGate(storyFlowRun.pooled)
-    : null;
 
-  const payload = {
-    schemaVersion: 3,
-    benchmarkId: 'FW-6.5.1-synthetic-multi-article-with-story-flow-pagination',
+  const payload = buildBenchmarkReportPayload({
     baselineSha: BASELINE_SHA,
-    mode: storyFlowOnly ? 'story-flow' : cli.mode,
-    measuredAt: new Date().toISOString(),
-    environment: {
-      nodeVersion: process.version,
-      platform: os.platform(),
-      arch: os.arch(),
-      cpuModel: os.cpus()[0]?.model ?? 'unknown',
-      cpuCount: os.cpus().length,
-      totalMemoryMb: Math.round(os.totalmem() / (1024 * 1024)),
-    },
-    unmeasuredOperations: {
-      nativeInDesignOpenAndPlace: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
-      nativePdfProofExport: 'NOT_MEASURED — awaiting Owner-authorized FW-1.6.1/FW-6.4.2',
-      option1CandidateComparison: 'NOT_MEASURED — current engine only; Option 1 not implemented in this PR',
-    },
-    results,
+    mode: modes.outputMode,
+    results: legacy.results,
     multiArticleResults,
-    ...spatialBenchmarks,
-    option1PromotionDecision,
-    ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
-    storyFlowBenchmarks,
-    ...(storyFlowRun
-      ? {
-          storyFlowPaginationMethodology: storyFlowRun.methodology,
-          storyFlowPaginationTrials: storyFlowRun.trials,
-          storyFlowPagination: storyFlowRun.pooled,
-          option1PromotionGate,
-        }
-      : {}),
-  };
+    spatialBenchmarks,
+    option1PromotionDecision:
+      multiArticleResults.length > 0
+        ? evaluateOption1PromotionTriggers(multiArticleResults)
+        : null,
+    workspaceSnapshot: legacy.workspaceSnapshot,
+    storyFlowBenchmarks: legacy.storyFlowBenchmarks,
+    storyFlowRun,
+    option1PromotionGate: storyFlowRun ? evaluateOption1PromotionGate(storyFlowRun.pooled) : null,
+  });
 
   console.log(JSON.stringify(payload, null, 2));
 }
