@@ -287,7 +287,7 @@ function buildRomanSectionsNativeReport(): NativeComposedInspectionReport {
   };
 }
 
-test('inspectIdmlArchiveSession populates declaredOrder from designmap.xml and flags undeclared spreads while preserving ZIP enumeration', async () => {
+test('inspectIdmlArchiveSession populates declaredOrder from designmap.xml and reports undeclared spreads via zipManifest and findings', async () => {
   const modifiedBuf = await buildForensicSpreadArchiveBuffer();
   const session = await inspectIdmlArchiveSession(modifiedBuf, {
     fileId: 'forensic-idml',
@@ -298,27 +298,33 @@ test('inspectIdmlArchiveSession populates declaredOrder from designmap.xml and f
   // Report remains schema-valid
   assert.equal(IdmlInspectionReportSchema.safeParse(report).success, true);
 
-  // ZIP manifest enumeration preserves undeclared spreads for archive forensics
-  const byId = new Map(report.spreads.map((s) => [s.spreadId, s]));
-  assert.ok(byId.has('uOrphan'), 'undeclared document spread must still be present for forensics');
-  assert.ok(byId.has('uMOrphan'), 'undeclared master spread must still be present for forensics');
-
+  // Declared spreads carry explicit declaredOrder and declaredInDesignMap in canonical designmap.xml order
   const declarationStatus = Object.fromEntries(
-    ['uZ_first', 'uM_middle', 'uA_last', 'uOrphan', 'uM1', 'uMOrphan'].map((id) => {
-      const record = byId.get(id)!;
-      return [id, { declaredInDesignMap: record.declaredInDesignMap, declaredOrder: record.declaredOrder }];
-    }),
+    report.spreads.map((record) => [
+      record.spreadId,
+      { declaredInDesignMap: record.declaredInDesignMap, declaredOrder: record.declaredOrder },
+    ]),
   );
   assert.deepEqual(declarationStatus, {
     uZ_first: { declaredInDesignMap: true, declaredOrder: 0 },
     uM_middle: { declaredInDesignMap: true, declaredOrder: 1 },
     uA_last: { declaredInDesignMap: true, declaredOrder: 2 },
-    uOrphan: { declaredInDesignMap: false, declaredOrder: null },
     uM1: { declaredInDesignMap: true, declaredOrder: 0 },
-    uMOrphan: { declaredInDesignMap: false, declaredOrder: null },
   });
 
-  // Canonical ordering helper filters undeclared spreads and restores designmap.xml sequence
+  // Undeclared spreads remain in zipManifest for forensics and emit UNDECLARED_SPREAD_ENTRY warnings
+  const manifestPaths = new Set(report.zipManifest.map((entry) => entry.path));
+  assert.ok(manifestPaths.has('Spreads/Spread_uOrphan.xml'), 'undeclared document spread must remain in zipManifest');
+  assert.ok(manifestPaths.has('MasterSpreads/MasterSpread_uMOrphan.xml'), 'undeclared master spread must remain in zipManifest');
+  const undeclaredPaths = new Set(
+    report.findings
+      .filter((finding) => finding.code === 'UNDECLARED_SPREAD_ENTRY')
+      .map((finding) => finding.filePath),
+  );
+  assert.ok(undeclaredPaths.has('Spreads/Spread_uOrphan.xml'), 'undeclared document spread must emit UNDECLARED_SPREAD_ENTRY');
+  assert.ok(undeclaredPaths.has('MasterSpreads/MasterSpread_uMOrphan.xml'), 'undeclared master spread must emit UNDECLARED_SPREAD_ENTRY');
+
+  // Canonical ordering helper preserves designmap.xml sequence for document spreads
   const orderedDocs = orderDeclaredSpreads(report.spreads, 'document-spread');
   assert.deepEqual(
     orderedDocs.map((s) => s.spreadId),

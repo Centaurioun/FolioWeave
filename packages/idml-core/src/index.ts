@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createSafeXmlParser } from './xml-security-gate.ts';
+import { createSafeXmlParser, type ValidatedXmlDocument } from './xml-security-gate.ts';
 import {
   type IdmlInspectionReport,
   IdmlInspectionReportSchema,
@@ -33,8 +33,15 @@ export {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  openValidatedZipArchive,
+  parseZipCentralDirectory,
+  readValidatedZipArchive,
   zipArchiveReaderHooks,
+  type ParsedCentralDirectoryEntry,
+  type ParsedZipDirectory,
+  type ValidatedZipArchive,
   type ValidatedZipEntry,
+  type ZipReadOptions,
   type ZipSecurityLimits,
 } from './zip-reader.ts';
 export {
@@ -44,19 +51,32 @@ export {
   DEFAULT_MAX_XML_DEPTH,
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
+  decodeAndValidateXmlDocument,
   detectAndDecodeXmlBuffer,
+  getXmlSecurityGateMetrics,
+  isValidatedXmlDocument,
   isXmlOrRelsPath,
   parseSafeXml,
+  resetXmlSecurityGateMetrics,
   resolveXmlDepthLimit,
+  scanArchiveXmlDocuments,
   scanArchiveXmlEntries,
   validateXmlSecurity,
   type DecodedXmlBuffer,
   type SafeXmlEntityDecodingConfig,
+  type SafeXmlInput,
   type SafeXmlParser,
   type SafeXmlParserConfig,
   type SupportedXmlEncoding,
+  type ValidatedXmlDocument,
+  type XmlSecurityGateMetrics,
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
+export {
+  resolveCanonicalSpreadEntries,
+  type CanonicalSpreadEntry,
+  type CanonicalSpreadResolution,
+} from './spread-order.ts';
 export type { IdmlParseOptions, ValidatedArchiveSession } from './r08/session-cache.ts';
 export { withIdmlArchiveSessionScope } from './r08/session-cache.ts';
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
@@ -171,7 +191,7 @@ function buildInspectionReport(params: {
 
 function parseIdmlArchiveStructure(
   zipManifest: IdmlInspectionReport['zipManifest'],
-  rawFiles: ReadonlyMap<string, string>
+  validatedXmlDocs: ReadonlyMap<string, ValidatedXmlDocument>
 ) {
   const xmlParser = createSafeXmlParser({
     ignoreAttributes: false,
@@ -181,12 +201,20 @@ function parseIdmlArchiveStructure(
   });
 
   const { findings, addFinding } = createFindingRecorder();
-  const { idmlVersion, layerVisibility, declaredSpreadOrder, declaredMasterOrder } =
-    parseDesignMapAndLayers(rawFiles, xmlParser, addFinding);
+  const {
+    idmlVersion,
+    layerVisibility,
+    declaredSpreadRefs,
+    declaredMasterRefs,
+    declaredSpreadOrder,
+    declaredMasterOrder,
+  } = parseDesignMapAndLayers(validatedXmlDocs, xmlParser, addFinding);
 
   const spreadResolution = resolveSpreadsAndFrames({
     zipManifest,
-    rawFiles,
+    declaredSpreadRefs,
+    declaredMasterRefs,
+    rawFiles: validatedXmlDocs,
     xmlParser,
     layerVisibility,
     declaredSpreadOrder,
@@ -196,7 +224,7 @@ function parseIdmlArchiveStructure(
 
   const { stories, storyMap } = classifyIdmlStories({
     zipManifest,
-    rawFiles,
+    rawFiles: validatedXmlDocs,
     storyReferences: spreadResolution.storyReferences,
     addFinding,
   });
@@ -209,7 +237,7 @@ function parseIdmlArchiveStructure(
     addFinding,
   });
 
-  const { styles, swatches, fonts } = parseIdmlResources(rawFiles, xmlParser);
+  const { styles, swatches, fonts } = parseIdmlResources(validatedXmlDocs, xmlParser);
 
   return {
     idmlVersion,
@@ -266,9 +294,9 @@ export async function inspectIdmlArchiveSession(
     return projectCachedSessionForOptions(cached, options);
   }
 
-  const { entries, totalUncompressedBytes, zipManifest, rawFiles } =
+  const { entries, totalUncompressedBytes, zipManifest, validatedXmlDocs } =
     await discoverIdmlArchive(buffer, limits);
-  const parsed = parseIdmlArchiveStructure(zipManifest, rawFiles);
+  const parsed = parseIdmlArchiveStructure(zipManifest, validatedXmlDocs);
 
   const report = buildInspectionReport({
     options,
