@@ -60,6 +60,7 @@ import {
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
+  inspectRestoreQuarantineMarker,
   resolveApprovalStorePath,
   resolveDefaultExecutionAuthorityRoot,
 } from './r01/server-startup-helpers.ts';
@@ -138,8 +139,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const restoreQuarantineState = inspectRestoreQuarantineMarker(dataRoot);
+  const restoreQuarantine = restoreQuarantineState.quarantined;
+  if (restoreQuarantine && !readOnly) {
+    throw new Error(
+      'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
+      'Start with readOnly: true to inspect restored projects and jobs, or run ' +
+      '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.',
+    );
+  }
   const executionAuthorityRoot = path.resolve(
-    options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
+    restoreQuarantine
+      ? resolveDefaultExecutionAuthorityRoot(dataRoot)
+      : (options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot)),
   );
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
@@ -154,16 +166,18 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (!readOnly) assertProjectRepositoryWritable(repository);
 
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
-  const approvalHmacKey = await initializeAutoModeAuthority({
-    dataRoot,
-    executionAuthorityRoot,
-    explicitAuthorityRoot: options.executionAuthorityRoot !== undefined,
-    envApprovalHmacKey: options.approvalHmacKey,
-    automaticLocal,
-    readOnly,
-    repository,
-    writerFenceToken,
-  });
+  const approvalHmacKey = restoreQuarantine
+    ? undefined
+    : await initializeAutoModeAuthority({
+      dataRoot,
+      executionAuthorityRoot,
+      explicitAuthorityRoot: options.executionAuthorityRoot !== undefined,
+      envApprovalHmacKey: options.approvalHmacKey,
+      automaticLocal,
+      readOnly,
+      repository,
+      writerFenceToken,
+    });
 
   const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
     dataRoot,
@@ -229,6 +243,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.localApiToken = localApiToken;
   app.locals.resolveExpectedOrigin = originGuards.resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
+  app.locals.restoreQuarantine = restoreQuarantine;
   app.locals.automaticLocal = automaticLocal;
   app.locals.localMode = modeResolution.mode;
   if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
@@ -279,6 +294,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     approvalHmacKey,
     writerFenceToken,
     readOnly,
+    restoreQuarantine,
     agentProposalsEnabled,
     discoveryEndpointOrigin: originGuards.discoveryEndpointOrigin,
     options,

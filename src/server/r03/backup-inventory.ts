@@ -12,6 +12,7 @@ import {
   ApplicationManifestSchema,
   BACKUP_MANIFEST,
   BackupManifestSchema,
+  LEGACY_APP_DISPOSITIONS_V1,
   MAX_MANIFEST_BYTES,
   SOURCES,
   WORKSPACE,
@@ -207,7 +208,11 @@ function assertValidApplicationManifest(request: {
   if (!hasMatchingManifestCounts({ manifest, maxBytes, maxFiles })) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
-  if (JSON.stringify(manifest.stores) !== JSON.stringify(APP_DISPOSITIONS)) {
+  const serializedStores = JSON.stringify(manifest.stores);
+  if (
+    serializedStores !== JSON.stringify(APP_DISPOSITIONS) &&
+    serializedStores !== JSON.stringify(LEGACY_APP_DISPOSITIONS_V1)
+  ) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
 }

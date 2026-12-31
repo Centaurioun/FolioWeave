@@ -115,11 +115,24 @@ function readValidatedRestoreMarker(restoreMarker: string): string | null {
   return validateRestoreMarkerPayload(parsed);
 }
 
-export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+export type RestoreQuarantineState =
+  | { readonly quarantined: false }
+  | { readonly quarantined: true; readonly approvalStoreId: string };
+
+export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarantineState {
   const root = path.resolve(dataRoot);
   const restoredId = readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
   if (restoredId) {
-    return path.join(root, `approval-records-restored-${restoredId}.json`);
+    return { quarantined: true, approvalStoreId: restoredId };
+  }
+  return { quarantined: false };
+}
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const quarantine = inspectRestoreQuarantineMarker(root);
+  if (quarantine.quarantined) {
+    return path.join(root, `approval-records-restored-${quarantine.approvalStoreId}.json`);
   }
   return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
 }

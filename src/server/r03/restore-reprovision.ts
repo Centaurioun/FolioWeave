@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { lstat, mkdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
@@ -7,6 +7,7 @@ import { openExecutionAuthority } from '../execution-authority-store.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../native-approval-key.ts';
 import { NativeJobStore } from '../native-job-store.ts';
 import { streamHashPrivateFileWithIdentity } from '../backup-verifier.ts';
+import { CLAIM_JOURNAL_FILENAME, CLAIM_WRITER_LOCK_FILENAME, isMissingFileError } from '../r02/claim-journal-io.ts';
 import { APPLICATION_RESTORE_STATE, MAX_MANIFEST_BYTES } from './backup-contracts.ts';
 import {
   exists,
@@ -176,6 +177,31 @@ async function assertNoCarriedOverApprovalGrants(dataRoot: string): Promise<void
   }
 }
 
+async function assertCleanApprovalClaimsStore(dataRoot: string): Promise<void> {
+  const claimsRoot = join(dataRoot, 'approval-claims-v1');
+  try {
+    await lstat(claimsRoot);
+  } catch (error) {
+    if (isMissingFileError(error)) return;
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims store is unreadable', { cause: error });
+  }
+  try {
+    await requirePrivateDirectory(claimsRoot, 'approval claims store');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims directory is unsafe', { cause: error });
+  }
+  const entries = (await readdir(claimsRoot)).sort();
+  if (entries.includes(CLAIM_WRITER_LOCK_FILENAME)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims writer lock must not carry over');
+  }
+  if (entries.includes(CLAIM_JOURNAL_FILENAME)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: prior session approval claims journal must not carry over');
+  }
+  if (entries.length > 0) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: prior session approval claims artifacts must not carry over');
+  }
+}
+
 function matchesPinnedMarker(
   rechecked: { dev: number; ino: number; sizeBytes: number; sha256: string },
   marker: PinnedRestoreMarker,
@@ -189,7 +215,8 @@ function matchesPinnedMarker(
  * Keeps the server stopped (via exclusive offline lease) and preserves
  * `application-restore-state-v1.json` until fresh execution authority and
  * approval HMAC key material are established and verified, and no prior grants
- * remain. Only after all prerequisites pass is the restore marker unlinked.
+ * or approval claim journals/locks remain. Only after all prerequisites pass is
+ * the restore marker unlinked.
  */
 export async function completeRestoreReprovision(
   dataRoot: string,
@@ -206,6 +233,7 @@ export async function completeRestoreReprovision(
     await ensureAndVerifyFreshAuthority(authorityRoot, initializeIfMissing);
     await ensureAndVerifyApprovalKey(canonicalDataRoot, initializeIfMissing);
     await assertNoCarriedOverApprovalGrants(canonicalDataRoot);
+    await assertCleanApprovalClaimsStore(canonicalDataRoot);
 
     const rechecked = await streamHashPrivateFileWithIdentity(marker.markerPath, MAX_MANIFEST_BYTES, 'restore marker');
     if (!matchesPinnedMarker(rechecked, marker)) {
