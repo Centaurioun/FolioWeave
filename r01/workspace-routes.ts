@@ -384,7 +384,13 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && !sniffJpegHeader(tempFilePath)) {
         throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
       }
-      const result = await repository.ingestFilePath(projectId, originalName, tempFilePath, false, artifactStore);
+      const result = await repository.ingestFilePath({
+        projectId,
+        originalName,
+        sourceFilePath: tempFilePath,
+        isSampleData: false,
+        targetArtifactStore: artifactStore,
+      });
       if (result.artifact && (result.artifact.sha256 !== result.file.sha256 || result.artifact.sizeBytes !== result.file.sizeBytes)) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
       }
@@ -455,13 +461,13 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       }
       assertWritable();
       const artifact = await artifactStore.putSource({ projectId, bytes: buffer });
-      const result = await repository.ingestPublishedSource(
+      const result = await repository.ingestPublishedSource({
         projectId,
-        fixtureKey,
+        originalName: fixtureKey,
         artifact,
-        true,
-        { bytes: buffer },
-      );
+        isSampleData: true,
+        source: { bytes: buffer },
+      });
       if (artifact.sha256 !== result.file.sha256 || artifact.sizeBytes !== result.file.sizeBytes) {
         throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
       }

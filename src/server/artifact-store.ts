@@ -1,17 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { constants } from 'node:fs';
 import { mkdir, open, readdir, lstat, link, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import {
+  readVerifiedObjectSync,
+  streamBufferToHandle,
+  streamSourceFileToHandle,
+  unlinkArtifactObjectBestEffort,
+  unlinkQuietly,
+  validatePutArtifactInput,
+  verifyFileStreaming,
+} from './artifact-store-io.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 export const LocalArtifactManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const SAFE_ID = /^art_[a-f0-9-]{36}$/;
-const STREAM_CHUNK_BYTES = 64 * 1024;
 type ValidationStatus = 'unverified' | 'structural';
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
@@ -108,31 +116,35 @@ export class LocalArtifactStore {
     this.root = await realpath(this.root);
     const manifestPath = join(this.root, MANIFEST);
     if (readOnly) {
-      this.artifacts = await this.readManifest(manifestPath);
-      const presentKinds = new Set<NativeArtifactMetadata['kind']>();
-      for (const artifact of this.artifacts.values()) {
-        presentKinds.add(artifact.kind);
-      }
-      if (presentKinds.size > 0) {
-        await this.ensureSafeDirectory(join(this.root, 'objects'), true);
-        for (const kind of presentKinds) {
-          await this.ensureSafeDirectory(join(this.root, 'objects', kind), true);
-        }
-      }
+      await this.loadReadOnly(manifestPath);
     } else {
-      await this.ensureSafeDirectory(join(this.root, 'objects'), false);
-      await this.ensureSafeDirectory(join(this.root, 'objects', 'source'), false);
-      await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'), false);
-      await this.ensureSafeDirectory(join(this.root, 'objects', 'report'), false);
-      try {
-        this.artifacts = await this.readManifest(manifestPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        this.artifacts = new Map();
-        await this.persistManifest(this.artifacts);
-      }
+      await this.loadReadWrite(manifestPath);
     }
     this.loaded = true;
+  }
+
+  private async loadReadOnly(manifestPath: string): Promise<void> {
+    this.artifacts = await this.readManifest(manifestPath);
+    const presentKinds = new Set([...this.artifacts.values()].map((artifact) => artifact.kind));
+    if (presentKinds.size === 0) return;
+    await this.ensureSafeDirectory(join(this.root, 'objects'), true);
+    for (const kind of presentKinds) {
+      await this.ensureSafeDirectory(join(this.root, 'objects', kind), true);
+    }
+  }
+
+  private async loadReadWrite(manifestPath: string): Promise<void> {
+    await this.ensureSafeDirectory(join(this.root, 'objects'), false);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'source'), false);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'derivative'), false);
+    await this.ensureSafeDirectory(join(this.root, 'objects', 'report'), false);
+    try {
+      this.artifacts = await this.readManifest(manifestPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      this.artifacts = new Map();
+      await this.persistManifest(this.artifacts);
+    }
   }
 
   getRoot(): string {
@@ -167,25 +179,7 @@ export class LocalArtifactStore {
       next.delete(artifactId);
       await this.persistManifest(next);
       this.artifacts = next;
-      try {
-        beforeUnlink?.();
-        await unlink(objectFilePath);
-        return { unlinked: true, retainedBytes: 0 };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          return { unlinked: true, retainedBytes: 0 };
-        }
-        let retainedBytes = metadata.sizeBytes;
-        try {
-          const st = lstatSync(objectFilePath);
-          if (st.isFile() && !st.isSymbolicLink() && Number.isSafeInteger(st.size) && st.size >= 0) {
-            retainedBytes = Math.max(st.size, metadata.sizeBytes);
-          }
-        } catch {
-          // Keep conservative metadata.sizeBytes fallback when stat fails.
-        }
-        return { unlinked: false, retainedBytes };
-      }
+      return unlinkArtifactObjectBestEffort(objectFilePath, metadata.sizeBytes, beforeUnlink);
     });
   }
 
@@ -235,26 +229,7 @@ export class LocalArtifactStore {
     if (expectedSha256 !== undefined && metadata.sha256 !== expectedSha256) {
       throw new Error('Artifact integrity check failed');
     }
-    const objectFilePath = this.objectPath(metadata);
-    const before = lstatSync(objectFilePath);
-    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
-      throw new Error('Unsafe artifact object');
-    }
-    const fd = openSync(objectFilePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    let bytes: Buffer;
-    try {
-      const after = fstatSync(fd);
-      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
-        throw new Error('Artifact object changed during read');
-      }
-      bytes = readFileSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    if (bytes.length !== metadata.sizeBytes || HASH(bytes) !== metadata.sha256) {
-      throw new Error('Artifact integrity check failed');
-    }
-    return bytes;
+    return readVerifiedObjectSync(this.objectPath(metadata), metadata.sizeBytes, metadata.sha256);
   }
 
   async read(artifactId: string): Promise<Buffer> {
@@ -377,6 +352,68 @@ export class LocalArtifactStore {
     });
   }
 
+  private async writeTempArtifactFile(
+    tempPath: string,
+    input: { bytes?: Buffer; sourceFilePath?: string },
+    hasBytes: boolean,
+  ): Promise<{ originalHash: string; writtenBytes: number }> {
+    const hasher = createHash('sha256');
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+    const file = await open(tempPath, flags, 0o600);
+    try {
+      const writtenBytes = hasBytes
+        ? await streamBufferToHandle(file, input.bytes!, hasher)
+        : await streamSourceFileToHandle(file, input.sourceFilePath!, hasher);
+      const originalHash = hasher.digest('hex');
+      await this.fault('artifact-write');
+      await file.sync();
+      await this.fault('artifact-sync');
+      return { originalHash, writtenBytes };
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async publishTempArtifact(
+    paths: { folder: string; tempPath: string; finalPath: string },
+    written: { originalHash: string; writtenBytes: number },
+    input: {
+      projectId: string;
+      validationStatus?: ValidationStatus;
+      sourceArtifactId?: string;
+      jobId?: string;
+      cleanupEligible?: boolean;
+    },
+    kind: 'source' | 'derivative' | 'report',
+  ): Promise<NativeArtifactMetadata> {
+    assertWriterFenceToken(this.fenceToken);
+    await link(paths.tempPath, paths.finalPath); // Atomic no-replace publication on the same filesystem.
+    await unlink(paths.tempPath);
+    await this.syncDirectory(paths.folder);
+    await this.fault('artifact-rename');
+    const verified = await verifyFileStreaming(paths.finalPath, written.writtenBytes, written.originalHash);
+    const artifactId = paths.finalPath.slice(paths.folder.length + 1, -'.blob'.length);
+    const metadata = NativeArtifactMetadataSchema.parse({
+      schemaVersion: 1,
+      artifactId,
+      kind,
+      sha256: written.originalHash,
+      sizeBytes: verified.sizeBytes,
+      createdAt: new Date(this.now()).toISOString(),
+      projectId: input.projectId,
+      ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
+      ...(input.jobId ? { jobId: input.jobId } : {}),
+      validationStatus: input.validationStatus ?? 'unverified',
+      cleanupState: 'active',
+      cleanupEligible: kind === 'derivative' && input.cleanupEligible === true,
+    });
+    const next = new Map(this.artifacts);
+    next.set(artifactId, metadata);
+    await this.persistManifest(next);
+    this.artifacts = next;
+    return { ...metadata };
+  }
+
   private async put(
     input: {
       projectId: string;
@@ -391,139 +428,23 @@ export class LocalArtifactStore {
   ): Promise<NativeArtifactMetadata> {
     this.requireWritable();
     assertWriterFenceToken(this.fenceToken);
-    const hasBytes = Buffer.isBuffer(input.bytes);
-    const hasSourceFile = typeof input.sourceFilePath === 'string' && input.sourceFilePath.length > 0;
-    if (!input.projectId || input.projectId.length > 128 || (hasBytes === hasSourceFile)) {
-      throw new Error('Invalid artifact input');
-    }
-    if (hasSourceFile && !isAbsolute(input.sourceFilePath!)) {
-      throw new Error('Artifact source file path must be absolute');
-    }
-    if (input.validationStatus !== undefined && input.validationStatus !== 'unverified' && input.validationStatus !== 'structural') {
-      throw new Error('Native-app-verified status requires validated native proof evidence');
-    }
+    const { hasBytes } = validatePutArtifactInput(input);
     const artifactId = `art_${randomUUID()}`;
     const folder = join(this.root, 'objects', kind);
     const finalPath = join(folder, `${artifactId}.blob`);
     const tempPath = join(folder, `.tmp-${randomUUID()}`);
-    let originalHash: string;
-    let writtenBytes = 0;
     try {
-      const hasher = createHash('sha256');
-      const file = await open(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
-      try {
-        if (hasBytes) {
-          const bytes = input.bytes!;
-          for (let offset = 0; offset < bytes.length; offset += STREAM_CHUNK_BYTES) {
-            const chunk = bytes.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, bytes.length));
-            hasher.update(chunk);
-            await file.write(chunk, 0, chunk.length);
-            writtenBytes += chunk.length;
-          }
-        } else {
-          const sourcePath = input.sourceFilePath!;
-          const srcBefore = await lstat(sourcePath);
-          if (!srcBefore.isFile() || srcBefore.isSymbolicLink() || srcBefore.nlink !== 1 || (srcBefore.mode & 0o077) !== 0) {
-            throw new Error('Unsafe artifact upload source file');
-          }
-          const srcHandle = await open(sourcePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-          try {
-            const srcAfter = await srcHandle.stat();
-            if (!srcAfter.isFile() || srcAfter.nlink !== 1 || srcBefore.dev !== srcAfter.dev || srcBefore.ino !== srcAfter.ino) {
-              throw new Error('Artifact upload source file changed during read');
-            }
-            const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-            while (true) {
-              const { bytesRead } = await srcHandle.read(chunkBuf, 0, STREAM_CHUNK_BYTES, null);
-              if (bytesRead === 0) break;
-              const slice = chunkBuf.subarray(0, bytesRead);
-              hasher.update(slice);
-              await file.write(slice, 0, bytesRead);
-              writtenBytes += bytesRead;
-            }
-          } finally {
-            await srcHandle.close();
-          }
-        }
-        originalHash = hasher.digest('hex');
-        await this.fault('artifact-write');
-        await file.sync();
-        await this.fault('artifact-sync');
-      } finally { await file.close(); }
-    } catch (error) {
-      try { await unlink(tempPath); } catch { /* absent after an earlier failure */ }
-      throw error;
-    }
-    try {
-      assertWriterFenceToken(this.fenceToken);
-      await link(tempPath, finalPath); // Atomic no-replace publication on the same filesystem.
-      await unlink(tempPath);
-      await this.syncDirectory(folder);
-      await this.fault('artifact-rename');
-      const verified = await this.verifyFileStreaming(finalPath, writtenBytes, originalHash);
-      const metadata = NativeArtifactMetadataSchema.parse({
-        schemaVersion: 1,
-        artifactId,
-        kind,
-        sha256: originalHash,
-        sizeBytes: verified.sizeBytes,
-        createdAt: new Date(this.now()).toISOString(),
-        projectId: input.projectId,
-        ...(input.sourceArtifactId ? { sourceArtifactId: input.sourceArtifactId } : {}),
-        ...(input.jobId ? { jobId: input.jobId } : {}),
-        validationStatus: input.validationStatus ?? 'unverified',
-        cleanupState: 'active',
-        cleanupEligible: kind === 'derivative' && input.cleanupEligible === true,
-      });
-      const next = new Map(this.artifacts);
-      next.set(artifactId, metadata);
-      await this.persistManifest(next);
-      this.artifacts = next;
-      return { ...metadata };
+      const written = await this.writeTempArtifactFile(tempPath, input, hasBytes);
+      return await this.publishTempArtifact({ folder, tempPath, finalPath }, written, input, kind);
     } catch (error) {
       // A published but unmanifested blob is deliberately retained and reported as orphan.
-      try { await unlink(tempPath); } catch { /* temp may already be gone */ }
+      await unlinkQuietly(tempPath);
       throw error;
     }
   }
 
   private async verifyObjectStreaming(metadata: NativeArtifactMetadata): Promise<void> {
-    const objectFilePath = this.objectPath(metadata);
-    await this.verifyFileStreaming(objectFilePath, metadata.sizeBytes, metadata.sha256);
-  }
-
-  private async verifyFileStreaming(
-    filePath: string,
-    expectedSize: number,
-    expectedSha256: string,
-  ): Promise<{ sizeBytes: number; sha256: string }> {
-    const before = await lstat(filePath);
-    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
-      throw new Error('Unsafe published artifact');
-    }
-    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    try {
-      const after = await handle.stat();
-      if (!after.isFile() || after.nlink !== 1 || before.dev !== after.dev || before.ino !== after.ino) {
-        throw new Error('Artifact object changed during verification');
-      }
-      const hasher = createHash('sha256');
-      const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-      let totalBytes = 0;
-      while (true) {
-        const { bytesRead } = await handle.read(chunkBuf, 0, STREAM_CHUNK_BYTES, null);
-        if (bytesRead === 0) break;
-        hasher.update(chunkBuf.subarray(0, bytesRead));
-        totalBytes += bytesRead;
-      }
-      const actualHash = hasher.digest('hex');
-      if (totalBytes !== expectedSize || actualHash !== expectedSha256) {
-        throw new Error('Published artifact integrity check failed');
-      }
-      return { sizeBytes: totalBytes, sha256: actualHash };
-    } finally {
-      await handle.close();
-    }
+    await verifyFileStreaming(this.objectPath(metadata), metadata.sizeBytes, metadata.sha256);
   }
 
   private objectPath(metadata: NativeArtifactMetadata): string {

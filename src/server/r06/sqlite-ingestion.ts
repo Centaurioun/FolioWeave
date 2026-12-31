@@ -21,6 +21,14 @@ import {
   type PreparedStatements,
 } from './sqlite-schema.ts';
 
+export interface PublishAcceptedSourceParams {
+  projectId: string;
+  record: UploadedFileRecord;
+  input: { bytes: Buffer } | { sourceFilePath: string };
+  extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle };
+  targetArtifactStore?: LocalArtifactStore;
+}
+
 export interface SqliteIngestionHost {
   assertWritable: () => void;
   requireStatements: () => PreparedStatements;
@@ -28,13 +36,7 @@ export interface SqliteIngestionHost {
   runWriteTransaction: <T>(fn: () => T) => T;
   recordActiveBlob: (sizeBytes: number) => void;
   persistMetadataOnlyFile: (record: UploadedFileRecord) => void;
-  publishAndPersistAcceptedSource: (
-    projectId: string,
-    record: UploadedFileRecord,
-    input: { bytes: Buffer } | { sourceFilePath: string },
-    extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle },
-    targetArtifactStore?: LocalArtifactStore,
-  ) => Promise<NativeArtifactMetadata>;
+  publishAndPersistAcceptedSource: (params: PublishAcceptedSourceParams) => Promise<NativeArtifactMetadata>;
   runAutoDesignDnaExtraction: (
     projectId: string,
     isSampleData: boolean,
@@ -421,7 +423,13 @@ export async function ingestFilePathImpl(
           : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
       isSampleData,
     };
-    const artifact = await host.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, { idmlReport: report }, targetArtifactStore);
+    const artifact = await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { sourceFilePath },
+      extras: { idmlReport: report },
+      targetArtifactStore,
+    });
     const designDnaExtraction = host.runAutoDesignDnaExtraction(projectId, isSampleData, report);
     return { file: record, idmlReport: report, artifact, designDnaExtraction };
   }
@@ -473,7 +481,13 @@ export async function ingestFilePathImpl(
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
       isSampleData,
     };
-    const artifact = await host.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, { article }, targetArtifactStore);
+    const artifact = await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { sourceFilePath },
+      extras: { article },
+      targetArtifactStore,
+    });
     return { file: record, article, artifact };
   }
 
@@ -494,7 +508,12 @@ export async function ingestFilePathImpl(
       statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
       isSampleData,
     };
-    const artifact = await host.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, undefined, targetArtifactStore);
+    const artifact = await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { sourceFilePath },
+      targetArtifactStore,
+    });
     return { file: record, artifact };
   }
 
@@ -515,7 +534,12 @@ export async function ingestFilePathImpl(
       statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
       isSampleData,
     };
-    const artifact = await host.publishAndPersistAcceptedSource(projectId, record, { sourceFilePath }, undefined, targetArtifactStore);
+    const artifact = await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { sourceFilePath },
+      targetArtifactStore,
+    });
     return { file: record, artifact };
   }
 
@@ -626,7 +650,12 @@ export async function ingestBufferImpl(
           : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
       isSampleData,
     };
-    await host.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes }, { idmlReport: report });
+    await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { bytes: immutableBytes },
+      extras: { idmlReport: report },
+    });
     const designDnaExtraction = host.runAutoDesignDnaExtraction(projectId, isSampleData, report);
     return { file: record, idmlReport: report, designDnaExtraction };
   }
@@ -675,7 +704,12 @@ export async function ingestBufferImpl(
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
       isSampleData,
     };
-    await host.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes }, { article });
+    await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { bytes: immutableBytes },
+      extras: { article },
+    });
     return { file: record, article };
   }
 
@@ -695,7 +729,11 @@ export async function ingestBufferImpl(
       statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
       isSampleData,
     };
-    await host.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes });
+    await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { bytes: immutableBytes },
+    });
     return { file: record };
   }
 
@@ -716,7 +754,11 @@ export async function ingestBufferImpl(
       statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
       isSampleData,
     };
-    await host.publishAndPersistAcceptedSource(projectId, record, { bytes: immutableBytes });
+    await host.publishAndPersistAcceptedSource({
+      projectId,
+      record,
+      input: { bytes: immutableBytes },
+    });
     return { file: record };
   }
 
