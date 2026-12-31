@@ -115,9 +115,14 @@ function readValidatedRestoreMarker(restoreMarker: string): string | null {
   return validateRestoreMarkerPayload(parsed);
 }
 
+export function readApplicationRestoreMarker(dataRoot: string): string | null {
+  const root = path.resolve(dataRoot);
+  return readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
+}
+
 export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
   const root = path.resolve(dataRoot);
-  const restoredId = readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
+  const restoredId = readApplicationRestoreMarker(root);
   if (restoredId) {
     return path.join(root, `approval-records-restored-${restoredId}.json`);
   }
@@ -135,7 +140,43 @@ async function isPrivateOwnedDirectory(dirPath: string): Promise<boolean> {
 }
 
 function hasExplicitApprovalKeyConfig(envKey?: string): boolean {
-  return Boolean(envKey || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY || process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE);
+  if (envKey) return true;
+  if (process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY) return true;
+  return Boolean(process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE);
+}
+
+function assertNoExternalOverridesWhileRestorePending(params: {
+  explicitAuthorityRoot: boolean;
+  envApprovalHmacKey?: string;
+}): void {
+  if (params.explicitAuthorityRoot) {
+    throw new Error(
+      'RESTORE_REPROVISION_REQUIRED: external executionAuthorityRoot cannot be bound while ' +
+      'application-restore-state-v1.json is present; run reprovision-restored first',
+    );
+  }
+  if (hasExplicitApprovalKeyConfig(params.envApprovalHmacKey)) {
+    throw new Error(
+      'RESTORE_REPROVISION_REQUIRED: external approval HMAC key overrides cannot be bound while ' +
+      'application-restore-state-v1.json is present; run reprovision-restored first',
+    );
+  }
+}
+
+export function resolveExecutionAuthorityRootForStartup(params: {
+  dataRoot: string;
+  configuredAuthorityRoot?: string;
+  envApprovalHmacKey?: string;
+}): string {
+  const restoreMarkerId = readApplicationRestoreMarker(params.dataRoot);
+  if (restoreMarkerId) {
+    assertNoExternalOverridesWhileRestorePending({
+      explicitAuthorityRoot: params.configuredAuthorityRoot !== undefined,
+      envApprovalHmacKey: params.envApprovalHmacKey,
+    });
+    return resolveDefaultExecutionAuthorityRoot(params.dataRoot);
+  }
+  return path.resolve(params.configuredAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(params.dataRoot));
 }
 
 async function createAutoApprovalKeyIfNeeded(dataRoot: string): Promise<string | undefined> {
@@ -196,6 +237,13 @@ export async function initializeAutoModeAuthority(params: {
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
+  if (readApplicationRestoreMarker(params.dataRoot)) {
+    assertNoExternalOverridesWhileRestorePending({
+      explicitAuthorityRoot: params.explicitAuthorityRoot,
+      envApprovalHmacKey: params.envApprovalHmacKey,
+    });
+    return undefined;
+  }
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,

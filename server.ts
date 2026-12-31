@@ -61,7 +61,7 @@ import {
   initializeAutoModeAuthority,
   initializeBoundServerStores,
   resolveApprovalStorePath,
-  resolveDefaultExecutionAuthorityRoot,
+  resolveExecutionAuthorityRootForStartup,
 } from './r01/server-startup-helpers.ts';
 import {
   createApiAuthMiddleware,
@@ -138,9 +138,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const executionAuthorityRoot = path.resolve(
-    options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
-  );
+  const executionAuthorityRoot = resolveExecutionAuthorityRootForStartup({
+    dataRoot,
+    configuredAuthorityRoot: options.executionAuthorityRoot,
+    envApprovalHmacKey: options.approvalHmacKey,
+  });
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
     automaticLocal: options.automaticLocal,

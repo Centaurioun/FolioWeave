@@ -12,6 +12,7 @@ import {
   ApplicationManifestSchema,
   BACKUP_MANIFEST,
   BackupManifestSchema,
+  LEGACY_APP_DISPOSITIONS,
   MAX_MANIFEST_BYTES,
   SOURCES,
   WORKSPACE,
@@ -198,6 +199,15 @@ async function verifyApplicationPayloadDirectories(payload: string): Promise<voi
   }
 }
 
+const SERIALIZED_APP_DISPOSITIONS = JSON.stringify(APP_DISPOSITIONS);
+const SERIALIZED_LEGACY_APP_DISPOSITIONS = JSON.stringify(LEGACY_APP_DISPOSITIONS);
+
+function hasSupportedApplicationDispositions(stores: ApplicationManifest['stores']): boolean {
+  const serialized = JSON.stringify(stores);
+  if (serialized === SERIALIZED_APP_DISPOSITIONS) return true;
+  return serialized === SERIALIZED_LEGACY_APP_DISPOSITIONS;
+}
+
 function assertValidApplicationManifest(request: {
   manifest: ApplicationManifest;
   maxBytes: number;
@@ -207,7 +217,7 @@ function assertValidApplicationManifest(request: {
   if (!hasMatchingManifestCounts({ manifest, maxBytes, maxFiles })) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
-  if (JSON.stringify(manifest.stores) !== JSON.stringify(APP_DISPOSITIONS)) {
+  if (!hasSupportedApplicationDispositions(manifest.stores)) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
 }

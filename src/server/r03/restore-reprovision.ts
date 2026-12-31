@@ -6,6 +6,7 @@ import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { openExecutionAuthority } from '../execution-authority-store.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../native-approval-key.ts';
 import { NativeJobStore } from '../native-job-store.ts';
+import { CLAIM_JOURNAL_FILENAME, CLAIM_WRITER_LOCK_FILENAME, isMissingFileError } from '../r02/claim-journal-io.ts';
 import { streamHashPrivateFileWithIdentity } from '../backup-verifier.ts';
 import { APPLICATION_RESTORE_STATE, MAX_MANIFEST_BYTES } from './backup-contracts.ts';
 import {
@@ -176,6 +177,44 @@ async function assertNoCarriedOverApprovalGrants(dataRoot: string): Promise<void
   }
 }
 
+function isPrivateOwnedDirectoryStat(stat: Stats): boolean {
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  if ((stat.mode & 0o077) !== 0) return false;
+  return ownedByCurrentUser(stat.uid);
+}
+
+async function assertNoCarriedOverApprovalClaims(dataRoot: string): Promise<void> {
+  const claimsRoot = join(dataRoot, 'approval-claims-v1');
+  let rootStat: Stats;
+  try {
+    rootStat = await lstat(claimsRoot);
+  } catch (error) {
+    if (isMissingFileError(error)) return;
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval-claims-v1 directory is unreadable', { cause: error });
+  }
+  if (!isPrivateOwnedDirectoryStat(rootStat)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval-claims-v1 directory is unsafe');
+  }
+  const lockStat = await lstat(join(claimsRoot, CLAIM_WRITER_LOCK_FILENAME)).catch((error: unknown) => {
+    if (isMissingFileError(error)) return undefined;
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval-claims-v1 writer lock is unreadable', { cause: error });
+  });
+  if (lockStat) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval-claims-v1 writer lock must not be present');
+  }
+  const journalPath = join(claimsRoot, CLAIM_JOURNAL_FILENAME);
+  if (!(await exists(journalPath))) return;
+  let bytes: Buffer;
+  try {
+    bytes = await readPrivateFile(journalPath, MAX_MANIFEST_BYTES, 'approval claims journal');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval-claims.journal is unsafe', { cause: error });
+  }
+  if (bytes.length > 0) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: carried-over approval claims must not remain before removing restore marker');
+  }
+}
+
 function matchesPinnedMarker(
   rechecked: { dev: number; ino: number; sizeBytes: number; sha256: string },
   marker: PinnedRestoreMarker,
@@ -206,6 +245,7 @@ export async function completeRestoreReprovision(
     await ensureAndVerifyFreshAuthority(authorityRoot, initializeIfMissing);
     await ensureAndVerifyApprovalKey(canonicalDataRoot, initializeIfMissing);
     await assertNoCarriedOverApprovalGrants(canonicalDataRoot);
+    await assertNoCarriedOverApprovalClaims(canonicalDataRoot);
 
     const rechecked = await streamHashPrivateFileWithIdentity(marker.markerPath, MAX_MANIFEST_BYTES, 'restore marker');
     if (!matchesPinnedMarker(rechecked, marker)) {

@@ -46,6 +46,7 @@ import {
   verifyPersistedApplicationPayloadForPublication,
   verifyPersistedLocalPayloadForPublication,
 } from './backup-inventory.ts';
+import { assertApplicationBackupQuiesced } from './backup-barriers.ts';
 import { acquireLocalDataLease } from './local-data-lease.ts';
 
 interface ArchiveEndpointLabels {
@@ -351,6 +352,7 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    await assertApplicationBackupQuiesced(source);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
