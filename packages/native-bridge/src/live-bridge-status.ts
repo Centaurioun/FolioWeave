@@ -367,3 +367,20 @@ export async function evaluateLiveNativeBridgeStatus(
 export function isBridgeFlagWritable(_mode: number): boolean {
   return (_mode & fsConstants.S_IWOTH) === 0;
 }
+
+const TRANSPORT_ERROR_NAMES = new Set([
+  'TargetResolutionError',
+  'RunnerSandboxError',
+  'HostPreflightError',
+  'HostLockConflictError',
+  'HostLockStateError',
+]);
+
+export function isNativeBridgeTransportError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (TRANSPORT_ERROR_NAMES.has(error.name)) return true;
+  const rawCode = (error as { code?: unknown }).code;
+  const code = typeof rawCode === 'string' ? rawCode : '';
+  if (/^(RUNNER_|HOST_|NATIVE_HOST_UNAVAILABLE)/.test(code)) return true;
+  return /(HOST_UNAVAILABLE|HOST_DIRTY|HOST_IN_MODAL|OSASCRIPT|APPLEEVENT|TARGET_DOCUMENT_NOT_FOUND)/i.test(error.message);
+}

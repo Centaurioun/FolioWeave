@@ -1561,9 +1561,10 @@
         getModalState() !== false || !docs || docs.length !== 1 || !isSafeInt(params.expectedNativeDocumentId)) {
       throw new Error("adjust-fit-scope-invalid");
     }
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
+    var allowUnsaved = params.allowUnsaved !== false;
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
     var docId = numericId(doc.id);
-    if (doc.saved !== false) throw new Error("adjust-fit-working-copy-required");
+    if (doc.saved === true && !params.expectedPath) throw new Error("adjust-fit-working-copy-required");
 
     var maxTrackingReduction = isSafeInt(params.maxTrackingReduction) && params.maxTrackingReduction >= 0
       ? Math.min(params.maxTrackingReduction, 15) : 10;
@@ -1576,6 +1577,7 @@
     var undoStack = [];
     var snapshots = [];
     var adjustments = [];
+    var savedUnit = app.scriptPreferences.measurementUnit;
 
     function revertAll() {
       for (var r = undoStack.length - 1; r >= 0; r--) {
@@ -1588,6 +1590,7 @@
     }
 
     try {
+      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
       for (var i = 0; i < targets.length; i++) {
         var t = targets[i], story = null;
         for (var j = 0; j < stories.length; j++) {
@@ -1727,6 +1730,10 @@
         rollbackReason: err && err.message ? String(err.message) : String(err),
         adjustments: []
       };
+    } finally {
+      try {
+        app.scriptPreferences.measurementUnit = savedUnit;
+      } catch (_eUnitRestore) {}
     }
   }
 
@@ -2628,6 +2635,8 @@
         writeHeartbeat(heartbeatPath, "composing-article", { articleId: art.articleId, storyId: art.targetStoryId });
         story.contents = "";
 
+        var pendingStyles = [];
+        var expectedParaIndex = 0;
         for (var bi = 0; bi < art.blocks.length; bi++) {
           var block = art.blocks[bi];
           if (block.kind === "table" && isArray(block.rows) && block.rows.length > 0) {
@@ -2644,22 +2653,32 @@
                   tbl.rows.item(rr).cells.item(cc).contents = String((rowCells && rowCells[cc]) || "");
                 }
               }
+              expectedParaIndex += 1;
             }
             continue;
           }
 
           var rawText = typeof block.text === "string" ? block.text.replace(/\r\n?|\n/g, "\u2028") : "";
           story.insertionPoints.item(-1).contents = bi > 0 ? ("\r" + rawText) : rawText;
-          var targetPara = story.paragraphs.item(-1);
-          applyParagraphStyleMapping(doc, targetPara, block, art.paragraphStyleMap || null);
-          applyInlineRunStyles(doc, targetPara, block.inlineRuns, art.characterStyleMap || null);
-
           if (isArray(block.footnotes) && block.footnotes.length > 0) {
             for (var fni = 0; fni < block.footnotes.length; fni++) {
               var fnSpec = block.footnotes[fni];
-              var fn = targetPara.insertionPoints.item(-1).footnotes.add();
+              var fn = story.insertionPoints.item(-1).footnotes.add();
               fn.texts.item(0).contents = String((fnSpec && fnSpec.text) || "");
             }
+          }
+          pendingStyles.push({ paraIndex: expectedParaIndex, block: block });
+          expectedParaIndex += 1;
+        }
+
+        // Apply paragraph & inline styles by exact paragraph index so empty spacer
+        // paragraphs (e.g. [prose, "", prose]) never clobber the preceding paragraph.
+        for (var psi = 0; psi < pendingStyles.length; psi++) {
+          var pending = pendingStyles[psi];
+          if (pending.paraIndex < story.paragraphs.length) {
+            var targetPara = story.paragraphs.item(pending.paraIndex);
+            applyParagraphStyleMapping(doc, targetPara, pending.block, art.paragraphStyleMap || null);
+            applyInlineRunStyles(doc, targetPara, pending.block.inlineRuns, art.characterStyleMap || null);
           }
         }
 
@@ -2780,6 +2799,17 @@
         var actualFound = null;
         if (exp.pageIndex !== undefined && isSafeInt(exp.pageIndex) && pagesOut[exp.pageIndex]) {
           actualFound = pagesOut[exp.pageIndex].pageLabel;
+        } else if (tocEntries.length > 0) {
+          for (var tei = 0; tei < tocEntries.length; tei++) {
+            var tocLine = tocEntries[tei];
+            if (tocLine === exp.label || tocLine.indexOf(exp.label + "\t") === 0 || tocLine.indexOf(exp.label + " ") === 0) {
+              var tabIdx = tocLine.lastIndexOf("\t");
+              var tail = tabIdx >= 0 ? tocLine.slice(tabIdx + 1) : tocLine.slice(exp.label.length);
+              var trimmedTail = tail.replace(/^\s+|\s+$/g, "");
+              if (trimmedTail.length > 0) actualFound = trimmedTail;
+              break;
+            }
+          }
         } else if (expPage && Object.prototype.hasOwnProperty.call(pageLabelMap, expPage)) {
           actualFound = expPage;
         }

@@ -1,9 +1,11 @@
 import { MeasuredOverflow } from '../packages/native-bridge/src/controlled-fit.ts';
 import {
   hasCachedLiveBridgeProbe,
+  isNativeBridgeTransportError,
   probeLiveNativeBridge,
   recordLiveBridgeExecutionResult,
 } from '../packages/native-bridge/src/live-bridge-status.ts';
+import { resolveDefaultInDesignAppName } from '../packages/native-bridge/src/indesign-discovery.ts';
 import path from 'node:path';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
@@ -143,13 +145,18 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
       }
       try {
         const result = await executeAuthorityRun(ctx, authority, input, productionFailures);
-        recordLiveBridgeExecutionResult(app, { ok: true });
+        recordLiveBridgeExecutionResult(app, {
+          ok: true,
+          appName: resolveDefaultInDesignAppName(),
+        });
         return result;
       } catch (error) {
-        recordLiveBridgeExecutionResult(app, {
-          ok: false,
-          reason: error instanceof Error ? error.message : String(error),
-        });
+        if (isNativeBridgeTransportError(error)) {
+          recordLiveBridgeExecutionResult(app, {
+            ok: false,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
         throw error;
       }
     },

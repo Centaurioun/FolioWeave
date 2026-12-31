@@ -22,9 +22,13 @@ import {
 } from '../packages/native-bridge/src/pilot-preflight.ts';
 import {
   evaluateLiveNativeBridgeStatus,
+  isNativeBridgeTransportError,
   recordLiveBridgeExecutionResult,
   recordLiveBridgeStatus,
 } from '../packages/native-bridge/src/live-bridge-status.ts';
+import { ComposedIdmlVerificationError } from '../packages/native-bridge/src/r12/native-verification-contracts.ts';
+import { RunnerSandboxError } from '../packages/native-bridge/src/r04/runner-types.ts';
+import { HostPreflightError } from '../packages/native-bridge/src/preflight.ts';
 import { placeDocxIntoNativeStory } from '../packages/native-bridge/src/story-placement-service.ts';
 import { buildDocxContentLedger, projectDocxLedgerParagraphs } from '../packages/docx-core/src/index.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -272,6 +276,20 @@ test('M1: live bridge status stays unprobed on fast poll and reflects live execu
     });
     assert.equal(manualUnauthorized.connected, true);
     assert.equal(manualUnauthorized.nativeMutationEnabled, false);
+
+    assert.equal(
+      isNativeBridgeTransportError(new ComposedIdmlVerificationError('NATIVE_OVERSET_DETECTED', 'overset')),
+      false,
+    );
+    assert.equal(isNativeBridgeTransportError(new Error('EXECUTION_AUTHORITY_SCOPE_STALE')), false);
+    assert.equal(
+      isNativeBridgeTransportError(new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'osascript failed')),
+      true,
+    );
+    assert.equal(
+      isNativeBridgeTransportError(new HostPreflightError('HOST_DIRTY_OPEN_DOCUMENTS', 'dirty')),
+      true,
+    );
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await releaseLeasedTestProjectRepository(repository);
