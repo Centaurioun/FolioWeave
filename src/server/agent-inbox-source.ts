@@ -26,16 +26,42 @@ interface VerifiedInboxRoot {
   readonly folder: BigIntStats;
 }
 
+export interface InboxFileTarget {
+  readonly root: string;
+  readonly workspace: string;
+  readonly name: string;
+  readonly reference: string;
+  readonly folders?: readonly string[];
+}
+
+export interface InboxSnapshotDigestBinding {
+  readonly snapshot: string;
+  readonly reference: string;
+  readonly sourceSha256: string;
+  readonly bindingDigest: string;
+}
+
+export function bindInboxManuscriptSnapshot(
+  snapshot: string,
+  reference: string,
+  sourceSha256: string,
+): InboxSnapshotDigestBinding {
+  return {
+    snapshot,
+    reference,
+    sourceSha256,
+    bindingDigest: fingerprint(['inbox-manuscript-snapshot-v1', snapshot, reference, sourceSha256]),
+  };
+}
+
 function isNormalizedAbsoluteRoot(selection: Pick<InboxSelectionRequest, 'root'>): boolean {
-  if (!selection.root) return false;
-  if (!path.isAbsolute(selection.root)) return false;
+  if (!selection.root || !path.isAbsolute(selection.root)) return false;
   return path.resolve(selection.root) === selection.root;
 }
 
 function overlapsWorkspace(selection: Pick<InboxSelectionRequest, 'root' | 'workspace'>): boolean {
-  if (selection.root === selection.workspace) return true;
-  if (selection.root.startsWith(selection.workspace + '/')) return true;
-  return selection.workspace.startsWith(selection.root + '/');
+  const { root, workspace } = selection;
+  return root === workspace || root.startsWith(workspace + '/') || workspace.startsWith(root + '/');
 }
 
 function isSafeInboxRootPath(selection: ResolvedInboxSelection): boolean {
@@ -47,8 +73,7 @@ function isSafeInboxRootPath(selection: ResolvedInboxSelection): boolean {
 
 function isAllowedInboxFilename(selection: Pick<InboxSelectionRequest, 'name'>, pattern: RegExp): boolean {
   const { name } = selection;
-  if (name !== path.basename(name)) return false;
-  if (name.includes('\\') || name.trim() !== name) return false;
+  if (name !== path.basename(name) || name.includes('\\') || name.trim() !== name) return false;
   if (name.startsWith('.') || name.startsWith('~$')) return false;
   return pattern.test(name);
 }
@@ -63,25 +88,22 @@ function isValidOpenFileStat(info: BigIntStats, folder: BigIntStats, limit: bigi
   return info.size > 0n && info.size <= limit;
 }
 
+function isSafeFolderSegment(segment: string): boolean {
+  return Boolean(segment && segment.trim() === segment && !/^(?:\.|~\$)|[\x00-\x1f\x7f-\x9f/\\]/.test(segment));
+}
+
 export async function inboxParent(root: string, folders: readonly string[]) {
   if (folders.length > 7) throw new Error('INBOX_LIMIT');
   let dir = root;
   const chain: string[][] = [];
   const base = await lstat(root, { bigint: true });
+  const expectedUid = BigInt(process.getuid!());
   for (const segment of ['', ...folders]) {
-    if (
-      chain.length &&
-      (!segment || segment.trim() !== segment || /^(?:\.|~\$)|[\x00-\x1f\x7f-\x9f/\\]/.test(segment))
-    )
-      throw new Error('UNSAFE_INBOX');
+    if (chain.length && !isSafeFolderSegment(segment)) throw new Error('UNSAFE_INBOX');
     dir = path.join(dir, segment);
     const stat = await lstat(dir, { bigint: true });
-    if (
-      !isOwnedSafeDirectory(stat, BigInt(process.getuid!())) ||
-      stat.dev !== base.dev ||
-      (await realpath(dir)) !== dir
-    )
-      throw new Error('UNSAFE_INBOX');
+    const sameFs = stat.dev === base.dev && (await realpath(dir)) === dir;
+    if (!isOwnedSafeDirectory(stat, expectedUid) || !sameFs) throw new Error('UNSAFE_INBOX');
     chain.push([segment, String(stat.dev), String(stat.ino)]);
   }
   return { dir, identity: fingerprint(chain) };
@@ -163,25 +185,27 @@ async function withInboxFile<T>(
   pattern: RegExp,
   limit: bigint,
   read: (file: FileHandle, size: number) => Promise<T>,
-  root: string,
-  workspace: string,
-  name: string,
-  reference: string,
-  folders: readonly string[] = [],
-) {
-  const selection: InboxSelectionRequest = { root, workspace, name, reference };
+  target: InboxFileTarget,
+): Promise<T> {
+  const folders = target.folders ?? [];
+  const selection: InboxSelectionRequest = {
+    root: target.root,
+    workspace: target.workspace,
+    name: target.name,
+    reference: target.reference,
+  };
   const verifiedRoot = await validateInboxSelection(selection, pattern);
-  const parent = await inboxParent(root, folders);
+  const parent = await inboxParent(target.root, folders);
   const bound = { ...selection, parent: folders.length ? parent.identity : undefined };
   const file = await open(
-    path.join(parent.dir, name),
+    path.join(parent.dir, target.name),
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
     const size = await verifyOpenFileIdentity(file, verifiedRoot, bound, limit);
     const result = await read(file, size);
     await verifyOpenFileIdentity(file, verifiedRoot, bound, limit);
-    if ((await inboxParent(root, folders)).identity !== parent.identity) throw new Error('INBOX_CHANGED');
+    if ((await inboxParent(target.root, folders)).identity !== parent.identity) throw new Error('INBOX_CHANGED');
     await verifyInboxRootUnchanged(verifiedRoot);
     return result;
   } finally {
@@ -192,9 +216,23 @@ async function withInboxFile<T>(
 export async function readInboxSelection(
   root: string, workspace: string, name: string, reference: string, folders: readonly string[] = [],
 ) {
-  const bytes = await withInboxFile(ALLOWED_EXTENSION_PATTERN, MAX_INBOX_FILE_BYTES,
-    readAllBytes, root, workspace, name, reference, folders);
+  const bytes = await withInboxFile(ALLOWED_EXTENSION_PATTERN, MAX_INBOX_FILE_BYTES, readAllBytes, {
+    root, workspace, name, reference, folders,
+  });
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+export async function readInboxSelectionBound(
+  target: InboxFileTarget,
+  expectedSha256?: string,
+) {
+  const loaded = await readInboxSelection(
+    target.root, target.workspace, target.name, target.reference, target.folders ?? [],
+  );
+  if (expectedSha256 && loaded.sha256 !== expectedSha256.toLowerCase()) {
+    throw new Error('INBOX_SOURCE_CHANGED');
+  }
+  return loaded;
 }
 
 async function hashLink(file: FileHandle, size: number) {
@@ -213,14 +251,16 @@ async function hashLink(file: FileHandle, size: number) {
 export function fingerprintInboxLink(
   root: string, workspace: string, name: string, reference: string, folders: readonly string[],
 ) {
-  return withInboxFile(LINK_EXTENSION_PATTERN, MAX_LINK_BYTES, hashLink,
-    root, workspace, name, reference, folders);
+  return withInboxFile(LINK_EXTENSION_PATTERN, MAX_LINK_BYTES, hashLink, {
+    root, workspace, name, reference, folders,
+  });
 }
 
 // Native layouts are fingerprinted as opaque data. This does not enable INDD import.
 export function fingerprintInboxLayout(
   root: string, workspace: string, name: string, reference: string, folders: readonly string[],
 ) {
-  return withInboxFile(/\.(indd|idml)$/i, MAX_LINK_BYTES, hashLink,
-    root, workspace, name, reference, folders);
+  return withInboxFile(/\.(indd|idml)$/i, MAX_LINK_BYTES, hashLink, {
+    root, workspace, name, reference, folders,
+  });
 }
