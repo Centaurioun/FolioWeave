@@ -303,6 +303,7 @@ function buildPreparedTable(ctx: TableBuildContext): BuildTableInternalResult {
       unsupportedConstructs: findings,
       gridColumnCount: acc.expectedRowGridWidth ?? 0,
       cellSourceMap: acc.cellSourceMap,
+      ...(acc.headerRowIndices.length > 0 ? { headerRowIndices: acc.headerRowIndices } : {}),
     },
     computedTableText: acc.computedRowTexts.join('\n'),
     observedMerges: acc.observedMerges,
