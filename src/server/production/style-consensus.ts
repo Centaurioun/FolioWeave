@@ -220,6 +220,48 @@ export interface ReferenceStyleVoteSummary {
   supportingSha256s: string[];
 }
 
+function deduplicateReportsBySha(reports: readonly IdmlInspectionReport[]): {
+  uniqueReports: Map<string, IdmlInspectionReport>;
+  deduplicatedDuplicateFiles: number;
+} {
+  const uniqueReports = new Map<string, IdmlInspectionReport>();
+  let deduplicatedDuplicateFiles = 0;
+  for (const report of reports) {
+    const sha = report.sha256.toLowerCase();
+    if (uniqueReports.has(sha)) {
+      deduplicatedDuplicateFiles += 1;
+      continue;
+    }
+    uniqueReports.set(sha, report);
+  }
+  return { uniqueReports, deduplicatedDuplicateFiles };
+}
+
+function tallyReportStyleVotes(
+  sha: string,
+  report: IdmlInspectionReport,
+  tally: Map<string, ReferenceStyleVoteSummary>,
+): void {
+  const seenInReport = new Set<string>();
+  for (const style of report.styles) {
+    const key = fingerprint([style.kind, style.fontFamily, style.pointSize, style.leading]);
+    if (seenInReport.has(key)) continue;
+    seenInReport.add(key);
+    const existing = tally.get(key) ?? {
+      signatureKey: key,
+      kind: style.kind,
+      fontFamily: style.fontFamily,
+      pointSize: style.pointSize,
+      leading: style.leading,
+      voteCount: 0,
+      supportingSha256s: [],
+    };
+    existing.voteCount += 1;
+    existing.supportingSha256s.push(sha);
+    tally.set(key, existing);
+  }
+}
+
 /**
  * P29 Style Consensus across reference IDML reports:
  * - Identical SHA-256 bytes can cast AT MOST ONE independent vote regardless of filename.
@@ -232,37 +274,10 @@ export function collectReferenceStyleConsensus(
   deduplicatedDuplicateFiles: number;
   votes: ReferenceStyleVoteSummary[];
 } {
-  const uniqueReports = new Map<string, IdmlInspectionReport>();
-  let deduplicatedDuplicateFiles = 0;
-  for (const report of reports) {
-    const sha = report.sha256.toLowerCase();
-    if (uniqueReports.has(sha)) {
-      deduplicatedDuplicateFiles += 1;
-      continue;
-    }
-    uniqueReports.set(sha, report);
-  }
-
+  const { uniqueReports, deduplicatedDuplicateFiles } = deduplicateReportsBySha(reports);
   const tally = new Map<string, ReferenceStyleVoteSummary>();
   for (const [sha, report] of uniqueReports.entries()) {
-    const seenInReport = new Set<string>();
-    for (const style of report.styles) {
-      const key = fingerprint([style.kind, style.fontFamily, style.pointSize, style.leading]);
-      if (seenInReport.has(key)) continue;
-      seenInReport.add(key);
-      const existing = tally.get(key) ?? {
-        signatureKey: key,
-        kind: style.kind,
-        fontFamily: style.fontFamily,
-        pointSize: style.pointSize,
-        leading: style.leading,
-        voteCount: 0,
-        supportingSha256s: [],
-      };
-      existing.voteCount += 1;
-      existing.supportingSha256s.push(sha);
-      tally.set(key, existing);
-    }
+    tallyReportStyleVotes(sha, report, tally);
   }
 
   const votes = [...tally.values()].sort(

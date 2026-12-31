@@ -191,6 +191,32 @@ function compareUnscheduledEntries(
   return a.article.articleId.localeCompare(b.article.articleId);
 }
 
+function placePinnedEntries(
+  sorted: readonly UnscheduledEntry[],
+  totalCount: number,
+): { slots: Array<UnscheduledEntry | undefined>; floating: UnscheduledEntry[] } {
+  const slots = Array.from<UnscheduledEntry | undefined>({ length: totalCount });
+  const floating: UnscheduledEntry[] = [];
+  for (const entry of sorted) {
+    const pos = entry.articleLock?.lockedPosition;
+    const isBoundedPin = pos !== undefined && pos >= 1 && pos <= totalCount;
+    if (isBoundedPin && !slots[pos - 1]) {
+      slots[pos - 1] = entry;
+    } else {
+      floating.push(entry);
+    }
+  }
+  return { slots, floating };
+}
+
+function fillFloatingEntries(
+  slots: Array<UnscheduledEntry | undefined>,
+  floating: readonly UnscheduledEntry[],
+): UnscheduledEntry[] {
+  let floatCursor = 0;
+  return slots.map((slot) => slot ?? floating[floatCursor++]!);
+}
+
 export function orderUnscheduledEntries(
   unscheduledEntries: readonly UnscheduledEntry[],
   sectionConstraintById: ReadonlyMap<string, IssueSectionConstraint>,
@@ -198,22 +224,6 @@ export function orderUnscheduledEntries(
   const sorted = [...unscheduledEntries].sort((a, b) =>
     compareUnscheduledEntries(a, b, sectionConstraintById),
   );
-  const finalOrdered: UnscheduledEntry[] = new Array(unscheduledEntries.length);
-  const floatingEntries: UnscheduledEntry[] = [];
-
-  for (const entry of sorted) {
-    const pos = entry.articleLock?.lockedPosition;
-    const isBoundedPin = pos !== undefined && pos >= 1 && pos <= unscheduledEntries.length;
-    if (isBoundedPin && !finalOrdered[pos - 1]) {
-      finalOrdered[pos - 1] = entry;
-    } else {
-      floatingEntries.push(entry);
-    }
-  }
-
-  let floatCursor = 0;
-  for (let idx = 0; idx < finalOrdered.length; idx++) {
-    if (!finalOrdered[idx]) finalOrdered[idx] = floatingEntries[floatCursor++]!;
-  }
-  return finalOrdered;
+  const { slots, floating } = placePinnedEntries(sorted, unscheduledEntries.length);
+  return fillFloatingEntries(slots, floating);
 }
