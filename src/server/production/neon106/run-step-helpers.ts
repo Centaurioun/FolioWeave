@@ -498,6 +498,7 @@ export async function finalizeComposeOffer(ctx: {
   repo: ProjectRepository;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
+  expectedStyleProfile?:string;
   styleHistoryInput: Parameters<typeof styleConsensus>[3] | undefined;
   recipeOverrides: Parameters<typeof styleConsensus>[4];
 }): Promise<StepResult> {
@@ -505,6 +506,9 @@ export async function finalizeComposeOffer(ctx: {
   const history = styleHistoryInput
     ? await styleConsensus(root, repo, selected, styleHistoryInput, recipeOverrides)
     : null;
+  if(ctx.expectedStyleProfile && history?.profile?.digest!==ctx.expectedStyleProfile) {
+    return makeStopResult(selection,'review-style-profile',{...selected,next:'preview_issue_style_history'});
+  }
   if (history && !history.overrides) {
     return makeStopResult(selection, 'review-style-conflicts', {
       ...selected,
