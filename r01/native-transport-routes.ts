@@ -15,7 +15,7 @@ import { runNativeReadinessDispatch } from './neon106/native-readiness-dispatch.
 
 export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): void {
   const {
-    app,
+    registerRoute,
     nativeChannel,
     nativeDiscovery,
     localPairing,
@@ -27,8 +27,10 @@ export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): v
     isDiscoveryStatusReadRequest,
   } = ctx;
 
-  app.post(
+  registerRoute(
+    'post',
     '/api/native-channel/report',
+    { readOnly: false },
     express.raw({ type: 'application/json', limit: MAX_CHANNEL_REPORT_BYTES }),
     wrapWriterRoute(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -64,7 +66,7 @@ export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): v
     nativeProofAllowed: false,
   } as const;
 
-  app.get('/api/native-discovery/operator-status', async (req, res) => {
+  registerRoute('get', '/api/native-discovery/operator-status', { readOnly: true }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
@@ -87,7 +89,7 @@ export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): v
     });
   });
 
-  app.get('/api/native-discovery/sessions', async (req, res) => {
+  registerRoute('get', '/api/native-discovery/sessions', { readOnly: true }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...operatorCapabilities });
@@ -106,13 +108,15 @@ export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): v
     }
   });
 
-  app.options('/api/native-discovery/report', (_req, res) => {
+  registerRoute('options', '/api/native-discovery/report', { readOnly: false }, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(405).json({ error: 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED', ...DISCOVERY_DISABLED });
   });
 
-  app.post(
+  registerRoute(
+    'post',
     '/api/native-discovery/report',
+    { readOnly: false },
     handleDiscoveryRawBodyMiddleware(ctx),
     wrapWriterRoute(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -144,7 +148,7 @@ export function registerPreJsonNativeTransportRoutes(ctx: ServerRouteContext): v
 
 export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): void {
   const {
-    app,
+    registerRoute,
     localPairing,
     nativeChannel,
     nativeDiscovery,
@@ -157,7 +161,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     isDiscoveryStatusReadRequest,
   } = ctx;
 
-  app.post('/api/native-discovery/activation', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/native-discovery/activation', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) {
       return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...DISCOVERY_DISABLED });
@@ -192,7 +196,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     }
   }));
 
-  app.post('/api/native-discovery/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/native-discovery/sessions/:sessionId/revoke', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryRequest(req)) {
       return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...DISCOVERY_DISABLED });
@@ -216,7 +220,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     }
   }));
 
-  app.get('/api/native-discovery/sessions/:sessionId', async (req, res) => {
+  registerRoute('get', '/api/native-discovery/sessions/:sessionId', { readOnly: true }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'NATIVE_DISCOVERY_OWNER_ORIGIN_REQUIRED', ...DISCOVERY_DISABLED });
@@ -247,7 +251,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
   const channelIssueAttempts = new Map<string, { startedAt: number; count: number }>();
   const channelDisabled = { nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
 
-  app.post('/api/native-channel/pilot-activation', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/native-channel/pilot-activation', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...channelDisabled });
@@ -282,7 +286,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     }
   }));
 
-  app.post('/api/native-channel/sessions/:sessionId/revoke', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/native-channel/sessions/:sessionId/revoke', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...channelDisabled });
@@ -302,7 +306,7 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     }
   }));
 
-  app.get('/api/native-channel/sessions/:jobId', async (req, res) => {
+  registerRoute('get', '/api/native-channel/sessions/:jobId', { readOnly: true }, async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_CHANNEL_OWNER_ORIGIN_REQUIRED', ...channelDisabled });
@@ -310,14 +314,19 @@ export function registerPostJsonNativeTransportRoutes(ctx: ServerRouteContext): 
     if (!localPairing.authenticate(getCookie(req, 'folio_local_session'))) {
       return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', ...channelDisabled });
     }
-    const status = await nativeChannel.status(req.params.jobId);
-    if (!status) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...channelDisabled });
-    return res.json(status);
+    try {
+      const status = await nativeChannel.status(req.params.jobId);
+      if (!status) return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...channelDisabled });
+      return res.json(status);
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) return next(error);
+      return res.status(404).json({ error: 'CHANNEL_SESSION_NOT_FOUND', ...channelDisabled });
+    }
   });
 
   // Synthetic readiness only. The route resolves IDs through current application state,
   // requires a paired same-origin loopback session, and never enables native inspection or mutation.
-  app.post('/api/native-readiness', async (req, res) => {
+  registerRoute('post', '/api/native-readiness', { readOnly: false }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_READINESS_ORIGIN_REQUIRED', nativeInspectionAvailable: false, nativeMutationEnabled: false });

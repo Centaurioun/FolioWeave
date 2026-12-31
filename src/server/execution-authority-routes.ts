@@ -25,6 +25,7 @@ export interface ExecutionAuthorityRouteDependencies {
   runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
   wrapRoute?: (handler: RequestHandler) => RequestHandler;
   assertWritable?: () => void;
+  registerPost?: (routePath: string, ...handlers: RequestHandler[]) => void;
 }
 
 const READ_ONLY_ACTIONS = new Set<keyof typeof schemas>(['status', 'recovery-binding']);
@@ -57,10 +58,10 @@ function sendFailure(res: Response, status: number, error: string) {
 export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
   const base = '/api/operations/execution-authority';
   const wrapRoute = deps.wrapRoute ?? ((handler: RequestHandler) => handler);
-  app.use(base, strictJsonPreflightMiddleware);
+  const registerPost = deps.registerPost ?? ((routePath: string, ...handlers: RequestHandler[]) => app.post(routePath, ...handlers));
   function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
     const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
-    app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
+    registerPost(`${base}/${action}`, strictJsonPreflightMiddleware, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
       const runHandler = async () => {
         const actorId = await deps.authenticate(req);

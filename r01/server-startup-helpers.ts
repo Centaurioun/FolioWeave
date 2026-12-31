@@ -39,6 +39,12 @@ import { validateIssueCompositionOutput } from '../src/server/issue-composition-
 import { reconcileEditorialContent } from '../src/server/editorial-reconciliation.ts';
 import { requireCurrentProfile } from '../src/server/production/profile-identity.ts';
 import type { EnsureSourceArtifactForFileFn, PersistCommittedSourceArtifactFn } from './server-context.ts';
+import {
+  createReadOnlyApprovalClaimJournal,
+  createReadOnlyLocalApprovalStore,
+  createReadOnlyLocalArtifactStore,
+  createReadOnlyNativeJobStore,
+} from './read-only-store-facades.ts';
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
 const RESTORE_MARKER_KEYS = 'approvalStoreId|authorizationResetRequired|format|schemaVersion';
@@ -287,9 +293,17 @@ export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
     ...fenceOption,
   });
 
+  if (readOnly) {
+    return {
+      jobStore: createReadOnlyNativeJobStore(jobStore),
+      artifactStore: createReadOnlyLocalArtifactStore(artifactStore),
+      approvalStore: createReadOnlyLocalApprovalStore(approvalStore),
+      claimJournal: createReadOnlyApprovalClaimJournal(claimJournal),
+    };
+  }
   const stores = { jobStore, artifactStore, approvalStore, claimJournal };
   bindStoreFenceTokens(stores, writerFenceToken);
-  if (!readOnly) await loadAndRecoverBoundStores(stores, repository);
+  await loadAndRecoverBoundStores(stores, repository);
   return stores;
 }
 

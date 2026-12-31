@@ -158,8 +158,24 @@ export interface ServerRouteOptions {
   inspectIdmlForPreview?: PreviewIssuePlanOptimizationOptions['inspectIdml'];
 }
 
+export type ApiRouteMethod = 'get' | 'post' | 'put' | 'patch' | 'delete' | 'options';
+
+export interface RegisteredApiRoute {
+  readonly method: Uppercase<ApiRouteMethod>;
+  readonly path: string;
+  readonly readOnly: boolean;
+}
+
+export type RegisterApiRouteFn = (
+  method: ApiRouteMethod,
+  path: string,
+  options: { readOnly: boolean },
+  ...handlers: express.RequestHandler[]
+) => void;
+
 export interface ServerRouteContext {
   app: express.Express;
+  registerRoute: RegisterApiRouteFn;
   repository: ProjectRepository;
   artifactStore: LocalArtifactStore;
   jobStore: NativeJobStore;

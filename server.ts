@@ -66,10 +66,14 @@ import {
 import {
   createApiAuthMiddleware,
   createApiErrorHandler,
+  createApiRouteRegistrar,
+  createCanonicalApiPathMiddleware,
   createLoopbackOriginGuards,
-  createReadOnlyApiGate,
+  createReadOnlyUnmatchedApiFallback,
   installWriterRouteWrapper,
+  isApiRequestPath,
 } from './r01/server-security-middleware.ts';
+import { createReadOnlyNativeDiscoverySessionStore } from './r01/read-only-store-facades.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
@@ -79,6 +83,7 @@ export interface AppServerOptions {
   claimJournal?: ApprovalClaimJournal;
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
+  localPairing?: LocalPairing;
   pairingSecret?: string;
   localMode?: LocalExecutionMode;
   automaticLocal?: boolean;
@@ -178,7 +183,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
 
   const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
-  const localPairing = new LocalPairing(
+  const localPairing = options.localPairing ?? new LocalPairing(
     bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
     { now: options.now },
   );
@@ -201,13 +206,20 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     materializationWorkspace,
     now: options.now,
   });
-  const nativeDiscovery = new NativeDiscoverySessionStore(
+  const rawNativeDiscovery = new NativeDiscoverySessionStore(
     path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
     {
       now: options.now,
-      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      enabled: readOnly
+        ? false
+        : (options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1'),
+      ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
     },
   );
+  const nativeDiscovery = readOnly
+    ? createReadOnlyNativeDiscoverySessionStore(rawNativeDiscovery)
+    : rawNativeDiscovery;
   if (!readOnly) {
     await nativeDiscovery.load();
     assertProjectRepositoryWritable(repository);
@@ -234,17 +246,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
 
   const assertWritable = () => {
-    if (!readOnly) assertProjectRepositoryWritable(repository);
+    if (readOnly) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    assertProjectRepositoryWritable(repository);
   };
   const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly);
+  const { registerRoute, registeredRoutes } = createApiRouteRegistrar(app, readOnly);
 
+  app.use(createCanonicalApiPathMiddleware());
   app.use(createApiAuthMiddleware({
     localApiToken,
     bootSecret,
     localPairing,
     isStandardLoopbackApiRequest: originGuards.isStandardLoopbackApiRequest,
   }));
-  if (readOnly) app.use(createReadOnlyApiGate());
 
   const { persistCommittedSourceArtifact, ensureSourceArtifactForFile } = createArtifactPersistenceHelpers({
     repository,
@@ -260,6 +274,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
 
   const routeContext: ServerRouteContext = {
     app,
+    registerRoute,
     repository,
     artifactStore,
     jobStore,
@@ -302,6 +317,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   registerExecutionAuthorityDomainRoutes(routeContext);
   registerOperationsRoutes(routeContext);
   registerRenderAndAiRoutes(routeContext);
+  app.locals.registeredApiRoutes = Object.freeze([...registeredRoutes]);
+  if (readOnly) app.use(createReadOnlyUnmatchedApiFallback());
   app.use(createApiErrorHandler());
   return app;
 }
@@ -345,7 +362,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      if (isApiRequestPath(req)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -361,7 +378,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    if (isApiRequestPath(req)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);

@@ -26,10 +26,10 @@ import {
 import { executeAuthorityRun } from './neon106/execution-authority-execute.ts';
 
 function registerLocalIdentityRoutes(ctx: ServerRouteContext): void {
-  const { app, localPairing, options, isSameOriginLoopbackBrowserRequest, isDiscoveryStatusReadRequest } = ctx;
+  const { registerRoute, localPairing, options, isSameOriginLoopbackBrowserRequest, isDiscoveryStatusReadRequest } = ctx;
 
   // Local pairing authenticates possession of a configured workstation secret, not an OS account.
-  app.get('/api/local-identity/status', (req, res) => {
+  registerRoute('get', '/api/local-identity/status', { readOnly: true }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isDiscoveryStatusReadRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -43,7 +43,7 @@ function registerLocalIdentityRoutes(ctx: ServerRouteContext): void {
     });
   });
 
-  app.post('/api/local-identity/pair', (req, res) => {
+  registerRoute('post', '/api/local-identity/pair', { readOnly: false }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -71,7 +71,7 @@ function registerLocalIdentityRoutes(ctx: ServerRouteContext): void {
     return res.json({ paired: true, actorId: paired.identity.actorId, expiresAt: paired.identity.expiresAt });
   });
 
-  app.post('/api/local-identity/unpair', (req, res) => {
+  registerRoute('post', '/api/local-identity/unpair', { readOnly: false }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
@@ -104,6 +104,7 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
   registerNativeProofAndDeliveryRoutes(ctx, productionFailures);
 
   registerExecutionAuthorityRoutes(app, {
+    registerPost: (routePath, ...handlers) => ctx.registerRoute('post', routePath, { readOnly: false }, ...handlers),
     authenticate: (req) =>
       isSameOriginLoopbackBrowserRequest(req)
         ? localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId ?? null

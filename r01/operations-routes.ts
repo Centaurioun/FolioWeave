@@ -640,21 +640,21 @@ async function handleAdmitOperationRequest(ctx: ServerRouteContext, req: express
 }
 
 export function registerOperationsRoutes(ctx: ServerRouteContext): void {
-  ctx.app.post('/api/operations/approvals', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/operations/approvals', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleCreateApprovalRequest(ctx, req, res),
   ));
-  ctx.app.post('/api/operations/approvals/:approvalId/revoke', ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/operations/approvals/:approvalId/revoke', { readOnly: false }, ctx.wrapWriterRoute((req, res) =>
     handleRevokeApprovalRequest(ctx, req, res),
   ));
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
-  ctx.app.post('/api/operations/validate', (req, res) => handleValidateOperationRequest(ctx, req, res));
+  ctx.registerRoute('post', '/api/operations/validate', { readOnly: false }, (req, res) => handleValidateOperationRequest(ctx, req, res));
   // Atomic single-use approval consumption + durable queued job admission (Option B).
   // Preserves nativeCommandDispatches: 0 and never dispatches directly without ExecutionCoordinator.
-  ctx.app.post('/api/operations/admit', ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/operations/admit', { readOnly: false }, ctx.wrapWriterRoute((req, res) =>
     handleAdmitOperationRequest(ctx, req, res),
   ));
 
-  ctx.app.get('/api/operations/native-bridge/status', async (req, res) => {
+  ctx.registerRoute('get', '/api/operations/native-bridge/status', { readOnly: true }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!ctx.isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_NATIVE_BRIDGE_ORIGIN_REQUIRED' });
@@ -663,7 +663,7 @@ export function registerOperationsRoutes(ctx: ServerRouteContext): void {
     return res.json(evaluation);
   });
 
-  ctx.app.post('/api/operations/native-bridge/probe', async (req, res) => {
+  ctx.registerRoute('post', '/api/operations/native-bridge/probe', { readOnly: false }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_NATIVE_BRIDGE_ORIGIN_REQUIRED' });

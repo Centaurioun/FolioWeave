@@ -61,6 +61,7 @@ function isNonBlankString(value: unknown): value is string {
 export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   const {
     app,
+    registerRoute,
     repository,
     artifactStore,
     jobStore,
@@ -80,7 +81,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   } = ctx;
 
   // 1. GET /api/health
-  app.get('/api/health', async (req, res) => {
+  registerRoute('get', '/api/health', { readOnly: true }, async (req, res) => {
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();
     const indesignCaps = await indesignAdapter.capabilities();
@@ -140,12 +141,12 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // 2. GET /api/projects
-  app.get('/api/projects', (_req, res) => {
+  registerRoute('get', '/api/projects', { readOnly: true }, (_req, res) => {
     res.json({ projects: repository.listProjects() });
   });
 
   // 3. POST /api/projects
-  app.post('/api/projects', (req, res) => {
+  registerRoute('post', '/api/projects', { readOnly: false }, (req, res) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
       if (!isNonBlankString(name)) return res.status(400).json({ error: 'Proje adı (name) zorunludur.' });
@@ -161,7 +162,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // 4. GET /api/projects/:projectId
-  app.get('/api/projects/:projectId', (req, res) => {
+  registerRoute('get', '/api/projects/:projectId', { readOnly: true }, (req, res) => {
     const snap = repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snap) return res.status(404).json({ error: 'Proje bulunamadı.' });
     res.setHeader('Vary', 'Accept-Encoding');
@@ -176,7 +177,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // Read-only, project-scoped Story Flow analysis. Client values are selectors and freshness preconditions only.
-  app.post('/api/projects/:projectId/story-flow/analysis', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/story-flow/analysis', { readOnly: false }, (req, res) =>
     handleStoryFlowEndpoint({
       server: ctx,
       req,
@@ -188,7 +189,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   );
 
   // Continuation evaluation is read-only and never creates an approval, job, artifact, or native operation.
-  app.post('/api/projects/:projectId/story-flow/continuation', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/story-flow/continuation', { readOnly: false }, (req, res) =>
     handleStoryFlowEndpoint({
       server: ctx,
       req,
@@ -200,7 +201,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   );
 
   // Design DNA extraction, review lifecycle, era-drift, and editorial override trace endpoints
-  app.get('/api/projects/:projectId/design-dna', (req, res) => {
+  registerRoute('get', '/api/projects/:projectId/design-dna', { readOnly: true }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const hasEraId = Object.prototype.hasOwnProperty.call(req.query, 'eraId');
     const parsedEraId = hasEraId ? z.string().trim().min(1).max(80).safeParse(req.query.eraId) : null;
@@ -212,7 +213,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
-  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+  registerRoute('get', '/api/projects/:projectId/design-dna/bundle', { readOnly: true }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const eraId = isNonBlankString(req.query.eraId) ? req.query.eraId.trim() : undefined;
     try {
@@ -226,7 +227,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     }
   });
 
-  app.post('/api/projects/:projectId/design-dna/extract', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/design-dna/extract', { readOnly: false }, (req, res) =>
     handleDesignDnaMutation({
       server: ctx,
       req,
@@ -237,7 +238,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     }),
   );
 
-  app.post('/api/projects/:projectId/design-dna/rules/:ruleId/review', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/design-dna/rules/:ruleId/review', { readOnly: false }, (req, res) =>
     handleDesignDnaMutation({
       server: ctx,
       req,
@@ -248,7 +249,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     }),
   );
 
-  app.post('/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/design-dna/archetypes/:archetypeId/review', { readOnly: false }, (req, res) =>
     handleDesignDnaMutation({
       server: ctx,
       req,
@@ -259,7 +260,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     }),
   );
 
-  app.post('/api/projects/:projectId/design-dna/overrides', (req, res) =>
+  registerRoute('post', '/api/projects/:projectId/design-dna/overrides', { readOnly: false }, (req, res) =>
     handleDesignDnaMutation({
       server: ctx,
       req,
@@ -284,7 +285,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   }
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
-  app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
+  registerRoute('post', '/api/projects/:projectId/files', { readOnly: false }, upload.single('file'), async (req, res) => {
     try {
       const { projectId } = req.params;
       if (!req.file) return res.status(400).json({ error: 'Yüklenecek dosya (file) bulunamadı.' });
@@ -299,7 +300,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // 5b. POST /api/projects/:projectId/files/:fileId/artifact-sync
-  app.post('/api/projects/:projectId/files/:fileId/artifact-sync', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/projects/:projectId/files/:fileId/artifact-sync', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     if (!isStandardLoopbackApiRequest(req)) return res.status(403).json({ error: 'ARTIFACT_SYNC_LOCAL_ORIGIN_REQUIRED' });
     res.setHeader('Cache-Control', 'no-store');
     const { projectId, fileId } = req.params;
@@ -332,7 +333,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   }));
 
   // 6. POST /api/projects/:projectId/fixtures
-  app.post('/api/projects/:projectId/fixtures', async (req, res) => {
+  registerRoute('post', '/api/projects/:projectId/fixtures', { readOnly: false }, async (req, res) => {
     try {
       const { projectId } = req.params;
       const { fixtureKey } = req.body ?? {};
@@ -352,21 +353,21 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // 7. GET /api/files/:fileId/inspection
-  app.get('/api/files/:fileId/inspection', (req, res) => {
+  registerRoute('get', '/api/files/:fileId/inspection', { readOnly: true }, (req, res) => {
     const report = repository.getIdmlReport(req.params.fileId);
     if (!report) return res.status(404).json({ error: 'Bu dosya için IDML yapısal denetim raporu bulunamadı.' });
     return res.json(report);
   });
 
   // 8. GET /api/files/:fileId/articles
-  app.get('/api/files/:fileId/articles', (req, res) => {
+  registerRoute('get', '/api/files/:fileId/articles', { readOnly: true }, (req, res) => {
     const article = repository.getArticleByFileId(req.params.fileId);
     if (!article) return res.status(404).json({ error: 'Bu dosya için ayrıştırılmış DOCX makalesi bulunamadı.' });
     return res.json(article);
   });
 
   // 9. GET /api/files/:fileId/download
-  app.get('/api/files/:fileId/download', (req, res) => {
+  registerRoute('get', '/api/files/:fileId/download', { readOnly: true }, (req, res) => {
     if (!isSupportedDownloadRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
@@ -386,7 +387,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     return res.send(buf);
   });
 
-  app.get('/api/artifacts/:artifactId/download', async (req, res) => {
+  registerRoute('get', '/api/artifacts/:artifactId/download', { readOnly: true }, async (req, res) => {
     try {
       const metadata = await artifactStore.get(req.params.artifactId);
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });

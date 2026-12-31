@@ -572,33 +572,33 @@ async function handleStructuralDeliveryRequest(ctx: ServerRouteContext, req: exp
 }
 
 export function registerEditorialRoutes(ctx: ServerRouteContext): void {
-  const { app, repository, wrapWriterRoute } = ctx;
+  const { registerRoute, repository, wrapWriterRoute } = ctx;
 
-  app.post('/api/word-images', wrapWriterRoute((req, res) => handleWordImagesRequest(ctx, req, res)));
-  app.post('/api/word-revision-copy', wrapWriterRoute((req, res) => handleWordRevisionCopyRequest(ctx, req, res)));
-  app.get('/api/projects/:projectId/manuscript-comparison', (req, res) => handleManuscriptComparisonRequest(ctx, req, res));
-  app.get('/api/projects/:projectId/files/:fileId/word-review', (req, res) => handleWordReviewRequest(ctx, req, res));
-  app.get('/api/projects/:projectId/files/:fileId/manuscript-readiness', (req, res) =>
+  registerRoute('post', '/api/word-images', { readOnly: false }, wrapWriterRoute((req, res) => handleWordImagesRequest(ctx, req, res)));
+  registerRoute('post', '/api/word-revision-copy', { readOnly: false }, wrapWriterRoute((req, res) => handleWordRevisionCopyRequest(ctx, req, res)));
+  registerRoute('get', '/api/projects/:projectId/manuscript-comparison', { readOnly: true }, (req, res) => handleManuscriptComparisonRequest(ctx, req, res));
+  registerRoute('get', '/api/projects/:projectId/files/:fileId/word-review', { readOnly: true }, (req, res) => handleWordReviewRequest(ctx, req, res));
+  registerRoute('get', '/api/projects/:projectId/files/:fileId/manuscript-readiness', { readOnly: true }, (req, res) =>
     handleManuscriptReadinessRequest(ctx, req, res),
   );
-  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', (req, res) =>
+  registerRoute('get', '/api/projects/:projectId/articles/:articleId/compiled-manuscript', { readOnly: true }, (req, res) =>
     handleCompiledManuscriptRequest(ctx, req, res),
   );
-  app.post('/api/issue-plans/:id/compose-idml', wrapWriterRoute((req, res) => handleComposeIdmlRequest(ctx, req, res)));
-  app.get('/api/compositions/:id', (req, res) => handleGetCompositionRequest(ctx, req, res));
-  app.post('/api/issue-plans', (req, res) => handleCreateIssuePlanRequest(ctx, req, res));
-  app.get('/api/issue-plans/:id', (req, res) => {
+  registerRoute('post', '/api/issue-plans/:id/compose-idml', { readOnly: false }, wrapWriterRoute((req, res) => handleComposeIdmlRequest(ctx, req, res)));
+  registerRoute('get', '/api/compositions/:id', { readOnly: true }, (req, res) => handleGetCompositionRequest(ctx, req, res));
+  registerRoute('post', '/api/issue-plans', { readOnly: false }, (req, res) => handleCreateIssuePlanRequest(ctx, req, res));
+  registerRoute('get', '/api/issue-plans/:id', { readOnly: true }, (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
     return res.json({ plan });
   });
-  app.get('/api/issue-plans/:id/transitions', (req, res) => {
+  registerRoute('get', '/api/issue-plans/:id/transitions', { readOnly: true }, (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
     return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
   });
-  app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res) => handleOptimizePreviewRequest(ctx, req, res));
-  app.post('/api/projects/:id/issue-plans/joint-schedule', (req, res) => {
+  registerRoute('post', '/api/projects/:id/issue-plans/optimize-preview', { readOnly: false }, (req, res) => handleOptimizePreviewRequest(ctx, req, res));
+  registerRoute('post', '/api/projects/:id/issue-plans/joint-schedule', { readOnly: false }, (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       return res.json(evaluateJointIssuePlan(repository, req.params.id, req.body));
@@ -613,13 +613,15 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
       return res.status(422).json({ error: 'JOINT_PLANNER_FAILED', message: (error as Error).message });
     }
   });
-  app.patch('/api/issue-plans/:id', (req, res) => handlePatchIssuePlanRequest(ctx, req, res));
-  app.get('/api/issue-plans/:id/export', (req, res) => handleExportIssuePlanRequest(ctx, req, res));
-  app.post('/api/issue-image-review', (req, res) => handleIssueImageReviewRequest(ctx, req, res));
-  app.post('/api/linked-image-delivery', wrapWriterRoute((req, res) => handleLinkedImageDeliveryRequest(ctx, req, res)));
-  app.post('/api/structural-delivery', wrapWriterRoute((req, res) => handleStructuralDeliveryRequest(ctx, req, res)));
-  app.post(
+  registerRoute('patch', '/api/issue-plans/:id', { readOnly: false }, (req, res) => handlePatchIssuePlanRequest(ctx, req, res));
+  registerRoute('get', '/api/issue-plans/:id/export', { readOnly: true }, (req, res) => handleExportIssuePlanRequest(ctx, req, res));
+  registerRoute('post', '/api/issue-image-review', { readOnly: false }, (req, res) => handleIssueImageReviewRequest(ctx, req, res));
+  registerRoute('post', '/api/linked-image-delivery', { readOnly: false }, wrapWriterRoute((req, res) => handleLinkedImageDeliveryRequest(ctx, req, res)));
+  registerRoute('post', '/api/structural-delivery', { readOnly: false }, wrapWriterRoute((req, res) => handleStructuralDeliveryRequest(ctx, req, res)));
+  registerRoute(
+    'post',
     '/api/issue-plans/:id/production-output',
+    { readOnly: false },
     wrapWriterRoute((req, res) => handleProductionOutputRequest(ctx, req, res)),
   );
 }

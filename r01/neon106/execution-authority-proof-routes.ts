@@ -173,10 +173,10 @@ async function handleRetouchedRevisionRequest(ctx: ServerRouteContext, req: expr
 }
 
 export function registerTailAndRetouchRoutes(ctx: ServerRouteContext): void {
-  ctx.app.post('/api/tail-pages', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/tail-pages', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleTailPagesRequest(ctx, req, res),
   ));
-  ctx.app.post('/api/retouched-revision', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/retouched-revision', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleRetouchedRevisionRequest(ctx, req, res),
   ));
 }
@@ -254,7 +254,7 @@ async function handleNativeReadinessRequest(ctx: ServerRouteContext, req: expres
 }
 
 export function registerNativeReadinessRoute(ctx: ServerRouteContext): void {
-  ctx.app.post('/api/native-issue-readiness', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/native-issue-readiness', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleNativeReadinessRequest(ctx, req, res),
   ));
 }
@@ -656,10 +656,10 @@ export function registerNativeProofAndDeliveryRoutes(
   ctx: ServerRouteContext,
   productionFailures: Map<string, string | MeasuredOverflow>,
 ): void {
-  ctx.app.post('/api/native-proof-access', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/native-proof-access', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleNativeProofAccessRequest(ctx, productionFailures, req, res),
   ));
-  ctx.app.post('/api/native-issue-delivery', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
+  ctx.registerRoute('post', '/api/native-issue-delivery', { readOnly: false }, strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleNativeDeliveryRequest(ctx, req, res),
   ));
 }

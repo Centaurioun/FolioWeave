@@ -8,7 +8,7 @@ import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts
 import { canonicalJson, getCookie, type ServerRouteContext } from './server-context.ts';
 
 export function registerAiDisclosureRoute(ctx: ServerRouteContext): void {
-  ctx.app.get('/api/ai/disclosure', (_req, res) =>
+  ctx.registerRoute('get', '/api/ai/disclosure', { readOnly: true }, (_req, res) =>
     res.json({
       provider: 'Google Gemini API',
       purpose: AI_CONSENT_PURPOSE,
@@ -22,6 +22,7 @@ export function registerAiDisclosureRoute(ctx: ServerRouteContext): void {
 export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
   const {
     app,
+    registerRoute,
     repository,
     artifactStore,
     jobStore,
@@ -35,14 +36,21 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
 
   // Read-only, project-scoped projection for durable job history. Keep host/worker
   // lifecycle material private to the local job journal.
-  app.get('/api/render-jobs', async (req, res) => {
+  registerRoute('get', '/api/render-jobs', { readOnly: true }, async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     const projectId = req.query.projectId;
     if (typeof projectId !== 'string' || !projectId.trim()) {
       return res.status(400).json({ error: 'PROJECT_ID_REQUIRED' });
     }
     if (!repository.hasProject(projectId)) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
-    const jobs = (await jobStore.list())
+    let allJobs: Awaited<ReturnType<typeof jobStore.list>>;
+    try {
+      allJobs = await jobStore.list();
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) return next(error);
+      return res.json({ jobs: [] });
+    }
+    const jobs = allJobs
       .filter((job) => job.projectId === projectId)
       .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
       .map((job) => ({
@@ -58,7 +66,7 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
   });
 
   // 15. POST /api/render-jobs
-  app.post('/api/render-jobs', wrapWriterRoute(async (req, res) => {
+  registerRoute('post', '/api/render-jobs', { readOnly: false }, wrapWriterRoute(async (req, res) => {
     const liveStatus = await evaluateLiveNativeBridgeStatus(app, {
       automaticLocal: Boolean(app.locals.automaticLocal),
       localPairingEnabled: ctx.localPairing.enabled,
@@ -222,7 +230,7 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
   }));
 
   // 16. Explicit, short-lived consent and single-use Gemini request.
-  app.post('/api/ai/consent', (req, res) => {
+  registerRoute('post', '/api/ai/consent', { readOnly: false }, (req, res) => {
     const { projectId, articleId, disclosureVersion, confirmed } = req.body ?? {};
     if (confirmed !== true || disclosureVersion !== 'gemini-minimized-v1') return res.status(400).json({ error: 'AI_DISCLOSURE_CONFIRMATION_REQUIRED' });
     const normalizedProjectId = String(projectId || '');
@@ -235,12 +243,12 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
     return res.status(201).json({ grant, expiresInMs: 120000 });
   });
 
-  app.post('/api/ai/consent/revoke', (req, res) => {
+  registerRoute('post', '/api/ai/consent/revoke', { readOnly: false }, (req, res) => {
     const token = typeof req.body?.grant === 'string' ? req.body.grant : '';
     return res.json({ revoked: token ? aiConsentGrants.revoke(token) : false });
   });
 
-  app.post('/api/ai/suggest-article', async (req, res) => {
+  registerRoute('post', '/api/ai/suggest-article', { readOnly: false }, async (req, res) => {
     const { projectId, articleId, grant } = req.body ?? {};
     const normalizedProjectId = String(projectId || '');
     const project = repository.getProject(normalizedProjectId);

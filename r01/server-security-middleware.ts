@@ -9,27 +9,13 @@ import {
 import type { LocalPairing } from '../src/server/local-pairing.ts';
 import { isProjectWriterAuthorityError, withProjectWriterOperation } from '../src/server/writer-authority.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
-import { getCookie, LOCAL_SERVER_HOST } from './server-context.ts';
-
-export const READ_ONLY_API_ROUTES: ReadonlyArray<[string, RegExp]> = [
-  ['GET', /^\/api\/health$/],
-  ['GET', /^\/api\/projects$/],
-  ['GET', /^\/api\/projects\/[^/]+$/],
-  ['GET', /^\/api\/files\/[^/]+\/inspection$/],
-  ['GET', /^\/api\/files\/[^/]+\/articles$/],
-  ['GET', /^\/api\/files\/[^/]+\/download$/],
-  ['GET', /^\/api\/artifacts\/[^/]+\/download$/],
-  ['GET', /^\/api\/compositions\/[^/]+$/],
-  ['GET', /^\/api\/issue-plans\/[^/]+$/],
-  ['GET', /^\/api\/issue-plans\/[^/]+\/export$/],
-  ['GET', /^\/api\/render-jobs$/],
-  ['GET', /^\/api\/local-identity\/status$/],
-  ['GET', /^\/api\/native-discovery\/operator-status$/],
-  ['GET', /^\/api\/native-discovery\/sessions$/],
-  ['GET', /^\/api\/native-discovery\/sessions\/[^/]+$/],
-  ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/],
-  ['GET', /^\/api\/ai\/disclosure$/],
-];
+import {
+  getCookie,
+  LOCAL_SERVER_HOST,
+  type ApiRouteMethod,
+  type RegisterApiRouteFn,
+  type RegisteredApiRoute,
+} from './server-context.ts';
 
 function assertValidServerPort(port: number | undefined): void {
   if (port === undefined) return;
@@ -74,7 +60,8 @@ export function createLoopbackOriginGuards(options: {
 
   const resolveExpectedOrigin = (req: express.Request): string | undefined => {
     if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
-    if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
+    const normalizedPath = req.path.toLowerCase();
+    if (normalizedPath.startsWith('/api/native-discovery/') || normalizedPath === '/api/local-identity/status') {
       return discoveryEndpointOrigin;
     }
     return resolveSocketOrigin(req);
@@ -169,9 +156,20 @@ function attachAutoPairedSession(
   return true;
 }
 
-function isApiRequestPath(req: express.Request): boolean {
+export function isApiRequestPath(req: express.Request): boolean {
   const normalizedPath = req.path.toLowerCase();
   return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
+}
+
+export function createCanonicalApiPathMiddleware(): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isApiRequestPath(req)) return next();
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(400).json({ error: 'API_PATH_CASE_INVALID' });
+    }
+    return next();
+  };
 }
 
 function authorizeApiTokenOrHealth(
@@ -282,12 +280,41 @@ export function installWriterRouteWrapper(
   return wrapWriterRoute;
 }
 
-export function createReadOnlyApiGate(): express.RequestHandler {
-  return (req, res, next) => {
-    if (!req.path.startsWith('/api/')) return next();
-    if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) {
-      return next();
+export function createApiRouteRegistrar(
+  app: express.Express,
+  serverReadOnly: boolean,
+): {
+  registerRoute: RegisterApiRouteFn;
+  registeredRoutes: RegisteredApiRoute[];
+} {
+  const registeredRoutes: RegisteredApiRoute[] = [];
+  const registerRoute: RegisterApiRouteFn = (
+    method: ApiRouteMethod,
+    routePath: string,
+    options: { readOnly: boolean },
+    ...handlers: express.RequestHandler[]
+  ) => {
+    registeredRoutes.push({
+      method: method.toUpperCase() as Uppercase<ApiRouteMethod>,
+      path: routePath,
+      readOnly: options.readOnly,
+    });
+    if (serverReadOnly && !options.readOnly) {
+      app[method](routePath, (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+      });
+      return;
     }
+    app[method](routePath, ...handlers);
+  };
+  return { registerRoute, registeredRoutes };
+}
+
+export function createReadOnlyUnmatchedApiFallback(): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isApiRequestPath(req)) return next();
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
   };
 }
