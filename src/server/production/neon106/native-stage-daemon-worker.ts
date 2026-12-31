@@ -87,6 +87,93 @@ function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+function isStageFailureStatus(status: NativeStageRecord['status']): boolean {
+  return status === 'failed' || status === 'rolled-back';
+}
+
+function assertCoordinatedStageBindingMatches(
+  resolved: ResolvedCoordinatedNativeStageRequest,
+  input: TrustedExecutionInput<NativeStageWorkerScope>,
+): void {
+  const { binding, admissionBinding, admissionContext } = resolved;
+  const pairs: ReadonlyArray<readonly [string, string]> = [
+    [binding.runId, input.runId],
+    [binding.actorId, input.actorId],
+    [binding.admissionId, input.admissionId],
+    [binding.reservationId, input.reservationId],
+    [binding.scopeDigest, input.scopeDigest],
+    [binding.jobId, admissionBinding.jobId],
+    [binding.jobId, admissionContext.jobId],
+  ];
+  for (const [actual, expected] of pairs) {
+    if (actual !== expected) {
+      throw new Error('COORDINATED_NATIVE_STAGE_BINDING_MISMATCH');
+    }
+  }
+}
+
+async function reportStageJobOutcome(
+  jobLifecycleHooks: ReturnType<typeof createDurableJobLifecycleHooks>,
+  jobId: string,
+  hostLockId: string,
+  runDir: string,
+  stageRecord: NativeStageRecord,
+): Promise<void> {
+  if (isStageFailureStatus(stageRecord.status)) {
+    await jobLifecycleHooks.onFailed({
+      jobId,
+      stage: 'dispatch-preflight',
+      error: stageRecord.reason ?? stageRecord.errorCode ?? 'NATIVE_STAGE_FAILED',
+    });
+    return;
+  }
+  await jobLifecycleHooks.onSucceeded({ jobId, hostLockId, runDir });
+}
+
+async function runStageInsideDurableHostLock(params: {
+  readonly input: TrustedExecutionInput<NativeStageWorkerScope>;
+  readonly resolved: ResolvedCoordinatedNativeStageRequest;
+  readonly jobLifecycleHooks: ReturnType<typeof createDurableJobLifecycleHooks>;
+  readonly canonicalWorkspaceRoot: string;
+  readonly hostLockPath: string;
+  readonly reservedLockId: string;
+}): Promise<NativeStageRecord> {
+  const { input, resolved, jobLifecycleHooks, canonicalWorkspaceRoot, hostLockPath, reservedLockId } = params;
+  const { binding, runDir, stage, assertFresh, executeStage } = resolved;
+  let stageRecord: NativeStageRecord | undefined;
+
+  await withDurableHostLock(
+    binding.authorityJobId,
+    async (lock) => {
+      const hostLockId = lock.payload.lockId;
+      assertFresh();
+      await jobLifecycleHooks.onBeforeDispatch({ jobId: binding.jobId, hostLockId, runDir });
+      input.commitDispatchIntent({ jobId: binding.authorityJobId, hostLockId, runDir });
+      await lock.transitionState('dispatched', { stage, executionRunId: input.runId });
+      try {
+        stageRecord = await executeStage({ executionRunId: input.runId, jobId: binding.jobId });
+        await lock.transitionState('response-received', {
+          stage,
+          status: stageRecord.status,
+          executionRunId: input.runId,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        await jobLifecycleHooks.onUnknownOutcome({ jobId: binding.jobId, stage, error: message });
+        throw error;
+      }
+      await reportStageJobOutcome(jobLifecycleHooks, binding.jobId, hostLockId, runDir, stageRecord);
+    },
+    { workspaceRoot: canonicalWorkspaceRoot, lockFilePath: hostLockPath },
+    reservedLockId,
+  );
+
+  if (!stageRecord) {
+    throw new Error('COORDINATED_NATIVE_STAGE_DISPATCH_INCOMPLETE');
+  }
+  return stageRecord;
+}
+
 /**
  * Mirrors `createCoordinatedNativeWorker` for native workflow stages.
  * Enforces durable admission claim verification, host lock pre-binding,
@@ -97,103 +184,32 @@ function sha256Hex(value: string): string {
 export function createCoordinatedNativeStageWorker(
   options: CoordinatedNativeStageWorkerOptions,
 ): TrustedExecutionWorker<NativeStageWorkerScope> {
-  const {
-    trustedDataRoot,
-    verifyAdmissionClaim,
-    jobLifecycleHooks,
-    resolveRequest,
-    hostLockPath = COORDINATED_HOST_LOCK_PATH,
-    onStageCompleted,
-  } = options;
+  const hostLockPath = options.hostLockPath ?? COORDINATED_HOST_LOCK_PATH;
 
   return async (input): Promise<ExecutionOutcome> => {
-    const resolved = await resolveRequest(input);
-    const { binding, admissionBinding, admissionContext, runDir, stage, assertFresh, executeStage } = resolved;
-
-    if (
-      binding.runId !== input.runId ||
-      binding.actorId !== input.actorId ||
-      binding.admissionId !== input.admissionId ||
-      binding.reservationId !== input.reservationId ||
-      binding.scopeDigest !== input.scopeDigest ||
-      binding.jobId !== admissionBinding.jobId ||
-      binding.jobId !== admissionContext.jobId
-    ) {
-      throw new Error('COORDINATED_NATIVE_STAGE_BINDING_MISMATCH');
-    }
-
-    await verifyAdmissionClaim(admissionBinding, admissionContext);
+    const resolved = await options.resolveRequest(input);
+    assertCoordinatedStageBindingMatches(resolved, input);
+    await options.verifyAdmissionClaim(resolved.admissionBinding, resolved.admissionContext);
 
     const reservedLockId = randomUUID();
-    input.prepareHostLock({ jobId: binding.authorityJobId, hostLockId: reservedLockId, runDir });
+    input.prepareHostLock({
+      jobId: resolved.binding.authorityJobId,
+      hostLockId: reservedLockId,
+      runDir: resolved.runDir,
+    });
 
-    const canonicalWorkspaceRoot = await realpath(trustedDataRoot);
-    let dispatched = false;
-    let stageRecord: NativeStageRecord | undefined;
-
-    await withDurableHostLock(
-      binding.authorityJobId,
-      async (lock) => {
-        const hostLockId = lock.payload.lockId;
-        assertFresh();
-        await jobLifecycleHooks.onBeforeDispatch({
-          jobId: binding.jobId,
-          hostLockId,
-          runDir,
-        });
-        input.commitDispatchIntent({
-          jobId: binding.authorityJobId,
-          hostLockId,
-          runDir,
-        });
-        dispatched = true;
-        await lock.transitionState('dispatched', { stage, executionRunId: input.runId });
-        try {
-          stageRecord = await executeStage({
-            executionRunId: input.runId,
-            jobId: binding.jobId,
-          });
-          await lock.transitionState('response-received', {
-            stage,
-            status: stageRecord.status,
-            executionRunId: input.runId,
-          });
-        } catch (error) {
-          await jobLifecycleHooks.onUnknownOutcome({
-            jobId: binding.jobId,
-            stage,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          throw error;
-        }
-        if (stageRecord.status === 'failed' || stageRecord.status === 'rolled-back') {
-          await jobLifecycleHooks.onFailed({
-            jobId: binding.jobId,
-            stage: 'dispatch-preflight',
-            error: stageRecord.reason ?? stageRecord.errorCode ?? 'NATIVE_STAGE_FAILED',
-          });
-        } else {
-          await jobLifecycleHooks.onSucceeded({
-            jobId: binding.jobId,
-            hostLockId,
-            runDir,
-          });
-        }
-      },
-      {
-        workspaceRoot: canonicalWorkspaceRoot,
-        lockFilePath: hostLockPath,
-      },
+    const canonicalWorkspaceRoot = await realpath(options.trustedDataRoot);
+    const stageRecord = await runStageInsideDurableHostLock({
+      input,
+      resolved,
+      jobLifecycleHooks: options.jobLifecycleHooks,
+      canonicalWorkspaceRoot,
+      hostLockPath,
       reservedLockId,
-    );
+    });
 
-    if (!dispatched || !stageRecord) {
-      throw new Error('COORDINATED_NATIVE_STAGE_DISPATCH_INCOMPLETE');
-    }
-    onStageCompleted?.(stageRecord);
-    return stageRecord.status === 'failed' || stageRecord.status === 'rolled-back'
-      ? 'failed'
-      : 'succeeded';
+    options.onStageCompleted?.(stageRecord);
+    return isStageFailureStatus(stageRecord.status) ? 'failed' : 'succeeded';
   };
 }
 
@@ -217,6 +233,344 @@ export interface CoordinatedNativeStageRunInput {
   readonly writeTerminalLedger: (record: NativeStageRecord) => Promise<NativeStageLedger>;
 }
 
+interface NativeStageStores {
+  readonly approvalStore: LocalApprovalStore;
+  readonly claimJournal: ApprovalClaimJournal;
+  readonly jobStore: NativeJobStore;
+}
+
+async function openNativeStageStores(
+  canonicalRoot: string,
+  fenceToken: ReturnType<typeof getLeaseWriterFenceToken>,
+): Promise<NativeStageStores> {
+  const approvalStore = new LocalApprovalStore(path.join(canonicalRoot, 'approvals-v1'), { fenceToken });
+  const claimJournal = new ApprovalClaimJournal(path.join(canonicalRoot, 'approval-claims-v1'), { fenceToken });
+  const jobStore = new NativeJobStore(path.join(canonicalRoot, 'native-jobs-v1'), { fenceToken });
+  await Promise.all([approvalStore.load(), claimJournal.load(), jobStore.load()]);
+  return { approvalStore, claimJournal, jobStore };
+}
+
+function buildStageAdmissionDigests(params: CoordinatedNativeStageRunInput) {
+  const report = params.repo.getIdmlReport(params.idmlSourceFileId);
+  const documentFingerprint = report?.documentFingerprint ?? params.idmlSourceSha256;
+  const sourceArtifactId = params.derivativeArtifactId ?? params.idmlSourceFileId;
+  const operationId = `native-stage-${params.stage}-${params.expectedDigest.slice(0, 16)}`;
+  const operationDigest = sha256Hex(
+    canonicalizeUtf8NfcJson({
+      kind: 'advance_native_stage',
+      projectId: params.selection.projectId,
+      runRef: params.selection.runRef,
+      stage: params.stage,
+      expectedDigest: params.expectedDigest,
+      compositionId: params.compositionId,
+      derivativeSha256: params.derivativeSha256,
+    }),
+  );
+  const resolvedTargetDigest = sha256Hex(
+    canonicalizeUtf8NfcJson({
+      planId: params.planId,
+      planVersion: params.planVersion,
+      idmlSourceFileId: params.idmlSourceFileId,
+      idmlSourceSha256: params.idmlSourceSha256,
+      stage: params.stage,
+    }),
+  );
+  return { documentFingerprint, sourceArtifactId, operationId, operationDigest, resolvedTargetDigest };
+}
+
+function buildStageAdmissionRequestDigest(
+  params: CoordinatedNativeStageRunInput,
+  digests: ReturnType<typeof buildStageAdmissionDigests>,
+  approvalId: string,
+): string {
+  return sha256Hex(
+    canonicalizeUtf8NfcJson(
+      buildAdmissionRequestDigestPayload({
+        projectId: params.selection.projectId,
+        mode: 'mutate',
+        documentId: params.idmlSourceFileId,
+        sourceArtifactId: digests.sourceArtifactId,
+        sourceSha256: params.idmlSourceSha256,
+        issuePlanId: params.planId,
+        issuePlanVersion: params.planVersion,
+        operationDigest: digests.operationDigest,
+        resolvedTargetDigest: digests.resolvedTargetDigest,
+        approvalId,
+      }),
+    ),
+  );
+}
+
+async function admitNativeStageJob(
+  params: CoordinatedNativeStageRunInput,
+  stores: NativeStageStores,
+  actorId: string,
+  idempotencyKey: string,
+  expiresAtMs: number,
+) {
+  const digests = buildStageAdmissionDigests(params);
+  const approvalScope: ApprovalScope = {
+    projectId: params.selection.projectId,
+    documentId: params.idmlSourceFileId,
+    sourceSha256: params.idmlSourceSha256,
+    documentFingerprint: digests.documentFingerprint,
+    operationDigest: digests.operationDigest,
+    planId: params.planId,
+    planVersion: params.planVersion,
+    capabilities: ['replace_story_content'],
+    sourceArtifactId: digests.sourceArtifactId,
+    resolvedTargetDigest: digests.resolvedTargetDigest,
+  };
+  const approvalRecord = await stores.approvalStore.create(
+    approvalScope,
+    actorId,
+    new Date(expiresAtMs).toISOString(),
+  );
+  const requestDigest = buildStageAdmissionRequestDigest(params, digests, approvalRecord.approvalId);
+  const admitted = await stores.claimJournal.executeFencedAdmission({
+    approvalStore: stores.approvalStore,
+    jobStore: stores.jobStore,
+    projectId: params.selection.projectId,
+    idempotencyKey,
+    approvalId: approvalRecord.approvalId,
+    actorId,
+    mode: 'mutate',
+    documentId: params.idmlSourceFileId,
+    sourceArtifactId: digests.sourceArtifactId,
+    sourceSha256: params.idmlSourceSha256,
+    documentFingerprint: digests.documentFingerprint,
+    planId: params.planId,
+    planVersion: params.planVersion,
+    capabilities: ['replace_story_content'],
+    operationDigest: digests.operationDigest,
+    resolvedTargetDigest: digests.resolvedTargetDigest,
+    requestDigest,
+  });
+  if (!admitted.job || admitted.claim.state !== 'job_admitted') {
+    throw new IssueError('NATIVE_JOB_ADMISSION_FAILED');
+  }
+  return { jobId: admitted.job.jobId, approvalId: approvalRecord.approvalId, claim: admitted.claim, digests };
+}
+
+function createStageAuthorityAdmission(
+  authority: ReturnType<typeof openExecutionAuthority>,
+  params: CoordinatedNativeStageRunInput,
+  actorId: string,
+  jobId: string,
+  idempotencyKey: string,
+  expiresAtMs: number,
+) {
+  const workerScope: NativeStageWorkerScope = {
+    productionRunId: `native-stage-${params.selection.runRef.slice(0, 16)}-${params.stage}-${randomUUID()}`,
+    projectId: params.selection.projectId,
+    runRef: params.selection.runRef,
+    stage: params.stage,
+    expectedDigest: params.expectedDigest,
+    planId: params.planId,
+    planVersion: params.planVersion,
+    compositionId: params.compositionId,
+    derivativeSha256: params.derivativeSha256,
+    jobId,
+  };
+  const createdRun = authority.createRun({ actorId, scope: workerScope });
+  const issuedApproval = authority.issueApproval({
+    runId: createdRun.runId,
+    actorId,
+    expiresAt: expiresAtMs,
+  });
+  const requestDigest = executionAdmissionRequestDigest(
+    createdRun.runId,
+    createdRun.scopeDigest,
+    issuedApproval.approvalId,
+    idempotencyKey,
+  );
+  const authorityAdmission = authority.admit({
+    runId: createdRun.runId,
+    actorId,
+    approvalId: issuedApproval.approvalId,
+    idempotencyKey,
+    requestDigest,
+  });
+  return { createdRun, authorityAdmission };
+}
+
+function buildStageAdmissionVerification(input: {
+  readonly params: CoordinatedNativeStageRunInput;
+  readonly admitted: Awaited<ReturnType<typeof admitNativeStageJob>>;
+  readonly actorId: string;
+  readonly canonicalRunDir: string;
+}): {
+  readonly admissionBinding: AdmissionClaimBinding;
+  readonly admissionContext: AdmissionClaimVerificationContext;
+} {
+  const { params, admitted, actorId, canonicalRunDir } = input;
+  const { claim, digests, jobId, approvalId } = admitted;
+  const admissionBinding: AdmissionClaimBinding = {
+    claimId: claim.claimId,
+    jobId,
+    approvalId,
+    actorId,
+    state: 'job_admitted',
+    requestDigest: claim.requestDigest,
+    bindingDigest: claim.bindingDigest,
+    operationDigest: claim.operationDigest,
+    resolvedTargetDigest: claim.resolvedTargetDigest,
+    sourceArtifactId: claim.sourceArtifactId,
+    sourceSha256: params.idmlSourceSha256,
+    operationId: digests.operationId,
+    documentFingerprint: digests.documentFingerprint,
+    targetStoryId: params.stage,
+    expectedVersion: params.planVersion,
+    planVersion: params.planVersion,
+    outputScope: canonicalRunDir,
+  };
+  const admissionContext: AdmissionClaimVerificationContext = {
+    jobId,
+    actorId,
+    operationId: digests.operationId,
+    sourceDocxSha256: params.derivativeSha256,
+    templateInddSha256: params.idmlSourceSha256,
+    documentFingerprint: digests.documentFingerprint,
+    targetStoryId: params.stage,
+    expectedVersion: params.planVersion,
+    planVersion: params.planVersion,
+    outputScope: canonicalRunDir,
+  };
+  return { admissionBinding, admissionContext };
+}
+
+function createStageAuthorityPort(
+  authority: ReturnType<typeof openExecutionAuthority>,
+): ExecutionAuthorityPort<NativeStageWorkerScope> {
+  return {
+    getRun: (runId, runActorId) => {
+      const run = authority.getRun(runId, runActorId);
+      return { ...run, scope: run.scope as NativeStageWorkerScope };
+    },
+    reserve: (input) => authority.reserve(input),
+    prepareHostLock: (input) => authority.prepareHostLock(input),
+    beginDispatch: (input) => authority.beginDispatch(input),
+    finish: (input) => authority.finish(input),
+  };
+}
+
+function createStageRunWorker(input: {
+  readonly params: CoordinatedNativeStageRunInput;
+  readonly stores: NativeStageStores;
+  readonly canonicalRoot: string;
+  readonly canonicalRunDir: string;
+  readonly authorityJobId: string;
+  readonly jobId: string;
+  readonly admissionBinding: AdmissionClaimBinding;
+  readonly admissionContext: AdmissionClaimVerificationContext;
+  readonly onStageCompleted: (record: NativeStageRecord) => void;
+}): TrustedExecutionWorker<NativeStageWorkerScope> {
+  const { params, stores, canonicalRoot, canonicalRunDir, authorityJobId, jobId } = input;
+  const assertFresh = createExecutionDispatchFence(() => ({
+    planVersion: params.repo.getIssuePlan(params.planId)?.version ?? null,
+    compositionId: params.compositionId,
+    derivativeSha256: params.derivativeSha256,
+    stage: params.stage,
+  }));
+
+  return createCoordinatedNativeStageWorker({
+    trustedDataRoot: canonicalRoot,
+    verifyAdmissionClaim: createDurableAdmissionClaimVerifier({
+      claimJournal: stores.claimJournal,
+      approvalStore: stores.approvalStore,
+      jobStore: stores.jobStore,
+      authorizedOutputRoot: path.join(canonicalRoot, '.local', 'artifacts', 'publishing'),
+    }),
+    jobLifecycleHooks: createDurableJobLifecycleHooks(stores.jobStore),
+    hostLockPath: params.hostLockPath,
+    onStageCompleted: input.onStageCompleted,
+    resolveRequest: async (execution) => {
+      assertFresh();
+      return {
+        runDir: canonicalRunDir,
+        stage: params.stage,
+        admissionBinding: input.admissionBinding,
+        admissionContext: input.admissionContext,
+        assertFresh,
+        executeStage: params.executeStage,
+        binding: {
+          runId: execution.runId,
+          actorId: execution.actorId,
+          admissionId: execution.admissionId,
+          reservationId: execution.reservationId,
+          scopeDigest: execution.scopeDigest,
+          authorityJobId,
+          jobId,
+        },
+      };
+    },
+  });
+}
+
+async function executeCoordinatedStageRun(
+  params: CoordinatedNativeStageRunInput,
+  authority: ReturnType<typeof openExecutionAuthority>,
+  stores: NativeStageStores,
+  canonicalRoot: string,
+  actorId: string,
+) {
+  const idempotencyKey = `native-stage-${params.selection.runRef.slice(0, 16)}-${params.stage}-${randomUUID()}`;
+  const expiresAtMs = Date.now() + 15 * 60 * 1000;
+  const admitted = await admitNativeStageJob(params, stores, actorId, idempotencyKey, expiresAtMs);
+  const { createdRun, authorityAdmission } = createStageAuthorityAdmission(
+    authority,
+    params,
+    actorId,
+    admitted.jobId,
+    idempotencyKey,
+    expiresAtMs,
+  );
+  const canonicalRunDir = await realpath(params.runDir);
+  const { admissionBinding, admissionContext } = buildStageAdmissionVerification({
+    params,
+    admitted,
+    actorId,
+    canonicalRunDir,
+  });
+
+  let completedRecord: NativeStageRecord | undefined;
+  const worker = createStageRunWorker({
+    params,
+    stores,
+    canonicalRoot,
+    canonicalRunDir,
+    authorityJobId: authorityAdmission.jobId,
+    jobId: admitted.jobId,
+    admissionBinding,
+    admissionContext,
+    onStageCompleted: (rec) => {
+      completedRecord = rec;
+    },
+  });
+
+  await new ExecutionCoordinator(createStageAuthorityPort(authority), worker).execute({
+    runId: createdRun.runId,
+    actorId,
+    admissionId: authorityAdmission.admissionId,
+  });
+
+  if (!completedRecord) {
+    throw new IssueError('NATIVE_STAGE_EXECUTION_FAILED');
+  }
+  const recordWithIds: NativeStageRecord = {
+    ...completedRecord,
+    executionRunId: createdRun.runId,
+    jobId: admitted.jobId,
+  };
+  const savedLedger = await params.writeTerminalLedger(recordWithIds);
+  return {
+    ledger: savedLedger,
+    record: recordWithIds,
+    executionRunId: createdRun.runId,
+    jobId: admitted.jobId,
+  };
+}
+
 /**
  * Daemon-only orchestration entry point that creates durable authority,
  * approval, claim, and job records, verifies admission via
@@ -238,252 +592,14 @@ export async function runNativeStageInDaemonCoordinator(
     const canonicalRoot = await realpath(params.root);
     const fenceToken = getLeaseWriterFenceToken(leaseAttempt.lease);
     const actorId = params.actorId ?? 'local-operator';
-
-    const authorityRoot = path.join(canonicalRoot, 'execution-authority-v1');
     const authority = openExecutionAuthority({
-      dataRoot: authorityRoot,
+      dataRoot: path.join(canonicalRoot, 'execution-authority-v1'),
       initialize: true,
       fenceToken,
     });
-
     try {
-      const approvalStore = new LocalApprovalStore(path.join(canonicalRoot, 'approvals-v1'), { fenceToken });
-      const claimJournal = new ApprovalClaimJournal(path.join(canonicalRoot, 'approval-claims-v1'), { fenceToken });
-      const jobStore = new NativeJobStore(path.join(canonicalRoot, 'native-jobs-v1'), { fenceToken });
-      await Promise.all([approvalStore.load(), claimJournal.load(), jobStore.load()]);
-
-      const report = params.repo.getIdmlReport(params.idmlSourceFileId);
-      const documentFingerprint = report?.documentFingerprint ?? params.idmlSourceSha256;
-      const sourceArtifactId = params.derivativeArtifactId ?? params.idmlSourceFileId;
-      const operationId = `native-stage-${params.stage}-${params.expectedDigest.slice(0, 16)}`;
-      const operationDigest = sha256Hex(
-        canonicalizeUtf8NfcJson({
-          kind: 'advance_native_stage',
-          projectId: params.selection.projectId,
-          runRef: params.selection.runRef,
-          stage: params.stage,
-          expectedDigest: params.expectedDigest,
-          compositionId: params.compositionId,
-          derivativeSha256: params.derivativeSha256,
-        }),
-      );
-      const resolvedTargetDigest = sha256Hex(
-        canonicalizeUtf8NfcJson({
-          planId: params.planId,
-          planVersion: params.planVersion,
-          idmlSourceFileId: params.idmlSourceFileId,
-          idmlSourceSha256: params.idmlSourceSha256,
-          stage: params.stage,
-        }),
-      );
-      const idempotencyKey = `native-stage-${params.selection.runRef.slice(0, 16)}-${params.stage}-${randomUUID()}`;
-      const expiresAtMs = Date.now() + 15 * 60 * 1000;
-      const approvalScope: ApprovalScope = {
-        projectId: params.selection.projectId,
-        documentId: params.idmlSourceFileId,
-        sourceSha256: params.idmlSourceSha256,
-        documentFingerprint,
-        operationDigest,
-        planId: params.planId,
-        planVersion: params.planVersion,
-        capabilities: ['replace_story_content'],
-        sourceArtifactId,
-        resolvedTargetDigest,
-      };
-      const approvalRecord = await approvalStore.create(
-        approvalScope,
-        actorId,
-        new Date(expiresAtMs).toISOString(),
-      );
-      const admissionRequestDigest = sha256Hex(
-        canonicalizeUtf8NfcJson(
-          buildAdmissionRequestDigestPayload({
-            projectId: params.selection.projectId,
-            mode: 'mutate',
-            documentId: params.idmlSourceFileId,
-            sourceArtifactId,
-            sourceSha256: params.idmlSourceSha256,
-            issuePlanId: params.planId,
-            issuePlanVersion: params.planVersion,
-            operationDigest,
-            resolvedTargetDigest,
-            approvalId: approvalRecord.approvalId,
-          }),
-        ),
-      );
-      const admitted = await claimJournal.executeFencedAdmission({
-        approvalStore,
-        jobStore,
-        projectId: params.selection.projectId,
-        idempotencyKey,
-        approvalId: approvalRecord.approvalId,
-        actorId,
-        mode: 'mutate',
-        documentId: params.idmlSourceFileId,
-        sourceArtifactId,
-        sourceSha256: params.idmlSourceSha256,
-        documentFingerprint,
-        planId: params.planId,
-        planVersion: params.planVersion,
-        capabilities: ['replace_story_content'],
-        operationDigest,
-        resolvedTargetDigest,
-        requestDigest: admissionRequestDigest,
-      });
-
-      if (!admitted.job) {
-        throw new IssueError('NATIVE_JOB_ADMISSION_FAILED');
-      }
-      const jobId = admitted.job.jobId;
-      const productionRunId = `native-stage-${params.selection.runRef.slice(0, 16)}-${params.stage}-${randomUUID()}`;
-      const workerScope: NativeStageWorkerScope = {
-        productionRunId,
-        projectId: params.selection.projectId,
-        runRef: params.selection.runRef,
-        stage: params.stage,
-        expectedDigest: params.expectedDigest,
-        planId: params.planId,
-        planVersion: params.planVersion,
-        compositionId: params.compositionId,
-        derivativeSha256: params.derivativeSha256,
-        jobId,
-      };
-      const createdRun = authority.createRun({ actorId, scope: workerScope });
-      const issuedApproval = authority.issueApproval({
-        runId: createdRun.runId,
-        actorId,
-        expiresAt: expiresAtMs,
-      });
-      const authorityRequestDigest = executionAdmissionRequestDigest(
-        createdRun.runId,
-        createdRun.scopeDigest,
-        issuedApproval.approvalId,
-        idempotencyKey,
-      );
-      const authorityAdmission = authority.admit({
-        runId: createdRun.runId,
-        actorId,
-        approvalId: issuedApproval.approvalId,
-        idempotencyKey,
-        requestDigest: authorityRequestDigest,
-      });
-
-      const authorizedOutputRoot = path.join(canonicalRoot, '.local', 'artifacts', 'publishing');
-      const verifyAdmissionClaim = createDurableAdmissionClaimVerifier({
-        claimJournal,
-        approvalStore,
-        jobStore,
-        authorizedOutputRoot,
-      });
-      const jobLifecycleHooks = createDurableJobLifecycleHooks(jobStore);
-      const canonicalRunDir = await realpath(params.runDir);
-
-      if (admitted.claim.state !== 'job_admitted') {
-        throw new IssueError('NATIVE_JOB_ADMISSION_FAILED');
-      }
-
-      const admissionBinding: AdmissionClaimBinding = {
-        claimId: admitted.claim.claimId,
-        jobId,
-        approvalId: approvalRecord.approvalId,
-        actorId,
-        state: admitted.claim.state,
-        requestDigest: admitted.claim.requestDigest,
-        bindingDigest: admitted.claim.bindingDigest,
-        operationDigest: admitted.claim.operationDigest,
-        resolvedTargetDigest: admitted.claim.resolvedTargetDigest,
-        sourceArtifactId: admitted.claim.sourceArtifactId,
-        sourceSha256: params.idmlSourceSha256,
-        operationId,
-        documentFingerprint,
-        targetStoryId: params.stage,
-        expectedVersion: params.planVersion,
-        planVersion: params.planVersion,
-        outputScope: canonicalRunDir,
-      };
-      const admissionContext: AdmissionClaimVerificationContext = {
-        jobId,
-        actorId,
-        operationId,
-        sourceDocxSha256: params.derivativeSha256,
-        templateInddSha256: params.idmlSourceSha256,
-        documentFingerprint,
-        targetStoryId: params.stage,
-        expectedVersion: params.planVersion,
-        planVersion: params.planVersion,
-        outputScope: canonicalRunDir,
-      };
-
-      let completedRecord: NativeStageRecord | undefined;
-      const assertFresh = createExecutionDispatchFence(() => ({
-        planVersion: params.repo.getIssuePlan(params.planId)?.version ?? null,
-        compositionId: params.compositionId,
-        derivativeSha256: params.derivativeSha256,
-        stage: params.stage,
-      }));
-
-      const worker = createCoordinatedNativeStageWorker({
-        trustedDataRoot: canonicalRoot,
-        verifyAdmissionClaim,
-        jobLifecycleHooks,
-        hostLockPath: params.hostLockPath,
-        onStageCompleted: (rec) => {
-          completedRecord = rec;
-        },
-        resolveRequest: async (execution) => {
-          assertFresh();
-          return {
-            runDir: canonicalRunDir,
-            stage: params.stage,
-            admissionBinding,
-            admissionContext,
-            assertFresh,
-            executeStage: params.executeStage,
-            binding: {
-              runId: execution.runId,
-              actorId: execution.actorId,
-              admissionId: execution.admissionId,
-              reservationId: execution.reservationId,
-              scopeDigest: execution.scopeDigest,
-              authorityJobId: authorityAdmission.jobId,
-              jobId,
-            },
-          };
-        },
-      });
-
-      const authorityPort: ExecutionAuthorityPort<NativeStageWorkerScope> = {
-        getRun: (runId, runActorId) => {
-          const run = authority.getRun(runId, runActorId);
-          return { ...run, scope: run.scope as NativeStageWorkerScope };
-        },
-        reserve: (input) => authority.reserve(input),
-        prepareHostLock: (input) => authority.prepareHostLock(input),
-        beginDispatch: (input) => authority.beginDispatch(input),
-        finish: (input) => authority.finish(input),
-      };
-
-      await new ExecutionCoordinator(authorityPort, worker).execute({
-        runId: createdRun.runId,
-        actorId,
-        admissionId: authorityAdmission.admissionId,
-      });
-
-      if (!completedRecord) {
-        throw new IssueError('NATIVE_STAGE_EXECUTION_FAILED');
-      }
-      const recordWithIds: NativeStageRecord = {
-        ...completedRecord,
-        executionRunId: createdRun.runId,
-        jobId,
-      };
-      const savedLedger = await params.writeTerminalLedger(recordWithIds);
-      return {
-        ledger: savedLedger,
-        record: recordWithIds,
-        executionRunId: createdRun.runId,
-        jobId,
-      };
+      const stores = await openNativeStageStores(canonicalRoot, fenceToken);
+      return await executeCoordinatedStageRun(params, authority, stores, canonicalRoot, actorId);
     } finally {
       authority.close();
     }

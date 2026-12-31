@@ -106,15 +106,14 @@ async function callMcp<T>(client: Client, name: string, args: Record<string, unk
   return JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as T;
 }
 
-async function bindStartAndComposeRun(params: {
-  root: string;
+async function bindStoryAndResolveStyleMappings(params: {
   client: Client;
   projectId: string;
   planId: string;
   word: { fileId: string; sha256: string };
   idml: { fileId: string; sha256: string };
 }) {
-  const { root, client, projectId, planId, word, idml } = params;
+  const { client, projectId, planId, word, idml } = params;
   const targets = await callMcp<{ items: Array<{ storyRef: string }> }>(client, 'inspect_layout_targets', {
     projectId,
     planId,
@@ -150,9 +149,21 @@ async function bindStartAndComposeRun(params: {
     view: 'paragraph',
   });
   const paraRef = layoutStyles.items[0]!.reference;
-  const styleMappings = msStyles.items
+  return msStyles.items
     .filter((s) => s.kind === 'paragraph')
     .map((s) => ({ sourceRef: s.sourceRef, paragraphRef: paraRef }));
+}
+
+async function bindStartAndComposeRun(params: {
+  root: string;
+  client: Client;
+  projectId: string;
+  planId: string;
+  word: { fileId: string; sha256: string };
+  idml: { fileId: string; sha256: string };
+}) {
+  const { root, client, projectId, planId, idml } = params;
+  const styleMappings = await bindStoryAndResolveStyleMappings(params);
   const run = await callMcp<{ runRef: string }>(client, 'start_issue_run', {
     requestKey: randomUUID(),
     layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
@@ -169,11 +180,7 @@ async function bindStartAndComposeRun(params: {
   return run.runRef;
 }
 
-async function setupComposedRun(t: test.TestContext, customWordBytes?: Buffer) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-native-daemon-'));
-  await chmod(root, 0o700);
-  t.after(() => rm(root, { recursive: true, force: true }));
-
+async function seedProjectAndCreatePlan(root: string, customWordBytes?: Buffer) {
   const repo = await createLeasedTestProjectRepository(root);
   await repo.ensureInitialized();
   const project = repo.createProject({ name: 'Daemon Worker Test', publicationTitle: 'Daemon Pub' });
@@ -203,7 +210,15 @@ async function setupComposedRun(t: test.TestContext, customWordBytes?: Buffer) {
     maxProposals: 1,
   });
   const planId = (produced.data.view as { planId: string }).planId;
+  return { projectId: project.projectId, planId, word, idml, activeStory };
+}
 
+async function setupComposedRun(t: test.TestContext, customWordBytes?: Buffer) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-native-daemon-'));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const seeded = await seedProjectAndCreatePlan(root, customWordBytes);
   const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
   const mcpServer = await startStdioMcpServer({
     env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
@@ -219,236 +234,39 @@ async function setupComposedRun(t: test.TestContext, customWordBytes?: Buffer) {
   const runRef = await bindStartAndComposeRun({
     root,
     client,
-    projectId: project.projectId,
-    planId,
-    word,
-    idml,
+    projectId: seeded.projectId,
+    planId: seeded.planId,
+    word: seeded.word,
+    idml: seeded.idml,
   });
-
   const roRepo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await roRepo.ensureInitialized();
-  return { root, client, repo: roRepo, projectId: project.projectId, planId, runRef, word, idml, activeStory };
+  return { root, client, repo: roRepo, runRef, ...seeded };
 }
 
-test('MCP advance_native_stage & advance_issue_run only submit pending proposals (even in auto mode) and reject out-of-root paths', async (t) => {
+function setAutoLocalModeForTest(t: test.TestContext): void {
   const prevLocalMode = process.env.FOLIOWEAVE_LOCAL_MODE;
   process.env.FOLIOWEAVE_LOCAL_MODE = 'auto';
   t.after(() => {
     if (prevLocalMode === undefined) delete process.env.FOLIOWEAVE_LOCAL_MODE;
     else process.env.FOLIOWEAVE_LOCAL_MODE = prevLocalMode;
   });
-  const ctx = await setupComposedRun(t);
+}
 
-  for (const badPath of ['/etc/passwd', '../escape.indd', 'nested/file.indd', '..']) {
-    const rejected = await ctx.client.callTool({
-      name: 'advance_native_stage',
-      arguments: {
-        projectId: ctx.projectId,
-        runRef: ctx.runRef,
-        nativeDocumentPath: badPath,
-      },
-    });
-    assert.equal(rejected.isError, true, `expected ${badPath} to be rejected`);
-  }
-
-  // advance_issue_run stops at paired-editor-native-review and does NOT execute native stages inline
-  const resumed = await callMcp<{ expectedDigest: string }>(ctx.client, 'resume_issue_run', {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-  });
-  const advancedRun = await callMcp<{
-    reason: string;
-    readyForNativeStage?: boolean;
-  }>(ctx.client, 'advance_issue_run', {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-    expectedDigest: resumed.expectedDigest,
-  });
-  assert.equal(advancedRun.reason, 'native-stage-ready');
-
-  // Controlled MCP run (run_controlled_issue -> advanceNativeControlledStep) with native_compose submits a pending proposal and stops at await-editor
-  const controlledRun = await callMcp<{
-    proposed: number;
-    view: { reason?: string; requestId?: string; requiresOperatorApproval?: boolean; publicationApproved?: boolean; printReady?: boolean };
-  }>(ctx.client, 'run_controlled_issue', {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-    allowedStages: ['native_compose'],
-    maxProposals: 1,
-  });
-  assert.equal(controlledRun.proposed, 1);
-  assert.equal(controlledRun.view.reason, 'await-editor');
-  assert.equal(controlledRun.view.requiresOperatorApproval, true);
-  assert.equal(controlledRun.view.publicationApproved, false);
-  assert.equal(controlledRun.view.printReady, false);
-  assert.ok(controlledRun.view.requestId);
-
-  // Calling advance_native_stage directly also submits a pending proposal without inline execution
-  const submitted = await callMcp<{
-    requestId: string;
-    state: string;
-    stage: string;
-    requiresOperatorApproval: boolean;
-    publicationApproved: boolean;
-    printReady: boolean;
-  }>(ctx.client, 'advance_native_stage', {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-    nativeDocumentPath: 'composed-working.idml',
-  });
-  assert.equal(submitted.state, 'pending');
-  assert.equal(submitted.stage, 'native_compose');
-  assert.equal(submitted.requiresOperatorApproval, true);
-  assert.equal(submitted.publicationApproved, false);
-  assert.equal(submitted.printReady, false);
-
-  // Stage was NOT executed inline by advance_issue_run or advance_native_stage
-  const inspection = await inspectNativeStages(ctx.root, ctx.repo, {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-  });
-  assert.equal(inspection.nextNativeStage, 'native_compose');
-  assert.equal(inspection.nativeLayoutVerified, false);
-});
-
-test('Daemon worker enforces COORDINATED_HOST_LOCK_PATH, durable authority/job stores, and surfaces executionRunId & jobId in inspect_native_stages', async (t) => {
-  const conflictCtx = await setupComposedRun(t);
-  const conflictPoppler = await createPopplerFixture(conflictCtx.root);
-  let blockedRunnerCalls = 0;
-  const baseRunner = createMockNativeRunner();
-  const blockedRunner: AppleEventScriptRunner = async (req) => {
-    blockedRunnerCalls += 1;
-    return baseRunner(req);
-  };
-
-  // Hold the canonical machine-wide host lock before invoking advanceNativeStage
-  const externalLock = await acquireDurableHostLock('external-competing-job', {
-    lockFilePath: COORDINATED_HOST_LOCK_PATH,
-    workspaceRoot: conflictCtx.root,
-  });
-  try {
-    await assert.rejects(
-      () =>
-        advanceNativeStage(
-          conflictCtx.root,
-          conflictCtx.repo,
-          { projectId: conflictCtx.projectId, runRef: conflictCtx.runRef },
-          { popplerSearchDirs: conflictPoppler, runner: blockedRunner },
-        ),
-      HostLockConflictError,
-    );
-    assert.equal(blockedRunnerCalls, 0, 'host lock conflict must block before any AppleEvent runner runs');
-  } finally {
-    await externalLock.release();
-  }
-
-  // Now run native_compose on a clean workspace through the coordinated daemon worker
-  const ctx = await setupComposedRun(t);
-  const popplerSearchDirs = await createPopplerFixture(ctx.root);
-  let runnerCalls = 0;
-  const countingRunner: AppleEventScriptRunner = async (req) => {
-    runnerCalls += 1;
-    return baseRunner(req);
-  };
-  const out = await advanceNativeStage(
-    ctx.root,
-    ctx.repo,
-    { projectId: ctx.projectId, runRef: ctx.runRef },
-    { popplerSearchDirs, runner: countingRunner, actorId: 'operator:daemon-test' },
-  );
-  assert.equal(out.record.status, 'completed');
-  assert.ok(out.record.executionRunId, 'executionRunId must be persisted on NativeStageRecord');
-  assert.ok(out.record.jobId, 'jobId must be persisted on NativeStageRecord');
-  assert.ok(runnerCalls > 0);
-
-  // Verify durable ExecutionAuthorityStore record
-  const authority = openExecutionAuthority({ dataRoot: path.join(ctx.root, 'execution-authority-v1') });
-  try {
-    const run = authority.getRun(out.record.executionRunId!, 'operator:daemon-test');
-    assert.equal(run.state, 'succeeded');
-  } finally {
-    authority.close();
-  }
-
-  // Verify durable NativeJobStore record
-  const jobStore = new NativeJobStore(path.join(ctx.root, 'native-jobs-v1'));
-  await jobStore.load();
-  const job = await jobStore.get(out.record.jobId!);
-  assert.equal(job?.state, 'succeeded');
-
-  // Verify inspect_native_stages surfaces executionRunId & jobId
-  const inspected = await inspectNativeStages(ctx.root, ctx.repo, {
-    projectId: ctx.projectId,
-    runRef: ctx.runRef,
-  });
-  const composeEntry = inspected.stages.find((s) => s.kind === 'native' && s.stage === 'native_compose');
-  assert.equal(composeEntry?.kind, 'native');
-  if (composeEntry?.kind === 'native') {
-    assert.equal(composeEntry.executionRunId, out.record.executionRunId);
-    assert.equal(composeEntry.jobId, out.record.jobId);
-  }
-});
-
-test('ensurePrivateRunDir and document resolvers reject symlinks, permissive modes, and out-of-root paths', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-containment-'));
-  await chmod(root, 0o700);
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  const validRunRef = 'a'.repeat(64);
-  const runDir = await ensurePrivateRunDir(root, validRunRef);
-  assert.ok(runDir.endsWith(`run-${validRunRef.slice(0, 16)}`));
-
-  // Invalid runRef rejected
-  await assert.rejects(() => ensurePrivateRunDir(root, '../escape'), /RUN_DIR_NOT_PRIVATE/);
-
-  // Permissive mode (0o755) rejected
-  const permissiveRef = 'b'.repeat(64);
-  const permissiveDir = path.join(root, '.local', 'artifacts', 'publishing', `run-${permissiveRef.slice(0, 16)}`);
-  await mkdir(permissiveDir, { recursive: true, mode: 0o755 });
-  await chmod(permissiveDir, 0o755);
-  await assert.rejects(() => ensurePrivateRunDir(root, permissiveRef), /RUN_DIR_NOT_PRIVATE/);
-
-  // Symlinked runDir rejected
-  const symlinkRef = 'c'.repeat(64);
-  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'fw-outside-'));
-  t.after(() => rm(outsideDir, { recursive: true, force: true }));
-  await symlink(outsideDir, path.join(root, '.local', 'artifacts', 'publishing', `run-${symlinkRef.slice(0, 16)}`));
-  await assert.rejects(() => ensurePrivateRunDir(root, symlinkRef), /RUN_DIR_NOT_PRIVATE/);
-
-  // Document resolver rejects out-of-root paths & symlinks inside runDir
-  const outsideDoc = path.join(outsideDir, 'secret.indd');
-  await writeFile(outsideDoc, 'secret');
-  const symlinkInsideRunDir = path.join(runDir, 'escape-link.indd');
-  await symlink(outsideDoc, symlinkInsideRunDir);
-
-  await assert.rejects(
-    () => resolveContainedRunDocumentPath(runDir, outsideDoc),
-    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
-  );
-  await assert.rejects(
-    () => resolveContainedRunDocumentPath(runDir, 'escape-link.indd'),
-    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
-  );
-
-  const mockRunner = createMockNativeRunner();
-  const baseCtx = {
+function createContainmentStageContext(root: string, runDir: string, runRef: string) {
+  return {
     root,
     runDir,
     repo: {} as ProjectRepository,
     selection: {
       projectId: 'proj',
-      runRef: validRunRef,
+      runRef,
       planId: 'plan',
       expectedVersion: 1,
       layoutFileId: 'idml',
       layoutSha256: '0'.repeat(64),
     },
-    plan: {
-      planId: 'plan',
-      projectId: 'proj',
-      version: 1,
-      articles: [],
-    } as never,
+    plan: { planId: 'plan', projectId: 'proj', version: 1, articles: [] } as never,
     composition: {
       compositionId: 'comp-1',
       derivativeArtifactId: 'art-1',
@@ -457,7 +275,7 @@ test('ensurePrivateRunDir and document resolvers reject symlinks, permissive mod
     ledger: {
       format: 1 as const,
       projectId: 'proj',
-      runRef: validRunRef,
+      runRef,
       planId: 'plan',
       planVersion: 1,
       compositionId: 'comp-1',
@@ -467,47 +285,89 @@ test('ensurePrivateRunDir and document resolvers reject symlinks, permissive mod
       printReady: false as const,
       stages: {},
     },
-    runner: mockRunner,
+    runner: createMockNativeRunner(),
     options: {},
   };
+}
 
-  await assert.rejects(
-    () =>
-      resolveTargetDocumentForStage({
-        ...baseCtx,
-        options: { nativeDocumentId: 42, nativeDocumentPath: outsideDoc },
-      }),
-    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
-  );
+function buildMockInspectedStories(
+  activeStory: { storyId: string; referencedByFrameIds: string[] },
+  oldParagraphs: readonly string[],
+  storyContents: string,
+) {
+  return [
+    {
+      id: activeStory.storyId,
+      index: 0,
+      name: activeStory.storyId,
+      context: 'document-active',
+      frameIds: activeStory.referencedByFrameIds,
+      containerFrameIds: activeStory.referencedByFrameIds,
+      overset: false,
+      characterCount: storyContents.length,
+      paragraphCount: oldParagraphs.length,
+      paragraphs: oldParagraphs.map((_, i) => ({
+        index: i,
+        styleName: 'Body',
+        fontName: 'Minion Pro',
+        pointSize: 11,
+        leading: 14,
+        textLength: 20,
+      })),
+      contents: storyContents,
+    },
+  ];
+}
 
-  await assert.rejects(
-    () =>
-      resolveTargetDocumentForStage({
-        ...baseCtx,
-        options: { nativeDocumentId: 42, nativeDocumentPath: 'escape-link.indd' },
-      }),
-    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
-  );
+function createRevisionInspectingRunner(
+  activeStory: { storyId: string; referencedByFrameIds: string[] },
+  oldParagraphs: readonly string[],
+  onProofExport: () => void,
+): AppleEventScriptRunner {
+  const baseRunner = createMockNativeRunner();
+  let storyContents = oldParagraphs.join('\r');
 
-  await assert.rejects(
-    () =>
-      resolveOrOpenComposeTargetDocument(
-        {
-          ...baseCtx,
-          options: { nativeDocumentId: 42, nativeDocumentPath: '../escape.indd' },
+  return async (req) => {
+    const op = String(req.params.operation);
+    if (op === 'export-pdf-proof') onProofExport();
+    if (op === 'inspect-composed-document') {
+      const res = await baseRunner(req);
+      return {
+        ...res,
+        parsedResult: {
+          ...res.parsedResult,
+          stories: buildMockInspectedStories(activeStory, oldParagraphs, storyContents),
         },
-        [],
-      ),
-    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
-  );
-});
+      };
+    }
+    if (op === 'apply-selective-story-revision') {
+      const edits = req.params.edits as Array<{ expectedCurrentText: string; replacementText: string }>;
+      for (const e of edits) {
+        storyContents = storyContents.replace(e.expectedCurrentText, e.replacementText);
+      }
+      return {
+        ...(await baseRunner({ ...req, params: { operation: 'close-target-document' } })),
+        parsedResult: {
+          ok: true,
+          operation: 'apply-selective-story-revision',
+          documentId: String(req.params.expectedNativeDocumentId ?? 42),
+          targetStoryId: String(req.params.targetStoryId),
+          updatedParagraphIndices: [0],
+          preservedParagraphCount: 1,
+          paragraphCountAfter: oldParagraphs.length,
+          overflows: false,
+        },
+      };
+    }
+    return baseRunner(req);
+  };
+}
 
-test('runNativeProofRenderStage and executeAllSelectiveRevisions populate canonical sourceFilesToProtect', async (t) => {
-  const oldParagraphs = ['First paragraph old', 'Second paragraph kept'];
-  const newParagraphs = ['First paragraph revised', 'Second paragraph kept'];
-  const ctx = await setupComposedRun(t, await buildMinimalDocx(oldParagraphs));
-  const popplerSearchDirs = await createPopplerFixture(ctx.root);
-
+async function prepareRevisedRunForProtectionTest(
+  ctx: Awaited<ReturnType<typeof setupComposedRun>>,
+  oldParagraphs: readonly string[],
+  newParagraphs: readonly string[],
+) {
   const rwRepo = await createLeasedTestProjectRepository(ctx.root);
   await rwRepo.ensureInitialized();
   const { file: revWord } = await rwRepo.ingestBuffer(
@@ -551,71 +411,227 @@ test('runNativeProofRenderStage and executeAllSelectiveRevisions populate canoni
     word: revWord,
     idml: ctx.idml,
   });
+  return { revRunRef, retouchedFile };
+}
+
+test('MCP advance_native_stage rejects out-of-root and traversal nativeDocumentPath values', async (t) => {
+  setAutoLocalModeForTest(t);
+  const ctx = await setupComposedRun(t);
+
+  for (const badPath of ['/etc/passwd', '../escape.indd', 'nested/file.indd', '..']) {
+    const rejected = await ctx.client.callTool({
+      name: 'advance_native_stage',
+      arguments: {
+        projectId: ctx.projectId,
+        runRef: ctx.runRef,
+        nativeDocumentPath: badPath,
+      },
+    });
+    assert.equal(rejected.isError, true, `expected ${badPath} to be rejected`);
+  }
+});
+
+test('MCP advance_issue_run, run_controlled_issue, and advance_native_stage only submit pending proposals in auto mode', async (t) => {
+  setAutoLocalModeForTest(t);
+  const ctx = await setupComposedRun(t);
+
+  const resumed = await callMcp<{ expectedDigest: string }>(ctx.client, 'resume_issue_run', {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+  });
+  const advancedRun = await callMcp<{ reason: string }>(ctx.client, 'advance_issue_run', {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+    expectedDigest: resumed.expectedDigest,
+  });
+  assert.equal(advancedRun.reason, 'native-stage-ready');
+
+  const controlledRun = await callMcp<{
+    proposed: number;
+    view: { reason?: string; requestId?: string; requiresOperatorApproval?: boolean; publicationApproved?: boolean; printReady?: boolean };
+  }>(ctx.client, 'run_controlled_issue', {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+    allowedStages: ['native_compose'],
+    maxProposals: 1,
+  });
+  assert.equal(controlledRun.proposed, 1);
+  assert.equal(controlledRun.view.reason, 'await-editor');
+  assert.equal(controlledRun.view.requiresOperatorApproval, true);
+  assert.equal(controlledRun.view.publicationApproved, false);
+  assert.equal(controlledRun.view.printReady, false);
+  assert.ok(controlledRun.view.requestId);
+
+  const submitted = await callMcp<{
+    state: string;
+    stage: string;
+    requiresOperatorApproval: boolean;
+    publicationApproved: boolean;
+    printReady: boolean;
+  }>(ctx.client, 'advance_native_stage', {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+    nativeDocumentPath: 'composed-working.idml',
+  });
+  assert.equal(submitted.state, 'pending');
+  assert.equal(submitted.stage, 'native_compose');
+  assert.equal(submitted.requiresOperatorApproval, true);
+  assert.equal(submitted.publicationApproved, false);
+  assert.equal(submitted.printReady, false);
+
+  const inspection = await inspectNativeStages(ctx.root, ctx.repo, {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+  });
+  assert.equal(inspection.nextNativeStage, 'native_compose');
+  assert.equal(inspection.nativeLayoutVerified, false);
+});
+
+test('Daemon worker blocks execution with HostLockConflictError when COORDINATED_HOST_LOCK_PATH is held', async (t) => {
+  const conflictCtx = await setupComposedRun(t);
+  const conflictPoppler = await createPopplerFixture(conflictCtx.root);
+  let blockedRunnerCalls = 0;
+  const baseRunner = createMockNativeRunner();
+  const blockedRunner: AppleEventScriptRunner = async (req) => {
+    blockedRunnerCalls += 1;
+    return baseRunner(req);
+  };
+
+  const externalLock = await acquireDurableHostLock('external-competing-job', {
+    lockFilePath: COORDINATED_HOST_LOCK_PATH,
+    workspaceRoot: conflictCtx.root,
+  });
+  try {
+    await assert.rejects(
+      () =>
+        advanceNativeStage(
+          conflictCtx.root,
+          conflictCtx.repo,
+          { projectId: conflictCtx.projectId, runRef: conflictCtx.runRef },
+          { popplerSearchDirs: conflictPoppler, runner: blockedRunner },
+        ),
+      HostLockConflictError,
+    );
+    assert.equal(blockedRunnerCalls, 0, 'host lock conflict must block before any AppleEvent runner runs');
+  } finally {
+    await externalLock.release();
+  }
+});
+
+test('Daemon worker persists ExecutionAuthorityStore & NativeJobStore records and surfaces IDs in inspect_native_stages', async (t) => {
+  const ctx = await setupComposedRun(t);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root);
+  const baseRunner = createMockNativeRunner();
+  let runnerCalls = 0;
+  const countingRunner: AppleEventScriptRunner = async (req) => {
+    runnerCalls += 1;
+    return baseRunner(req);
+  };
+  const out = await advanceNativeStage(
+    ctx.root,
+    ctx.repo,
+    { projectId: ctx.projectId, runRef: ctx.runRef },
+    { popplerSearchDirs, runner: countingRunner, actorId: 'operator:daemon-test' },
+  );
+  assert.equal(out.record.status, 'completed');
+  assert.ok(out.record.executionRunId, 'executionRunId must be persisted on NativeStageRecord');
+  assert.ok(out.record.jobId, 'jobId must be persisted on NativeStageRecord');
+  assert.ok(runnerCalls > 0);
+
+  const authority = openExecutionAuthority({ dataRoot: path.join(ctx.root, 'execution-authority-v1') });
+  try {
+    const run = authority.getRun(out.record.executionRunId!, 'operator:daemon-test');
+    assert.equal(run.state, 'succeeded');
+  } finally {
+    authority.close();
+  }
+
+  const jobStore = new NativeJobStore(path.join(ctx.root, 'native-jobs-v1'));
+  await jobStore.load();
+  const job = await jobStore.get(out.record.jobId!);
+  assert.equal(job?.state, 'succeeded');
+
+  const inspected = await inspectNativeStages(ctx.root, ctx.repo, {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+  });
+  const composeEntry = inspected.stages.find((s) => s.kind === 'native' && s.stage === 'native_compose');
+  assert.equal(composeEntry?.kind, 'native');
+  if (composeEntry?.kind === 'native') {
+    assert.equal(composeEntry.executionRunId, out.record.executionRunId);
+    assert.equal(composeEntry.jobId, out.record.jobId);
+  }
+});
+
+test('ensurePrivateRunDir rejects invalid runRefs, permissive modes, and symlinks', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-containment-'));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const validRunRef = 'a'.repeat(64);
+  const runDir = await ensurePrivateRunDir(root, validRunRef);
+  assert.ok(runDir.endsWith(`run-${validRunRef.slice(0, 16)}`));
+
+  await assert.rejects(() => ensurePrivateRunDir(root, '../escape'), /RUN_DIR_NOT_PRIVATE/);
+
+  const permissiveRef = 'b'.repeat(64);
+  const permissiveDir = path.join(root, '.local', 'artifacts', 'publishing', `run-${permissiveRef.slice(0, 16)}`);
+  await mkdir(permissiveDir, { recursive: true, mode: 0o755 });
+  await chmod(permissiveDir, 0o755);
+  await assert.rejects(() => ensurePrivateRunDir(root, permissiveRef), /RUN_DIR_NOT_PRIVATE/);
+
+  const symlinkRef = 'c'.repeat(64);
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'fw-outside-'));
+  t.after(() => rm(outsideDir, { recursive: true, force: true }));
+  await symlink(outsideDir, path.join(root, '.local', 'artifacts', 'publishing', `run-${symlinkRef.slice(0, 16)}`));
+  await assert.rejects(() => ensurePrivateRunDir(root, symlinkRef), /RUN_DIR_NOT_PRIVATE/);
+});
+
+test('resolveContainedRunDocumentPath and stage document resolvers reject out-of-root paths and symlinks', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-doc-containment-'));
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'fw-doc-outside-'));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(outsideDir, { recursive: true, force: true }));
+
+  const validRunRef = 'd'.repeat(64);
+  const runDir = await ensurePrivateRunDir(root, validRunRef);
+  const outsideDoc = path.join(outsideDir, 'secret.indd');
+  await writeFile(outsideDoc, 'secret');
+  await symlink(outsideDoc, path.join(runDir, 'escape-link.indd'));
+
+  await assert.rejects(() => resolveContainedRunDocumentPath(runDir, outsideDoc), /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/);
+  await assert.rejects(() => resolveContainedRunDocumentPath(runDir, 'escape-link.indd'), /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/);
+
+  const baseCtx = createContainmentStageContext(root, runDir, validRunRef);
+  await assert.rejects(
+    () => resolveTargetDocumentForStage({ ...baseCtx, options: { nativeDocumentId: 42, nativeDocumentPath: outsideDoc } }),
+    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
+  );
+  await assert.rejects(
+    () => resolveTargetDocumentForStage({ ...baseCtx, options: { nativeDocumentId: 42, nativeDocumentPath: 'escape-link.indd' } }),
+    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
+  );
+  await assert.rejects(
+    () => resolveOrOpenComposeTargetDocument({ ...baseCtx, options: { nativeDocumentId: 42, nativeDocumentPath: '../escape.indd' } }, []),
+    /NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR/,
+  );
+});
+
+test('runNativeProofRenderStage and executeAllSelectiveRevisions populate canonical sourceFilesToProtect', async (t) => {
+  const oldParagraphs = ['First paragraph old', 'Second paragraph kept'];
+  const newParagraphs = ['First paragraph revised', 'Second paragraph kept'];
+  const ctx = await setupComposedRun(t, await buildMinimalDocx(oldParagraphs));
+  const popplerSearchDirs = await createPopplerFixture(ctx.root);
+  const { revRunRef, retouchedFile } = await prepareRevisedRunForProtectionTest(ctx, oldParagraphs, newParagraphs);
 
   const roRepo = new ProjectRepository(path.join(ctx.root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await roRepo.ensureInitialized();
 
-  const baseRunner = createMockNativeRunner();
-  let storyContents = oldParagraphs.join('\r');
   let proofExported = false;
-  const inspectingRunner: AppleEventScriptRunner = async (req) => {
-    const op = String(req.params.operation);
-    if (op === 'export-pdf-proof') {
-      proofExported = true;
-    }
-    if (op === 'inspect-composed-document') {
-      const res = await baseRunner(req);
-      return {
-        ...res,
-        parsedResult: {
-          ...res.parsedResult,
-          stories: [
-            {
-              id: ctx.activeStory.storyId,
-              index: 0,
-              name: ctx.activeStory.storyId,
-              context: 'document-active',
-              frameIds: ctx.activeStory.referencedByFrameIds,
-              containerFrameIds: ctx.activeStory.referencedByFrameIds,
-              overset: false,
-              characterCount: storyContents.length,
-              paragraphCount: oldParagraphs.length,
-              paragraphs: oldParagraphs.map((_, i) => ({
-                index: i,
-                styleName: 'Body',
-                fontName: 'Minion Pro',
-                pointSize: 11,
-                leading: 14,
-                textLength: 20,
-              })),
-              contents: storyContents,
-            },
-          ],
-        },
-      };
-    }
-    if (op === 'apply-selective-story-revision') {
-      const edits = req.params.edits as Array<{ expectedCurrentText: string; replacementText: string }>;
-      for (const e of edits) {
-        storyContents = storyContents.replace(e.expectedCurrentText, e.replacementText);
-      }
-      return {
-        ...(await baseRunner({ ...req, params: { operation: 'close-target-document' } })),
-        parsedResult: {
-          ok: true,
-          operation: 'apply-selective-story-revision',
-          documentId: String(req.params.expectedNativeDocumentId ?? 42),
-          targetStoryId: String(req.params.targetStoryId),
-          updatedParagraphIndices: [0],
-          preservedParagraphCount: 1,
-          paragraphCountAfter: oldParagraphs.length,
-          overflows: false,
-        },
-      };
-    }
-    return baseRunner(req);
-  };
-
+  const inspectingRunner = createRevisionInspectingRunner(ctx.activeStory, oldParagraphs, () => {
+    proofExported = true;
+  });
   const testHostLock = path.join(ctx.root, 'test-host.lock');
   for (let i = 0; i < 5; i += 1) {
     await advanceNativeStage(
@@ -643,11 +659,9 @@ test('runNativeProofRenderStage and executeAllSelectiveRevisions populate canoni
   assert.ok(threeWayOut.record.executionRunId);
   assert.ok(threeWayOut.record.jobId);
 
-  // Verify protected-sources directory has canonical immutable source DOCX and runDir has composed IDML
   const runDir = await ensurePrivateRunDir(ctx.root, revRunRef);
   const runFiles = await readdir(runDir);
   assert.ok(runFiles.some((f) => f.endsWith('.idml')), 'composed IDML must be materialized in runDir');
-  const protectedDir = path.join(runDir, 'protected-sources');
-  const protectedFiles = await readdir(protectedDir);
+  const protectedFiles = await readdir(path.join(runDir, 'protected-sources'));
   assert.ok(protectedFiles.some((f) => f.endsWith('.docx')), 'canonical source DOCX must be materialized for sourceFilesToProtect');
 });

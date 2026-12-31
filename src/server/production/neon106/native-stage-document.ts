@@ -106,6 +106,87 @@ async function writeImmutableReadOnlyCopy(
   return verified.canonicalPath;
 }
 
+function addProtectedPathIfNotDestination(
+  protectedPaths: Set<string>,
+  candidatePath: string,
+  resolvedDest: string,
+): void {
+  if (path.resolve(candidatePath) !== resolvedDest) {
+    protectedPaths.add(candidatePath);
+  }
+}
+
+async function materializeProtectedArticleSource(
+  ctx: NativeStageContext,
+  articleId: string,
+  protectedDir: string,
+): Promise<string | null> {
+  const article = ctx.repo.getArticle(articleId);
+  const file = article ? ctx.repo.getFile(article.sourceFileId) : undefined;
+  const bytes = file ? ctx.repo.getFileBuffer(file.fileId) : undefined;
+  if (!file || !bytes) return null;
+  const digest = sha256Hex(bytes);
+  if (digest !== file.sha256) {
+    throw new IssueError('SOURCE_FILE_PROTECTION_HASH_MISMATCH');
+  }
+  const docxCopyPath = path.join(protectedDir, `source-${digest.slice(0, 16)}.docx`);
+  return writeImmutableReadOnlyCopy(docxCopyPath, bytes, digest);
+}
+
+async function collectProtectedArticleSources(
+  ctx: NativeStageContext,
+  protectedDir: string,
+  resolvedDest: string,
+  protectedPaths: Set<string>,
+): Promise<void> {
+  for (const item of ctx.plan.articles) {
+    const canonicalDocx = await materializeProtectedArticleSource(ctx, item.articleId, protectedDir);
+    if (canonicalDocx) {
+      addProtectedPathIfNotDestination(protectedPaths, canonicalDocx, resolvedDest);
+    }
+  }
+}
+
+async function collectProtectedComposedSource(
+  ctx: NativeStageContext,
+  canonicalRunDir: string,
+  protectedDir: string,
+  resolvedDest: string,
+  protectedPaths: Set<string>,
+): Promise<void> {
+  const composedWorking = ctx.ledger.stages.native_compose?.workingDocumentPath;
+  if (composedWorking) {
+    const canonicalComposed = await resolveContainedRunDocumentPath(canonicalRunDir, composedWorking);
+    addProtectedPathIfNotDestination(protectedPaths, canonicalComposed, resolvedDest);
+    return;
+  }
+  if (!ctx.composition.derivativeArtifactId) return;
+  const reader = await LocalArtifactStore.openProductionReader(path.join(ctx.root, 'artifacts-v1'));
+  const composedBytes = await reader.read(ctx.composition.derivativeArtifactId);
+  const composedSha = sha256Hex(composedBytes);
+  if (composedSha !== ctx.composition.derivativeSha256) {
+    throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
+  }
+  const composedCopy = path.join(protectedDir, `composed-${composedSha.slice(0, 16)}.idml`);
+  const canonicalComposed = await writeImmutableReadOnlyCopy(composedCopy, composedBytes, composedSha);
+  addProtectedPathIfNotDestination(protectedPaths, canonicalComposed, resolvedDest);
+}
+
+async function collectProtectedPriorDerivatives(
+  ctx: NativeStageContext,
+  canonicalRunDir: string,
+  targetFilePath: string | null,
+  resolvedDest: string,
+  protectedPaths: Set<string>,
+): Promise<void> {
+  const candidates = [ctx.ledger.stages.native_proof_render?.derivativeInddPath, targetFilePath];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const canonicalCandidate = await resolveContainedRunDocumentPath(canonicalRunDir, candidate);
+    addProtectedPathIfNotDestination(protectedPaths, canonicalCandidate, resolvedDest);
+  }
+}
+
 export async function collectCanonicalSourceFilesToProtect(
   ctx: NativeStageContext,
   destinationInddPath: string,
@@ -117,49 +198,9 @@ export async function collectCanonicalSourceFilesToProtect(
   await mkdir(protectedDir, { recursive: true, mode: 0o700 });
   const protectedPaths = new Set<string>();
 
-  for (const item of ctx.plan.articles) {
-    const article = ctx.repo.getArticle(item.articleId);
-    const file = article ? ctx.repo.getFile(article.sourceFileId) : undefined;
-    const bytes = file ? ctx.repo.getFileBuffer(file.fileId) : undefined;
-    if (!file || !bytes) continue;
-    const digest = sha256Hex(bytes);
-    if (digest !== file.sha256) {
-      throw new IssueError('SOURCE_FILE_PROTECTION_HASH_MISMATCH');
-    }
-    const docxCopyPath = path.join(protectedDir, `source-${digest.slice(0, 16)}.docx`);
-    const canonicalDocx = await writeImmutableReadOnlyCopy(docxCopyPath, bytes, digest);
-    if (path.resolve(canonicalDocx) !== resolvedDest) {
-      protectedPaths.add(canonicalDocx);
-    }
-  }
-
-  const composedWorking = ctx.ledger.stages.native_compose?.workingDocumentPath;
-  if (composedWorking) {
-    const canonicalComposed = await resolveContainedRunDocumentPath(canonicalRunDir, composedWorking);
-    if (path.resolve(canonicalComposed) !== resolvedDest) {
-      protectedPaths.add(canonicalComposed);
-    }
-  } else if (ctx.composition.derivativeArtifactId) {
-    const reader = await LocalArtifactStore.openProductionReader(path.join(ctx.root, 'artifacts-v1'));
-    const composedBytes = await reader.read(ctx.composition.derivativeArtifactId);
-    const composedSha = sha256Hex(composedBytes);
-    if (composedSha !== ctx.composition.derivativeSha256) {
-      throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
-    }
-    const composedCopy = path.join(protectedDir, `composed-${composedSha.slice(0, 16)}.idml`);
-    const canonicalComposed = await writeImmutableReadOnlyCopy(composedCopy, composedBytes, composedSha);
-    if (path.resolve(canonicalComposed) !== resolvedDest) {
-      protectedPaths.add(canonicalComposed);
-    }
-  }
-
-  for (const candidate of [ctx.ledger.stages.native_proof_render?.derivativeInddPath, targetFilePath]) {
-    if (!candidate) continue;
-    const canonicalCandidate = await resolveContainedRunDocumentPath(canonicalRunDir, candidate);
-    if (path.resolve(canonicalCandidate) !== resolvedDest) {
-      protectedPaths.add(canonicalCandidate);
-    }
-  }
+  await collectProtectedArticleSources(ctx, protectedDir, resolvedDest, protectedPaths);
+  await collectProtectedComposedSource(ctx, canonicalRunDir, protectedDir, resolvedDest, protectedPaths);
+  await collectProtectedPriorDerivatives(ctx, canonicalRunDir, targetFilePath, resolvedDest, protectedPaths);
 
   if (protectedPaths.size === 0) {
     throw new IssueError('SOURCE_FILES_TO_PROTECT_REQUIRED');
