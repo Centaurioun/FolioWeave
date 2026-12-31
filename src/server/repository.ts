@@ -250,17 +250,17 @@ export class ProjectRepository {
       this.maxManifestBytes,
       validateBlobsDirBeforeReading,
     );
-    for (const [id, project] of validated.projectsById) this.projects.set(id, project);
-    for (const [id, file] of validated.filesById) this.files.set(id, file);
-    for (const [id, bytes] of loadedBuffers) this.fileBuffers.set(id, bytes);
-    for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
-    for (const [id, value] of validated.articlesById) this.articles.set(id, value);
-    for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
-    for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
-    for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
+    mergeMapEntries(this.projects, validated.projectsById);
+    mergeMapEntries(this.files, validated.filesById);
+    mergeMapEntries(this.fileBuffers, loadedBuffers);
+    mergeMapEntries(this.idmlReports, validated.idmlReportsById);
+    mergeMapEntries(this.articles, validated.articlesById);
+    mergeMapEntries(this.issuePlans, validated.issuePlansById);
+    mergeMapEntries(this.designProfiles, validated.designProfilesByProjectId);
+    mergeMapEntries(this.issueCompositions, validated.issueCompositionsById);
     this.issuePlanTransitions = [...validated.issuePlanTransitions];
-    for (const [id, value] of validated.issuePlanScheduleSnapshotsByPlanId) this.issuePlanScheduleSnapshots.set(id, value);
-    for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
+    mergeMapEntries(this.issuePlanScheduleSnapshots, validated.issuePlanScheduleSnapshotsByPlanId);
+    mergeMapEntries(this.designDnaStates, validated.designDnaStatesByProjectId);
     return validated.workspace;
   }
 
@@ -946,13 +946,7 @@ export class ProjectRepository {
     };
   }
 
-  private persist(): void {
-    this.assertWritable();
-    if (!this.initialized) return;
-    if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
-      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
-    }
+  private buildPersistedWorkspace(): PersistedWorkspace {
     const workspace: PersistedWorkspace = {
       schemaVersion: 1,
       projects: [...this.projects.values()],
@@ -962,10 +956,59 @@ export class ProjectRepository {
       issuePlans: [...this.issuePlans.entries()],
       designProfiles: [...this.designProfiles.entries()],
       issueCompositions: [...this.issueCompositions.entries()],
-      ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
-      ...(this.issuePlanScheduleSnapshots.size > 0 ? { issuePlanScheduleSnapshots: [...this.issuePlanScheduleSnapshots.entries()] } : {}),
       designDnaStates: [...this.designDnaStates.entries()],
     };
+    if (this.issuePlanTransitions.length > 0) {
+      workspace.issuePlanTransitions = [...this.issuePlanTransitions];
+    }
+    if (this.issuePlanScheduleSnapshots.size > 0) {
+      workspace.issuePlanScheduleSnapshots = [...this.issuePlanScheduleSnapshots.entries()];
+    }
+    return workspace;
+  }
+
+  private writeManifestTempFile(temporary: string, serializedManifest: Buffer): void {
+    this.fault?.('manifest-write');
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(temporary, flags, 0o600);
+    try {
+      writeFileSync(fd, serializedManifest);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  private fsyncDataRootDirectory(): void {
+    const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
+    try {
+      this.fault?.('manifest-directory-fsync');
+      fsyncSync(directoryFd);
+    } finally {
+      closeSync(directoryFd);
+    }
+  }
+
+  private cleanupTempManifest(temporary: string): void {
+    try {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    } catch {
+      /* best effort temp cleanup */
+    }
+  }
+
+  private persist(): void {
+    this.assertWritable();
+    if (!this.initialized) return;
+    if (this.persistenceUncertain) {
+      this.restoreCommittedWorkspace();
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    const workspace = this.buildPersistedWorkspace();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
       this.restoreCommittedWorkspace();
@@ -977,23 +1020,14 @@ export class ProjectRepository {
     const temporary = path.join(this.dataRoot, `.workspace-${crypto.randomUUID()}.tmp`);
     let renamed = false;
     try {
-      this.fault?.('manifest-write');
-      const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
-      try {
-        writeFileSync(fd, serializedManifest);
-        fsyncSync(fd);
-      } finally { closeSync(fd); }
+      this.writeManifestTempFile(temporary, serializedManifest);
       this.fault?.('manifest-rename');
       renameSync(temporary, target);
       renamed = true;
-      const directoryFd = openSync(this.dataRoot, fsConstants.O_RDONLY);
-      try {
-        this.fault?.('manifest-directory-fsync');
-        fsyncSync(directoryFd);
-      } finally { closeSync(directoryFd); }
+      this.fsyncDataRootDirectory();
       this.rememberCommittedWorkspace(workspace);
     } catch (error) {
-      try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
+      this.cleanupTempManifest(temporary);
       if (renamed) this.persistenceUncertain = true;
       this.restoreCommittedWorkspace();
       throw error;
@@ -1160,3 +1194,9 @@ const defaultProjectRoot = process.env.FOLIOWEAVE_DATA_DIR
     : path.join(os.homedir(), '.local', 'share', 'folioweave', 'projects-v1');
 
 export const projectRepository = new ProjectRepository(defaultProjectRoot);
+
+function mergeMapEntries<K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): void {
+  for (const [key, value] of source) {
+    target.set(key, value);
+  }
+}

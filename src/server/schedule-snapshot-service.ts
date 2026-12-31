@@ -75,6 +75,228 @@ export type ProjectSavedPlanScheduleResult =
       reason: string;
     };
 
+interface SectionAssignment {
+  sectionId: string;
+  sectionLabel: string;
+  sectionRole: EditorialSectionRole;
+}
+
+interface SectionAssignmentState {
+  hasPersistedConstraints: boolean;
+  sectionConstraintById: ReadonlyMap<string, IssueSectionConstraint>;
+  constrainedSectionRoleById: Map<string, EditorialSectionRole>;
+  usedUnconstrainedSectionIds: Set<string>;
+  previousUnconstrainedKey: string | null;
+  previousUnconstrainedSectionId: string | null;
+}
+
+function normalizeSectionRole(role: EditorialSectionRole | undefined): EditorialSectionRole {
+  if (!role) return 'general';
+  return CANONICAL_SECTION_ORDER.includes(role) ? role : 'general';
+}
+
+function hasUnmatchedSectionConstraint(
+  sectionConstraints: readonly IssueSectionConstraint[],
+  orderedPlanItems: readonly VersionedIssuePlan['articles'][number][],
+): boolean {
+  if (sectionConstraints.length === 0) return false;
+  const referencedSectionIds = new Set(orderedPlanItems.map((item) => item.sectionId));
+  return sectionConstraints.some((constraint) => !referencedSectionIds.has(constraint.sectionId));
+}
+
+function buildLockedArticleConstraints(
+  orderedPlanItems: readonly VersionedIssuePlan['articles'][number][],
+): LockedArticleConstraint[] {
+  return orderedPlanItems
+    .filter((item) => item.locked)
+    .map((item) => ({
+      articleId: item.articleId,
+      lockedPosition: item.position,
+      lockedSectionLabel: item.sectionLabel,
+      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+    }));
+}
+
+function resolveEffectiveContentRole(
+  classification: ArticleClassificationReport,
+  article: StructuredArticle,
+): EditorialContentRole {
+  if (classification.articleType.status === 'classified' && classification.articleType.value) {
+    return classification.articleType.value as EditorialContentRole;
+  }
+  return article.editorialType as EditorialContentRole;
+}
+
+function resolveValidatedPageFit(
+  item: VersionedIssuePlan['articles'][number],
+  article: StructuredArticle,
+  classification: ArticleClassificationReport,
+  selectedArchetype: LayoutArchetype | undefined,
+): {
+  validatedRange: PageRangeEstimate;
+  effectivePageFit: ReturnType<OfflineHeuristicPageFitAdapter['measureArticleFit']>;
+} {
+  const rawPageFit = pageFitAdapter.measureArticleFit({
+    articleId: article.articleId,
+    contentRole: resolveEffectiveContentRole(classification, article),
+    metrics: classification.manuscriptMetrics,
+    archetype: selectedArchetype,
+  });
+  if (sameHeuristicPageRange(item.estimatedPages, rawPageFit.estimatedPages)) {
+    return { validatedRange: rawPageFit.estimatedPages, effectivePageFit: rawPageFit };
+  }
+  const uiHeuristicRange = estimateHeuristicPageRange(article, selectedArchetype);
+  if (sameHeuristicPageRange(item.estimatedPages, uiHeuristicRange)) {
+    return {
+      validatedRange: uiHeuristicRange,
+      effectivePageFit: { ...rawPageFit, estimatedPages: uiHeuristicRange },
+    };
+  }
+  return { validatedRange: rawPageFit.estimatedPages, effectivePageFit: rawPageFit };
+}
+
+function allocateUniqueSectionId(baseId: string, usedIds: Set<string>): string {
+  let candidateId = baseId;
+  let suffix = 2;
+  while (usedIds.has(candidateId)) {
+    candidateId = `${baseId}-${suffix}`;
+    suffix += 1;
+  }
+  usedIds.add(candidateId);
+  return candidateId;
+}
+
+function resolveConstrainedSection(
+  item: VersionedIssuePlan['articles'][number],
+  classifiedRole: EditorialSectionRole,
+  state: SectionAssignmentState,
+): { ok: true; value: SectionAssignment } | { ok: false; reason: string } {
+  const constraint = item.sectionId ? state.sectionConstraintById.get(item.sectionId) : undefined;
+  if (!constraint) {
+    return {
+      ok: false,
+      reason: `Plan article ${item.articleId} references unknown persisted section ${item.sectionId}.`,
+    };
+  }
+  let sectionRole = state.constrainedSectionRoleById.get(constraint.sectionId);
+  if (!sectionRole) {
+    sectionRole = normalizeSectionRole((constraint.sectionRole ?? classifiedRole) as EditorialSectionRole);
+    state.constrainedSectionRoleById.set(constraint.sectionId, sectionRole);
+  }
+  state.previousUnconstrainedKey = null;
+  state.previousUnconstrainedSectionId = null;
+  return {
+    ok: true,
+    value: { sectionId: constraint.sectionId, sectionLabel: constraint.sectionLabel, sectionRole },
+  };
+}
+
+function resolveUnconstrainedSection(
+  item: VersionedIssuePlan['articles'][number],
+  classifiedRole: EditorialSectionRole,
+  state: SectionAssignmentState,
+): SectionAssignment {
+  const sectionLabel = item.sectionLabel;
+  const runKey = `${classifiedRole}::${sectionLabel}`;
+  if (state.previousUnconstrainedKey === runKey && state.previousUnconstrainedSectionId) {
+    return {
+      sectionId: state.previousUnconstrainedSectionId,
+      sectionLabel,
+      sectionRole: classifiedRole,
+    };
+  }
+  const baseId = `sec-${classifiedRole}-${slugifyTurkishLabel(sectionLabel)}`;
+  const sectionId = allocateUniqueSectionId(baseId, state.usedUnconstrainedSectionIds);
+  state.previousUnconstrainedKey = runKey;
+  state.previousUnconstrainedSectionId = sectionId;
+  return { sectionId, sectionLabel, sectionRole: classifiedRole };
+}
+
+function resolveSectionAssignment(
+  item: VersionedIssuePlan['articles'][number],
+  classifiedRole: EditorialSectionRole,
+  state: SectionAssignmentState,
+): { ok: true; value: SectionAssignment } | { ok: false; reason: string } {
+  if (state.hasPersistedConstraints && item.sectionId !== undefined) {
+    return resolveConstrainedSection(item, classifiedRole, state);
+  }
+  return { ok: true, value: resolveUnconstrainedSection(item, classifiedRole, state) };
+}
+
+function buildInitialPlacement(
+  item: VersionedIssuePlan['articles'][number],
+  index: number,
+  article: StructuredArticle,
+  classification: ArticleClassificationReport,
+  selectedArchetype: LayoutArchetype | undefined,
+  section: SectionAssignment,
+): PlannedArticlePlacement {
+  const { validatedRange, effectivePageFit } = resolveValidatedPageFit(
+    item,
+    article,
+    classification,
+    selectedArchetype,
+  );
+  return {
+    articleId: item.articleId,
+    position: index + 1,
+    sectionId: section.sectionId,
+    sectionLabel: section.sectionLabel,
+    sectionRole: section.sectionRole,
+    startPageMin: 1,
+    endPageMin: validatedRange.min,
+    startPageMax: 1,
+    endPageMax: validatedRange.max,
+    parityPaddingBeforeMin: 0,
+    estimatedPages: validatedRange,
+    pageFitRecord: effectivePageFit,
+    archetypeCandidates: [...item.archetypeCandidates],
+    bindingStatus: item.bindingStatus,
+    locked: item.locked,
+    reviewRequired: item.reviewRequired,
+    noMatchDiagnostics: [],
+    provenanceVerified: false,
+    ...(item.notes !== undefined ? { notes: item.notes } : {}),
+  };
+}
+
+function buildInitialPlacements(
+  orderedPlanItems: readonly VersionedIssuePlan['articles'][number][],
+  articleById: ReadonlyMap<string, StructuredArticle>,
+  archetypeById: ReadonlyMap<string, LayoutArchetype>,
+  sectionState: SectionAssignmentState,
+):
+  | { ok: true; placements: PlannedArticlePlacement[]; classifications: ArticleClassificationReport[] }
+  | { ok: false; reason: string } {
+  const classifications: ArticleClassificationReport[] = [];
+  const placements: PlannedArticlePlacement[] = [];
+
+  for (let index = 0; index < orderedPlanItems.length; index++) {
+    const item = orderedPlanItems[index];
+    const article = articleById.get(item.articleId);
+    if (!article) {
+      return {
+        ok: false,
+        reason: `Plan article ${item.articleId} cannot be resolved from this project.`,
+      };
+    }
+    const classification = classifyArticleStructure(article);
+    classifications.push(classification);
+    const classifiedRole = normalizeSectionRole(classification.sectionRole?.value as EditorialSectionRole | undefined);
+    const sectionResult = resolveSectionAssignment(item, classifiedRole, sectionState);
+    if (!sectionResult.ok) return sectionResult;
+
+    const primaryArchetypeId = item.archetypeCandidates[0];
+    const selectedArchetype = primaryArchetypeId ? archetypeById.get(primaryArchetypeId) : undefined;
+    placements.push(
+      buildInitialPlacement(item, index, article, classification, selectedArchetype, sectionResult.value),
+    );
+  }
+
+  return { ok: true, placements, classifications };
+}
+
 /**
  * Deterministically projects a saved VersionedIssuePlan into a full placement schedule,
  * section summaries, and budget report while preserving saved editorial order, single-archetype
@@ -95,167 +317,58 @@ export function projectSavedPlanSchedule(
     };
   }
 
-  const articleById = new Map(articles.map((article) => [article.articleId, article]));
-  const archetypeById = new Map(archetypes.map((archetype) => [archetype.archetypeId, archetype]));
   const orderedPlanItems = [...plan.articles].sort((a, b) => a.position - b.position);
-
   const sectionConstraints = plan.sectionConstraints ?? [];
-  const hasPersistedConstraints = sectionConstraints.length > 0;
-  const sectionConstraintById = new Map<string, IssueSectionConstraint>(
-    sectionConstraints.map((constraint) => [constraint.sectionId, constraint])
-  );
-
-  if (
-    hasPersistedConstraints &&
-    sectionConstraints.some(
-      (constraint) => !orderedPlanItems.some((item) => item.sectionId === constraint.sectionId)
-    )
-  ) {
+  if (hasUnmatchedSectionConstraint(sectionConstraints, orderedPlanItems)) {
     return {
       ok: false,
       reason: 'A persisted section constraint has no stable article membership in the current plan.',
     };
   }
 
-  const lockedArticles: LockedArticleConstraint[] = orderedPlanItems
-    .filter((item) => item.locked)
-    .map((item) => ({
-      articleId: item.articleId,
-      lockedPosition: item.position,
-      lockedSectionLabel: item.sectionLabel,
-      ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-      ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-    }));
+  const articleById = new Map(articles.map((article) => [article.articleId, article]));
+  const archetypeById = new Map(archetypes.map((archetype) => [archetype.archetypeId, archetype]));
+  const sectionConstraintById = new Map<string, IssueSectionConstraint>(
+    sectionConstraints.map((constraint) => [constraint.sectionId, constraint])
+  );
+  const hasPersistedConstraints = sectionConstraints.length > 0;
+  const initialResult = buildInitialPlacements(orderedPlanItems, articleById, archetypeById, {
+    hasPersistedConstraints,
+    sectionConstraintById,
+    constrainedSectionRoleById: new Map(),
+    usedUnconstrainedSectionIds: new Set<string>(sectionConstraintById.keys()),
+    previousUnconstrainedKey: null,
+    previousUnconstrainedSectionId: null,
+  });
+  if (!initialResult.ok) return initialResult;
 
-  const classifications: ArticleClassificationReport[] = [];
-  const initialPlacements: PlannedArticlePlacement[] = [];
-  const constrainedSectionRoleById = new Map<string, EditorialSectionRole>();
-  const usedUnconstrainedSectionIds = new Set<string>(sectionConstraintById.keys());
-  let previousUnconstrainedKey: string | null = null;
-  let previousUnconstrainedSectionId: string | null = null;
+  const lockedArticles = buildLockedArticleConstraints(orderedPlanItems);
+  return computeScheduledBudgetResult(
+    input,
+    initialResult.placements,
+    initialResult.classifications,
+    sectionConstraints,
+    lockedArticles,
+    hasPersistedConstraints,
+  );
+}
 
-  for (let index = 0; index < orderedPlanItems.length; index++) {
-    const item = orderedPlanItems[index];
-    const article = articleById.get(item.articleId);
-    if (!article) {
-      return {
-        ok: false,
-        reason: `Plan article ${item.articleId} cannot be resolved from this project.`,
-      };
-    }
-
-    const classification = classifyArticleStructure(article);
-    classifications.push(classification);
-
-    const primaryArchetypeId = item.archetypeCandidates[0];
-    const selectedArchetype = primaryArchetypeId
-      ? archetypeById.get(primaryArchetypeId)
-      : undefined;
-
-    const effectiveContentRole = (
-      classification.articleType.status === 'classified' && classification.articleType.value
-        ? classification.articleType.value
-        : article.editorialType
-    ) as EditorialContentRole;
-
-    const rawPageFit = pageFitAdapter.measureArticleFit({
-      articleId: article.articleId,
-      contentRole: effectiveContentRole,
-      metrics: classification.manuscriptMetrics,
-      archetype: selectedArchetype,
-    });
-    const uiHeuristicRange = estimateHeuristicPageRange(article, selectedArchetype);
-
-    let validatedRange = rawPageFit.estimatedPages;
-    let effectivePageFit = rawPageFit;
-    if (sameHeuristicPageRange(item.estimatedPages, rawPageFit.estimatedPages)) {
-      validatedRange = rawPageFit.estimatedPages;
-    } else if (sameHeuristicPageRange(item.estimatedPages, uiHeuristicRange)) {
-      validatedRange = uiHeuristicRange;
-      effectivePageFit = { ...rawPageFit, estimatedPages: uiHeuristicRange };
-    }
-
-    const rawRole = (classification.sectionRole?.value ?? 'general') as EditorialSectionRole;
-    const classifiedRole: EditorialSectionRole = CANONICAL_SECTION_ORDER.includes(rawRole)
-      ? rawRole
-      : 'general';
-
-    let sectionId: string;
-    let sectionLabel: string;
-    let sectionRole: EditorialSectionRole;
-
-    if (hasPersistedConstraints && item.sectionId !== undefined) {
-      const constraint = sectionConstraintById.get(item.sectionId);
-      if (!constraint) {
-        return {
-          ok: false,
-          reason: `Plan article ${item.articleId} references unknown persisted section ${item.sectionId}.`,
-        };
-      }
-      sectionId = constraint.sectionId;
-      sectionLabel = constraint.sectionLabel;
-      const existingRole = constrainedSectionRoleById.get(sectionId);
-      if (existingRole) {
-        sectionRole = existingRole;
-      } else {
-        const candidateRole = (constraint.sectionRole ?? classifiedRole) as EditorialSectionRole;
-        sectionRole = CANONICAL_SECTION_ORDER.includes(candidateRole) ? candidateRole : 'general';
-        constrainedSectionRoleById.set(sectionId, sectionRole);
-      }
-      previousUnconstrainedKey = null;
-      previousUnconstrainedSectionId = null;
-    } else {
-      sectionLabel = item.sectionLabel;
-      sectionRole = classifiedRole;
-      const runKey = `${sectionRole}::${sectionLabel}`;
-      if (previousUnconstrainedKey === runKey && previousUnconstrainedSectionId) {
-        sectionId = previousUnconstrainedSectionId;
-      } else {
-        const baseId = `sec-${sectionRole}-${slugifyTurkishLabel(sectionLabel)}`;
-        let candidateId = baseId;
-        let suffix = 2;
-        while (usedUnconstrainedSectionIds.has(candidateId)) {
-          candidateId = `${baseId}-${suffix}`;
-          suffix += 1;
-        }
-        usedUnconstrainedSectionIds.add(candidateId);
-        sectionId = candidateId;
-        previousUnconstrainedKey = runKey;
-        previousUnconstrainedSectionId = candidateId;
-      }
-    }
-
-    initialPlacements.push({
-      articleId: item.articleId,
-      position: index + 1,
-      sectionId,
-      sectionLabel,
-      sectionRole,
-      startPageMin: 1,
-      endPageMin: validatedRange.min,
-      startPageMax: 1,
-      endPageMax: validatedRange.max,
-      parityPaddingBeforeMin: 0,
-      estimatedPages: validatedRange,
-      pageFitRecord: effectivePageFit,
-      archetypeCandidates: [...item.archetypeCandidates],
-      bindingStatus: item.bindingStatus,
-      locked: item.locked,
-      reviewRequired: item.reviewRequired,
-      noMatchDiagnostics: [],
-      provenanceVerified: false,
-      ...(item.notes !== undefined ? { notes: item.notes } : {}),
-    });
-  }
-
+function computeScheduledBudgetResult(
+  input: ProjectSavedPlanScheduleInput,
+  initialPlacements: PlannedArticlePlacement[],
+  classifications: ArticleClassificationReport[],
+  sectionConstraints: readonly IssueSectionConstraint[],
+  lockedArticles: LockedArticleConstraint[],
+  hasPersistedConstraints: boolean,
+): ProjectSavedPlanScheduleResult {
+  const { plan, articles, archetypes } = input;
   try {
     const scheduled = computePlacementSchedule(
       initialPlacements,
       sectionConstraints,
       lockedArticles,
-      hasPersistedConstraints
+      hasPersistedConstraints,
     );
-
     const budgetReport = validateAndOptimizeIssueBudget({
       plan,
       placements: scheduled.scheduledPlacements,
@@ -269,7 +382,6 @@ export function projectSavedPlanSchedule(
       expectedVersion: plan.version,
       humanApprovalGranted: plan.status === 'approved',
     });
-
     return {
       ok: true,
       placements: scheduled.scheduledPlacements,
@@ -292,6 +404,45 @@ export interface BuildScheduleSnapshotInput extends ProjectSavedPlanScheduleInpu
   computedAt?: string;
 }
 
+function isValidProjectDocxFile(
+  file: UploadedFileRecord | undefined,
+  projectId: string,
+  expectedSha256: string,
+): file is UploadedFileRecord {
+  if (!file || file.kind !== 'docx') return false;
+  if (file.projectId !== projectId) return false;
+  return file.sha256 === expectedSha256;
+}
+
+function isValidProjectIdmlFile(
+  file: UploadedFileRecord | undefined,
+  projectId: string,
+): file is UploadedFileRecord {
+  if (!file || file.kind !== 'idml') return false;
+  return file.projectId === projectId;
+}
+
+function resolveVerifiedDocxSha(
+  article: StructuredArticle | undefined,
+  projectId: string,
+  fileById: ReadonlyMap<string, UploadedFileRecord>,
+): string | null {
+  if (!article) return null;
+  const docxFile = fileById.get(article.sourceFileId);
+  return isValidProjectDocxFile(docxFile, projectId, article.sourceSha256)
+    ? docxFile.sha256
+    : null;
+}
+
+function resolveVerifiedIdmlSha(
+  targetIssueFileId: string,
+  projectId: string,
+  fileById: ReadonlyMap<string, UploadedFileRecord>,
+): string | null {
+  const idmlFile = fileById.get(targetIssueFileId);
+  return isValidProjectIdmlFile(idmlFile, projectId) ? idmlFile.sha256 : null;
+}
+
 export function collectPlanSourceSha256Bindings(
   plan: VersionedIssuePlan,
   articles: readonly StructuredArticle[],
@@ -306,21 +457,14 @@ export function collectPlanSourceSha256Bindings(
   const idmlSourceSha256ByFileId: Record<string, string> = {};
 
   for (const item of plan.articles) {
-    const article = articleById.get(item.articleId);
-    if (!article) return null;
-    const docxFile = fileById.get(article.sourceFileId);
-    if (!docxFile || docxFile.kind !== 'docx' || docxFile.projectId !== plan.projectId || docxFile.sha256 !== article.sourceSha256) {
-      return null;
-    }
-    articleSourceSha256ByArticleId[article.articleId] = docxFile.sha256;
+    const docxSha = resolveVerifiedDocxSha(articleById.get(item.articleId), plan.projectId, fileById);
+    if (!docxSha) return null;
+    articleSourceSha256ByArticleId[item.articleId] = docxSha;
 
-    if (item.targetIssueFileId) {
-      const idmlFile = fileById.get(item.targetIssueFileId);
-      if (!idmlFile || idmlFile.kind !== 'idml' || idmlFile.projectId !== plan.projectId) {
-        return null;
-      }
-      idmlSourceSha256ByFileId[idmlFile.fileId] = idmlFile.sha256;
-    }
+    if (!item.targetIssueFileId) continue;
+    const idmlSha = resolveVerifiedIdmlSha(item.targetIssueFileId, plan.projectId, fileById);
+    if (!idmlSha) return null;
+    idmlSourceSha256ByFileId[item.targetIssueFileId] = idmlSha;
   }
 
   return { articleSourceSha256ByArticleId, idmlSourceSha256ByFileId };
