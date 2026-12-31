@@ -101,5 +101,5 @@ test('R83 canonical render route retains the lease until pending NativeJobStore 
     issuePlanId: completedJob.issuePlanId,
     issuePlanVersion: completedJob.issuePlanVersion,
   });
-  await directWrite;
+  await assert.rejects(directWrite, /PROJECT_WRITER_AUTHORITY_RELEASED/);
 });

@@ -1,0 +1,204 @@
+import { z } from 'zod';
+import { ApprovalClaimEventSchema } from '../r02/claim-journal-codec.ts';
+import type { BackupPayloadFileEntry, RepositoryDryRunResult } from '../backup-verifier.ts';
+import { PROJECT_SOURCE_FILE_ID } from '../project-store-contract.ts';
+
+export const BACKUP_MANIFEST = 'backup-manifest-v1.json';
+export const WORKSPACE = 'workspace-v1.json';
+export const SOURCES = 'source-bytes';
+export const SOURCE_ID = PROJECT_SOURCE_FILE_ID;
+export const HASH = /^[a-f0-9]{64}$/;
+export const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
+export const DEFAULT_MAX_FILES = 20_000;
+export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+export const MAX_LEASE_LOCK_BYTES = 4096;
+export const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
+export const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
+export const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
+export const AUDIT_ARCHIVE_ROOT = 'audit-archive-v1';
+export const AUDIT_ARCHIVE_FILE = 'audit-archive-v1.json';
+export const AUDIT_ARCHIVE_PATH = `${AUDIT_ARCHIVE_ROOT}/${AUDIT_ARCHIVE_FILE}`;
+export const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+export const APP_PAYLOAD_ROOTS = [...APP_STORE_ROOTS, AUDIT_ARCHIVE_ROOT] as const;
+
+export const APP_DISPOSITIONS = [
+  { id: 'projects', disposition: 'included-and-validated' },
+  { id: 'artifacts', disposition: 'included-and-validated' },
+  { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
+  { id: 'native-job-writer-lock', disposition: 'refuse-if-present' },
+  { id: 'execution-authority-v1', disposition: 'excluded-reprovision-required' },
+  { id: 'approval-claims-v1', disposition: 'excluded-reauthorize' },
+  { id: 'native-approval-hmac.key', disposition: 'excluded-rotate-key' },
+  { id: 'audit-archive', disposition: 'included-readonly-audit-archive' },
+  { id: 'approvals', disposition: 'excluded-reauthorize' },
+  { id: 'native-discovery', disposition: 'excluded-recreate-empty' },
+  { id: 'native-materializations', disposition: 'excluded-regenerable-copies' },
+  { id: 'native-worker-locks', disposition: 'excluded-ephemeral' },
+  { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
+  { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
+] as const;
+
+export const AuditArchiveSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-audit-archive-v1'),
+  exportedAt: z.string().datetime(),
+  readOnly: z.literal(true),
+  executionAuthority: z.object({
+    present: z.boolean(),
+    generation: z.string().min(1).nullable(),
+    runs: z.array(z.object({
+      runId: z.string().min(1),
+      productionRunId: z.string().min(1),
+      actorId: z.string().min(1),
+      scopeJson: z.string(),
+      scopeDigest: z.string().regex(HASH),
+      state: z.enum(['succeeded', 'failed', 'retired']),
+      retirementDigest: z.string().regex(HASH).nullable(),
+    }).strict()),
+    retirements: z.array(z.object({
+      retirementDigest: z.string().regex(HASH),
+      runId: z.string().min(1),
+      approvalId: z.string().min(1),
+      admissionId: z.string().min(1).nullable(),
+      reservationId: z.string().min(1).nullable(),
+      recordJson: z.string(),
+    }).strict()),
+    audit: z.array(z.object({
+      seq: z.number().int().positive(),
+      at: z.number().int().nonnegative(),
+      event: z.string().min(1),
+      runId: z.string().min(1),
+      detail: z.string(),
+    }).strict()),
+  }).strict(),
+  approvalClaims: z.object({
+    present: z.boolean(),
+    events: z.array(ApprovalClaimEventSchema),
+  }).strict(),
+}).strict();
+
+export const LOCAL_DATA_LEASE_BOUNDARY = {
+  isolationModel: 'single-user-local-os-account',
+  filesystemRequirement: 'local-posix-o-excl-non-network',
+  networkFilesystemsSupported: false,
+  autoBreakStaleLocks: false,
+  encryptionAtRest: 'os-volume-and-destination-required',
+} as const;
+
+const BackupFileSchema = z.object({
+  path: z.string().min(1).max(160),
+  sha256: z.string().regex(HASH),
+  sizeBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
+}).strict();
+
+export const BackupManifestSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-local-backup-v1'),
+  backupId: z.string().uuid(),
+  createdAt: z.string().datetime(),
+  fileCount: z.number().int().positive().max(DEFAULT_MAX_FILES),
+  totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
+  files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
+}).strict();
+
+export const ApplicationManifestSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal(APPLICATION_FORMAT),
+  backupId: z.string().uuid(),
+  createdAt: z.string().datetime(),
+  fileCount: z.number().int().positive().max(DEFAULT_MAX_FILES),
+  totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
+  stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict()).length(APP_DISPOSITIONS.length),
+  files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
+}).strict();
+
+export type BackupManifest = z.infer<typeof BackupManifestSchema>;
+export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
+
+export type RestoreFaultPoint =
+  | 'before-acquire-lease'
+  | 'after-acquire-lease-before-stage'
+  | 'before-publish-chmod'
+  | 'before-publish-staged-sync'
+  | 'before-publish-rename'
+  | 'after-publish-rename-before-parent-sync';
+
+export interface LocalBackupOptions {
+  maxBytes?: number;
+  maxFiles?: number;
+  now?: () => Date;
+  onFileHashed?: (event: { path: string; phase: 'transfer' | 'verify' | 'delta-rehash' }) => void;
+  /** Run a bounded read-only ProjectRepository load on restore (default true). */
+  dryRunRepositoryLoad?: boolean;
+  maxDryRunBlobBytes?: number;
+  onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  /** Deterministic fault points used by focused recovery/atomicity tests. */
+  fault?: (point: RestoreFaultPoint) => void | Promise<void>;
+}
+
+export interface LocalBackupResult {
+  backupId: string;
+  fileCount: number;
+  totalBytes: number;
+  manifestPath: string;
+  /** Present for restores; records source-byte verification separately from repository-load validation. */
+  projectStoreVerification?: {
+    verifiedBlobTotalBytes: number;
+    repositoryDryRun: RepositoryDryRunResult;
+  };
+}
+
+export interface LocalDataLease {
+  readonly lockPath: string;
+  release(): Promise<void>;
+  releaseSync(): void;
+}
+
+export interface LocalDataLeaseDiagnostics {
+  readonly code: 'EEXIST';
+  readonly lockPath: string;
+  readonly pid: number | null;
+  readonly hostname: string | null;
+  readonly acquiredAt: string | null;
+  readonly status: 'parsed-json' | 'legacy-pid' | 'malformed-or-unrecognized' | 'symlink-or-nonregular' | 'unreadable';
+}
+
+export interface ApplicationTransferState {
+  fileMap: Map<string, BackupPayloadFileEntry>;
+  identityMap: Map<string, { dev: number; ino: number }>;
+  totalBytes: number;
+}
+
+export class LocalDataLeaseConflictError extends Error {
+  readonly code = 'EEXIST' as const;
+  readonly diagnostics: LocalDataLeaseDiagnostics;
+
+  constructor(diagnostics: LocalDataLeaseDiagnostics) {
+    super(
+      `FolioWeave data root is active or has a stale lease at ${diagnostics.lockPath} ` +
+      `(pid=${diagnostics.pid ?? 'unknown'}, hostname=${diagnostics.hostname ?? 'unknown'}, ` +
+      `acquiredAt=${diagnostics.acquiredAt ?? 'unknown'}, status=${diagnostics.status}); ` +
+      'stop all writers and inspect the lease before retrying',
+    );
+    this.name = 'LocalDataLeaseConflictError';
+    this.diagnostics = diagnostics;
+  }
+}
+
+export class RestorePostPublishSyncError extends Error {
+  readonly published = true as const;
+  readonly target: string;
+  readonly parent: string;
+
+  constructor(target: string, parent: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      'the restored destination is already in place and was not rolled back',
+      { cause },
+    );
+    this.name = 'RestorePostPublishSyncError';
+    this.target = target;
+    this.parent = parent;
+  }
+}
