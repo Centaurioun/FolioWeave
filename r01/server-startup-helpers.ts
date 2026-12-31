@@ -23,6 +23,7 @@ import {
   bindNativeJobStoreWriterFence,
 } from '../src/server/native-job-store.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../src/server/native-approval-key.ts';
+import { resolveLocalExecutionMode, type LocalExecutionMode } from '../src/server/local-pairing.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import {
@@ -201,6 +202,35 @@ export function resolveExecutionAuthorityRoot(dataRoot: string, configuredRoot?:
     root: path.resolve(configuredRoot ?? resolveDefaultExecutionAuthorityRoot(canonicalDataRoot)),
     restoreReprovisionRequired: false,
     externalOverrideBlocked: false,
+  };
+}
+
+export interface ServerStartupContextOptions {
+  dataRoot?: string;
+  executionAuthorityRoot?: string;
+  localMode?: LocalExecutionMode;
+  automaticLocal?: boolean;
+  pairingSecret?: string;
+  readOnly?: boolean;
+}
+
+export function resolveServerStartupContext(options: ServerStartupContextOptions) {
+  const readOnly = options.readOnly === true;
+  const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const restoreState = readApplicationRestoreState(dataRoot);
+  const executionAuthorityRoot = resolveExecutionAuthorityRoot(dataRoot, options.executionAuthorityRoot).root;
+  const modeResolution = resolveLocalExecutionMode({
+    mode: options.localMode,
+    automaticLocal: options.automaticLocal,
+    pairingSecret: options.pairingSecret,
+    readOnly,
+  });
+  return {
+    dataRoot,
+    restoreState,
+    executionAuthorityRoot,
+    modeResolution,
+    automaticLocal: modeResolution.automaticLocal,
   };
 }
 

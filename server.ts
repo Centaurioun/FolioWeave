@@ -12,7 +12,7 @@ import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import type { LocalApprovalStore } from './src/server/approval-store.ts';
 import type { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
-import { LocalPairing, resolveLocalExecutionMode, type LocalExecutionMode } from './src/server/local-pairing.ts';
+import { LocalPairing, type LocalExecutionMode } from './src/server/local-pairing.ts';
 import type { LocalArtifactStore } from './src/server/artifact-store.ts';
 import {
   acquireProjectWriterLease,
@@ -64,6 +64,7 @@ import {
   resolveApprovalStorePath,
   resolveExecutionAuthorityRoot,
   resolveNativeApprovalKeyForDataRoot,
+  resolveServerStartupContext,
 } from './r01/server-startup-helpers.ts';
 import {
   createApiAuthMiddleware,
@@ -145,17 +146,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const readOnly = options.readOnly === true;
   assertRepositoryAccessMode(readOnly, repository);
 
-  const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const restoreState = readApplicationRestoreState(dataRoot);
-  const executionAuthorityResolution = resolveExecutionAuthorityRoot(dataRoot, options.executionAuthorityRoot);
-  const executionAuthorityRoot = executionAuthorityResolution.root;
-  const modeResolution = resolveLocalExecutionMode({
-    mode: options.localMode,
-    automaticLocal: options.automaticLocal,
-    pairingSecret: options.pairingSecret,
-    readOnly,
-  });
-  const automaticLocal = modeResolution.automaticLocal;
+  const { dataRoot, restoreState, executionAuthorityRoot, modeResolution, automaticLocal } =
+    resolveServerStartupContext(options);
 
   if (!readOnly) assertProjectRepositoryWritable(repository);
   await repository.ensureInitialized();
