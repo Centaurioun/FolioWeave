@@ -11,6 +11,7 @@ const expectedReadOnlyTools = [
   'get_issue_content_ledger',
   'get_issue_progress',
   'get_manuscript_findings',
+  'get_native_bridge_status',
   'get_native_proof_summary',
   'get_native_run_status',
   'get_page_preview',
@@ -26,9 +27,13 @@ const expectedReadOnlyTools = [
   'inspect_layout_targets',
   'inspect_manuscript',
   'inspect_manuscript_styles',
+  'inspect_native_image_qc',
+  'inspect_native_stages',
+  'inspect_native_toc_and_folios',
   'inspect_production_readiness',
   'inspect_profile_matches',
   'inspect_template_remainders',
+  'inspect_three_way_revision',
   'inspect_word_objects',
   'list_image_replacement_options',
   'list_issue_outputs',
@@ -337,6 +342,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
     message: 'Symlink blocked',
     envVar: 'FOLIOWEAVE_DATA_DIR',
     source: 'env',
+    recoveryHint: 'Use a real directory path without symbolic links for FOLIOWEAVE_DATA_DIR.',
   });
 });
 
@@ -431,7 +437,14 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
 
   await client.connect(transport);
   try {
-    const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
+    const discovered: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : {});
+      discovered.push(...page.tools.map((tool) => tool.name));
+      cursor = page.nextCursor;
+    } while (cursor && discovered.length < 512);
+    const tools = discovered.sort();
     assert.deepEqual(tools, expectedReadOnlyTools);
 
     const listResponse = await client.callTool({ name: 'list_projects', arguments: {} });
