@@ -213,3 +213,54 @@ export async function renderProofPage(pdf: Buffer, page: number, total: number, 
     child.stdin.end(pdf);
   });
 }
+
+// Keep the same trusted tool resolution and scrubbed environment as PDF text
+// inspection. No PDF names, font names or raw tool diagnostics leave this module.
+export function summarizePdfFonts(output: string, expectedPostScriptName?: string) {
+  const lines = output.trimEnd().split(/\r?\n/);
+  if (!/^name\s+type\s+encoding\s+emb\s+sub\s+uni\s+object ID\s*$/.test(lines[0] ?? '') ||
+      !/^-+(?: +-+){6}\s*$/.test(lines[1] ?? '')) throw new Error('UNKNOWN_FONT_TABLE');
+  let matching = 0;
+  let matchingEmbedded = 0;
+  let embedded = 0;
+  let subset = 0;
+  let withoutUnicodeMap = 0;
+  for (const line of lines.slice(2)) {
+    const flags = /\s(yes|no)\s+(yes|no)\s+(yes|no)\s+\d+\s+\d+\s*$/.exec(line);
+    if (!flags) throw new Error('UNKNOWN_FONT_ROW');
+    const name = line.trimStart().split(/\s+/, 1)[0];
+    const ps = flags[2] === 'yes' ? name.replace(/^[A-Z]{6}\+/, '') : name;
+    if (expectedPostScriptName && ps === expectedPostScriptName) {
+      matching++;
+      if (flags[1] === 'yes') matchingEmbedded++;
+    }
+    if (flags[1] === 'yes') embedded++;
+    if (flags[2] === 'yes') subset++;
+    if (flags[3] === 'no') withoutUnicodeMap++;
+  }
+  const total = lines.length - 2;
+  return { state: 'measured' as const, total, embedded, notEmbedded: total - embedded, subset,
+    withoutUnicodeMap, scope: 'pdf-font-resources' as const,
+    ...(expectedPostScriptName ? { matching, matchingEmbedded } : {}) };
+}
+
+export async function inspectProofFonts(bytes: Buffer, expectedPostScriptName?: string) {
+  const unavailable = {state: 'unavailable' as const};
+  const binary = await resolvePopplerBinary('pdffonts');
+  if (!binary || bytes.length > 256 * 1024 * 1024 || bytes.toString('ascii',0,5) !== '%PDF-') return unavailable;
+  try {
+    const invocation = execFileAsync(binary, ['-'], {
+      shell: false, timeout: POPPLER_TIMEOUT_MS, maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+      env: buildScrubbedChildEnv(),
+    });
+    let failed = false;
+    const stream = invocation.child.stdin;
+    stream?.on('error', () => { failed = true; });
+    stream?.end(bytes);
+    const {stdout, stderr} = await invocation;
+    if (!stream || failed || stderr.trim()) return unavailable;
+    return summarizePdfFonts(stdout, expectedPostScriptName);
+  } catch {
+    return unavailable;
+  }
+}

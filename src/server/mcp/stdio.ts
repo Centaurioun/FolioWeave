@@ -1,3 +1,4 @@
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { registerProduction } from './production.ts';
 import { registerStyleHistory } from './style-history.ts';
 import { registerIssueWorkflow } from './issue-workflow.ts';
@@ -419,7 +420,8 @@ export async function startStdioMcpServer(
     registerIssuePlanning(server, read);
     registerEditorialDiagnostics(server, read);
     const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
-    const submit = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS === '1'
+    const proposalMode = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS;
+    const submit = proposalMode === '1' || (proposalMode === undefined && await localDraftWriterRunning(preflight.canonicalDataDir))
       ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
     if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
     registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
