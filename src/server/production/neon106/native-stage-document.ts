@@ -1,7 +1,7 @@
 import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -110,19 +110,115 @@ async function openTargetDocumentInNativeHost(params: {
   };
 }
 
+function isStrictDescendantPath(canonicalParent: string, canonicalChild: string): boolean {
+  const rel = path.relative(canonicalParent, canonicalChild);
+  if (rel.length === 0 || rel.startsWith('..')) return false;
+  return !path.isAbsolute(rel);
+}
+
+async function assertNoSymlinkSegmentsInsideRunDir(
+  canonicalRunDir: string,
+  candidateAbsolutePath: string,
+): Promise<void> {
+  const rel = path.relative(canonicalRunDir, candidateAbsolutePath);
+  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  let cursor = canonicalRunDir;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === '.') continue;
+    cursor = path.join(cursor, segment);
+    const segStat = await lstat(cursor);
+    if (segStat.isSymbolicLink()) {
+      throw new IssueError('NATIVE_DOCUMENT_PATH_SYMLINK_REJECTED');
+    }
+  }
+}
+
+export async function resolveContainedRunDocumentPath(
+  runDir: string,
+  candidatePath: string,
+): Promise<string> {
+  if (typeof candidatePath !== 'string' || candidatePath.trim().length === 0 || candidatePath.includes('\0')) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_INVALID');
+  }
+  const canonicalRunDir = await realpath(runDir);
+  const resolvedCandidate = path.isAbsolute(candidatePath)
+    ? path.resolve(candidatePath)
+    : path.resolve(canonicalRunDir, candidatePath);
+  let candidateStat;
+  try {
+    candidateStat = await lstat(resolvedCandidate);
+  } catch {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  if (candidateStat.isSymbolicLink()) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_SYMLINK_REJECTED');
+  }
+  if (!candidateStat.isFile()) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_INVALID');
+  }
+  const canonicalCandidate = await realpath(resolvedCandidate);
+  if (!isStrictDescendantPath(canonicalRunDir, canonicalCandidate)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  await assertNoSymlinkSegmentsInsideRunDir(canonicalRunDir, resolvedCandidate);
+  const checked = await verifyAndHashRegularFile(canonicalCandidate);
+  return checked.canonicalPath;
+}
+
+async function tryVerifyProtectedFile(candidatePath: string | null | undefined): Promise<string | null> {
+  if (!candidatePath) return null;
+  try {
+    const checked = await verifyAndHashRegularFile(candidatePath);
+    return checked.canonicalPath;
+  } catch {
+    return null;
+  }
+}
+
+export async function collectProtectedSourceFiles(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+): Promise<string[]> {
+  const canonicalRoot = await realpath(ctx.root);
+  const blobsDir = path.join(canonicalRoot, 'projects-v1', 'source-bytes');
+  const candidates: Array<string | null | undefined> = [
+    ctx.ledger.stages.native_compose?.workingDocumentPath,
+    ctx.ledger.stages.native_proof_render?.derivativeInddPath,
+    targetDoc.filePath,
+    path.join(blobsDir, `${ctx.composition.idmlSourceFileId}.blob`),
+  ];
+  for (const item of ctx.plan.articles) {
+    const article = ctx.repo.getArticle(item.articleId);
+    if (article) {
+      candidates.push(path.join(blobsDir, `${article.sourceFileId}.blob`));
+    }
+  }
+  const verified = new Set<string>();
+  for (const candidate of candidates) {
+    const canonical = await tryVerifyProtectedFile(candidate);
+    if (canonical) verified.add(canonical);
+  }
+  if (verified.size === 0) {
+    throw new IssueError('NATIVE_PROTECTED_SOURCES_REQUIRED');
+  }
+  return [...verified];
+}
+
 export async function resolveOrOpenComposeTargetDocument(
   ctx: NativeStageContext,
   storyIds: readonly string[],
 ): Promise<TargetDocumentHandle> {
   if (ctx.options.nativeDocumentId !== undefined) {
-    const filePath = ctx.options.nativeDocumentPath;
-    if (filePath) {
-      const checked = await verifyAndHashRegularFile(filePath);
-      return { nativeDocumentId: String(ctx.options.nativeDocumentId), filePath: checked.canonicalPath };
+    const rawPath = ctx.options.nativeDocumentPath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null;
+    if (rawPath) {
+      const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, rawPath);
+      return { nativeDocumentId: String(ctx.options.nativeDocumentId), filePath: containedPath };
     }
     return {
       nativeDocumentId: String(ctx.options.nativeDocumentId),
-      filePath: filePath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null,
+      filePath: null,
     };
   }
   if (!ctx.composition.derivativeArtifactId) {
@@ -157,17 +253,17 @@ export async function resolveTargetDocumentForStage(
       : (prevProof?.derivativeInddPath ?? prevCompose?.workingDocumentPath ?? null);
   if (docId !== undefined && docId !== null && String(docId).trim().length > 0) {
     if (docPath) {
-      const checked = await verifyAndHashRegularFile(docPath);
-      return { nativeDocumentId: String(docId), filePath: checked.canonicalPath };
+      const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
+      return { nativeDocumentId: String(docId), filePath: containedPath };
     }
     return { nativeDocumentId: String(docId), filePath: null };
   }
   if (docPath) {
-    const checked = await verifyAndHashRegularFile(docPath);
+    const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
     return openTargetDocumentInNativeHost({
       runDir: ctx.runDir,
       runner: ctx.runner,
-      filePath: checked.canonicalPath,
+      filePath: containedPath,
       allowUnsaved: true,
       stepName: 'open-resumed-native-document',
     });
@@ -410,13 +506,14 @@ export async function executeAllSelectiveRevisions(
   if (!Number.isSafeInteger(numDocId) || numDocId <= 0) {
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
+  const sourceFilesToProtect = await collectProtectedSourceFiles(ctx, targetDoc);
   const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
   const revisedIndd = await saveAndVerifyReopenInddDerivative({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
     allowUnsavedTarget: targetDoc.filePath === null,
     destinationInddPath: revisedInddPath,
-    sourceFilesToProtect: [],
+    sourceFilesToProtect,
     runner: ctx.runner,
   });
 

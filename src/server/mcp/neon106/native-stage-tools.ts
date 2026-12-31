@@ -32,6 +32,10 @@ const ADVANCE_NATIVE_STAGE_SCHEMA = RunSelection.extend({
   minimumPpi: z.number().int().min(1).max(2400).optional(),
   retouchedLayoutFileId: ProposalId.optional(),
   retouchedLayoutSha256: ProposalHash.optional(),
+  approvalId: z.string().trim().min(1).max(160).optional(),
+  claimId: z.string().trim().min(1).max(160).optional(),
+  actorId: z.string().trim().min(1).max(160).optional(),
+  approvalSignature: ProposalHash.optional(),
 });
 
 const THREE_WAY_INSPECT_SCHEMA = RunSelection.extend({
@@ -183,6 +187,10 @@ export function registerNativeStageExecutionTools(
           minimumPpi,
           retouchedLayoutFileId,
           retouchedLayoutSha256,
+          approvalId,
+          claimId,
+          actorId,
+          approvalSignature,
           ...selection
         } = input;
         const result = await advanceNativeStage(settings.root, await read(), selection, {
@@ -194,6 +202,10 @@ export function registerNativeStageExecutionTools(
           minimumPpi,
           retouchedLayoutFileId,
           retouchedLayoutSha256,
+          approvalId,
+          claimId,
+          actorId,
+          approvalSignature,
         });
         return bounded({
           projectId: selection.projectId,

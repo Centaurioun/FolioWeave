@@ -32,6 +32,7 @@ import {
 import { NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS } from '../src/server/production/neon106/run-storage.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
+import { issueApprovalForNextNativeStage, withNativeStageTestTurn } from './helpers/m7-native-approval.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function setupSeededWorkspace(t: test.TestContext, prefix: string) {
@@ -370,25 +371,51 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(nextView.readyForNativeStage, true);
   assert.equal(nextView.nativeLayoutVerified, false);
 
-  const hostUnavailable = await mcpClient.callTool({
+  const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await repo.ensureInitialized();
+  const sel2 = { projectId: project.projectId, runRef: runRef2 };
+
+  const unapprovedMcp = await mcpClient.callTool({
     name: 'advance_native_stage',
     arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
+  });
+  assert.equal(unapprovedMcp.isError, true);
+  assert.match((unapprovedMcp.content as Array<{ text: string }>)[0]!.text, /NATIVE_APPROVAL_KEY_MISSING|NATIVE_STAGE_APPROVAL_REQUIRED/);
+
+  const hostCheckClaim = await issueApprovalForNextNativeStage({ root, repo, selection: sel2 });
+  const hostUnavailable = await mcpClient.callTool({
+    name: 'advance_native_stage',
+    arguments: {
+      projectId: project.projectId,
+      runRef: runRef2,
+      expectedDigest: nextView.expectedDigest,
+      approvalId: hostCheckClaim.approvalId,
+      claimId: hostCheckClaim.claimId,
+      actorId: hostCheckClaim.actorId,
+      approvalSignature: hostCheckClaim.approvalSignature,
+    },
   });
   assert.equal(hostUnavailable.isError, true);
   assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
 
-  const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
-  await repo.ensureInitialized();
   const popplerSearchDirs = await createPopplerFixture(root);
   const mockRunner = createMockNativeRunner();
   for (const expectedStage of ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const) {
-    const advanced = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner });
+    const claim = await issueApprovalForNextNativeStage({ root, repo, selection: sel2 });
+    const advanced = await withNativeStageTestTurn(() =>
+      advanceNativeStage(root, repo, sel2, { popplerSearchDirs, runner: mockRunner, ...claim }),
+    );
     assert.equal(advanced.stage, expectedStage);
     assert.equal(advanced.record.status, 'completed');
+    assert.equal(advanced.record.jobId, claim.jobId);
   }
-  await assert.rejects(() => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
-  const explicitSkip = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner, stage: 'three_way_revision' });
+  await assert.rejects(() => advanceNativeStage(root, repo, sel2, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
+  const skipClaim = await issueApprovalForNextNativeStage({ root, repo, selection: sel2, stage: 'three_way_revision' });
+  const explicitSkip = await withNativeStageTestTurn(() =>
+    advanceNativeStage(root, repo, sel2, { popplerSearchDirs, runner: mockRunner, ...skipClaim }),
+  );
   assert.equal(explicitSkip.record.status, 'skipped');
+  assert.equal(explicitSkip.record.jobId, skipClaim.jobId);
 
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(stagesInspection.nextNativeStage, null);

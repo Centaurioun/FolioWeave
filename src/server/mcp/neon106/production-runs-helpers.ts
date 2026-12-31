@@ -4,6 +4,10 @@ import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
 import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
+import {
+  hasCompleteNativeStageApprovalClaim,
+  type NativeStageApprovalClaim,
+} from '../../production/neon106/native-stage-authority.ts';
 import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
 import { advanceNativeStage, nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
@@ -57,6 +61,7 @@ interface ControlledIssueLoopParams {
   waitSeconds: number;
   maxProposals: number;
   signal: AbortSignal;
+  nativeStageApproval?: Partial<NativeStageApprovalClaim>;
 }
 
 function isAppliedProjectImport(
@@ -371,10 +376,29 @@ async function advanceNativeControlledStep(
     end,
   });
   if (!canSubmit) return { kind: 'finish', view };
+  if (!hasCompleteNativeStageApprovalClaim(params.nativeStageApproval)) {
+    return {
+      kind: 'finish',
+      view: {
+        ...view,
+        stage,
+        expectedDigest,
+        reason: 'native-stage-approval-required',
+        next: 'advance_native_stage',
+        publicationApproved: false,
+        printReady: false,
+      },
+    };
+  }
+  const approval = params.nativeStageApproval;
   try {
     const advanced = await advanceNativeStage(params.root, await params.read(), params.selection, {
       expectedDigest,
       stage,
+      approvalId: approval.approvalId,
+      claimId: approval.claimId,
+      actorId: approval.actorId,
+      approvalSignature: approval.approvalSignature,
     });
     proposed.add(stage);
     const next = await nextRunStep(params.root, await params.read(), params.selection);

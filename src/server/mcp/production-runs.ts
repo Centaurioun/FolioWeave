@@ -348,9 +348,26 @@ function registerRunAdvancementTools(
           .max(RUN_STEPS.length),
         waitSeconds: z.number().int().min(0).max(40).default(0),
         maxProposals: z.number().int().positive().max(RUN_STEPS.length).default(1),
+        approvalId: z.string().trim().min(1).max(160).optional(),
+        claimId: z.string().trim().min(1).max(160).optional(),
+        actorId: z.string().trim().min(1).max(160).optional(),
+        approvalSignature: ProposalHash.optional(),
       }),
     },
-    async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {
+    async (
+      {
+        allowedStages,
+        waitSeconds,
+        maxProposals,
+        expectedFirstDigest,
+        approvalId,
+        claimId,
+        actorId,
+        approvalSignature,
+        ...selection
+      },
+      extra,
+    ) => {
       if (activeRuns.has(selection.projectId)) {
         return proposalReply('PROJECT_ALREADY_ADVANCING', true);
       }
@@ -366,6 +383,7 @@ function registerRunAdvancementTools(
           waitSeconds,
           maxProposals,
           signal: extra.signal,
+          nativeStageApproval: { approvalId, claimId, actorId, approvalSignature },
         });
       } catch (e) {
         return failure(e);
