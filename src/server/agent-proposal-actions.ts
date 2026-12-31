@@ -24,7 +24,11 @@ import {
   loadProposal,
   proposalStatus,
 } from './agent-proposal-store.ts';
-import { withProjectWriterOperation } from './writer-authority.ts';
+import {
+  isProjectWriterAuthorityError,
+  withProjectWriterOperation,
+  type WriterFenceToken,
+} from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -536,6 +540,7 @@ export interface AutomaticProposalExecutionInput {
   actorId?: string;
   decision?: string;
   retireStale?: boolean;
+  fenceToken?: WriterFenceToken;
 }
 
 /**
@@ -553,11 +558,15 @@ export async function applyAutomaticProposal(
     }
     const loaded = await loadProposal(input.root, input.requestId);
     if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
-      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' });
+      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' }, {
+        fenceToken: input.fenceToken,
+      });
     }
     const actorId = input.actorId ?? 'local-automation';
     const decision = input.decision ?? 'apply-local-draft';
-    const claimed = await claimProposal(input.root, input.requestId, actorId, decision);
+    const claimed = await claimProposal(input.root, input.requestId, actorId, decision, {
+      fenceToken: input.fenceToken,
+    });
     let receipt: ProposalReceipt;
     try {
       receipt = await applyProposal(
@@ -569,9 +578,10 @@ export async function applyAutomaticProposal(
         claimed,
         input.composition,
       );
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       receipt = { requestId: input.requestId, state: 'uncertain' };
     }
-    return finishProposal(input.root, receipt);
+    return finishProposal(input.root, receipt, { fenceToken: input.fenceToken });
   });
 }

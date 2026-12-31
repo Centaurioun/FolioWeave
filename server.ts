@@ -190,6 +190,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     jobStore,
     artifactStore,
+    { fenceToken: writerFenceToken },
   );
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
@@ -206,6 +207,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     {
       now: options.now,
       enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      fenceToken: writerFenceToken,
     },
   );
   if (!readOnly) {
@@ -476,6 +478,7 @@ async function startServer() {
           lockDev: lockIdentity.lockDev,
           lockIno: lockIdentity.lockIno,
           port,
+          fenceToken: getLeaseWriterFenceToken(lease),
         })
       : undefined;
     const listener = listenLocalOnly(app, port, () => {

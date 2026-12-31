@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { chmod, lstat, open, rename, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
@@ -79,6 +79,71 @@ export async function fencedAtomicReplaceFile(options: FencedAtomicReplaceOption
     }
     throw error;
   }
+}
+
+export interface FencedLinkNewFileOptions {
+  targetPath: string;
+  tempPath: string;
+  content: Buffer | string;
+  directoryPath?: string;
+  fenceToken?: WriterFenceToken;
+  mode?: number;
+  ignoreExisting?: boolean;
+  ignoreUnsupportedDirSync?: boolean;
+  onAfterWrite?: () => void | Promise<void>;
+  onAfterSync?: () => void | Promise<void>;
+  onBeforeLink?: () => void | Promise<void>;
+  onAfterLink?: () => void | Promise<void>;
+  onBeforeDirSync?: () => void | Promise<void>;
+  onAfterDirSync?: () => void | Promise<void>;
+}
+
+/**
+ * Atomically writes `tempPath` (0o600, O_EXCL | O_NOFOLLOW), fsyncs it, re-verifies
+ * the active WriterFenceToken right before linking onto `targetPath` (never replacing
+ * an existing file), unlinks `tempPath`, and syncs the parent directory.
+ */
+export async function fencedLinkNewFile(options: FencedLinkNewFileOptions): Promise<void> {
+  assertWriterFenceToken(options.fenceToken);
+  const mode = options.mode ?? 0o600;
+  const directoryPath = options.directoryPath ?? path.dirname(options.targetPath);
+  const handle = await open(
+    options.tempPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    mode,
+  );
+  let handleClosed = false;
+  try {
+    try {
+      await handle.writeFile(options.content);
+      await options.onAfterWrite?.();
+      await handle.sync();
+      await options.onAfterSync?.();
+    } finally {
+      await handle.close();
+      handleClosed = true;
+    }
+    await options.onBeforeLink?.();
+    assertWriterFenceToken(options.fenceToken);
+    try {
+      await link(options.tempPath, options.targetPath);
+    } catch (error) {
+      if (options.ignoreExisting && (error as NodeJS.ErrnoException).code === 'EEXIST') {
+        // Idempotent no-replace publication requested by caller.
+      } else {
+        throw error;
+      }
+    }
+    await options.onAfterLink?.();
+  } finally {
+    if (!handleClosed) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(options.tempPath).catch(() => undefined);
+  }
+  await options.onBeforeDirSync?.();
+  await syncDirectory(directoryPath, options.ignoreUnsupportedDirSync === true);
+  await options.onAfterDirSync?.();
 }
 
 export interface FencedAppendJournalOptions {

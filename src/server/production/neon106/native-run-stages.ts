@@ -8,6 +8,7 @@ import {
   NativeReflowAdjustmentRecordSchema,
   NativeStoryTargetCheckSchema,
 } from '../../../../packages/contracts/src/r14/native-composition-delivery.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from '../../writer-authority.ts';
 import { IssueError } from '../issue.ts';
 import {
   NATIVE_RUN_STEPS,
@@ -160,12 +161,17 @@ export async function readNativeStageLedger(
   }
 }
 
-export async function writeNativeStageLedger(root: string, ledger: NativeStageLedger): Promise<NativeStageLedger> {
+export async function writeNativeStageLedger(
+  root: string,
+  ledger: NativeStageLedger,
+  options?: { fenceToken?: WriterFenceToken },
+): Promise<NativeStageLedger> {
+  assertWriterFenceToken(options?.fenceToken);
   const validated = NativeStageLedgerSchema.parse(ledger);
   const folder = await recipeDirectory(root);
   const targetPath = path.join(folder, stageLedgerFilename(validated.runRef));
   const bytes = Buffer.from(JSON.stringify(validated), 'utf8');
-  await replaceFileAtomically(folder, targetPath, bytes, RECIPE_MAX_BYTES * 4);
+  await replaceFileAtomically(folder, targetPath, bytes, RECIPE_MAX_BYTES * 4, options);
   return validated;
 }
 

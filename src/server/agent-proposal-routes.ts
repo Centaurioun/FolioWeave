@@ -35,6 +35,7 @@ import {
   type ArchiveSource,
 } from './agent-proposal-actions.ts';
 import type { ProjectRepository } from './repository.ts';
+import { isProjectWriterAuthorityError, type WriterFenceToken } from './writer-authority.ts';
 
 type ProposalActor = (req: Request) => string | undefined;
 type PendingEntry = Awaited<ReturnType<typeof pendingProposals>>[number];
@@ -47,6 +48,7 @@ export interface ProposalRouteContext {
   archive: ArchiveSource;
   composition: IssueCompositionService;
   actor: ProposalActor;
+  fenceToken?: WriterFenceToken;
 }
 
 export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
@@ -165,7 +167,11 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     if (hasExistingIssuePlan(ctx.repo, action.projectId, plan)) {
       return res.status(409).json({ error: 'ISSUE_EXISTS' });
     }
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(
+      ctx.root,
+      { version: 1, requestKey, created: Date.now(), before, action },
+      { fenceToken: ctx.fenceToken },
+    );
     if (CLOSED_STATES.has(result.state)) return res.status(409).json({ error: 'REVIEW_CLOSED' });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_CHANGED' });
     const unchanged = await isPendingBaselineUnchanged(ctx, req, {
@@ -176,7 +182,8 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     });
     if (!unchanged) return res.status(409).json({ error: 'REVIEW_CHANGED' });
     return res.json({ requestId: result.requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'ISSUE_REVIEW_UNAVAILABLE' });
   }
 }
@@ -192,13 +199,17 @@ async function enqueueAndVerifyPendingDigest(
   },
 ): Promise<string | null> {
   const before = proposalBaseline(ctx.repo, input.action);
-  const result = await enqueueProposal(ctx.root, {
-    version: 1,
-    requestKey: input.requestKey,
-    before,
-    action: input.action,
-    created: Date.now(),
-  });
+  const result = await enqueueProposal(
+    ctx.root,
+    {
+      version: 1,
+      requestKey: input.requestKey,
+      before,
+      action: input.action,
+      created: Date.now(),
+    },
+    { fenceToken: ctx.fenceToken },
+  );
   if (result.state !== 'pending') return null;
   const unchanged = await isPendingBaselineUnchanged(ctx, req, {
     identity: input.actorId,
@@ -227,7 +238,8 @@ async function handleDesignIntent(req: Request, res: Response, ctx: ProposalRout
     });
     if (!requestId) return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     return res.json({ requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'DESIGN_INTENT_UNAVAILABLE' });
   }
 }
@@ -250,7 +262,8 @@ async function handleContinuationIntent(req: Request, res: Response, ctx: Propos
     });
     if (!requestId) return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     return res.json({ requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'CONTINUATION_UNAVAILABLE' });
   }
 }
@@ -266,7 +279,11 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     const { digest, review } = prepareImagePlan(ctx.repo, draft);
     const action = { ...draft, digest, kind: 'plan_images' as const };
     const before = proposalBaseline(ctx.repo, action);
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(
+      ctx.root,
+      { version: 1, requestKey, created: Date.now(), before, action },
+      { fenceToken: ctx.fenceToken },
+    );
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     const proposal = await loadProposal(ctx.root, result.requestId);
     if (!isImageProposalStable(ctx, req, { actorId: auth.actorId, before, digest, proposal, action })) {
@@ -274,6 +291,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     }
     return res.json(EditorImageConfirmation.parse({ requestId: result.requestId, review, expiresAt: proposal.created + lifetime }));
   } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: mapImageIntentError(error) });
   }
 }
@@ -428,7 +446,8 @@ async function executeAcceptedDecision(
       input.proposal,
       ctx.composition,
     );
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return { requestId: input.requestId, state: 'uncertain' };
   }
 }
@@ -482,12 +501,14 @@ async function processProposalDecision(
   }
   const claimAction =
     choice === 'accept' && typography ? 'accept-template-typography-' + typography : choice;
-  const proposal = await claimProposal(ctx.root, requestId, input.actorId, claimAction);
+  const proposal = await claimProposal(ctx.root, requestId, input.actorId, claimAction, {
+    fenceToken: ctx.fenceToken,
+  });
   const receipt: ProposalReceipt =
     choice === 'accept'
       ? await executeAcceptedDecision(ctx, req, { actorId: input.actorId, requestId, proposal })
       : { requestId, state: 'declined' };
-  return res.json(await finishProposal(ctx.root, receipt));
+  return res.json(await finishProposal(ctx.root, receipt, { fenceToken: ctx.fenceToken }));
 }
 
 function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContext): void {
@@ -530,7 +551,8 @@ function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContex
     deciding = true;
     try {
       return await processProposalDecision(ctx, req, res, { actorId, decision: parsed.data });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'DECISION_REQUIRES_RECONCILIATION' });
     } finally {
       deciding = false;
@@ -546,8 +568,9 @@ export function registerProposalRoutes(
   archive: ArchiveSource,
   composition: IssueCompositionService,
   actor: ProposalActor,
+  fenceToken?: WriterFenceToken,
 ) {
-  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor, fenceToken };
   if (app.locals.automaticLocal) {
     app.get('/api/editor-proposals/:id/status', async (req, res) => {
       if (!actor(req)) return res.sendStatus(401);
@@ -646,6 +669,7 @@ async function runDrainLocalDraftQueue(
       composition: ctx.composition,
       requestId,
       retireStale,
+      fenceToken: ctx.fenceToken,
     });
     summary.processed += 1;
     if (outcome.state === 'applied') summary.applied += 1;

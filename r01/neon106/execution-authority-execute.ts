@@ -378,7 +378,8 @@ export async function executeAuthorityRun(
 
   const worker = createCoordinatedNativeWorker<ExecutionProjection>({
     trustedDataRoot: executionAuthorityRoot,
-    onDelivery: (receipt) => recordNativeDelivery(executionAuthorityRoot, approvalHmacKey, receipt),
+    onDelivery: (receipt) =>
+      recordNativeDelivery(executionAuthorityRoot, approvalHmacKey, receipt, { fenceToken: ctx.writerFenceToken }),
     verifyApproval,
     resolveRequest: async (execution) => {
       const descriptor = execution.scope.descriptor;
@@ -395,8 +396,12 @@ export async function executeAuthorityRun(
 
       const workspaceRoot = realpathSync(executionAuthorityRoot);
       const [docxPath, composedIdmlPath] = await Promise.all([
-        materializeExecutionInput(workspaceRoot, docx, resolved.native.nativeSourceDocxSha256, 'docx'),
-        materializeExecutionInput(workspaceRoot, composed, resolved.native.nativeComposedIdmlSha256, 'idml'),
+        materializeExecutionInput(workspaceRoot, docx, resolved.native.nativeSourceDocxSha256, 'docx', {
+          fenceToken: ctx.writerFenceToken,
+        }),
+        materializeExecutionInput(workspaceRoot, composed, resolved.native.nativeComposedIdmlSha256, 'idml', {
+          fenceToken: ctx.writerFenceToken,
+        }),
       ]);
       const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
       const { approval, admissionClaim } = buildApprovalAndClaim({

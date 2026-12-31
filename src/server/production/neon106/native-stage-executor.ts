@@ -23,7 +23,11 @@ import { compileArticleForComposition } from '../../compiled-manuscript-composit
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import {
+  getLeaseWriterFenceToken,
+  tryAcquireProjectWriterLease,
+  type WriterFenceToken,
+} from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
@@ -644,17 +648,22 @@ async function runStageWithRunningAndReconciliationGuards(params: {
   runDir: string;
   runner: AppleEventScriptRunner;
   options: NativeStageExecutionOptions;
+  fenceToken: WriterFenceToken;
 }): Promise<NativeStageRecord> {
-  const { root, ledger, nextStage, currentDigest } = params;
+  const { root, ledger, nextStage, currentDigest, fenceToken } = params;
   const runningAt = new Date().toISOString();
-  const runningLedger = await writeNativeStageLedger(root, {
-    ...ledger,
-    updatedAt: runningAt,
-    stages: {
-      ...ledger.stages,
-      [nextStage]: { stage: nextStage, status: 'running', updatedAt: runningAt, digest: currentDigest },
+  const runningLedger = await writeNativeStageLedger(
+    root,
+    {
+      ...ledger,
+      updatedAt: runningAt,
+      stages: {
+        ...ledger.stages,
+        [nextStage]: { stage: nextStage, status: 'running', updatedAt: runningAt, digest: currentDigest },
+      },
     },
-  });
+    { fenceToken },
+  );
   try {
     return await STAGE_HANDLERS[nextStage]({
       root,
@@ -671,22 +680,26 @@ async function runStageWithRunningAndReconciliationGuards(params: {
     const failedAt = new Date().toISOString();
     const { errorCode, reason } = extractFailureDetails(error);
     const knownDocId = runningLedger.stages.native_compose?.documentId;
-    await writeNativeStageLedger(root, {
-      ...runningLedger,
-      updatedAt: failedAt,
-      stages: {
-        ...runningLedger.stages,
-        [nextStage]: {
-          stage: nextStage,
-          status: 'reconciliation-required',
-          updatedAt: failedAt,
-          digest: currentDigest,
-          ...(knownDocId ? { documentId: knownDocId } : {}),
-          errorCode,
-          reason,
+    await writeNativeStageLedger(
+      root,
+      {
+        ...runningLedger,
+        updatedAt: failedAt,
+        stages: {
+          ...runningLedger.stages,
+          [nextStage]: {
+            stage: nextStage,
+            status: 'reconciliation-required',
+            updatedAt: failedAt,
+            digest: currentDigest,
+            ...(knownDocId ? { documentId: knownDocId } : {}),
+            errorCode,
+            reason,
+          },
         },
       },
-    });
+      { fenceToken },
+    );
     throw error;
   }
 }
@@ -699,6 +712,7 @@ export async function advanceNativeStage(
 ): Promise<{ ledger: NativeStageLedger; stage: NativeRunStep; record: NativeStageRecord; nextStage: NativeRunStep | null }> {
   const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
+  const fenceToken = getLeaseWriterFenceToken(lease.lease);
   try {
     const plan = await resolvePlanForNativeRun(root, repo, selection);
     const composition = resolveCompositionForRun(repo, plan);
@@ -726,12 +740,17 @@ export async function advanceNativeStage(
       runDir,
       runner,
       options,
+      fenceToken,
     });
-    const saved = await writeNativeStageLedger(root, {
-      ...ledger,
-      updatedAt: new Date().toISOString(),
-      stages: { ...ledger.stages, [nextStage]: record },
-    });
+    const saved = await writeNativeStageLedger(
+      root,
+      {
+        ...ledger,
+        updatedAt: new Date().toISOString(),
+        stages: { ...ledger.stages, [nextStage]: record },
+      },
+      { fenceToken },
+    );
     return {
       ledger: saved,
       stage: nextStage,

@@ -1,20 +1,46 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { unlinkSync, writeFileSync } from 'node:fs';
-import { access, mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import express from 'express';
+import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import type { NativePublishingEngineReceipt } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { createAppServer } from '../server.ts';
+import {
+  claimProposal,
+  enqueueProposal,
+  finishProposal,
+  fingerprint,
+} from '../src/server/agent-proposal-store.ts';
 import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-store.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
+import { materializeExecutionInput } from '../src/server/execution-input-materializer.ts';
+import { fencedLinkNewFile } from '../src/server/fenced-persistence.ts';
 import { closeServerAndDrainWriter } from '../src/server/graceful-shutdown.ts';
+import {
+  NativeDerivativeMaterializer,
+  type ArtifactAccess,
+  type JobAccess,
+} from '../src/server/native-derivative-materializer.ts';
+import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
+import { recordNativeDelivery } from '../src/server/native-issue-delivery.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import {
+  createEmptyNativeStageLedger,
+  writeNativeStageLedger,
+} from '../src/server/production/neon106/native-run-stages.ts';
+import {
+  replaceFileAtomically,
+  writeRecipeAtomically,
+} from '../src/server/production/neon106/run-storage.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { captureRawBodyText } from '../src/server/strict-json-preflight.ts';
 import {
@@ -557,4 +583,553 @@ test('openExecutionAuthority rolls back SQLite transaction before COMMIT when .f
   } finally {
     db.close();
   }
+});
+
+test('fencedLinkNewFile enforces mode 0o600, EEXIST semantics, and aborts before link on lock takeover', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-link-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const target = path.join(root, 'published.json');
+  await fencedLinkNewFile({
+    targetPath: target,
+    tempPath: path.join(root, `.tmp-${randomUUID()}`),
+    content: JSON.stringify({ first: true }),
+    fenceToken,
+  });
+  const st = await stat(target);
+  assert.equal(st.mode & 0o777, 0o600);
+
+  await assert.rejects(
+    fencedLinkNewFile({
+      targetPath: target,
+      tempPath: path.join(root, `.tmp-${randomUUID()}`),
+      content: JSON.stringify({ second: true }),
+      fenceToken,
+    }),
+    (err: NodeJS.ErrnoException) => err.code === 'EEXIST',
+  );
+  assert.equal(await readFile(target, 'utf8'), JSON.stringify({ first: true }));
+
+  // ignoreExisting preserves idempotency without replacing the existing file.
+  await fencedLinkNewFile({
+    targetPath: target,
+    tempPath: path.join(root, `.tmp-${randomUUID()}`),
+    content: JSON.stringify({ ignored: true }),
+    fenceToken,
+    ignoreExisting: true,
+  });
+  assert.equal(await readFile(target, 'utf8'), JSON.stringify({ first: true }));
+
+  const blockedTarget = path.join(root, 'blocked.json');
+  await assert.rejects(
+    fencedLinkNewFile({
+      targetPath: blockedTarget,
+      tempPath: path.join(root, `.tmp-${randomUUID()}`),
+      content: 'should-not-publish',
+      fenceToken,
+      onBeforeLink: async () => {
+        await replaceLockFile(root);
+      },
+    }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(access(blockedTarget), /ENOENT/);
+  const entries = await readdir(root);
+  assert.equal(entries.some((name) => name.startsWith('.tmp-')), false, 'temp file must be cleaned up');
+});
+
+test('NativeDerivativeMaterializer aborts publication before link when lock inode is replaced', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-mat-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const sourceId = 'art_11111111-1111-4111-8111-111111111111';
+  const derivId = 'art_22222222-2222-4222-8222-222222222222';
+  const workspace = path.join(root, 'native-materializations');
+  const artifacts: ArtifactAccess = {
+    get: async (id) =>
+      id === sourceId
+        ? ({ artifactId: sourceId, kind: 'source', projectId: 'p1', sha256: sha, sizeBytes: bytes.length } as never)
+        : id === derivId
+          ? ({
+              artifactId: derivId,
+              kind: 'derivative',
+              projectId: 'p1',
+              sourceArtifactId: sourceId,
+              jobId: 'job-1',
+              sha256: sha,
+              sizeBytes: bytes.length,
+              cleanupState: 'active',
+            } as never)
+          : null,
+    read: async () => Buffer.from(bytes),
+  };
+  const jobs: JobAccess = {
+    get: async () =>
+      ({
+        jobId: 'job-1',
+        projectId: 'p1',
+        state: 'succeeded',
+        resultArtifactIds: [derivId],
+        sourceArtifactId: sourceId,
+        sourceSha256: sha,
+      } as never),
+  };
+  let recorded = 0;
+  const materializer = new NativeDerivativeMaterializer(
+    workspace,
+    artifacts,
+    jobs,
+    { recordMaterialization: async () => { recorded += 1; } },
+    {
+      fenceToken,
+      fault: async (point) => {
+        if (point === 'after-temp-sync') {
+          await replaceLockFile(root);
+        }
+      },
+    },
+  );
+
+  await assert.rejects(materializer.materialize(derivId), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  assert.equal(recorded, 0);
+  const files = await readdir(workspace);
+  assert.deepEqual(files, [], 'no materialized .idml or .tmp file may remain after fenced abort');
+});
+
+test('NativeDiscoverySessionStore fences activation lock and keeps status/list strictly read-only on lease loss', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-discovery-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const journalPath = path.join(root, 'native-discovery-v1', 'journal.json');
+  let now = Date.now();
+  const store = new NativeDiscoverySessionStore(journalPath, {
+    enabled: true,
+    now: () => now,
+    fenceToken,
+  });
+  await store.load();
+  const ticket = await store.activate('21.0.0', '8.0.0');
+  const journalBefore = await readFile(journalPath, 'utf8');
+
+  // Release the lease and advance clock past session expiry.
+  await lease.release();
+  now += 120_000;
+
+  // Read methods must still compute expired state without writing to disk.
+  const status = await store.status(ticket.sessionId);
+  assert.equal(status?.state, 'expired');
+  const listed = await store.list();
+  assert.equal(listed.length, 0);
+  assert.equal(await readFile(journalPath, 'utf8'), journalBefore, 'GET status/list must never mutate journal on disk');
+
+  // Mutating methods must reject with PROJECT_WRITER_AUTHORITY_RELEASED and never create .activation-lock.
+  await assert.rejects(store.activate('21.0.0', '8.0.0'), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(store.revoke(ticket.sessionId), /PROJECT_WRITER_AUTHORITY_RELEASED/);
+  await assert.rejects(access(`${journalPath}.activation-lock`), /ENOENT/);
+});
+
+test('materializeExecutionInput enforces writer fence token while preserving EEXIST idempotency', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-exec-input-')));
+  await chmod(root, 0o700);
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const bytes = Buffer.from('synthetic-docx-payload');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+
+  const first = await materializeExecutionInput(root, bytes, sha, 'docx', { fenceToken });
+  const second = await materializeExecutionInput(root, bytes, sha, 'docx', { fenceToken });
+  assert.equal(second, first);
+
+  await replaceLockFile(root);
+  const nextBytes = Buffer.from('blocked-idml-payload');
+  const nextSha = createHash('sha256').update(nextBytes).digest('hex');
+  await assert.rejects(
+    materializeExecutionInput(root, nextBytes, nextSha, 'idml', { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(access(path.join(root, 'execution-inputs-v1', `${nextSha}.idml`)), /ENOENT/);
+});
+
+test('AgentProposalStore mutators enforce writer fence token and preserve EEXIST idempotency', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-proposals-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const proposal = {
+    version: 1 as const,
+    created: Date.now(),
+    requestKey: randomUUID(),
+    before: 'a'.repeat(64),
+    action: {
+      kind: 'create_project' as const,
+      name: 'Fenced Proposal Project',
+      publicationTitle: 'FolioWeave Test',
+    },
+  };
+  const first = await enqueueProposal(root, proposal, { fenceToken });
+  assert.equal(first.state, 'pending');
+  // EEXIST idempotency on duplicate requestKey still returns the existing proposal status.
+  const duplicate = await enqueueProposal(root, proposal, { fenceToken });
+  assert.equal(duplicate.requestId, first.requestId);
+
+  await replaceLockFile(root);
+
+  await assert.rejects(
+    enqueueProposal(root, { ...proposal, requestKey: randomUUID() }, { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(
+    claimProposal(root, first.requestId, 'operator-1', 'accept', { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(
+    finishProposal(root, { requestId: first.requestId, state: 'declined' }, { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(access(path.join(root, 'agent-proposals-v1', `${first.requestId}.claim`)), /ENOENT/);
+  await assert.rejects(access(path.join(root, 'agent-proposals-v1', `${first.requestId}.receipt`)), /ENOENT/);
+});
+
+test('production run-storage and native stage ledger enforce writer fence token', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-prod-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const folder = path.join(root, 'production-recipes-v1');
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  const recipePath = path.join(folder, `${'1'.repeat(64)}.json`);
+  const initialBytes = Buffer.from(JSON.stringify({ format: 1, v: 1 }));
+  await writeRecipeAtomically(folder, recipePath, initialBytes, { fenceToken });
+  // EEXIST idempotency keeps initial bytes intact.
+  await writeRecipeAtomically(folder, recipePath, Buffer.from(JSON.stringify({ format: 1, v: 2 })), { fenceToken });
+  assert.deepEqual(await readFile(recipePath), initialBytes);
+
+  const ledger = createEmptyNativeStageLedger({
+    projectId: 'proj-fence',
+    runRef: '2'.repeat(64),
+    planId: 'plan-fence',
+    planVersion: 1,
+    compositionId: 'comp-fence',
+    derivativeSha256: '3'.repeat(64),
+  });
+  await writeNativeStageLedger(root, ledger, { fenceToken });
+
+  await lease.release();
+
+  const blockedRecipePath = path.join(folder, `${'4'.repeat(64)}.json`);
+  await assert.rejects(
+    writeRecipeAtomically(folder, blockedRecipePath, Buffer.from('{}'), { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+  await assert.rejects(access(blockedRecipePath), /ENOENT/);
+
+  const replacedPath = path.join(folder, 'replaced.json');
+  await assert.rejects(
+    replaceFileAtomically(folder, replacedPath, Buffer.from('{}'), undefined, { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+  await assert.rejects(access(replacedPath), /ENOENT/);
+
+  await assert.rejects(
+    writeNativeStageLedger(root, { ...ledger, updatedAt: new Date(Date.now() + 1000).toISOString() }, { fenceToken }),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+});
+
+test('recordNativeDelivery enforces writer fence token and write-once EEXIST semantics', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-delivery-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const runId = `r59-${'a'.repeat(64)}`;
+  const runDir = path.join(root, '.local', 'artifacts', 'publishing', runId);
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
+  const inddPath = path.join(runDir, `derivative-${runId}.indd`);
+  const pdfPath = path.join(runDir, `proof-${runId}.pdf`);
+  const inddBytes = Buffer.from('synthetic-indd');
+  const pdfBytes = Buffer.from('%PDF-1.4\n');
+  await writeFile(inddPath, inddBytes, { mode: 0o600 });
+  await writeFile(pdfPath, pdfBytes, { mode: 0o600 });
+
+  const sha = (buf: Buffer) => createHash('sha256').update(buf).digest('hex');
+  const composed = 'b'.repeat(64);
+  const receipt = {
+    runId,
+    jobId: randomUUID(),
+    runDir,
+    derivativeIndd: {
+      path: inddPath,
+      sha256: sha(inddBytes),
+      sizeBytes: inddBytes.length,
+      saved: true,
+      reopenVerified: true,
+    },
+    pdfProof: {
+      path: pdfPath,
+      sha256: sha(pdfBytes),
+      sizeBytes: pdfBytes.length,
+    },
+    placement: { overflows: false, textMatchVerified: true },
+    composedIdmlQualification: {
+      liveQualificationAccepted: true,
+      qualificationEvidenceMode: 'live-poppler-verified',
+      pdfPageCount: 2,
+      composedIdmlSha256Before: composed,
+      composedIdmlSha256After: composed,
+      issueContinuity: {
+        pages: 2,
+        pageLabels: ['1', '2'],
+        spreadPages: [[1, 2]],
+        links: { roots: { inside: 0, outside: 0, unresolved: 0 } },
+        linkRepairs: { restored: 0, datesReset: 0 },
+        flowAdjustments: { balanced: 0, keeps: 0, rolledBack: false },
+        fitChanges: [],
+        images: [],
+        articles: [{
+          position: 1,
+          frameCount: 1,
+          firstComposedPageIndex: 0,
+          lastComposedPageIndex: 1,
+          emptyFrameCount: 0,
+          unmeasuredFrameCount: 0,
+          singleLineFramePageIndices: [],
+        }],
+        graphicReview: null,
+      },
+    },
+  } as unknown as NativePublishingEngineReceipt;
+
+  const key = 'test-delivery-hmac-key-0123456789';
+  await recordNativeDelivery(root, key, receipt, { fenceToken });
+  const deliveryFile = path.join(runDir, 'editor-delivery-v1.json');
+  const deliveryStat = await stat(deliveryFile);
+  assert.equal(deliveryStat.mode & 0o777, 0o600);
+
+  // Write-once semantics: second write must fail with EEXIST.
+  await assert.rejects(
+    recordNativeDelivery(root, key, receipt, { fenceToken }),
+    (err: NodeJS.ErrnoException) => err.code === 'EEXIST',
+  );
+
+  // After lock replacement, a new run must be rejected before publishing editor-delivery-v1.json.
+  await replaceLockFile(root);
+  const runId2 = `r59-${'c'.repeat(64)}`;
+  const runDir2 = path.join(root, '.local', 'artifacts', 'publishing', runId2);
+  await mkdir(runDir2, { recursive: true, mode: 0o700 });
+  await assert.rejects(
+    recordNativeDelivery(
+      root,
+      key,
+      {
+        ...receipt,
+        runId: runId2,
+        runDir: runDir2,
+        derivativeIndd: { ...receipt.derivativeIndd, path: path.join(runDir2, `derivative-${runId2}.indd`) },
+        pdfProof: { ...receipt.pdfProof, path: path.join(runDir2, `proof-${runId2}.pdf`) },
+      } as unknown as NativePublishingEngineReceipt,
+      { fenceToken },
+    ),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  await assert.rejects(access(path.join(runDir2, 'editor-delivery-v1.json')), /ENOENT/);
+});
+
+test('createAppServer fences native discovery and proposal routes after lock takeover while keeping GET read-only and readOnly mode intact', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-fence-server-')));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const pairingSecret = 'fenced-server-integration-secret-123456';
+  const prevProposalsEnv = process.env.FOLIOWEAVE_AGENT_PROPOSALS;
+  process.env.FOLIOWEAVE_AGENT_PROPOSALS = '1';
+  t.after(() => {
+    if (prevProposalsEnv === undefined) delete process.env.FOLIOWEAVE_AGENT_PROPOSALS;
+    else process.env.FOLIOWEAVE_AGENT_PROPOSALS = prevProposalsEnv;
+  });
+
+  let now = Date.now();
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repository,
+    pairingSecret,
+    nativeDiscoveryEnabled: true,
+    now: () => now,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    if (listener.listening) await new Promise<void>((resolve) => listener.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const token = String(app.locals.localApiToken);
+
+  const pairRes = await fetch(`${base}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: {
+      Origin: base,
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': token,
+    },
+    body: JSON.stringify({ pairingSecret }),
+  });
+  assert.equal(pairRes.status, 200);
+  const cookie = pairRes.headers.get('set-cookie')!.split(';')[0]!;
+
+  // Enqueue one pending proposal while lease is active.
+  const proposal = {
+    version: 1 as const,
+    created: Date.now(),
+    requestKey: randomUUID(),
+    before: fingerprint(repository.listProjects().map((p) => [p.projectId, p.name, p.publicationTitle]).sort()),
+    action: {
+      kind: 'create_project' as const,
+      name: 'Server Fenced Project',
+      publicationTitle: 'FolioWeave Magazine',
+    },
+  };
+  const enqueued = await enqueueProposal(root, proposal, { fenceToken: getProjectWriterFenceToken(repository) });
+
+  const discoveryRequest = (
+    reqPath: string,
+    method: string,
+    headers: Record<string, string>,
+    body?: string,
+  ) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: address.port,
+          path: reqPath,
+          method,
+          headers: {
+            Host: '127.0.0.1:3000',
+            Origin: 'http://127.0.0.1:3000',
+            'Sec-Fetch-Site': 'same-origin',
+            'X-FolioWeave-Local-Token': token,
+            ...(body ? { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) } : {}),
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+  // Activate a discovery session while lease is active.
+  const actBody = JSON.stringify({
+    expectedHostVersion: '21.0.0',
+    expectedUxpVersion: '8.0.0',
+    confirmZeroDocumentDiscovery: true,
+  });
+  const actRes = await discoveryRequest('/api/native-discovery/activation', 'POST', { Cookie: cookie }, actBody);
+  assert.equal(actRes.status, 201, actRes.body);
+  const { ticket } = JSON.parse(actRes.body) as { ticket: { sessionId: string } };
+  const journalPath = path.join(root, 'native-discovery-v1', 'journal.json');
+  const journalBefore = await readFile(journalPath, 'utf8');
+
+  // Advance time past discovery expiry while lease is active: GET discovery routes must return expired state without mutating journal.json on disk.
+  now += 120_000;
+  const listRes = await discoveryRequest('/api/native-discovery/sessions', 'GET', { Cookie: cookie });
+  assert.equal(listRes.status, 200, listRes.body);
+  const statusRes = await discoveryRequest(`/api/native-discovery/sessions/${ticket.sessionId}`, 'GET', { Cookie: cookie });
+  assert.equal(statusRes.status, 200, statusRes.body);
+  assert.equal((JSON.parse(statusRes.body) as { session: { state: string } }).session.state, 'expired');
+  assert.equal(await readFile(journalPath, 'utf8'), journalBefore);
+
+  // Replace lock file to simulate takeover: mutating discovery and proposal routes must fail closed with 503 PROJECT_WRITER_AUTHORITY_INVALIDATED.
+  await replaceLockFile(root);
+  const blockedAct = await discoveryRequest('/api/native-discovery/activation', 'POST', { Cookie: cookie }, actBody);
+  assert.equal(blockedAct.status, 503, blockedAct.body);
+  assert.match(blockedAct.body, /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  assert.equal(await readFile(journalPath, 'utf8'), journalBefore);
+
+  const blockedDecision = await fetch(`${base}/api/editor-proposals/decision`, {
+    method: 'POST',
+    headers: {
+      Origin: base,
+      Cookie: cookie,
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': token,
+    },
+    body: JSON.stringify({ requestId: enqueued.requestId, decision: 'decline' }),
+  });
+  assert.equal(blockedDecision.status, 503);
+  assert.match(await blockedDecision.text(), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  await assert.rejects(access(path.join(root, 'agent-proposals-v1', `${enqueued.requestId}.claim`)), /ENOENT/);
+
+  // Verify readOnly: true server boots cleanly without a writer fence token and rejects mutating endpoints.
+  const readOnlyRepo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const readOnlyApp = await createAppServer({
+    dataRoot: root,
+    projectRepository: readOnlyRepo,
+    readOnly: true,
+    nativeDiscoveryEnabled: true,
+  });
+  const roListener = readOnlyApp.listen(0, '127.0.0.1');
+  t.after(async () => {
+    if (roListener.listening) await new Promise<void>((resolve) => roListener.close(() => resolve()));
+  });
+  await new Promise<void>((resolve) => roListener.once('listening', resolve));
+  const roAddr = roListener.address();
+  assert.ok(roAddr && typeof roAddr !== 'string');
+  const roBase = `http://127.0.0.1:${roAddr.port}`;
+  const roRes = await fetch(`${roBase}/api/native-discovery/activation`, {
+    method: 'POST',
+    headers: {
+      Origin: roBase,
+      'Content-Type': 'application/json',
+      'X-FolioWeave-Local-Token': String(readOnlyApp.locals.localApiToken),
+    },
+    body: '{}',
+  });
+  assert.equal(roRes.status, 403);
 });
