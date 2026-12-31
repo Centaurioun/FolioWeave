@@ -17,7 +17,32 @@ type Observed = { text: string; paragraphStyleId?: string | null; characterStyle
 const plainRange =
   /^<ParagraphStyleRange(?: AppliedParagraphStyle="[^"<>]*")?>\s*<CharacterStyleRange(?: AppliedCharacterStyle="[^"<>]*")?>\s*<Content>[^<]*<\/Content>\s*(?:<Br\s*\/>)?\s*<\/CharacterStyleRange>\s*<\/ParagraphStyleRange>$/u;
 function format(p: Paragraph) {
-  return fingerprint([p.styleName, p.runs[0].formatting]);
+  return fingerprint([p.styleName, p.runs[0]?.formatting ?? null]);
+}
+
+// Only move an empty line together with both unchanged neighbours. Never
+// borrow its XML as a template or infer whether a stanza break was deleted.
+function spacerOrigins(before: readonly Paragraph[], after: readonly Paragraph[], conflict: (i:number)=>never) {
+  const key = (rows: readonly Paragraph[], i:number) =>
+    fingerprint([rows[i-1]?.text ?? null, rows[i+1]?.text ?? null, format(rows[i])]);
+  const original = new Map<string,number>();
+  before.forEach((p,i)=>{
+    if (p.text !== '') return;
+    const id = key(before,i);
+    if (original.has(id)) conflict(i);
+    original.set(id,i);
+  });
+  const result = new Map<number,number>();
+  after.forEach((p,i)=>{
+    if (p.text !== '') return;
+    const id = key(after,i);
+    const donor = original.get(id);
+    if (donor === undefined) return conflict(i);
+    result.set(i,donor);
+    original.delete(id);
+  });
+  if (original.size) conflict(-1);
+  return result;
 }
 
 export function needsAlignment(before: readonly Paragraph[], after: readonly Paragraph[]) {
@@ -44,6 +69,7 @@ export function alignStory<T extends Observed>(ctx: {
   if (before.length !== current.length || spans.length !== before.length) conflict(-1);
   validateParagraphs(before, conflict);
   validateParagraphs(after, conflict);
+  const spacers = spacerOrigins(before,after,conflict);
   const index = new Map(before.map((p, i) => [p.text, i]));
   const retained = new Set(after.map((p) => p.text));
   const templates = new Map<string, number[]>();
@@ -69,6 +95,10 @@ export function alignStory<T extends Observed>(ctx: {
   }
   function inspectOriginal(p: Paragraph, i: number) {
     validateSpan(i);
+    if (!p.text) {
+      if (current[i].text !== '') conflict(i);
+      return;
+    }
     const changed = current[i].text !== p.text;
     const ambiguous = index.has(current[i].text) || retained.has(current[i].text);
     if (changed && ambiguous) conflict(i);
@@ -111,7 +141,7 @@ export function alignStory<T extends Observed>(ctx: {
     return donor;
   }
   const ranges = after.map((p, i) => {
-    const original = index.get(p.text);
+    const original = p.text ? index.get(p.text) : spacers.get(i);
     const donor = selectDonor(p, i, original);
     const text = original === undefined ? p.text : current[donor].text;
     expected.push({ ...current[donor], text });
@@ -137,6 +167,7 @@ export function alignStory<T extends Observed>(ctx: {
 function validateParagraphs(rows: readonly Paragraph[], conflict: (i: number) => never) {
   const seen = new Set<string>();
   for (const [i, p] of rows.entries()) {
+    if (p.text === '' && (p.runs.length === 0 || (p.runs.length === 1 && p.runs[0].text === ''))) continue;
     if (!p.text || seen.has(p.text)) conflict(i);
     if (p.runs.length !== 1 || p.runs[0].text !== p.text) conflict(i);
     if (/[\u0000-\u001f\u2028\u2029]/u.test(p.text)) conflict(i);

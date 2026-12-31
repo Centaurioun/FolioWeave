@@ -1,6 +1,7 @@
+import { privateDirectory, privateDatabase } from './execution-authority-files.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { CanonicalizationError, canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.ts';
@@ -89,19 +90,6 @@ CREATE TRIGGER immutable_audit_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(
 CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
 CREATE TRIGGER immutable_retirement_delete BEFORE DELETE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
 `;
-
-function privateDirectory(path: string) {
-  const s = lstatSync(path);
-  if (!s.isDirectory() || s.isSymbolicLink() || (s.mode & 0o077) !== 0 ||
-      (typeof process.getuid === 'function' && s.uid !== process.getuid()) || realpathSync(path) !== path) fail('UNSAFE_ROOT');
-  return s;
-}
-function privateDatabase(path: string) {
-  const s = lstatSync(path);
-  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || (s.mode & 0o077) !== 0 ||
-      (typeof process.getuid === 'function' && s.uid !== process.getuid())) fail('UNSAFE_DATABASE');
-  return s;
-}
 
 function validateOpenOptions(options: {
   dataRoot: string;

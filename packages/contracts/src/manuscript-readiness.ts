@@ -2,9 +2,9 @@ import { z } from 'zod';
 
 export const ManuscriptIssueSchema = z.enum([
   'source_unavailable', 'identity_mismatch', 'compiler_error', 'empty_manuscript',
-  'paragraph_alignment', 'table', 'note', 'media', 'hyperlink', 'revision',
+  'paragraph_alignment', 'alternate_content', 'table', 'note', 'media', 'hyperlink', 'revision',
   'field', 'paragraph_property', 'run_property', 'unsupported_content',
-  'editorial_structure', 'review_required', 'character_style', 'blank_paragraph',
+  'editorial_structure', 'review_required', 'character_style', 'blank_paragraph', 'header_text', 'footer_text', 'other_part_text', 'bookmark',
 ]);
 export type ManuscriptIssue = z.infer<typeof ManuscriptIssueSchema>;
 
