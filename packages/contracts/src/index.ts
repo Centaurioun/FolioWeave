@@ -7,17 +7,26 @@ export const PUBLICATION_TITLE_MAX_LENGTH = 512;
 export const ISSUE_TITLE_MAX_LENGTH = 512;
 export const ISSUE_NUMBER_MAX_LENGTH = 32;
 
+function isHighSurrogateCodeUnit(codeUnit: number): boolean {
+  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+}
+
 /**
  * Trim oversized legacy display metadata to a schema bound without splitting
  * UTF-16 surrogate pairs at the boundary.
  */
 export function normalizeBoundedDisplayText(value: string, maxLength: number): string {
-  if (typeof value !== 'string' || maxLength <= 0 || value.length <= maxLength) {
-    return maxLength <= 0 && typeof value === 'string' ? '' : value;
+  if (typeof value !== 'string') {
+    return value;
+  }
+  if (maxLength <= 0) {
+    return '';
+  }
+  if (value.length <= maxLength) {
+    return value;
   }
   let end = maxLength;
-  const lastCodeUnit = value.charCodeAt(end - 1);
-  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+  if (isHighSurrogateCodeUnit(value.charCodeAt(end - 1))) {
     end -= 1;
   }
   return value.slice(0, end);
