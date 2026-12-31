@@ -55,10 +55,11 @@ import { registerExecutionAuthorityDomainRoutes } from './r01/execution-authorit
 import { registerOperationsRoutes } from './r01/operations-routes.ts';
 import { registerAiDisclosureRoute, registerRenderAndAiRoutes } from './r01/render-and-ai-routes.ts';
 import {
-  assertRestoreFencingForServerStartup,
-  assertRestoredApprovalKeyAllowed,
+  assertRestoredApprovalKeyIfPresent,
   createArtifactPersistenceHelpers,
   createServerCompositionService,
+  enforceRestoredAppServerStartupFencing,
+  enforceRestoredStandaloneStartupFencing,
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
@@ -142,16 +143,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const restoreState = readApplicationRestoreState(dataRoot);
-  if (restoreState) {
-    assertRestoreFencingForServerStartup(dataRoot, restoreState, options);
-  }
-  if (!readOnly && restoreState) {
-    const preloadedKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
-    if (preloadedKey) {
-      assertRestoredApprovalKeyAllowed(restoreState, preloadedKey);
-    }
-  }
+  const restoreState = await enforceRestoredAppServerStartupFencing(dataRoot, options, readOnly);
   const executionAuthorityRoot = path.resolve(
     options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
   );
@@ -178,9 +170,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     repository,
     writerFenceToken,
   });
-  if (restoreState && approvalHmacKey) {
-    assertRestoredApprovalKeyAllowed(restoreState, approvalHmacKey);
-  }
+  assertRestoredApprovalKeyIfPresent(restoreState, approvalHmacKey);
 
   const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
     dataRoot,
@@ -469,14 +459,7 @@ async function startServer() {
   };
   try {
     const port = resolveListenPort(process.env.PORT);
-    const restoreState = readApplicationRestoreState(dataRoot);
-    if (restoreState) {
-      assertRestoreFencingForServerStartup(dataRoot, restoreState, {});
-    }
-    const existingApprovalKey = await loadNativeApprovalKey({ dataRoot });
-    if (restoreState && existingApprovalKey) {
-      assertRestoredApprovalKeyAllowed(restoreState, existingApprovalKey);
-    }
+    const existingApprovalKey = await enforceRestoredStandaloneStartupFencing(dataRoot);
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,

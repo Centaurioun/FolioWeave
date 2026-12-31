@@ -236,6 +236,41 @@ export function assertRestoredApprovalKeyAllowed(
   }
 }
 
+export function assertRestoredApprovalKeyIfPresent(
+  restoreState: ApplicationRestoreState | null,
+  approvalHmacKey: string | undefined,
+): void {
+  if (!restoreState || !approvalHmacKey) return;
+  assertRestoredApprovalKeyAllowed(restoreState, approvalHmacKey);
+}
+
+export async function enforceRestoredAppServerStartupFencing(
+  dataRoot: string,
+  options: { executionAuthorityRoot?: string; approvalHmacKey?: string },
+  readOnly: boolean,
+): Promise<ApplicationRestoreState | null> {
+  const restoreState = readApplicationRestoreState(dataRoot);
+  if (!restoreState) return null;
+  assertRestoreFencingForServerStartup(dataRoot, restoreState, options);
+  if (!readOnly) {
+    const preloadedKey = await loadNativeApprovalKey({ envKey: options.approvalHmacKey, dataRoot });
+    assertRestoredApprovalKeyIfPresent(restoreState, preloadedKey);
+  }
+  return restoreState;
+}
+
+export async function enforceRestoredStandaloneStartupFencing(
+  dataRoot: string,
+): Promise<string | undefined> {
+  const restoreState = readApplicationRestoreState(dataRoot);
+  if (restoreState) {
+    assertRestoreFencingForServerStartup(dataRoot, restoreState, {});
+  }
+  const existingApprovalKey = await loadNativeApprovalKey({ dataRoot });
+  assertRestoredApprovalKeyIfPresent(restoreState, existingApprovalKey);
+  return existingApprovalKey;
+}
+
 async function isPrivateOwnedDirectory(dirPath: string): Promise<boolean> {
   try {
     const stat = await lstat(dirPath);

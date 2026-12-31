@@ -142,104 +142,121 @@ test('APP_DISPOSITIONS explicitly classifies execution-authority-v1, approval-cl
   await assert.rejects(lstat(restored), { code: 'ENOENT' });
 });
 
-test('createApplicationBackup enforces quiescence across execution-authority-v1 non-terminal states, recovery-receipts, DurableRecoveryStore barriers, and approval-claims-v1', async (t) => {
+type NonTerminalAuthorityState = 'reserved' | 'retiring' | 'dispatching' | 'unknown';
+
+function transitionReservedRunToState(
+  authority: ReturnType<typeof openExecutionAuthority>,
+  run: ReturnType<typeof createReservedRun>,
+  stateCase: NonTerminalAuthorityState,
+  actorId: string,
+  runDir: string,
+): void {
+  if (stateCase === 'reserved') return;
+  const binding = makeHostBinding(run.jobId, runDir);
+  authority.prepareHostLock({ runId: run.runId, reservationId: run.reservationId, hostBinding: binding });
+  if (stateCase === 'retiring') {
+    authority.beginPreIntentRecovery({ runId: run.runId, actorId, reservationId: run.reservationId });
+    return;
+  }
+  authority.beginDispatch({ runId: run.runId, reservationId: run.reservationId, hostBinding: binding });
+  if (stateCase === 'unknown') {
+    authority.finish({ runId: run.runId, reservationId: run.reservationId, outcome: 'unknown' });
+  }
+}
+
+async function assertExecutionAuthorityStateBlocksBackup(
+  t: test.TestContext,
+  stateCase: NonTerminalAuthorityState,
+  actorId: string,
+  nowMs: number,
+): Promise<void> {
+  const root = await makePrivateTempRoot(t, `fw-quiesce-${stateCase}-`);
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await seedBaseDataRoot(dataRoot);
+  const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
+  const authority = openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs });
+  const run = createReservedRun(authority, actorId, `prod-${stateCase}`, nowMs);
+  transitionReservedRunToState(authority, run, stateCase, actorId, path.join(root, 'run-dir'));
+  authority.close();
+
+  await assert.rejects(
+    createApplicationBackup(dataRoot, bundle),
+    new RegExp(`EXECUTION_AUTHORITY_NOT_QUIESCENT.*${stateCase}`),
+  );
+  await assert.rejects(lstat(bundle), { code: 'ENOENT' });
+}
+
+test('createApplicationBackup enforces quiescence across execution-authority-v1 non-terminal states', async (t) => {
   const actorId = 'local-operator';
   const nowMs = Date.parse('2026-12-25T00:00:00.000Z');
-
-  // 1. Execution authority run states: reserved, retiring, dispatching, unknown
   for (const stateCase of ['reserved', 'retiring', 'dispatching', 'unknown'] as const) {
-    const root = await makePrivateTempRoot(t, `fw-quiesce-${stateCase}-`);
-    const dataRoot = path.join(root, 'data');
-    const bundle = path.join(root, 'bundle');
-    await seedBaseDataRoot(dataRoot);
-    const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
-    const authority = openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs });
-    const run = createReservedRun(authority, actorId, `prod-${stateCase}`, nowMs);
-    const runDir = path.join(root, 'run-dir');
-    if (stateCase === 'retiring') {
-      authority.prepareHostLock({ runId: run.runId, reservationId: run.reservationId, hostBinding: makeHostBinding(run.jobId, runDir) });
-      authority.beginPreIntentRecovery({ runId: run.runId, actorId, reservationId: run.reservationId });
-    } else if (stateCase === 'dispatching' || stateCase === 'unknown') {
-      const binding = makeHostBinding(run.jobId, runDir);
-      authority.prepareHostLock({ runId: run.runId, reservationId: run.reservationId, hostBinding: binding });
-      authority.beginDispatch({ runId: run.runId, reservationId: run.reservationId, hostBinding: binding });
-      if (stateCase === 'unknown') {
-        authority.finish({ runId: run.runId, reservationId: run.reservationId, outcome: 'unknown' });
-      }
-    }
-    authority.close();
-
-    await assert.rejects(
-      createApplicationBackup(dataRoot, bundle),
-      new RegExp(`EXECUTION_AUTHORITY_NOT_QUIESCENT.*${stateCase}`),
-    );
-    await assert.rejects(lstat(bundle), { code: 'ENOENT' });
+    await assertExecutionAuthorityStateBlocksBackup(t, stateCase, actorId, nowMs);
   }
+});
 
-  // 2. recovery-receipts/ in-progress and unmatched prepared receipt
-  {
-    const root = await makePrivateTempRoot(t, 'fw-quiesce-receipts-');
-    const dataRoot = path.join(root, 'data');
-    const bundle = path.join(root, 'bundle');
-    await seedBaseDataRoot(dataRoot);
-    const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
-    openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs }).close();
-    const receiptsDir = path.join(authorityRoot, 'recovery-receipts');
-    await mkdir(receiptsDir, { mode: 0o700 });
-    const inProgress = path.join(receiptsDir, `${SHA_A}.in-progress`);
-    await writeFile(inProgress, 'in progress\n', { mode: 0o600 });
-    await assert.rejects(createApplicationBackup(dataRoot, bundle), /coordinated recovery is in progress/i);
-    await rm(inProgress);
+test('createApplicationBackup enforces quiescence across recovery-receipts in-progress and unmatched prepared files', async (t) => {
+  const nowMs = Date.parse('2026-12-25T00:00:00.000Z');
+  const root = await makePrivateTempRoot(t, 'fw-quiesce-receipts-');
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await seedBaseDataRoot(dataRoot);
+  const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs }).close();
+  const receiptsDir = path.join(authorityRoot, 'recovery-receipts');
+  await mkdir(receiptsDir, { mode: 0o700 });
+  const inProgress = path.join(receiptsDir, `${SHA_A}.in-progress`);
+  await writeFile(inProgress, 'in progress\n', { mode: 0o600 });
+  await assert.rejects(createApplicationBackup(dataRoot, bundle), /coordinated recovery is in progress/i);
+  await rm(inProgress);
 
-    const preparedOnly = path.join(receiptsDir, `${SHA_B}.prepared`);
-    await writeFile(preparedOnly, '{}', { mode: 0o600 });
-    await assert.rejects(createApplicationBackup(dataRoot, bundle), /uncompleted coordinated recovery receipt/i);
-  }
+  const preparedOnly = path.join(receiptsDir, `${SHA_B}.prepared`);
+  await writeFile(preparedOnly, '{}', { mode: 0o600 });
+  await assert.rejects(createApplicationBackup(dataRoot, bundle), /uncompleted coordinated recovery receipt/i);
+});
 
-  // 3. DurableRecoveryStore active barrier under execution-authority-v1
-  {
-    const root = await makePrivateTempRoot(t, 'fw-quiesce-barrier-');
-    const dataRoot = path.join(root, 'data');
-    const bundle = path.join(root, 'bundle');
-    await seedBaseDataRoot(dataRoot);
-    const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
-    openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs }).close();
-    const recoveryStore = new DurableRecoveryStore(authorityRoot);
-    await recoveryStore.recordTransition('job-barrier-1', 'PENDING');
-    await recoveryStore.recordTransition('job-barrier-1', 'UNKNOWN_RECOVERY_BARRIER', {
-      details: { error: 'simulated crash during dispatch' },
-    });
+test('createApplicationBackup enforces quiescence across DurableRecoveryStore active barriers', async (t) => {
+  const nowMs = Date.parse('2026-12-25T00:00:00.000Z');
+  const root = await makePrivateTempRoot(t, 'fw-quiesce-barrier-');
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await seedBaseDataRoot(dataRoot);
+  const authorityRoot = path.join(dataRoot, 'execution-authority-v1');
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true, now: () => nowMs }).close();
+  const recoveryStore = new DurableRecoveryStore(authorityRoot);
+  await recoveryStore.recordTransition('job-barrier-1', 'PENDING');
+  await recoveryStore.recordTransition('job-barrier-1', 'UNKNOWN_RECOVERY_BARRIER', {
+    details: { error: 'simulated crash during dispatch' },
+  });
 
-    await assert.rejects(createApplicationBackup(dataRoot, bundle), /DurableRecoveryStore barrier/i);
-    await assert.rejects(lstat(bundle), { code: 'ENOENT' });
-  }
+  await assert.rejects(createApplicationBackup(dataRoot, bundle), /DurableRecoveryStore barrier/i);
+  await assert.rejects(lstat(bundle), { code: 'ENOENT' });
+});
 
-  // 4. approval-claims-v1 writer lock and active non-terminal claim
-  {
-    const root = await makePrivateTempRoot(t, 'fw-quiesce-claims-');
-    const dataRoot = path.join(root, 'data');
-    const bundle = path.join(root, 'bundle');
-    const { project } = await seedBaseDataRoot(dataRoot);
-    const claimsRoot = path.join(dataRoot, 'approval-claims-v1');
-    await mkdir(claimsRoot, { mode: 0o700 });
-    const writerLock = path.join(claimsRoot, 'claims.writer-lock');
-    await writeFile(writerLock, 'locked', { mode: 0o600 });
-    await assert.rejects(createApplicationBackup(dataRoot, bundle), /claims\.writer-lock/i);
-    await rm(writerLock);
+test('createApplicationBackup enforces quiescence across approval-claims-v1 writer lock and active non-terminal claims', async (t) => {
+  const root = await makePrivateTempRoot(t, 'fw-quiesce-claims-');
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const { project } = await seedBaseDataRoot(dataRoot);
+  const claimsRoot = path.join(dataRoot, 'approval-claims-v1');
+  await mkdir(claimsRoot, { mode: 0o700 });
+  const writerLock = path.join(claimsRoot, 'claims.writer-lock');
+  await writeFile(writerLock, 'locked', { mode: 0o600 });
+  await assert.rejects(createApplicationBackup(dataRoot, bundle), /claims\.writer-lock/i);
+  await rm(writerLock);
 
-    const pending = buildClaimJournalLine({
-      sequence: 1,
-      claimId: 'claim-active-1',
-      approvalId: 'appr-1',
-      projectId: project.projectId,
-      state: 'claim_pending',
-      previousDigest: '0'.repeat(64),
-      occurredAt: '2026-12-25T00:00:00.000Z',
-    });
-    await writeFile(path.join(claimsRoot, 'approval-claims.journal'), `${pending.line}\n`, { mode: 0o600 });
-    await assert.rejects(createApplicationBackup(dataRoot, bundle), /active non-terminal claim.*claim_pending/i);
-    await assert.rejects(lstat(bundle), { code: 'ENOENT' });
-  }
+  const pending = buildClaimJournalLine({
+    sequence: 1,
+    claimId: 'claim-active-1',
+    approvalId: 'appr-1',
+    projectId: project.projectId,
+    state: 'claim_pending',
+    previousDigest: '0'.repeat(64),
+    occurredAt: '2026-12-25T00:00:00.000Z',
+  });
+  await writeFile(path.join(claimsRoot, 'approval-claims.journal'), `${pending.line}\n`, { mode: 0o600 });
+  await assert.rejects(createApplicationBackup(dataRoot, bundle), /active non-terminal claim.*claim_pending/i);
+  await assert.rejects(lstat(bundle), { code: 'ENOENT' });
 });
 
 test('round-trip backup and restore preserves execution-authority audit history with re-bound inodes, retires pre-restore authorizations, and fences old keys and external paths', async (t) => {
