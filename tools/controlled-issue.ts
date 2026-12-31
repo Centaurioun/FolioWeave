@@ -33,7 +33,7 @@ async function invoke(client: Client, name: string, args: Record<string, unknown
   return body;
 }
 
-// A paired editor remains the only writer. On timeout the proposal stays pending.
+// The workspace writer owns execution in both local and manual modes.
 export async function controlledIssue(client: Client, input: unknown) {
   const parsed = controlled.safeParse(input);
   if (!parsed.success) throw new Error('EXPECTED_RUN_SELECTION_AND_OPTIONAL_WAIT');
@@ -67,7 +67,7 @@ export async function controlledIssue(client: Client, input: unknown) {
       interval = Math.min(10000, interval + 1500);
       continue;
     }
-    if (!view.stage || !view.expectedDigest || view.requiresPairedEditor !== true)
+    if (!view.stage || !view.expectedDigest || (view.requiresPairedEditor !== true && view.automaticLocal !== true))
       throw new Error('REVIEW_STEP_REQUIRED');
     if (!allowedStages.includes(view.stage)) return { ...result, stop: 'stage-not-permitted' };
     if (sent.has(view.stage) || sent.size >= maxProposals || (waitSeconds && Date.now() >= until))
@@ -104,6 +104,7 @@ export async function controlledIssue(client: Client, input: unknown) {
     if (!reply.view.receipt) return { ...result, view: reply.view, next: 'resume_issue_run' };
     if (reply.view.stage !== view.stage) throw new Error('RUN_STAGE_CHANGED');
     const receipt = reply.view.receipt;
+    if (receipt.state === 'applied' && view.automaticLocal === true) continue;
     if (receipt.state !== 'pending' || !waitSeconds)
       return {
         ...selection,
