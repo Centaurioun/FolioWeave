@@ -1,8 +1,15 @@
+import { eligibleStories } from '../agent-layout.ts';
+import { countComparableStoryLengths } from '../issue-template-ranking.ts';
+import { ReferenceIntake, reviewReferenceIntake } from '../production/reference-intake.ts';
+import { fingerprintInboxLayout } from '../agent-inbox-source.ts';
+import { inspectIdmlArchiveSession } from '../../../packages/idml-core/src/index.ts';
+import { inspectInboxLinks } from '../production/inbox-links.ts';
+import { groupWordFindings } from '../production/word-findings.ts';
 import { proposalHints, requestKey, type registerAgentProposals } from './agent-proposals.ts';
 import { ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
 import { planInboxTree, type InboxTreeEntry } from '../production/inbox-tree.ts';
 import { suggestArticleImages } from '../production/image-suggestions.ts';
-import { inboxParent, computeOpenFileReference, readInboxSelection } from '../agent-inbox-source.ts';
+import { fingerprintInboxLink, inboxParent, computeOpenFileReference, readInboxSelection } from '../agent-inbox-source.ts';
 import { createHash } from 'node:crypto';
 import { type BigIntStats, type Dirent } from 'node:fs';
 import { lstat, opendir, realpath } from 'node:fs/promises';
@@ -10,7 +17,8 @@ import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { parseDocxBuffer } from '../../../packages/docx-core/src/index.ts';
-import { inspectManuscriptSource } from '../manuscript-readiness.ts';
+import { inspectInboxManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 const HINTS = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const SHA_SCHEMA = z.string().regex(/^[a-f0-9]{64}$/);
@@ -163,7 +171,7 @@ function formatPreviewItem(row: InboxRow) {
     folderRef: row.folderRef,
     kind: row.kind,
     sizeBytes: Number(row.info.size),
-    untrustedLabel: row.name.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(row.name, 100),
     canInspectWord: row.kind === 'docx' && isWithinDocxSizeLimit(row.info.size),
   };
 }
@@ -301,9 +309,44 @@ function findInspectableDocxRow(rows: InboxRow[], reference: string): InboxRow |
   return rows.find((row) => row.id === reference && row.kind === 'docx');
 }
 
+async function inspectWordRow(inbox: InboxRoot, row: InboxRow, findingOffset = 0) {
+  const { bytes, sha256 } = await readRow(inbox, row);
+  const article = await parseDocxBuffer(bytes, {
+    articleId: 'preview-' + row.id, sourceFileId: row.id, fileName: 'manuscript.docx',
+  });
+  return inspectInboxManuscript(row.id, sha256, article, bytes, findingOffset);
+}
+
+async function summarizeWordRow(inbox: InboxRoot, row: InboxRow) {
+  if (!isWithinDocxSizeLimit(row.info.size)) return {reference: row.id, status: 'size-refused'};
+  try {
+    const report = await inspectWordRow(inbox,row);
+    const { structure, ...preview } = report.templatePreview;
+    return {
+      reference: row.id, sha256: report.sourceSha256, status: report.status,
+      blocks: report.sourceBlocks, groups: groupWordFindings(report).map(g => g.group),
+      preview: structure ? { ...preview, structureCount: structure.total } : preview,
+    };
+  } catch {
+    // Preserve this source in the inventory even if a neighbouring document parses.
+    return {reference: row.id, status: 'unavailable'};
+  }
+}
+
+async function reviewWordPage(inbox: InboxRoot, snapshot: string, offset: number) {
+  const scan = await scanInbox(inbox);
+  if (scan.snapshot !== snapshot) return result('INBOX_CHANGED', true);
+  const docs = scan.rows.filter(row => row.kind === 'docx');
+  const items = [];
+  const end = offset + 8;
+  for (const row of docs.slice(offset,end)) items.push(await summarizeWordRow(inbox,row));
+  if ((await scanInbox(inbox)).snapshot !== snapshot) return result('INBOX_CHANGED', true);
+  return result({ snapshot, total: docs.length, nextOffset: end < docs.length ? end : null, items });
+}
+
 async function handleInspectInboxManuscript(
   runtime: InboxRuntime,
-  input: { reference: string; snapshot: string },
+  input: { reference: string; snapshot: string; findingOffset?: number },
 ) {
   return runExclusiveInboxTask(
     runtime,
@@ -314,27 +357,29 @@ async function handleInspectInboxManuscript(
       const row = findInspectableDocxRow(current.rows, input.reference);
       if (!row) return result('MANUSCRIPT_NOT_FOUND', true);
       if (!isWithinDocxSizeLimit(row.info.size)) return result('DOCX_SIZE_REFUSED', true);
-      const { bytes } = await readRow(runtime.inbox, row);
-      if (!bytes) return result('SOURCE_CHANGED', true);
-      const article = await parseDocxBuffer(bytes, {
-        articleId: 'preview-' + input.reference,
-        sourceFileId: input.reference,
-        fileName: 'manuscript.docx',
-      });
-      return result(await inspectManuscriptSource(input.reference, hash(bytes), article, bytes));
+      const report = await inspectWordRow(runtime.inbox, row, input.findingOffset);
+      if ((await scanInbox(runtime.inbox)).snapshot !== current.snapshot) return result('INBOX_CHANGED',true);
+      return result({ ...report, reviewGroups: groupWordFindings(report) });
     },
   );
 }
 
 function registerInspectManuscriptTool(server: McpServer, runtime: InboxRuntime): void {
+  server.registerTool('review_inbox_manuscripts', {
+    title: 'Review a page of Word sources',
+    description: 'Read up to eight Word files per page in one preview_inbox snapshot. Compare SHA-256 across pages to flag duplicates without dropping any references. Inspect held items individually. No import or approval.',
+    annotations: HINTS,
+    inputSchema: z.object({snapshot: SHA_SCHEMA, offset: z.number().int().min(0).max(2000).default(0)}).strict(),
+  }, input => runExclusiveInboxTask(runtime, {busy: 'INSPECTION_BUSY', failed: 'INBOX_DOCUMENT_UNAVAILABLE'},
+    () => reviewWordPage(runtime.inbox,input.snapshot,input.offset)));
   server.registerTool(
     'inspect_inbox_manuscript',
     {
       title: 'Inspect a Word file before import',
       description:
-        'Use a reference and snapshot from preview_inbox. Returns local source diagnostics only. Does not create a project, import a document, grant approval or launch Adobe.',
+        'Use a reference and snapshot from preview_inbox. Returns diagnostics and a templatePreview with the first hold reason. For editorial_structure follow templatePreview.structure.nextOffset as findingOffset with the same snapshot and reference. Each row counts occurrences by kind and part with up to five source positions. Preview never overrides source status or authorizes placement. Does not create a project, import a document, grant approval or launch Adobe.',
       annotations: HINTS,
-      inputSchema: z.object({ reference: SHA_SCHEMA, snapshot: SHA_SCHEMA }).strict(),
+      inputSchema: z.object({ reference: SHA_SCHEMA, snapshot: SHA_SCHEMA, findingOffset: z.number().int().min(0).max(2000).optional() }).strict(),
     },
     (input) => handleInspectInboxManuscript(runtime, input),
   );
@@ -363,7 +408,7 @@ async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
   if (input.snapshot !== snapshot) return result('INBOX_CHANGED', true);
   const articles = selected(rows, input.manuscripts, ['docx']).map((row, i) => ({
     position: i + 1,
-    stem: path.parse(row.name).name,
+    stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
     folderRef: row.folderRef,
   }));
   const images: Parameters<typeof suggestArticleImages>[1][number][] = [];
@@ -374,7 +419,7 @@ async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
     const { sha256 } = await readRow(inbox, row);
     images.push({
       id: row.id,
-      stem: path.parse(row.name).name,
+      stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
       folderRef: row.folderRef,
       sha256,
       assigned: false,
@@ -431,6 +476,163 @@ export async function registerInbox(
   const runtime: InboxRuntime = { inbox, busy: false };
   registerPreviewInboxTool(server, runtime);
   registerSuggestions(server, runtime);
+  registerLinkInspection(server, runtime);
+  registerReferenceIntake(server, runtime);
+  registerRehearsal(server, runtime);
   if (submit) registerProposeImportTool(server, runtime, submit);
   registerInspectManuscriptTool(server, runtime);
+}
+
+async function measureCandidates(inbox: InboxRoot, scan: InboxScanResult,
+  items: readonly {candidateRef: string | null}[]) {
+  const references = new Set(items.map(item => item.candidateRef));
+  const measurements = [];
+  for (const row of scan.rows) {
+    if (!references.has(row.id)) continue;
+    const identity = row.info.size > 128n * 1024n * 1024n || !row.info.size
+      ? null : await fingerprintInboxLink(inbox.root, inbox.workspace, row.name, row.id, row.folders);
+    measurements.push({reference: row.id, identity});
+  }
+  return measurements;
+}
+
+const baselineRow = z.object({
+  frameRef: SHA_SCHEMA,
+  sha256: SHA_SCHEMA,
+  mtimeNs: z.string().regex(/^-?\d{1,22}$/),
+}).strict();
+
+function registerLinkInspection(server: McpServer, runtime: InboxRuntime) {
+  const { inbox } = runtime;
+  server.registerTool('inspect_inbox_links', {
+    title: 'Check layout dependencies before import',
+    description: 'Select one IDML reference and snapshot from preview_inbox. Review sibling Links candidates, absent names and collisions. Set measure=true to stream SHA-256 and mtimeNs for unique candidates up to 128 MiB. Optional baseline compares this page by frameRef to prior measurements. No URI opened or relink performed.',
+    annotations: HINTS,
+    inputSchema: z.object({
+      reference: SHA_SCHEMA,
+      snapshot: SHA_SCHEMA,
+      measure: z.boolean().default(false),
+      baseline: z.array(baselineRow).min(1).max(12).optional(),
+      offset: z.number().int().nonnegative().default(0),
+    }).strict(),
+  }, input => runExclusiveInboxTask(runtime,{busy:'INSPECTION_BUSY',failed:'LINK_INVENTORY_UNAVAILABLE'},async()=>{
+    const current=await scanInbox(inbox);
+    if (current.snapshot!==input.snapshot) return result('INBOX_CHANGED',true);
+    const row=current.rows.find(r=>r.id===input.reference && r.kind==='idml');
+    if (!row) return result('LAYOUT_NOT_FOUND',true);
+    const {bytes,sha256}=await readRow(inbox,row);
+    const {report}=await inspectIdmlArchiveSession(bytes,{fileId:row.id,fileName:'layout.idml'});
+    if(report.status!=='parsed' || report.sha256!==sha256) return result('LAYOUT_UNREADABLE',true);
+    const {summary,rows}=inspectInboxLinks(report,row,current.rows);
+    const end=input.offset+12;
+    const items = rows.slice(input.offset,end);
+    const baseline = new Map(input.baseline?.map(b => [b.frameRef,b]));
+    if (input.baseline && (baseline.size !== input.baseline.length ||
+      input.baseline.some(b => !items.some(i => i.frameRef === b.frameRef)))) {
+      return result('INVALID_LINK_BASELINE', true);
+    }
+    const measurements = input.measure || baseline.size ? await measureCandidates(inbox,current,items) : undefined;
+    if((await scanInbox(inbox)).snapshot!==current.snapshot) return result('INBOX_CHANGED',true);
+    const comparisons = input.baseline?.map(expected => {
+      const row = items.find(i => i.frameRef === expected.frameRef)!;
+      const current = measurements?.find(m => m.reference === row.candidateRef)?.identity;
+      const state = !current ? 'unmeasured' : current.sha256 !== expected.sha256 ? 'content-changed'
+        : current.mtimeNs !== expected.mtimeNs ? 'date-only' : 'unchanged';
+      return { frameRef: expected.frameRef, state };
+    });
+    return result({ snapshot: current.snapshot, sha256, summary, items, measurements, comparisons,
+      nextOffset: end < rows.length ? end : null });
+  }));
+}
+
+function registerReferenceIntake(server: McpServer, runtime: InboxRuntime) {
+  server.registerTool('review_inbox_references', {
+    title: 'Compare candidate issues before design extraction',
+    description: 'Use a preview_inbox snapshot, explicit issue numbers and INDD/IDML references. Include all candidate editions and list reserved evaluation and calibration issues. Compares bytes only. Never selects a canonical edition or opens Adobe.',
+    annotations: HINTS,
+    inputSchema: ReferenceIntake,
+  }, input => runExclusiveInboxTask(runtime, {busy:'INSPECTION_BUSY',failed:'REFERENCE_SCAN_UNAVAILABLE'}, async()=>{
+    const {inbox} = runtime;
+    const scan = await scanInbox(inbox);
+    if (scan.snapshot !== input.snapshot) return result('INBOX_CHANGED', true);
+    const refs = input.candidates.map(c=>c.reference);
+    const layouts = selected(scan.rows,refs,['indd','idml']);
+    if (layouts.reduce((sum,row)=>sum+row.info.size,0n) > 1024n**3n) return result('REFERENCE_SIZE_LIMIT',true);
+    const measured = [];
+    for (const [index,row] of layouts.entries()) {
+      const {sha256,size} = await fingerprintInboxLayout(inbox.root,inbox.workspace,row.name,row.id,row.folders);
+      measured.push({...input.candidates[index],kind:row.kind,sha256,size});
+    }
+    if ((await scanInbox(inbox)).snapshot !== scan.snapshot) return result('INBOX_CHANGED',true);
+    return result(reviewReferenceIntake(input,measured));
+  }));
+}
+
+const Rehearsal = z.object({
+  snapshot: SHA_SCHEMA,
+  layout: SHA_SCHEMA,
+  manuscripts: z.array(SHA_SCHEMA).min(1).max(40),
+  expectedDigest: SHA_SCHEMA.optional(),
+  offset: z.number().int().min(0).max(39).default(0),
+}).strict();
+
+async function rehearsalSource(inbox: InboxRoot, row: InboxRow) {
+  const { bytes, sha256 } = await readRow(inbox,row);
+  try {
+    const article = await parseDocxBuffer(bytes, {
+      articleId: 'preview-' + row.id, sourceFileId: row.id, fileName: 'manuscript.docx',
+    });
+    const report = await inspectInboxManuscript(row.id,sha256,article,bytes);
+    return {
+      reference: row.id, sha256, blocks: report.sourceBlocks,
+      characters: article.segments.reduce((n,s) => n+s.text.length,0),
+      status: report.status, groups: groupWordFindings(report).map(g=>g.group), preview: report.templatePreview.state,
+      reason: report.templatePreview.reason,
+    };
+  } catch {
+    return {reference: row.id, sha256, status: 'unavailable', preview: 'unavailable'};
+  }
+}
+
+async function rehearseIssue(inbox: InboxRoot, input: z.infer<typeof Rehearsal>) {
+  const scan = await scanInbox(inbox);
+  if (scan.snapshot !== input.snapshot) return result('INBOX_CHANGED',true);
+  const [layout] = selected(scan.rows,[input.layout],['idml']);
+  const docs = selected(scan.rows,input.manuscripts,['docx']);
+  if (docs.some(row => !isWithinDocxSizeLimit(row.info.size)) ||
+      docs.reduce((sum,row) => sum + row.info.size,layout.info.size) > 128n*1024n*1024n)
+    return result('REHEARSAL_SIZE_LIMIT',true);
+  const {bytes,sha256} = await readRow(inbox,layout);
+  const {report} = await inspectIdmlArchiveSession(bytes,{fileId:layout.id,fileName:'layout.idml'});
+  if (report.status !== 'parsed' || report.sha256 !== sha256) return result('LAYOUT_UNREADABLE',true);
+  const sources = [];
+  for (const doc of docs) sources.push(await rehearsalSource(inbox,doc));
+  if ((await scanInbox(inbox)).snapshot !== scan.snapshot) return result('INBOX_CHANGED',true);
+  const digest = hash(JSON.stringify([scan.snapshot,layout.id,sha256,sources]));
+  if ((input.offset || input.expectedDigest) && input.expectedDigest !== digest)
+    return result('RESTART_PAGINATION',true);
+  const slots = eligibleStories(report);
+  const sizes = [...slots.values()].map(t=>t.story.characterCount).filter(n=>n>0).sort((a,b)=>b-a);
+  const lengths = sources.filter(s=>s.preview==='preview-only').map(s=>s.characters ?? 0).sort((a,b)=>b-a);
+  const end = input.offset + 8;
+  return result({
+    digest, snapshot: scan.snapshot, scope: 'approximate-structural-idml',
+    imported: false, nativeVerified: false, publicationApproved: false,
+    layout: {sha256, pages:report.counts.pages, eligibleStories: slots.size,
+      links: inspectInboxLinks(report,layout,scan.rows).summary},
+    total: sources.length, previewOnly: lengths.length,
+    blockedOrUnavailable: sources.filter(s=>s.status==='blocked' || s.status==='unavailable').length,
+    duplicateCopies: sources.length - new Set(sources.map(s=>s.sha256)).size,
+    comparableStoryLengths: countComparableStoryLengths(lengths,sizes),
+    items: sources.slice(input.offset,end), nextOffset: end < sources.length ? end : null,
+  });
+}
+
+function registerRehearsal(server: McpServer, runtime: InboxRuntime) {
+  server.registerTool('rehearse_inbox_issue', {
+    title: 'Rehearse an issue before import',
+    description: 'Use preview_inbox snapshot, one IDML reference and ordered DOCX references. Compare prior Story lengths only, never measured fit. Preserve duplicate copies. Pass digest as expectedDigest on subsequent pages. No approval, project write or Adobe launch.',
+    annotations: HINTS, inputSchema: Rehearsal,
+  },input=>runExclusiveInboxTask(runtime,{busy:'INSPECTION_BUSY',failed:'REHEARSAL_UNAVAILABLE'},
+    ()=>rehearseIssue(runtime.inbox,input)));
 }

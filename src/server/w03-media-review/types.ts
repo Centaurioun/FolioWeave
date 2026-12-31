@@ -51,6 +51,9 @@ export interface AssociatedMediaAssetPlan {
   occurrenceCount: number;
   firstSourceOrder: number;
   occurrences: AssociatedMediaOccurrence[];
+  altText?: string;
+  objectTitle?: string;
+  objectName?: string;
   rights: {
     status: 'unknown' | 'cleared' | 'restricted';
     rightsHolder: string | null;
