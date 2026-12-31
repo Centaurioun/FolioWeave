@@ -183,8 +183,8 @@ test('wrapTextPreservingExactCharacters preserves exact Turkish codepoints witho
 // ---------------------------------------------------------------------------
 // 3. Dense-obstacle overflow solver & memoized block measurement regression
 // ---------------------------------------------------------------------------
-test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuote and keepWithNext probes deterministically', () => {
-  const blocks: EditorialFlowBlock[] = [
+function buildDenseObstacleTestBlocks(): EditorialFlowBlock[] {
+  return [
     {
       sourceBlockId: 'b1',
       orderIndex: 0,
@@ -234,7 +234,12 @@ test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuo
       headingLevel: null,
     },
   ];
+}
 
+function buildDensePageObstacles(): {
+  occupiedFrames: OccupiedFrame[];
+  reservedRegions: ReservedRegion[];
+} {
   const occupiedFrames: OccupiedFrame[] = [];
   const reservedRegions: ReservedRegion[] = [];
   for (let i = 0; i < 50; i++) {
@@ -252,6 +257,39 @@ test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuo
       reservedRegions.push({ id: `res-${i}`, pageIndex: 0, boundsPt, locked: true });
     }
   }
+  return { occupiedFrames, reservedRegions };
+}
+
+function assertFrameAvoidsAllObstacles(
+  frameId: string,
+  frameBounds: BoundsPt,
+  obstacles: readonly BoundsPt[]
+): void {
+  for (const obs of obstacles) {
+    assert.equal(hasAabbOverlap(frameBounds, obs), false, `Generated frame ${frameId} overlapped obstacle`);
+  }
+}
+
+function assertGeneratedFramesNonOverlapping(
+  generatedFrames: readonly LayoutFrameGeometry[],
+  initialObstacles: readonly BoundsPt[]
+): void {
+  const accumulated = [...initialObstacles];
+  for (const frame of generatedFrames) {
+    const frameBounds: BoundsPt = {
+      top: frame.topPt!,
+      left: frame.leftPt!,
+      bottom: frame.topPt! + frame.heightPt,
+      right: frame.leftPt! + frame.widthPt,
+    };
+    assertFrameAvoidsAllObstacles(frame.frameId, frameBounds, accumulated);
+    accumulated.push(frameBounds);
+  }
+}
+
+test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuote and keepWithNext probes deterministically', () => {
+  const blocks = buildDenseObstacleTestBlocks();
+  const { occupiedFrames, reservedRegions } = buildDensePageObstacles();
 
   const initialFrames: LayoutFrameGeometry[] = [
     {
@@ -285,7 +323,7 @@ test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuo
     },
   };
 
-  const run1 = solveOverflowLayout({
+  const runInput = {
     storyId: 'dense-story-1',
     blocks,
     initialFrames,
@@ -293,16 +331,9 @@ test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuo
     policy,
     occupiedFrames,
     reservedRegions,
-  });
-  const run2 = solveOverflowLayout({
-    storyId: 'dense-story-1',
-    blocks,
-    initialFrames,
-    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-    policy,
-    occupiedFrames,
-    reservedRegions,
-  });
+  };
+  const run1 = solveOverflowLayout(runInput);
+  const run2 = solveOverflowLayout(runInput);
 
   assert.equal(run1.status, 'fit');
   assert.equal(run1.fidelityCheck.exactMatch, true);
@@ -315,19 +346,7 @@ test('solveOverflowLayout handles dense (50 obstacles/page) spreads with pullQuo
     ...reservedRegions.map((r) => r.boundsPt),
   ];
   const genOnP0 = run1.generatedFrames.filter((f) => f.pageIndex === 0);
-  for (let i = 0; i < genOnP0.length; i++) {
-    const f = genOnP0[i];
-    const fBounds: BoundsPt = {
-      top: f.topPt!,
-      left: f.leftPt!,
-      bottom: f.topPt! + f.heightPt,
-      right: f.leftPt! + f.widthPt,
-    };
-    for (const obs of allObstaclesP0) {
-      assert.equal(hasAabbOverlap(fBounds, obs), false, `Generated frame ${f.frameId} overlapped obstacle`);
-    }
-    allObstaclesP0.push(fBounds);
-  }
+  assertGeneratedFramesNonOverlapping(genOnP0, allObstaclesP0);
 });
 
 // ---------------------------------------------------------------------------

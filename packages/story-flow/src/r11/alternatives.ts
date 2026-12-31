@@ -18,9 +18,27 @@ import {
   type ValidatedInitialFrame,
 } from './constraints.ts';
 import { canonicalizeTypography } from './hashing.ts';
-import { PageObstacleIndex, findNonOverlappingSlotOnPage } from '../spatial-grid.ts';
+import {
+  PageObstacleIndex,
+  UniformSpatialGrid2D,
+  findNonOverlappingSlot,
+} from '../spatial-grid.ts';
 
-export { findNonOverlappingSlotOnPage };
+export function findNonOverlappingSlotOnPage(
+  safeBox: BoundsPt,
+  frameWidthPt: number,
+  frameHeightPt: number,
+  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[],
+  gapPt: number
+): BoundsPt | null {
+  return findNonOverlappingSlot({
+    safeBox,
+    frameWidthPt,
+    frameHeightPt,
+    obstaclesOrGrid,
+    gapPt,
+  });
+}
 
 /**
  * Spatial geometry helpers, obstacle tracking, locked-section guards,

@@ -366,3 +366,16 @@ export async function runStoryFlowSpatialBenchmarks(
 
   return { storyFlowGraphBenchmarks, overflowLayoutBenchmarks };
 }
+
+export async function runOptionalStoryFlowSpatialBenchmarks(
+  enabled: boolean,
+  deps: StoryFlowSpatialBenchmarkDeps
+): Promise<{
+  storyFlowGraphBenchmarks: StoryFlowGraphBenchmarkResult[];
+  overflowLayoutBenchmarks: OverflowLayoutBenchmarkResult[];
+}> {
+  if (!enabled) {
+    return { storyFlowGraphBenchmarks: [], overflowLayoutBenchmarks: [] };
+  }
+  return runStoryFlowSpatialBenchmarks(deps);
+}

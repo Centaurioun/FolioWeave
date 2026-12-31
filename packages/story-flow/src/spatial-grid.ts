@@ -12,6 +12,33 @@ export const SPATIAL_GRID_GEOMETRY_EPS = 1e-6;
 export const DEFAULT_SPATIAL_GRID_CELL_SIZE_PT = 72;
 const CONSERVATIVE_BOUNDARY_PAD = 1e-6;
 const MAX_CELLS_PER_ITEM = 4096;
+const SLOT_GEOMETRY_EPS = 1e-6;
+
+interface CellRange {
+  minCx: number;
+  maxCx: number;
+  minCy: number;
+  maxCy: number;
+}
+
+export interface FindNonOverlappingSlotRequest {
+  safeBox: BoundsPt;
+  frameWidthPt: number;
+  frameHeightPt: number;
+  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[];
+  gapPt: number;
+}
+
+interface SlotRowSearchContext {
+  safeBox: BoundsPt;
+  maxLeft: number;
+  frameWidthPt: number;
+  top: number;
+  bottom: number;
+  xs: readonly number[];
+  grid: UniformSpatialGrid2D | null;
+  yBandObstacles: readonly BoundsPt[] | null;
+}
 
 export function hasAabbOverlap(
   a: BoundsPt,
@@ -26,6 +53,28 @@ export function hasAabbOverlap(
   );
 }
 
+function computeCellRange(bounds: BoundsPt, cellSizePt: number, pad: number): CellRange {
+  const minX = Math.min(bounds.left, bounds.right);
+  const maxX = Math.max(bounds.left, bounds.right);
+  const minY = Math.min(bounds.top, bounds.bottom);
+  const maxY = Math.max(bounds.top, bounds.bottom);
+  return {
+    minCx: Math.floor((minX - pad) / cellSizePt),
+    maxCx: Math.floor((maxX + pad) / cellSizePt),
+    minCy: Math.floor((minY - pad) / cellSizePt),
+    maxCy: Math.floor((maxY + pad) / cellSizePt),
+  };
+}
+
+function exceedsMaxCellsPerItem(range: CellRange): boolean {
+  const spanX = range.maxCx - range.minCx + 1;
+  const spanY = range.maxCy - range.minCy + 1;
+  if (!Number.isFinite(spanX) || !Number.isFinite(spanY)) {
+    return true;
+  }
+  return spanX * spanY > MAX_CELLS_PER_ITEM;
+}
+
 export class UniformSpatialGrid2D {
   public readonly cellSizePt: number;
   private readonly items: BoundsPt[] = [];
@@ -36,7 +85,9 @@ export class UniformSpatialGrid2D {
 
   public constructor(cellSizePt = DEFAULT_SPATIAL_GRID_CELL_SIZE_PT) {
     if (!Number.isFinite(cellSizePt) || cellSizePt <= 0) {
-      throw new RangeError(`Spatial grid cellSizePt must be a finite positive number, got ${cellSizePt}`);
+      throw new RangeError(
+        `Spatial grid cellSizePt must be a finite positive number, got ${cellSizePt}`
+      );
     }
     this.cellSizePt = cellSizePt;
   }
@@ -54,37 +105,52 @@ export class UniformSpatialGrid2D {
     this.items.push(bounds);
     this.seenStamp.push(0);
 
-    const minX = Math.min(bounds.left, bounds.right);
-    const maxX = Math.max(bounds.left, bounds.right);
-    const minY = Math.min(bounds.top, bounds.bottom);
-    const maxY = Math.max(bounds.top, bounds.bottom);
-
-    const minCx = Math.floor((minX - CONSERVATIVE_BOUNDARY_PAD) / this.cellSizePt);
-    const maxCx = Math.floor((maxX + CONSERVATIVE_BOUNDARY_PAD) / this.cellSizePt);
-    const minCy = Math.floor((minY - CONSERVATIVE_BOUNDARY_PAD) / this.cellSizePt);
-    const maxCy = Math.floor((maxY + CONSERVATIVE_BOUNDARY_PAD) / this.cellSizePt);
-
-    const spanX = maxCx - minCx + 1;
-    const spanY = maxCy - minCy + 1;
-    if (!Number.isFinite(spanX) || !Number.isFinite(spanY) || spanX * spanY > MAX_CELLS_PER_ITEM) {
+    const range = computeCellRange(bounds, this.cellSizePt, CONSERVATIVE_BOUNDARY_PAD);
+    if (exceedsMaxCellsPerItem(range)) {
       this.largeItemIndices.push(idx);
       return;
     }
 
-    for (let cy = minCy; cy <= maxCy; cy++) {
-      let row = this.cells.get(cy);
-      if (!row) {
-        row = new Map<number, number[]>();
-        this.cells.set(cy, row);
+    for (let cy = range.minCy; cy <= range.maxCy; cy++) {
+      this.addIndexToRow(this.getOrCreateRow(cy), range, idx);
+    }
+  }
+
+  public hasOverlap(candidate: BoundsPt, eps = SPATIAL_GRID_GEOMETRY_EPS): boolean {
+    if (this.items.length === 0) return false;
+    return this.visitCandidateObstacles(candidate, eps, (obs) =>
+      hasAabbOverlap(candidate, obs, eps)
+    );
+  }
+
+  public queryOverlapping(candidate: BoundsPt, eps = SPATIAL_GRID_GEOMETRY_EPS): BoundsPt[] {
+    if (this.items.length === 0) return [];
+    const hits: BoundsPt[] = [];
+    this.visitCandidateObstacles(candidate, eps, (obs) => {
+      if (hasAabbOverlap(candidate, obs, eps)) {
+        hits.push(obs);
       }
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        let bucket = row.get(cx);
-        if (!bucket) {
-          bucket = [idx];
-          row.set(cx, bucket);
-        } else {
-          bucket.push(idx);
-        }
+      return false;
+    });
+    return hits;
+  }
+
+  private getOrCreateRow(cy: number): Map<number, number[]> {
+    let row = this.cells.get(cy);
+    if (!row) {
+      row = new Map<number, number[]>();
+      this.cells.set(cy, row);
+    }
+    return row;
+  }
+
+  private addIndexToRow(row: Map<number, number[]>, range: CellRange, idx: number): void {
+    for (let cx = range.minCx; cx <= range.maxCx; cx++) {
+      const bucket: number[] | undefined = row.get(cx);
+      if (bucket) {
+        bucket.push(idx);
+      } else {
+        row.set(cx, [idx]);
       }
     }
   }
@@ -98,93 +164,61 @@ export class UniformSpatialGrid2D {
     return this.queryStamp;
   }
 
-  public hasOverlap(candidate: BoundsPt, eps = SPATIAL_GRID_GEOMETRY_EPS): boolean {
-    if (this.items.length === 0) return false;
-
-    for (let i = 0; i < this.largeItemIndices.length; i++) {
-      if (hasAabbOverlap(candidate, this.items[this.largeItemIndices[i]], eps)) {
-        return true;
-      }
-    }
-
-    const pad = CONSERVATIVE_BOUNDARY_PAD + Math.max(0, -eps);
-    const minX = Math.min(candidate.left, candidate.right);
-    const maxX = Math.max(candidate.left, candidate.right);
-    const minY = Math.min(candidate.top, candidate.bottom);
-    const maxY = Math.max(candidate.top, candidate.bottom);
-
-    const minCx = Math.floor((minX - pad) / this.cellSizePt);
-    const maxCx = Math.floor((maxX + pad) / this.cellSizePt);
-    const minCy = Math.floor((minY - pad) / this.cellSizePt);
-    const maxCy = Math.floor((maxY + pad) / this.cellSizePt);
-
-    const stamp = this.nextStamp();
-
-    for (let cy = minCy; cy <= maxCy; cy++) {
-      const row = this.cells.get(cy);
-      if (!row) continue;
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        const bucket: number[] | undefined = row.get(cx);
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const idx = bucket[i];
-          if (this.seenStamp[idx] === stamp) continue;
-          this.seenStamp[idx] = stamp;
-          if (hasAabbOverlap(candidate, this.items[idx], eps)) {
-            return true;
-          }
-        }
-      }
-    }
-
-    return false;
-  }
-
-  public queryOverlapping(candidate: BoundsPt, eps = SPATIAL_GRID_GEOMETRY_EPS): BoundsPt[] {
-    if (this.items.length === 0) return [];
-
-    const stamp = this.nextStamp();
-    const hits: BoundsPt[] = [];
-
+  private visitLargeItems(stamp: number, visitor: (obs: BoundsPt) => boolean): boolean {
     for (let i = 0; i < this.largeItemIndices.length; i++) {
       const idx = this.largeItemIndices[i];
       this.seenStamp[idx] = stamp;
-      const obs = this.items[idx];
-      if (hasAabbOverlap(candidate, obs, eps)) {
-        hits.push(obs);
+      if (visitor(this.items[idx])) return true;
+    }
+    return false;
+  }
+
+  private visitBucketUnseen(
+    bucket: number[],
+    stamp: number,
+    visitor: (obs: BoundsPt) => boolean
+  ): boolean {
+    for (let i = 0; i < bucket.length; i++) {
+      const idx = bucket[i];
+      if (this.seenStamp[idx] === stamp) continue;
+      this.seenStamp[idx] = stamp;
+      if (visitor(this.items[idx])) return true;
+    }
+    return false;
+  }
+
+  private visitRowCells(
+    row: Map<number, number[]>,
+    range: CellRange,
+    stamp: number,
+    visitor: (obs: BoundsPt) => boolean
+  ): boolean {
+    for (let cx = range.minCx; cx <= range.maxCx; cx++) {
+      const bucket: number[] | undefined = row.get(cx);
+      if (bucket && this.visitBucketUnseen(bucket, stamp, visitor)) {
+        return true;
       }
     }
+    return false;
+  }
+
+  private visitCandidateObstacles(
+    candidate: BoundsPt,
+    eps: number,
+    visitor: (obs: BoundsPt) => boolean
+  ): boolean {
+    const stamp = this.nextStamp();
+    if (this.visitLargeItems(stamp, visitor)) return true;
 
     const pad = CONSERVATIVE_BOUNDARY_PAD + Math.max(0, -eps);
-    const minX = Math.min(candidate.left, candidate.right);
-    const maxX = Math.max(candidate.left, candidate.right);
-    const minY = Math.min(candidate.top, candidate.bottom);
-    const maxY = Math.max(candidate.top, candidate.bottom);
-
-    const minCx = Math.floor((minX - pad) / this.cellSizePt);
-    const maxCx = Math.floor((maxX + pad) / this.cellSizePt);
-    const minCy = Math.floor((minY - pad) / this.cellSizePt);
-    const maxCy = Math.floor((maxY + pad) / this.cellSizePt);
-
-    for (let cy = minCy; cy <= maxCy; cy++) {
+    const range = computeCellRange(candidate, this.cellSizePt, pad);
+    for (let cy = range.minCy; cy <= range.maxCy; cy++) {
       const row = this.cells.get(cy);
-      if (!row) continue;
-      for (let cx = minCx; cx <= maxCx; cx++) {
-        const bucket: number[] | undefined = row.get(cx);
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const idx = bucket[i];
-          if (this.seenStamp[idx] === stamp) continue;
-          this.seenStamp[idx] = stamp;
-          const obs = this.items[idx];
-          if (hasAabbOverlap(candidate, obs, eps)) {
-            hits.push(obs);
-          }
-        }
+      if (row && this.visitRowCells(row, range, stamp, visitor)) {
+        return true;
       }
     }
-
-    return hits;
+    return false;
   }
 }
 
@@ -220,8 +254,6 @@ export class PageObstacleIndex {
   }
 }
 
-const SLOT_GEOMETRY_EPS = 1e-6;
-
 function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = SLOT_GEOMETRY_EPS): boolean {
   return (
     inner.left >= outer.left - eps &&
@@ -242,80 +274,136 @@ function dedupeSortedCoords(values: number[], eps = SLOT_GEOMETRY_EPS): number[]
   return out;
 }
 
-export function findNonOverlappingSlotOnPage(
+function canFitFrameInSafeBox(
   safeBox: BoundsPt,
   frameWidthPt: number,
-  frameHeightPt: number,
-  obstaclesOrGrid: UniformSpatialGrid2D | readonly BoundsPt[],
-  gapPt: number
-): BoundsPt | null {
-  if (
-    safeBox.right - safeBox.left < frameWidthPt - SLOT_GEOMETRY_EPS ||
-    safeBox.bottom - safeBox.top < frameHeightPt - SLOT_GEOMETRY_EPS
-  ) {
-    return null;
-  }
+  frameHeightPt: number
+): boolean {
+  const fitsWidth = safeBox.right - safeBox.left >= frameWidthPt - SLOT_GEOMETRY_EPS;
+  const fitsHeight = safeBox.bottom - safeBox.top >= frameHeightPt - SLOT_GEOMETRY_EPS;
+  return fitsWidth && fitsHeight;
+}
 
-  const maxLeft = safeBox.right - frameWidthPt;
-  const maxTop = safeBox.bottom - frameHeightPt;
-
-  const grid =
-    obstaclesOrGrid instanceof UniformSpatialGrid2D ? obstaclesOrGrid : null;
-  const obstacles = grid ? grid.getObstacles() : (obstaclesOrGrid as readonly BoundsPt[]);
-
+function collectCandidateAxes(
+  request: FindNonOverlappingSlotRequest,
+  obstacles: readonly BoundsPt[],
+  maxLeft: number,
+  maxTop: number
+): { xs: number[]; ys: number[] } {
+  const { safeBox, frameWidthPt, frameHeightPt, gapPt } = request;
   const rawXs: number[] = [safeBox.left];
   const rawYs: number[] = [safeBox.top];
   for (const obs of obstacles) {
     rawXs.push(obs.right + gapPt, obs.left - gapPt - frameWidthPt);
     rawYs.push(obs.bottom + gapPt, obs.top - gapPt - frameHeightPt);
   }
-
   const xs = dedupeSortedCoords(
     rawXs.filter((x) => x >= safeBox.left - SLOT_GEOMETRY_EPS && x <= maxLeft + SLOT_GEOMETRY_EPS)
   );
   const ys = dedupeSortedCoords(
     rawYs.filter((y) => y >= safeBox.top - SLOT_GEOMETRY_EPS && y <= maxTop + SLOT_GEOMETRY_EPS)
   );
+  return { xs, ys };
+}
+
+function filterObstaclesInVerticalBand(
+  obstacles: readonly BoundsPt[],
+  top: number,
+  bottom: number
+): BoundsPt[] {
+  return obstacles.filter(
+    (obs) => top < obs.bottom - SLOT_GEOMETRY_EPS && bottom > obs.top + SLOT_GEOMETRY_EPS
+  );
+}
+
+function hasHorizontalOverlap(
+  obstacles: readonly BoundsPt[],
+  left: number,
+  right: number
+): boolean {
+  return obstacles.some(
+    (obs) => left < obs.right - SLOT_GEOMETRY_EPS && right > obs.left + SLOT_GEOMETRY_EPS
+  );
+}
+
+function candidateCollides(
+  candidate: BoundsPt,
+  grid: UniformSpatialGrid2D | null,
+  yBandObstacles: readonly BoundsPt[] | null
+): boolean {
+  if (grid) {
+    return grid.hasOverlap(candidate, SLOT_GEOMETRY_EPS);
+  }
+  return hasHorizontalOverlap(yBandObstacles ?? [], candidate.left, candidate.right);
+}
+
+function findSlotInRow(ctx: SlotRowSearchContext): BoundsPt | null {
+  for (const x of ctx.xs) {
+    const left = Math.max(ctx.safeBox.left, Math.min(ctx.maxLeft, x));
+    const candidate: BoundsPt = {
+      top: ctx.top,
+      left,
+      bottom: ctx.bottom,
+      right: left + ctx.frameWidthPt,
+    };
+    if (!isInsideBounds(candidate, ctx.safeBox)) continue;
+    if (!candidateCollides(candidate, ctx.grid, ctx.yBandObstacles)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function tryFindSlotAtY(
+  y: number,
+  request: FindNonOverlappingSlotRequest,
+  search: {
+    maxLeft: number;
+    maxTop: number;
+    xs: readonly number[];
+    grid: UniformSpatialGrid2D | null;
+    obstacles: readonly BoundsPt[];
+  }
+): BoundsPt | null {
+  const { safeBox, frameWidthPt, frameHeightPt } = request;
+  const top = Math.max(safeBox.top, Math.min(search.maxTop, y));
+  const bottom = top + frameHeightPt;
+  if (top < safeBox.top - SLOT_GEOMETRY_EPS || bottom > safeBox.bottom + SLOT_GEOMETRY_EPS) {
+    return null;
+  }
+  const yBandObstacles = search.grid
+    ? null
+    : filterObstaclesInVerticalBand(search.obstacles, top, bottom);
+  return findSlotInRow({
+    safeBox,
+    maxLeft: search.maxLeft,
+    frameWidthPt,
+    top,
+    bottom,
+    xs: search.xs,
+    grid: search.grid,
+    yBandObstacles,
+  });
+}
+
+export function findNonOverlappingSlot(
+  request: FindNonOverlappingSlotRequest
+): BoundsPt | null {
+  const { safeBox, frameWidthPt, frameHeightPt, obstaclesOrGrid } = request;
+  if (!canFitFrameInSafeBox(safeBox, frameWidthPt, frameHeightPt)) {
+    return null;
+  }
+
+  const maxLeft = safeBox.right - frameWidthPt;
+  const maxTop = safeBox.bottom - frameHeightPt;
+  const grid = obstaclesOrGrid instanceof UniformSpatialGrid2D ? obstaclesOrGrid : null;
+  const obstacles = grid ? grid.getObstacles() : (obstaclesOrGrid as readonly BoundsPt[]);
+  const { xs, ys } = collectCandidateAxes(request, obstacles, maxLeft, maxTop);
+  const search = { maxLeft, maxTop, xs, grid, obstacles };
 
   for (const y of ys) {
-    const top = Math.max(safeBox.top, Math.min(maxTop, y));
-    const bottom = top + frameHeightPt;
-    if (top < safeBox.top - SLOT_GEOMETRY_EPS || bottom > safeBox.bottom + SLOT_GEOMETRY_EPS) {
-      continue;
-    }
-    let yBandObstacles: BoundsPt[] | null = null;
-    if (!grid) {
-      yBandObstacles = [];
-      for (const obs of obstacles) {
-        if (top < obs.bottom - SLOT_GEOMETRY_EPS && bottom > obs.top + SLOT_GEOMETRY_EPS) {
-          yBandObstacles.push(obs);
-        }
-      }
-    }
-    for (const x of xs) {
-      const left = Math.max(safeBox.left, Math.min(maxLeft, x));
-      const right = left + frameWidthPt;
-      const candidate: BoundsPt = {
-        top,
-        left,
-        bottom,
-        right,
-      };
-      if (!isInsideBounds(candidate, safeBox)) continue;
-      let collides: boolean;
-      if (grid) {
-        collides = grid.hasOverlap(candidate, SLOT_GEOMETRY_EPS);
-      } else {
-        collides = false;
-        for (const obs of yBandObstacles!) {
-          if (left < obs.right - SLOT_GEOMETRY_EPS && right > obs.left + SLOT_GEOMETRY_EPS) {
-            collides = true;
-            break;
-          }
-        }
-      }
-      if (!collides) return candidate;
-    }
+    const slot = tryFindSlotAtY(y, request, search);
+    if (slot) return slot;
   }
 
   return null;

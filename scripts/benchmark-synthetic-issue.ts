@@ -44,7 +44,7 @@ import {
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
-import { runStoryFlowSpatialBenchmarks, type SummaryStats } from './benchmark-story-flow-spatial.ts';
+import { runOptionalStoryFlowSpatialBenchmarks, type SummaryStats } from './benchmark-story-flow-spatial.ts';
 
 export type { SummaryStats };
 
@@ -2288,9 +2288,7 @@ async function main() {
     }
   }
 
-  const { storyFlowGraphBenchmarks, overflowLayoutBenchmarks } = runStoryFlowPagination
-    ? await runStoryFlowSpatialBenchmarks({ buildScaledSyntheticIdml, summarize, warmRuns: WARM_RUNS })
-    : { storyFlowGraphBenchmarks: [], overflowLayoutBenchmarks: [] };
+  const spatialBenchmarks = await runOptionalStoryFlowSpatialBenchmarks(runStoryFlowPagination, { buildScaledSyntheticIdml, summarize, warmRuns: WARM_RUNS });
 
   const option1PromotionDecision =
     multiArticleResults.length > 0
@@ -2336,8 +2334,7 @@ async function main() {
     },
     results,
     multiArticleResults,
-    storyFlowGraphBenchmarks,
-    overflowLayoutBenchmarks,
+    ...spatialBenchmarks,
     option1PromotionDecision,
     ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
     storyFlowBenchmarks,
