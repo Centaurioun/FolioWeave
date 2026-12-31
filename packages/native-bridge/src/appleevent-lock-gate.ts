@@ -1,4 +1,4 @@
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -19,6 +19,12 @@ export const ALLOWED_RECOVERY_OPERATIONS: ReadonlySet<string> = new Set<string>(
   'close-synthetic-fixture',
 ]);
 
+const DISPATCHABLE_LOCK_STATES: ReadonlySet<string> = new Set<string>([
+  'reserved',
+  'response-received',
+  'dispatched',
+]);
+
 function hasControlOrNul(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -27,18 +33,25 @@ function hasControlOrNul(value: string): boolean {
   return false;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function assertValidExpectedLockPath(expectedLockFilePath: unknown): asserts expectedLockFilePath is string {
+  const invalidPathError = 'INVALID_HOST_LOCK_PATH: expectedLockFilePath must be an absolute printable path.';
+  if (!isNonEmptyString(expectedLockFilePath)) {
+    throw new HostLockStateError(invalidPathError);
+  }
+  if (hasControlOrNul(expectedLockFilePath) || !path.isAbsolute(expectedLockFilePath)) {
+    throw new HostLockStateError(invalidPathError);
+  }
+}
+
 export function resolveExpectedRunnerLockPath(expectedLockFilePath?: string): string {
   if (expectedLockFilePath === undefined) {
     return COORDINATED_HOST_LOCK_PATH;
   }
-  if (
-    typeof expectedLockFilePath !== 'string' ||
-    expectedLockFilePath.length === 0 ||
-    hasControlOrNul(expectedLockFilePath) ||
-    !path.isAbsolute(expectedLockFilePath)
-  ) {
-    throw new HostLockStateError('INVALID_HOST_LOCK_PATH: expectedLockFilePath must be an absolute printable path.');
-  }
+  assertValidExpectedLockPath(expectedLockFilePath);
   const normalizedExpected = normalizeLockPathForComparison(expectedLockFilePath);
   const normalizedCoordinated = normalizeLockPathForComparison(COORDINATED_HOST_LOCK_PATH);
   if (normalizedExpected !== normalizedCoordinated && !process.env.NODE_TEST_CONTEXT) {
@@ -47,6 +60,46 @@ export function resolveExpectedRunnerLockPath(expectedLockFilePath?: string): st
     );
   }
   return expectedLockFilePath;
+}
+
+function assertDurableLockHandleState(durableLock: DurableHostLockHandle): void {
+  if (durableLock.isReleased) {
+    throw new HostLockStateError(
+      `HOST_LOCK_RELEASED: cannot dispatch AppleEvent with a released lock handle (job=${durableLock.payload.jobId}).`,
+    );
+  }
+  if (!DISPATCHABLE_LOCK_STATES.has(durableLock.state)) {
+    throw new HostLockStateError(
+      `HOST_LOCK_NOT_DISPATCHABLE: lock handle is in non-dispatchable state "${durableLock.state}" (job=${durableLock.payload.jobId}).`,
+    );
+  }
+}
+
+function assertFreshLockHeartbeat(heartbeatAt: string, staleTimeoutMs: number): void {
+  if (!Number.isSafeInteger(staleTimeoutMs) || staleTimeoutMs < 1) {
+    throw new HostLockStateError('INVALID_STALE_TIMEOUT: staleTimeoutMs must be a positive integer.');
+  }
+  const heartbeatMs = Date.parse(heartbeatAt);
+  if (!Number.isFinite(heartbeatMs) || Date.now() - heartbeatMs > staleTimeoutMs) {
+    throw new HostLockStateError(
+      `HOST_LOCK_EXPIRED: lock handle heartbeat is stale or invalid (heartbeatAt=${heartbeatAt}).`,
+    );
+  }
+}
+
+function assertDurableLockPathAndFreshness(
+  durableLock: DurableHostLockHandle,
+  expectedLockFilePath: string,
+  staleTimeoutMs: number,
+): void {
+  const actualLockPath = normalizeLockPathForComparison(durableLock.lockFilePath);
+  const expectedNormalized = normalizeLockPathForComparison(expectedLockFilePath);
+  if (actualLockPath !== expectedNormalized) {
+    throw new HostLockStateError(
+      `HOST_LOCK_PATH_MISMATCH: lock handle is bound to ${durableLock.lockFilePath}, expected ${expectedLockFilePath}.`,
+    );
+  }
+  assertFreshLockHeartbeat(durableLock.payload.heartbeatAt, staleTimeoutMs);
 }
 
 export function assertActiveDurableLock(
@@ -59,81 +112,83 @@ export function assertActiveDurableLock(
       'HOST_LOCK_REQUIRED: createOsascriptAppleEventRunner requires a live DurableHostLockHandle.',
     );
   }
-  if (durableLock.isReleased) {
-    throw new HostLockStateError(
-      `HOST_LOCK_RELEASED: cannot dispatch AppleEvent with a released lock handle (job=${durableLock.payload.jobId}).`,
-    );
-  }
-  if (
-    durableLock.state !== 'reserved' &&
-    durableLock.state !== 'response-received' &&
-    durableLock.state !== 'dispatched'
-  ) {
-    throw new HostLockStateError(
-      `HOST_LOCK_NOT_DISPATCHABLE: lock handle is in non-dispatchable state "${durableLock.state}" (job=${durableLock.payload.jobId}).`,
-    );
-  }
-  const actualLockPath = normalizeLockPathForComparison(durableLock.lockFilePath);
-  const expectedNormalized = normalizeLockPathForComparison(expectedLockFilePath);
-  if (actualLockPath !== expectedNormalized) {
-    throw new HostLockStateError(
-      `HOST_LOCK_PATH_MISMATCH: lock handle is bound to ${durableLock.lockFilePath}, expected ${expectedLockFilePath}.`,
-    );
-  }
-  if (!Number.isSafeInteger(staleTimeoutMs) || staleTimeoutMs < 1) {
-    throw new HostLockStateError('INVALID_STALE_TIMEOUT: staleTimeoutMs must be a positive integer.');
-  }
-  const heartbeatMs = Date.parse(durableLock.payload.heartbeatAt);
-  if (!Number.isFinite(heartbeatMs) || Date.now() - heartbeatMs > staleTimeoutMs) {
-    throw new HostLockStateError(
-      `HOST_LOCK_EXPIRED: lock handle heartbeat is stale or invalid (heartbeatAt=${durableLock.payload.heartbeatAt}).`,
-    );
-  }
-}
-
-export async function verifyStoppedRecoveryLockOnDisk(binding: {
-  readonly jobId: string;
-  readonly hostLockId: string;
-  readonly lockPath: string;
-}): Promise<void> {
-  if (
-    !binding ||
-    binding.lockPath !== COORDINATED_HOST_LOCK_PATH ||
-    typeof binding.jobId !== 'string' ||
-    binding.jobId.length === 0 ||
-    typeof binding.hostLockId !== 'string' ||
-    binding.hostLockId.length === 0
-  ) {
-    throw new HostLockStateError('INVALID_RECOVERY_BINDING: recovery runner requires a valid COORDINATED_HOST_LOCK_PATH binding.');
-  }
-  const before = await lstat(binding.lockPath).catch(() => null);
-  if (!before || !before.isFile() || before.isSymbolicLink() || before.nlink !== 1) {
-    throw new HostLockStateError('RECOVERY_LOCK_UNSAFE_OR_MISSING: expected regular single-link host lock at COORDINATED_HOST_LOCK_PATH.');
-  }
-  const handle = await open(binding.lockPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  let payload: HostLockPayload;
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino) {
-      throw new HostLockStateError('RECOVERY_LOCK_CHANGED: host lock identity changed during inspection.');
-    }
-    payload = JSON.parse(await handle.readFile('utf8')) as HostLockPayload;
-  } finally {
-    await handle.close();
-  }
-  if (
-    payload.jobId !== binding.jobId ||
-    payload.lockId !== binding.hostLockId ||
-    probeProcessState(payload.pid) !== 'dead'
-  ) {
-    throw new HostLockStateError('RECOVERY_LOCK_MISMATCH_OR_LIVE_OWNER: recovery dispatch requires a matching stopped-owner host lock.');
-  }
+  assertDurableLockHandleState(durableLock);
+  assertDurableLockPathAndFreshness(durableLock, expectedLockFilePath, staleTimeoutMs);
 }
 
 export interface RunnerRecoveryLockBinding {
   readonly jobId: string;
   readonly hostLockId: string;
   readonly lockPath: string;
+}
+
+function assertValidRecoveryBinding(binding: RunnerRecoveryLockBinding): void {
+  const invalidBindingError =
+    'INVALID_RECOVERY_BINDING: recovery runner requires a valid COORDINATED_HOST_LOCK_PATH binding.';
+  if (!binding || binding.lockPath !== COORDINATED_HOST_LOCK_PATH) {
+    throw new HostLockStateError(invalidBindingError);
+  }
+  if (!isNonEmptyString(binding.jobId) || !isNonEmptyString(binding.hostLockId)) {
+    throw new HostLockStateError(invalidBindingError);
+  }
+}
+
+function isRegularSingleLinkFile(stat: { isFile(): boolean; nlink: number }): boolean {
+  return stat.isFile() && stat.nlink === 1;
+}
+
+function assertSafeInitialRecoveryStat(before: Stats | null): asserts before is Stats {
+  const unsafeError =
+    'RECOVERY_LOCK_UNSAFE_OR_MISSING: expected regular single-link host lock at COORDINATED_HOST_LOCK_PATH.';
+  if (!before || before.isSymbolicLink()) {
+    throw new HostLockStateError(unsafeError);
+  }
+  if (!isRegularSingleLinkFile(before)) {
+    throw new HostLockStateError(unsafeError);
+  }
+}
+
+function hasSameFileIdentity(
+  before: { readonly dev: number; readonly ino: number },
+  after: { readonly dev: number; readonly ino: number },
+): boolean {
+  return after.dev === before.dev && after.ino === before.ino;
+}
+
+async function readVerifiedRecoveryLockPayload(
+  lockPath: string,
+  before: { readonly dev: number; readonly ino: number },
+): Promise<HostLockPayload> {
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await open(lockPath, openFlags);
+  try {
+    const stat = await handle.stat();
+    if (!isRegularSingleLinkFile(stat) || !hasSameFileIdentity(before, stat)) {
+      throw new HostLockStateError('RECOVERY_LOCK_CHANGED: host lock identity changed during inspection.');
+    }
+    return JSON.parse(await handle.readFile('utf8')) as HostLockPayload;
+  } finally {
+    await handle.close();
+  }
+}
+
+function assertStoppedRecoveryPayload(payload: HostLockPayload, binding: RunnerRecoveryLockBinding): void {
+  const mismatchError =
+    'RECOVERY_LOCK_MISMATCH_OR_LIVE_OWNER: recovery dispatch requires a matching stopped-owner host lock.';
+  if (payload.jobId !== binding.jobId || payload.lockId !== binding.hostLockId) {
+    throw new HostLockStateError(mismatchError);
+  }
+  if (probeProcessState(payload.pid) !== 'dead') {
+    throw new HostLockStateError(mismatchError);
+  }
+}
+
+export async function verifyStoppedRecoveryLockOnDisk(binding: RunnerRecoveryLockBinding): Promise<void> {
+  assertValidRecoveryBinding(binding);
+  const before = await lstat(binding.lockPath).catch(() => null);
+  assertSafeInitialRecoveryStat(before);
+  const payload = await readVerifiedRecoveryLockPayload(binding.lockPath, before);
+  assertStoppedRecoveryPayload(payload, binding);
 }
 
 export async function verifyRunnerPreDispatchGate(params: {
