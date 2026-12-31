@@ -15,7 +15,49 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
   'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
-  'reprovision-restored <restored-data-root> [--init-missing]';
+  'reprovision-restored <restored-data-root> [--init-missing] [--quarantine-carryover <new-quarantine-dir>] [--authority-root <dir>] [--approval-store <file>]';
+
+function parseReprovisionFlags(args: readonly string[]): {
+  initializeIfMissing: boolean;
+  quarantineCarryoverDir?: string;
+  authorityRoot?: string;
+  approvalStorePath?: string;
+} {
+  let initializeIfMissing = false;
+  let quarantineCarryoverDir: string | undefined;
+  let authorityRoot: string | undefined;
+  let approvalStorePath: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const flag = args[i];
+    if (flag === '--init-missing') {
+      initializeIfMissing = true;
+      continue;
+    }
+    if (flag === '--quarantine-carryover' || flag === '--authority-root' || flag === '--approval-store') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) throw new Error(USAGE);
+      i += 1;
+      if (flag === '--quarantine-carryover') {
+        if (quarantineCarryoverDir !== undefined) throw new Error(USAGE);
+        quarantineCarryoverDir = value;
+      } else if (flag === '--authority-root') {
+        if (authorityRoot !== undefined) throw new Error(USAGE);
+        authorityRoot = value;
+      } else {
+        if (approvalStorePath !== undefined) throw new Error(USAGE);
+        approvalStorePath = value;
+      }
+      continue;
+    }
+    throw new Error(USAGE);
+  }
+  return {
+    initializeIfMissing,
+    ...(quarantineCarryoverDir !== undefined ? { quarantineCarryoverDir } : {}),
+    ...(authorityRoot !== undefined ? { authorityRoot } : {}),
+    ...(approvalStorePath !== undefined ? { approvalStorePath } : {}),
+  };
+}
 
 async function runVaultOperation(
   operation: string,
@@ -49,10 +91,10 @@ async function runMaintenanceOperation(
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }
-  if (operation === 'reprovision-restored' && (!destination || destination === '--init-missing') && extra.length === 0) {
-    const result = await completeRestoreReprovision(source, {
-      initializeIfMissing: destination === '--init-missing',
-    });
+  if (operation === 'reprovision-restored') {
+    const flagArgs = destination !== undefined ? [destination, ...extra] : extra;
+    const options = parseReprovisionFlags(flagArgs);
+    const result = await completeRestoreReprovision(source, options);
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }

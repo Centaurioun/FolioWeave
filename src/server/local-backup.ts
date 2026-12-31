@@ -31,6 +31,8 @@ export {
 } from './r03/artifact-quarantine.ts';
 export {
   completeRestoreReprovision,
+  type CarryoverCategory,
   type CompleteRestoreReprovisionOptions,
   type CompleteRestoreReprovisionResult,
+  type QuarantinedCarryoverEntry,
 } from './r03/restore-reprovision.ts';
