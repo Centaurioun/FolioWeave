@@ -13,6 +13,7 @@ export const ALLOWED_INBOX_EXTENSIONS: ReadonlySet<string> = new Set([
   'tiff',
   'tif',
   'psd',
+  'ai',
 ]);
 
 export type InboxTreeEntryKind = 'file' | 'directory' | 'symlink' | 'other';
