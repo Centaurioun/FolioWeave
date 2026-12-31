@@ -1,3 +1,4 @@
+import { groupWordFindings } from '../production/word-findings.ts';
 import {sourceForPlan} from '../agent-layout.ts';
 import {compileArticleForComposition} from '../compiled-manuscript-composition.ts';
 import {reviewWordTransfer,TransferReviewRequired} from '../word-template-transfer.ts';
@@ -40,13 +41,13 @@ export async function manuscriptWindow(repo:ProjectRepository,plan:VersionedIssu
       diagnostic.issues.some(f=>['unsupported_content','identity_mismatch','compiler_error','source_unavailable'].includes(f.code));
     const assessment=diagnostic.status==='blocked' && row.status==='parsed' &&
       diagnostic.issues.every(i=>['paragraph_alignment','paragraph_property','run_property','character_style',
-        'blank_paragraph','review_required'].includes(i.code))
+        'blank_paragraph','bookmark','review_required'].includes(i.code))
       ?await templateReview(repo,plan.projectId,row.fileId):null;
     const transfer=assessment && !('reason' in assessment)?assessment:null;
     const transferBlocker=assessment && 'reason' in assessment?assessment.reason:
       !assessment && requiresSourceReview?'source_findings':null;
     items.push({...row,editorHold,transferBlocker,templateReview:transfer,readiness:diagnostic.status,requiresSourceReview,blocks:diagnostic.sourceBlocks,
-      issueCount:diagnostic.issues.length,findings:diagnostic.issues.slice(0,10),
+      reviewGroups:groupWordFindings(diagnostic),issueCount:diagnostic.issues.length,findings:diagnostic.issues.slice(0,10),
       next:transfer?'preview_word_transfer':requiresSourceReview?'inspect_word_objects':diagnostic.issues.length?'get_manuscript_findings':'preview_word_transfer'});
   }
   const end=offset+items.length;
