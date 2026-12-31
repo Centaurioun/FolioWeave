@@ -47,18 +47,20 @@ import {
 import {
   assertServerRepositoryAccess,
   bindPersistenceStoreFences,
-  createIssueCompositionService,
-  createLoopbackRequestGuards,
   createSourceArtifactHelpers,
-  createWriterRouteWrapper,
-  installApiErrorMiddleware,
-  installApiSecurityMiddleware,
-  installWriterRouteWrappers,
   loadWritableServerStores,
   parseEnvServerPort,
   registerServerShutdownHandlers,
   resolveMaterializationWorkspace,
 } from './r01/server-bootstrap.ts';
+import { createIssueCompositionService } from './r01/server-composition-wiring.ts';
+import {
+  createLoopbackRequestGuards,
+  createWriterRouteWrapper,
+  installApiErrorMiddleware,
+  installApiSecurityMiddleware,
+  installWriterRouteWrappers,
+} from './r01/server-security-middleware.ts';
 import {
   registerPostJsonNativeTransportRoutes,
   registerPreJsonNativeTransportRoutes,
