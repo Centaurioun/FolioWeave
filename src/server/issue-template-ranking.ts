@@ -253,18 +253,23 @@ function scoreTemplateLayout(
     .filter((n) => n > 0)
     .sort((a, b) => b - a);
   const similar = countComparableStoryLengths(remaining, sizes);
+  const unpaired = manuscripts.length - fixed - similar;
+  const sharedSignals = recurring.filter(([key]) => signals.has(key)).length;
+  const pageDistance = Math.abs(report.counts.pages - plan.targetPageBudget);
+  const exceedsBudget = report.counts.pages > plan.targetPageBudget;
   return {
     fileId: report.fileId,
     layoutSha256: report.sha256,
     pages: report.counts.pages,
-    exceedsBudget: report.counts.pages > plan.targetPageBudget,
+    exceedsBudget,
     conflicts,
     fixed,
     comparableStoryLengths: similar,
-    unpaired: manuscripts.length - fixed - similar,
-    sharedSignals: recurring.filter(([key]) => signals.has(key)).length,
+    unpaired,
+    sharedSignals,
     imageFrames: report.imageFrames.filter((f) => f.isVisible && f.spreadType === 'document-spread').length,
-    pageDistance: Math.abs(report.counts.pages - plan.targetPageBudget),
+    pageDistance,
+    selectionExplanation: `conflicts=${conflicts}, exceedsBudget=${exceedsBudget}, unpaired=${unpaired}, sharedSignals=${sharedSignals}, pageDistance=${pageDistance}`,
   };
 }
 
