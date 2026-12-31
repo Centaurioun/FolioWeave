@@ -1,3 +1,5 @@
+> **Güncel başlangıç** — [Teamwork P26–P40 üretim ve kabul planı](TEAMWORK.md). Aşağıdaki eski sürüm, eşleştirme ve bekleme notları tarihsel kayıttır.
+
 # FolioWeave • P26–P28 yerel ara sürüm
 
 **Devam edildi • P26.1.** Pilot tekrar başlatıldı. Önceki tarayıcı oturumları geçersiz. Proje ve gönderim durumunu yeniden doğrula. En son denetim için bu belgenin sonuna bak.
