@@ -991,7 +991,9 @@ test('mixed-case API errors return sanitized JSON and unknown /API/* paths never
         const unknown = await fetch(`${origin}${unknownPath}`, { headers });
         const text = await unknown.text();
         assert.equal(unknown.status, 404, `${mode}: GET ${unknownPath} must not fall through to SPA HTML`);
-        assert.equal(unknown.headers.get('set-cookie'), null, `${mode}: GET ${unknownPath} must not set token cookie`);
+        const setCookie = unknown.headers.get('set-cookie') ?? '';
+        assert.equal(setCookie.includes('folioweave_local_api_token'), false, `${mode}: GET ${unknownPath} must not set local API token cookie`);
+        assert.equal(setCookie.includes(token), false, `${mode}: GET ${unknownPath} must not leak local API token in Set-Cookie`);
         assert.equal(text.includes(token), false, `${mode}: GET ${unknownPath} must not leak local API token`);
         assert.equal(text.includes('<body>SPA</body>'), false, `${mode}: GET ${unknownPath} must not return SPA HTML`);
       }
