@@ -231,18 +231,27 @@ function addPartCategories(block: DocxFidelityBlock, categories: Set<Reconciliat
   else categories.add('otherParts');
 }
 
+const PARAGRAPH_FEATURE_CHECKS: ReadonlyArray<{
+  category: ReconciliationReviewCategory;
+  matches: (block: DocxFidelityParagraphBlock) => boolean;
+}> = [
+  { category: 'notes', matches: (b) => b.noteReferences.length > 0 },
+  { category: 'images', matches: (b) => b.media.length > 0 },
+  { category: 'links', matches: (b) => b.hyperlinks.length > 0 },
+  { category: 'fields', matches: (b) => b.fieldReferences.length > 0 },
+  { category: 'revisions', matches: (b) => b.revisions.length > 0 },
+  { category: 'styles', matches: (b) => b.runs.some((r) => r.formatting.characterStyle !== null) },
+  { category: 'direction', matches: (b) => b.runs.some((r) => r.formattingHints?.rtl) },
+  { category: 'complexScript', matches: (b) => b.runs.some((r) => r.formattingHints?.complexScript) },
+];
+
 function addParagraphFeatureCategories(
   block: DocxFidelityParagraphBlock,
   categories: Set<ReconciliationReviewCategory>,
 ): void {
-  if (block.noteReferences.length > 0) categories.add('notes');
-  if (block.media.length > 0) categories.add('images');
-  if (block.hyperlinks.length > 0) categories.add('links');
-  if (block.fieldReferences.length > 0) categories.add('fields');
-  if (block.revisions.length > 0) categories.add('revisions');
-  if (block.runs.some((r) => r.formatting.characterStyle !== null)) categories.add('styles');
-  if (block.runs.some((r) => r.formattingHints?.rtl)) categories.add('direction');
-  if (block.runs.some((r) => r.formattingHints?.complexScript)) categories.add('complexScript');
+  for (const check of PARAGRAPH_FEATURE_CHECKS) {
+    if (check.matches(block)) categories.add(check.category);
+  }
 }
 
 function collectBlockReviewCategories(
@@ -303,26 +312,24 @@ function indexCoverageByPosition(coverage: CoverageReport): Map<number, Coverage
   return byPos;
 }
 
+function formatPreparedTableCell(cell: DocxFidelityTableBlock['table']['rows'][number]['cells'][number]): string {
+  if (!cell.contents.length) return cell.text.replace(/\r\n/g, '\n');
+  let pIdx = 0;
+  let tIdx = 0;
+  return cell.contents
+    .map((item) => {
+      if (item.kind === 'paragraph') {
+        return (cell.paragraphs?.[pIdx++]?.text ?? '').replace(/\r\n/g, '\n');
+      }
+      const nested = cell.nestedTables[tIdx++];
+      return nested ? formatPreparedTableAsSegmentText(nested) : '';
+    })
+    .join(' / ');
+}
+
 function formatPreparedTableAsSegmentText(table: DocxFidelityTableBlock['table']): string {
   return table.rows
-    .map((row) =>
-      row.cells
-        .map((cell) => {
-          if (!cell.contents.length) return cell.text.replace(/\r\n/g, '\n');
-          let pIdx = 0;
-          let tIdx = 0;
-          return cell.contents
-            .map((item) => {
-              if (item.kind === 'paragraph') {
-                return (cell.paragraphs?.[pIdx++]?.text ?? '').replace(/\r\n/g, '\n');
-              }
-              const nested = cell.nestedTables[tIdx++];
-              return nested ? formatPreparedTableAsSegmentText(nested) : '';
-            })
-            .join(' / ');
-        })
-        .join(' | '),
-    )
+    .map((row) => row.cells.map(formatPreparedTableCell).join(' | '))
     .join('\n');
 }
 
@@ -342,6 +349,15 @@ function isAllowedEmptyObjectLabel(
   );
 }
 
+function matchesTableSegmentText(
+  block: DocxFidelityBlock,
+  segmentText: string,
+): boolean {
+  if (block.kind !== 'table') return false;
+  const formatted = formatPreparedTableAsSegmentText(block.table) || '[Boş Tablo]';
+  return formatted === segmentText;
+}
+
 function matchesSegmentOrLabel(params: {
   block: DocxFidelityBlock;
   isBodyDoc: boolean;
@@ -353,12 +369,8 @@ function matchesSegmentOrLabel(params: {
   if (!isBodyDoc || isSpacer) return true;
   if (!segment) return false;
   if (segment.text === blockText) return true;
-  if (block.kind === 'table') {
-    const formattedTable = formatPreparedTableAsSegmentText(block.table) || '[Boş Tablo]';
-    if (formattedTable === segment.text) return true;
-  }
-  if (blockText !== '') return false;
-  return isAllowedEmptyObjectLabel(block, segment);
+  if (matchesTableSegmentText(block, segment.text)) return true;
+  return blockText === '' && isAllowedEmptyObjectLabel(block, segment);
 }
 
 function resolveBlockReconciliationStatus(params: {
@@ -388,57 +400,59 @@ interface BlockAccumulator {
   blocks: ReconciledBlockEntry[];
 }
 
-function processReconciledBlock(
-  block: DocxFidelityBlock,
-  idx: number,
+interface ReconcileIterationContext {
+  bodySegments: readonly StructuredArticle['segments'][number][];
+  compiledParagraphs?: readonly CompiledParagraphLike[];
+  coverageByPos: ReadonlyMap<number, CoverageReport['findings']>;
+}
+
+function consumeAlignedPair(
+  isBodyDoc: boolean,
+  isSpacer: boolean,
   state: BlockAccumulator,
-  ctx: {
-    bodySegments: readonly StructuredArticle['segments'][number][];
-    compiledParagraphs?: readonly CompiledParagraphLike[];
-    coverageByPos: ReadonlyMap<number, CoverageReport['findings']>;
-  },
-): void {
-  const isSpacer = isMetadataOnlySpacerBlock(block);
-  const isBodyDoc = block.sourcePart === 'word/document.xml';
-  const segment = isBodyDoc && !isSpacer ? ctx.bodySegments[state.segmentCursor++] : undefined;
-  const compiled = isBodyDoc && !isSpacer && ctx.compiledParagraphs
-    ? ctx.compiledParagraphs[state.compiledCursor++]
-    : undefined;
+  ctx: ReconcileIterationContext,
+) {
+  if (!isBodyDoc || isSpacer) {
+    return { segment: undefined, compiled: undefined, compiledChecked: false };
+  }
+  const segment = ctx.bodySegments[state.segmentCursor++];
+  const compiledChecked = Boolean(ctx.compiledParagraphs);
+  const compiled = ctx.compiledParagraphs ? ctx.compiledParagraphs[state.compiledCursor++] : undefined;
+  return { segment, compiled, compiledChecked };
+}
 
-  if (block.kind === 'paragraph') accumulateRunFormattingSummary(block.runs, state.formattingSummary);
-  if (block.kind === 'table') state.formattingSummary.headerRowsCount += block.table.headerRowIndices?.length ?? 0;
-
-  const boundary = block.kind === 'paragraph'
-    ? checkRunBoundarySafety(block)
-    : { surrogatePairSafe: true, combiningMarkBoundarySafe: true };
+function updateBlockFormattingAndSafety(
+  block: DocxFidelityBlock,
+  state: BlockAccumulator,
+): { surrogatePairSafe: boolean; combiningMarkBoundarySafe: boolean } {
+  if (block.kind === 'table') {
+    state.formattingSummary.headerRowsCount += block.table.headerRowIndices?.length ?? 0;
+    return { surrogatePairSafe: true, combiningMarkBoundarySafe: true };
+  }
+  if (block.kind !== 'paragraph') {
+    return { surrogatePairSafe: true, combiningMarkBoundarySafe: true };
+  }
+  accumulateRunFormattingSummary(block.runs, state.formattingSummary);
+  const boundary = checkRunBoundarySafety(block);
   if (!boundary.surrogatePairSafe) state.surrogatePairSafe = false;
   if (!boundary.combiningMarkBoundarySafe) state.combiningMarkBoundarySafe = false;
+  return boundary;
+}
 
-  const categories = collectBlockReviewCategories(block, isSpacer, ctx.coverageByPos.get(idx + 1) ?? []);
-  const segmentMatched = matchesSegmentOrLabel({
-    block,
-    isBodyDoc,
-    isSpacer,
-    blockText: block.text,
-    segment,
-  });
-  const compiledChecked = Boolean(ctx.compiledParagraphs && isBodyDoc && !isSpacer);
-  const compiledOutputMatched = compiledChecked ? checkCompiledParagraphMatch(block, compiled) : false;
-
-  const status = resolveBlockReconciliationStatus({
-    block,
-    categories,
-    boundarySafe: boundary.surrogatePairSafe && boundary.combiningMarkBoundarySafe,
-    segmentMatched,
-    compiledChecked,
-    compiledOutputMatched,
-  });
-  if (status === 'unexplained' && !categories.includes('alignment')) categories.push('alignment');
-
+function buildReconciledBlockEntry(params: {
+  block: DocxFidelityBlock;
+  segment: StructuredArticle['segments'][number] | undefined;
+  state: BlockAccumulator;
+  boundary: { surrogatePairSafe: boolean; combiningMarkBoundarySafe: boolean };
+  compiledOutputMatched: boolean;
+  status: ReconciledBlockEntry['reconciliationStatus'];
+  categories: readonly ReconciliationReviewCategory[];
+}): ReconciledBlockEntry {
+  const { block, segment, state, boundary, compiledOutputMatched, status, categories } = params;
   const utf16Length = block.text.length;
   const codePointCount = Array.from(block.text).length;
   const nfcText = block.text.normalize('NFC');
-  state.blocks.push({
+  return {
     blockId: block.id,
     sourceBlockId: segment?.sourceBlockId ?? null,
     sourceOrder: block.sourceOrder,
@@ -458,9 +472,39 @@ function processReconciledBlock(
     compiledOutputMatched,
     reconciliationStatus: status,
     reviewCategories: [...categories].sort(),
+  };
+}
+
+function processReconciledBlock(
+  block: DocxFidelityBlock,
+  idx: number,
+  state: BlockAccumulator,
+  ctx: ReconcileIterationContext,
+): void {
+  const isSpacer = isMetadataOnlySpacerBlock(block);
+  const isBodyDoc = block.sourcePart === 'word/document.xml';
+  const { segment, compiled, compiledChecked } = consumeAlignedPair(isBodyDoc, isSpacer, state, ctx);
+  const boundary = updateBlockFormattingAndSafety(block, state);
+  const categories = collectBlockReviewCategories(block, isSpacer, ctx.coverageByPos.get(idx + 1) ?? []);
+  const segmentMatched = matchesSegmentOrLabel({ block, isBodyDoc, isSpacer, blockText: block.text, segment });
+  const compiledOutputMatched = compiledChecked ? checkCompiledParagraphMatch(block, compiled) : false;
+
+  const status = resolveBlockReconciliationStatus({
+    block,
+    categories,
+    boundarySafe: boundary.surrogatePairSafe && boundary.combiningMarkBoundarySafe,
+    segmentMatched,
+    compiledChecked,
+    compiledOutputMatched,
   });
-  state.docUtf16Cursor += utf16Length;
-  state.docCodePointCursor += codePointCount;
+  if (status === 'unexplained' && !categories.includes('alignment')) categories.push('alignment');
+
+  const entry = buildReconciledBlockEntry({
+    block, segment, state, boundary, compiledOutputMatched, status, categories,
+  });
+  state.blocks.push(entry);
+  state.docUtf16Cursor += entry.utf16Length;
+  state.docCodePointCursor += entry.codePointCount;
 }
 
 export function reconcileDocxCompilation(input: ReconcileDocxInput): ManuscriptReconciliationReport {

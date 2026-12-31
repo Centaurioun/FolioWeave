@@ -76,38 +76,48 @@ function collectDeletedRevisionText(items: XmlNode[], delDepth: number, revText:
   }
 }
 
-function collectDrawingBlipIds(
-  items: XmlNode[],
-  blipDepth: number,
-  mediaIds: MediaReferenceMeta[],
-  meta: ReturnType<typeof extractDrawingObjectMetadata>,
-  txbxTexts: string[],
-): void {
+interface DrawingCollectContext {
+  mediaIds: MediaReferenceMeta[];
+  meta: ReturnType<typeof extractDrawingObjectMetadata>;
+  txbxTexts: string[];
+}
+
+function recordDrawingLeaf(item: XmlNode, ctx: DrawingCollectContext): boolean {
+  if (is(item, 'txbxContent')) {
+    const boxText = collectAllText(children(item));
+    if (boxText) ctx.txbxTexts.push(boxText);
+    return true;
+  }
+  if (!is(item, 'blip')) return false;
+  const rid = attr(item, 'embed');
+  if (rid) {
+    ctx.mediaIds.push({
+      relationshipId: rid,
+      altText: ctx.meta.altText,
+      objectTitle: ctx.meta.objectTitle,
+      objectName: ctx.meta.objectName,
+    });
+  }
+  return true;
+}
+
+function collectDrawingBlipIds(items: XmlNode[], blipDepth: number, ctx: DrawingCollectContext): void {
   if (blipDepth > DEFAULT_MAX_XML_DEPTH) {
     throw new Error(
       `GUVENLIK_IHLALI_XML_DEPTH: OOXML görsel geçişi maksimum derinlik sınırını aştı (${blipDepth} > ${DEFAULT_MAX_XML_DEPTH}).`,
     );
   }
   for (const item of items) {
-    if (is(item, 'txbxContent')) {
-      const boxText = collectAllText(children(item));
-      if (boxText) txbxTexts.push(boxText);
-      continue;
+    if (!recordDrawingLeaf(item, ctx)) {
+      collectDrawingBlipIds(children(item), blipDepth + 1, ctx);
     }
-    if (is(item, 'blip')) {
-      const rid = attr(item, 'embed');
-      if (rid) {
-        mediaIds.push({
-          relationshipId: rid,
-          altText: meta.altText,
-          objectTitle: meta.objectTitle,
-          objectName: meta.objectName,
-        });
-      }
-      continue;
-    }
-    collectDrawingBlipIds(children(item), blipDepth + 1, mediaIds, meta, txbxTexts);
   }
+}
+
+function resolveHyperlinkIssue(relationship: ReturnType<RelationshipMap['get']>): string {
+  if (relationship?.ambiguous) return 'hyperlink-relationship-ambiguous';
+  if (relationship && relationship.type !== HYPERLINK_RELATIONSHIP_TYPE) return 'hyperlink-relationship-type-mismatch';
+  return 'hyperlink-target-unresolved';
 }
 
 function resolveHyperlinkTarget(
@@ -115,17 +125,13 @@ function resolveHyperlinkTarget(
   rels: RelationshipMap,
 ): { target: string | null; issueConstruct: string | null } {
   const relationship = rid ? rels.get(rid) : undefined;
-  const target =
-    relationship && relationship.type === HYPERLINK_RELATIONSHIP_TYPE && !relationship.ambiguous
-      ? (relationship.external ? relationship.target : resolvePartTarget('word/document.xml', relationship.target))
-      : null;
-  if (target) return { target, issueConstruct: null };
-  const issueConstruct = relationship?.ambiguous
-    ? 'hyperlink-relationship-ambiguous'
-    : relationship && relationship.type !== HYPERLINK_RELATIONSHIP_TYPE
-      ? 'hyperlink-relationship-type-mismatch'
-      : 'hyperlink-target-unresolved';
-  return { target: null, issueConstruct };
+  if (!relationship || relationship.type !== HYPERLINK_RELATIONSHIP_TYPE || relationship.ambiguous) {
+    return { target: null, issueConstruct: resolveHyperlinkIssue(relationship) };
+  }
+  const target = relationship.external
+    ? relationship.target
+    : resolvePartTarget('word/document.xml', relationship.target);
+  return target ? { target, issueConstruct: null } : { target: null, issueConstruct: 'hyperlink-target-unresolved' };
 }
 
 function pushParagraphText(
@@ -279,7 +285,7 @@ function handleDrawingOrPictElement(child: XmlNode, ctx: ParagraphWalkContext, d
   const nodeChildren = children(child);
   const meta = extractDrawingObjectMetadata(nodeChildren);
   const txbxTexts: string[] = [];
-  collectDrawingBlipIds(nodeChildren, depth + 1, ctx.out.mediaIds, meta, txbxTexts);
+  collectDrawingBlipIds(nodeChildren, depth + 1, { mediaIds: ctx.out.mediaIds, meta, txbxTexts });
   const evidence =
     [meta.altText, meta.objectTitle].filter(Boolean).join(' / ') ||
     collectAllText(nodeChildren) ||

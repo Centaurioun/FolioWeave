@@ -62,6 +62,13 @@ const TOGGLE_HINT_TAGS: ReadonlyArray<{ local: string; key: 'smallCaps' | 'allCa
   { local: 'cs', key: 'complexScript' },
 ];
 
+function parsePositiveHalfPoints(prop: XmlNode): number | null {
+  const raw = attr(prop, 'val');
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const halfPts = Number(raw);
+  return Number.isSafeInteger(halfPts) && halfPts > 0 ? halfPts : null;
+}
+
 const STRING_HINT_HANDLERS: Readonly<Record<string, (prop: XmlNode, hints: DocxFidelityRunFormattingHints) => void>> = {
   vertAlign: (prop, hints) => {
     const val = attr(prop, 'val');
@@ -80,9 +87,8 @@ const STRING_HINT_HANDLERS: Readonly<Record<string, (prop: XmlNode, hints: DocxF
     if (font) hints.fontHint = font;
   },
   sz: (prop, hints) => {
-    const raw = attr(prop, 'val');
-    const halfPts = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
-    if (Number.isSafeInteger(halfPts) && halfPts > 0) hints.fontSizeHalfPoints = halfPts;
+    const halfPts = parsePositiveHalfPoints(prop);
+    if (halfPts !== null) hints.fontSizeHalfPoints = halfPts;
   },
 };
 
@@ -97,40 +103,50 @@ function applyHintProperty(prop: XmlNode, hints: DocxFidelityRunFormattingHints)
   STRING_HINT_HANDLERS[local]?.(prop, hints);
 }
 
-function inspectSingleRunProperty(
-  prop: XmlNode,
-  runStyle: InlineStyle,
-  hints: DocxFidelityRunFormattingHints,
-  explicitOffToggles: string[],
-  target: RunPropertyTarget,
-): void {
-  if (is(prop, 'b')) {
-    runStyle.bold = isOn(prop);
-    if (!runStyle.bold) explicitOffToggles.push('bold');
-    return;
-  }
-  if (is(prop, 'i')) {
-    runStyle.italic = isOn(prop);
-    if (!runStyle.italic) explicitOffToggles.push('italic');
-    return;
-  }
-  if (is(prop, 'u')) {
-    runStyle.underline = isOn(prop);
-    if (!runStyle.underline) explicitOffToggles.push('underline');
+const TOGGLE_STYLE_PROPS: ReadonlyArray<{
+  tagLocal: 'b' | 'i' | 'u';
+  styleKey: 'bold' | 'italic' | 'underline';
+  label: 'bold' | 'italic' | 'underline';
+}> = [
+  { tagLocal: 'b', styleKey: 'bold', label: 'bold' },
+  { tagLocal: 'i', styleKey: 'italic', label: 'italic' },
+  { tagLocal: 'u', styleKey: 'underline', label: 'underline' },
+];
+
+interface RunPropertyInspectContext {
+  runStyle: InlineStyle;
+  hints: DocxFidelityRunFormattingHints;
+  explicitOffToggles: string[];
+  target: RunPropertyTarget;
+}
+
+function inspectSingleRunProperty(prop: XmlNode, ctx: RunPropertyInspectContext): void {
+  const toggle = TOGGLE_STYLE_PROPS.find((entry) => is(prop, entry.tagLocal));
+  if (toggle) {
+    const enabled = isOn(prop);
+    ctx.runStyle[toggle.styleKey] = enabled;
+    if (!enabled) ctx.explicitOffToggles.push(toggle.label);
     return;
   }
   if (is(prop, 'rStyle')) {
-    runStyle.characterStyle = attr(prop, 'val');
+    ctx.runStyle.characterStyle = attr(prop, 'val');
     return;
   }
-  applyHintProperty(prop, hints);
+  applyHintProperty(prop, ctx.hints);
   markLedgerConstruct(
-    target.sourcePath,
+    ctx.target.sourcePath,
     `run-property:${tag(prop) ?? 'unknown'}`,
     'review-required',
-    target.unsupportedAll,
-    target.localUnsupported,
+    ctx.target.unsupportedAll,
+    ctx.target.localUnsupported,
   );
+}
+
+function collectRunPropertyNodes(runNode: XmlNode): XmlNode[] {
+  return children(runNode)
+    .filter((item) => is(item, 'rPr'))
+    .flatMap(children)
+    .filter((prop) => !('#text' in prop));
 }
 
 export function applyRunProperties(
@@ -141,13 +157,10 @@ export function applyRunProperties(
   const runStyle: InlineStyle = { ...baseStyle };
   const hints: DocxFidelityRunFormattingHints = {};
   const explicitOffToggles: string[] = [];
+  const ctx: RunPropertyInspectContext = { runStyle, hints, explicitOffToggles, target };
 
-  for (const item of children(runNode)) {
-    if (!is(item, 'rPr')) continue;
-    for (const prop of children(item)) {
-      if ('#text' in prop) continue;
-      inspectSingleRunProperty(prop, runStyle, hints, explicitOffToggles, target);
-    }
+  for (const prop of collectRunPropertyNodes(runNode)) {
+    inspectSingleRunProperty(prop, ctx);
   }
   if (explicitOffToggles.length > 0) {
     markLedgerConstruct(
@@ -170,6 +183,34 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   tiff: 'image/tiff',
 };
 
+function resolveLocalMediaTarget(
+  rels: RelationshipMap,
+  relationshipId: string,
+  sourcePart: string,
+): string | null {
+  const rel = rels.get(relationshipId);
+  if (!rel || rel.type !== IMAGE_RELATIONSHIP_TYPE || rel.external || rel.ambiguous) return null;
+  return resolvePartTarget(sourcePart, rel.target);
+}
+
+function detectCaptionCandidate(text: string, styleName: string | null): string | null {
+  const isCaptionStyle = Boolean(styleName?.toLowerCase().includes('caption'));
+  const hasCaptionPrefix = /^(?:şekil|görsel|fotoğraf|figure|fig\.)\s*\d+/iu.test(text.trim());
+  return isCaptionStyle || hasCaptionPrefix ? text : null;
+}
+
+function extractOptionalMediaMeta(mediaRef: MediaReferenceMeta): {
+  altText?: string;
+  objectTitle?: string;
+  objectName?: string;
+} {
+  return {
+    ...(mediaRef.altText ? { altText: mediaRef.altText } : {}),
+    ...(mediaRef.objectTitle ? { objectTitle: mediaRef.objectTitle } : {}),
+    ...(mediaRef.objectName ? { objectName: mediaRef.objectName } : {}),
+  };
+}
+
 export function describeLedgerMedia(input: {
   mediaRef: MediaReferenceMeta;
   sourcePart: string;
@@ -179,23 +220,16 @@ export function describeLedgerMedia(input: {
   entries: ArchiveEntries;
 }): ContentLedgerMedia {
   const { mediaRef, sourcePart, text, styleName, rels, entries } = input;
-  const rel = rels.get(mediaRef.relationshipId);
-  const isLocalImage = Boolean(rel && rel.type === IMAGE_RELATIONSHIP_TYPE && !rel.external && !rel.ambiguous);
-  const target = isLocalImage ? resolvePartTarget(sourcePart, rel!.target) : null;
+  const target = resolveLocalMediaTarget(rels, mediaRef.relationshipId, sourcePart);
   const asset = target ? entries.get(target) : undefined;
   const ext = target?.split('.').pop()?.toLowerCase() ?? '';
-  const hasCaption =
-    styleName?.toLowerCase().includes('caption') ||
-    /^(?:şekil|görsel|fotoğraf|figure|fig\.)\s*\d+/iu.test(text.trim());
   return {
     relationshipId: mediaRef.relationshipId,
     target,
     sha256: asset ? digest(asset.buffer) : null,
     byteLength: asset?.buffer.length ?? null,
     contentType: IMAGE_MIME_BY_EXT[ext] ?? null,
-    captionText: hasCaption ? text : null,
-    ...(mediaRef.altText ? { altText: mediaRef.altText } : {}),
-    ...(mediaRef.objectTitle ? { objectTitle: mediaRef.objectTitle } : {}),
-    ...(mediaRef.objectName ? { objectName: mediaRef.objectName } : {}),
+    captionText: detectCaptionCandidate(text, styleName),
+    ...extractOptionalMediaMeta(mediaRef),
   };
 }
