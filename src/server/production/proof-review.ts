@@ -30,14 +30,28 @@ export function proofReview(receipt:Evidence,offset:number,minimumPpi:number) {
     const change = receipt.fitChanges.find(c=>c.position===position);
     if (change) findings.push({...range,priority:'inspect',code:'TRACKING_ADJUSTED',tracking:change.tracking});
   }
+  const repairs = receipt.linkRepairs;
+  if (repairs?.restored) findings.push({priority:'notice',code:'STAGED_LINKS_RESTORED',count:repairs.restored});
+  if (repairs?.datesReset) findings.push({priority:'notice',code:'STAGED_LINK_DATES_RESET',count:repairs.datesReset});
+  const roots = receipt.reopenedLinkRoots;
+  if (!roots) findings.push({priority:'inspect',code:'LINK_ROOTS_UNMEASURED'});
+  if (roots?.outside) findings.push({priority:'inspect',code:'EXTERNAL_LINK_TARGETS',count:roots.outside});
+  if (roots?.unresolved) findings.push({priority:'inspect',code:'UNRESOLVED_LINK_TARGETS',count:roots.unresolved});
+  if (receipt.flowAdjustments?.rolledBack) findings.push({priority:'inspect',code:'PARAGRAPH_FLOW_ROLLED_BACK'});
   const graphics = receipt.graphicReview;
   if (!graphics) findings.push({priority:'inspect',code:'GRAPHICS_NOT_MEASURED'});
   else {
+    if (graphics.measured > graphics.total || graphics.lowestResolutions.length !== Math.min(12,graphics.measured) ||
+        graphics.lowestResolutions.some((g,i,all) => i > 0 && g.minimumPpi < all[i-1].minimumPpi)) {
+      throw new Error('INCONSISTENT_GRAPHIC_MEASUREMENTS');
+    }
     if (graphics.measured<graphics.total) findings.push({priority:'inspect',code:'UNKNOWN_RESOLUTION',
       count:graphics.total-graphics.measured});
     for (const image of graphics.lowestResolutions) {
+      const page = physical(image.pageIndex);
+      if (page === undefined) findings.push({priority:'inspect',code:'GRAPHIC_PAGE_UNKNOWN',ppi:image.minimumPpi});
       if (image.minimumPpi<minimumPpi) findings.push({priority:'inspect',code:'BELOW_REVIEW_PPI',
-        page:physical(image.pageIndex),ppi:image.minimumPpi});
+        page,ppi:image.minimumPpi});
     }
     if (graphics.measured>graphics.lowestResolutions.length &&
         graphics.lowestResolutions.every(g=>g.minimumPpi<minimumPpi))

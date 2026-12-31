@@ -1,3 +1,6 @@
+import { withProjectWriterOperation } from './writer-authority.ts';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { profileDraft, profileSummary } from './publication-template.ts';
 import { prepareReferenceEra } from './reference-era.ts';
 import { continuationDraft } from './continuation-draft.ts';
@@ -24,7 +27,7 @@ import {
   type ProposalAction,
   type ProposalReceipt,
 } from '../../packages/contracts/src/agent-proposals.ts';
-import { enqueueProposal, loadProposal, claimProposal, finishProposal, lifetime, pendingProposals } from './agent-proposal-store.ts';
+import { proposalStatus, enqueueProposal, loadProposal, claimProposal, finishProposal, lifetime, pendingProposals } from './agent-proposal-store.ts';
 import { applyProposal, buildIssueDraft, proposalBaseline, type ArchiveSource } from './agent-proposal-actions.ts';
 import type { ProjectRepository } from './repository.ts';
 
@@ -536,6 +539,64 @@ export function registerProposalRoutes(
   actor: ProposalActor,
 ) {
   const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  if (app.locals.automaticLocal) app.get('/api/editor-proposals/:id/status', async (req,res)=>{
+    if (!actor(req)) return res.sendStatus(401);
+    try {
+      const {state} = await proposalStatus(root, req.params.id);
+      return res.json({state});
+    } catch { return res.sendStatus(404); }
+  });
+  if (app.locals.automaticLocal) {
+    app.locals.startLocalQueue = () => {
+      app.locals.stopLocalQueue = startLocalDraftQueue(ctx, process.env.FOLIOWEAVE_RESUME_IMPORT);
+    };
+  }
   registerIntentRoutes(app, ctx);
   registerListingAndDecisionRoutes(app, ctx);
+}
+
+// Only the repository writer can run this queue. Prior sessions' unanswered
+// requests are excluded, except for an explicitly selected import receipt.
+function startLocalDraftQueue(ctx: ProposalRouteContext, resumeImport?: string) {
+  const started = Date.now();
+  const directory = path.join(ctx.root,'agent-proposals-v1');
+  let stopped = false;
+  let busy = false;
+  let observed: bigint | undefined;
+  async function drain() {
+    if (busy || stopped) return;
+    busy = true;
+    try {
+      const modified = await stat(directory,{bigint:true}).then(s=>s.mtimeNs, error=>{
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (modified === observed) return;
+      const entries = await pendingProposals(ctx.root);
+      for (const {requestId, proposal} of entries) {
+        if (stopped) return;
+        if (proposal.created < started &&
+            !(resumeImport === requestId && proposal.action.kind === 'import_files')) continue;
+        await withProjectWriterOperation(ctx.repo,async()=>{
+          const claimed = await claimProposal(ctx.root, requestId, 'local-automation', 'apply-local-draft');
+          let receipt: ProposalReceipt;
+          try {
+            receipt = await applyProposal(ctx.repo,ctx.root,ctx.inbox,ctx.archive,requestId,claimed,ctx.composition);
+          } catch {
+            receipt = {requestId,state:'uncertain'};
+          }
+          await finishProposal(ctx.root,receipt);
+        });
+      }
+      observed = modified;
+    } catch {
+      if (!stopped) console.warn('Local draft queue unavailable. Check the proposal ledger.');
+    } finally {
+      busy = false;
+    }
+  }
+  const timer = setInterval(drain,750);
+  timer.unref();
+  void drain();
+  return () => { stopped=true; clearInterval(timer); };
 }
