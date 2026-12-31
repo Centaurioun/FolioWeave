@@ -3,6 +3,7 @@ import {
   ComposedIdmlVerificationError,
   type NativeComposedInspectionReport,
   type NativeComposedStory,
+  type NativeComposedTextFrame,
 } from './native-verification-contracts.ts';
 
 export interface ExpectedStyleMetric {
@@ -37,6 +38,28 @@ function stripParagraphStylePrefix(styleName: string): string {
     : styleName;
 }
 
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function assertFrameNotOverset(
+  frame: NativeComposedTextFrame,
+  targetNativeStoryId: string,
+): void {
+  if (frame.overset === true) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_OVERSET_DETECTED',
+      `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has overset === true.`,
+    );
+  }
+  if (frame.overset !== false) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
+      `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has unmeasured overset (${String(frame.overset)}).`,
+    );
+  }
+}
+
 function assertZeroOversetForStoryAndFrames(
   nativeReport: NativeComposedInspectionReport,
   targetStory: NativeComposedStory,
@@ -63,19 +86,9 @@ function assertZeroOversetForStoryAndFrames(
   }
   const mappedSet = mappedNativeFrameIds ? new Set(mappedNativeFrameIds) : null;
   for (const frame of nativeReport.textFrames) {
-    if ((mappedSet && mappedSet.has(frame.id)) || frame.storyId === targetNativeStoryId) {
-      if (frame.overset === true) {
-        throw new ComposedIdmlVerificationError(
-          'NATIVE_OVERSET_DETECTED',
-          `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has overset === true.`,
-        );
-      }
-      if (frame.overset !== false) {
-        throw new ComposedIdmlVerificationError(
-          'NATIVE_OVERSET_MEASUREMENT_UNAVAILABLE',
-          `Native text frame "${frame.id}" in story "${targetNativeStoryId}" has unmeasured overset (${String(frame.overset)}).`,
-        );
-      }
+    const isTargetFrame = (mappedSet && mappedSet.has(frame.id)) || frame.storyId === targetNativeStoryId;
+    if (isTargetFrame) {
+      assertFrameNotOverset(frame, targetNativeStoryId);
     }
   }
 }
@@ -84,6 +97,7 @@ function isFontFamilyInstalled(
   installedFonts: NativeComposedInspectionReport['fonts'],
   family: string,
 ): boolean {
+  if (!family.trim()) return false;
   const targetLower = family.toLowerCase();
   return installedFonts.some((font) => {
     const ff = font.fontFamily?.toLowerCase();
@@ -93,22 +107,25 @@ function isFontFamilyInstalled(
       ff === targetLower ||
       nm === targetLower ||
       (nm !== undefined && nm.startsWith(`${targetLower}\t`)) ||
-      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower)))
+      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower + '-')))
     );
   });
 }
 
-function verifyInstalledFontsAndExpectedFamilies(
+function collectInstalledFontsOrThrow(
   nativeReport: NativeComposedInspectionReport,
-  expectedFontFamilies?: readonly string[],
-): { readonly installedFontCount: number; readonly verifiedFontFamilies: readonly string[] } {
+): NativeComposedInspectionReport['fonts'] {
   if (
+    nativeReport.fonts.some(f => (f.rangeUse?.unavailable ?? 0) > 0) ||
     nativeReport.preflightSummary.hasMissingFonts ||
     nativeReport.preflightSummary.missingFonts.length > 0
   ) {
+    const usage = nativeReport.fonts.filter(f => f.rangeUse).map(f =>
+      [f.postScriptName, f.rangeUse?.installed, f.rangeUse?.documentLocal, f.rangeUse?.unavailable]);
     throw new ComposedIdmlVerificationError(
       'NATIVE_MISSING_FONTS',
-      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].`,
+      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].` +
+        (usage.length ? ' Ranges [PostScript,installed,local,unavailable] ' + JSON.stringify(usage.slice(0, 10)) : ''),
     );
   }
 
@@ -123,17 +140,24 @@ function verifyInstalledFontsAndExpectedFamilies(
     );
   }
 
+  return installedFonts;
+}
+
+function verifyInstalledFontsAndExpectedFamilies(
+  nativeReport: NativeComposedInspectionReport,
+  expectedFontFamilies?: readonly string[],
+): { readonly installedFontCount: number; readonly verifiedFontFamilies: readonly string[] } {
+  const installedFonts = collectInstalledFontsOrThrow(nativeReport);
   const verifiedFontFamilies: string[] = [];
-  if (expectedFontFamilies && expectedFontFamilies.length > 0) {
-    for (const family of expectedFontFamilies) {
-      if (!isFontFamilyInstalled(installedFonts, family)) {
-        throw new ComposedIdmlVerificationError(
-          'NATIVE_MISSING_FONTS',
-          `Expected font family "${family}" is not installed in native document fonts.`,
-        );
-      }
-      verifiedFontFamilies.push(family);
+
+  for (const family of expectedFontFamilies ?? []) {
+    if (!isFontFamilyInstalled(installedFonts, family)) {
+      throw new ComposedIdmlVerificationError(
+        'NATIVE_MISSING_FONTS',
+        `Expected font family "${family}" is not installed in native document fonts.`,
+      );
     }
+    verifiedFontFamilies.push(family);
   }
 
   return {
@@ -153,6 +177,65 @@ function buildNormalizedStyleMetricLookup(
     }
   }
   return normalizedMetrics;
+}
+
+function assertParagraphStyleAndMetrics(
+  index: number,
+  para: NativeComposedStory['paragraphs'][number],
+  targetNativeStoryId: string,
+  expectedBlockStyle: string | null,
+): { readonly styleName: string; readonly pointSize: number; readonly leading: number } {
+  if (typeof para.styleName !== 'string' || para.styleName.trim().length === 0) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} in story "${targetNativeStoryId}" is missing a non-empty native styleName (got ${String(para.styleName)}).`,
+    );
+  }
+
+  if (
+    expectedBlockStyle !== null &&
+    stripParagraphStylePrefix(para.styleName) !== stripParagraphStylePrefix(expectedBlockStyle)
+  ) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} style mismatch: expected "${expectedBlockStyle}", got "${para.styleName}".`,
+    );
+  }
+
+  if (!isPositiveFiniteNumber(para.pointSize)) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} (${para.styleName}) has invalid or missing pointSize (${String(para.pointSize)}).`,
+    );
+  }
+  if (!isPositiveFiniteNumber(para.leading)) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} (${para.styleName}) has invalid or missing leading (${String(para.leading)}).`,
+    );
+  }
+
+  return { styleName: para.styleName, pointSize: para.pointSize, leading: para.leading };
+}
+
+function assertExpectedMetricWithinTolerance(
+  index: number,
+  actual: { readonly styleName: string; readonly pointSize: number; readonly leading: number },
+  targetMetric: ExpectedStyleMetric,
+  metricTolerancePt: number,
+): void {
+  if (Math.abs(actual.pointSize - targetMetric.pointSize) > metricTolerancePt) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} (${actual.styleName}) pointSize mismatch: expected ${targetMetric.pointSize} pt, got ${actual.pointSize} pt.`,
+    );
+  }
+  if (Math.abs(actual.leading - targetMetric.leading) > metricTolerancePt) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_TYPOGRAPHY_MISMATCH',
+      `Paragraph ${index} (${actual.styleName}) leading mismatch: expected ${targetMetric.leading} pt, got ${actual.leading} pt.`,
+    );
+  }
 }
 
 function verifySingleParagraphTypography(input: {
@@ -176,43 +259,21 @@ function verifySingleParagraphTypography(input: {
     metricTolerancePt,
   } = input;
 
-  if (typeof para.styleName !== 'string' || para.styleName.trim().length === 0) {
-    throw new ComposedIdmlVerificationError(
-      'NATIVE_TYPOGRAPHY_MISMATCH',
-      `Paragraph ${index} in story "${targetNativeStoryId}" is missing a non-empty native styleName (got ${String(para.styleName)}).`,
-    );
-  }
-
-  if (expectedBlockStyle !== null) {
-    if (stripParagraphStylePrefix(para.styleName) !== stripParagraphStylePrefix(expectedBlockStyle)) {
-      throw new ComposedIdmlVerificationError(
-        'NATIVE_TYPOGRAPHY_MISMATCH',
-        `Paragraph ${index} style mismatch: expected "${expectedBlockStyle}", got "${para.styleName}".`,
-      );
-    }
-  }
-
-  if (typeof para.pointSize !== 'number' || !Number.isFinite(para.pointSize) || para.pointSize <= 0) {
-    throw new ComposedIdmlVerificationError(
-      'NATIVE_TYPOGRAPHY_MISMATCH',
-      `Paragraph ${index} (${para.styleName}) has invalid or missing pointSize (${String(para.pointSize)}).`,
-    );
-  }
-  if (typeof para.leading !== 'number' || !Number.isFinite(para.leading) || para.leading <= 0) {
-    throw new ComposedIdmlVerificationError(
-      'NATIVE_TYPOGRAPHY_MISMATCH',
-      `Paragraph ${index} (${para.styleName}) has invalid or missing leading (${String(para.leading)}).`,
-    );
-  }
+  const actual = assertParagraphStyleAndMetrics(
+    index,
+    para,
+    targetNativeStoryId,
+    expectedBlockStyle,
+  );
 
   const matchedMetric =
-    normalizedMetrics.get(para.styleName) ??
-    normalizedMetrics.get(stripParagraphStylePrefix(para.styleName));
+    normalizedMetrics.get(actual.styleName) ??
+    normalizedMetrics.get(stripParagraphStylePrefix(actual.styleName));
 
   if (expectedStyleMetrics !== undefined && !matchedMetric) {
     throw new ComposedIdmlVerificationError(
       'NATIVE_TYPOGRAPHY_MISMATCH',
-      `Paragraph ${index} style "${para.styleName}" has no entry in expectedStyleMetrics.`,
+      `Paragraph ${index} style "${actual.styleName}" has no entry in expectedStyleMetrics.`,
     );
   }
 
@@ -223,18 +284,7 @@ function verifySingleParagraphTypography(input: {
       : undefined);
 
   if (targetMetric) {
-    if (Math.abs(para.pointSize - targetMetric.pointSize) > metricTolerancePt) {
-      throw new ComposedIdmlVerificationError(
-        'NATIVE_TYPOGRAPHY_MISMATCH',
-        `Paragraph ${index} (${para.styleName}) pointSize mismatch: expected ${targetMetric.pointSize} pt, got ${para.pointSize} pt.`,
-      );
-    }
-    if (Math.abs(para.leading - targetMetric.leading) > metricTolerancePt) {
-      throw new ComposedIdmlVerificationError(
-        'NATIVE_TYPOGRAPHY_MISMATCH',
-        `Paragraph ${index} (${para.styleName}) leading mismatch: expected ${targetMetric.leading} pt, got ${para.leading} pt.`,
-      );
-    }
+    assertExpectedMetricWithinTolerance(index, actual, targetMetric, metricTolerancePt);
   }
 }
 
