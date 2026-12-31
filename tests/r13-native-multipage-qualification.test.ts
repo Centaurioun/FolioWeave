@@ -28,18 +28,8 @@ import {
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
   ComposedIdmlVerificationError,
-  verifyComposedNativeTypographyAndFonts,
   verifyNativeStoryTextFidelity,
 } from '../packages/native-bridge/src/composed-idml-verification.ts';
-import {
-  buildDocxContentLedger,
-  projectDocxLedgerParagraphs,
-} from '../packages/docx-core/src/index.ts';
-import { composeMultiFrameIdmlFromOverflowLayout } from '../packages/idml-core/src/composer/multi-frame.ts';
-import {
-  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-  solveOverflowLayout,
-} from '../packages/story-flow/src/index.ts';
 import {
   executeSyntheticNativePublishingPipeline as syntheticPipeline,
   type AdmissionClaimBinding,
@@ -78,6 +68,10 @@ import {
   createMockExtendScriptHost,
   type MockExtendScriptFaultInjection,
 } from './helpers/extendscript-vm-harness.ts';
+import {
+  assertSpacerFidelityAndTypography,
+  buildSpacerMultiPageComposedFixture,
+} from './helpers/r13-spacer-projection.ts';
 
 
 // Validation-only cases receive a runner that fails closed if reached.
@@ -2990,114 +2984,10 @@ test('R14-05: verifyOrderedPdfTextCoverage linear-scan scale and semantic equiva
 });
 
 test('R13 Regression: composed-IDML pipeline, pre-save/post-reopen text fidelity, and typography verification pass on Turkish multi-page manuscript with leading, interleaved, and trailing empty spacer paragraphs', async (t) => {
-  // Inject leading, interleaved, and trailing empty <w:p/> spacer paragraphs into the Turkish multi-page DOCX
-  const basePair = await buildTurkishMultiPageSyntheticPair({ planRevision: 2 });
-  const docxZip = await JSZip.loadAsync(basePair.docxBuffer);
-  const originalDocXml = await docxZip.file('word/document.xml')!.async('string');
-  let paragraphCount = 0;
-  const injectedDocXml = originalDocXml
-    .replace('<w:body>', '<w:body><w:p/>')
-    .replace(/<\/w:p>/g, (match) => {
-      paragraphCount += 1;
-      return paragraphCount % 5 === 0
-        ? `${match}<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>`
-        : match;
-    })
-    .replace('<w:sectPr', '<w:p/><w:sectPr');
-  docxZip.file('word/document.xml', injectedDocXml);
-  const spacerDocxBytes = await docxZip.generateAsync({ type: 'nodebuffer' });
-
-  const ledger = await buildDocxContentLedger(spacerDocxBytes, {
-    articleId: 'turkish-multipage-spacer',
-    sourceFileId: 'fixture-spacer-docx',
-    fileName: 'turkish-multipage-spacer.docx',
-  });
-  const projection = projectDocxLedgerParagraphs(ledger.blocks);
-  assert.ok(projection.omittedEmptyParagraphCount >= 4, 'Expected leading, interleaved, and trailing empty spacers');
-  assert.equal(projection.blocks.length, basePair.blocks.length);
-
-  // Re-solve overflow layout and compose multi-page IDML from the spacer-injected manuscript
-  const baseReport = await inspectIdmlBuffer(basePair.baseIdmlBuffer, {
-    fileId: 'r13-spacer-base',
-    fileName: 'turkish-multipage-base.idml',
-  });
-  const initialFrame = baseReport.textFrames.find((f) => f.frameId === 'tf_article_1' && f.parentStoryId === 'u201')!;
-  const baseSpread = baseReport.spreads.find((s) => s.spreadId === initialFrame.spreadId)!;
-  const basePage = baseSpread.pages.find((pg) => pg.pageId === initialFrame.pageId)!;
-  const frameWidthPt = Number((initialFrame.bounds!.right - initialFrame.bounds!.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds!.bottom - initialFrame.bounds!.top).toFixed(4));
-  const pageWidthPt = Number((basePage.rawBounds!.right - basePage.rawBounds!.left).toFixed(4));
-  const pageHeightPt = Number((basePage.rawBounds!.bottom - basePage.rawBounds!.top).toFixed(4));
-
-  const spacerOverflowLayout = solveOverflowLayout({
-    storyId: 'u201',
-    blocks: projection.flowBlocks,
-    initialFrames: [
-      {
-        frameId: initialFrame.frameId,
-        pageIndex: 0,
-        pageId: initialFrame.pageId!,
-        spreadId: initialFrame.spreadId,
-        widthPt: frameWidthPt,
-        heightPt: frameHeightPt,
-        columnCount: initialFrame.columnCount ?? 1,
-        columnGutterPt: 0,
-        topPt: initialFrame.bounds!.top,
-        leftPt: initialFrame.bounds!.left,
-        pageBoundsPt: basePage.rawBounds!,
-      },
-    ],
-    typography: {
-      ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-      fontSizePt: 10,
-      leadingPt: 14,
-      marginsPt: { top: 56, right: 56, bottom: 56, left: 56 },
-      paragraphSpaceAfterPt: 6,
-      avgCharWidthRatio: 0.56,
-    },
-    existingTotalPageCount: baseReport.counts.pages,
-    pageBoundsPt: basePage.rawBounds!,
-    planRevision: 2,
-    sourceDocumentSha256: basePair.baseIdmlSha256,
-    policy: {
-      allowFrameExpansion: false,
-      allowPageExpansion: true,
-      maxContinuationFrames: 0,
-      maxContinuationPages: 5,
-      targetPageBudget: 6,
-      templatePageGeometry: {
-        pageWidthPt,
-        pageHeightPt,
-        frameWidthPt,
-        frameHeightPt,
-        columnCount: initialFrame.columnCount ?? 1,
-        columnGutterPt: 0,
-      },
-    },
-  });
-  assert.equal(spacerOverflowLayout.status, 'fit');
-  assert.equal(spacerOverflowLayout.hasOverset, false);
-  assert.ok(spacerOverflowLayout.totalPagesUsed >= 2);
-
-  const composed = await composeMultiFrameIdmlFromOverflowLayout(basePair.baseIdmlBuffer, spacerOverflowLayout, {
-    expectedStoryId: 'u201',
-    expectedSourceTextHash: spacerOverflowLayout.binding.sourceTextHash,
-    expectedPlanRevision: 2,
-    expectedSourceDocumentSha256: basePair.baseIdmlSha256,
-    expectedFrameAssignmentsHash: spacerOverflowLayout.binding.frameAssignmentsHash,
-    resolveBlockStyle: (block) => ({
-      paragraphStyleId:
-        block.role === 'headline' || block.role === 'heading'
-          ? 'ParagraphStyle/Baslik_Ana'
-          : block.role === 'subtitle' || block.role === 'byline' || block.role === 'lead'
-            ? 'ParagraphStyle/Spot_Giris'
-            : 'ParagraphStyle/Govde_Metin',
-    }),
-  });
-
+  const fixture = await buildSpacerMultiPageComposedFixture();
   const h = await setupR13QualificationHarness(t, {
-    docxOverride: spacerDocxBytes,
-    composedIdmlOverride: composed.buffer,
+    docxOverride: fixture.spacerDocxBytes,
+    composedIdmlOverride: fixture.composed.buffer,
   });
   const runId = 'r13-spacer-projection-01';
   const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
@@ -3112,7 +3002,7 @@ test('R13 Regression: composed-IDML pipeline, pre-save/post-reopen text fidelity
     jobId: job.jobId,
     docxPath: h.docxPath,
     composedIdmlPath: h.composedIdmlPath,
-    overflowLayout: spacerOverflowLayout,
+    overflowLayout: fixture.spacerOverflowLayout,
     targetStoryId: h.targetStory.storyId,
     semanticContext: h.semanticContext,
     expectedVersion: h.confirmedPlan.version,
@@ -3133,115 +3023,7 @@ test('R13 Regression: composed-IDML pipeline, pre-save/post-reopen text fidelity
   });
 
   assert.equal(receipt.ok, true);
-  assert.equal(receipt.placement.placedParagraphCount, projection.blocks.length);
-
-  // Direct unit check on verifyNativeStoryTextFidelity and verifyComposedNativeTypographyAndFonts
-  const expectedBlocks = projection.blocks.map((b, idx) => ({
-    text: b.text,
-    styleName: composed.extractedParagraphs[idx]!.paragraphStyleId || null,
-  }));
-  const fidelity = verifyNativeStoryTextFidelity({
-    expectedBlocks,
-    nativeStoryContents: expectedBlocks.map((b) => b.text).join('\r'),
-  });
-  assert.equal(fidelity.ok, true);
-  assert.equal(fidelity.paragraphCount, projection.blocks.length);
-
-  const syntheticTypography = verifyComposedNativeTypographyAndFonts({
-    nativeReport: {
-      ok: true,
-      operation: 'inspect-composed-document',
-      capturedAt: new Date().toISOString(),
-      document: {
-        id: '1',
-        name: 'spacer.indd',
-        fullName: '/tmp/spacer.indd',
-        filePath: '/tmp/spacer.indd',
-        saved: true,
-        modified: false,
-        pageCount: 3,
-        spreadCount: 3,
-        storyCount: 1,
-        textFrameCount: 1,
-        horizontalUnits: 'POINTS',
-        verticalUnits: 'POINTS',
-      },
-      spreads: [{ id: 'nspr-1', index: 0, pageIds: ['np-1'] }],
-      pages: [{ id: 'np-1', index: 0, name: '1', spreadId: 'nspr-1', bounds: [0, 0, 841.89, 595.28] }],
-      textFrames: [
-        {
-          id: 'nf-1',
-          name: 'tf_article_1',
-          storyId: 'ns-1',
-          pageId: 'np-1',
-          spreadId: 'nspr-1',
-          bounds: [56, 56, 785, 539],
-          visible: true,
-          previousFrameId: null,
-          nextFrameId: null,
-          overset: false,
-          columnCount: 1,
-          characterCount: expectedBlocks.map((b) => b.text).join('\r').length,
-          contentsPreview: expectedBlocks[0]!.text.slice(0, 64),
-        },
-      ],
-      stories: [
-        {
-          id: 'ns-1',
-          index: 0,
-          name: 'u201',
-          context: 'document-active',
-          frameIds: ['nf-1'],
-          containerFrameIds: ['nf-1'],
-          overset: false,
-          characterCount: expectedBlocks.map((b) => b.text).join('\r').length,
-          paragraphCount: expectedBlocks.length,
-          contents: expectedBlocks.map((b) => b.text).join('\r'),
-          paragraphs: expectedBlocks.map((b, index) => {
-            const shortStyle = (b.styleName ?? 'ParagraphStyle/Govde_Metin').replace(/^ParagraphStyle\//, '');
-            const metric = DEFAULT_COMPOSED_STYLE_METRICS[shortStyle] ?? DEFAULT_COMPOSED_STYLE_METRICS.Govde_Metin!;
-            return {
-              index,
-              styleName: shortStyle,
-              fontName: shortStyle === 'Govde_Metin' ? 'Georgia' : 'Arial',
-              pointSize: metric.pointSize,
-              leading: metric.leading,
-              textLength: b.text.length,
-            };
-          }),
-        },
-      ],
-      fonts: [
-        { name: 'Georgia', fontFamily: 'Georgia', postScriptName: 'Georgia', status: 'installed', rawStatus: 'INSTALLED' },
-        { name: 'Arial', fontFamily: 'Arial', postScriptName: 'ArialMT', status: 'installed', rawStatus: 'INSTALLED' },
-      ],
-      preflightSummary: {
-        hasOverset: false,
-        oversetStoryIds: [],
-        oversetFrameIds: [],
-        hasMissingFonts: false,
-        missingFonts: [],
-      },
-    },
-    targetNativeStoryId: 'ns-1',
-    mappedNativeFrameIds: ['nf-1'],
-    expectedBlocks,
-    expectedFontFamilies: ['Georgia', 'Arial'],
-    expectedStyleMetrics: DEFAULT_COMPOSED_STYLE_METRICS,
-  });
-  assert.equal(syntheticTypography.ok, true);
-  assert.equal(syntheticTypography.paragraphCount, projection.blocks.length);
-
-  // Tampered native story text still fails closed with METIN_UYUSMAZLIGI
-  assert.throws(
-    () =>
-      verifyNativeStoryTextFidelity({
-        expectedBlocks,
-        nativeStoryContents: expectedBlocks
-          .map((b, idx) => (idx === 0 ? `${b.text} (DEĞİŞTİRİLDİ)` : b.text))
-          .join('\r'),
-      }),
-    (err: unknown) => err instanceof DocxPlacementError && err.code === 'METIN_UYUSMAZLIGI',
-  );
+  assert.equal(receipt.placement.placedParagraphCount, fixture.projection.blocks.length);
+  assertSpacerFidelityAndTypography(fixture.expectedBlocks);
 });
 
