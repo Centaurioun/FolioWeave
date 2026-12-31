@@ -26,13 +26,13 @@ export function discoverMockCapabilities(): readonly string[] { return CAPABILIT
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 // Copy only plain JSON data without invoking getters or accepting executable objects.
-function normalizeJson(input: unknown, maxBytes: number): { value: JsonValue; bytes: number } | undefined {
+function normalizeJson(input: unknown, maxBytes: number, maxNodes = 25_000): { value: JsonValue; bytes: number } | undefined {
   const ancestors = new Set<object>();
   let nodes = 0;
   let bytes = 0;
   const add = (count: number): boolean => { bytes += count; return bytes <= maxBytes; };
   const walk = (value: unknown, depth: number): JsonValue | undefined => {
-    if (++nodes > 25_000 || depth > 32) return undefined;
+    if (++nodes > maxNodes || depth > 32) return undefined;
     if (value === null) return add(4) ? null : undefined;
     if (typeof value === 'boolean') return add(value ? 4 : 5) ? value : undefined;
     if (typeof value === 'number') return Number.isFinite(value) && add(String(value).length) ? value : undefined;
@@ -190,52 +190,24 @@ export function inspectMockReadOnly(
 const CORE_METADATA_CAPABILITIES = ['inspect-geometry', 'inspect-stories', 'inspect-styles'] as const;
 
 function normalizePlainJsonForMetadata(input: unknown, maxBytes: number): unknown | undefined {
-  const ancestors = new Set<object>();
-  let nodes = 0;
-  let bytes = 0;
-  const add = (count: number): boolean => (bytes += count) <= maxBytes;
-  const walk = (value: unknown, depth: number): unknown | undefined => {
-    if (++nodes > 30_000 || depth > 32) return undefined;
-    if (value === null) return add(4) ? null : undefined;
-    if (typeof value === 'boolean') return add(value ? 4 : 5) ? value : undefined;
-    if (typeof value === 'number') return Number.isFinite(value) && add(String(value).length) ? value : undefined;
-    if (typeof value === 'string') return add(new TextEncoder().encode(JSON.stringify(value)).byteLength) ? value : undefined;
-    if (typeof value !== 'object' || ancestors.has(value) || Object.getOwnPropertySymbols(value).length) return undefined;
-    if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) return undefined;
-    ancestors.add(value);
-    try {
-      if (Array.isArray(value)) {
-        if (value.length > 10_000 || Object.keys(value).length !== value.length || !add(2 + Math.max(0, value.length - 1))) return undefined;
-        const output: unknown[] = [];
-        for (let index = 0; index < value.length; index += 1) {
-          const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-          if (!descriptor || !('value' in descriptor)) return undefined;
-          const item = walk(descriptor.value, depth + 1);
-          if (item === undefined) return undefined;
-          output.push(item);
-        }
-        return output;
-      }
-      const keys = Object.keys(value);
-      if (keys.length > 512 || !add(2 + Math.max(0, keys.length - 1))) return undefined;
-      const output: Record<string, unknown> = {};
-      for (const key of keys) {
-        const descriptor = Object.getOwnPropertyDescriptor(value, key);
-        if (!descriptor || !('value' in descriptor) || !add(new TextEncoder().encode(JSON.stringify(key)).byteLength + 1)) return undefined;
-        const item = walk(descriptor.value, depth + 1);
-        if (item === undefined) return undefined;
-        Object.defineProperty(output, key, { value: item, enumerable: true, configurable: true, writable: true });
-      }
-      return output;
-    } finally {
-      ancestors.delete(value);
-    }
-  };
   try {
-    return walk(input, 0);
+    return normalizeJson(input, maxBytes, 30_000)?.value;
   } catch {
     return undefined;
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sortRecordsByKey(items: unknown, field: string): unknown {
+  if (!Array.isArray(items)) return items;
+  return [...items].sort((left, right) => {
+    const leftKey = String((left as Record<string, unknown> | null)?.[field] ?? '');
+    const rightKey = String((right as Record<string, unknown> | null)?.[field] ?? '');
+    return compareText(leftKey, rightKey);
+  });
 }
 
 function syntheticMetadataFailure(code: NativeInspectionError['code'], message: string, requestId?: string): SyntheticNativeMetadataResult {
@@ -256,23 +228,22 @@ export function inspectSyntheticNativeMetadata(
   const request = NativeInspectionExtensionRequestSchema.safeParse(normalizedRequest);
   if (!request.success) return syntheticMetadataFailure('INVALID_REQUEST', 'Request does not match the inspect-only schema.');
   const normalizedInput = normalizePlainJsonForMetadata(input, 1024 * 1024);
-  if (normalizedInput === undefined || normalizedInput === null || typeof normalizedInput !== 'object' || Array.isArray(normalizedInput)) {
+  if (!isPlainRecord(normalizedInput)) {
     return syntheticMetadataFailure('INSPECTION_UNAVAILABLE', 'Synthetic metadata envelope must be a plain record.', request.data.requestId);
   }
-  const source = normalizedInput as Record<string, unknown>;
-  const baseInspection = source.baseInspection as NativeInspectionEnvelope | undefined;
+  const baseInspection = normalizedInput.baseInspection as NativeInspectionEnvelope | undefined;
   if (!baseInspection) return syntheticMetadataFailure('INSPECTION_UNAVAILABLE', 'Base inspection is missing.', request.data.requestId);
 
   const baseRequest = { ...request.data, capabilities: [...request.data.capabilities].filter((capability) => (CORE_METADATA_CAPABILITIES as readonly string[]).includes(capability)) };
   const base = inspectMockReadOnly(baseRequest, baseInspection, clock);
   if (!base.ok) return { ok: false, error: base.error };
   const candidate = {
-    ...source,
+    ...normalizedInput,
     requestedCapabilities: request.data.capabilities,
     baseInspection: base.envelope,
-    fonts: Array.isArray(source.fonts) ? [...source.fonts].sort((left, right) => compareText(String((left as { id?: unknown })?.id ?? ''), String((right as { id?: unknown })?.id ?? ''))) : source.fonts,
-    links: Array.isArray(source.links) ? [...source.links].sort((left, right) => compareText(String((left as { id?: unknown })?.id ?? ''), String((right as { id?: unknown })?.id ?? ''))) : source.links,
-    masterOverrides: Array.isArray(source.masterOverrides) ? [...source.masterOverrides].sort((left, right) => compareText(String((left as { objectId?: unknown })?.objectId ?? ''), String((right as { objectId?: unknown })?.objectId ?? ''))) : source.masterOverrides,
+    fonts: sortRecordsByKey(normalizedInput.fonts, 'id'),
+    links: sortRecordsByKey(normalizedInput.links, 'id'),
+    masterOverrides: sortRecordsByKey(normalizedInput.masterOverrides, 'objectId'),
   };
   const parsed = safeParseNativeInspectionExtension(candidate);
   if (!parsed.success) return syntheticMetadataFailure('INCOMPLETE_INSPECTION', 'Synthetic metadata failed the strict extension contract.', request.data.requestId);

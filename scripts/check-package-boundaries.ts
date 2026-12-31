@@ -31,6 +31,22 @@ export interface PackageBoundaryReport {
 
 const SOURCE_FILE_RE = /\.(ts|tsx|mts|cts)$/;
 const IGNORED_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git', '.local', '.cache']);
+const QUOTE_CHARS = new Set(['\'', '"', '`']);
+const SCAN_ROOT_DIRS = ['packages', 'src', 'tools', 'scripts', 'tests'] as const;
+
+interface ScanContext {
+  readonly repositoryRoot: string;
+  readonly graph: Map<string, Set<string>>;
+  readonly deepProductionImports: DeepImportViolation[];
+  readonly deepTestImports: DeepImportViolation[];
+  readonly jsToTsImports: JsToTsViolation[];
+}
+
+interface ScannedFileInfo {
+  readonly relFile: string;
+  readonly sourcePkg: string | null;
+  readonly fileIsTest: boolean;
+}
 
 function toPosix(filePath: string): string {
   return filePath.split(path.sep).join('/');
@@ -45,19 +61,63 @@ function isTestFile(relPosixPath: string): boolean {
   return relPosixPath.startsWith('tests/') || /\.test\.ts$/.test(relPosixPath);
 }
 
+function compareNames(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function isIgnoredEntry(name: string): boolean {
+  return IGNORED_DIRS.has(name) || name.startsWith('.');
+}
+
+function processDirectoryEntry(dir: string, entry: fs.Dirent, out: string[]): void {
+  if (isIgnoredEntry(entry.name)) return;
+  const full = path.join(dir, entry.name);
+  if (entry.isDirectory()) {
+    walkSourceFiles(full, out);
+    return;
+  }
+  if (entry.isFile() && SOURCE_FILE_RE.test(entry.name)) {
+    out.push(full);
+  }
+}
+
 function walkSourceFiles(dir: string, out: string[] = []): string[] {
   if (!fs.existsSync(dir)) return out;
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => compareNames(a.name, b.name));
   for (const entry of entries) {
-    if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkSourceFiles(full, out);
-    } else if (entry.isFile() && SOURCE_FILE_RE.test(entry.name)) {
-      out.push(full);
-    }
+    processDirectoryEntry(dir, entry, out);
   }
   return out;
+}
+
+function consumeStringLiteral(source: string, start: number): { text: string; nextIndex: number } {
+  const quote = source[start];
+  let i = start + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '\\') {
+      i += Math.min(2, source.length - i);
+      continue;
+    }
+    i += 1;
+    if (ch === quote) break;
+  }
+  return { text: source.slice(start, i), nextIndex: i };
+}
+
+function skipLineComment(source: string, start: number): number {
+  const newlineIndex = source.indexOf('\n', start + 2);
+  return newlineIndex === -1 ? source.length : newlineIndex;
+}
+
+function consumeBlockComment(source: string, start: number): { newlines: string; nextIndex: number } {
+  const endIndex = source.indexOf('*/', start + 2);
+  const stop = endIndex === -1 ? source.length : endIndex + 2;
+  const bodyEnd = endIndex === -1 ? source.length : endIndex;
+  const newlines = source.slice(start + 2, bodyEnd).replace(/[^\n]/g, '');
+  return { newlines, nextIndex: stop };
 }
 
 /**
@@ -67,40 +127,23 @@ function walkSourceFiles(dir: string, out: string[] = []): string[] {
 function stripCommentsPreservingStrings(source: string): string {
   let out = '';
   let i = 0;
-  const len = source.length;
-  while (i < len) {
+  while (i < source.length) {
     const ch = source[i];
-    const next = source[i + 1];
-    if (ch === '\'' || ch === '"' || ch === '`') {
-      const quote = ch;
-      out += ch;
-      i += 1;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === '\\' && i + 1 < len) {
-          i += 1;
-          out += source[i];
-        } else if (c === quote) {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
+    if (QUOTE_CHARS.has(ch)) {
+      const literal = consumeStringLiteral(source, i);
+      out += literal.text;
+      i = literal.nextIndex;
       continue;
     }
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < len && source[i] !== '\n') i += 1;
+    const pair = source.slice(i, i + 2);
+    if (pair === '//') {
+      i = skipLineComment(source, i);
       continue;
     }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out += '\n';
-        i += 1;
-      }
-      i += 2;
+    if (pair === '/*') {
+      const comment = consumeBlockComment(source, i);
+      out += comment.newlines;
+      i = comment.nextIndex;
       continue;
     }
     out += ch;
@@ -144,94 +187,130 @@ function findElementaryCycles(nodes: readonly string[], graph: Map<string, Set<s
   return cycles;
 }
 
-export function analyzePackageBoundaries(repositoryRoot: string): PackageBoundaryReport {
-  const packagesDir = path.join(repositoryRoot, 'packages');
-  const packages = fs.existsSync(packagesDir)
-    ? fs.readdirSync(packagesDir, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-        .map((entry) => entry.name)
-        .sort()
-    : [];
+function listPackages(packagesDir: string): string[] {
+  if (!fs.existsSync(packagesDir)) return [];
+  return fs.readdirSync(packagesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map((entry) => entry.name)
+    .sort();
+}
 
-  const missingManifests: string[] = [];
-  const missingBarrels: string[] = [];
-  for (const pkg of packages) {
-    if (!fs.existsSync(path.join(packagesDir, pkg, 'package.json'))) missingManifests.push(pkg);
-    if (!fs.existsSync(path.join(packagesDir, pkg, 'src', 'index.ts'))) missingBarrels.push(pkg);
+function findMissingPackageFiles(
+  packagesDir: string,
+  packages: readonly string[],
+): { missingManifests: string[]; missingBarrels: string[] } {
+  const missingManifests = packages.filter((pkg) => !fs.existsSync(path.join(packagesDir, pkg, 'package.json')));
+  const missingBarrels = packages.filter((pkg) => !fs.existsSync(path.join(packagesDir, pkg, 'src', 'index.ts')));
+  return { missingManifests, missingBarrels };
+}
+
+function collectScanTargets(repositoryRoot: string): string[] {
+  const targets: string[] = [];
+  for (const dirName of SCAN_ROOT_DIRS) {
+    walkSourceFiles(path.join(repositoryRoot, dirName), targets);
   }
-
-  const scanTargets = [
-    ...walkSourceFiles(path.join(repositoryRoot, 'packages')),
-    ...walkSourceFiles(path.join(repositoryRoot, 'src')),
-    ...walkSourceFiles(path.join(repositoryRoot, 'tools')),
-    ...walkSourceFiles(path.join(repositoryRoot, 'scripts')),
-    ...walkSourceFiles(path.join(repositoryRoot, 'tests')),
-  ];
   const rootServer = path.join(repositoryRoot, 'server.ts');
-  if (fs.existsSync(rootServer)) scanTargets.push(rootServer);
+  if (fs.existsSync(rootServer)) targets.push(rootServer);
+  return targets;
+}
 
-  const graph = new Map<string, Set<string>>(packages.map((pkg) => [pkg, new Set<string>()]));
-  const deepProductionImports: DeepImportViolation[] = [];
-  const deepTestImports: DeepImportViolation[] = [];
-  const jsToTsImports: JsToTsViolation[] = [];
+function resolveTsTarget(basePath: string): string | null {
+  if (fs.existsSync(`${basePath}.ts`)) return `${basePath}.ts`;
+  if (fs.existsSync(`${basePath}.tsx`)) return `${basePath}.tsx`;
+  return null;
+}
 
-  for (const filePath of scanTargets) {
-    const relFile = toPosix(path.relative(repositoryRoot, filePath));
-    const sourcePkg = getPackageName(relFile);
-    const fileIsTest = isTestFile(relFile);
-    const sourceText = fs.readFileSync(filePath, 'utf8');
-    const specifiers = extractRelativeSpecifiers(sourceText);
+function findJsToTsViolation(
+  repositoryRoot: string,
+  fileInfo: ScannedFileInfo,
+  specifier: string,
+  resolvedAbs: string,
+): JsToTsViolation | null {
+  if (!specifier.endsWith('.js')) return null;
+  const candidate = resolveTsTarget(resolvedAbs.slice(0, -3));
+  if (!candidate) return null;
+  const resolvedTsTarget = toPosix(path.relative(repositoryRoot, candidate));
+  return { file: fileInfo.relFile, specifier, resolvedTsTarget, isTest: fileInfo.fileIsTest };
+}
 
-    for (const specifier of specifiers) {
-      const resolvedAbs = path.resolve(path.dirname(filePath), specifier);
-      const resolvedRel = toPosix(path.relative(repositoryRoot, resolvedAbs));
-
-      if (specifier.endsWith('.js')) {
-        const tsCandidate = resolvedAbs.slice(0, -3) + '.ts';
-        const tsxCandidate = resolvedAbs.slice(0, -3) + '.tsx';
-        if (fs.existsSync(tsCandidate) || fs.existsSync(tsxCandidate)) {
-          const resolvedTsTarget = toPosix(
-            path.relative(repositoryRoot, fs.existsSync(tsCandidate) ? tsCandidate : tsxCandidate),
-          );
-          jsToTsImports.push({ file: relFile, specifier, resolvedTsTarget, isTest: fileIsTest });
-        }
-      }
-
-      const normalizedRel = resolvedRel.replace(/\.js$/, '.ts');
-      const targetPkg = getPackageName(normalizedRel);
-      if (targetPkg && targetPkg !== sourcePkg) {
-        if (sourcePkg && !fileIsTest) {
-          graph.get(sourcePkg)?.add(targetPkg);
-        }
-        const barrelPath = `packages/${targetPkg}/src/index.ts`;
-        if (normalizedRel !== barrelPath) {
-          const violation: DeepImportViolation = {
-            file: relFile,
-            specifier,
-            targetPackage: targetPkg,
-            resolvedTarget: resolvedRel,
-            isTest: fileIsTest,
-          };
-          if (fileIsTest) deepTestImports.push(violation);
-          else deepProductionImports.push(violation);
-        }
-      }
-    }
+function recordCrossPackageImport(
+  ctx: ScanContext,
+  fileInfo: ScannedFileInfo,
+  specifier: string,
+  resolvedRel: string,
+): void {
+  const normalizedRel = resolvedRel.replace(/\.js$/, '.ts');
+  const targetPkg = getPackageName(normalizedRel);
+  if (!targetPkg || targetPkg === fileInfo.sourcePkg) return;
+  if (fileInfo.sourcePkg && !fileInfo.fileIsTest) {
+    ctx.graph.get(fileInfo.sourcePkg)?.add(targetPkg);
   }
+  if (normalizedRel === `packages/${targetPkg}/src/index.ts`) return;
+  const violation: DeepImportViolation = {
+    file: fileInfo.relFile,
+    specifier,
+    targetPackage: targetPkg,
+    resolvedTarget: resolvedRel,
+    isTest: fileInfo.fileIsTest,
+  };
+  const targetList = fileInfo.fileIsTest ? ctx.deepTestImports : ctx.deepProductionImports;
+  targetList.push(violation);
+}
 
-  const cycles = findElementaryCycles(packages, graph);
+function scanSourceFile(ctx: ScanContext, filePath: string): void {
+  const relFile = toPosix(path.relative(ctx.repositoryRoot, filePath));
+  const fileInfo: ScannedFileInfo = {
+    relFile,
+    sourcePkg: getPackageName(relFile),
+    fileIsTest: isTestFile(relFile),
+  };
+  const specifiers = extractRelativeSpecifiers(fs.readFileSync(filePath, 'utf8'));
+  const fileDir = path.dirname(filePath);
+  for (const specifier of specifiers) {
+    const resolvedAbs = path.resolve(fileDir, specifier);
+    const resolvedRel = toPosix(path.relative(ctx.repositoryRoot, resolvedAbs));
+    const jsViolation = findJsToTsViolation(ctx.repositoryRoot, fileInfo, specifier, resolvedAbs);
+    if (jsViolation) ctx.jsToTsImports.push(jsViolation);
+    recordCrossPackageImport(ctx, fileInfo, specifier, resolvedRel);
+  }
+}
+
+function buildPackageGraphRecord(
+  packages: readonly string[],
+  graph: Map<string, Set<string>>,
+): Record<string, readonly string[]> {
   const packageGraph: Record<string, readonly string[]> = {};
   for (const pkg of packages) {
     packageGraph[pkg] = [...(graph.get(pkg) ?? [])].sort();
   }
+  return packageGraph;
+}
 
-  const ok =
-    missingManifests.length === 0 &&
-    missingBarrels.length === 0 &&
-    cycles.length === 0 &&
-    deepProductionImports.length === 0 &&
-    deepTestImports.length === 0 &&
-    jsToTsImports.length === 0;
+export function analyzePackageBoundaries(repositoryRoot: string): PackageBoundaryReport {
+  const packagesDir = path.join(repositoryRoot, 'packages');
+  const packages = listPackages(packagesDir);
+  const { missingManifests, missingBarrels } = findMissingPackageFiles(packagesDir, packages);
+  const ctx: ScanContext = {
+    repositoryRoot,
+    graph: new Map<string, Set<string>>(packages.map((pkg) => [pkg, new Set<string>()])),
+    deepProductionImports: [],
+    deepTestImports: [],
+    jsToTsImports: [],
+  };
+
+  for (const filePath of collectScanTargets(repositoryRoot)) {
+    scanSourceFile(ctx, filePath);
+  }
+
+  const cycles = findElementaryCycles(packages, ctx.graph);
+  const packageGraph = buildPackageGraphRecord(packages, ctx.graph);
+  const violationCount =
+    missingManifests.length +
+    missingBarrels.length +
+    cycles.length +
+    ctx.deepProductionImports.length +
+    ctx.deepTestImports.length +
+    ctx.jsToTsImports.length;
 
   return {
     packages,
@@ -239,51 +318,45 @@ export function analyzePackageBoundaries(repositoryRoot: string): PackageBoundar
     missingBarrels,
     packageGraph,
     cycles,
-    deepProductionImports,
-    deepTestImports,
-    jsToTsImports,
-    ok,
+    deepProductionImports: ctx.deepProductionImports,
+    deepTestImports: ctx.deepTestImports,
+    jsToTsImports: ctx.jsToTsImports,
+    ok: violationCount === 0,
   };
 }
 
+function appendReportSection(lines: string[], header: string, items: readonly string[]): void {
+  if (items.length === 0) return;
+  lines.push(`  ${header} (${items.length}):`);
+  for (const item of items) {
+    lines.push(`    - ${item}`);
+  }
+}
+
+function formatDeepImportLine(item: DeepImportViolation): string {
+  return `${item.file} -> ${item.specifier} (use packages/${item.targetPackage}/src/index.ts)`;
+}
+
 function formatReport(report: PackageBoundaryReport): string {
-  const lines: string[] = [];
   if (report.ok) {
-    lines.push(
-      `Package boundary check passed: ${report.packages.length} packages, 0 cycles, 0 deep production imports, 0 deep test imports, 0 .js-to-.ts specifiers.`,
-    );
-    return lines.join('\n');
+    return `Package boundary check passed: ${report.packages.length} packages, 0 cycles, 0 deep production imports, 0 deep test imports, 0 .js-to-.ts specifiers.`;
   }
 
-  lines.push('Package boundary check FAILED:');
+  const lines: string[] = ['Package boundary check FAILED:'];
   if (report.missingManifests.length > 0) {
     lines.push(`  Missing package.json (${report.missingManifests.length}): ${report.missingManifests.join(', ')}`);
   }
   if (report.missingBarrels.length > 0) {
     lines.push(`  Missing src/index.ts (${report.missingBarrels.length}): ${report.missingBarrels.join(', ')}`);
   }
-  if (report.cycles.length > 0) {
-    lines.push(`  Package cycles (${report.cycles.length}):`);
-    for (const cycle of report.cycles) lines.push(`    - ${cycle.join(' -> ')}`);
-  }
-  if (report.deepProductionImports.length > 0) {
-    lines.push(`  Deep cross-package production imports (${report.deepProductionImports.length}):`);
-    for (const item of report.deepProductionImports) {
-      lines.push(`    - ${item.file} -> ${item.specifier} (use packages/${item.targetPackage}/src/index.ts)`);
-    }
-  }
-  if (report.deepTestImports.length > 0) {
-    lines.push(`  Deep cross-package test imports (${report.deepTestImports.length}):`);
-    for (const item of report.deepTestImports) {
-      lines.push(`    - ${item.file} -> ${item.specifier} (use packages/${item.targetPackage}/src/index.ts)`);
-    }
-  }
-  if (report.jsToTsImports.length > 0) {
-    lines.push(`  .js specifiers targeting .ts/.tsx files (${report.jsToTsImports.length}):`);
-    for (const item of report.jsToTsImports) {
-      lines.push(`    - ${item.file} -> ${item.specifier} (target: ${item.resolvedTsTarget})`);
-    }
-  }
+  appendReportSection(lines, 'Package cycles', report.cycles.map((cycle) => cycle.join(' -> ')));
+  appendReportSection(lines, 'Deep cross-package production imports', report.deepProductionImports.map(formatDeepImportLine));
+  appendReportSection(lines, 'Deep cross-package test imports', report.deepTestImports.map(formatDeepImportLine));
+  appendReportSection(
+    lines,
+    '.js specifiers targeting .ts/.tsx files',
+    report.jsToTsImports.map((item) => `${item.file} -> ${item.specifier} (target: ${item.resolvedTsTarget})`),
+  );
   return lines.join('\n');
 }
 

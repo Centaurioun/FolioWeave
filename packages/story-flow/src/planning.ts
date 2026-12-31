@@ -235,6 +235,51 @@ function mergeSectionConstraints(
   };
 }
 
+function evaluateWholeIssueContinuationBudget(params: {
+  wholeIssueResult: WholeIssuePlanningResult;
+  plan: VersionedIssuePlan;
+  articleId: string;
+  expectedPlanVersion: number;
+  effectiveSectionConstraints: readonly IssueSectionConstraint[];
+  effectiveLockedArticles: readonly LockedArticleConstraint[];
+  validateIssueBudget?: IssueBudgetValidator;
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void;
+}): number | undefined {
+  const placement = params.wholeIssueResult.placements.find((candidate) => candidate.articleId === params.articleId);
+  if (!placement) {
+    params.fail('article-not-in-plan', 'The whole-issue placement schedule has no placement for this article.');
+    return undefined;
+  }
+  if (!params.validateIssueBudget) {
+    params.fail('optimizer-infeasible', 'Whole-issue budget validation callback is required to evaluate continuation against a whole-issue schedule.');
+    return undefined;
+  }
+  const updatedRange = {
+    min: placement.estimatedPages.min + 1,
+    max: placement.estimatedPages.max + 1,
+    source: 'heuristic-unmeasured' as const,
+    rationale: 'Hypothetical continuation page added for budget analysis; no fit was measured.',
+  };
+  const placements = params.wholeIssueResult.placements.map((candidate) =>
+    candidate.articleId === params.articleId
+      ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
+      : candidate,
+  );
+  const budgetReport = params.validateIssueBudget({
+    plan: params.plan,
+    placements,
+    sectionConstraints: params.effectiveSectionConstraints,
+    sectionConstraintsUseStableIds: Boolean(params.plan.sectionConstraints?.length),
+    lockedArticles: params.effectiveLockedArticles,
+    expectedVersion: params.expectedPlanVersion,
+    humanApprovalGranted: params.plan.status === 'approved',
+  });
+  if (!budgetReport.feasible) {
+    params.fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
+  }
+  return budgetReport.totalMaxPages;
+}
+
 /**
  * Produce at most two read-only alternatives. New frame/page slots are hypothetical labels,
  * never source identities. The function does not create edit operations or mutate the plan.
@@ -349,33 +394,18 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
   if (continuationTotalMaxPages > targetPageBudget) fail('page-budget-exhausted', 'Adding one hypothetical continuation page exceeds the issue page budget at the heuristic maximum.');
 
   if (wholeIssueResult && flow && item && diagnostics.length === 0) {
-    const placement = wholeIssueResult.placements.find((candidate) => candidate.articleId === article.articleId);
-    if (!placement) {
-      fail('article-not-in-plan', 'The whole-issue placement schedule has no placement for this article.');
-    } else {
-      const updatedRange = {
-        min: placement.estimatedPages.min + 1,
-        max: placement.estimatedPages.max + 1,
-        source: 'heuristic-unmeasured' as const,
-        rationale: 'Hypothetical continuation page added for budget analysis; no fit was measured.',
-      };
-      if (!input.validateIssueBudget) {
-        fail('optimizer-infeasible', 'Whole-issue budget validation callback is required to evaluate continuation against a whole-issue schedule.');
-      } else {
-        const budgetReport = input.validateIssueBudget({
-          plan,
-          placements: wholeIssueResult.placements.map((candidate) => candidate.articleId === article.articleId
-            ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
-            : candidate),
-          sectionConstraints: effectiveSectionConstraints,
-          sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
-          lockedArticles: effectiveLockedArticles,
-          expectedVersion: input.expectedPlanVersion,
-          humanApprovalGranted: plan.status === 'approved',
-        });
-        if (!budgetReport.feasible) fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
-        continuationTotalMaxPages = budgetReport.totalMaxPages;
-      }
+    const evaluatedTotalMaxPages = evaluateWholeIssueContinuationBudget({
+      wholeIssueResult,
+      plan,
+      articleId: article.articleId,
+      expectedPlanVersion: input.expectedPlanVersion,
+      effectiveSectionConstraints,
+      effectiveLockedArticles,
+      validateIssueBudget: input.validateIssueBudget,
+      fail,
+    });
+    if (evaluatedTotalMaxPages !== undefined) {
+      continuationTotalMaxPages = evaluatedTotalMaxPages;
     }
   }
 
