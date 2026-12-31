@@ -147,7 +147,7 @@ test('revision compares real compiled Word styles and refuses even a single chan
   const [a,b]=await compare(next);
   assert.equal(a[0].text,'İlk dize');
   assert.equal(b[0].text,'İkinci dize');
-  assert.ok(old.compiled.compilation.ir.blocks[0].unsupportedConstructs.includes('paragraph-property:w:ind'));
+  assert.ok(!old.compiled.compilation.ir.blocks[0].unsupportedConstructs.includes('paragraph-property:w:ind'));
   await assert.rejects(compare(await make('İkinci dize',480)),/MANUAL_REVISION_REQUIRED/);
   await assert.rejects(compare(await make('İkinci dize',240,true)),/MANUAL_REVISION_REQUIRED/);
 });

@@ -49,17 +49,20 @@ export async function revisionParagraphs(original: RevisionSource, next: Revisio
   });
   const left = rows(before);
   const right = rows(after);
-  const all = [...left,...right];
-  if (!all.some(hasUnsupportedParagraphFeatures)) return [left,right] as const;
+  const hasUnsupported = [...left,...right].some(hasUnsupportedParagraphFeatures);
   // The layout keeps its existing styles. Only a same-position text patch
   // can rely on identical reviewed Word presentation in both inputs.
-  if (needsAlignment(left,right)) throwRevisionConflict(position,0);
+  if (needsAlignment(left,right)) {
+    if (hasUnsupported) throwRevisionConflict(position,0);
+    return [left,right] as const;
+  }
   try {
     const previous = await reviewRevisionSource(original,before);
     if (previous !== await reviewRevisionSource(next,after)) throwRevisionConflict(position,0);
   } catch {
     throwRevisionConflict(position,0);
   }
+  if (!hasUnsupported) return [left,right] as const;
   // Keep the original findings on both compiled sources. The patch view
   // excludes only presentation metadata checked above. Unknowns still block.
   const presentationChecked = (block: ParagraphIrBlock) => ({
