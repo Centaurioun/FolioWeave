@@ -104,6 +104,17 @@ export function assertGenesisCheckpoint(checkpoint: Snapshot | undefined, corrup
   return matched;
 }
 
+export function hasSnapshotByteOffsets(
+  checkpoint: Snapshot | undefined,
+): checkpoint is Snapshot & { journalByteOffset: number; lastLineByteLength: number } {
+  return Boolean(
+    checkpoint &&
+    checkpoint.sequence > 0 &&
+    checkpoint.journalByteOffset !== undefined &&
+    checkpoint.lastLineByteLength !== undefined,
+  );
+}
+
 export function isPrivateDirectoryStat(st: Stats): boolean {
   return st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o077) === 0;
 }
@@ -294,11 +305,27 @@ export async function readAndVerifyBoundaryEvent(
   return event;
 }
 
+export async function openPrivateReadHandleOptional(filePath: string) {
+  try { return await openPrivateReadHandle(filePath); }
+  catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+}
+
 export async function readPrivateFile(filePath: string): Promise<Buffer> {
   const { handle } = await openPrivateReadHandle(filePath);
   try {
     return await handle.readFile();
   } finally { await handle.close(); }
+}
+
+export async function readPrivateFileOptional(filePath: string): Promise<Buffer | null> {
+  try { return await readPrivateFile(filePath); }
+  catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
 }
 
 function matchesJobLineageIdentity(job: NativeJobRecord, lineage: IdmlInddLineageRecord): boolean {

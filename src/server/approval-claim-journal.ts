@@ -36,6 +36,7 @@ import {
   isMissingFileError,
   openPrivateClaimJournalReadHandle,
   quarantineAndTruncateTornTail,
+  readClaimJournalBoundaryLine,
   readExact,
   readPrivateClaimJournalFile,
   withClaimWriterLock,
@@ -646,66 +647,76 @@ export class ApprovalClaimJournal {
   }
 
   private async syncFromDiskLocked(): Promise<void> {
-    const journalPath = path.join(this.root, CLAIM_JOURNAL_FILENAME);
     const currentSequence = this.projection.getSequence();
-    let opened: Awaited<ReturnType<typeof openPrivateClaimJournalReadHandle>>;
+    const opened = await this.openJournalForSync(currentSequence);
+    if (!opened) return;
     try {
-      opened = await openPrivateClaimJournalReadHandle(journalPath);
-    } catch (error) {
-      if (isMissingFileError(error) && currentSequence === 0) return;
-      this.poisoned = true;
-      throw this.corrupt('approval claim journal disappeared or became unreadable');
-    }
-    try {
-      const size = opened.stat.size;
-      if (size === 0) {
-        if (currentSequence === 0) return;
-        this.poisoned = true;
-        throw this.corrupt('approval claim journal lost its committed history');
-      }
-      const lastByte = await readExact(opened.handle, size - 1, 1);
-      if (lastByte[0] !== 0x0a) {
-        this.poisoned = true;
-        throw this.corrupt('approval claim journal has an uncommitted tail during live write');
-      }
-      if (currentSequence > 0) {
-        if (this.journalIno !== null && (opened.stat.dev !== this.journalDev || opened.stat.ino !== this.journalIno)) {
-          this.poisoned = true;
-          throw this.corrupt('approval claim journal history diverged from loaded projection');
-        }
-        if (size < this.journalByteOffset) {
-          this.poisoned = true;
-          throw this.corrupt('approval claim journal shrank behind in-memory sequence');
-        }
-        if (this.lastLineByteLength <= 0 || this.lastLineByteLength > this.journalByteOffset) {
-          this.poisoned = true;
-          throw this.corrupt('approval claim journal boundary event is corrupt');
-        }
-        const lineStart = this.journalByteOffset - this.lastLineByteLength;
-        const readStart = lineStart > 0 ? lineStart - 1 : 0;
-        const readLen = this.lastLineByteLength + (lineStart > 0 ? 1 : 0);
-        const slice = await readExact(opened.handle, readStart, readLen);
-        if (slice.at(-1) !== 0x0a || (lineStart > 0 && slice[0] !== 0x0a)) {
-          this.poisoned = true;
-          throw this.corrupt('approval claim journal history diverged from loaded projection');
-        }
-        const boundaryLine = slice.subarray(lineStart > 0 ? 1 : 0, slice.length - 1).toString('utf8');
-        verifyClaimJournalBoundaryLine(
-          boundaryLine,
-          currentSequence,
-          this.projection.getLastDigest(),
-          (message) => this.corrupt(message),
-        );
-      }
-      if (size > this.journalByteOffset) {
-        const tailBytes = await readExact(opened.handle, this.journalByteOffset, size - this.journalByteOffset);
-        this.replayBufferLines(tailBytes, this.journalByteOffset);
-        this.journalDev = opened.stat.dev;
-        this.journalIno = opened.stat.ino;
-      }
+      await this.syncOpenedJournalLocked(opened, currentSequence);
     } finally {
       await opened.handle.close();
     }
+  }
+
+  private async openJournalForSync(
+    currentSequence: number,
+  ): Promise<Awaited<ReturnType<typeof openPrivateClaimJournalReadHandle>> | null> {
+    const journalPath = path.join(this.root, CLAIM_JOURNAL_FILENAME);
+    try {
+      return await openPrivateClaimJournalReadHandle(journalPath);
+    } catch (error) {
+      if (isMissingFileError(error) && currentSequence === 0) return null;
+      throw this.corrupt('approval claim journal disappeared or became unreadable');
+    }
+  }
+
+  private async syncOpenedJournalLocked(
+    opened: Awaited<ReturnType<typeof openPrivateClaimJournalReadHandle>>,
+    currentSequence: number,
+  ): Promise<void> {
+    const { handle, stat } = opened;
+    if (stat.size === 0 && currentSequence === 0) return;
+    if (stat.size === 0) {
+      throw this.corrupt('approval claim journal lost its committed history');
+    }
+    const lastByte = await readExact(handle, stat.size - 1, 1);
+    if (lastByte[0] !== 0x0a) {
+      throw this.corrupt('approval claim journal has an uncommitted tail during live write');
+    }
+    if (currentSequence > 0) {
+      await this.verifyJournalBoundaryLocked(opened, currentSequence);
+    }
+    if (stat.size > this.journalByteOffset) {
+      const tailBytes = await readExact(handle, this.journalByteOffset, stat.size - this.journalByteOffset);
+      this.replayBufferLines(tailBytes, this.journalByteOffset);
+      this.journalDev = stat.dev;
+      this.journalIno = stat.ino;
+    }
+  }
+
+  private async verifyJournalBoundaryLocked(
+    opened: Awaited<ReturnType<typeof openPrivateClaimJournalReadHandle>>,
+    currentSequence: number,
+  ): Promise<void> {
+    const { handle, stat } = opened;
+    if (this.journalIno !== null && (stat.dev !== this.journalDev || stat.ino !== this.journalIno)) {
+      throw this.corrupt('approval claim journal history diverged from loaded projection');
+    }
+    if (stat.size < this.journalByteOffset) {
+      throw this.corrupt('approval claim journal shrank behind in-memory sequence');
+    }
+    const boundaryLine = await readClaimJournalBoundaryLine({
+      handle,
+      byteOffset: this.journalByteOffset,
+      lineByteLength: this.lastLineByteLength,
+      onInvalidSpan: () => this.corrupt('approval claim journal boundary event is corrupt'),
+      onDiverged: () => this.corrupt('approval claim journal history diverged from loaded projection'),
+    });
+    verifyClaimJournalBoundaryLine(
+      boundaryLine,
+      currentSequence,
+      this.projection.getLastDigest(),
+      (message) => this.corrupt(message),
+    );
   }
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {

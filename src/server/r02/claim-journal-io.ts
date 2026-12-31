@@ -67,6 +67,27 @@ export async function readExact(handle: FileHandle, offset: number, length: numb
   return buffer;
 }
 
+export async function readClaimJournalBoundaryLine(params: {
+  handle: FileHandle;
+  byteOffset: number;
+  lineByteLength: number;
+  onInvalidSpan: () => Error;
+  onDiverged: () => Error;
+}): Promise<string> {
+  const { handle, byteOffset, lineByteLength, onInvalidSpan, onDiverged } = params;
+  if (lineByteLength <= 0 || lineByteLength > byteOffset) {
+    throw onInvalidSpan();
+  }
+  const lineStart = byteOffset - lineByteLength;
+  const readStart = lineStart > 0 ? lineStart - 1 : 0;
+  const readLen = lineByteLength + (lineStart > 0 ? 1 : 0);
+  const slice = await readExact(handle, readStart, readLen);
+  if (slice.at(-1) !== 0x0a || (lineStart > 0 && slice[0] !== 0x0a)) {
+    throw onDiverged();
+  }
+  return slice.subarray(lineStart > 0 ? 1 : 0, slice.length - 1).toString('utf8');
+}
+
 export async function readPrivateClaimJournalFile(filePath: string): Promise<Buffer> {
   const { handle } = await openPrivateClaimJournalReadHandle(filePath);
   try {
