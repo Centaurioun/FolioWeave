@@ -1,3 +1,4 @@
+import { groupIssueDecisions } from './decision-groups.ts';
 import { z } from 'zod';
 import { isIssueCompositionRecordComplete, type IssueCompositionRecordV2 } from '../../../packages/contracts/src/index.ts';
 import {
@@ -330,6 +331,7 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
     },
     schedule: { complete: schedule.complete, scenario: policy.scenario, unplaced: schedule.unplaced, estimatedOnly: true },
     structural, ranking, decisions: windowOf(decisions, input, [sourceDigest, policy, selection, ranking?.snapshot]),
+    decisionGroups: groupIssueDecisions(decisions, input.offset, 12),
     scope: 'source-identity-and-structural-records', textEquivalenceVerified: false,
     nativeLayoutVerified: false, overset: 'not-measured', printReady: false, publicationApproved: false,
   };
