@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import path from 'node:path';
 import os from 'node:os';
 import { lstatSync, readFileSync } from 'node:fs';
@@ -31,6 +32,7 @@ import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
 import {
   buildLocalApiTokenCookieHeader,
+  generateLocalApiToken,
   injectLocalApiTokenIntoHtml,
   isWellFormedLocalApiToken,
   writeLocalApiTokenFile,
@@ -79,6 +81,7 @@ export interface AppServerOptions {
   artifactStore?: LocalArtifactStore;
   jobStore?: NativeJobStore;
   pairingSecret?: string;
+  automaticLocal?: boolean;
   approvalHmacKey?: string;
   materializationWorkspace?: string;
   dataRoot?: string;
@@ -193,7 +196,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
   bindPersistenceStoreFences({ jobStore, artifactStore, approvalStore, claimJournal }, writerFenceToken);
 
-  const localPairing = new LocalPairing(options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, { now: options.now });
+  const automaticLocal = !readOnly && options.automaticLocal === true;
+  const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
+  const localPairing = new LocalPairing(bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET, {
+    now: options.now,
+  });
   const materializationWorkspace = resolveMaterializationWorkspace(dataRoot, options.materializationWorkspace);
   const materializer = new NativeDerivativeMaterializer(materializationWorkspace, artifactStore, jobStore, artifactStore, { fenceToken: writerFenceToken });
   const nativeChannel = new NativeHostChannelService({
@@ -221,6 +228,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.localApiToken = guards.localApiToken;
   app.locals.resolveExpectedOrigin = guards.resolveExpectedOrigin;
   app.locals.readOnly = readOnly;
+  app.locals.automaticLocal = automaticLocal;
+  if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
   const { wrapWriterRoute, wrappedWriterHandlers } = createWriterRouteWrapper(repository, readOnly);
   if (!readOnly) {
     installWriterRouteWrappers(app, wrapWriterRoute, wrappedWriterHandlers);
@@ -230,6 +239,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     readOnly,
     readOnlyRoutes: READ_ONLY_API_ROUTES,
     isStandardLoopbackApiRequest: guards.isStandardLoopbackApiRequest,
+    localPairing,
+    bootSecret,
   });
   const { persistCommittedSourceArtifact, ensureSourceArtifactForFile } = createSourceArtifactHelpers(
     repository,
@@ -237,7 +248,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     assertWritable,
   );
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
-  const agentProposalsEnabled = !readOnly && localPairing.enabled && process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  const agentProposalsEnabled = !readOnly && localPairing.enabled && (automaticLocal ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0' : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
 
   const routeContext: ServerRouteContext = {
     app, repository, artifactStore, jobStore, approvalStore, claimJournal, localPairing,
@@ -348,6 +359,7 @@ async function startServer() {
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,
+      automaticLocal: process.env.FOLIOWEAVE_LOCAL_MODE !== 'manual' && !process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
       port,
       approvalHmacKey: approvalKey,
     });
@@ -369,10 +381,21 @@ async function startServer() {
       });
     }
 
+    const removeAnnouncement = app.locals.startLocalQueue ? await announceDraftWriter(dataRoot) : undefined;
     const listener = listenLocalOnly(app, port, () => {
+      app.locals.startLocalQueue?.();
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    registerServerShutdownHandlers({ listener, spa, lease, cleanupTokenFile });
+    registerServerShutdownHandlers({
+      listener,
+      spa,
+      lease,
+      cleanupTokenFile,
+      onShutdownStart: () => {
+        app.locals.stopLocalQueue?.();
+      },
+      beforeDrain: removeAnnouncement,
+    });
   } catch (error) {
     cleanupTokenFile();
     lease.releaseSync();

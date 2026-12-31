@@ -22,6 +22,8 @@ import {
   bindApprovalClaimJournalWriterFence,
 } from '../src/server/approval-claim-journal.ts';
 import type { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
+import type { LocalPairing } from '../src/server/local-pairing.ts';
+import { requireCurrentProfile } from '../src/server/production/profile-identity.ts';
 import {
   assertProjectRepositoryWritable,
   isProjectRepositoryBound,
@@ -161,6 +163,7 @@ function resolveCompositionRequest(
   const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
   const plan = repository.getIssuePlan(request.planId);
   if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+  requireCurrentProfile(repository, plan);
   const articles = request.articles.map((item) => resolveCompositionArticle(repository, request.projectId, item));
   const resolvedArticles = articles.filter((item): item is NonNullable<typeof item> => item !== undefined);
   if (resolvedArticles.length !== articles.length) return undefined;
@@ -369,11 +372,32 @@ export function installWriterRouteWrappers(
   }
 }
 
-function hasValidLocalApiAuth(req: express.Request, localApiToken: string): boolean {
-  if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) return false;
-  if (isValidLocalApiToken(req.headers[LOCAL_API_TOKEN_HEADER_LOWER], localApiToken)) return true;
-  if (!isBrowserNavigableDownloadRoute(req)) return false;
-  return isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken);
+type LocalApiAuthKind = 'header' | 'download-cookie' | 'none';
+
+function classifyLocalApiAuth(req: express.Request, localApiToken: string): LocalApiAuthKind {
+  if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) return 'none';
+  if (isValidLocalApiToken(req.headers[LOCAL_API_TOKEN_HEADER_LOWER], localApiToken)) return 'header';
+  if (!isBrowserNavigableDownloadRoute(req)) return 'none';
+  return isValidLocalApiToken(getCookie(req, LOCAL_API_TOKEN_COOKIE), localApiToken) ? 'download-cookie' : 'none';
+}
+
+function maybeMintAutomaticLocalSession(
+  req: express.Request,
+  res: express.Response,
+  localPairing: LocalPairing | undefined,
+  bootSecret: string | undefined,
+): boolean {
+  if (!bootSecret || !localPairing) return true;
+  if (req.headers['sec-fetch-site'] !== 'same-origin') return true;
+  if (localPairing.authenticate(getCookie(req, 'folio_local_session'))) return true;
+  const session = localPairing.pair(bootSecret);
+  if (!session) {
+    res.status(503).json({ error: 'LOCAL_SESSION_UNAVAILABLE' });
+    return false;
+  }
+  res.locals.localSessionToken = session.sessionToken;
+  res.cookie('folio_local_session', session.sessionToken, { httpOnly: true, sameSite: 'strict', path: '/api' });
+  return true;
 }
 
 function createReadOnlyApiMiddleware(
@@ -394,6 +418,8 @@ export function installApiSecurityMiddleware(
     readOnly: boolean;
     readOnlyRoutes: ReadonlyArray<[string, RegExp]>;
     isStandardLoopbackApiRequest: (req: express.Request) => boolean;
+    localPairing?: LocalPairing;
+    bootSecret?: string;
   },
 ): void {
   app.use((req, res, next) => {
@@ -403,8 +429,16 @@ export function installApiSecurityMiddleware(
     if (!config.isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
-    if (!isBearerNativeCallbackRoute(req) && !hasValidLocalApiAuth(req, config.localApiToken)) {
-      return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+    if (!isBearerNativeCallbackRoute(req)) {
+      const authKind = classifyLocalApiAuth(req, config.localApiToken);
+      if (authKind === 'none') {
+        return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      // Only the local app with a current boot token can open a session.
+      // Native callbacks and navigable downloads never mint identities.
+      if (authKind === 'header' && !maybeMintAutomaticLocalSession(req, res, config.localPairing, config.bootSecret)) {
+        return;
+      }
     }
     return next();
   });
@@ -495,8 +529,10 @@ export function registerServerShutdownHandlers(params: {
   spa: { close: () => Promise<void> };
   lease: ProjectWriterLease;
   cleanupTokenFile: () => void;
+  onShutdownStart?: () => void;
+  beforeDrain?: () => void | Promise<void>;
 }): void {
-  const { listener, spa, lease, cleanupTokenFile } = params;
+  const { listener, spa, lease, cleanupTokenFile, onShutdownStart, beforeDrain } = params;
   const cleanup = () => {
     cleanupTokenFile();
     lease.releaseSync();
@@ -506,19 +542,23 @@ export function registerServerShutdownHandlers(params: {
   const shutdown = (signal: NodeJS.Signals) => {
     if (shutdownStarted) return;
     shutdownStarted = true;
+    onShutdownStart?.();
     shutdownKeepAlive = setInterval(() => {
       console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
     }, 30_000);
-    void closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: cleanupTokenFile }).then(({ spaError }) => {
-      if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
-      if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-      process.removeListener('SIGTERM', handleSignal);
-      process.removeListener('SIGINT', handleInterrupt);
-      process.kill(process.pid, signal);
-    }, (error) => {
-      const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-      console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
-    });
+    void Promise.resolve(beforeDrain?.())
+      .catch(() => undefined)
+      .then(() => closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: cleanupTokenFile }))
+      .then(({ spaError }) => {
+        if (shutdownKeepAlive) clearInterval(shutdownKeepAlive);
+        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
+        process.removeListener('SIGTERM', handleSignal);
+        process.removeListener('SIGINT', handleInterrupt);
+        process.kill(process.pid, signal);
+      }, (error) => {
+        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
+      });
   };
   const handleSignal = () => shutdown('SIGTERM');
   const handleInterrupt = () => shutdown('SIGINT');
