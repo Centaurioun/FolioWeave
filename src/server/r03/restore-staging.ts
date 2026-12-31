@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, realpath, rename, rm } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { chmod, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import {
-  streamCopyAndHashPrivateFile,
+  streamCopyAndHashPrivateFileWithIdentity,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
+  type BackupPayloadFileEntry,
   type VerifiedFileDigest,
 } from '../backup-verifier.ts';
 import {
@@ -25,12 +27,14 @@ import {
   checkedLimit,
   exists,
   isWithin,
+  ownedByCurrentUser,
   requireAbsolute,
   requireDirectory,
   requirePrivateDirectory,
   syncDirectory,
   syncTreeDirectories,
-  writePrivateFile,
+  validateApplicationFilePath,
+  validateApplicationPath,
 } from './backup-fs.ts';
 import {
   validateApplicationBackupInventory,
@@ -38,11 +42,42 @@ import {
 } from './backup-inventory.ts';
 import { validateAuditArchivePayload } from './backup-quiescence.ts';
 import { acquireLocalDataLease } from './local-data-lease.ts';
+import {
+  collectSealedIdentities,
+  deltaRehashApplicationPaths,
+  RestorePostPublishVerificationError,
+  sealStagedApplicationRestore,
+  sealStagedLocalRestore,
+  verifyPublishedRestoreRootAndAnchors,
+  writePrivateFileWithIdentity,
+  type ApplicationDeltaState,
+  type FileInodeIdentity,
+  type RestoreVerificationReceipt,
+  type SealedRestoreAnchor,
+} from './restore-sealer.ts';
+
+export type RestoreSealFaultPoint =
+  | 'before-pre-publish-seal'
+  | 'after-publish-parent-sync-before-verify';
+
+export interface RestoreStagingOptions extends LocalBackupOptions {
+  sealFault?: (point: RestoreSealFaultPoint) => void | Promise<void>;
+}
+
+export interface SealedLocalBackupResult extends LocalBackupResult {
+  restoreVerification: RestoreVerificationReceipt;
+}
+
+export { RestorePostPublishVerificationError, type RestoreVerificationReceipt };
 
 interface RestoreEndpointLabels {
   backupLabel: string;
   destinationLabel: string;
   existsError: string;
+}
+
+function isPostPublishError(error: unknown): boolean {
+  return error instanceof RestorePostPublishSyncError || error instanceof RestorePostPublishVerificationError;
 }
 
 async function resolveRestoreEndpoints(
@@ -64,21 +99,43 @@ async function resolveRestoreEndpoints(
   return { maxBytes, maxFiles, backup, parent, target };
 }
 
-async function publishStagedRestore(
-  parent: string,
-  staged: string,
-  target: string,
-  options: LocalBackupOptions = {},
-): Promise<void> {
+async function assertPublishTargetClear(parent: string, target: string, errorMessage: string): Promise<void> {
   const finalParent = await realpath(parent);
-  if (finalParent !== parent || await exists(target)) {
-    throw new Error('Restore destination changed or already exists');
+  if (finalParent !== parent || (await exists(target))) {
+    throw new Error(errorMessage);
   }
+}
+
+function isPrivateStagedDirectory(stat: Stats): boolean {
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  return ownedByCurrentUser(stat.uid) && (stat.mode & 0o777) === 0o700;
+}
+
+async function readStagedRootIdentity(staged: string): Promise<FileInodeIdentity> {
+  const stagedStat = await lstat(staged);
+  if (!isPrivateStagedDirectory(stagedStat)) {
+    throw new Error('Staged restore root is unsafe before publication');
+  }
+  return { dev: stagedStat.dev, ino: stagedStat.ino };
+}
+
+async function publishStagedRestore(params: {
+  parent: string;
+  staged: string;
+  target: string;
+  anchors: readonly SealedRestoreAnchor[];
+  maxBytes: number;
+  options: RestoreStagingOptions;
+}): Promise<RestoreVerificationReceipt> {
+  const { parent, staged, target, anchors, maxBytes, options } = params;
+  await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists');
   await options.fault?.('before-publish-chmod');
   await chmod(staged, 0o700);
   await options.fault?.('before-publish-staged-sync');
   await syncDirectory(staged);
+  const expectedRootIdentity = await readStagedRootIdentity(staged);
   await options.fault?.('before-publish-rename');
+  await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists before rename');
   await rename(staged, target);
   try {
     await options.fault?.('after-publish-rename-before-parent-sync');
@@ -86,6 +143,8 @@ async function publishStagedRestore(
   } catch (error) {
     throw new RestorePostPublishSyncError(target, parent, error);
   }
+  await options.sealFault?.('after-publish-parent-sync-before-verify');
+  return verifyPublishedRestoreRootAndAnchors({ target, expectedRootIdentity, anchors, maxBytes });
 }
 
 async function stageLocalBackupFiles(
@@ -94,22 +153,27 @@ async function stageLocalBackupFiles(
   files: Awaited<ReturnType<typeof validateLocalBackupInventory>>['files'],
   maxBytes: number,
   onFileHashed?: LocalBackupOptions['onFileHashed'],
-): Promise<Map<string, VerifiedFileDigest>> {
+): Promise<{
+  verifiedDigests: Map<string, VerifiedFileDigest>;
+  expectedIdentities: Map<string, FileInodeIdentity>;
+}> {
   await mkdir(join(staged, SOURCES), { mode: 0o700 });
   const verifiedDigests = new Map<string, VerifiedFileDigest>();
+  const expectedIdentities = new Map<string, FileInodeIdentity>();
   for (const item of files) {
     const sourcePath = item.path === WORKSPACE ? join(backup, WORKSPACE) : join(backup, SOURCES, item.path.slice(SOURCES.length + 1));
     const destinationPath = item.path === WORKSPACE ? join(staged, WORKSPACE) : join(staged, SOURCES, item.path.slice(SOURCES.length + 1));
-    const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
+    const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes, `backup payload ${item.path}`);
     onFileHashed?.({ path: item.path, phase: 'transfer' });
     if (copied.sizeBytes !== item.sizeBytes || copied.sha256 !== item.sha256) {
       throw new Error(`Backup payload integrity check failed: ${item.path}`);
     }
-    verifiedDigests.set(item.path, copied);
+    verifiedDigests.set(item.path, { sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+    expectedIdentities.set(item.path, { dev: copied.dev, ino: copied.ino });
   }
   await syncDirectory(join(staged, SOURCES));
   await syncDirectory(staged);
-  return verifiedDigests;
+  return { verifiedDigests, expectedIdentities };
 }
 
 async function stageApplicationBackupFiles(
@@ -119,7 +183,7 @@ async function stageApplicationBackupFiles(
   maxBytes: number,
   expectedTotalBytes: number,
   onFileHashed?: LocalBackupOptions['onFileHashed'],
-): Promise<Map<string, VerifiedFileDigest>> {
+): Promise<ApplicationDeltaState> {
   for (const storeRoot of APP_PAYLOAD_ROOTS) {
     await mkdir(join(staged, storeRoot), { mode: 0o700 });
   }
@@ -127,13 +191,14 @@ async function stageApplicationBackupFiles(
   // workspace has no required or retained source blobs. Keep this mutation in
   // the authorized restore staging path, not in the read-only verifier.
   await mkdir(join(staged, 'projects-v1', SOURCES), { mode: 0o700 });
-  const verifiedDigests = new Map<string, VerifiedFileDigest>();
-  let streamedBytes = 0;
+  const fileMap = new Map<string, BackupPayloadFileEntry>();
+  const identityMap = new Map<string, FileInodeIdentity>();
+  let totalBytes = 0;
   for (const file of files) {
     const sourcePath = join(payload, ...file.path.split('/'));
     const destinationPath = join(staged, ...file.path.split('/'));
     await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-    const copied = await streamCopyAndHashPrivateFile(sourcePath, destinationPath, maxBytes - streamedBytes, file.path);
+    const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes - totalBytes, file.path);
     if (file.path === AUDIT_ARCHIVE_PATH) {
       await chmod(destinationPath, 0o400);
     }
@@ -141,22 +206,23 @@ async function stageApplicationBackupFiles(
     if (copied.sizeBytes !== file.sizeBytes || copied.sha256 !== file.sha256) {
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
-    streamedBytes += copied.sizeBytes;
-    verifiedDigests.set(file.path, copied);
+    totalBytes += copied.sizeBytes;
+    fileMap.set(file.path, { path: file.path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+    identityMap.set(file.path, { dev: copied.dev, ino: copied.ino });
   }
-  if (streamedBytes !== expectedTotalBytes) {
+  if (totalBytes !== expectedTotalBytes) {
     throw new Error('Application backup has inconsistent size metadata');
   }
-  return verifiedDigests;
+  return { fileMap, identityMap, totalBytes };
 }
 
-/** Restores to a new location only. It verifies every backup digest, then asks the normal
- * repository loader to validate workspace-to-source lineage before atomic publication. */
+/** Restores to a new location only. It verifies every backup digest, seals `(dev, ino)`
+ * identities before rename, and verifies the published root after rename. */
 async function restoreLocalBackupUnlocked(
   backupRoot: string,
   destination: string,
-  options: LocalBackupOptions = {},
-): Promise<LocalBackupResult> {
+  options: RestoreStagingOptions = {},
+): Promise<SealedLocalBackupResult> {
   const { maxBytes, maxFiles, backup, parent, target } = await resolveRestoreEndpoints(backupRoot, destination, options, {
     backupLabel: 'backup root',
     destinationLabel: 'restore destination',
@@ -164,13 +230,14 @@ async function restoreLocalBackupUnlocked(
   });
 
   const manifest = await validateLocalBackupInventory(backup, maxBytes, maxFiles);
-
   const staged = join(parent, `.${target.split(sep).at(-1)}.restore-${randomUUID()}`);
   let stagedCreated = false;
   try {
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
-    const verifiedDigests = await stageLocalBackupFiles(backup, staged, manifest.files, maxBytes, options.onFileHashed);
+    const { verifiedDigests, expectedIdentities } = await stageLocalBackupFiles(
+      backup, staged, manifest.files, maxBytes, options.onFileHashed,
+    );
     const projectStoreResult = await verifyProjectStore(staged, {
       verifiedDigests,
       maxFileBytes: maxBytes,
@@ -179,7 +246,18 @@ async function restoreLocalBackupUnlocked(
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await publishStagedRestore(parent, staged, target, options);
+    await options.sealFault?.('before-pre-publish-seal');
+    await sealStagedLocalRestore({
+      rootDir: staged,
+      expectedFiles: manifest.files,
+      expectedIdentities,
+      expectedTotalBytes: manifest.totalBytes,
+      maxBytes,
+    });
+    const anchors = collectSealedIdentities(manifest.files, verifiedDigests, expectedIdentities, [WORKSPACE]);
+    const restoreVerification = await publishStagedRestore({
+      parent, staged, target, anchors, maxBytes, options,
+    });
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
@@ -189,9 +267,10 @@ async function restoreLocalBackupUnlocked(
         verifiedBlobTotalBytes: projectStoreResult.verifiedBlobTotalBytes,
         repositoryDryRun: projectStoreResult.dryRun,
       },
+      restoreVerification,
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+    if (stagedCreated && !isPostPublishError(error)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
@@ -201,12 +280,9 @@ async function restoreLocalBackupUnlocked(
 export async function restoreLocalBackup(
   backupRoot: string,
   destination: string,
-  options: LocalBackupOptions = {},
-): Promise<LocalBackupResult> {
+  options: RestoreStagingOptions = {},
+): Promise<SealedLocalBackupResult> {
   const target = requireAbsolute(destination, 'restore destination');
-  // A legacy workspace may be restored beneath an arbitrary user-selected parent.
-  // projects-v1 under the configured application root shares the server's lease;
-  // neither path selection ever tightens caller-owned directory permissions.
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
   const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
   const leaseRoot = isConfiguredProjectsStore ? configuredDataRoot : dirname(target);
@@ -219,12 +295,90 @@ export async function restoreLocalBackup(
   }
 }
 
-/** Verifies a complete application backup and atomically publishes a new data root. */
+async function prepareAndSealStagedApplication(params: {
+  backupId: string;
+  payload: string;
+  staged: string;
+  files: Awaited<ReturnType<typeof validateApplicationBackupInventory>>['manifest']['files'];
+  totalBytes: number;
+  maxFiles: number;
+  maxBytes: number;
+  options: RestoreStagingOptions;
+}): Promise<{
+  anchors: SealedRestoreAnchor[];
+  projectStoreVerification: LocalBackupResult['projectStoreVerification'];
+}> {
+  const { backupId, payload, staged, files, totalBytes, maxFiles, maxBytes, options } = params;
+  const deltaState = await stageApplicationBackupFiles(
+    payload, staged, files, maxBytes, totalBytes, options.onFileHashed,
+  );
+  const verifiedDigests = new Map<string, VerifiedFileDigest>(deltaState.fileMap);
+  const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
+    verifiedDigests,
+    maxFileBytes: maxBytes,
+    onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
+    dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
+    maxDryRunBlobBytes: options.maxDryRunBlobBytes,
+    onRepositoryDryRun: options.onRepositoryDryRun,
+  });
+  await validateAuditArchivePayload(staged);
+  await deltaRehashApplicationPaths({
+    rootDir: staged,
+    state: deltaState,
+    modifiedPaths: payloadVerification.modifiedPaths,
+    addedPaths: payloadVerification.addedPaths,
+    maxFiles,
+    maxBytes,
+    validateFilePath: validateApplicationFilePath,
+    onFileHashed: options.onFileHashed,
+  });
+
+  const restoreStateIdentity = await writePrivateFileWithIdentity(
+    join(staged, APPLICATION_RESTORE_STATE),
+    Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      format: 'folioweave-restore-state-v1',
+      approvalStoreId: randomUUID(),
+      authorizationResetRequired: true,
+      executionAuthorityReprovisionRequired: true,
+      approvalHmacKeyRotationRequired: true,
+      restoredAt: (options.now ?? (() => new Date()))().toISOString(),
+      backupId,
+    })),
+  );
+  await syncTreeDirectories(staged);
+
+  const expectedFiles = [...deltaState.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  await options.sealFault?.('before-pre-publish-seal');
+  await sealStagedApplicationRestore({
+    rootDir: staged,
+    expectedFiles,
+    expectedIdentities: deltaState.identityMap,
+    expectedTotalBytes: deltaState.totalBytes,
+    maxFiles,
+    maxBytes,
+    validatePath: validateApplicationPath,
+    restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
+    label: 'Application restore',
+  });
+
+  const anchors: SealedRestoreAnchor[] = [
+    { relativePath: APPLICATION_RESTORE_STATE, expected: restoreStateIdentity },
+    ...collectSealedIdentities(expectedFiles, deltaState.fileMap, deltaState.identityMap, [
+      'projects-v1/workspace-v1.json',
+      'artifacts-v1/artifact-manifest-v1.json',
+      AUDIT_ARCHIVE_PATH,
+    ]),
+  ];
+  return { anchors, projectStoreVerification: payloadVerification.projectStoreVerification };
+}
+
+/** Verifies a complete application backup, seals `(dev, ino)` parity, and atomically publishes a new data root. */
 export async function restoreApplicationBackup(
   backupRoot: string,
   destination: string,
-  options: LocalBackupOptions = {},
-): Promise<LocalBackupResult> {
+  options: RestoreStagingOptions = {},
+): Promise<SealedLocalBackupResult> {
   const { maxBytes, maxFiles, backup, parent, target } = await resolveRestoreEndpoints(backupRoot, destination, options, {
     backupLabel: 'application backup',
     destinationLabel: 'restored data root',
@@ -232,9 +386,7 @@ export async function restoreApplicationBackup(
   });
 
   const { manifest, manifestPath, payload, totalBytes } = await validateApplicationBackupInventory(
-    backup,
-    maxBytes,
-    maxFiles,
+    backup, maxBytes, maxFiles,
   );
 
   await options.fault?.('before-acquire-lease');
@@ -246,44 +398,30 @@ export async function restoreApplicationBackup(
     if (await exists(target)) throw new Error('Restore destination already exists');
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
-    const verifiedDigests = await stageApplicationBackupFiles(
+
+    const { anchors, projectStoreVerification } = await prepareAndSealStagedApplication({
+      backupId: manifest.backupId,
       payload,
       staged,
-      manifest.files,
-      maxBytes,
+      files: manifest.files,
       totalBytes,
-      options.onFileHashed,
-    );
-    const payloadVerification = await verifyAndNormalizeApplicationPayload(staged, {
-      verifiedDigests,
-      maxFileBytes: maxBytes,
-      onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
-      dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
-      maxDryRunBlobBytes: options.maxDryRunBlobBytes,
-      onRepositoryDryRun: options.onRepositoryDryRun,
+      maxFiles,
+      maxBytes,
+      options,
     });
-    await validateAuditArchivePayload(staged);
-    await writePrivateFile(join(staged, APPLICATION_RESTORE_STATE), Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-      executionAuthorityReprovisionRequired: true,
-      approvalHmacKeyRotationRequired: true,
-      restoredAt: (options.now ?? (() => new Date()))().toISOString(),
-      backupId: manifest.backupId,
-    })));
-    await syncTreeDirectories(staged);
-    await publishStagedRestore(parent, staged, target, options);
+    const restoreVerification = await publishStagedRestore({
+      parent, staged, target, anchors, maxBytes, options,
+    });
     return {
       backupId: manifest.backupId,
       fileCount: manifest.fileCount,
       totalBytes,
       manifestPath,
-      projectStoreVerification: payloadVerification.projectStoreVerification,
+      projectStoreVerification,
+      restoreVerification,
     };
   } catch (error) {
-    if (stagedCreated && !(error instanceof RestorePostPublishSyncError)) {
+    if (stagedCreated && !isPostPublishError(error)) {
       await rm(staged, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
