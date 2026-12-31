@@ -30,7 +30,11 @@ test('never authorize ambiguous script formatting or semantic bookmarks as curso
     await assert.rejects(review(props),/WORD_TEMPLATE_TRANSFER/);
   for(const mark of [point.replace('_GoBack','chapter'),point.replace('End w:id="2"','End w:id="3"'),point+point])
     await assert.rejects(review('',mark),/WORD_TEMPLATE_TRANSFER/);
-  await assert.rejects(review('',point.split('/>')[0]+'/>','<w:bookmarkEnd w:id="2"/>'),/WORD_TEMPLATE_TRANSFER/);
+  const selection = await review('',point.split('/>')[0]+'/>','<w:bookmarkEnd w:id="2"/>');
+  assert.ok(selection.result.properties.includes('metadata/GoBack'));
+  await assert.rejects(review('',point.split('/>')[0]+'/>'),/WORD_TEMPLATE_TRANSFER/);
+  const crossParagraphSelection = await review('',point.split('/>')[0]+'/>','</w:p><w:p><w:bookmarkEnd w:id="2"/>');
+  assert.ok(crossParagraphSelection.result.properties.includes('metadata/GoBack'));
 });
 
 test('Word tab stops are metadata but literal tabs and hidden text survive',async()=>{
@@ -89,4 +93,86 @@ test('tracked formatting holds the source even without visible inserted or delet
   assert.equal(result.status,'blocked');
   assert.ok(result.issues.some(i=>i.code==='revision'));
   assert.equal(a.segments[0].text,'Özgün metin');
+});
+
+test('a body bookmark label stays blocked without claiming lost prose or consuming literal labels',async()=>{
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const literal='[Gömülü Nesne / Görsel Bloğu]';
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:bookmarkStart w:id="7" w:name="Name"/><w:r><w:t>İlk</w:t></w:r></w:p>
+    <w:bookmarkEnd w:id="7"/><w:p><w:r><w:t>${literal}</w:t></w:r></w:p>
+  </w:body></w:document>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'test.docx',articleId:'a',sourceFileId:'f'});
+  const inspect=()=>inspectManuscriptSource('f',article.sourceSha256,article,bytes);
+  const report=await inspect();
+  assert.equal(report.status,'blocked');
+  assert.ok(report.issues.some(i=>i.code==='bookmark'));
+  assert.ok(!report.issues.some(i=>i.code==='paragraph_alignment'));
+  assert.equal(article.segments[2].text,literal);
+  assert.equal(article.segments[2].charCount,literal.length);
+  article.segments[1].charCount=1;
+  assert.ok((await inspect()).issues.some(i=>i.code==='paragraph_alignment'));
+});
+
+test('conflicting Word alternatives remain blocked with the exact affected paragraph',async()=>{
+  const {inspectManuscriptSource}=await import('../src/server/manuscript-readiness.ts');
+  const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+    <w:p><w:r><w:t>Bir</w:t></w:r></w:p>
+    <w:p><mc:AlternateContent><mc:Choice Requires="w"><w:r><w:t>A</w:t></w:r></mc:Choice>
+      <mc:Fallback><w:r><w:t>B</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>
+  </w:body></w:document>`);
+  const bytes=await zip.generateAsync({type:'nodebuffer'});
+  const article=await parseDocxBuffer(bytes,{fileName:'alt.docx',articleId:'a',sourceFileId:'f'});
+  const report=await inspectManuscriptSource('f',article.sourceSha256,article,bytes);
+  assert.equal(report.status,'blocked');
+  assert.deepEqual(report.issues.find(i=>i.code==='alternate_content')?.firstSourcePositions,[2]);
+  assert.ok(report.issues.some(i=>i.code==='paragraph_alignment'));
+});
+
+test('revision compares real compiled Word styles and refuses even a single changed indentation or style part',async()=>{
+  const {revisionParagraphs}=await import('../src/server/production/retouched-layout.ts');
+  const make=async(text:string,indent=240,extra=false)=>{
+    const zip=await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+    if(extra) zip.file('word/styles.xml','<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>');
+    zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:pPr><w:ind w:left="${indent}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`);
+    const bytes=await zip.generateAsync({type:'nodebuffer'});
+    const article=await parseDocxBuffer(bytes,{fileName:'revision.docx',articleId:'a',sourceFileId:'f'});
+    const compiled=await compileArticleForComposition({article,sourceDocxBytes:bytes});
+    return {article,bytes,compiled};
+  };
+  const old=await make('İlk dize');
+  const compare=(next:typeof old)=>revisionParagraphs(old,next,old.compiled,next.compiled,1);
+  const next=await make('İkinci dize');
+  const [a,b]=await compare(next);
+  assert.equal(a[0].text,'İlk dize');
+  assert.equal(b[0].text,'İkinci dize');
+  assert.ok(old.compiled.compilation.ir.blocks[0].unsupportedConstructs.includes('paragraph-property:w:ind'));
+  await assert.rejects(compare(await make('İkinci dize',480)),/MANUAL_REVISION_REQUIRED/);
+  await assert.rejects(compare(await make('İkinci dize',240,true)),/MANUAL_REVISION_REQUIRED/);
+});
+
+test('template review records exact no-border and contextual ligature choices only', async () => {
+  const border = '<w:bdr w:val="none" w:sz="0" w:space="0" w:color="auto" w:frame="1"/>';
+  const ligatures = '<w14:ligatures w14:val="standardContextual"/>';
+  const {result} = await review(border + ligatures);
+  assert.ok(result.properties.includes('run/no-border'));
+  assert.ok(result.properties.includes('run/ligatures-standard-contextual'));
+  for (const props of [
+    border.replace('none', 'single'), border.replace('sz="0"', 'sz="1"'),
+    ligatures.replace('standardContextual', 'all'),
+    ligatures.replace('/>', ' w:val="none"/>'),
+    border.replace('/>', '><w:vanish/></w:bdr>'), '<w:rtl w:val="1"/>',
+  ]) await assert.rejects(review(props), /WORD_TEMPLATE_TRANSFER/);
+});
+
+test('neutral Word run direction is accounted for without changing Latin text', async () => {
+  const neutral = await review('<w:rtl w:val="0"/>');
+  assert.ok(neutral.result.properties.includes('run/rtl/disabled-on-latin-text'));
+  await assert.rejects(review('<w:rtl w:val="1"/>'), /WORD_TEMPLATE_TRANSFER/);
+  await assert.rejects(review('<w:rtl w:val="0"/>', '<w:pPr><w:bidi/></w:pPr>'), /WORD_TEMPLATE_TRANSFER/);
 });

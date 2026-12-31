@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseSafeDocxXml } from '../../../packages/docx-core/src/safe-xml-parser.ts';
 import { getChildren, getTagName, type OrderedXmlNode } from '../../../packages/docx-core/src/ooxml-traversal.ts';
@@ -88,7 +89,12 @@ function classifyPresentationNode(
     return 'white-background';
   }
   if (group === 'run') {
-    return tag === 'w14:ligatures' && hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
+    if (tag === 'w:bdr' && hasExactAttributes(node, {
+      'w:val': 'none', 'w:sz': '0', 'w:space': '0', 'w:color': 'auto', 'w:frame': '1',
+    })) return 'no-border';
+    if (tag !== 'w14:ligatures') return null;
+    if (hasExactAttributes(node, { 'w14:val': 'standardContextual' })) return 'ligatures-standard-contextual';
+    return hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
   }
   return classifyParagraphPresentation(node, position);
 }
@@ -110,6 +116,9 @@ interface TransferInspectionState {
   allowed: Set<string>;
   properties: Set<string>;
   paragraphs: string[];
+  cursorStart?: OrderedXmlNode;
+  cursorRangeClosed?: boolean;
+  usesDisabledRunDirection?: boolean;
 }
 
 function recordParagraphMarkToggle(
@@ -125,6 +134,20 @@ function recordParagraphMarkToggle(
   state.properties.add(`paragraph-mark/${tag.slice(2)}/${value}`);
 }
 
+function recordDirectionProperty(
+  node: OrderedXmlNode,
+  group: 'paragraph' | 'run',
+  paragraphMark: boolean,
+  state: TransferInspectionState,
+): void {
+  if (getTagName(node) !== 'w:rtl') refuseTransfer('text_direction');
+  if (group !== 'run' || paragraphMark) refuseTransfer('text_direction');
+  if (!isExplicitlyDisabledRtl(node)) refuseTransfer('text_direction');
+  state.usesDisabledRunDirection = true;
+  state.allowed.add('run-property:w:rtl');
+  state.properties.add('run/rtl/disabled-on-latin-text');
+}
+
 function inspectSinglePropertyNode(params: {
   node: OrderedXmlNode;
   siblings: OrderedXmlNode[];
@@ -137,6 +160,11 @@ function inspectSinglePropertyNode(params: {
   if (group === 'paragraph' && tag === 'w:rPr') {
     inspectPropertyContainer(node, 'run', state, true);
     state.allowed.add('paragraph-property:w:rPr');
+    return;
+  }
+  if (group === 'paragraph' && tag === 'w:sectPr') refuseTransfer('section_layout');
+  if (tag === 'w:rtl' || tag === 'w:bidi') {
+    recordDirectionProperty(node, group, Boolean(paragraphMark), state);
     return;
   }
   const choice = classifyPresentationNode(node, group, state.paragraphs.length + 1);
@@ -225,18 +253,28 @@ function inspectRunElement(runNode: OrderedXmlNode, state: TransferInspectionSta
   return text;
 }
 
+function recordCursorMarker(node: OrderedXmlNode, state: TransferInspectionState): void {
+  if (getTagName(node) === 'w:bookmarkStart') {
+    if (state.cursorStart) refuseTransfer('bookmark');
+    state.cursorStart = node;
+    return;
+  }
+  if (!state.cursorStart || state.cursorRangeClosed) refuseTransfer('bookmark');
+  assertCursorBookmarkPair(state.cursorStart, node);
+  state.cursorRangeClosed = true;
+  state.properties.add('metadata/GoBack');
+  state.allowed.add('unhandled-word-element:w:bookmarkStart');
+  state.allowed.add('unhandled-word-element:w:bookmarkEnd');
+}
+
 function inspectParagraphElement(paragraphNode: OrderedXmlNode, state: TransferInspectionState): string {
   let text = '';
   const children = childElements(paragraphNode);
   for (let index = 0; index < children.length; index++) {
     const child = children[index];
     const name = getTagName(child);
-    if (name === 'w:bookmarkStart') {
-      if (state.properties.has('metadata/GoBack')) refuseTransfer('bookmark');
-      assertCursorBookmarkPair(child, children[++index]);
-      state.properties.add('metadata/GoBack');
-      state.allowed.add('unhandled-word-element:w:bookmarkStart');
-      state.allowed.add('unhandled-word-element:w:bookmarkEnd');
+    if (name === 'w:bookmarkStart' || name === 'w:bookmarkEnd') {
+      recordCursorMarker(child, state);
       continue;
     }
     if (name === 'w:pPr') {
@@ -250,14 +288,14 @@ function inspectParagraphElement(paragraphNode: OrderedXmlNode, state: TransferI
       continue;
     }
     if (name !== 'w:r') {
-      refuseTransfer(name === 'w:bookmarkEnd' ? 'bookmark' : 'word_structure');
+      refuseTransfer();
     }
     text += inspectRunElement(child, state);
   }
   return text;
 }
 
-export async function inspectTransferXml(bytes: Buffer) {
+async function openTransferXml(bytes: Buffer) {
   const { entries } = await loadAndValidateZipArchive(bytes, {
     archiveLabel: 'DOCX',
     maxCompressedBytes: 25 * 1024 * 1024,
@@ -274,17 +312,84 @@ export async function inspectTransferXml(bytes: Buffer) {
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
   if (bodies.length !== 1) refuseTransfer();
 
+  return { entries, body: bodies[0], document: roots[0] };
+}
+
+// Bind every non-body part, all properties and run boundaries. Mask only
+// direct text of w:t nodes in body paragraphs, never fields or metadata.
+export async function revisionStructure(bytes: Buffer) {
+  const { entries, body, document } = await openTransferXml(bytes);
+  for (const paragraph of childElements(body)) {
+    if (getTagName(paragraph) !== 'w:p') continue;
+    for (const run of childElements(paragraph)) {
+      if (getTagName(run) !== 'w:r') continue;
+      for (const part of childElements(run)) {
+        if (getTagName(part) !== 'w:t') continue;
+        for (const text of getChildren(part)) {
+          if (typeof text['#text'] !== 'string') refuseTransfer();
+          text['#text'] = '';
+        }
+      }
+    }
+  }
+  const parts = [...entries.keys()].sort().filter(name => name !== 'word/document.xml')
+    .map(name => [name, createHash('sha256').update(entries.get(name)!.buffer).digest('hex')]);
+  return createHash('sha256').update(JSON.stringify([document,parts])).digest('hex');
+}
+
+function isExplicitlyDisabledRtl(node: OrderedXmlNode): boolean {
+  assertLeaf(node);
+  const value = String(node[':@']?.['@_w:val']);
+  return /^(0|false|off)$/.test(value) && hasExactAttributes(node, { 'w:val': value });
+}
+
+function hasUnsupportedDirection(nodes: OrderedXmlNode[]): boolean {
+  return nodes.some((node) => {
+    const tag = getTagName(node) ?? '';
+    if (/(?:^|:)(?:rtl|bidi)$/.test(tag)) return tag !== 'w:rtl' || !isExplicitlyDisabledRtl(node);
+    return hasUnsupportedDirection(getChildren(node));
+  });
+}
+
+function assertNeutralDirectionInSource(xmlParts: ReadonlyMap<string, string>, paragraphs: readonly string[]): void {
+  // A disabled local run override is redundant only when no part establishes
+  // direction and the transferred text is Latin/Common without bidi controls.
+  const latinText = paragraphs.every((text) => /^[\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]*$/u.test(text)
+    && !/\p{Bidi_Control}/u.test(text));
+  if (!latinText) refuseTransfer('text_direction');
+  for (const [name, xml] of xmlParts) {
+    if (!/(?:rtl|bidi)/i.test(xml)) continue;
+    if (hasUnsupportedDirection(parseSafeDocxXml<OrderedXmlNode[]>(xml, name))) refuseTransfer('text_direction');
+  }
+}
+
+function verifyTransferMetadata(state: TransferInspectionState, entries: Awaited<ReturnType<typeof openTransferXml>>['entries']): void {
+  if (!state.cursorStart && !state.usesDisabledRunDirection) return;
+  const xmlParts = scanArchiveXmlEntries(entries);
+  if (state.cursorStart) verifyCursorReferenceCount(state, xmlParts);
+  if (state.usesDisabledRunDirection) assertNeutralDirectionInSource(xmlParts, state.paragraphs);
+}
+
+function verifyCursorReferenceCount(state: TransferInspectionState, xmlParts: ReadonlyMap<string, string>): void {
+  if (!state.cursorRangeClosed) refuseTransfer('bookmark');
+  const mentions = [...xmlParts.values()].reduce((count, xml) => count + (xml.match(/_GoBack/g)?.length ?? 0), 0);
+  if (mentions !== 1) refuseTransfer('bookmark');
+}
+
+export async function inspectTransferXml(bytes: Buffer) {
+  const {body, entries} = await openTransferXml(bytes);
   const state: TransferInspectionState = {
     allowed: new Set<string>(),
     properties: new Set<string>(),
     paragraphs: [],
   };
-  for (const node of childElements(bodies[0])) {
+  for (const node of childElements(body)) {
     const tag = getTagName(node);
     if (tag === 'w:sectPr') continue;
     if (tag !== 'w:p') refuseTransfer();
     state.paragraphs.push(inspectParagraphElement(node, state));
   }
+  verifyTransferMetadata(state, entries);
   return {
     paragraphs: state.paragraphs,
     properties: [...state.properties].sort(),
