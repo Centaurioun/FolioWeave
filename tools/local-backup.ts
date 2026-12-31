@@ -15,7 +15,7 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
   'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
-  'reprovision-restored <restored-data-root> [--init-missing]';
+  'reprovision-restored <restored-data-root> [--init-missing] [--authority-root <dir>] [--approval-store <file>]';
 
 async function runVaultOperation(
   operation: string,
@@ -38,6 +38,40 @@ async function runVaultOperation(
   return false;
 }
 
+interface ReprovisionCliOptions {
+  initializeIfMissing: boolean;
+  authorityRoot?: string;
+  approvalStorePath?: string;
+}
+
+function parseReprovisionCliArgs(args: readonly string[]): ReprovisionCliOptions | null {
+  const parsed: ReprovisionCliOptions = { initializeIfMissing: false };
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--init-missing') {
+      if (parsed.initializeIfMissing) return null;
+      parsed.initializeIfMissing = true;
+      continue;
+    }
+    if (arg === '--authority-root') {
+      const value = args[index + 1];
+      if (!value || parsed.authorityRoot !== undefined) return null;
+      parsed.authorityRoot = value;
+      index += 1;
+      continue;
+    }
+    if (arg === '--approval-store') {
+      const value = args[index + 1];
+      if (!value || parsed.approvalStorePath !== undefined) return null;
+      parsed.approvalStorePath = value;
+      index += 1;
+      continue;
+    }
+    return null;
+  }
+  return parsed;
+}
+
 async function runMaintenanceOperation(
   operation: string,
   source: string,
@@ -49,10 +83,11 @@ async function runMaintenanceOperation(
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }
-  if (operation === 'reprovision-restored' && (!destination || destination === '--init-missing') && extra.length === 0) {
-    const result = await completeRestoreReprovision(source, {
-      initializeIfMissing: destination === '--init-missing',
-    });
+  if (operation === 'reprovision-restored') {
+    const reprovisionArgs = destination === undefined ? extra : [destination, ...extra];
+    const parsed = parseReprovisionCliArgs(reprovisionArgs);
+    if (!parsed) return false;
+    const result = await completeRestoreReprovision(source, parsed);
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }

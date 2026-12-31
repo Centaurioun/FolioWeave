@@ -19,6 +19,7 @@ import {
   RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
+  type AuthorizationBoundary,
   type LocalBackupOptions,
   type LocalBackupResult,
 } from './backup-contracts.ts';
@@ -290,10 +291,31 @@ export async function restoreLocalBackup(
   }
 }
 
+function buildRestoreStateMarkerPayload(
+  authorizationBoundary: AuthorizationBoundary | undefined,
+  now: (() => Date) | undefined,
+): Record<string, unknown> {
+  const restoredAt = (now ?? (() => new Date()))().toISOString();
+  return {
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId: randomUUID(),
+    authorizationResetRequired: true,
+    restoredAt,
+    ...(authorizationBoundary?.priorApprovalKeySha256
+      ? { priorApprovalKeySha256: authorizationBoundary.priorApprovalKeySha256 }
+      : {}),
+    ...(authorizationBoundary?.priorAuthorityGeneration
+      ? { priorAuthorityGeneration: authorizationBoundary.priorAuthorityGeneration }
+      : {}),
+  };
+}
+
 async function prepareAndSealStagedApplication(params: {
   payload: string;
   staged: string;
   files: Awaited<ReturnType<typeof validateApplicationBackupInventory>>['manifest']['files'];
+  authorizationBoundary?: AuthorizationBoundary;
   totalBytes: number;
   maxFiles: number;
   maxBytes: number;
@@ -302,7 +324,7 @@ async function prepareAndSealStagedApplication(params: {
   anchors: SealedRestoreAnchor[];
   projectStoreVerification: LocalBackupResult['projectStoreVerification'];
 }> {
-  const { payload, staged, files, totalBytes, maxFiles, maxBytes, options } = params;
+  const { payload, staged, files, authorizationBoundary, totalBytes, maxFiles, maxBytes, options } = params;
   const deltaState = await stageApplicationBackupFiles(
     payload, staged, files, maxBytes, totalBytes, options.onFileHashed,
   );
@@ -326,14 +348,10 @@ async function prepareAndSealStagedApplication(params: {
     onFileHashed: options.onFileHashed,
   });
 
+  const restoreStatePayload = buildRestoreStateMarkerPayload(authorizationBoundary, options.now);
   const restoreStateIdentity = await writePrivateFileWithIdentity(
     join(staged, APPLICATION_RESTORE_STATE),
-    Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })),
+    Buffer.from(JSON.stringify(restoreStatePayload)),
   );
   await syncTreeDirectories(staged);
 
@@ -391,6 +409,7 @@ export async function restoreApplicationBackup(
       payload,
       staged,
       files: manifest.files,
+      authorizationBoundary: manifest.authorizationBoundary,
       totalBytes,
       maxFiles,
       maxBytes,

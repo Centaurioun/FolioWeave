@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -9,6 +9,9 @@ import {
   type BackupPayloadFileEntry,
   type VerifiedFileDigest,
 } from '../backup-verifier.ts';
+import { inspectAuthorityStorage } from '../execution-authority-files.ts';
+import { inspectExecutionAuthority } from '../execution-authority-store.ts';
+import { loadNativeApprovalKey } from '../native-approval-key.ts';
 import { projectSourceBlobFileName } from '../project-store-contract.ts';
 import {
   APP_DISPOSITIONS,
@@ -24,6 +27,7 @@ import {
   SOURCES,
   WORKSPACE,
   type ApplicationTransferState,
+  type AuthorizationBoundary,
   type LocalBackupOptions,
   type LocalBackupResult,
 } from './backup-contracts.ts';
@@ -321,6 +325,34 @@ export async function createLocalBackup(
   }
 }
 
+async function capturePriorApprovalKeyDigest(source: string): Promise<string | undefined> {
+  const keyPath = join(source, 'native-approval-hmac.key');
+  if (!(await exists(keyPath))) return undefined;
+  const loadedKey = await loadNativeApprovalKey({
+    envKey: '',
+    dataRoot: source,
+    keyFile: keyPath,
+  });
+  if (!loadedKey) return undefined;
+  return createHash('sha256').update(loadedKey, 'utf8').digest('hex');
+}
+
+function capturePriorAuthorityGeneration(source: string): string | undefined {
+  const authorityRoot = join(source, 'execution-authority-v1');
+  if (inspectAuthorityStorage(authorityRoot) !== 'present') return undefined;
+  return inspectExecutionAuthority(authorityRoot).generation;
+}
+
+async function collectAuthorizationBoundary(source: string): Promise<AuthorizationBoundary | undefined> {
+  const priorApprovalKeySha256 = await capturePriorApprovalKeyDigest(source);
+  const priorAuthorityGeneration = capturePriorAuthorityGeneration(source);
+  if (!priorApprovalKeySha256 && !priorAuthorityGeneration) return undefined;
+  return {
+    ...(priorApprovalKeySha256 ? { priorApprovalKeySha256 } : {}),
+    ...(priorAuthorityGeneration ? { priorAuthorityGeneration } : {}),
+  };
+}
+
 /**
  * Creates a cold, application-wide snapshot of the three authoritative data stores.
  *
@@ -393,6 +425,7 @@ export async function createApplicationBackup(
       maxBytes,
     );
 
+    const authorizationBoundary = await collectAuthorizationBoundary(source);
     const manifest = ApplicationManifestSchema.parse({
       schemaVersion: 1,
       format: APPLICATION_FORMAT,
@@ -402,6 +435,7 @@ export async function createApplicationBackup(
       totalBytes: state.totalBytes,
       stores: APP_DISPOSITIONS,
       files: normalizedFiles,
+      ...(authorizationBoundary ? { authorizationBoundary } : {}),
     });
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
