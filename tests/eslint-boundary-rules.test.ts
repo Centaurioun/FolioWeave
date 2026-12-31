@@ -57,8 +57,8 @@ test('ESLint boundary rules reject packages/ai-provider and src/server imports i
     "import { createAiProvider } from '../../packages/ai-provider/src/index.ts';\nexport const x = createAiProvider;\n",
   );
   assert.ok(
-    aiProviderRelative.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2),
-    `Expected no-restricted-imports error for relative packages/ai-provider import, got: ${JSON.stringify(aiProviderRelative)}`,
+    aiProviderRelative.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary no-restricted-imports error for relative packages/ai-provider import, got: ${JSON.stringify(aiProviderRelative)}`,
   );
 
   const aiProviderAlias = await lintSynthetic(
@@ -66,8 +66,8 @@ test('ESLint boundary rules reject packages/ai-provider and src/server imports i
     "import { createAiProvider } from '@/packages/ai-provider/src/index.ts';\nexport const x = createAiProvider;\n",
   );
   assert.ok(
-    aiProviderAlias.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2),
-    `Expected no-restricted-imports error for alias packages/ai-provider import, got: ${JSON.stringify(aiProviderAlias)}`,
+    aiProviderAlias.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary no-restricted-imports error for alias packages/ai-provider import, got: ${JSON.stringify(aiProviderAlias)}`,
   );
 
   const serverRelative = await lintSynthetic(
@@ -75,8 +75,8 @@ test('ESLint boundary rules reject packages/ai-provider and src/server imports i
     "import { ProjectRepository } from '../server/repository.ts';\nexport const x = ProjectRepository;\n",
   );
   assert.ok(
-    serverRelative.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2),
-    `Expected no-restricted-imports error for relative src/server import, got: ${JSON.stringify(serverRelative)}`,
+    serverRelative.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary no-restricted-imports error for relative src/server import, got: ${JSON.stringify(serverRelative)}`,
   );
 
   const serverAlias = await lintSynthetic(
@@ -84,15 +84,15 @@ test('ESLint boundary rules reject packages/ai-provider and src/server imports i
     "import { ProjectRepository } from '@/src/server/repository.ts';\nexport const x = ProjectRepository;\n",
   );
   assert.ok(
-    serverAlias.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2),
-    `Expected no-restricted-imports error for alias src/server import, got: ${JSON.stringify(serverAlias)}`,
+    serverAlias.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary no-restricted-imports error for alias src/server import, got: ${JSON.stringify(serverAlias)}`,
   );
 });
 
-test('ESLint boundary rules allow valid browser globals in src/components/ and server-side ai-provider imports in src/server/', async () => {
+test('ESLint boundary rules allow valid browser globals, type-only server imports in src/components/, and server-side ai-provider imports in src/server/', async () => {
   const clientMessages = await lintSynthetic(
     'src/components/__synthetic-valid-client__.tsx',
-    'export function ReadHref() { return <span>{window.location.href}{document.title}</span>; }\n',
+    "import type { ProjectRepository } from '../server/repository.ts';\nexport type RepoType = ProjectRepository;\nexport function ReadHref() { return <span>{window.location.href}{document.title}</span>; }\n",
   );
   assert.deepEqual(clientMessages, []);
 

@@ -42,42 +42,65 @@ const createTsLanguageOptions = (plugins) => ({
 const tsLanguageOptions = createTsLanguageOptions(['typescript']);
 const tsxLanguageOptions = createTsLanguageOptions(['typescript', 'jsx']);
 
-const CLIENT_IMPORT_BOUNDARY_RULES = {
-  'no-restricted-imports': [
-    'error',
-    {
-      patterns: [
-        {
-          group: [
-            'src/server',
-            'src/server/**',
-            '**/src/server',
-            '**/src/server/**',
-            '@/src/server',
-            '@/src/server/**',
-            './server',
-            './server/**',
-            '../server',
-            '../server/**',
-          ],
-          message:
-            'Browser client modules under src/ must not import server-only modules from src/server/.',
+const SERVER_IMPORT_PATTERN =
+  /(?:^|\/)(?:src\/)?server(?:\/|$)|^\.\.?(?:\/\.\.)*\/server(?:\/|$)/;
+const AI_PROVIDER_IMPORT_PATTERN =
+  /(?:^|\/)packages\/ai-provider(?:\/|$)/;
+const ISOMORPHIC_SERVER_ALLOWLIST = new Set([
+  '../server/production/proof-review.ts',
+]);
+
+function isTypeOnlyImport(node) {
+  if (node.importKind === 'type') return true;
+  if (node.exportKind === 'type') return true;
+  if (Array.isArray(node.specifiers) && node.specifiers.length > 0) {
+    return node.specifiers.every((specifier) => specifier.importKind === 'type');
+  }
+  return false;
+}
+
+function getRestrictedImportMessage(source) {
+  if (ISOMORPHIC_SERVER_ALLOWLIST.has(source)) return null;
+  if (AI_PROVIDER_IMPORT_PATTERN.test(source)) {
+    return 'Browser client modules under src/ must not import server-only modules from packages/ai-provider/.';
+  }
+  if (SERVER_IMPORT_PATTERN.test(source)) {
+    return 'Browser client modules under src/ must not import server-only modules from src/server/.';
+  }
+  return null;
+}
+
+const boundaryPlugin = {
+  rules: {
+    'no-restricted-imports': {
+      meta: {
+        type: 'problem',
+        docs: {
+          description: 'Disallow runtime imports of server-only and AI provider modules in browser client code.',
         },
-        {
-          group: [
-            'packages/ai-provider',
-            'packages/ai-provider/**',
-            '**/packages/ai-provider',
-            '**/packages/ai-provider/**',
-            '@/packages/ai-provider',
-            '@/packages/ai-provider/**',
-          ],
-          message:
-            'Browser client modules under src/ must not import server-only modules from packages/ai-provider/.',
-        },
-      ],
+        schema: [],
+      },
+      create(context) {
+        function checkSource(node) {
+          if (!node.source || typeof node.source.value !== 'string') return;
+          if (isTypeOnlyImport(node)) return;
+          const message = getRestrictedImportMessage(node.source.value);
+          if (message) {
+            context.report({ node, message });
+          }
+        }
+        return {
+          ImportDeclaration: checkSource,
+          ExportNamedDeclaration: checkSource,
+          ExportAllDeclaration: checkSource,
+        };
+      },
     },
-  ],
+  },
+};
+
+const CLIENT_IMPORT_BOUNDARY_RULES = {
+  'folioweave-boundary/no-restricted-imports': 'error',
 };
 
 export default [
@@ -118,12 +141,14 @@ export default [
   {
     files: ['src/**/*.ts'],
     ignores: ['src/server/**'],
+    plugins: { 'folioweave-boundary': boundaryPlugin },
     languageOptions: tsLanguageOptions,
     rules: CLIENT_IMPORT_BOUNDARY_RULES,
   },
   {
     files: ['src/**/*.tsx'],
     ignores: ['src/server/**'],
+    plugins: { 'folioweave-boundary': boundaryPlugin },
     languageOptions: tsxLanguageOptions,
     rules: CLIENT_IMPORT_BOUNDARY_RULES,
   },

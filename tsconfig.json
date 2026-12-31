@@ -16,7 +16,7 @@
     "moduleResolution": "bundler",
     "isolatedModules": true,
     "moduleDetection": "force",
-    "allowJs": false,
+    "allowJs": true,
     "jsx": "react-jsx",
     "paths": {
       "@/*": [

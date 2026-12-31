@@ -5,7 +5,7 @@ import {
   scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
-import { buildDocxContentLedgerFromEntries, DocxContentLedger } from '../content-ledger.ts';
+import { buildDocxContentLedgerFromEntries, type ContentLedgerBlock, type DocxContentLedger } from '../content-ledger.ts';
 import type { OrderedXmlNode } from '../ooxml-traversal.ts';
 import { parseSafeDocxXml } from '../safe-xml-parser.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
@@ -55,302 +55,228 @@ function digest(data: string | Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-/**
- * Unified production-oriented DOCX Fidelity Compiler pipeline.
- *
- * Unifies the PR #20 Content Ledger and PR #39 preparation modules into a
- * deterministic, typed DOCX-to-native-placement intermediate representation (IR),
- * comprehensive loss accounting report, and PR #40 compatible native placement plan.
- */
-export async function compileDocxFidelity(
-  docxBuffer: Buffer,
-  options: DocxFidelityCompilerOptions = {},
-): Promise<DocxFidelityCompilationResult> {
-  const initialHash = digest(docxBuffer);
-
-  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
-  const limits: ZipSecurityLimits = {
-    archiveLabel: 'DOCX',
-    maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
-    maxUncompressedBytes: maxUncompressed,
-    maxSingleEntryUncompressedBytes:
-      options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
-    maxEntries: options.maxEntries ?? 1000,
-    maxCompressionRatio: options.maxCompressionRatio ?? 120,
-  };
-
-  // 1. Unpack ZIP and validate security invariants
-  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
-  if (!entries.has('word/document.xml')) {
-    throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
-  }
-
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
-
-  // 2. Parse word/document.xml once with gated entity decoding and share validated entries + AST with the content ledger
-  const docXml = decodedXmlEntries.get('word/document.xml')!;
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(docXml, 'word/document.xml');
+function extractTableXmlByOrder(parsedDoc: XmlNode[]): Map<number, string> {
   const xmlBuilder = new XMLBuilder({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     preserveOrder: true,
     processEntities: true,
   });
-
-  // 3. Build base content ledger (PR #20 + PR #39) from pre-validated entries and AST
-  const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
-    {
-      entries,
-      sourceBytesSha256: initialHash,
-      byteLength: docxBuffer.length,
-      parsedDocumentXml: parsedDoc,
-    },
-    {
-      articleId: options.articleId,
-      sourceFileId: options.sourceFileId,
-      fileName: options.fileName,
-    },
-  );
-
-  // Extract table XML nodes in exact body child order from the same parsed AST
   let bodyNode: XmlNode | undefined;
   for (const root of parsedDoc) {
-    for (const child of children(root)) {
-      if (is(child, 'body')) {
-        bodyNode = child;
-        break;
-      }
-    }
+    bodyNode = children(root).find((child) => is(child, 'body'));
     if (bodyNode) break;
   }
-
   const tableXmlByOrder = new Map<number, string>();
-  if (bodyNode) {
-    let childOrder = 0;
-    for (const child of children(bodyNode)) {
-      if ('#text' in child || is(child, 'sectPr')) continue;
-      if (is(child, 'tbl')) {
-        const tableXml = xmlBuilder.build([child]);
-        tableXmlByOrder.set(childOrder, tableXml);
-      }
-      childOrder += 1;
+  if (!bodyNode) return tableXmlByOrder;
+  let childOrder = 0;
+  for (const child of children(bodyNode)) {
+    if ('#text' in child || is(child, 'sectPr')) continue;
+    if (is(child, 'tbl')) tableXmlByOrder.set(childOrder, xmlBuilder.build([child]));
+    childOrder += 1;
+  }
+  return tableXmlByOrder;
+}
+
+function compileParagraphRuns(
+  block: ContentLedgerBlock,
+  unsupportedConstructs: string[],
+  currentClass: DocxFidelityParagraphBlock['classification'],
+): { runs: DocxFidelityRun[]; classification: DocxFidelityParagraphBlock['classification'] } {
+  if (block.runs.length === 0 && block.text.length > 0) {
+    return { runs: [], classification: 'unsupported' };
+  }
+  try {
+    const mapping = prepareCharacterRunMapping(block);
+    const runs = mapping.runs.map((r) => ({
+      id: r.id ?? `${block.id}:run-${r.sourceOrder}`,
+      sourceOrder: r.sourceOrder,
+      text: r.text,
+      startUtf16: r.startUtf16,
+      endUtf16: r.endUtf16,
+      startCodePoint: r.startCodePoint,
+      endCodePoint: r.endCodePoint,
+      formatting: {
+        bold: r.formatting.bold,
+        italic: r.formatting.italic,
+        underline: r.formatting.underline,
+        characterStyle: r.formatting.characterStyle,
+      },
+      ...(r.formattingHints ? { formattingHints: { ...r.formattingHints } } : {}),
+      revision: r.revision ?? null,
+    }));
+    return { runs, classification: currentClass };
+  } catch (err: unknown) {
+    unsupportedConstructs.push(`character-run-mapping-failure:${err instanceof Error ? err.message : String(err)}`);
+    return { runs: [], classification: 'unsupported' };
+  }
+}
+
+function compileParagraphFields(
+  block: ContentLedgerBlock,
+  unsupportedConstructs: string[],
+  currentClass: DocxFidelityParagraphBlock['classification'],
+): { fieldReferences: DocxFidelityFieldReference[]; classification: DocxFidelityParagraphBlock['classification'] } {
+  let classification = currentClass;
+  const fieldReferences: DocxFidelityFieldReference[] = [];
+  for (const fieldRef of block.fieldReferences ?? []) {
+    const prepared = prepareDocxFieldReference(
+      {
+        instruction: fieldRef.instruction,
+        cachedResult: fieldRef.cachedResult,
+        startUtf16: fieldRef.startUtf16,
+        startCodePoint: fieldRef.startCodePoint,
+        sourcePath: fieldRef.sourcePath,
+        revision: fieldRef.revision,
+      },
+      block.text,
+    );
+    if (prepared.classification === 'unsupported') {
+      classification = 'unsupported';
+      if (prepared.reason) unsupportedConstructs.push(prepared.reason);
+    } else if (prepared.classification === 'review-required') {
+      if (classification === 'supported-text') classification = 'review-required';
+      if (prepared.reason) unsupportedConstructs.push(prepared.reason);
     }
+    fieldReferences.push({
+      instruction: fieldRef.instruction,
+      kind: prepared.kind,
+      displayText: prepared.displayText,
+      target: prepared.target,
+      range: prepared.range,
+      classification: prepared.classification,
+      sourcePath: prepared.sourcePath,
+      revision: prepared.revision,
+      reason: prepared.reason,
+    });
+  }
+  return { fieldReferences, classification };
+}
+
+function compileParagraphBlock(block: ContentLedgerBlock): DocxFidelityParagraphBlock {
+  const unsupportedConstructs = [...block.unsupportedConstructs];
+  let classification = block.classification;
+
+  const charStyles = new Set(
+    block.runs.map((r) => r.formatting.characterStyle).filter((s): s is string => s !== null),
+  );
+  if (charStyles.size > 0) {
+    if (classification === 'supported-text') classification = 'review-required';
+    unsupportedConstructs.push(
+      ...[...charStyles].map((style) => `character-style-not-representable-in-native-placement:${style}`),
+    );
+  }
+  if (block.hyperlinks.length > 0) {
+    if (classification === 'supported-text') classification = 'review-required';
+    unsupportedConstructs.push('hyperlink-not-representable-in-native-placement');
   }
 
-  // 4. Compile blocks into IR blocks
-  const irBlocks: DocxFidelityBlock[] = [];
+  const runOutcome = compileParagraphRuns(block, unsupportedConstructs, classification);
+  const fieldOutcome = compileParagraphFields(block, unsupportedConstructs, runOutcome.classification);
 
-  for (const block of ledger.blocks) {
-    if (block.kind === 'paragraph') {
-      // Paragraph preparation
-      const unsupportedConstructs = [...block.unsupportedConstructs];
-      let classification = block.classification;
+  const noteReferences: DocxFidelityNoteReferenceRef[] = block.noteReferences.map((ref) => ({
+    kind: ref.kind,
+    noteId: ref.noteId,
+    anchorUtf16: ref.startUtf16,
+    anchorCodePoint: Array.from(block.text.slice(0, ref.startUtf16)).length,
+    sourcePath: ref.sourcePath,
+  }));
+  const hyperlinks: DocxFidelityHyperlink[] = block.hyperlinks.map((h) => ({
+    relationshipId: h.relationshipId,
+    target: h.target,
+    displayText: h.displayText,
+    startUtf16: h.startUtf16,
+    endUtf16: h.endUtf16,
+    sourcePath: h.sourcePath,
+  }));
+  const media: DocxFidelityMediaOccurrence[] = block.media.map((m) => ({
+    sourceBlockId: block.id,
+    sourceOrder: block.sourceOrder,
+    sourcePath: block.sourcePath,
+    relationshipId: m.relationshipId,
+  }));
+  const revisions: DocxFidelityRevision[] = block.revisions.map((rev) => ({
+    kind: rev.kind,
+    revisionId: rev.revisionId,
+    author: rev.author,
+    date: rev.date,
+    text: rev.text,
+    startUtf16: rev.startUtf16,
+    endUtf16: rev.endUtf16,
+    sourcePath: rev.sourcePath,
+  }));
 
-      // The PR #40 placement contract carries bold/italic/underline only. Keep
-      // character styles in the fidelity IR, but require review before placing
-      // them so style names are never silently dropped.
-      const unrepresentedCharacterStyles = new Set(
-        block.runs
-          .map((run) => run.formatting.characterStyle)
-          .filter((style): style is string => style !== null),
-      );
-      if (unrepresentedCharacterStyles.size > 0) {
-        if (classification === 'supported-text') classification = 'review-required';
-        unsupportedConstructs.push(
-          ...[...unrepresentedCharacterStyles].map(
-            (style) => `character-style-not-representable-in-native-placement:${style}`,
-          ),
-        );
-      }
+  return {
+    kind: 'paragraph',
+    id: block.id,
+    sourceOrder: block.sourceOrder,
+    sourcePart: block.sourcePart,
+    sourcePath: block.sourcePath,
+    styleName: block.styleName,
+    text: block.text,
+    codePointCount: Array.from(block.text).length,
+    runs: runOutcome.runs,
+    hyperlinks,
+    fieldReferences: fieldOutcome.fieldReferences,
+    noteReferences,
+    media,
+    revisions,
+    classification: fieldOutcome.classification,
+    unsupportedConstructs: [...new Set(unsupportedConstructs)],
+  };
+}
 
-      // Hyperlink targets and ranges are represented in the IR, but not in the
-      // PR #40 placement block. Require review for every such paragraph.
-      if (block.hyperlinks.length > 0) {
-        if (classification === 'supported-text') classification = 'review-required';
-        unsupportedConstructs.push('hyperlink-not-representable-in-native-placement');
-      }
-
-      let runs: DocxFidelityRun[] = [];
-      if (block.runs.length > 0 || block.text.length === 0) {
-        try {
-          const mapping = prepareCharacterRunMapping(block);
-          runs = mapping.runs.map((r) => ({
-            id: r.id ?? `${block.id}:run-${r.sourceOrder}`,
-            sourceOrder: r.sourceOrder,
-            text: r.text,
-            startUtf16: r.startUtf16,
-            endUtf16: r.endUtf16,
-            startCodePoint: r.startCodePoint,
-            endCodePoint: r.endCodePoint,
-            formatting: {
-              bold: r.formatting.bold,
-              italic: r.formatting.italic,
-              underline: r.formatting.underline,
-              characterStyle: r.formatting.characterStyle,
-            },
-            revision: r.revision ?? null,
-          }));
-        } catch (err: unknown) {
-          classification = 'unsupported';
-          unsupportedConstructs.push(
-            `character-run-mapping-failure:${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      } else if (block.text.length > 0) {
-        // Runs do not exist for unmodeled parts
-        classification = 'unsupported';
-      }
-
-      // Inline field references
-      const fieldReferences: DocxFidelityFieldReference[] = [];
-      for (const fieldRef of block.fieldReferences ?? []) {
-        const prepared = prepareDocxFieldReference(
-          {
-            instruction: fieldRef.instruction,
-            cachedResult: fieldRef.cachedResult,
-            startUtf16: fieldRef.startUtf16,
-            startCodePoint: fieldRef.startCodePoint,
-            sourcePath: fieldRef.sourcePath,
-            revision: fieldRef.revision,
-          },
-          block.text,
-        );
-
-        if (prepared.classification === 'unsupported') {
-          classification = 'unsupported';
-          if (prepared.reason) unsupportedConstructs.push(prepared.reason);
-        } else if (prepared.classification === 'review-required') {
-          if (classification === 'supported-text') classification = 'review-required';
-          if (prepared.reason) unsupportedConstructs.push(prepared.reason);
-        }
-
-        fieldReferences.push({
-          instruction: fieldRef.instruction,
-          kind: prepared.kind,
-          displayText: prepared.displayText,
-          target: prepared.target,
-          range: prepared.range,
-          classification: prepared.classification,
-          sourcePath: prepared.sourcePath,
-          revision: prepared.revision,
-          reason: prepared.reason,
-        });
-      }
-
-      // Note references
-      const noteReferences: DocxFidelityNoteReferenceRef[] = block.noteReferences.map((ref) => ({
-        kind: ref.kind,
-        noteId: ref.noteId,
-        anchorUtf16: ref.startUtf16,
-        anchorCodePoint: Array.from(block.text.slice(0, ref.startUtf16)).length,
-        sourcePath: ref.sourcePath,
-      }));
-
-      // Hyperlinks
-      const hyperlinks: DocxFidelityHyperlink[] = block.hyperlinks.map((h) => ({
-        relationshipId: h.relationshipId,
-        target: h.target,
-        displayText: h.displayText,
-        startUtf16: h.startUtf16,
-        endUtf16: h.endUtf16,
-        sourcePath: h.sourcePath,
-      }));
-
-      // Media occurrences
-      const media: DocxFidelityMediaOccurrence[] = block.media.map((m) => ({
-        sourceBlockId: block.id,
-        sourceOrder: block.sourceOrder,
-        sourcePath: block.sourcePath,
-        relationshipId: m.relationshipId,
-      }));
-
-      // Tracked revisions
-      const revisions: DocxFidelityRevision[] = block.revisions.map((rev) => ({
-        kind: rev.kind,
-        revisionId: rev.revisionId,
-        author: rev.author,
-        date: rev.date,
-        text: rev.text,
-        startUtf16: rev.startUtf16,
-        endUtf16: rev.endUtf16,
-        sourcePath: rev.sourcePath,
-      }));
-
-      const codePointCount = Array.from(block.text).length;
-
-      const paragraphBlock: DocxFidelityParagraphBlock = {
-        kind: 'paragraph',
-        id: block.id,
-        sourceOrder: block.sourceOrder,
-        sourcePart: block.sourcePart,
-        sourcePath: block.sourcePath,
-        styleName: block.styleName,
-        text: block.text,
-        codePointCount,
-        runs,
-        hyperlinks,
-        fieldReferences,
-        noteReferences,
-        media,
-        revisions,
-        classification,
-        unsupportedConstructs: [...new Set(unsupportedConstructs)],
+function compileTableBlock(block: ContentLedgerBlock, tableXmlByOrder: ReadonlyMap<number, string>): DocxFidelityTableBlock {
+  const tableXml = tableXmlByOrder.get(block.sourceOrder) ?? '<w:tbl></w:tbl>';
+  const preparedTable = block.table
+    ? prepareDocxTablePlacement(tableXml, block.table)
+    : {
+        classification: 'unsupported' as const,
+        nativePlacement: 'blocked-goal-a' as const,
+        rows: [],
+        unsupportedConstructs: ['table-ledger-missing'],
       };
+  return {
+    kind: 'table',
+    id: block.id,
+    sourceOrder: block.sourceOrder,
+    sourcePart: block.sourcePart,
+    sourcePath: block.sourcePath,
+    text: block.text,
+    table: preparedTable,
+    classification: preparedTable.classification,
+    unsupportedConstructs: [...new Set([...block.unsupportedConstructs, ...preparedTable.unsupportedConstructs])],
+  };
+}
 
-      irBlocks.push(paragraphBlock);
-    } else if (block.kind === 'table') {
-      // Table preparation
-      const tableXml = tableXmlByOrder.get(block.sourceOrder) ?? '<w:tbl></w:tbl>';
-      const preparedTable = block.table
-        ? prepareDocxTablePlacement(tableXml, block.table)
-        : {
-            classification: 'unsupported' as const,
-            nativePlacement: 'blocked-goal-a' as const,
-            rows: [],
-            unsupportedConstructs: ['table-ledger-missing'],
-          };
+function compileLedgerBlock(
+  block: ContentLedgerBlock,
+  tableXmlByOrder: ReadonlyMap<number, string>,
+): DocxFidelityBlock {
+  if (block.kind === 'paragraph') return compileParagraphBlock(block);
+  if (block.kind === 'table') return compileTableBlock(block, tableXmlByOrder);
+  const unsupportedBlock: DocxFidelityUnsupportedBlock = {
+    kind: 'unsupported',
+    id: block.id,
+    sourceOrder: block.sourceOrder,
+    sourcePart: block.sourcePart,
+    sourcePath: block.sourcePath,
+    text: block.text,
+    construct: block.unsupportedConstructs[0] ?? 'unsupported-block',
+    evidenceText: block.text || null,
+    classification: 'unsupported',
+    unsupportedConstructs: block.unsupportedConstructs,
+  };
+  return unsupportedBlock;
+}
 
-      const tableBlock: DocxFidelityTableBlock = {
-        kind: 'table',
-        id: block.id,
-        sourceOrder: block.sourceOrder,
-        sourcePart: block.sourcePart,
-        sourcePath: block.sourcePath,
-        text: block.text,
-        table: preparedTable,
-        classification: preparedTable.classification,
-        unsupportedConstructs: [...new Set([...block.unsupportedConstructs, ...preparedTable.unsupportedConstructs])],
-      };
-
-      irBlocks.push(tableBlock);
-    } else {
-      // Fallback for any other block kind
-      const unsupportedBlock: DocxFidelityUnsupportedBlock = {
-        kind: 'unsupported',
-        id: block.id,
-        sourceOrder: block.sourceOrder,
-        sourcePart: block.sourcePart,
-        sourcePath: block.sourcePath,
-        text: block.text,
-        construct: block.unsupportedConstructs[0] ?? 'unsupported-block',
-        evidenceText: block.text || null,
-        classification: 'unsupported',
-        unsupportedConstructs: block.unsupportedConstructs,
-      };
-
-      irBlocks.push(unsupportedBlock);
-    }
-  }
-
-  // 5. Notes Preparation (PR #39 note-preparation)
-  const notePrep = prepareDocxNotePlacement(ledger);
-
-  // 6. Media Library Preparation (PR #39 media-preparation)
-  const mediaLibrary = buildDocxMediaLibrary(ledger, {
-    rightsBySha256: options.rightsBySha256,
-  });
-
-  // 7. Assemble DocxFidelityIR
+function assembleFidelityIr(params: {
+  ledger: DocxContentLedger;
+  irBlocks: DocxFidelityBlock[];
+  notePrep: ReturnType<typeof prepareDocxNotePlacement>;
+  mediaLibrary: ReturnType<typeof buildDocxMediaLibrary>;
+}): DocxFidelityIR {
+  const { ledger, irBlocks, notePrep, mediaLibrary } = params;
   const totalCharacters = irBlocks.reduce((sum, b) => sum + b.text.length, 0);
   const totalCodePoints = irBlocks.reduce((sum, b) => sum + Array.from(b.text).length, 0);
   const totalRuns = irBlocks.reduce((sum, b) => (b.kind === 'paragraph' ? sum + b.runs.length : sum), 0);
@@ -359,7 +285,7 @@ export async function compileDocxFidelity(
     0,
   );
 
-  const ir: DocxFidelityIR = {
+  return {
     schemaVersion: SCHEMA_VERSION,
     format: 'folioweave-docx-fidelity-ir',
     source: {
@@ -397,31 +323,55 @@ export async function compileDocxFidelity(
       fieldReferenceCount,
     },
   };
+}
 
-  // 8. Generate Loss Report
-  const lossReport = generateDocxLossReport({
-    ledger,
-    blocks: irBlocks,
-    notes: notePrep,
-    mediaLibrary,
-  });
+/**
+ * Unified production-oriented DOCX Fidelity Compiler pipeline.
+ */
+export async function compileDocxFidelity(
+  docxBuffer: Buffer,
+  options: DocxFidelityCompilerOptions = {},
+): Promise<DocxFidelityCompilationResult> {
+  const initialHash = digest(docxBuffer);
+  const maxUncompressed = options.maxUncompressedBytes ?? 60 * 1024 * 1024;
+  const limits: ZipSecurityLimits = {
+    archiveLabel: 'DOCX',
+    maxCompressedBytes: options.maxCompressedBytes ?? 25 * 1024 * 1024,
+    maxUncompressedBytes: maxUncompressed,
+    maxSingleEntryUncompressedBytes:
+      options.maxSingleEntryUncompressedBytes ?? Math.min(maxUncompressed, 25 * 1024 * 1024),
+    maxEntries: options.maxEntries ?? 1000,
+    maxCompressionRatio: options.maxCompressionRatio ?? 120,
+  };
 
-  // 9. Generate Native Placement Plan
+  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
+  if (!entries.has('word/document.xml')) {
+    throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
+  }
+  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+  const parsedDoc = parseSafeDocxXml<XmlNode[]>(decodedXmlEntries.get('word/document.xml')!, 'word/document.xml');
+
+  const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
+    { entries, sourceBytesSha256: initialHash, byteLength: docxBuffer.length, parsedDocumentXml: parsedDoc },
+    { articleId: options.articleId, sourceFileId: options.sourceFileId, fileName: options.fileName },
+  );
+
+  const tableXmlByOrder = extractTableXmlByOrder(parsedDoc);
+  const irBlocks = ledger.blocks.map((block) => compileLedgerBlock(block, tableXmlByOrder));
+  const notePrep = prepareDocxNotePlacement(ledger);
+  const mediaLibrary = buildDocxMediaLibrary(ledger, { rightsBySha256: options.rightsBySha256 });
+  const ir = assembleFidelityIr({ ledger, irBlocks, notePrep, mediaLibrary });
+  const lossReport = generateDocxLossReport({ ledger, blocks: irBlocks, notes: notePrep, mediaLibrary });
   const placementPlan = generateDocxNativePlacementPlan(ir, lossReport);
 
-  // 10. Verify source immutability invariant
-  const finalHash = digest(docxBuffer);
-  if (finalHash !== initialHash) {
+  if (digest(docxBuffer) !== initialHash) {
     throw new Error('IMMUTABILITY_VIOLATION: Kaynak DOCX baytları derleme sırasında değiştirildi.');
   }
 
-  // 11. Validate all schemas and return result
-  const result: DocxFidelityCompilationResult = {
+  return DocxFidelityCompilationResultSchema.parse({
     ir,
     lossReport,
     placementPlan,
     compilationTimestamp: new Date().toISOString(),
-  };
-
-  return DocxFidelityCompilationResultSchema.parse(result);
+  });
 }
