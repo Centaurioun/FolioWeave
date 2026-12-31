@@ -2,14 +2,22 @@ import { createHash } from 'node:crypto';
 import { mkdir, realpath, open, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
+import {
+  NativeImageCropBoundsSchema,
+  SUPPORTED_NON_FONT_LINK_EXTENSIONS,
+} from '@folioweave/contracts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from './appleevent-runner.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const ImageInstruction = z.object({
-  frameRef: hash, sha256: hash, ext: z.enum(['jpg','png']), fit: z.enum(['cover','contain']),
+  frameRef: hash, sha256: hash, ext: z.enum(SUPPORTED_NON_FONT_LINK_EXTENSIONS), fit: z.enum(['cover','contain']),
   emptyGraphicRectangle:z.literal(true).optional(),
   pageIndex: z.number().int().nonnegative(), originalName: z.string().min(1).max(255).regex(/^[^/\\:\x00-\x1f]+$/),
   rect: z.tuple([z.number().finite(), z.number().finite(), z.number().finite(), z.number().finite()]),
+  minimumPpi: z.number().positive().finite().optional(),
+  captionText: z.string().max(1024).optional(),
+  creditText: z.string().max(512).optional(),
+  articleId: z.string().trim().min(1).max(160).optional(),
 }).strict();
 export type ImageInstruction = z.infer<typeof ImageInstruction>;
 export type NativeImages = { instructions: ImageInstruction[]; assets: Map<string, Buffer> };
@@ -65,7 +73,11 @@ export async function placeOrInspectImages(runner: AppleEventScriptRunner, runDi
     documentId: z.coerce.string(), applied: z.boolean(), frames: z.array(z.object({
       frameRef: hash, sha256: hash, pageIndex: z.number().int().nonnegative(),
       bounds: z.array(z.number().finite()).length(4), graphic: z.array(z.number().finite()).length(4),
-    })).max(100) }).parse(response.parsedResult);
+      measuredEffectivePpi: z.number().positive().finite().optional(),
+      cropBounds: NativeImageCropBoundsSchema.optional(),
+      captionText: z.string().max(1024).optional(),
+      creditText: z.string().max(512).optional(),
+    })).max(4997) }).parse(response.parsedResult);
   if (result.documentId !== String(doc.nativeDocumentId) || result.applied !== apply ||
       result.frames.length !== images.instructions.length || result.frames.some((f,i) => {
         const r = images.instructions[i];

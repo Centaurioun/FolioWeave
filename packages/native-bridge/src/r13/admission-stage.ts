@@ -112,7 +112,7 @@ function requiresIssueOutputScopeCheck(request: NativePublishingRequest, operati
 
 function assertValidIssueImagesScope(images: NativePublishingRequest['issueImages']): void {
   if (!images) return;
-  if (images.instructions.length === 0 || images.instructions.length > 100) {
+  if (images.instructions.length === 0 || images.instructions.length > 4997) {
     throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
   }
 }

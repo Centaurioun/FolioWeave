@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { NativeFontReconciliationEntrySchema } from '@folioweave/contracts';
 
 export type ComposedIdmlVerificationErrorCode =
   | 'NATIVE_COMPOSED_INSPECTION_FAILED'
@@ -140,6 +141,7 @@ export const NativeComposedInspectionReportSchema = z.object({
   textFrames: z.array(NativeComposedTextFrameSchema),
   stories: z.array(NativeComposedStorySchema),
   fonts: z.array(NativeComposedFontSchema),
+  fontReconciliation: z.array(NativeFontReconciliationEntrySchema).optional(),
   preflightSummary: z.object({
     hasOverset: z.boolean(),
     oversetStoryIds: z.array(NativeIdSchema),

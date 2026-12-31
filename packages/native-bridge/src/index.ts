@@ -36,4 +36,29 @@ export {
   renderProofPage,
   summarizePdfFonts,
 } from './r05/pdf-inspector.ts';
-export { LinkRoots } from './r12/native-verification-contracts.ts';
+export {
+  ComposedIdmlVerificationError,
+  LinkRoots,
+  NativeComposedInspectionReportSchema,
+} from './r12/native-verification-contracts.ts';
+export * from './indesign-discovery.ts';
+export * from './live-bridge-status.ts';
+export {
+  adjustStoryFit,
+  applySelectiveStoryRevision,
+  composeMultiArticle,
+  exportIdmlFromIndd,
+  reconcileTimedOutStepArtifacts,
+  saveAndVerifyReopenInddDerivative,
+  updateTocAndFolios,
+  type ComposeMultiArticleBlockInput,
+  type ComposeMultiArticleInput,
+  type ComposeMultiArticleReceipt,
+  type ExportIdmlFromInddInput,
+  type ExportIdmlFromInddReceipt,
+  type TimedOutStepReconciliationResult,
+} from './r14/native-composition-primitives.ts';
+export type {
+  ReconciledOutputObservation,
+  ReconcileTimedOutStepInput,
+} from './r14/timeout-reconciliation.ts';

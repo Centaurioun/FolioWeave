@@ -15,6 +15,7 @@ import {
   COORDINATED_HOST_LOCK_PATH,
   type HostLockEscalationDiagnostics,
   type HostLockPayload,
+  DEFAULT_INDESIGN_APP_NAME,
 } from '@folioweave/native-bridge';
 
 test('reserved host identity is exact and a live owner cannot be recovered', async () => {
@@ -220,7 +221,7 @@ test('Durable Host Lock: stale lock reconciliation handler permits reclamation',
       pid: deadPid,
       worktreePath: tempDir,
       sessionId: 'session-old-123',
-      hostIdentity: 'Adobe InDesign 2026',
+      hostIdentity: DEFAULT_INDESIGN_APP_NAME,
       jobId: 'old-dead-job',
       acquiredAt: new Date(Date.now() - 3600_000).toISOString(),
       heartbeatAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -256,7 +257,7 @@ test('Durable Host Lock: stale callback cannot erase uncertain durable barriers'
       const lockFilePath = path.join(tempDir, `${state}.lock`);
       const payload: HostLockPayload = {
         lockId: `stale-${state}`, pid: 99999999, worktreePath: tempDir,
-        sessionId: `session-${state}`, hostIdentity: 'Adobe InDesign 2026',
+        sessionId: `session-${state}`, hostIdentity: DEFAULT_INDESIGN_APP_NAME,
         jobId: `job-${state}`, acquiredAt: new Date(Date.now() - 3_600_000).toISOString(),
         heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(), state,
       };
@@ -320,7 +321,7 @@ test('Durable Host Lock: dead PID and expired heartbeat retain barrier and block
       pid: deadPid,
       worktreePath: tempDir,
       sessionId: 'session-barrier-123',
-      hostIdentity: 'Adobe InDesign 2026',
+      hostIdentity: DEFAULT_INDESIGN_APP_NAME,
       jobId: 'crashed-job-with-barrier',
       acquiredAt: new Date(Date.now() - 3600_000).toISOString(),
       heartbeatAt: new Date(Date.now() - 3600_000).toISOString(),
@@ -490,7 +491,7 @@ test('Durable Host Lock: raced reconcileStaleLock does not unlink replacement lo
       pid: 99999999,
       worktreePath: tempDir,
       sessionId: 'session-old',
-      hostIdentity: 'Adobe InDesign 2026',
+      hostIdentity: DEFAULT_INDESIGN_APP_NAME,
       jobId: 'old-dead-job',
       acquiredAt: new Date(Date.now() - 3_600_000).toISOString(),
       heartbeatAt: new Date(Date.now() - 3_600_000).toISOString(),
