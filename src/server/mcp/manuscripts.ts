@@ -1,3 +1,5 @@
+import { returnedWordReview } from '../production/returned-word.ts';
+import { editableWord } from '../production/editable-word.ts';
 import { wordReviewMaterial } from '../word-review-material.ts';
 import { compareManuscripts } from '../manuscript-revisions.ts';
 import { SafeIssuePlanIdSchema } from '../../../packages/contracts/src/index.ts';
@@ -31,15 +33,29 @@ function slicePage<T>(items: T[], scope: string, options: { offset: number; limi
 }
 
 export function registerManuscriptTools(server: McpServer, read: () => Promise<ProjectRepository>) {
+  server.registerTool('compare_returned_word_story',{
+    description:'Compare Word text, simple table cells and inline note anchors against one active returned IDML story. No prose returned. This is not native or formatting verification.',
+    annotations:hints,inputSchema:z.object({projectId:identifier,fileId:identifier,sourceSha256:digest,
+      layoutFileId:identifier,layoutSha256:digest,storyRef:digest}).strict(),
+  },async input=>{
+    try { return reply(await returnedWordReview(await read(),input)); }
+    catch { return reply('RETURNED_STORY_REQUIRES_REVIEW',true); }
+  });
   server.registerTool('inspect_word_objects', {
     title: 'Locate Word notes, tables, media, revisions and link references',
     description: 'Use findings for unplaced Word structures across parts and paragraphs for source text hashes, whitespace and compiler alignment. Does not return manuscript text or open links. Project media matches compare stored digests only. Placement and reproduction rights are not implied.',
     annotations: hints, inputSchema: z.object({ projectId: identifier, fileId: identifier, sourceSha256: digest,
-      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'findings']), ...page }).strict(),
+      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'findings','readback']), ...page }).strict(),
   }, async options => {
     try {
       const material = await wordReviewMaterial(await read(), options.projectId, options.fileId, options.sourceSha256);
       const { editorialFindings, ...summary } = material.summary;
+      if(options.view==='readback'){
+        const result=editableWord(material);
+        if(!result.rtf) return reply({reason:result.reason,position:result.position,editorReviewRequired:true});
+        const items=slicePage(result.issues,JSON.stringify([options.projectId,options.fileId,options.sourceSha256,result.readback]),options);
+        return items?reply({readback:result.readback,...items,editorReviewRequired:true}):reply('RESTART_PAGINATION',true);
+      }
       const rows = options.view === 'findings' ? editorialFindings : material[options.view];
       const result = slicePage<unknown>(rows, JSON.stringify([options.projectId, options.fileId,
         options.sourceSha256, options.view, material.lossReportDigest]), options);

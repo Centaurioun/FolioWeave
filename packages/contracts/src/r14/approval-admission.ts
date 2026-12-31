@@ -34,16 +34,28 @@ export function haveMatchingNativeAuthorityContractReferences(
     left.schemaFingerprint === right.schemaFingerprint;
 }
 
+function isUnboundLegacyProducerInput(input: {
+  contract?: NativeAuthorityContractReference;
+  producer?: NativePublishingProducer;
+  producerBindingSha256?: string;
+}): boolean {
+  return input.contract === undefined && input.producer === undefined && input.producerBindingSha256 === undefined;
+}
+
+function matchesNativeAuthorityContract(contract?: NativeAuthorityContractReference): boolean {
+  return contract?.contractId === NATIVE_AUTHORITY_CONTRACT_ID &&
+    contract.contractVersion === NATIVE_AUTHORITY_CONTRACT_VERSION &&
+    contract.schemaFingerprint === NATIVE_AUTHORITY_SCHEMA_FINGERPRINT;
+}
+
 export function isValidNativeProducerAuthority(input: {
   contract?: NativeAuthorityContractReference;
   producer?: NativePublishingProducer;
   producerBindingSha256?: string;
   allowLegacyV1?: boolean;
 }): boolean {
-  if (input.allowLegacyV1 && input.contract === undefined && input.producer === undefined && input.producerBindingSha256 === undefined) return true;
-  if (input.contract?.contractId !== NATIVE_AUTHORITY_CONTRACT_ID ||
-      input.contract.contractVersion !== NATIVE_AUTHORITY_CONTRACT_VERSION ||
-      input.contract.schemaFingerprint !== NATIVE_AUTHORITY_SCHEMA_FINGERPRINT) return false;
+  if (input.allowLegacyV1 && isUnboundLegacyProducerInput(input)) return true;
+  if (!matchesNativeAuthorityContract(input.contract)) return false;
   if (input.producer === 'overflow-safe-v1') return /^[a-f0-9]{64}$/.test(input.producerBindingSha256 ?? '');
   if (input.producer === 'existing-story-v1') return input.producerBindingSha256 === undefined;
   return false;
@@ -142,44 +154,49 @@ const ApprovalScopeContractBaseSchema = z.object({
   nativePdfExportPreset: z.string().min(1).optional(),
 }).strict();
 
-function validateNativeApprovalScope(
-  value: {
-    capabilities: readonly string[];
-    nativePublish?: boolean;
-    nativeCompositionId?: string;
-    nativeSourceDocxSha256?: string;
-    nativeComposedIdmlSha256?: string;
-    nativeProducerBindingSha256?: string;
-    nativeRunId?: string;
-    nativePdfExportPreset?: string;
-  },
-  context: z.RefinementCtx,
-): void {
-  const nativeFields = [
-    value.nativeCompositionId,
-    value.nativeSourceDocxSha256,
-    value.nativeComposedIdmlSha256,
-    value.nativeRunId,
-    value.nativePdfExportPreset,
-  ];
+interface NativeApprovalScopeInput {
+  capabilities: readonly string[];
+  nativePublish?: boolean;
+  nativeCompositionId?: string;
+  nativeSourceDocxSha256?: string;
+  nativeComposedIdmlSha256?: string;
+  nativeProducerBindingSha256?: string;
+  nativeRunId?: string;
+  nativePdfExportPreset?: string;
+}
+
+const REQUIRED_NATIVE_SCOPE_KEYS = [
+  'nativeCompositionId',
+  'nativeSourceDocxSha256',
+  'nativeComposedIdmlSha256',
+  'nativeRunId',
+  'nativePdfExportPreset',
+] as const;
+
+function hasAnyNativeScopeField(value: NativeApprovalScopeInput): boolean {
+  if (value.nativePublish !== undefined || value.nativeProducerBindingSha256 !== undefined) return true;
+  if (value.capabilities.includes('native-publish')) return true;
+  return REQUIRED_NATIVE_SCOPE_KEYS.some((key) => value[key] !== undefined);
+}
+
+function validateEnabledNativeApprovalScope(value: NativeApprovalScopeInput, context: z.RefinementCtx): void {
+  if (!value.capabilities.includes('native-publish')) {
+    context.addIssue({ code: 'custom', path: ['capabilities'], message: 'Native publishing requires the native-publish capability.' });
+  }
+  for (const key of REQUIRED_NATIVE_SCOPE_KEYS) {
+    const fieldValue = value[key];
+    if (fieldValue === undefined || fieldValue.length === 0) {
+      context.addIssue({ code: 'custom', path: [key], message: 'Native publishing scope is incomplete.' });
+    }
+  }
+}
+
+function validateNativeApprovalScope(value: NativeApprovalScopeInput, context: z.RefinementCtx): void {
   if (value.nativePublish === true) {
-    if (!value.capabilities.includes('native-publish')) {
-      context.addIssue({ code: 'custom', path: ['capabilities'], message: 'Native publishing requires the native-publish capability.' });
-    }
-    for (const [index, field] of nativeFields.entries()) {
-      if (field === undefined || field.length === 0) {
-        const path = [
-          'nativeCompositionId',
-          'nativeSourceDocxSha256',
-          'nativeComposedIdmlSha256',
-          'nativeRunId',
-          'nativePdfExportPreset',
-        ][index]!;
-        context.addIssue({ code: 'custom', path: [path], message: 'Native publishing scope is incomplete.' });
-      }
-    }
-  } else if (value.nativePublish !== undefined || value.nativeProducerBindingSha256 !== undefined || nativeFields.some((field) => field !== undefined) ||
-    value.capabilities.includes('native-publish')) {
+    validateEnabledNativeApprovalScope(value, context);
+    return;
+  }
+  if (hasAnyNativeScopeField(value)) {
     context.addIssue({
       code: 'custom',
       path: ['nativePublish'],
