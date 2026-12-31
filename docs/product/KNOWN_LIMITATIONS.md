@@ -59,3 +59,8 @@ Gömme sayımı glif doğruluğunu, yerel font yüklemesini, sayfa bazında doğ
 ### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
 
 Yeniden paketleme gerçek editör revizyonu değildir. İki proje talebi de süresi dolarak kapandı. Canlı Adobe kabulü ve gerçek proje kurtarması bekliyor.
+
+
+### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
+
+Kurtarma, aynı çalışma içinde onaylı baytları mevcut ve Links klasörü değişmemiş türevlerle sınırlıdır. Dışarıdaki dosyalar değiştirilmez. Kayıp klasör veya değişmiş içerik otomatik düzeltilmez. Gerçek Adobe koşusu yapılmadı.

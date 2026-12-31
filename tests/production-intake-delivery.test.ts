@@ -91,6 +91,7 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
     composed,
     pages: 1,
     graphicReview: null,
+    linkRepairs: {restored:1,datesReset:0},
     indd: { sha256: digest('doc'), sizeBytes: 3 },
     pdf: { sha256: digest('pdf'), sizeBytes: 3 },
     images: [{ mtimeMs, sha256: digest('png'), pageIndex: 0, frameRef: digest('frame'), ext: 'png', fit: 'contain' }],
@@ -111,6 +112,9 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
   const pack = () => readNativeDelivery(root, key, runId, jobId, composed, 'package');
   const output = await pack();
   assert.ok('verifiedEntries' in output && output.verifiedEntries === 4);
+  const {proofReview}=await import('../src/server/production/proof-review.ts');
+  assert.equal(output.receipt.linkRepairs?.restored,1);
+  assert.ok(proofReview(output.receipt,0,300).items.some(f=>f.code==='STAGED_LINKS_RESTORED' && f.count===1));
   const {restoreDownloadedDelivery}=await import('../src/server/native-issue-delivery.ts');
   const archive = join(root,'issue.zip');
   assert.ok(output.file);

@@ -1,6 +1,8 @@
 # FolioWeave • P26–P28 yerel ara sürüm
 
-**31 Aralık 2026 • Kullanıcı isteğiyle duraklatıldı.** Devam talimatı geldiğinde bu çalışma ağacında Git durumunu kontrol et. Son yerel dilim P38. 1815 test ve lint geçti. Önceki iki proje önerisinin durumu expired. Örnek dışında pilot proje yoktu. Yerel sunucu eşleştirmeyi korumak için açık bırakıldı. Güncel durumu yeniden ölç. Kullanıcı hazır olmadan süreli öneri gönderme. Gerçek işlem için eşleştirilmiş editörün açık kararı gerekli. P26.1 için sıradaki adım proje, ardından ayrı içe aktarma önerisi ve yalnızca izinli türevde Adobe bağlantı doğrulaması. Özel pilot dizinindeki PAUSE-20261231.md çalışma ayrıntılarını içerir. Gönderim veya main ile birleştirme yapılmadı.
+**Devam edildi • P26.1.** Pilot tekrar başlatıldı. Önceki tarayıcı oturumları geçersiz. Proje ve gönderim durumunu yeniden doğrula. En son denetim için bu belgenin sonuna bak.
+
+**Geçmiş duraklama kaydı • 31 Aralık 2026.** Devam talimatı geldiğinde bu çalışma ağacında Git durumunu kontrol et. Son yerel dilim P38. 1815 test ve lint geçti. Önceki iki proje önerisinin durumu expired. Örnek dışında pilot proje yoktu. Yerel sunucu eşleştirmeyi korumak için açık bırakıldı. Güncel durumu yeniden ölç. Kullanıcı hazır olmadan süreli öneri gönderme. Gerçek işlem için eşleştirilmiş editörün açık kararı gerekli. P26.1 için sıradaki adım proje, ardından ayrı içe aktarma önerisi ve yalnızca izinli türevde Adobe bağlantı doğrulaması. Özel pilot dizinindeki PAUSE-20261231.md çalışma ayrıntılarını içerir. Gönderim veya main ile birleştirme yapılmadı.
 
 Ürün tabanı [PR 392](https://github.com/Centaurioun/FolioWeave/pull/392) ile birleşen `acb4b720d03764df12850b0abe64a6c528ca4731`. Bu bir başlangıç kaydıdır. Önce AGENTS.md ve canlı Git durumunu kontrol et. Ana çalışma kopyasını, kullanıcı değişikliklerini ve başka dalları koru. Eski çalışmaların yetkileri devralınmaz.
 
@@ -66,3 +68,8 @@ review_native_proof ilk sonuç sayfasında doğrulanmış PDF baytlarından pdff
 ### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
 
 Aynı konumdaki Word revizyonlarında biçim özellikleri, diğer parçalar ve metin aralığı sınırları korunuyor. Belirsiz durumlar duruyor. Kaynak ve inceleme kararlarını koru.
+
+
+### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
+
+Yeniden başlatılan pilot başlangıçta fab7177c üzerinden derlendi. Güncel değişiklikleri canlı çalıştırmadan önce sunucu sürümünü denetle. Önceki eşleştirme sunucu kapanınca kayboldu. Son iki talep expired, yeni proje için kullanıcı hazır olana dek bekle.

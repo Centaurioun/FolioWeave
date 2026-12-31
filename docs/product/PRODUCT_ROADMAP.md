@@ -89,3 +89,8 @@ Yeni dizinde Adobe açılışı ve bağlantı kökü kanıtı hâlâ gerekli. Es
 ### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
 
 P26.1 canlı kabul öncelikli. P38 için gerçek editör revizyonunu ve rötuşlu IDML kopyasını ayrı onaylı belge çifti ile doğrula. P26–P40 ve V01–V16 genel hedefi açık.
+
+
+### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
+
+Eski şablondan gelen PDF, AI ve PSD için yetkili kaynak eşleştirmesi hâlâ açık. V06 canlı kabulde türev kimliği, klasör ve bağlantı durumunu birlikte ölç.

@@ -75,3 +75,8 @@ Gerçek arşiv ve başvuru dosyalarının doğrulanmış kopyalarından iki fark
 ### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
 
 1815 test ve lint geçti. Önceki tarayıcı denetiminde 35 standart ve bir boş pilot senaryosu geçti. Son P38 diliminden sonra tarayıcı testleri yinelenmedi.
+
+
+### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
+
+Yalnız bu işte hazırlanmış JPEG ve PNG kopyaları için kapatmadan önce ve yeniden açılışta kimlik, bayt ve tarih doğrulaması eklendi. Kayıp dosya ve tarih geri kazanım sayıları imzalı kayda ve prova incelemesine taşındı.

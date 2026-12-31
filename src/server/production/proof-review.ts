@@ -30,6 +30,9 @@ export function proofReview(receipt:Evidence,offset:number,minimumPpi:number) {
     const change = receipt.fitChanges.find(c=>c.position===position);
     if (change) findings.push({...range,priority:'inspect',code:'TRACKING_ADJUSTED',tracking:change.tracking});
   }
+  const repairs = receipt.linkRepairs;
+  if (repairs?.restored) findings.push({priority:'notice',code:'STAGED_LINKS_RESTORED',count:repairs.restored});
+  if (repairs?.datesReset) findings.push({priority:'notice',code:'STAGED_LINK_DATES_RESET',count:repairs.datesReset});
   const roots = receipt.reopenedLinkRoots;
   if (!roots) findings.push({priority:'inspect',code:'LINK_ROOTS_UNMEASURED'});
   if (roots?.outside) findings.push({priority:'inspect',code:'EXTERNAL_LINK_TARGETS',count:roots.outside});

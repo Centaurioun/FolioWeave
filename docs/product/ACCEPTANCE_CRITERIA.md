@@ -83,3 +83,8 @@ V07 için iki PDF kopyasında aynı ölçüm, 1813 test ve lint geçti. Benzer a
 ### P38 ve V12 — 31 Aralık 2026 duraklama kaydı
 
 V12 için 68 metnin yeniden paketlenmiş kopyalarında 3408 paragraf aynı, 19 ek kaynak incelemede kaldı. Ayrı rötuşun korunması, eşzamanlı değişiklik, girinti ve stil parçası farkı sentetik olarak sınandı.
+
+
+### P26.1 — türev kapatıldıktan sonra bağlantı denetimi
+
+V06 kapsamında 61 gerçek JPEG kopyasında bir kayıp ve bir tarih düzeltmesi, 61 özet ve zaman eşleşmesi. Kaydetme, kapatma ve yeniden açma simülasyonunda değişmiş içerik, yanlış yol ve kirli belge reddedildi. 1823 test geçti. Son raporlama ekleri için 11 hedefli test, lint ve ön yüz derlemesi geçti.

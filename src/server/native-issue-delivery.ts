@@ -13,6 +13,7 @@ const artifact = z.object({ sha256: hash, sizeBytes: z.number().int().positive()
 import { LinkRoots } from '../../packages/native-bridge/src/r12/native-verification-contracts.ts';
 const delivery = z.object({
   reopenedLinkRoots: LinkRoots.optional(),
+  linkRepairs: z.object({ restored:z.number().int().min(0).max(100), datesReset:z.number().int().min(0).max(100) }).strict().optional(),
   flowAdjustments: z.object({ balanced: z.number().int().nonnegative(), keeps: z.number().int().nonnegative(), rolledBack: z.boolean() }).optional(),
   fitChanges: z.array(z.object({
     position: z.number().int().positive(),
@@ -115,6 +116,7 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     spreadPages: issue.spreadPages,
     articles: issue.articles,
     images: issue.images,
+    linkRepairs: issue.linkRepairs,
     flowAdjustments: issue.flowAdjustments,
     fitChanges: issue.fitChanges,
     graphicReview: issue.graphicReview,
