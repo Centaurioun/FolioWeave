@@ -6,7 +6,8 @@ import type { WorkspaceSnapshot } from '../lib/api.ts';
 
 type Selection = { fileId: string; sourceSha256: string; section: string };
 
-export function EditorIssueBuilder({ snapshot, disabled, review }: {
+export function EditorIssueBuilder({ snapshot, disabled, review, automatic }: {
+  automatic?: boolean;
   snapshot: WorkspaceSnapshot | WorkspaceSummary; disabled: boolean; review: () => Promise<void>;
 }) {
   const [rows, setRows] = useState<Selection[]>([]);
@@ -62,6 +63,22 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
         if (error === 'ISSUE_EXISTS') return setStatus('Bu sayı kayıtlı. Projeyi yenileyin.');
         throw new Error('REVIEW_UNAVAILABLE');
       }
+      if (automatic) {
+        const {requestId} = await response.json();
+        setStatus('Sayı planı hazırlanıyor…');
+        for (let i=0; i<20; i++) {
+          await new Promise(resolve=>setTimeout(resolve,300));
+          const result = await apiFetch('/api/editor-proposals/'+requestId+'/status');
+          if (!result.ok) break;
+          const {state} = await result.json();
+          if (state==='pending' || state==='claimed_or_uncertain') continue;
+          if (state!=='applied') break;
+          pending.current=null;
+          setStatus('Sayı planı kaydedildi.');
+          return await review();
+        }
+        return setStatus('Sonuç kesinleşmedi. Tekrar denemeden önce kayıtlı sayıları kontrol edin.');
+      }
       setStatus('Öneri alındı. Aşağıdaki listeden sayı adını, yazı sırasını ve sayfa tahminini inceleyip onaylayın.');
       await review();
     } catch {
@@ -101,7 +118,7 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
             </li>;
           })}</ol>
           <button type="submit" disabled={!rows.length || rows.some(row => !source(row))} className="font-semibold underline">
-            {sending ? 'Hazırlanıyor…' : 'Onay öncesi planı göster'}
+            {sending ? 'Hazırlanıyor…' : automatic ? 'Sayı planını oluştur' : 'Onay öncesi planı göster'}
           </button>
         </fieldset>
         <p role="status">{status}</p>
