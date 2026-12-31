@@ -79,3 +79,8 @@ Depo varlığı, SQLite içeriği, kimlik, yazıcı kilidi veya kullanıcı yetk
 ### P27 — Word önizlemesi ve inceleme nedenleri
 
 Önizleme kapsamı 68’den 73’e çıktı. Word biçimlerinin şablonla değiştirilmesi ayrıca editör onayı gerektiriyor. Bu tarama Adobe çıktısını doğrulamaz.
+
+
+### P28 — birden çok çerçevede aynı bağlantı
+
+Eski teslim deneyi güvenilir tarih kaynağına başvurdu. İki klasöre çıkartmak kaynaklar çevrimdışıyken InDesign açılışının kanıtı değildir.

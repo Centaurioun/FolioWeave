@@ -103,3 +103,8 @@ V13 ve V15 hazırlığında 65 test ve lint geçti. Boş, eksik, bağlantılı v
 ### P27 — Word önizlemesi ve inceleme nedenleri
 
 Sıfır kalınlıklı kapalı kenarlık ve standart bağlamsal ligatür yalnız tam eşleşmede biçim kararı olarak listelenir. 24 odaklı test geçti. Yerel MCP taramasında 144 kaydın tamamında approved=false doğrulandı.
+
+
+### P28 — birden çok çerçevede aynı bağlantı
+
+Sentetik pakette iki çerçeve tek dosyaya bağlanır. Çelişkili tarihler her iki yönde reddedilir. Baskı, taşıma veya editör onay koşullarını değiştiren bildirimler reddedilir.

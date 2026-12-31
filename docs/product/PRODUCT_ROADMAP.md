@@ -109,3 +109,8 @@ Yetkili iç sayı seçimi ve izinli IDML dışa aktarımı ardından inspect_des
 ### P27 — Word önizlemesi ve inceleme nedenleri
 
 Bölüm düzenini ve metin yönünü koruyan aktarımı doğrulamadan bu engelleri kaldırma. İlk engel giderilince başka neden çıkabilir.
+
+
+### P28 — birden çok çerçevede aynı bağlantı
+
+Onaylı JPG ve PNG bağlantıları için paylaşılan görsel testi geçti. PDF, AI ve PSD kapsamı ayrı kalıyor.

@@ -161,11 +161,16 @@ async function buildNativeDeliveryPackage(params: {
   const zip = new JSZip();
   const date = new Date('2000-01-01T00:00:00Z');
   const expected: PackageEntry[] = [];
-  const included = new Set<string>();
+  const included = new Map<string, number | undefined>();
   let remaining = 384 * 1024 * 1024;
 
   async function include(entry: { name: string; sha256: string; size?: number; mtimeMs?: number }) {
-    if (included.has(entry.name)) return;
+    if (included.has(entry.name)) {
+      if (entry.mtimeMs !== undefined && entry.mtimeMs !== included.get(entry.name)) {
+        throw new Error('LINK_DATE_CHANGED');
+      }
+      return;
+    }
     let mtimeMs: number | undefined;
     const bytes = await readBounded({
       captureTime: ms => { if (entry.name.startsWith('Links/')) mtimeMs = ms; },
@@ -175,7 +180,7 @@ async function buildNativeDeliveryPackage(params: {
     verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
     if (entry.mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) throw new Error('LINK_DATE_CHANGED');
     remaining -= bytes.length;
-    included.add(entry.name);
+    included.set(entry.name, mtimeMs);
     expected.push({ name: entry.name, mtimeMs, sizeBytes: bytes.length, sha256: entry.sha256 });
     zip.file(entry.name, bytes, { date: mtimeMs === undefined ? date : new Date(mtimeMs), createFolders: false, compression: 'STORE' });
   }
@@ -245,19 +250,26 @@ export async function restoreDownloadedDelivery(path: string, expectedSha256: st
     validationStatus: z.literal('native-app-verified'),
     coverage: z.literal('approved-images-only'),
     fontsIncluded: z.literal(false),
+    printReady: z.literal(false),
+    relocationVerified: z.literal(false),
+    requiresEditorialApproval: z.literal(true),
     linkInventory: z.array(artifact.extend({
       name: z.string().regex(/^Links\/fw-[a-f0-9]{64}\.(jpg|png)$/),
       mtimeMs: z.number().int().positive(),
     })).max(100),
   }).parse(JSON.parse(manifest.toString('utf8')));
-  const approved = new Map(data.images.map(row => ['Links/fw-' + row.sha256 + '.' + row.ext, row]));
-  for (const link of data.linkInventory) {
-    const image = approved.get(link.name);
-    if (!image || link.sha256 !== image.sha256 ||
+  const inventory = new Map(data.linkInventory.map(link => [link.name, link]));
+  if (inventory.size !== data.linkInventory.length) throw new Error('LINK_SCOPE_CHANGED');
+  const referenced = new Set<string>();
+  for (const image of data.images) {
+    const name = 'Links/fw-' + image.sha256 + '.' + image.ext;
+    const link = inventory.get(name);
+    if (!link) throw new Error('MISSING_APPROVED_LINK');
+    if (link.sha256 !== image.sha256 ||
         (image.mtimeMs !== undefined && image.mtimeMs !== link.mtimeMs)) throw new Error('LINK_SCOPE_CHANGED');
-    approved.delete(link.name);
+    referenced.add(name);
   }
-  if (approved.size) throw new Error('MISSING_APPROVED_LINK');
+  if (referenced.size !== inventory.size) throw new Error('LINK_SCOPE_CHANGED');
   const restored = await restoreDelivery(bytes, [
     { name: 'manifest.json', sha256: sha256Hex(manifest), sizeBytes: manifest.length },
     { name: 'derivative-' + data.runId + '.indd', ...data.indd },

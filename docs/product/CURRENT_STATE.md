@@ -95,3 +95,8 @@ Yeni production_doctor çıktısı salt dosya özellikleri üzerinden varsayıla
 ### P27 — Word önizlemesi ve inceleme nedenleri
 
 138 farklı SHA-256 doğrulandı. Önizleme dışında 56 editoryal yapı, 4 bölüm düzeni, 4 yer imi, 3 yazı yönü, 3 karmaşık yazı biçimi ve 1 okunamayan kayıt var.
+
+
+### P28 — birden çok çerçevede aynı bağlantı
+
+Eski özel teslim iki bağımsız geçici kökte yeniden doğrulandı. Her kökte 87 öğe ve 84 tarih eşleşti. Adobe taşınabilirlik doğrulaması açık.

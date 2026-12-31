@@ -88,3 +88,8 @@ Pilotun ayrı yetki deposu resmî araçla çevrimdışı kuruldu. Sunucu bef5b6c
 ### P27 — Word önizlemesi ve inceleme nedenleri
 
 MCP review_inbox_manuscripts taramasında 144 kaydın 73’ü önizlenebiliyor. Aktarım onayı verilmedi. Pilot sunucuya yeni kodun yüklenmesi için yeniden başlatma gerekir.
+
+
+### P28 — birden çok çerçevede aynı bağlantı
+
+c7b3a78a sonrasında paketleme ve geri yükleme her çerçevenin kayıtlı tarihini tek fiziksel dosyayla karşılaştırıyor.

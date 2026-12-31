@@ -124,6 +124,35 @@ test('synthetic signed delivery rehashes extracted files and refuses changed art
   t.after(()=>rm(restored.root,{recursive:true,force:true}));
   assert.equal(restored.datedLinks,1);
   assert.equal(restored.requiresNativeReopen,true);
+  const original = JSON.parse(body);
+  const duplicate = { ...original.images[0], frameRef: digest('other-frame') };
+  async function signDuplicate(time: number) {
+    const body = JSON.stringify({...original, images:[...original.images, {...duplicate,mtimeMs:time}]});
+    const mac = createHmac('sha256', key).update('folioweave-native-delivery-v1\0').update(body).digest('hex');
+    await writeFile(join(dir,'editor-delivery-v1.json'),JSON.stringify({body,mac}));
+  }
+  await signDuplicate(mtimeMs + 1000);
+  await assert.rejects(pack,/LINK_DATE_CHANGED/);
+  await signDuplicate(mtimeMs);
+  const shared = await pack();
+  assert.ok('verifiedEntries' in shared && shared.verifiedEntries === 4 && shared.file);
+  const JSZip = (await import('jszip')).default;
+  await writeFile(archive,shared.file.bytes);
+  const secondRoot = await restoreDownloadedDelivery(archive,shared.file.sha256);
+  t.after(()=>rm(secondRoot.root,{recursive:true,force:true}));
+  assert.notEqual(secondRoot.root,restored.root);
+  assert.equal(secondRoot.datedLinks,1);
+  const zip = await JSZip.loadAsync(shared.file.bytes);
+  const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+  for (const change of [
+    {images:[{...duplicate,mtimeMs:mtimeMs+1000},original.images[0]]},
+    {printReady:true}, {relocationVerified:true}, {requiresEditorialApproval:false},
+  ]) {
+    zip.file('manifest.json',JSON.stringify({...manifest,...change}));
+    const bytes = await zip.generateAsync({type:'nodebuffer'});
+    await writeFile(archive,bytes);
+    await assert.rejects(restoreDownloadedDelivery(archive,createHash('sha256').update(bytes).digest('hex')));
+  }
   await utimes(image,new Date(),new Date());
   await assert.rejects(pack,/LINK_DATE_CHANGED/);
   await utimes(image,new Date(mtimeMs),new Date(mtimeMs));
