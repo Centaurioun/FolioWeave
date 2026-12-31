@@ -6,6 +6,7 @@ import { IssueNextAction } from './components/IssueNextAction.tsx';
 import { IssueImagePicker } from './components/IssueImagePicker.tsx';
 import { IssueImageReview } from './components/IssueImageReview.tsx';
 import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
+import { EditorIssueBuilder } from './components/EditorIssueBuilder.tsx';
 import { EditorProposals } from './components/EditorProposals.tsx';
 import React, { Suspense, lazy } from 'react';
 import {
@@ -338,7 +339,10 @@ export default function App({ initialHealth }: AppProps) {
               {hasUnsavedIssuePlanChanges && <p>Sayı değiştirmeden önce planı kaydedin veya değişiklikleri geri alın.</p>}
             </section>
           )}
-          {effectiveHealth?.agentProposalsEnabled && (
+          {effectiveHealth?.agentProposalsEnabled && effectiveHealth.automaticLocal && snapshot && !snapshot.project.isSampleData &&
+            <EditorIssueBuilder key={snapshot.project.projectId} automatic snapshot={snapshot}
+              disabled={isBusy || hasUnsavedIssuePlanChanges} review={async()=>{await refreshAfterProposal();}} />}
+          {effectiveHealth?.agentProposalsEnabled && !effectiveHealth.automaticLocal && (
             <EditorProposals snapshot={snapshot} disabled={isBusy || hasUnsavedIssuePlanChanges} onChanged={refreshAfterProposal} />
           )}
           {/* Conditional Global Recovery Diagnostics Banner */}
