@@ -60,6 +60,17 @@ function isUnstyledSourceNote(note: ContentLedgerNote) {
     !note.media.length && !note.noteReferences.length && !note.revisions.length;
 }
 
+function resolveSourceFootnote(
+  notes: ReadonlyMap<string, ContentLedgerNote>,
+  reference: SourceParagraph['noteReferences'][number],
+  sourceId: string,
+): ContentLedgerNote {
+  const note = notes.get(reference.noteId);
+  if (!note || reference.kind !== 'footnote' || note.kind !== reference.kind) return reviewRequired();
+  if (note.referencedBy.length !== 1 || note.referencedBy[0] !== sourceId || !isUnstyledSourceNote(note)) return reviewRequired();
+  return note;
+}
+
 function projectParagraph(
   block: SourceParagraph,
   source: ContentLedgerBlock,
@@ -69,10 +80,8 @@ function projectParagraph(
   if (source.runs.some(hasUnmappedFormatting)) return reviewRequired();
   const anchors = new Set<number>();
   const footnotes = block.noteReferences.map(reference => {
-    const note = notes.get(reference.noteId);
-    if (!note || reference.kind !== 'footnote' || note.kind !== 'footnote' ||
-        note.referencedBy.length !== 1 || note.referencedBy[0] !== source.id || !isUnstyledSourceNote(note) ||
-        reference.anchorCodePoint === null || reference.anchorUtf16 > block.text.length ||
+    const note = resolveSourceFootnote(notes, reference, source.id);
+    if (reference.anchorCodePoint === null || reference.anchorUtf16 > block.text.length ||
         anchors.has(reference.anchorUtf16) || referenced.has(note.id)) return reviewRequired();
     anchors.add(reference.anchorUtf16);
     referenced.add(note.id);

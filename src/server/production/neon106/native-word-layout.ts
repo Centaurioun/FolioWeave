@@ -53,6 +53,32 @@ async function resolvePinnedNativeWordTemplate(
   return action;
 }
 
+function readPinnedTemplate(repo: ProjectRepository, plan: IssuePlan, layout: { layoutFileId: string; layoutSha256: string }) {
+  const report = repo.getIdmlReport(layout.layoutFileId);
+  const file = repo.getFile(layout.layoutFileId);
+  const bytes = repo.getFileBuffer(layout.layoutFileId);
+  if (!report || report.status !== 'parsed' || report.sha256 !== layout.layoutSha256 ||
+      file?.projectId !== plan.projectId || file.sha256 !== layout.layoutSha256 || !bytes ||
+      createHash('sha256').update(bytes).digest('hex') !== layout.layoutSha256) {
+    throw new IssueError('NATIVE_WORD_LAYOUT_SOURCE_CHANGED');
+  }
+  return { report, file };
+}
+
+function assertTemplateBindings(plan: IssuePlan, fileId: string, report: NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>) {
+  const storyIds = plan.articles.map(article => {
+    if (article.targetIssueFileId !== fileId || article.bindingStatus !== 'confirmed' || !article.targetStoryId) {
+      throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
+    }
+    return article.targetStoryId;
+  });
+  if (new Set(storyIds).size !== storyIds.length) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
+  assertNoUnexplainedTemplateLeftovers(report, storyIds, {
+    confirmedImageFrameRefs: plan.plannedImages?.map(image => image.frameRef),
+  });
+
+}
+
 export async function resolveNativeWordLayout(
   root: string,
   repo: ProjectRepository,
@@ -67,24 +93,8 @@ export async function resolveNativeWordLayout(
   }
 
   const layout = await resolvePinnedNativeWordTemplate(root, selection, plan, recipe);
-  const report = repo.getIdmlReport(layout.layoutFileId);
-  const file = repo.getFile(layout.layoutFileId);
-  const bytes = repo.getFileBuffer(layout.layoutFileId);
-  if (!report || report.status !== 'parsed' || report.sha256 !== layout.layoutSha256 ||
-      file?.projectId !== plan.projectId || file.sha256 !== layout.layoutSha256 || !bytes ||
-      createHash('sha256').update(bytes).digest('hex') !== layout.layoutSha256) {
-    throw new IssueError('NATIVE_WORD_LAYOUT_SOURCE_CHANGED');
-  }
-  const storyIds = plan.articles.map(article => {
-    if (article.targetIssueFileId !== file.fileId || article.bindingStatus !== 'confirmed' || !article.targetStoryId) {
-      throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-    }
-    return article.targetStoryId;
-  });
-  if (new Set(storyIds).size !== storyIds.length) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-  assertNoUnexplainedTemplateLeftovers(report, storyIds, {
-    confirmedImageFrameRefs: plan.plannedImages?.map(image => image.frameRef),
-  });
+  const { report, file } = readPinnedTemplate(repo, plan, layout);
+  assertTemplateBindings(plan, file.fileId, report);
 
   const identity = fingerprint(['native-word-layout-v1', selection, plan, layout.layoutSha256]);
   return {
