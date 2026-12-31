@@ -3,9 +3,13 @@ import { rm } from 'node:fs/promises';
 import JSZip from 'jszip';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readBounded, sha256Hex, verifyArtifactDigestAndSize } from './production/delivery-files.ts';
-import { realpath, writeFile } from 'node:fs/promises';
+import { lstat, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
+import {
+  SUPPORTED_NON_FONT_LINK_EXTENSIONS,
+  SupportedNonFontLinkExtensionSchema,
+} from '../../packages/contracts/src/index.ts';
 import type { NativePublishingEngineReceipt } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -19,7 +23,7 @@ const delivery = z.object({
     position: z.number().int().positive(),
     tracking: z.union([z.literal(-5), z.literal(-10)]),
     attempts: z.number().int().min(1).max(2),
-  })).max(8).default([]),
+  })).max(1000).default([]),
   runId: z.string().regex(/^r59-[a-f0-9]{64}$/),
   jobId: z.string().uuid(),
   composed: hash,
@@ -33,9 +37,9 @@ const delivery = z.object({
     sha256: hash,
     frameRef: hash,
     pageIndex: z.number().int().nonnegative(),
-    ext: z.enum(['png', 'jpg']),
+    ext: SupportedNonFontLinkExtensionSchema,
     fit: z.enum(['contain', 'cover']),
-  })).max(100).default([]),
+  })).max(4997).default([]),
   articles: z.array(z.object({
     position: z.number().int().positive(),
     frameCount: z.number().int().positive(),
@@ -68,11 +72,69 @@ function computeReceiptMac(params: { key: string; body: string }): Buffer {
     .digest();
 }
 
-async function resolveNativeRunDir(params: { root: string; runId: string }): Promise<string> {
+async function resolveConfiguredDataDirRunPath(runId: string): Promise<string | undefined> {
+  const raw = process.env.FOLIOWEAVE_DATA_DIR?.trim();
+  if (!raw) return undefined;
+  const canonicalDataDir = await realpath(raw).catch(() => undefined);
+  return canonicalDataDir ? join(canonicalDataDir, 'artifacts', 'publishing', runId) : undefined;
+}
+
+function shouldPreferWorkspaceRootedRunDir(): boolean {
+  const mode = (process.env.FOLIOWEAVE_LOCAL_MODE ?? 'auto').trim().toLowerCase();
+  return Boolean(process.env.FOLIOWEAVE_DATA_DIR?.trim()) || mode !== 'manual';
+}
+
+async function buildAllowedRunDirs(root: string, runId: string): Promise<string[]> {
+  const canonicalRoot = await realpath(root);
+  const candidates: string[] = [];
+  const dataDirRunPath = await resolveConfiguredDataDirRunPath(runId);
+  if (dataDirRunPath) candidates.push(dataDirRunPath);
+  if (shouldPreferWorkspaceRootedRunDir()) {
+    candidates.push(join(canonicalRoot, 'artifacts', 'publishing', runId));
+  }
+  candidates.push(join(canonicalRoot, '.local', 'artifacts', 'publishing', runId));
+  return [...new Set(candidates)];
+}
+
+async function assertSafeCanonicalRunDir(candidate: string): Promise<string> {
+  const info = await lstat(candidate);
+  const notDirectory = !info.isDirectory() || info.isSymbolicLink();
+  if (notDirectory || (await realpath(candidate)) !== candidate) {
+    throw new Error('INVALID_NATIVE_LOCATION');
+  }
+  return candidate;
+}
+
+async function trySafeRunDir(candidate: string): Promise<string | null> {
+  try {
+    return await assertSafeCanonicalRunDir(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function findFirstExistingRunDir(candidates: readonly string[]): Promise<string> {
+  for (const candidate of candidates) {
+    const resolved = await trySafeRunDir(candidate);
+    if (resolved) return resolved;
+  }
+  return assertSafeCanonicalRunDir(candidates[candidates.length - 1]!);
+}
+
+async function resolveNativeRunDir(params: {
+  root: string;
+  runId: string;
+  preferredRunDir?: string;
+}): Promise<string> {
   if (!/^r59-[a-f0-9]{64}$/.test(params.runId)) throw new Error('INVALID_NATIVE_RUN');
-  const path = join(await realpath(params.root), '.local', 'artifacts', 'publishing', params.runId);
-  if (await realpath(path) !== path) throw new Error('INVALID_NATIVE_LOCATION');
-  return path;
+  const candidates = await buildAllowedRunDirs(params.root, params.runId);
+  if (params.preferredRunDir === undefined) {
+    return findFirstExistingRunDir(candidates);
+  }
+  const matched = candidates.find((candidate) => candidate === params.preferredRunDir);
+  if (!matched) throw new Error('UNEXPECTED_NATIVE_LOCATION');
+  return assertSafeCanonicalRunDir(matched);
 }
 
 function hasAcceptedQualification(
@@ -104,7 +166,7 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     throw new Error('NATIVE_DELIVERY_EVIDENCE_REQUIRED');
   }
   const issue = q.issueContinuity;
-  const dir = await resolveNativeRunDir({ root, runId: result.runId });
+  const dir = await resolveNativeRunDir({ root, runId: result.runId, preferredRunDir: result.runDir });
   assertExpectedNativePaths({ result, dir });
   const body = JSON.stringify(delivery.parse({
     runId: result.runId,
@@ -244,8 +306,9 @@ export async function restoreDownloadedDelivery(path: string, expectedSha256: st
   if (!hash.safeParse(expectedSha256).success) throw new Error('INVALID_PACKAGE_DIGEST');
   const bytes = await readBounded({ path, limit: 386 * 1024 * 1024 });
   if (sha256Hex(bytes) !== expectedSha256) throw new Error('DELIVERY_BYTES_CHANGED');
-  const manifest = (await readDeliveryArchive(bytes, 103)).entries.get('manifest.json')?.buffer;
+  const manifest = (await readDeliveryArchive(bytes, 5000)).entries.get('manifest.json')?.buffer;
   if (!manifest || manifest.length > 1024 * 1024) throw new Error('INVALID_DELIVERY_MANIFEST');
+  const extPattern = SUPPORTED_NON_FONT_LINK_EXTENSIONS.join('|');
   const data = delivery.extend({
     validationStatus: z.literal('native-app-verified'),
     coverage: z.literal('approved-images-only'),
@@ -254,9 +317,9 @@ export async function restoreDownloadedDelivery(path: string, expectedSha256: st
     relocationVerified: z.literal(false),
     requiresEditorialApproval: z.literal(true),
     linkInventory: z.array(artifact.extend({
-      name: z.string().regex(/^Links\/fw-[a-f0-9]{64}\.(jpg|png)$/),
+      name: z.string().regex(new RegExp(`^Links\\/fw-[a-f0-9]{64}\\.(${extPattern})$`)),
       mtimeMs: z.number().int().positive(),
-    })).max(100),
+    })).max(4997),
   }).parse(JSON.parse(manifest.toString('utf8')));
   const inventory = new Map(data.linkInventory.map(link => [link.name, link]));
   if (inventory.size !== data.linkInventory.length) throw new Error('LINK_SCOPE_CHANGED');
