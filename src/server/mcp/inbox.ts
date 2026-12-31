@@ -1,3 +1,5 @@
+import { eligibleStories } from '../agent-layout.ts';
+import { countComparableStoryLengths } from '../issue-template-ranking.ts';
 import { ReferenceIntake, reviewReferenceIntake } from '../production/reference-intake.ts';
 import { fingerprintInboxLayout } from '../agent-inbox-source.ts';
 import { inspectIdmlArchiveSession } from '../../../packages/idml-core/src/index.ts';
@@ -475,6 +477,7 @@ export async function registerInbox(
   registerSuggestions(server, runtime);
   registerLinkInspection(server, runtime);
   registerReferenceIntake(server, runtime);
+  registerRehearsal(server, runtime);
   if (submit) registerProposeImportTool(server, runtime, submit);
   registerInspectManuscriptTool(server, runtime);
 }
@@ -562,4 +565,73 @@ function registerReferenceIntake(server: McpServer, runtime: InboxRuntime) {
     if ((await scanInbox(inbox)).snapshot !== scan.snapshot) return result('INBOX_CHANGED',true);
     return result(reviewReferenceIntake(input,measured));
   }));
+}
+
+const Rehearsal = z.object({
+  snapshot: SHA_SCHEMA,
+  layout: SHA_SCHEMA,
+  manuscripts: z.array(SHA_SCHEMA).min(1).max(40),
+  expectedDigest: SHA_SCHEMA.optional(),
+  offset: z.number().int().min(0).max(39).default(0),
+}).strict();
+
+async function rehearsalSource(inbox: InboxRoot, row: InboxRow) {
+  const { bytes, sha256 } = await readRow(inbox,row);
+  try {
+    const article = await parseDocxBuffer(bytes, {
+      articleId: 'preview-' + row.id, sourceFileId: row.id, fileName: 'manuscript.docx',
+    });
+    const report = await inspectInboxManuscript(row.id,sha256,article,bytes);
+    return {
+      reference: row.id, sha256, blocks: report.sourceBlocks,
+      characters: article.segments.reduce((n,s) => n+s.text.length,0),
+      status: report.status, groups: groupWordFindings(report).map(g=>g.group), preview: report.templatePreview.state,
+      reason: report.templatePreview.reason,
+    };
+  } catch {
+    return {reference: row.id, sha256, status: 'unavailable', preview: 'unavailable'};
+  }
+}
+
+async function rehearseIssue(inbox: InboxRoot, input: z.infer<typeof Rehearsal>) {
+  const scan = await scanInbox(inbox);
+  if (scan.snapshot !== input.snapshot) return result('INBOX_CHANGED',true);
+  const [layout] = selected(scan.rows,[input.layout],['idml']);
+  const docs = selected(scan.rows,input.manuscripts,['docx']);
+  if (docs.some(row => !isWithinDocxSizeLimit(row.info.size)) ||
+      docs.reduce((sum,row) => sum + row.info.size,layout.info.size) > 128n*1024n*1024n)
+    return result('REHEARSAL_SIZE_LIMIT',true);
+  const {bytes,sha256} = await readRow(inbox,layout);
+  const {report} = await inspectIdmlArchiveSession(bytes,{fileId:layout.id,fileName:'layout.idml'});
+  if (report.status !== 'parsed' || report.sha256 !== sha256) return result('LAYOUT_UNREADABLE',true);
+  const sources = [];
+  for (const doc of docs) sources.push(await rehearsalSource(inbox,doc));
+  if ((await scanInbox(inbox)).snapshot !== scan.snapshot) return result('INBOX_CHANGED',true);
+  const digest = hash(JSON.stringify([scan.snapshot,layout.id,sha256,sources]));
+  if ((input.offset || input.expectedDigest) && input.expectedDigest !== digest)
+    return result('RESTART_PAGINATION',true);
+  const slots = eligibleStories(report);
+  const sizes = [...slots.values()].map(t=>t.story.characterCount).filter(n=>n>0).sort((a,b)=>b-a);
+  const lengths = sources.filter(s=>s.preview==='preview-only').map(s=>s.characters ?? 0).sort((a,b)=>b-a);
+  const end = input.offset + 8;
+  return result({
+    digest, snapshot: scan.snapshot, scope: 'approximate-structural-idml',
+    imported: false, nativeVerified: false, publicationApproved: false,
+    layout: {sha256, pages:report.counts.pages, eligibleStories: slots.size,
+      links: inspectInboxLinks(report,layout,scan.rows).summary},
+    total: sources.length, previewOnly: lengths.length,
+    blockedOrUnavailable: sources.filter(s=>s.status==='blocked' || s.status==='unavailable').length,
+    duplicateCopies: sources.length - new Set(sources.map(s=>s.sha256)).size,
+    comparableStoryLengths: countComparableStoryLengths(lengths,sizes),
+    items: sources.slice(input.offset,end), nextOffset: end < sources.length ? end : null,
+  });
+}
+
+function registerRehearsal(server: McpServer, runtime: InboxRuntime) {
+  server.registerTool('rehearse_inbox_issue', {
+    title: 'Rehearse an issue before import',
+    description: 'Use preview_inbox snapshot, one IDML reference and ordered DOCX references. Compare prior Story lengths only, never measured fit. Preserve duplicate copies. Pass digest as expectedDigest on subsequent pages. No approval, project write or Adobe launch.',
+    annotations: HINTS, inputSchema: Rehearsal,
+  },input=>runExclusiveInboxTask(runtime,{busy:'INSPECTION_BUSY',failed:'REHEARSAL_UNAVAILABLE'},
+    ()=>rehearseIssue(runtime.inbox,input)));
 }

@@ -468,3 +468,29 @@ test('Word holds expose bounded occurrence counts and positions without manuscri
   assert.equal(end.templatePreview.state,'held');
   assert.equal(end.templatePreview.approved,false);
 });
+
+test('read-only rehearsal preserves duplicates, source order and holds across pages',async t=>{
+  const root=await temp();
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const {buildSyntheticDocxBuffer}=await import('../packages/fixtures/src/index.ts');
+  const bytes=await buildSyntheticDocxBuffer('simple-article');
+  for(let i=0;i<9;i++) await writeFile(join(root,i+'.docx'),bytes);
+  await writeFile(join(root,'draft.idml'),await buildSyntheticIdmlBuffer('minimal-valid'));
+  const query=await connectInbox(t,root,root+'-workspace');
+  const {items,snapshot}=await query('preview_inbox',{});
+  const layout=items.find((i:any)=>i.kind==='idml').reference;
+  const manuscripts=items.filter((i:any)=>i.kind==='docx').map((i:any)=>i.reference).reverse();
+  const args={layout,manuscripts,snapshot};
+  const run=(options:object)=>query('rehearse_inbox_issue',{...args,...options});
+  const first=await run({});
+  assert.equal(first.imported,false);
+  assert.equal(first.nativeVerified,false);
+  assert.equal(first.duplicateCopies,8);
+  assert.equal(first.nextOffset,8);
+  const second=await run({offset:8,expectedDigest:first.digest});
+  assert.deepEqual([...first.items,...second.items].map(i=>i.reference),manuscripts);
+  assert.equal(second.nextOffset,null);
+  await assert.rejects(run({offset:8,expectedDigest:first.digest,manuscripts:[...manuscripts].reverse()}),/RESTART_PAGINATION/);
+  await writeFile(join(root,'0.docx'),'changed');
+  await assert.rejects(run({}),/INBOX_CHANGED/);
+});
