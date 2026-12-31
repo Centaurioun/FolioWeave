@@ -472,6 +472,63 @@ function collectArtifactManifestBlockers(
   return verifiedDerivativeSha256s;
 }
 
+function evaluateBundleHumanReview(
+  bundle: OfflineProofBundle,
+  blockers: string[],
+): boolean {
+  if (bundle.humanReview === null) {
+    return false;
+  }
+  const reviewCheck = verifyHumanEditorialReviewRecord(bundle.humanReview, {
+    projectId: bundle.projectId,
+    artifactSha256: bundle.humanReview.artifactSha256,
+    proofKind: bundle.proofKind,
+  });
+  if (!reviewCheck.valid) {
+    blockers.push(...reviewCheck.blockers);
+    return false;
+  }
+  return reviewCheck.approved;
+}
+
+async function evaluateBundleNativeAttestation(
+  bundle: OfflineProofBundle,
+  context: {
+    readonly verifiedDerivativeSha256s: ReadonlySet<string>;
+    readonly trust: ProofTrustContext;
+    readonly blockers: string[];
+  },
+): Promise<boolean> {
+  // Native verification is strictly delegated to evaluateProofAttestation with caller-supplied ProofTrustContext.
+  // Standalone bundle.nativeLayoutVerified is never trusted on its own.
+  const attestation = bundle.nativeAttestation;
+  if (attestation == null) {
+    return false;
+  }
+  if (!context.verifiedDerivativeSha256s.has(attestation.output.sha256)) {
+    context.blockers.push(
+      `Native proof attestation output SHA-256 (${attestation.output.sha256}) does not match any verified derivative artifact.`,
+    );
+  }
+  const attestationResult = await evaluateProofAttestation(attestation, context.trust);
+  if (!attestationResult.valid) {
+    context.blockers.push(
+      'Attached native proof attestation failed validation.',
+      ...attestationResult.issues,
+    );
+  }
+  if (!attestationResult.verified) {
+    context.blockers.push(...attestationResult.blockers);
+  }
+  if (context.blockers.length > 0) {
+    return false;
+  }
+  const isNativeBundle =
+    bundle.proofKind === 'native-app-verified' && bundle.rendererKind === 'native-indesign';
+  const isAttestationTrusted = attestationResult.valid && attestationResult.verified;
+  return isNativeBundle && isAttestationTrusted;
+}
+
 export async function verifyOfflineProofBundle(
   bundleInput: unknown,
   actualArtifacts: ReadonlyMap<string, Buffer> | Readonly<Record<string, Buffer>>,
@@ -504,47 +561,12 @@ export async function verifyOfflineProofBundle(
     actualArtifacts,
     blockers,
   );
-
-  let humanReviewApproved = false;
-  if (bundle.humanReview !== null) {
-    const reviewCheck = verifyHumanEditorialReviewRecord(bundle.humanReview, {
-      projectId: bundle.projectId,
-      artifactSha256: bundle.humanReview.artifactSha256,
-      proofKind: bundle.proofKind,
-    });
-    if (!reviewCheck.valid) {
-      blockers.push(...reviewCheck.blockers);
-    } else {
-      humanReviewApproved = reviewCheck.approved;
-    }
-  }
-
-  // Native verification is strictly delegated to evaluateProofAttestation with caller-supplied ProofTrustContext.
-  // Standalone bundle.nativeLayoutVerified is never trusted on its own.
-  let nativeLayoutVerified = false;
-  if (bundle.nativeAttestation != null) {
-    if (!verifiedDerivativeSha256s.has(bundle.nativeAttestation.output.sha256)) {
-      blockers.push(
-        `Native proof attestation output SHA-256 (${bundle.nativeAttestation.output.sha256}) does not match any verified derivative artifact.`,
-      );
-    }
-    const attestationResult = await evaluateProofAttestation(bundle.nativeAttestation, trust);
-    if (!attestationResult.valid) {
-      blockers.push(
-        'Attached native proof attestation failed validation.',
-        ...attestationResult.issues,
-      );
-    }
-    if (!attestationResult.verified) {
-      blockers.push(...attestationResult.blockers);
-    }
-    nativeLayoutVerified =
-      blockers.length === 0 &&
-      bundle.proofKind === 'native-app-verified' &&
-      bundle.rendererKind === 'native-indesign' &&
-      attestationResult.valid &&
-      attestationResult.verified;
-  }
+  const humanReviewApproved = evaluateBundleHumanReview(bundle, blockers);
+  const nativeLayoutVerified = await evaluateBundleNativeAttestation(bundle, {
+    verifiedDerivativeSha256s,
+    trust,
+    blockers,
+  });
 
   return {
     valid: blockers.length === 0,
