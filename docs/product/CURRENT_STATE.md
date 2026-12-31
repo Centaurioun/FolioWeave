@@ -1,3 +1,5 @@
+> **Güncel başlangıç** — [Teamwork P26–P40 üretim ve kabul planı](TEAMWORK.md). Aşağıdaki eski sürüm, eşleştirme ve bekleme notları tarihsel kayıttır.
+
 # Doğrulanmış başlangıç
 
 P0–P25 geliştirme ve refactoring döneminin ardından kabul çalışmaları başladı. Önceki sürümde 1.785 birim ve sözleşme testi, 35 tarayıcı testi, tip denetimi ve üretim derlemesi geçti. [CI](https://github.com/Centaurioun/FolioWeave/actions/runs/52798064280) ve [CodeScene](https://codescene.io/projects/89876/delta/results/9128083) sonuçları bu sürüme aittir.
