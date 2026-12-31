@@ -55,17 +55,15 @@ import { registerExecutionAuthorityDomainRoutes } from './r01/execution-authorit
 import { registerOperationsRoutes } from './r01/operations-routes.ts';
 import { registerAiDisclosureRoute, registerRenderAndAiRoutes } from './r01/render-and-ai-routes.ts';
 import {
-  assertRestoredApprovalKeyIfPresent,
   createArtifactPersistenceHelpers,
   createServerCompositionService,
-  enforceRestoredAppServerStartupFencing,
   enforceRestoredStandaloneStartupFencing,
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
   readApplicationRestoreState,
   resolveApprovalStorePath,
-  resolveDefaultExecutionAuthorityRoot,
+  resolveServerStartupContext,
   type ApplicationRestoreState,
 } from './r01/server-startup-helpers.ts';
 import {
@@ -142,11 +140,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const readOnly = options.readOnly === true;
   assertRepositoryAccessMode(readOnly, repository);
 
-  const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const restoreState = await enforceRestoredAppServerStartupFencing(dataRoot, options, readOnly);
-  const executionAuthorityRoot = path.resolve(
-    options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
-  );
+  const { dataRoot, executionAuthorityRoot, restoreState } = await resolveServerStartupContext(options, readOnly);
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
     automaticLocal: options.automaticLocal,
@@ -169,8 +163,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     readOnly,
     repository,
     writerFenceToken,
+    restoreState,
   });
-  assertRestoredApprovalKeyIfPresent(restoreState, approvalHmacKey);
 
   const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
     dataRoot,

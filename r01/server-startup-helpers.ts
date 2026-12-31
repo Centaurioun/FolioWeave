@@ -49,6 +49,8 @@ const RESTORE_MARKER_V1_KEYS = 'approvalStoreId|authorizationResetRequired|forma
 const RESTORE_MARKER_V2_KEYS =
   'approvalStoreId|authorizationResetRequired|fencedApprovalKeyFingerprints|fencedExternalApprovalKey|fencedExternalExecutionAuthority|format|schemaVersion';
 const SHA256_HEX = /^[a-f0-9]{64}$/;
+const RESTORE_MARKER_UUID = /^[a-f0-9-]{36}$/;
+const INVALID_RESTORE_MARKER_ERROR = 'Restored application authorization marker is invalid';
 
 export interface ApplicationRestoreState {
   schemaVersion: 1 | 2;
@@ -102,57 +104,73 @@ function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isValidRestoreMarkerUuid(value: unknown): value is string {
+  return typeof value === 'string' && RESTORE_MARKER_UUID.test(value);
+}
+
+function isValidFencedFingerprints(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length > 4) return false;
+  return value.every((item) => typeof item === 'string' && SHA256_HEX.test(item));
+}
+
+function hasValidRestoreMarkerBaseFields(parsed: Record<string, unknown>): boolean {
+  return (
+    parsed.format === 'folioweave-restore-state-v1' &&
+    parsed.authorizationResetRequired === true &&
+    isValidRestoreMarkerUuid(parsed.approvalStoreId)
+  );
+}
+
+function validateRestoreMarkerV1(
+  parsed: Record<string, unknown>,
+  keys: string,
+): ApplicationRestoreState {
+  if (keys !== RESTORE_MARKER_V1_KEYS || !hasValidRestoreMarkerBaseFields(parsed)) {
+    throw new Error(INVALID_RESTORE_MARKER_ERROR);
+  }
+  return {
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId: parsed.approvalStoreId as string,
+    authorizationResetRequired: true,
+    fencedExternalExecutionAuthority: true,
+    fencedExternalApprovalKey: true,
+    fencedApprovalKeyFingerprints: [],
+  };
+}
+
+function validateRestoreMarkerV2(
+  parsed: Record<string, unknown>,
+  keys: string,
+): ApplicationRestoreState {
+  if (keys !== RESTORE_MARKER_V2_KEYS || !hasValidRestoreMarkerBaseFields(parsed)) {
+    throw new Error(INVALID_RESTORE_MARKER_ERROR);
+  }
+  if (parsed.fencedExternalExecutionAuthority !== true || parsed.fencedExternalApprovalKey !== true) {
+    throw new Error(INVALID_RESTORE_MARKER_ERROR);
+  }
+  if (!isValidFencedFingerprints(parsed.fencedApprovalKeyFingerprints)) {
+    throw new Error(INVALID_RESTORE_MARKER_ERROR);
+  }
+  return {
+    schemaVersion: 2,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId: parsed.approvalStoreId as string,
+    authorizationResetRequired: true,
+    fencedExternalExecutionAuthority: true,
+    fencedExternalApprovalKey: true,
+    fencedApprovalKeyFingerprints: [...parsed.fencedApprovalKeyFingerprints],
+  };
+}
+
 function validateRestoreMarkerPayload(parsed: unknown): ApplicationRestoreState {
   if (!isPlainObjectRecord(parsed)) {
-    throw new Error('Restored application authorization marker is invalid');
+    throw new Error(INVALID_RESTORE_MARKER_ERROR);
   }
   const keys = Object.keys(parsed).sort().join('|');
-  if (parsed.schemaVersion === 1) {
-    if (
-      keys !== RESTORE_MARKER_V1_KEYS ||
-      parsed.format !== 'folioweave-restore-state-v1' ||
-      parsed.authorizationResetRequired !== true ||
-      typeof parsed.approvalStoreId !== 'string' ||
-      !/^[a-f0-9-]{36}$/.test(parsed.approvalStoreId)
-    ) {
-      throw new Error('Restored application authorization marker is invalid');
-    }
-    return {
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: parsed.approvalStoreId,
-      authorizationResetRequired: true,
-      fencedExternalExecutionAuthority: true,
-      fencedExternalApprovalKey: true,
-      fencedApprovalKeyFingerprints: [],
-    };
-  }
-  if (parsed.schemaVersion === 2) {
-    if (
-      keys !== RESTORE_MARKER_V2_KEYS ||
-      parsed.format !== 'folioweave-restore-state-v1' ||
-      parsed.authorizationResetRequired !== true ||
-      parsed.fencedExternalExecutionAuthority !== true ||
-      parsed.fencedExternalApprovalKey !== true ||
-      typeof parsed.approvalStoreId !== 'string' ||
-      !/^[a-f0-9-]{36}$/.test(parsed.approvalStoreId) ||
-      !Array.isArray(parsed.fencedApprovalKeyFingerprints) ||
-      parsed.fencedApprovalKeyFingerprints.length > 4 ||
-      parsed.fencedApprovalKeyFingerprints.some((item) => typeof item !== 'string' || !SHA256_HEX.test(item))
-    ) {
-      throw new Error('Restored application authorization marker is invalid');
-    }
-    return {
-      schemaVersion: 2,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: parsed.approvalStoreId,
-      authorizationResetRequired: true,
-      fencedExternalExecutionAuthority: true,
-      fencedExternalApprovalKey: true,
-      fencedApprovalKeyFingerprints: [...parsed.fencedApprovalKeyFingerprints],
-    };
-  }
-  throw new Error('Restored application authorization marker is invalid');
+  if (parsed.schemaVersion === 1) return validateRestoreMarkerV1(parsed, keys);
+  if (parsed.schemaVersion === 2) return validateRestoreMarkerV2(parsed, keys);
+  throw new Error(INVALID_RESTORE_MARKER_ERROR);
 }
 
 export function readApplicationRestoreState(dataRoot: string): ApplicationRestoreState | null {
@@ -259,6 +277,22 @@ export async function enforceRestoredAppServerStartupFencing(
   return restoreState;
 }
 
+export async function resolveServerStartupContext(
+  options: { dataRoot?: string; executionAuthorityRoot?: string; approvalHmacKey?: string },
+  readOnly: boolean,
+): Promise<{
+  dataRoot: string;
+  executionAuthorityRoot: string;
+  restoreState: ApplicationRestoreState | null;
+}> {
+  const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
+  const restoreState = await enforceRestoredAppServerStartupFencing(dataRoot, options, readOnly);
+  const executionAuthorityRoot = path.resolve(
+    options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
+  );
+  return { dataRoot, executionAuthorityRoot, restoreState };
+}
+
 export async function enforceRestoredStandaloneStartupFencing(
   dataRoot: string,
 ): Promise<string | undefined> {
@@ -342,6 +376,7 @@ export async function initializeAutoModeAuthority(params: {
   readOnly: boolean;
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
+  restoreState?: ApplicationRestoreState | null;
 }): Promise<string | undefined> {
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
@@ -352,6 +387,7 @@ export async function initializeAutoModeAuthority(params: {
   if (!params.readOnly) assertProjectRepositoryWritable(params.repository);
   await ensureAutoExecutionAuthorityRoot(params);
   if (!params.readOnly) assertProjectRepositoryWritable(params.repository);
+  assertRestoredApprovalKeyIfPresent(params.restoreState ?? null, approvalHmacKey);
   return approvalHmacKey;
 }
 
