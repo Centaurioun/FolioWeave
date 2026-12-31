@@ -134,6 +134,20 @@ function recordParagraphMarkToggle(
   state.properties.add(`paragraph-mark/${tag.slice(2)}/${value}`);
 }
 
+function recordDirectionProperty(
+  node: OrderedXmlNode,
+  group: 'paragraph' | 'run',
+  paragraphMark: boolean,
+  state: TransferInspectionState,
+): void {
+  if (getTagName(node) !== 'w:rtl') refuseTransfer('text_direction');
+  if (group !== 'run' || paragraphMark) refuseTransfer('text_direction');
+  if (!isExplicitlyDisabledRtl(node)) refuseTransfer('text_direction');
+  state.usesDisabledRunDirection = true;
+  state.allowed.add('run-property:w:rtl');
+  state.properties.add('run/rtl/disabled-on-latin-text');
+}
+
 function inspectSinglePropertyNode(params: {
   node: OrderedXmlNode;
   siblings: OrderedXmlNode[];
@@ -149,14 +163,10 @@ function inspectSinglePropertyNode(params: {
     return;
   }
   if (group === 'paragraph' && tag === 'w:sectPr') refuseTransfer('section_layout');
-  if (tag === 'w:rtl' && group === 'run' && !paragraphMark) {
-    if (!isExplicitlyDisabledRtl(node)) refuseTransfer('text_direction');
-    state.usesDisabledRunDirection = true;
-    state.allowed.add('run-property:w:rtl');
-    state.properties.add('run/rtl/disabled-on-latin-text');
+  if (tag === 'w:rtl' || tag === 'w:bidi') {
+    recordDirectionProperty(node, group, Boolean(paragraphMark), state);
     return;
   }
-  if (tag === 'w:rtl' || tag === 'w:bidi') refuseTransfer('text_direction');
   const choice = classifyPresentationNode(node, group, state.paragraphs.length + 1);
   if (choice) {
     if (!paragraphMark) state.allowed.add(`${group}-property:${tag}`);
