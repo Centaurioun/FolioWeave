@@ -28,6 +28,7 @@ import {
   PROJECT_SOURCE_FILE_ID,
   isSourceBlobRequired,
 } from '../project-store-contract.ts';
+import { exists } from './backup-fs.ts';
 import type {
   RepositoryDryRunResult,
   VerifiedFileDigest,
@@ -35,6 +36,7 @@ import type {
   VerifyProjectStoreResult,
 } from '../backup-verifier.ts';
 
+const WORKSPACE = 'workspace-v1.json';
 const WORKSPACE_DB = 'workspace-v1.sqlite';
 const EMBEDDED_ARTIFACTS = 'artifacts-v1';
 const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
@@ -55,28 +57,53 @@ export interface SqliteProjectVerifierDeps {
   requirePrivateDirectory: (directory: string, label: string) => Promise<string>;
   readPrivateManifestFile: (filePath: string, maxBytes: number, label: string) => Promise<Buffer>;
   streamHashPrivateFile: (filePath: string, maxFileBytes: number, label: string) => Promise<VerifiedFileDigest>;
-  verifyPrivateBlobDigest: (
-    blobPath: string,
-    expectedSizeBytes: number,
-    expectedSha256: string,
-    digestKey: string,
-    options: {
-      verifiedDigests?: ReadonlyMap<string, VerifiedFileDigest>;
-      maxFileBytes: number;
-      label: string;
-      onFileHashed?: (relativePath: string) => void;
-    },
-  ) => Promise<boolean>;
-  runReadOnlyRepositoryDryRun: (
-    projectRoot: string,
-    totalBlobBytes: number,
-    options: {
-      enabled: boolean;
-      sourceBytesDirectoryAvailable: boolean;
-      maxDryRunBlobBytes?: number;
-      onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
-    },
-  ) => Promise<RepositoryDryRunResult>;
+  verifyPrivateBlobDigest: (params: {
+    blobPath: string;
+    expectedSizeBytes: number;
+    expectedSha256: string;
+    digestKey: string;
+    verifiedDigests?: ReadonlyMap<string, VerifiedFileDigest>;
+    maxFileBytes: number;
+    label: string;
+    onFileHashed?: (relativePath: string) => void;
+  }) => Promise<boolean>;
+  runReadOnlyRepositoryDryRun: (params: {
+    projectRoot: string;
+    totalBlobBytes: number;
+    enabled: boolean;
+    sourceBytesDirectoryAvailable: boolean;
+    maxDryRunBlobBytes?: number;
+    onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  }) => Promise<RepositoryDryRunResult>;
+}
+
+export async function executeRepositoryDryRun(projectRoot: string): Promise<void> {
+  const { ProjectRepository } = await import('../repository.ts');
+  const hasSqlite = await exists(join(projectRoot, WORKSPACE_DB));
+  if (!hasSqlite && (await exists(join(projectRoot, WORKSPACE)))) {
+    ProjectRepository.verifyLegacyWorkspaceDryRun(projectRoot);
+    return;
+  }
+  const dryRunRepository = new ProjectRepository(projectRoot, undefined, { accessMode: 'read-only' });
+  try {
+    await dryRunRepository.ensureInitialized();
+  } finally {
+    dryRunRepository.close();
+  }
+}
+
+export function assertExternalArtifactRefsMatch(
+  refs: readonly { file: UploadedFileRecord; artifactId: string }[],
+  sourceArtifacts: ReadonlyMap<string, NativeArtifactMetadata>,
+): void {
+  for (const ref of refs) {
+    const source = sourceArtifacts.get(ref.artifactId);
+    const sameProject = source !== undefined && source.projectId === ref.file.projectId;
+    const sameDigest = source !== undefined && source.sizeBytes === ref.file.sizeBytes && source.sha256 === ref.file.sha256;
+    if (!sameProject || !sameDigest) {
+      throw new Error(`Persisted source integrity check failed: ${ref.file.fileId}`);
+    }
+  }
 }
 
 async function verifyEmbeddedArtifactStore(
@@ -168,7 +195,11 @@ async function verifyEmbeddedArtifactStore(
     const blobPath = join(objectsRoot, artifact.kind, `${artifact.artifactId}.blob`);
     let valid: boolean;
     try {
-      valid = await deps.verifyPrivateBlobDigest(blobPath, artifact.sizeBytes, artifact.sha256, relPath, {
+      valid = await deps.verifyPrivateBlobDigest({
+        blobPath,
+        expectedSizeBytes: artifact.sizeBytes,
+        expectedSha256: artifact.sha256,
+        digestKey: relPath,
         verifiedDigests: options.verifiedDigests,
         maxFileBytes: options.maxFileBytes,
         label: relPath,
@@ -496,7 +527,9 @@ export async function verifySqliteProjectStore(
     }
   }
 
-  const dryRun = await deps.runReadOnlyRepositoryDryRun(root, verifiedBlobTotalBytes, {
+  const dryRun = await deps.runReadOnlyRepositoryDryRun({
+    projectRoot: root,
+    totalBlobBytes: verifiedBlobTotalBytes,
     enabled: options.dryRunRepositoryLoad ?? false,
     sourceBytesDirectoryAvailable: true,
     maxDryRunBlobBytes: options.maxDryRunBlobBytes,
