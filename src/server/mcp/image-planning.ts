@@ -8,6 +8,7 @@ import { layoutDependencies } from '../layout-dependencies.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { proposalHints, proposalReply, requestKey } from './agent-proposals.ts';
 import type { LoopbackWriteClient } from './loopback-write-client.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 export function registerImagePlanningWriteTools(server: McpServer, writeClient: LoopbackWriteClient): void {
   server.registerTool('propose_image_plan', {
@@ -44,7 +45,7 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
         const item = imagePlanState(plan, report, row);
         const image = files.find(file => file.fileId === row.fileId && file.kind === 'image' && file.sha256 === row.sourceSha256);
         return { frameRef: row.frameRef, position: item?.position ?? null, fit: row.fit,
-          fileId: image?.fileId, sourceSha256: image?.sha256, untrustedName: image?.sanitizedName.slice(0, 128),
+          fileId: image?.fileId, sourceSha256: image?.sha256, untrustedName: sanitizeUntrustedLabel(image?.sanitizedName, 128),
           needsReview: !item || !targets.has(row.frameRef) || !image || repo.getArticle(item.articleId)?.sourceSha256 !== row.manuscriptSha256 };
       }));
       const rows = dependencies.frames.filter(row => targets.has(row.reference));
@@ -56,7 +57,7 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
           .map(f => f.parentStoryId));
         const positions = plan.articles.filter(item => item.bindingStatus === 'confirmed' &&
           item.targetIssueFileId === report.fileId && item.targetStoryId && stories.has(item.targetStoryId)).map(item => item.position);
-        return { frameRef: row.reference, untrustedPage: row.untrustedPage, bounds, assigned: existing.some(a => a.frameRef === row.reference),
+        return { frameRef: row.reference, untrustedPage: sanitizeUntrustedLabel(row.untrustedPage, 64), bounds, assigned: existing.some(a => a.frameRef === row.reference),
           samePagePositions: positions.slice(0, 12), samePageCount: positions.length,
           nameMatch: row.match, candidateFileId: row.candidateFileId };
       }));

@@ -16,6 +16,7 @@ import { Window, windowOf, issue, IssueError } from '../production/issue.ts';
 import { proposalHints, requestKey } from './agent-proposals.ts';
 import type { LoopbackWriteClient } from './loopback-write-client.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type ProfileSummaryRow = ReturnType<typeof profileSummary>['items'][number];
@@ -186,7 +187,7 @@ async function handleListImageReplacementOptions(
       return {
         frameRef: row.frameRef,
         page: row.page,
-        untrustedName: row.untrustedName,
+        untrustedName: sanitizeUntrustedLabel(row.untrustedName, 120),
         emptyFrame: !!row.frame.emptyGraphicRectangle,
         sharedPage: row.positions.length > 1,
         estimatedPpi: fit?.estimatedPpi ?? null,

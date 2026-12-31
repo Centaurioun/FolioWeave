@@ -63,7 +63,7 @@ test('preflightMcpDataDir enforces (stat.mode & 0o077) === 0 on FOLIOWEAVE_DATA_
     assert.throws(
       () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dir } }),
       (error: unknown) =>
-        error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+        error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
       `mode 0o${mode.toString(8)} must be rejected`,
     );
   }

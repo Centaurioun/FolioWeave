@@ -35,8 +35,10 @@ import {
   styleDraft,
 } from '../production/drafts.ts';
 import { IssueError } from '../production/issue.ts';
+import { RUN_STEPS } from '../production/neon106/run-storage.ts';
 import { revisionReuse } from '../production/revision-reuse.ts';
 import {
+  advanceNativeStage,
   nextRunStep,
   previewAdjustment,
   Recipe,
@@ -55,6 +57,7 @@ import {
   type ProposalWriteToolName,
   type RecipeWriteToolName,
 } from './loopback-write-client.ts';
+import { ADVANCE_NATIVE_STAGE_SCHEMA } from './neon106/native-stage-tools.ts';
 import {
   buildImportedIssueSummary,
   ImportedIssueSchema,
@@ -81,9 +84,9 @@ const InboxImportPayloadSchema = z.object({
 
 const ControlledIssueSchema = RunSelection.extend({
   expectedFirstDigest: ProposalHash.optional(),
-  allowedStages: z.array(z.enum(['create_issue', 'bind_stories', 'plan_images', 'compose_idml'])).min(1).max(4),
+  allowedStages: z.array(z.enum(RUN_STEPS)).min(1).max(RUN_STEPS.length),
   waitSeconds: z.number().int().min(0).max(40).default(0),
-  maxProposals: z.number().int().positive().max(4).default(1),
+  maxProposals: z.number().int().positive().max(RUN_STEPS.length).default(1),
 });
 
 const StartImportedIssueSchema = ImportedIssueSchema.extend({
@@ -467,6 +470,39 @@ async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<
   }
 }
 
+async function handleAdvanceNativeStage(ctx: ProposalExecutionContext): Promise<unknown> {
+  const {
+    expectedDigest,
+    stage,
+    allowLaunch,
+    nativeDocumentId,
+    nativeDocumentPath,
+    minimumPpi,
+    retouchedLayoutFileId,
+    retouchedLayoutSha256,
+    ...selection
+  } = parseOrThrow(ADVANCE_NATIVE_STAGE_SCHEMA, ctx.payload);
+  const result = await advanceNativeStage(ctx.root, ctx.repo, selection, {
+    expectedDigest,
+    stage,
+    allowLaunch,
+    nativeDocumentId,
+    nativeDocumentPath,
+    minimumPpi,
+    retouchedLayoutFileId,
+    retouchedLayoutSha256,
+  });
+  return {
+    projectId: selection.projectId,
+    runRef: selection.runRef,
+    stage: result.stage,
+    record: result.record,
+    nextStage: result.nextStage,
+    publicationApproved: false,
+    printReady: false,
+  };
+}
+
 const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToolHandler>> = {
   propose_project: handleProposeProject,
   propose_issue: handleProposeIssue,
@@ -484,6 +520,7 @@ const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToo
   propose_inbox_import: handleProposeInboxImport,
   advance_issue_run: handleAdvanceIssueRun,
   run_controlled_issue: handleRunControlledIssue,
+  advance_native_stage: handleAdvanceNativeStage,
 };
 
 async function handleStartIssueRun(ctx: RecipeExecutionContext): Promise<unknown> {

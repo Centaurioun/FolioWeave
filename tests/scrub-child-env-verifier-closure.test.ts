@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { SpawnOptions, spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -198,14 +198,25 @@ test('pdf-proof-service inspectExportedPdfFile spawns pdfinfo and pdftotext with
   const infoEnvDump = path.join(root, 'pdfinfo-env.json');
   const textEnvDump = path.join(root, 'pdftotext-env.json');
 
+  // POSIX #! shebangs split on whitespace; use a space-free symlink to process.execPath
+  // when the Node path contains spaces (e.g. "Application Support") so execve launches
+  // Node directly without introducing shell variables into the scrubbed child environment.
+  let nodeShebangPath = process.execPath;
+  if (/\s/.test(nodeShebangPath)) {
+    const shimDir = /\s/.test(root) ? await withTempDir(t, 'fw-node-shim-') : root;
+    const shimPath = path.join(shimDir, 'node-runtime');
+    await symlink(process.execPath, shimPath);
+    nodeShebangPath = shimPath;
+  }
+
   const pdfinfoScript = [
-    `#!${process.execPath}`,
+    `#!${nodeShebangPath}`,
     `const fs = require('node:fs');`,
     `fs.writeFileSync(${JSON.stringify(infoEnvDump)}, JSON.stringify(process.env), 'utf8');`,
     `process.stdout.write('Pages:          1\\n');`,
   ].join('\n');
   const pdftotextScript = [
-    `#!${process.execPath}`,
+    `#!${nodeShebangPath}`,
     `const fs = require('node:fs');`,
     `fs.writeFileSync(${JSON.stringify(textEnvDump)}, JSON.stringify(process.env), 'utf8');`,
     `process.stdout.write('Hello scrubbed child\\f');`,
