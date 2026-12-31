@@ -9,8 +9,10 @@ import {
   type LockedArticleConstraint,
   type PlannedArticlePlacement,
   type PlannedSectionSummary,
+  type StructuredArticle,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import type { DesignDnaRoleStyleMapping } from '../../packages/design-dna/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
   planWholeIssue,
@@ -18,8 +20,10 @@ import {
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
 import {
+  findCrossEraArchetypeViolation,
   resolveProjectDesignDnaPlannerContext,
   type ProjectDesignDnaMode,
+  type ProjectDesignDnaPlannerContext,
 } from './design-dna-state.ts';
 import type { ProjectRepository } from './repository.ts';
 
@@ -28,10 +32,11 @@ export const MAX_OPTIMIZE_PREVIEW_ARTICLES = 250;
 export const IssuePlanOptimizePreviewRequestSchema = z.object({
   planId: z.string().min(1).optional(),
   expectedVersion: z.number().int().positive().optional(),
+  targetDesignEraId: z.string().trim().min(1).max(80).optional(),
+  expectedDesignDnaBundleSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   issueTitle: z.string().min(1).optional(),
   issueNumber: z.string().min(1).optional(),
   targetPageBudget: z.number().int().positive(),
-  targetDesignEraId: z.string().trim().min(1).max(80).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
 }).strict();
@@ -48,6 +53,7 @@ export interface IssuePlanOptimizePreviewResult {
   targetDesignEraId: string | null;
   designDnaMode: ProjectDesignDnaMode;
   designDnaBundleSha256: string | null;
+  roleStyleMappings?: DesignDnaRoleStyleMapping[];
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;
@@ -59,12 +65,7 @@ export class IssuePlanOptimizePreviewError extends Error {
   readonly code: string;
   readonly details?: unknown;
 
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    details?: unknown
-  ) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.name = 'IssuePlanOptimizePreviewError';
     this.status = status;
@@ -78,42 +79,37 @@ export interface PreviewIssuePlanOptimizationOptions {
   inspectIdml?: typeof inspectIdmlBuffer;
 }
 
-function digestBytes(bytes: Buffer): string {
-  return crypto.createHash('sha256').update(bytes).digest('hex');
-}
+type WorkspaceSnapshot = NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>;
+
+const digestBytes = (bytes: Buffer): string =>
+  crypto.createHash('sha256').update(bytes).digest('hex');
 
 function resolveTargetPlan(
-  snapshot: NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>,
+  snapshot: WorkspaceSnapshot,
   projectId: string,
-  planId: string | undefined
+  planId: string | undefined,
 ): VersionedIssuePlan | undefined {
-  if (planId) {
-    const plan = snapshot.issuePlans.find((candidate) => candidate.planId === planId);
-    if (!plan || plan.projectId !== projectId) {
-      throw new IssuePlanOptimizePreviewError(
-        404,
-        'ISSUE_PLAN_NOT_FOUND',
-        'Önizleme için belirtilen sayı planı bu projede bulunamadı.'
-      );
-    }
-    return plan;
+  if (!planId) return snapshot.issuePlans[0];
+  const plan = snapshot.issuePlans.find((candidate) => candidate.planId === planId);
+  if (!plan || plan.projectId !== projectId) {
+    throw new IssuePlanOptimizePreviewError(
+      404,
+      'ISSUE_PLAN_NOT_FOUND',
+      'Önizleme için belirtilen sayı planı bu projede bulunamadı.',
+    );
   }
-  return snapshot.issuePlans[0];
+  return plan;
 }
 
 function assertExpectedPlanVersion(
   plan: VersionedIssuePlan | undefined,
-  expectedVersion: number | undefined
+  expectedVersion: number | undefined,
 ): void {
-  if (
-    plan &&
-    expectedVersion !== undefined &&
-    plan.version !== expectedVersion
-  ) {
+  if (plan && expectedVersion !== undefined && plan.version !== expectedVersion) {
     throw new IssuePlanOptimizePreviewError(
       409,
       'SURUM_CAKISMASI',
-      `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${plan.version}).`
+      `SURUM_CAKISMASI (VERSION_CONFLICT): Plan sürümü değişmiş (beklenen: v${expectedVersion}, mevcut: v${plan.version}).`,
     );
   }
 }
@@ -122,7 +118,7 @@ function revalidatePlanFreshness(
   repository: ProjectRepository,
   projectId: string,
   targetPlanId: string | undefined,
-  expectedVersion: number | undefined
+  expectedVersion: number | undefined,
 ): VersionedIssuePlan | undefined {
   const freshSnapshot = repository.getWorkspaceSnapshot(projectId);
   if (!freshSnapshot) {
@@ -133,11 +129,232 @@ function revalidatePlanFreshness(
   return freshPlan;
 }
 
+function validateAndCollectArticles(
+  repository: ProjectRepository,
+  snapshot: WorkspaceSnapshot,
+  projectId: string,
+  items: IssuePlanOptimizePreviewRequest['articles'],
+): StructuredArticle[] {
+  if (items.length === 0) {
+    throw new IssuePlanOptimizePreviewError(
+      422,
+      'OPTIMIZE_PREVIEW_EMPTY_ARTICLES',
+      'Optimizasyon önizlemesi için planda en az bir makale bulunmalıdır.',
+    );
+  }
+  if (items.length > MAX_OPTIMIZE_PREVIEW_ARTICLES) {
+    throw new IssuePlanOptimizePreviewError(
+      422,
+      'OPTIMIZE_PREVIEW_ARTICLE_LIMIT_EXCEEDED',
+      `Optimizasyon önizlemesi en fazla ${MAX_OPTIMIZE_PREVIEW_ARTICLES} makale ile sınırlandırılmıştır.`,
+    );
+  }
+
+  const seenArticleIds = new Set<string>();
+  const articleById = new Map(snapshot.articles.map((article) => [article.articleId, article]));
+  const orderedArticles: StructuredArticle[] = [];
+
+  for (const item of items) {
+    if (seenArticleIds.has(item.articleId)) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'DUPLICATE_ARTICLE_ID',
+        `TEKRARLANAN_MAKALE: "${item.articleId}" taslak makale listesinde birden fazla kez yer alıyor.`,
+      );
+    }
+    seenArticleIds.add(item.articleId);
+    const article = articleById.get(item.articleId);
+    if (!article) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'UNKNOWN_ARTICLE_ID',
+        `BILINMEYEN_MAKALE_REFERANSI: "${item.articleId}" bu projede kayıtlı değil.`,
+      );
+    }
+    const source = snapshot.files.find((file) => file.fileId === article.sourceFileId && file.kind === 'docx');
+    const bytes = source ? repository.getFileBuffer(source.fileId) : undefined;
+    const validDocx =
+      source &&
+      source.projectId === projectId &&
+      bytes &&
+      source.sha256 === article.sourceSha256 &&
+      bytes.byteLength === source.sizeBytes &&
+      digestBytes(bytes) === source.sha256;
+    if (!validDocx) {
+      throw new IssuePlanOptimizePreviewError(
+        409,
+        'OPTIMIZE_PREVIEW_DOCX_SOURCE_MISMATCH',
+        `Makale "${article.articleId}" için DOCX kaynağı eksik veya proje kaydıyla uyuşmuyor.`,
+      );
+    }
+    orderedArticles.push(article);
+  }
+  return orderedArticles;
+}
+
+async function inspectReferencedIdmlFiles(
+  repository: ProjectRepository,
+  snapshot: WorkspaceSnapshot,
+  projectId: string,
+  items: IssuePlanOptimizePreviewRequest['articles'],
+  inspectIdml: typeof inspectIdmlBuffer,
+): Promise<Map<string, IdmlInspectionReport>> {
+  const inspectedIdmlByFileId = new Map<string, IdmlInspectionReport>();
+  for (const item of items) {
+    if (!item.targetIssueFileId || inspectedIdmlByFileId.has(item.targetIssueFileId)) continue;
+    const file = snapshot.files.find((c) => c.fileId === item.targetIssueFileId && c.kind === 'idml');
+    const stored = snapshot.idmlReports[item.targetIssueFileId];
+    const bytes = file ? repository.getFileBuffer(file.fileId) : undefined;
+    const recordMatches =
+      file &&
+      file.projectId === projectId &&
+      stored &&
+      bytes &&
+      stored.fileId === file.fileId &&
+      stored.sha256 === file.sha256 &&
+      bytes.byteLength === file.sizeBytes &&
+      digestBytes(bytes) === file.sha256;
+    if (!recordMatches) {
+      throw new IssuePlanOptimizePreviewError(
+        409,
+        'OPTIMIZE_PREVIEW_IDML_SOURCE_MISMATCH',
+        `Plana bağlı IDML kaynağı ("${item.targetIssueFileId}") veya inceleme raporu güncel değil.`,
+      );
+    }
+    try {
+      const fresh = await inspectIdml(bytes, {
+        fileId: file.fileId,
+        fileName: file.sanitizedName,
+        isSampleData: file.isSampleData,
+      });
+      if (fresh.sha256 !== file.sha256) {
+        throw new IssuePlanOptimizePreviewError(
+          409,
+          'OPTIMIZE_PREVIEW_IDML_SOURCE_MISMATCH',
+          'Plana bağlı IDML raporu mevcut kaynak baytlarıyla uyuşmuyor.',
+        );
+      }
+      inspectedIdmlByFileId.set(file.fileId, fresh);
+    } catch (error) {
+      if (error instanceof IssuePlanOptimizePreviewError) throw error;
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'OPTIMIZE_PREVIEW_IDML_INSPECTION_FAILED',
+        'Plana bağlı IDML kaynağı güvenli şekilde incelenemedi.',
+      );
+    }
+  }
+  return inspectedIdmlByFileId;
+}
+
+function validateSectionConstraintsInput(
+  payload: IssuePlanOptimizePreviewRequest,
+): { sectionConstraints: NonNullable<IssuePlanOptimizePreviewRequest['sectionConstraints']>; hasSectionConstraints: boolean; sectionIdByArticleId: Map<string, string> | undefined } {
+  const sectionConstraints = payload.sectionConstraints ?? [];
+  if (sectionConstraints.length === 0) {
+    for (const item of payload.articles) {
+      if (item.sectionId) {
+        throw new IssuePlanOptimizePreviewError(
+          422,
+          'UNKNOWN_SECTION_MEMBERSHIP',
+          `Makale "${item.articleId}" tanımsız bölüm kimliğine ("${item.sectionId}") referans veriyor.`,
+        );
+      }
+    }
+    return { sectionConstraints, hasSectionConstraints: false, sectionIdByArticleId: undefined };
+  }
+
+  const constraintIds = new Set<string>();
+  for (const constraint of sectionConstraints) {
+    if (constraintIds.has(constraint.sectionId)) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'DUPLICATE_SECTION_ID',
+        `Bölüm kimliği tekrar ediyor: ${constraint.sectionId}`,
+      );
+    }
+    constraintIds.add(constraint.sectionId);
+  }
+
+  const sectionIdByArticleId = new Map<string, string>();
+  for (const item of payload.articles) {
+    if (!item.sectionId) continue;
+    if (!constraintIds.has(item.sectionId)) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'UNKNOWN_SECTION_MEMBERSHIP',
+        `Makale "${item.articleId}" tanımsız bölüm kimliğine ("${item.sectionId}") referans veriyor.`,
+      );
+    }
+    sectionIdByArticleId.set(item.articleId, item.sectionId);
+  }
+
+  for (const constraint of sectionConstraints) {
+    if (!payload.articles.some((item) => item.sectionId === constraint.sectionId)) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'EMPTY_SECTION_CONSTRAINT',
+        `"${constraint.sectionLabel}" bölüm kısıtına atanmış en az bir makale bulunmalıdır.`,
+      );
+    }
+  }
+  return { sectionConstraints, hasSectionConstraints: true, sectionIdByArticleId };
+}
+
+function resolveDnaPlanningContextWithGuard(
+  repository: ProjectRepository,
+  snapshot: WorkspaceSnapshot,
+  projectId: string,
+  payload: IssuePlanOptimizePreviewRequest,
+): ProjectDesignDnaPlannerContext {
+  const dnaContext = resolveProjectDesignDnaPlannerContext(
+    repository,
+    projectId,
+    payload.targetDesignEraId,
+  );
+  if (dnaContext.requestedEraNotFound) {
+    throw new IssuePlanOptimizePreviewError(
+      422,
+      'DESIGN_DNA_ERA_NOT_FOUND',
+      `İstenen tasarım dönemi ("${payload.targetDesignEraId}") bu projede bulunamadı.`,
+    );
+  }
+  if (
+    payload.expectedDesignDnaBundleSha256 &&
+    dnaContext.designDnaBundleSha256?.toLowerCase() !== payload.expectedDesignDnaBundleSha256.toLowerCase()
+  ) {
+    throw new IssuePlanOptimizePreviewError(
+      409,
+      'DESIGN_DNA_BUNDLE_STALE',
+      'Design DNA kısıt paketi değişmiş; önizleme güncel dönem özetiyle yeniden başlatılmalıdır.',
+    );
+  }
+  if (dnaContext.mode === 'live-bundle' && dnaContext.targetDesignEraId) {
+    const allArchetypes = Object.values(snapshot.designDna?.eraSnapshots ?? {}).flatMap(
+      (era) => era.archetypes,
+    );
+    const violation = findCrossEraArchetypeViolation(
+      dnaContext.targetDesignEraId,
+      payload.articles.flatMap((a) => a.archetypeCandidates),
+      allArchetypes.length > 0 ? allArchetypes : (snapshot.designDna?.archetypes ?? []),
+    );
+    if (violation) {
+      throw new IssuePlanOptimizePreviewError(
+        422,
+        'CROSS_ERA_CONTAMINATION_PREVENTED',
+        `CROSS_ERA_CONTAMINATION_PREVENTED: "${violation.archetypeId}" arketipi "${violation.actualEraId}" dönemine ait; hedef dönem ("${violation.targetEraId}") ile karıştırılamaz.`,
+        violation,
+      );
+    }
+  }
+  return dnaContext;
+}
+
 export async function previewIssuePlanOptimization(
   repository: ProjectRepository,
   projectId: string,
   rawBody: unknown,
-  options?: PreviewIssuePlanOptimizationOptions
+  options?: PreviewIssuePlanOptimizationOptions,
 ): Promise<IssuePlanOptimizePreviewResult> {
   const inspectIdml = options?.inspectIdml ?? inspectIdmlBuffer;
   const snapshot = repository.getWorkspaceSnapshot(projectId);
@@ -151,191 +368,29 @@ export async function previewIssuePlanOptimization(
       400,
       'INVALID_OPTIMIZE_PREVIEW_REQUEST',
       'Geçersiz optimizasyon önizleme isteği.',
-      parsed.error.issues
+      parsed.error.issues,
     );
   }
   const payload = parsed.data;
-
   const existingPlan = resolveTargetPlan(snapshot, projectId, payload.planId);
   assertExpectedPlanVersion(existingPlan, payload.expectedVersion);
+
+  const orderedArticles = validateAndCollectArticles(repository, snapshot, projectId, payload.articles);
+  const inspectedIdmlByFileId = await inspectReferencedIdmlFiles(
+    repository,
+    snapshot,
+    projectId,
+    payload.articles,
+    inspectIdml,
+  );
+
   const targetPlanId = payload.planId ?? existingPlan?.planId;
   const expectedVersionForFreshness = payload.expectedVersion ?? existingPlan?.version;
-
-  if (payload.articles.length === 0) {
-    throw new IssuePlanOptimizePreviewError(
-      422,
-      'OPTIMIZE_PREVIEW_EMPTY_ARTICLES',
-      'Optimizasyon önizlemesi için planda en az bir makale bulunmalıdır.'
-    );
-  }
-
-  if (payload.articles.length > MAX_OPTIMIZE_PREVIEW_ARTICLES) {
-    throw new IssuePlanOptimizePreviewError(
-      422,
-      'OPTIMIZE_PREVIEW_ARTICLE_LIMIT_EXCEEDED',
-      `Optimizasyon önizlemesi en fazla ${MAX_OPTIMIZE_PREVIEW_ARTICLES} makale ile sınırlandırılmıştır.`
-    );
-  }
-
-  const seenArticleIds = new Set<string>();
-  const articleById = new Map(snapshot.articles.map((article) => [article.articleId, article]));
-  const orderedArticles: (typeof snapshot.articles)[number][] = [];
-
-  for (const item of payload.articles) {
-    if (seenArticleIds.has(item.articleId)) {
-      throw new IssuePlanOptimizePreviewError(
-        422,
-        'DUPLICATE_ARTICLE_ID',
-        `TEKRARLANAN_MAKALE: "${item.articleId}" taslak makale listesinde birden fazla kez yer alıyor.`
-      );
-    }
-    seenArticleIds.add(item.articleId);
-
-    const article = articleById.get(item.articleId);
-    if (!article) {
-      throw new IssuePlanOptimizePreviewError(
-        422,
-        'UNKNOWN_ARTICLE_ID',
-        `BILINMEYEN_MAKALE_REFERANSI: "${item.articleId}" bu projede kayıtlı değil.`
-      );
-    }
-
-    const source = snapshot.files.find(
-      (file) => file.fileId === article.sourceFileId && file.kind === 'docx'
-    );
-    const bytes = source ? repository.getFileBuffer(source.fileId) : undefined;
-    if (
-      !source ||
-      source.projectId !== projectId ||
-      !bytes ||
-      source.sha256 !== article.sourceSha256 ||
-      bytes.byteLength !== source.sizeBytes ||
-      digestBytes(bytes) !== source.sha256
-    ) {
-      throw new IssuePlanOptimizePreviewError(
-        409,
-        'OPTIMIZE_PREVIEW_DOCX_SOURCE_MISMATCH',
-        `Makale "${article.articleId}" için DOCX kaynağı eksik veya proje kaydıyla uyuşmuyor.`
-      );
-    }
-    orderedArticles.push(article);
-  }
-
-  const inspectedIdmlByFileId = new Map<string, IdmlInspectionReport>();
-  for (const item of payload.articles) {
-    if (!item.targetIssueFileId || inspectedIdmlByFileId.has(item.targetIssueFileId)) continue;
-    const file = snapshot.files.find(
-      (candidate) => candidate.fileId === item.targetIssueFileId && candidate.kind === 'idml'
-    );
-    const stored = snapshot.idmlReports[item.targetIssueFileId];
-    const bytes = file ? repository.getFileBuffer(file.fileId) : undefined;
-    if (
-      !file ||
-      file.projectId !== projectId ||
-      !stored ||
-      !bytes ||
-      stored.fileId !== file.fileId ||
-      stored.sha256 !== file.sha256 ||
-      bytes.byteLength !== file.sizeBytes ||
-      digestBytes(bytes) !== file.sha256
-    ) {
-      throw new IssuePlanOptimizePreviewError(
-        409,
-        'OPTIMIZE_PREVIEW_IDML_SOURCE_MISMATCH',
-        `Plana bağlı IDML kaynağı ("${item.targetIssueFileId}") veya inceleme raporu güncel değil.`
-      );
-    }
-    try {
-      const fresh = await inspectIdml(bytes, {
-        fileId: file.fileId,
-        fileName: file.sanitizedName,
-        isSampleData: file.isSampleData,
-      });
-      if (fresh.sha256 !== file.sha256) {
-        throw new IssuePlanOptimizePreviewError(
-          409,
-          'OPTIMIZE_PREVIEW_IDML_SOURCE_MISMATCH',
-          'Plana bağlı IDML raporu mevcut kaynak baytlarıyla uyuşmuyor.'
-        );
-      }
-      inspectedIdmlByFileId.set(file.fileId, fresh);
-    } catch (error) {
-      if (error instanceof IssuePlanOptimizePreviewError) throw error;
-      throw new IssuePlanOptimizePreviewError(
-        422,
-        'OPTIMIZE_PREVIEW_IDML_INSPECTION_FAILED',
-        'Plana bağlı IDML kaynağı güvenli şekilde incelenemedi.'
-      );
-    }
-  }
-
-  // Revalidate current plan version after asynchronous IDML reinspection
   revalidatePlanFreshness(repository, projectId, targetPlanId, expectedVersionForFreshness);
 
-  const sectionConstraints = payload.sectionConstraints ?? [];
-  const hasSectionConstraints = sectionConstraints.length > 0;
-  let sectionIdByArticleId: Map<string, string> | undefined;
-
-  if (hasSectionConstraints) {
-    const constraintIds = new Set<string>();
-    for (const constraint of sectionConstraints) {
-      if (constraintIds.has(constraint.sectionId)) {
-        throw new IssuePlanOptimizePreviewError(
-          422,
-          'DUPLICATE_SECTION_ID',
-          `Bölüm kimliği tekrar ediyor: ${constraint.sectionId}`
-        );
-      }
-      constraintIds.add(constraint.sectionId);
-    }
-
-    sectionIdByArticleId = new Map<string, string>();
-    for (const item of payload.articles) {
-      if (item.sectionId) {
-        if (!constraintIds.has(item.sectionId)) {
-          throw new IssuePlanOptimizePreviewError(
-            422,
-            'UNKNOWN_SECTION_MEMBERSHIP',
-            `Makale "${item.articleId}" tanımsız bölüm kimliğine ("${item.sectionId}") referans veriyor.`
-          );
-        }
-        sectionIdByArticleId.set(item.articleId, item.sectionId);
-      }
-    }
-
-    for (const constraint of sectionConstraints) {
-      if (!payload.articles.some((item) => item.sectionId === constraint.sectionId)) {
-        throw new IssuePlanOptimizePreviewError(
-          422,
-          'EMPTY_SECTION_CONSTRAINT',
-          `"${constraint.sectionLabel}" bölüm kısıtına atanmış en az bir makale bulunmalıdır.`
-        );
-      }
-    }
-  } else {
-    for (const item of payload.articles) {
-      if (item.sectionId) {
-        throw new IssuePlanOptimizePreviewError(
-          422,
-          'UNKNOWN_SECTION_MEMBERSHIP',
-          `Makale "${item.articleId}" tanımsız bölüm kimliğine ("${item.sectionId}") referans veriyor.`
-        );
-      }
-    }
-  }
-
-  const dnaContext = resolveProjectDesignDnaPlannerContext(
-    repository,
-    projectId,
-    payload.targetDesignEraId
-  );
-  if (dnaContext.requestedEraNotFound) {
-    throw new IssuePlanOptimizePreviewError(
-      422,
-      'DESIGN_DNA_ERA_NOT_FOUND',
-      `İstenen tasarım dönemi ("${payload.targetDesignEraId}") bu projede bulunamadı.`
-    );
-  }
+  const { sectionConstraints, hasSectionConstraints, sectionIdByArticleId } =
+    validateSectionConstraintsInput(payload);
+  const dnaContext = resolveDnaPlanningContextWithGuard(repository, snapshot, projectId, payload);
 
   const lockedArticles: LockedArticleConstraint[] = payload.articles
     .filter((item) => item.locked)
@@ -380,9 +435,7 @@ export async function previewIssuePlanOptimization(
       knownArchetypeIds,
       inspectedIdmlByFileId,
       lockedArticles,
-      ...(hasSectionConstraints
-        ? { sectionConstraints, sectionIdByArticleId }
-        : {}),
+      ...(hasSectionConstraints ? { sectionConstraints, sectionIdByArticleId } : {}),
     });
 
     const budgetReport = validateAndOptimizeIssueBudget({
@@ -400,12 +453,11 @@ export async function previewIssuePlanOptimization(
       ...(payload.expectedVersion !== undefined ? { expectedVersion: payload.expectedVersion } : {}),
     });
 
-    // Final freshness check immediately before returning the preview
     const finalPlan = revalidatePlanFreshness(
       repository,
       projectId,
       targetPlanId,
-      expectedVersionForFreshness
+      expectedVersionForFreshness,
     );
 
     return {
@@ -418,6 +470,7 @@ export async function previewIssuePlanOptimization(
       targetDesignEraId: dnaContext.targetDesignEraId,
       designDnaMode: dnaContext.mode,
       designDnaBundleSha256: dnaContext.designDnaBundleSha256,
+      roleStyleMappings: dnaContext.bundle?.roleStyleMappings ?? [],
       placements: planned.placements,
       sections: planned.sections,
       budgetReport,

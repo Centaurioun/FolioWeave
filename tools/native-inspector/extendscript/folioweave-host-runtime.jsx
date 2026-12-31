@@ -1377,12 +1377,17 @@
       if (typeof previous!==typeof value || previous===value) return false;
       edits.push({obj:obj,key:key,previous:previous});
       obj[key]=value;
+      if (obj[key]!==value) throw new Error("flow-property-rejected");
       return true;
     }
     function restore() {
       guard();
       for (var r=edits.length-1;r>=0;r--) edits[r].obj[edits[r].key]=edits[r].previous;
       doc.recompose();
+      guard();
+      for (var c=0;c<edits.length;c++) {
+        if (edits[c].obj[edits[c].key]!==edits[c].previous) throw new Error("flow-property-restore-failed");
+      }
       for (var w=0;w<work.length;w++) if (String(work[w].story.contents)!==work[w].text ||
         work[w].story.overflows!==work[w].overflow) throw new Error("flow-restore");
     }
@@ -1449,7 +1454,7 @@
       for (var k = 0; k < t.frameIds.length; k++) {
         var frame = story.textContainers[k];
         if (numericId(frame.id) !== t.frameIds[k] || frame.locked !== false || frame.itemLayer.locked !== false ||
-            frame.itemLayer.visible !== true) throw new Error("fit-frame-locked-or-changed");
+            frame.visible !== true || frame.itemLayer.visible !== true) throw new Error("fit-frame-locked-or-changed");
       }
       for (var d = 0; d < edits.length; d++) if (edits[d].id === t.storyId) throw new Error("fit-duplicate");
       edits.push({ id: t.storyId, story: story, position: t.position, original: String(story.contents) });
@@ -1488,8 +1493,66 @@
         if (readUniformTracking(edits[v].story) !== 0 || String(edits[v].story.contents) !== edits[v].original ||
             edits[v].story.overflows !== true) throw new Error("fit-restore-failed");
       }
+      if (failure && failure.message === "fit-limit-reached") {
+        return { ok:true, operation:"fit-limit-restored", documentId:docId,
+          position:edits[touched - 1].position, maximum:max };
+      }
       throw failure;
     }
+  }
+
+    // Compare every external target after save, including inherited template links.
+  function measureLinkRoots(checkedLinks, documentPath) {
+      var roots = { inside: 0, outside: 0, unresolved: 0 };
+      var expectedLinks = checkedLinks.length && new Folder(new File(documentPath).parent.fsName + "/Links");
+      for (var ri = 0; ri < checkedLinks.length; ri++) {
+        try {
+          var targetLink = checkedLinks[ri];
+          if (targetLink.status === LinkStatus.LINK_EMBEDDED) continue;
+          if (!targetLink.filePath) { roots.unresolved++; continue; }
+          var targetFile = new File(targetLink.filePath);
+          if (!targetFile.exists || targetFile.alias || targetFile.parent.alias || expectedLinks.alias) roots.unresolved++;
+          else if (targetFile.parent.fsName !== expectedLinks.fsName) roots.outside++;
+          else roots.inside++;
+        } catch (_rootUnavailable) { roots.unresolved++; }
+      }
+      return roots;
+  }
+
+  // Preserve the document warning. A range is evidence of use, never a substitution grant.
+  function measureFontUse(stories, fonts, installed, documentPath, budget) {
+    var wanted = {}, count = 0;
+    for (var i = 0; i < fonts.length; i++) {
+      var row = fonts[i];
+      if (row.status === "installed" || !row.postScriptName) continue;
+      var key = "$" + row.postScriptName;
+      if (wanted[key]) return;
+      wanted[key] = { installed: 0, documentLocal: 0, unavailable: 0 };
+      count++;
+    }
+    if (!count) return;
+    try {
+      var local = documentPath ? new Folder(new File(documentPath).parent.fsName + "/Document fonts") : null;
+      for (var j = 0; j < stories.length; j++) {
+        var ranges = readCollection(stories[j].textStyleRanges, "font-range", budget);
+        for (var k = 0; k < ranges.length; k++) {
+          var font = ranges[k].appliedFont;
+          if (!font || !font.postScriptName) return;
+          var usage = wanted["$" + font.postScriptName];
+          if (!usage) continue;
+          if (font.status !== installed) { usage.unavailable++; continue; }
+          usage.installed++;
+          if (local && font.location) {
+            var file = new File(font.location);
+            if (file.exists && !file.alias && !file.parent.alias && file.parent.fsName === local.fsName) usage.documentLocal++;
+          }
+        }
+      }
+      for (var n = 0; n < fonts.length; n++) {
+        var record = fonts[n];
+        if (record.status !== "installed" && record.postScriptName) record.rangeUse = wanted["$" + record.postScriptName];
+      }
+    } catch (_unknownFontUse) {}
   }
 
   function handleInspectComposedDocument(params) {
@@ -1805,6 +1868,7 @@
       }
     } catch (_eUnits) {}
 
+    measureFontUse(stories, fontRecords, installedStatus, paths.fullName, budget);
     var rasterEvidence = null;
     try {
       var graphics = readCollection(doc.allGraphics, "placed-graphic", budget);
@@ -1829,6 +1893,7 @@
     } catch (_graphicsUnavailable) { rasterEvidence = null; }
     var checkedLinks = readCollection(doc.links, "link", budget);
     var linkSummary = { total: checkedLinks.length, normal: 0, embedded: 0, missing: 0, modified: 0, unknown: 0 };
+    if (doc.saved && paths.fullName) linkSummary.roots = measureLinkRoots(checkedLinks, paths.fullName);
     for (var li = 0; li < checkedLinks.length; li++) {
       try {
         var linkState = checkedLinks[li].status;
