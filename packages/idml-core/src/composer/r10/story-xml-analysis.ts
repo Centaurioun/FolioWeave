@@ -1,4 +1,4 @@
-import { assertXmlSafeNoEntities } from '../../xml-security-gate.ts';
+import type { SafeXmlInput } from '../../xml-security-gate.ts';
 import type { OrderedStoryAnalysis, OrderedXmlNode } from './types.ts';
 import {
   decodeXmlEntities,
@@ -357,11 +357,9 @@ function toOrderedStoryAnalysis(
 }
 
 export function analyzeStoryXml(
-  sourceXml: string,
+  sourceXml: SafeXmlInput,
   entryPath = 'Story.xml',
 ): OrderedStoryAnalysis | null {
-  assertXmlSafeNoEntities(sourceXml, entryPath);
-
   const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);
   const located = locateStoryNodeForAnalysis(ast);
   if (!located) return null;
