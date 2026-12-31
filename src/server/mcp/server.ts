@@ -9,9 +9,17 @@ import {
   UploadedFileProofKindSchema,
 } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
+import { READ_MAX_BYTES } from './read-contract.ts';
+import { stripControlAndBidiChars } from './untrusted-label.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
-export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 200, plansPerProject: 100 });
+export const MCP_OUTPUT_LIMITS = Object.freeze({
+  projects: 100,
+  filesPerProject: 200,
+  plansPerProject: 100,
+  maxListBytes: READ_MAX_BYTES,
+  maxOverviewBytes: READ_MAX_BYTES * 3,
+});
 const BoundedId = z.string().min(1).max(128);
 const ProjectNameText = z.string().min(1).max(PROJECT_NAME_MAX_LENGTH);
 const PublicationTitleText = z.string().min(1).max(PUBLICATION_TITLE_MAX_LENGTH);
@@ -27,6 +35,18 @@ const OverviewOutput = z.object({
   issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: IssueTitleText, issueNumber: IssueNumberText, version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
+
+export function boundedProjectionReply(schema: z.ZodTypeAny, value: unknown, maxBytes: number) {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    return { isError: true, content: [{ type: 'text' as const, text: 'INVALID_PROJECTION' }] };
+  }
+  const text = JSON.stringify(parsed.data);
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { isError: true, content: [{ type: 'text' as const, text: 'RESULT_TOO_LARGE' }] };
+  }
+  return { content: [{ type: 'text' as const, text }] };
+}
 
 /** Create a read-only MCP facade over the existing project repository. */
 export function createFolioWeaveMcpServer(repository: ProjectRepository, read: () => Promise<ProjectRepository> = async () => repository): McpServer {
@@ -44,16 +64,12 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     if (records.length > MCP_OUTPUT_LIMITS.projects) return { isError: true, content: [{ type: 'text', text: `Project result exceeds limit (${MCP_OUTPUT_LIMITS.projects})` }] };
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId,
-      name: normalizeBoundedDisplayText(name, PROJECT_NAME_MAX_LENGTH),
-      publicationTitle: normalizeBoundedDisplayText(publicationTitle, PUBLICATION_TITLE_MAX_LENGTH),
+      name: normalizeBoundedDisplayText(stripControlAndBidiChars(name), PROJECT_NAME_MAX_LENGTH),
+      publicationTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(publicationTitle), PUBLICATION_TITLE_MAX_LENGTH),
       createdAt,
       isSampleData,
     }));
-    const parsed = ProjectListOutput.safeParse(projects);
-    if (!parsed.success) {
-      return { isError: true, content: [{ type: 'text', text: 'Invalid project list output' }] };
-    }
-    return { content: [{ type: 'text', text: JSON.stringify(parsed.data) }] };
+    return boundedProjectionReply(ProjectListOutput, projects, MCP_OUTPUT_LIMITS.maxListBytes);
   });
 
   server.registerTool('get_project_overview', {
@@ -72,8 +88,8 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     const result = {
       project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
         projectId,
-        name: normalizeBoundedDisplayText(name, PROJECT_NAME_MAX_LENGTH),
-        publicationTitle: normalizeBoundedDisplayText(publicationTitle, PUBLICATION_TITLE_MAX_LENGTH),
+        name: normalizeBoundedDisplayText(stripControlAndBidiChars(name), PROJECT_NAME_MAX_LENGTH),
+        publicationTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(publicationTitle), PUBLICATION_TITLE_MAX_LENGTH),
         createdAt,
         isSampleData,
       }))(overview.project),
@@ -83,8 +99,8 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
       issuePlans: overview.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
         planId,
         projectId: owner,
-        issueTitle: normalizeBoundedDisplayText(issueTitle, ISSUE_TITLE_MAX_LENGTH),
-        issueNumber: normalizeBoundedDisplayText(issueNumber, ISSUE_NUMBER_MAX_LENGTH),
+        issueTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(issueTitle), ISSUE_TITLE_MAX_LENGTH),
+        issueNumber: normalizeBoundedDisplayText(stripControlAndBidiChars(issueNumber), ISSUE_NUMBER_MAX_LENGTH),
         version,
         status,
         targetPageBudget,
@@ -93,11 +109,7 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
       })),
       counts: overview.counts,
     };
-    const parsed = OverviewOutput.safeParse(result);
-    if (!parsed.success) {
-      return { isError: true, content: [{ type: 'text', text: 'Invalid project overview output' }] };
-    }
-    return { content: [{ type: 'text', text: JSON.stringify(parsed.data) }] };
+    return boundedProjectionReply(OverviewOutput, result, MCP_OUTPUT_LIMITS.maxOverviewBytes);
   });
   return server;
 }
