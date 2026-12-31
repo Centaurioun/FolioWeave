@@ -70,7 +70,11 @@ import {
   createReadOnlyApiGate,
   installWriterRouteWrapper,
 } from './r01/server-security-middleware.ts';
-import { startHostReadIpcServer, type HostReadIpcHandle } from './src/server/mcp/read-ipc-host.ts';
+import {
+  closeHostReadIpcSafely,
+  startHostReadIpcServer,
+  type HostReadIpcHandle,
+} from './src/server/mcp/read-ipc-host.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
 const indesignAdapter = new AdobeInDesignUxpRendererAdapter();
@@ -390,16 +394,54 @@ async function createConfiguredSpaFrontend(app: express.Express) {
   }
 }
 
+function composeHostDrainCleanup(
+  removeAnnouncement: (() => Promise<void>) | undefined,
+  readIpcHost: HostReadIpcHandle,
+): () => Promise<void> {
+  return async () => {
+    if (removeAnnouncement) {
+      await removeAnnouncement().catch(() => undefined);
+    }
+    await closeHostReadIpcSafely(readIpcHost);
+  };
+}
+
+async function maybeAnnounceDraftWriter(
+  dataRoot: string,
+  lease: ProjectWriterLease,
+  port: number,
+  app: express.Express,
+): Promise<(() => Promise<void>) | undefined> {
+  if (!app.locals.startLocalQueue) return undefined;
+  const lockIdentity = getProjectWriterLockIdentity(lease);
+  return announceDraftWriter(dataRoot, {
+    lockPath: lockIdentity.lockPath,
+    lockDev: lockIdentity.lockDev,
+    lockIno: lockIdentity.lockIno,
+    port,
+  });
+}
+
+function composeListenerCloseCleanup(
+  readIpcHost: HostReadIpcHandle,
+  cleanupTokenFile: () => void,
+): () => void {
+  return () => {
+    void closeHostReadIpcSafely(readIpcHost);
+    cleanupTokenFile();
+  };
+}
+
 function registerServerShutdown(params: {
   app: express.Express;
   listener: ReturnType<typeof listenLocalOnly>;
   spa: { close: () => Promise<void> };
   lease: ProjectWriterLease;
   cleanupTokenFile: () => void;
+  cleanupOnListenerClose: () => void;
   removeAnnouncement?: () => Promise<void>;
-  readIpcHost?: HostReadIpcHandle;
 }): void {
-  const { app, listener, spa, lease, cleanupTokenFile, removeAnnouncement, readIpcHost } = params;
+  const { app, listener, spa, lease, cleanupTokenFile, cleanupOnListenerClose, removeAnnouncement } = params;
   let shutdownStarted = false;
   const shutdown = (signal: NodeJS.Signals) => {
     if (shutdownStarted) return;
@@ -410,7 +452,6 @@ function registerServerShutdown(params: {
     }, 30_000);
     void Promise.resolve(removeAnnouncement?.())
       .catch(() => undefined)
-      .then(() => readIpcHost?.close().catch(() => undefined))
       .then(() => closeServerAndDrainWriter(listener, spa, lease))
       .then(({ spaError }) => {
         clearInterval(keepAlive);
@@ -434,10 +475,7 @@ function registerServerShutdown(params: {
   const handleInterrupt = () => shutdown('SIGINT');
   process.on('SIGTERM', handleSignal);
   process.on('SIGINT', handleInterrupt);
-  listener.once('close', () => {
-    void readIpcHost?.close().catch(() => undefined);
-    cleanupTokenFile();
-  });
+  listener.once('close', cleanupOnListenerClose);
   process.once('exit', () => {
     cleanupTokenFile();
     lease.releaseSync();
@@ -479,22 +517,16 @@ async function startServer() {
     );
     readIpcHost = await startHostReadIpcServer({ dataRoot, repository, jobStore });
     const spa = await createConfiguredSpaFrontend(app);
-    const lockIdentity = getProjectWriterLockIdentity(lease);
-    const removeAnnouncement = app.locals.startLocalQueue
-      ? await announceDraftWriter(dataRoot, {
-          lockPath: lockIdentity.lockPath,
-          lockDev: lockIdentity.lockDev,
-          lockIno: lockIdentity.lockIno,
-          port,
-        })
-      : undefined;
+    const draftAnnouncement = await maybeAnnounceDraftWriter(dataRoot, lease, port, app);
+    const removeAnnouncement = composeHostDrainCleanup(draftAnnouncement, readIpcHost);
+    const cleanupOnListenerClose = composeListenerCloseCleanup(readIpcHost, cleanupTokenFile);
     const listener = listenLocalOnly(app, port, () => {
       app.locals.startLocalQueue?.();
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    registerServerShutdown({ app, listener, spa, lease, cleanupTokenFile, removeAnnouncement, readIpcHost });
+    registerServerShutdown({ app, listener, spa, lease, cleanupTokenFile, cleanupOnListenerClose, removeAnnouncement });
   } catch (error) {
-    await readIpcHost?.close().catch(() => {});
+    await closeHostReadIpcSafely(readIpcHost);
     cleanupTokenFile();
     lease.releaseSync();
     throw error;

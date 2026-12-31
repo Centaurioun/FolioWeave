@@ -49,17 +49,27 @@ async function unusedPort(): Promise<number> {
   return address.port;
 }
 
+const STRIPPED_CHILD_ENV_KEYS = new Set([
+  'FOLIOWEAVE_DATA_DIR',
+  'FW_READ_IPC_CONFIG',
+  'NODE_TEST_CONTEXT',
+]);
+
+function shouldKeepChildEnvEntry(
+  key: string,
+  value: string | undefined,
+  extra: Record<string, string | undefined>,
+): value is string {
+  if (value === undefined) return false;
+  if (key in extra) return true;
+  return !STRIPPED_CHILD_ENV_KEYS.has(key);
+}
+
 function cleanChildEnv(extra: Record<string, string | undefined>): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key === 'FOLIOWEAVE_DATA_DIR' || key === 'FW_READ_IPC_CONFIG' || key === 'NODE_TEST_CONTEXT') continue;
-    if (value !== undefined) env[key] = value;
-  }
-  for (const [key, value] of Object.entries(extra)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
-  }
-  return env;
+  const merged: Record<string, string | undefined> = { ...process.env, ...extra };
+  return Object.fromEntries(
+    Object.entries(merged).filter(([key, value]) => shouldKeepChildEnvEntry(key, value, extra)),
+  ) as Record<string, string>;
 }
 
 test('BV1: mcp:stdio against empty or missing directory creates zero directories, runs zero chmods, and writes no workspace-v1.json', (t) => {
