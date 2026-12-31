@@ -308,7 +308,8 @@ export async function evaluateNativeImageAndLinkQc(
   const brokenLinks = localLinks.brokenLinks + nativeMissing;
   const warnings = [...localLinks.warnings, ...ppiCheck.warnings];
 
-  if (localLinks.totalImages > 0 && !summary) {
+  const missingNativeInventory = localLinks.totalImages > 0 && !summary;
+  if (missingNativeInventory) {
     warnings.push('NATIVE_LINK_INVENTORY_UNAVAILABLE');
   }
   if (nativeMissing > 0) warnings.push(`NATIVE_BROKEN_OR_MODIFIED_LINKS:${nativeMissing}`);
@@ -323,8 +324,7 @@ export async function evaluateNativeImageAndLinkQc(
     warnings.push(`UNVERIFIED_FONTS:${unverifiedFonts.map((f) => f.fullName).slice(0, 6).join(',') || 'missing'}`);
   }
 
-  const missingNativeInventory = localLinks.totalImages > 0 && !summary;
-  const failed = brokenLinks > 0 || outsideRootLinks > 0 || ppiCheck.belowMinimumPpi > 0 || hasFontFailure || missingNativeInventory;
+  const failed = [brokenLinks, outsideRootLinks, ppiCheck.belowMinimumPpi].some(n => n > 0) || hasFontFailure || missingNativeInventory;
   const errorCode = failed
     ? (hasFontFailure ? 'NATIVE_FONT_VERIFICATION_FAILED' : 'NATIVE_IMAGE_QC_FAILED')
     : undefined;
@@ -394,6 +394,40 @@ export async function executeAllSelectiveRevisions(
     runner: ctx.runner,
   });
 
+  const revisions = await applyArticleEdits(ctx, targetDoc, edits, preReport);
+  const postOverset = await verifyAppliedArticleEdits(ctx, targetDoc, revisions.verifiedPostTargets);
+  const remeasuredOverset = revisions.remeasuredOverset || postOverset;
+
+  const numDocId = Number(targetDoc.nativeDocumentId);
+  if (!Number.isSafeInteger(numDocId) || numDocId <= 0) {
+    throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
+  }
+  const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
+  const revisedIndd = await saveAndVerifyReopenInddDerivative({
+    runDir: ctx.runDir,
+    targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
+    allowUnsavedTarget: targetDoc.filePath === null,
+    destinationInddPath: revisedInddPath,
+    sourceFilesToProtect: [],
+    runner: ctx.runner,
+  });
+
+  return {
+    editedBlocks: edits.length,
+    remeasuredOverset,
+    revisedInddPath: revisedIndd.derivativeInddPath,
+    revisedInddSha256: revisedIndd.derivativeSha256,
+    reopenVerified: revisedIndd.reopenVerified,
+    documentId: String(revisedIndd.reopenedNativeDocumentId ?? numDocId),
+  };
+}
+
+async function applyArticleEdits(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+  edits: readonly RetouchEditRecord[],
+  preReport: Awaited<ReturnType<typeof inspectComposedNativeDocument>>,
+) {
   const grouped = groupEditsByPosition(edits);
   const verifiedPostTargets: Array<{ storyId: string; expectedParagraphCount: number; revisedTexts: string[] }> = [];
   let remeasuredOverset = false;
@@ -424,7 +458,7 @@ export async function executeAllSelectiveRevisions(
       })),
       runner: ctx.runner,
     });
-    if (rev.overflows) remeasuredOverset = true;
+    remeasuredOverset ||= rev.overflows;
     verifiedPostTargets.push({
       storyId: targetArticle.targetStoryId,
       expectedParagraphCount: liveStory.paragraphCount,
@@ -432,6 +466,15 @@ export async function executeAllSelectiveRevisions(
     });
   }
 
+  return { verifiedPostTargets, remeasuredOverset };
+}
+
+async function verifyAppliedArticleEdits(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+  verifiedPostTargets: Awaited<ReturnType<typeof applyArticleEdits>>['verifiedPostTargets'],
+) {
+  let remeasuredOverset = false;
   const postReport = await inspectComposedNativeDocument({
     runDir: ctx.runDir,
     stepName: 'three-way-post-inspect',
@@ -445,30 +488,9 @@ export async function executeAllSelectiveRevisions(
     if (!postStory || postStory.paragraphCount !== target.expectedParagraphCount) {
       throw new IssueError('NATIVE_REVISION_POST_VERIFY_FAILED');
     }
-    if (postStory.overset) remeasuredOverset = true;
+    remeasuredOverset ||= postStory.overset === true;
     verifyStoryTextPresence(postStory.contents, target.revisedTexts, 'NATIVE_REVISION_POST_VERIFY_FAILED');
   }
 
-  const numDocId = Number(targetDoc.nativeDocumentId);
-  if (!Number.isSafeInteger(numDocId) || numDocId <= 0) {
-    throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
-  }
-  const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
-  const revisedIndd = await saveAndVerifyReopenInddDerivative({
-    runDir: ctx.runDir,
-    targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
-    allowUnsavedTarget: targetDoc.filePath === null,
-    destinationInddPath: revisedInddPath,
-    sourceFilesToProtect: [],
-    runner: ctx.runner,
-  });
-
-  return {
-    editedBlocks: edits.length,
-    remeasuredOverset,
-    revisedInddPath: revisedIndd.derivativeInddPath,
-    revisedInddSha256: revisedIndd.derivativeSha256,
-    reopenVerified: revisedIndd.reopenVerified,
-    documentId: String(revisedIndd.reopenedNativeDocumentId ?? numDocId),
-  };
+  return remeasuredOverset;
 }

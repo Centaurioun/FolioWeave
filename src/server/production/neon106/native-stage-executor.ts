@@ -139,6 +139,11 @@ function buildSemanticValidationContext(
   };
 }
 
+function storyCheckStatus(story: unknown, active: boolean): NativeStoryTargetCheck['checkStatus'] {
+  if (active) return 'verified-active';
+  return story ? 'rejected-orphan' : 'rejected-missing';
+}
+
 function checkSingleArticleStory(
   article: IssuePlan['articles'][number],
   report: IdmlReport,
@@ -147,10 +152,11 @@ function checkSingleArticleStory(
   const storyId = article.targetStoryId ?? 'missing';
   const story = report.stories.find((s) => s.storyId === storyId);
   const frameIds = story?.referencedByFrameIds ?? [];
-  const targetOk = Boolean(story?.isActive && frameIds.length);
-  if (targetOk && frameIds[0]) {
+  const activeFrameId = story?.isActive ? frameIds[0] : undefined;
+  const targetOk = Boolean(activeFrameId);
+  if (activeFrameId) {
     const bindingState =
-      article.bindingStatus === 'confirmed' || article.bindingStatus === 'inferred'
+      ['confirmed', 'inferred'].includes(article.bindingStatus)
         ? article.bindingStatus
         : undefined;
     validateStoryTarget(
@@ -161,7 +167,7 @@ function checkSingleArticleStory(
         operation: 'replace_story_content',
         target: { storyId, frameId: frameIds[0] },
         sourceArticleId: article.articleId,
-        bindingState,
+        bindingState: bindingState as 'confirmed' | 'inferred' | undefined,
         preconditions: [],
         preserve: [],
         requiresApproval: false,
@@ -175,7 +181,7 @@ function checkSingleArticleStory(
     storyContext: targetOk ? 'document-active' : story?.storyContext ?? 'unknown',
     visibleFrameCount: frameIds.length,
     frameIds: frameIds.slice(0, 512),
-    checkStatus: targetOk ? 'verified-active' : story ? 'rejected-orphan' : 'rejected-missing',
+    checkStatus: storyCheckStatus(story, targetOk),
   };
 }
 

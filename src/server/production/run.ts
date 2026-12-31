@@ -669,12 +669,30 @@ export async function runHistory(root: string, selection: Selection) {
     if (entry.blocked) blocked = true;
     items.push(entry.item);
   }
+  const native = await nativeHistory(root, selection);
+  items.push(...native.items);
+  blocked ||= native.blocked;
+  return {
+    ...selection,
+    parentRunRef: recipe.parentRunRef,
+    supportedSteps: [...RUN_STEPS],
+    items,
+    blocked,
+    next: blocked ? 'inspect-request-outcome' : 'resume_issue_run',
+    historyOnly: true,
+    publicationApproved: false,
+  };
+}
+
+async function nativeHistory(root: string, selection: Selection) {
+  const items: Array<Record<string, unknown>> = [];
+  let blocked = false;
   const nativeLedger = await readNativeStageLedger(root, selection);
   if (nativeLedger) {
     for (const stage of NATIVE_RUN_STEPS) {
       const rec = nativeLedger.stages[stage];
       if (!rec) continue;
-      const isBlocked = rec.status === 'running' || rec.status === 'reconciliation-required' || rec.status === 'failed';
+      const isBlocked = ['running', 'reconciliation-required', 'failed'].includes(rec.status);
       if (isBlocked) blocked = true;
       items.push({
         stage,
@@ -687,19 +705,10 @@ export async function runHistory(root: string, selection: Selection) {
         documentId: rec.documentId,
         derivativeInddSha256: rec.derivativeInddSha256,
         pdfProofSha256: rec.pdfProofSha256,
-        ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
-        ...(rec.reason ? { reason: rec.reason } : {}),
+        errorCode: rec.errorCode,
+        reason: rec.reason,
       });
     }
   }
-  return {
-    ...selection,
-    parentRunRef: recipe.parentRunRef,
-    supportedSteps: [...RUN_STEPS],
-    items,
-    blocked,
-    next: blocked ? 'inspect-request-outcome' : 'resume_issue_run',
-    historyOnly: true,
-    publicationApproved: false,
-  };
+  return { items, blocked };
 }
