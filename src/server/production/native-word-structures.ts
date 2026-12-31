@@ -78,7 +78,7 @@ function projectParagraph(
     referenced.add(note.id);
     return { text: note.text, anchorUtf16: reference.anchorUtf16 };
   });
-  return { kind: 'paragraph', text: block.text, styleName: block.styleName ?? undefined, footnotes };
+  return { kind: 'paragraph', text: block.text, ...(block.styleName ? { styleName: block.styleName } : {}), footnotes };
 }
 
 export async function projectNativeWordStructures(

@@ -88,6 +88,7 @@ export const Recipe = z.object({
   references: TemplateComparison.shape.references.optional(),
   policy: PagePolicy.optional(),
   nativeWordStructures: z.literal(true).optional(),
+  allowDraftFontWarnings: z.literal(true).optional(),
   excludedStories: z.array(ProposalHash).max(200).default([]),
   images: ImageBatch.pick({ sources: true, allowedFrames: true, minimumPpi: true, maximumEmptyPercent: true }).optional(),
   styleHistory: StyleHistory.optional(),

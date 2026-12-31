@@ -1,3 +1,4 @@
+import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from '../packages/native-bridge/src/r05/pdf-text-coverage.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import JSZip from 'jszip';
@@ -25,7 +26,7 @@ async function fixture(noteContent: string) {
 test('native Word structures retain cell order and exact footnote anchors', async () => {
   const { bytes, compiled } = await fixture('<w:t>Not</w:t>');
   assert.deepEqual(await projectNativeWordStructures(bytes, compiled), [
-    { kind: 'paragraph', text: 'Öncesonra', styleName: undefined, footnotes: [{ text: 'Not', anchorUtf16: 4 }] },
+    { kind: 'paragraph', text: 'Öncesonra', footnotes: [{ text: 'Not', anchorUtf16: 4 }] },
     { kind: 'table', rows: [['A', 'B']] },
   ]);
 });
@@ -33,4 +34,15 @@ test('native Word structures retain cell order and exact footnote anchors', asyn
 test('native Word structures hold an unsupported note construction', async () => {
   const { bytes, compiled } = await fixture('<w:instrText>REF target</w:instrText><w:t>Not</w:t>');
   await assert.rejects(projectNativeWordStructures(bytes, compiled), /NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW/);
+});
+
+test('PDF comparison recognizes a rendered footnote label at the source anchor', () => {
+  const source = [{ text: 'Öncesonra (parantez).', anchorsUtf16: [4] }];
+  const expectedTextParagraphs = [source[0]!.text];
+  const pagesText = normalizeRenderedFootnoteLabels(['Önce1sonra (parantez).'], source);
+  assert.equal(verifyOrderedPdfTextCoverage({ pagesText, expectedTextParagraphs }).matchedParagraphCount, 1);
+  assert.throws(() => verifyOrderedPdfTextCoverage({
+    pagesText: normalizeRenderedFootnoteLabels(['Öncesonra 1(parantez).'], source),
+    expectedTextParagraphs,
+  }), /PDF_TEXT_COVERAGE_FAILED/);
 });

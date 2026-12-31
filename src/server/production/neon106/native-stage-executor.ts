@@ -257,7 +257,7 @@ function compileSingleArticlePayload(
       return {
         kind: 'paragraph' as const,
         text: block.text,
-        styleName: block.styleName ?? undefined,
+        ...(block.styleName ? { styleName: block.styleName } : {}),
       };
     });
     return { articleId: item.articleId, targetStoryId, blocks };
@@ -302,9 +302,10 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
     allowContinuationPages: true,
     maxContinuationPages: 8,
     preserveMatchingStoryFormatting: true,
-    articles: articles.map(article => ({
-      ...article, targetStoryAnchor: targetDocument.storyAnchors?.get(article.targetStoryId),
-    })),
+    articles: articles.map(article => {
+      const targetStoryAnchor = targetDocument.storyAnchors?.get(article.targetStoryId);
+      return targetStoryAnchor ? { ...article, targetStoryAnchor } : article;
+    }),
     runner: ctx.runner,
   });
   return {
@@ -362,6 +363,12 @@ async function fixedPagesForNativeRun(ctx: NativeStageContext) {
   return stageFixedPageAssets(ctx.runDir, resolveFixedPageAssets(ctx.repo, ctx.plan.projectId, recipe.policy));
 }
 
+async function allowDraftFontWarnings(ctx: NativeStageContext) {
+  const { savedRecipe } = await import('../run.ts');
+  const recipe = await savedRecipe(ctx.root, ctx.selection);
+  return recipe.allowDraftFontWarnings === true;
+}
+
 async function runNativeImageQcStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const minimumPpi = ctx.options.minimumPpi ?? 300;
   const targetDocument = await resolveTargetDocumentForStage(ctx);
@@ -372,7 +379,7 @@ async function runNativeImageQcStage(ctx: NativeStageContext): Promise<NativeSta
       apply: true, runner: ctx.runner,
     });
   }
-  const evaluation = await evaluateNativeImageAndLinkQc(ctx, targetDocument, minimumPpi);
+  const evaluation = await evaluateNativeImageAndLinkQc(ctx, targetDocument, minimumPpi, await allowDraftFontWarnings(ctx));
   return {
     stage: 'native_image_qc',
     status: evaluation.status,
@@ -418,6 +425,7 @@ async function runNativeTocConvergenceStage(ctx: NativeStageContext): Promise<Na
 function evaluateProofVerificationFailure(
   fontSummary: Awaited<ReturnType<typeof inspectProofFonts>>,
   renderedPageCount: number,
+  allowFontWarnings: boolean,
 ): { errorCode: string; reason: string } | null {
   if (renderedPageCount === 0) {
     return {
@@ -425,6 +433,7 @@ function evaluateProofVerificationFailure(
       reason: 'Proof rendering yielded zero PNG pages.',
     };
   }
+  if (allowFontWarnings) return null;
   if (fontSummary.state === 'unavailable') {
     return {
       errorCode: 'PROOF_FONT_INSPECTION_UNAVAILABLE',
@@ -507,7 +516,11 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
     expectedTextParagraphs,
-    ...(expectedFootnoteParagraphs.length ? { expectedFootnoteParagraphs } : {}),
+    ...(expectedFootnoteParagraphs.length ? {
+      expectedFootnoteParagraphs,
+      inlineFootnoteAnchors: articles.flatMap(({ blocks }) => blocks.flatMap(block =>
+        block.footnotes?.length ? [{ text: block.text ?? '', anchorsUtf16: block.footnotes.map(note => note.anchorUtf16) }] : [])),
+    } : {}),
     // The article sequence is authoritative here. Folios, captions and other page
     // furniture may also appear in the proof.
     rejectUnexpectedText: false,
@@ -522,7 +535,7 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     dpi: 150,
     ...(searchOpts ?? {}),
   });
-  const verificationFailure = evaluateProofVerificationFailure(fontSummary, pngPages.length);
+  const verificationFailure = evaluateProofVerificationFailure(fontSummary, pngPages.length, await allowDraftFontWarnings(ctx));
   return {
     stage: 'native_proof_render',
     status: verificationFailure ? 'failed' : 'completed',

@@ -560,7 +560,7 @@
       var cell = tbl.rows.item(rowIndex).cells.item(column);
       var expected = rowData[column].replace(/\r\n?|\n/g, "\r");
       cell.contents = expected;
-      if (cell.contents !== expected) throw new Error("native-table-cell-readback-mismatch:" + rowIndex + ":" + column);
+      if (tbl.rows.item(rowIndex).cells.item(column).texts.item(0).contents !== expected) throw new Error("native-table-cell-readback-mismatch:" + rowIndex + ":" + column);
     }
   }
 
@@ -1147,7 +1147,7 @@
   function verifyReopenedTableRow(row, values, ordinal) {
     for (var c = 0; c < values.length; c++) {
       var text = values[c].replace(/\r\n?|\n/g, "\r");
-      if (row.cells.item(c).contents !== text) throw new Error("native-reopened-table-cell-mismatch:" + ordinal + ":" + c);
+      if (row.cells.item(c).texts.item(0).contents !== text) throw new Error("native-reopened-table-cell-mismatch:" + ordinal + ":" + c);
     }
   }
 

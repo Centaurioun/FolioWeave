@@ -264,12 +264,14 @@ export async function adjustStoryFit(input: {
   readonly rollbackReason?: string;
   readonly adjustments: readonly NativeReflowAdjustmentRecord[];
 }> {
+  const nativeDocumentId = Number(input.targetDocument.nativeDocumentId);
+  if (!Number.isSafeInteger(nativeDocumentId) || nativeDocumentId < 1) throw new Error('ADJUST_STORY_FIT_DOCUMENT_ID_INVALID');
   const dispatch = await input.runner({
     runDir: input.runDir,
     stepName: input.stepName ?? 'adjust-story-fit',
     params: {
       operation: 'adjust-story-fit',
-      expectedNativeDocumentId: input.targetDocument.nativeDocumentId,
+      expectedNativeDocumentId: nativeDocumentId,
       ...(input.targetDocument.filePath !== undefined ? { expectedPath: input.targetDocument.filePath } : {}),
       targets: input.targets,
       ...(input.maxTrackingReduction !== undefined ? { maxTrackingReduction: input.maxTrackingReduction } : {}),
@@ -279,6 +281,7 @@ export async function adjustStoryFit(input: {
     timeoutMs: input.timeoutMs ?? 60_000,
   });
   const parsed = AdjustStoryFitReplySchema.parse(dispatch.parsedResult);
+  if (parsed.documentId !== String(nativeDocumentId)) throw new Error('ADJUST_STORY_FIT_DOCUMENT_MISMATCH');
   return {
     documentId: parsed.documentId,
     rolledBack: parsed.rolledBack,

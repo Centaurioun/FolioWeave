@@ -12,7 +12,7 @@ import {
 } from './contracts.ts';
 import { hasAuthenticatedPopplerBrand, inspectExportedPdfFile } from './pdf-inspector.ts';
 import { buildNativePdfProofReceipt, extractAndGuardPreflightSummary } from './pdf-provenance.ts';
-import { verifyOrderedPdfTextCoverage } from './pdf-text-coverage.ts';
+import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from './pdf-text-coverage.ts';
 
 interface EvaluatedPdfInspection {
   readonly pdfInspection: PdfInspectionSummary;
@@ -111,7 +111,9 @@ async function inspectAndEvaluateExportedPdf(
   let orderedCoveragePassed = false;
   if (request.expectedTextParagraphs !== undefined) {
     coverageResult = verifyOrderedPdfTextCoverage({
-      pagesText: inspected.pagesText,
+      pagesText: request.inlineFootnoteAnchors?.length
+        ? normalizeRenderedFootnoteLabels(inspected.pagesText, request.inlineFootnoteAnchors)
+        : inspected.pagesText,
       expectedTextParagraphs: request.expectedTextParagraphs,
       rejectUnexpectedText: request.rejectUnexpectedText,
     });

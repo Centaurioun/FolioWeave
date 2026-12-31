@@ -66,6 +66,29 @@ export function normalizePdfExtractionText(text: string): string {
     .trim();
 }
 
+/** The reopened INDD establishes the anchors. Remove rendered decimal note labels
+ * only where the remainder of that exact source paragraph matches in the PDF. */
+export function normalizeRenderedFootnoteLabels(
+  pages: readonly string[],
+  sources: readonly { readonly text: string; readonly anchorsUtf16: readonly number[] }[],
+): string[] {
+  const patterns = sources.flatMap(({ text, anchorsUtf16 }) => {
+    const anchors = [...anchorsUtf16].sort((a, b) => a - b);
+    if (!anchors.length || anchors.length > 64 || new Set(anchors).size !== anchors.length ||
+        anchors.some(index => !Number.isSafeInteger(index) || index < 0 || index > text.length)) return [];
+    const chunks = [0, ...anchors].map((start, index) =>
+      text.slice(start, anchors[index] ?? text.length).replace(/\s+/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const expected = normalizePdfExtractionText(text);
+    const pattern = chunks.join(' ?[0-9]{1,6} ?').trim();
+    return expected ? [{ expected, pattern: new RegExp(pattern, 'gu') }] : [];
+  });
+  return pages.map(page => {
+    let text = normalizePdfExtractionText(page);
+    for (const { expected, pattern } of patterns) text = text.replace(pattern, () => expected);
+    return text;
+  });
+}
+
 function isWhitespaceCodeUnit(code: number): boolean {
   return (
     WHITESPACE_CODE_UNITS.has(code) ||

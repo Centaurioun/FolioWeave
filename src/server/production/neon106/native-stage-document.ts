@@ -294,6 +294,7 @@ export async function evaluateNativeImageAndLinkQc(
   ctx: NativeStageContext,
   targetDoc: TargetDocumentHandle,
   minimumPpi: number,
+  allowDraftFontWarnings = false,
 ): Promise<{
   status: 'completed' | 'failed';
   fontReconciliation: NativeFontReconciliationEntry[];
@@ -334,9 +335,10 @@ export async function evaluateNativeImageAndLinkQc(
     warnings.push(`UNVERIFIED_FONTS:${unverifiedFonts.map((f) => f.fullName).slice(0, 6).join(',') || 'missing'}`);
   }
 
-  const failed = [brokenLinks, outsideRootLinks, ppiCheck.belowMinimumPpi].some(n => n > 0) || hasFontFailure || missingNativeInventory;
+  const fontFailureBlocksDraft = hasFontFailure && !allowDraftFontWarnings;
+  const failed = [brokenLinks, outsideRootLinks, ppiCheck.belowMinimumPpi].some(n => n > 0) || fontFailureBlocksDraft || missingNativeInventory;
   const errorCode = failed
-    ? (hasFontFailure ? 'NATIVE_FONT_VERIFICATION_FAILED' : 'NATIVE_IMAGE_QC_FAILED')
+    ? (fontFailureBlocksDraft ? 'NATIVE_FONT_VERIFICATION_FAILED' : 'NATIVE_IMAGE_QC_FAILED')
     : undefined;
   const reason = failed ? warnings.slice(0, 4).join('; ') : undefined;
 
