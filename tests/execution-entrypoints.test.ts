@@ -14,6 +14,7 @@ import { openExecutionAuthority } from '../src/server/execution-authority-store.
 import { ExecutionCoordinator } from '../src/server/execution-coordinator.js';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.js';
 import { callExecutionAuthority, ExecutionAuthorityClientError } from '../src/lib/execution-authority-client.js';
+import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 function temporaryRoot(t: test.TestContext) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-entrypoints-')));
@@ -53,7 +54,10 @@ test('supported application reports unprovisioned authority only to an authentic
   const root = temporaryRoot(t);
   const secret = 'synthetic-entrypoint-pairing-secret-32';
   const authorityRoot = join(root, 'not-provisioned');
-  const app = await createAppServer({ dataRoot: join(root, 'data'), executionAuthorityRoot: authorityRoot, pairingSecret: secret });
+  const dataRoot = join(root, 'data');
+  const projectRepository = await createLeasedTestProjectRepository(dataRoot);
+  await projectRepository.ensureInitialized();
+  const app = await createAppServer({ dataRoot, projectRepository, executionAuthorityRoot: authorityRoot, pairingSecret: secret });
   const base = await serve(t, app);
   assert.equal((await post(base, 'status', { runId: 'synthetic-run' })).status, 401);
   const pairing = await fetch(`${base}/api/local-identity/pair`, {
@@ -167,4 +171,30 @@ test('provisioned authenticated routes complete a synthetic coordinated lifecycl
   assert.equal(calls, 1);
   const status = await send('status', { runId });
   assert.equal((await status.json() as { state: string }).state, 'succeeded');
+});
+
+test('authority storage diagnostics are non-mutating and distinguish absence from broken provisioning',async t=>{
+  const {inspectAuthorityStorage}=await import('../src/server/execution-authority-files.ts');
+  const {mkdirSync,chmodSync,renameSync,symlinkSync,readdirSync}=await import('node:fs');
+  const dir=temporaryRoot(t);
+  const root=join(dir,'authority');
+  assert.equal(inspectAuthorityStorage(root),'absent');
+  assert.equal(existsSync(root),false);
+  mkdirSync(root,{mode:0o700});
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  assert.deepEqual(readdirSync(root),[]);
+  provisionExecutionAuthority(['--data-root',root,'--confirm-initialize-execution-authority']);
+  const original=readdirSync(root);
+  assert.equal(inspectAuthorityStorage(root),'present');
+  assert.deepEqual(readdirSync(root),original);
+  const receipts=join(root,'recovery-receipts');
+  chmodSync(receipts,0o755);
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  chmodSync(receipts,0o700);
+  renameSync(receipts,join(root,'other'));
+  symlinkSync(join(root,'other'),receipts);
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  const bad=join(dir,'dangling');
+  symlinkSync(join(dir,'missing'),bad);
+  assert.equal(inspectAuthorityStorage(bad),'unsafe-or-incomplete');
 });

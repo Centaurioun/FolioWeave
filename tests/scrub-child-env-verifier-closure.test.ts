@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { SpawnOptions, spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -47,7 +47,7 @@ import {
   openExecutionAuthority,
 } from '../src/server/execution-authority-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { provisionExecutionAuthority } from '../tools/native-inspector/provision-execution-authority.ts';
 
 const SYNTHETIC_HMAC_KEY = 'synthetic-test-hmac-key-for-closure-verification-0123456789';
@@ -198,14 +198,25 @@ test('pdf-proof-service inspectExportedPdfFile spawns pdfinfo and pdftotext with
   const infoEnvDump = path.join(root, 'pdfinfo-env.json');
   const textEnvDump = path.join(root, 'pdftotext-env.json');
 
+  // POSIX #! shebangs split on whitespace; use a space-free symlink to process.execPath
+  // when the Node path contains spaces (e.g. "Application Support") so execve launches
+  // Node directly without introducing shell variables into the scrubbed child environment.
+  let nodeShebangPath = process.execPath;
+  if (/\s/.test(nodeShebangPath)) {
+    const shimDir = /\s/.test(root) ? await withTempDir(t, 'fw-node-shim-') : root;
+    const shimPath = path.join(shimDir, 'node-runtime');
+    await symlink(process.execPath, shimPath);
+    nodeShebangPath = shimPath;
+  }
+
   const pdfinfoScript = [
-    `#!${process.execPath}`,
+    `#!${nodeShebangPath}`,
     `const fs = require('node:fs');`,
     `fs.writeFileSync(${JSON.stringify(infoEnvDump)}, JSON.stringify(process.env), 'utf8');`,
     `process.stdout.write('Pages:          1\\n');`,
   ].join('\n');
   const pdftotextScript = [
-    `#!${process.execPath}`,
+    `#!${nodeShebangPath}`,
     `const fs = require('node:fs');`,
     `fs.writeFileSync(${JSON.stringify(textEnvDump)}, JSON.stringify(process.env), 'utf8');`,
     `process.stdout.write('Hello scrubbed child\\f');`,
@@ -729,7 +740,8 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   await chmod(executionAuthorityRoot, 0o700);
   provisionExecutionAuthority(['--data-root', executionAuthorityRoot, '--confirm-initialize-execution-authority']);
 
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(() => releaseLeasedTestProjectRepository(repository));
   await repository.ensureInitialized();
   const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
   await jobStore.load();
@@ -802,6 +814,13 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   // Compose IDML via API
+  const compiledRes = await fetch(
+    `${baseUrl}/api/projects/${encodeURIComponent(project.projectId)}/articles/${encodeURIComponent(importedDocx.article.articleId)}/compiled-manuscript`,
+    { headers: { 'X-FolioWeave-Local-Token': localApiToken } },
+  );
+  assert.equal(compiledRes.status, 200, await compiledRes.clone().text());
+  const { lossReportDigest } = await compiledRes.json() as { lossReportDigest: string };
+
   const unsignedCompose = {
     schemaVersion: SCHEMA_VERSION,
     projectId: project.projectId,
@@ -814,6 +833,7 @@ test('programmatic createAppServer({ approvalHmacKey }) verifies native approval
       articleId: importedDocx.article.articleId,
       docxFileId: importedDocx.file.fileId,
       docxSha256: importedDocx.file.sha256,
+      lossReportDigest,
       targetStoryId: targetStory.storyId,
       roleStyleMappings: [...new Set(importedDocx.article.segments.map((s) => s.role))].map((role) => ({
         role,
