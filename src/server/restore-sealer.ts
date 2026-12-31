@@ -269,7 +269,7 @@ async function verifySealedFileList(params: VerifySealedFileListParams): Promise
  */
 export async function sealLocalRestoreTree(params: LocalRestoreSealParams): Promise<number> {
   const labelPrefix = params.phase === 'pre-publication'
-    ? 'Local restore pre-publication seal failed'
+    ? 'Local restore final pre-publication integrity check failed — Local restore pre-publication seal failed'
     : 'Local restore post-rename re-seal failed';
 
   await requirePrivateDirectoryStat(params.root, 'local restore root');
@@ -381,7 +381,7 @@ export async function sealApplicationRestoreTree(
   params: ApplicationRestoreSealParams,
 ): Promise<number> {
   const labelPrefix = params.phase === 'pre-publication'
-    ? 'Application restore pre-publication seal failed'
+    ? 'Application restore final pre-publication integrity check failed — Application restore pre-publication seal failed'
     : 'Application restore post-rename re-seal failed';
 
   await requirePrivateDirectoryStat(params.root, 'application restore root');

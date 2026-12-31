@@ -173,15 +173,22 @@ export class RestorePostPublishSyncError extends Error {
 export class RestorePostPublishVerificationError extends Error {
   readonly published = true as const;
   readonly target: string;
+  readonly detail: string;
 
-  constructor(target: string, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
+  constructor(target: string, detailOrCause: unknown, cause?: unknown) {
+    const detail = typeof detailOrCause === 'string'
+      ? detailOrCause
+      : (detailOrCause instanceof Error ? detailOrCause.message : String(detailOrCause));
+    const effectiveCause = cause !== undefined
+      ? cause
+      : (typeof detailOrCause === 'string' ? undefined : detailOrCause);
     super(
       `Restore published at ${target}, but post-rename verification failed (${detail}); ` +
-      'the restored destination is already in place and was not rolled back',
-      { cause },
+      'the restored destination was left intact for inspection',
+      effectiveCause !== undefined ? { cause: effectiveCause } : undefined,
     );
     this.name = 'RestorePostPublishVerificationError';
     this.target = target;
+    this.detail = detail;
   }
 }
