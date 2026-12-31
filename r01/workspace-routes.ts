@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { z } from 'zod';
+import { evaluateLiveNativeBridgeStatus } from '../packages/native-bridge/src/live-bridge-status.ts';
 import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
 import { sanitizeFilename } from '../src/server/repository.ts';
 import { registerWorkspaceSummaryRoutes } from '../src/server/workspace-summary-routes.ts';
@@ -78,37 +79,60 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   } = ctx;
 
   // 1. GET /api/health
-  app.get('/api/health', async (_req, res) => {
+  app.get('/api/health', async (req, res) => {
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();
     const indesignCaps = await indesignAdapter.capabilities();
+    const automaticLocal = Boolean(app.locals.automaticLocal);
+    const executionAuthorityProvisioned = inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present';
+    const approvalKeyConfigured = Boolean(ctx.approvalHmacKey);
+    const sessionAuthenticated = Boolean(localPairing.authenticate(getCookie(req, 'folio_local_session')));
+    const probeRequested = req.query.probeNative === '1';
+    const liveBridge = await evaluateLiveNativeBridgeStatus(
+      app,
+      {
+        automaticLocal,
+        localPairingEnabled: localPairing.enabled,
+        sessionAuthenticated,
+        executionAuthorityProvisioned,
+        approvalKeyConfigured,
+      },
+      { probe: probeRequested },
+    );
+
+    const securityNotice = automaticLocal
+      ? liveBridge.nativeMutationEnabled
+        ? 'Yerel taslak işlemleri ve koordineli Adobe InDesign köprüsü otomatik modda etkin. Yayın kararı editöre aittir.'
+        : 'Yerel taslak işlemleri otomatik uygulanır. Yayın kararı editöre aittir.'
+      : liveBridge.nativeMutationEnabled
+        ? 'Yerel eşleştirme ve koordineli Adobe InDesign yürütme yetkisi etkin. Yayın kararı editöre aittir.'
+        : 'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.';
+
     res.json({
       status: 'ok',
       phase: 'Phase A.5 — Reliability, Security & Real-Document Readiness',
       storageMode: 'local-durable-projects-sources-and-artifacts',
       deploymentScope: 'loopback-single-user-dev-only',
       localPairingEnabled: localPairing.enabled,
-      localMode: app.locals.automaticLocal ? 'auto' : 'manual',
-      automaticLocal: Boolean(app.locals.automaticLocal),
-      executionAuthorityProvisioned: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
-      approvalKeyConfigured: Boolean(ctx.approvalHmacKey),
+      localMode: automaticLocal ? 'auto' : 'manual',
+      automaticLocal,
+      executionAuthorityProvisioned,
+      approvalKeyConfigured,
       ...(agentProposalsEnabled ? { agentProposalsEnabled } : {}),
-      nativeMutationEnabled: false,
+      nativeMutationEnabled: liveBridge.nativeMutationEnabled,
+      nativeBridge: liveBridge.probe,
       jobRecoveryDiagnostics: jobStore.getRecoveryDiagnostics(),
       approvalClaimDiagnostics: claimJournal.getRecoveryDiagnostics(),
-      securityNotice: app.locals.automaticLocal
-        ? 'Yerel taslak işlemleri otomatik uygulanır. Yayın kararı editöre aittir.'
-        :
-        'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.',
+      securityNotice,
       aiProvider: aiStatus,
       renderers: [
         { id: dryRunAdapter.id, label: dryRunAdapter.label, capabilities: dryCaps, connected: true },
         {
           id: indesignAdapter.id,
           label: indesignAdapter.label,
-          capabilities: indesignCaps,
-          connected: false,
-          reason: 'Yerel Adobe InDesign UXP köprüsü henüz bağlı değil (Faz D).',
+          capabilities: liveBridge.connected ? [...liveBridge.capabilities] : indesignCaps,
+          connected: liveBridge.connected,
+          reason: liveBridge.reason,
         },
       ],
     });

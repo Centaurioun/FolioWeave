@@ -1,4 +1,4 @@
 interface:
   display_name: "FolioWeave Design DNA"
-  short_description: "Compare issues and draft reusable magazine layouts"
-  default_prompt: "Use $folioweave-design-dna to review recurring layouts across these magazine interiors."
+  short_description: "Extract publication design eras, compare templates, and match layouts via MCP or CLI"
+  default_prompt: "Use $folioweave-design-dna to inspect reference interiors, extract a Design DNA era, and match article layouts."

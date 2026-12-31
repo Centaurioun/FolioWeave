@@ -10,12 +10,14 @@ import { editorialDelivery } from '../editorial-delivery.ts';
 import { loadLayout } from '../agent-layout.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { issue, IssueError, IssueKey, Window, windowOf } from './issue.ts';
+import { readNativeStageLedger } from './neon106/native-run-stages.ts';
 
 export const ContentSelection = IssueKey.extend({
   ...Window,
   compositionId: z.string().min(1).max(200),
   derivativeSha256: ProposalHash,
   position: z.number().int().positive().optional(),
+  runRef: ProposalHash.optional(),
 });
 
 type IssuePlan = ReturnType<typeof issue>;
@@ -158,6 +160,14 @@ export async function contentLedger(root: string, repo: ProjectRepository, input
   const target = plan.articles.find((a) => a.position === input.position);
   const evidence = target && ledger.articles.find((a) => a.articleId === target.articleId)?.evidence;
   if (input.position !== undefined && !evidence) throw new IssueError('ARTICLE_POSITION_UNKNOWN');
+  const nativeLedger = input.runRef
+    ? await readNativeStageLedger(root, { projectId: plan.projectId, runRef: input.runRef }, {
+        planId: plan.planId,
+        planVersion: plan.version,
+        compositionId: record.compositionId,
+        derivativeSha256: input.derivativeSha256,
+      }).catch(() => null)
+    : null;
   const details: unknown[] = evidence ?? rows;
   return {
     ...windowOf(details, input, [plan, report.sha256, ledger.outputSha256, rows, input.position ?? null], 8),
@@ -170,8 +180,19 @@ export async function contentLedger(root: string, repo: ProjectRepository, input
     view: evidence ? 'paragraphs' : 'articles',
     position: input.position,
     proofOfVisibleText: false,
-    nativeLayoutVerified: false,
-    overset: 'not-measured',
+    nativeLayoutVerified: Boolean(nativeLedger?.stages.native_proof_render?.status === 'completed'),
+    overset: nativeLedger?.stages.native_reflow
+      ? (nativeLedger.stages.native_reflow.oversetAfter ? 'overset-remaining' : 'measured-clear')
+      : 'not-measured',
+    ...(nativeLedger?.stages.native_compose
+      ? {
+          nativeComposeStage: {
+            status: nativeLedger.stages.native_compose.status,
+            storyChecks: nativeLedger.stages.native_compose.storyChecks?.length ?? 0,
+            oversetStories: nativeLedger.stages.native_compose.oversetStoryIds?.length ?? 0,
+          },
+        }
+      : {}),
     publicationApproved: false,
   };
 }
