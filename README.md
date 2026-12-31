@@ -1,6 +1,12 @@
 # FolioWeave Studio (Yerel Editoryal Üretim Çalışma Alanı)
 
-**FolioWeave Studio**, dergi ekiplerinin InDesign (`.idml`) sayılarını incelemesini, Word (`.docx`) yazmalarını kaynak sırasını koruyarak ayrıştırmasını ve yeni sayı planı hazırlayıp üretim paketini indirmesini sağlayan yerel editoryal çalışma alanıdır.
+**FolioWeave Studio**, dergi ekiplerinin InDesign (`.idml` / `.indd`) sayılarını incelemesini, Word (`.docx`) yazmalarını kaynak sırasını koruyarak ayrıştırmasını, yeni sayı planı hazırlayıp yerelde çalıştırmasını ve üretim paketini indirmesini sağlayan yerel editoryal çalışma alanıdır.
+
+> **Hızlı Mac Kurulumu (İnsan & Yapay Zekâ Ajanları):** Yeni bir Mac'te kurulum, otomatik `doctor` tanısı, Claude/Codex MCP yapılandırması, beceri (skill) kurulumu ve yedekleme/taşıma için [INSTALL.md](INSTALL.md) ve [Clean-Mac Onboarding](docs/workflows/clean-mac-onboarding.md) belgelerine bakın. Tek komutta kurulum:
+> ```sh
+> bun install --frozen-lockfile && bun run folioweave-setup -- setup --client all --mode auto --install-skills --with-sample
+> ```
+> Yeni bir Mac kullanıcısı bu depo bağlantısını Claude veya Codex'e verip *"Install FolioWeave on my Mac and help me prepare my next magazine issue."* dediğinde ajan `INSTALL.md` ve `folioweave-setup -- doctor --json` akışını doğrudan izleyebilir.
 
 ---
 
@@ -65,6 +71,11 @@ Varsayılan veri kökü `~/.local/share/folioweave`; `FOLIOWEAVE_DATA_DIR` ile d
 ```bash
 # Bun 1.4.0 ile kilit dosyasındaki bağımlılıkları değiştirmeden yükle
 bun install --frozen-lockfile
+
+# Otomatik kurulum, ortam tanısı (Node 22 / Bun / Poppler / tüm InDesign sürümleri) ve Claude/Codex MCP birleştirme
+bun run folioweave-setup -- doctor
+bun run folioweave-setup -- setup --client all --mode auto --install-skills --with-sample
+# Onarım için: bun run folioweave-setup -- doctor --fix
 
 # Geliştirme sunucusunu başlat (kanonik yerel adres: http://127.0.0.1:<port>, varsayılan http://127.0.0.1:3000; özel port için PORT=4100 bun run dev)
 bun run dev

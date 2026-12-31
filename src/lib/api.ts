@@ -55,8 +55,10 @@ export interface EditorialOverrideTraceDto {
 }
 
 export interface ProjectDesignDnaSummaryDto {
+  referenceSets?: Array<{ eraId: string; label: string; hashes: string[] }>;
   stateVersion: number;
   activeEraId: string;
+  availableEraIds?: string[];
   eras: DesignEra[];
   driftReports: StyleDriftReport[];
   archetypes: ProvenanceRichLayoutArchetype[];
@@ -74,6 +76,14 @@ export interface HealthResponse {
   phase: string;
   /** Describes project and artifact storage reported by the local server. */
   storageMode: string;
+  deploymentScope?: string;
+  localPairingEnabled?: boolean;
+  agentProposalsEnabled?: boolean;
+  automaticLocal?: boolean;
+  nativeMutationEnabled?: boolean;
+  jobRecoveryDiagnostics?: readonly string[];
+  approvalClaimDiagnostics?: readonly string[];
+  securityNotice?: string;
   aiProvider: {
     available: boolean;
     configuredModel: string;
@@ -99,6 +109,11 @@ export interface WorkspaceSnapshot {
   designProfile: DesignProfile;
   archetypes: LayoutArchetype[];
   designDna?: ProjectDesignDnaSummaryDto;
+}
+
+export interface ProjectDesignDnaResponse {
+  designProfile: DesignProfile;
+  designDna: ProjectDesignDnaSummaryDto | null;
 }
 
 export interface GeneratedArtifactRecord {
@@ -508,6 +523,19 @@ export const api = {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
     }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+  },
+
+  getDesignDna(
+    projectId: string,
+    eraId?: string,
+    signal?: AbortSignal
+  ): Promise<ProjectDesignDnaResponse> {
+    const trimmedEraId = eraId?.trim();
+    const query = trimmedEraId ? `?${new URLSearchParams({ eraId: trimmedEraId }).toString()}` : '';
+    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna${query}`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<ProjectDesignDnaResponse>(r));
   },
 
   getDesignDnaBundle(
