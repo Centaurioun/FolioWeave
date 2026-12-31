@@ -955,6 +955,11 @@ export function createMockExtendScriptHost(
     }
 
     const doc: any = {
+          // VM models synchronous text changes and injected overset faults, never physical layout.
+          recompose() {
+            if (!this.stories.length) throw new Error('invalid-recomposition-target');
+            this.recompositionCount=(this.recompositionCount??0)+1;
+          },
       id: allocDocId(),
       name: docName,
       fullName: openedInddPath ? new MockFile(openedInddPath) : null,
@@ -1173,6 +1178,11 @@ export function createMockExtendScriptHost(
         };
 
         const doc: any = {
+          // VM models synchronous text changes and injected overset faults, never physical layout.
+          recompose() {
+            if (!this.stories.length) throw new Error('invalid-recomposition-target');
+            this.recompositionCount=(this.recompositionCount??0)+1;
+          },
           id: allocDocId(),
           name: 'Untitled-1',
           fullName: null,
