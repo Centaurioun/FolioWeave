@@ -224,41 +224,65 @@ export class NativeJobStore {
 
   async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>): Promise<NativeJobRecord> {
     if (this.ledger) {
-      return this.serialized(async () => {
-        this.assertWritable();
-        const existing = this.ledger!.findJobByIdempotency(input.projectId, input.idempotencyKey);
-        if (existing) {
-          if (existing.requestDigest !== input.requestDigest) throw new IdempotencyConflictError();
-          return structuredClone(existing);
-        }
-        const now = new Date(this.options.now()).toISOString();
-        const job = NativeJobRecordSchema.parse({ ...input, schemaVersion: 1, jobId: randomUUID(), state: 'queued', jobVersion: 1, createdAt: now, updatedAt: now });
-        await this.options.fault?.('job-create-before-append');
-        const committed = this.ledger!.transaction(() => {
-          const raced = this.ledger!.findJobByIdempotency(input.projectId, input.idempotencyKey);
-          if (raced) {
-            if (raced.requestDigest !== input.requestDigest) throw new IdempotencyConflictError();
-            return raced;
-          }
-          this.ledger!.appendJobEventInTx('job-created', job);
-          return job;
-        });
-        await this.options.fault?.('job-create-after-append');
-        return structuredClone(committed);
-      });
+      return this.createInLedger(input);
     }
     return this.serialized(async () => {
       this.assertWritable();
       const existing = this.resolveIdempotentJob(input.projectId, input.idempotencyKey, input.requestDigest);
       if (existing) return existing;
-      const now = new Date(this.options.now()).toISOString();
-      const job = NativeJobRecordSchema.parse({ ...input, schemaVersion: 1, jobId: randomUUID(), state: 'queued', jobVersion: 1, createdAt: now, updatedAt: now });
+      const job = this.buildQueuedJobRecord(input);
       await this.options.fault?.('job-create-before-append');
       await this.append('job-created', job);
       // This point models a caller-visible failure after the durable creation event.
       // A retry must discover the existing idempotent record instead of creating another.
       await this.options.fault?.('job-create-after-append');
       return structuredClone(job);
+    });
+  }
+
+  private buildQueuedJobRecord(
+    input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>,
+  ): NativeJobRecord {
+    const now = new Date(this.options.now()).toISOString();
+    return NativeJobRecordSchema.parse({
+      ...input,
+      schemaVersion: 1,
+      jobId: randomUUID(),
+      state: 'queued',
+      jobVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  private resolveLedgerIdempotentJob(projectId: string, key: string, requestDigest: string): NativeJobRecord | null {
+    const existing = this.ledger!.findJobByIdempotency({ projectId, idempotencyKey: key });
+    if (!existing) return null;
+    if (existing.requestDigest !== requestDigest) throw new IdempotencyConflictError();
+    return existing;
+  }
+
+  private commitJobInLedger(job: NativeJobRecord): NativeJobRecord {
+    return this.ledger!.transaction(() => {
+      const raced = this.resolveLedgerIdempotentJob(job.projectId, job.idempotencyKey, job.requestDigest);
+      if (raced) return raced;
+      this.ledger!.appendJobEventInTx('job-created', job);
+      return job;
+    });
+  }
+
+  private async createInLedger(
+    input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>,
+  ): Promise<NativeJobRecord> {
+    return this.serialized(async () => {
+      this.assertWritable();
+      const existing = this.resolveLedgerIdempotentJob(input.projectId, input.idempotencyKey, input.requestDigest);
+      if (existing) return structuredClone(existing);
+      const job = this.buildQueuedJobRecord(input);
+      await this.options.fault?.('job-create-before-append');
+      const committed = this.commitJobInLedger(job);
+      await this.options.fault?.('job-create-after-append');
+      return structuredClone(committed);
     });
   }
 
@@ -283,7 +307,7 @@ export class NativeJobStore {
   async findIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null> {
     this.assertLoaded();
     if (this.ledger) {
-      const job = this.ledger.findJobByIdempotency(projectId, key);
+      const job = this.ledger.findJobByIdempotency({ projectId, idempotencyKey: key });
       return job ? structuredClone(job) : null;
     }
     const jobId = this.idempotency.get(idempotencyKey(projectId, key));

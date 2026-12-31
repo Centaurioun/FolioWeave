@@ -311,7 +311,7 @@ export async function importLegacyLedgersIntoSqlite(options: LegacyImportOptions
   }));
   if (existingCounts.approvals > 0 || existingCounts.jobs > 0 || existingCounts.claims > 0) {
     ledger.transaction(() => {
-      ledger.setMeta('legacy_import_completed', JSON.stringify({ skipped: 'non-empty-ledger' }));
+      ledger.setMeta({ key: 'legacy_import_completed', value: JSON.stringify({ skipped: 'non-empty-ledger' }) });
     });
     return { ...EMPTY_IMPORT_RESULT };
   }

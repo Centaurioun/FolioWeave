@@ -570,7 +570,7 @@ export class LocalApprovalStore {
         if (record.revokedAt) throw new Error('APPROVAL_ALREADY_REVOKED');
         if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
         const revokedAt = new Date(this.now()).toISOString();
-        if (!this.ledger!.markApprovalRevoked(approvalId, revokedAt)) {
+        if (!this.ledger!.markApprovalRevoked({ approvalId, at: revokedAt })) {
           throw new Error('APPROVAL_ALREADY_REVOKED');
         }
         return cloneRecord({ ...record, revokedAt });
@@ -622,43 +622,39 @@ export class LocalApprovalStore {
     });
   }
 
+  private parseExpectedLineageScope(expected: ConsumedLineageApprovalExpectation): ApprovalScope | null {
+    if (!expected || typeof expected !== 'object') return null;
+    if (!expected.scope || typeof expected.scope !== 'object') return null;
+    if (!Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return null;
+    try {
+      return validateScope(expected.scope);
+    } catch {
+      return null;
+    }
+  }
+
+  private verifyConsumedLineageWithLookup(
+    expected: ConsumedLineageApprovalExpectation,
+    lookupRecord: (approvalId: string) => ApprovalRecord | undefined,
+  ): boolean {
+    const expectedScope = this.parseExpectedLineageScope(expected);
+    if (!expectedScope) return false;
+    if (!hasValidConsumedLineageFields(expected)) return false;
+    const record = lookupRecord(expected.approvalId);
+    if (!record) return false;
+    if (!matchesConsumedLineageRecord(record, expected, this.now)) return false;
+    return sameScope(record.scope, expectedScope);
+  }
+
   /** Confirms lineage claims against the persisted, already-consumed approval event. */
   async verifyConsumedLineageApproval(expected: ConsumedLineageApprovalExpectation): Promise<boolean> {
     if (this.ledger) {
       if (this.isPoisoned()) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
-      if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
-          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) return false;
-      let expectedScope: ApprovalScope;
-      try { expectedScope = validateScope(expected.scope); } catch { return false; }
-      for (const value of [expected.approvalId, expected.actorId]) {
-        if (typeof value !== 'string' || !value.trim()) return false;
-      }
-      for (const value of [expected.approvedAt, expected.expiresAt, expected.consumedAt]) {
-        if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) return false;
-      }
-      const record = this.ledger.getApproval(expected.approvalId);
-      if (!record || record.actorId !== expected.actorId || record.revokedAt !== null || !record.consumedAt ||
-          record.createdAt !== expected.approvedAt || record.expiresAt !== expected.expiresAt || record.consumedAt !== expected.consumedAt) return false;
-      const consumedAt = Date.parse(record.consumedAt);
-      if (consumedAt < Date.parse(record.createdAt) || consumedAt >= Date.parse(record.expiresAt) || consumedAt > this.now()) return false;
-      return sameScope(record.scope, expectedScope);
+      return this.verifyConsumedLineageWithLookup(expected, (id) => this.ledger!.getApproval(id) ?? undefined);
     }
-    return this.serialized(async () => {
-      if (!expected || typeof expected !== 'object' || !expected.scope || typeof expected.scope !== 'object' ||
-          !Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY)) {
-        return false;
-      }
-      let expectedScope: ApprovalScope;
-      try {
-        expectedScope = validateScope(expected.scope);
-      } catch {
-        return false;
-      }
-      if (!hasValidConsumedLineageFields(expected)) return false;
-      const record = this.records.find((row) => row.approvalId === expected.approvalId);
-      if (!record || !matchesConsumedLineageRecord(record, expected, this.now)) return false;
-      return sameScope(record.scope, expectedScope);
-    });
+    return this.serialized(async () =>
+      this.verifyConsumedLineageWithLookup(expected, (id) => this.records.find((row) => row.approvalId === id)),
+    );
   }
 
   async consume(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<ApprovalRecord> {
@@ -670,13 +666,9 @@ export class LocalApprovalStore {
       return this.ledger.transaction(() => {
         const record = this.ledger!.getApproval(approvalId);
         if (!record) throw new Error('APPROVAL_NOT_FOUND');
-        if (record.actorId !== actorId) throw new Error('APPROVAL_ACTOR_MISMATCH');
-        if (!sameScope(record.scope, scope)) throw new Error('APPROVAL_SCOPE_MISMATCH');
-        if (Date.parse(record.expiresAt) <= this.now()) throw new Error('APPROVAL_EXPIRED');
-        if (record.revokedAt) throw new Error('APPROVAL_REVOKED');
-        if (record.consumedAt) throw new Error('APPROVAL_ALREADY_CONSUMED');
+        assertConsumable(record, scope, actorId, this.now);
         const consumedAt = new Date(this.now()).toISOString();
-        if (!this.ledger!.markApprovalConsumed(approvalId, consumedAt)) {
+        if (!this.ledger!.markApprovalConsumed({ approvalId, at: consumedAt })) {
           throw new Error('APPROVAL_ALREADY_CONSUMED');
         }
         return cloneRecord({ ...record, consumedAt });
