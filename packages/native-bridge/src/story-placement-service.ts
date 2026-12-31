@@ -320,6 +320,10 @@ async function extractDocxPlacementBlocks(
     );
   }
 
+  if (contentLedger.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+
   const nonParagraphBlocks = contentLedger.blocks.filter((b) => b.kind !== 'paragraph');
   if (nonParagraphBlocks.length > 0) {
     throw new DocxPlacementError(
@@ -329,6 +333,10 @@ async function extractDocxPlacementBlocks(
   }
 
   const projection = projectDocxLedgerParagraphs(contentLedger.blocks);
+  if (projection.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+
   const ledgerBlockById = new Map<string, ContentLedgerBlock>(
     contentLedger.blocks.map((block) => [block.id, block]),
   );
@@ -358,10 +366,6 @@ async function extractDocxPlacementBlocks(
       })),
     });
     expectedTextSegments.push(projected.text);
-  }
-
-  if (placementBlocks.length === 0) {
-    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
   }
 
   if (placementBlocks.length + projection.omittedEmptyParagraphCount !== contentLedger.blocks.length) {
