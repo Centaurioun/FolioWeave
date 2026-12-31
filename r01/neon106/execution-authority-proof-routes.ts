@@ -1,3 +1,6 @@
+import { inspectAuthorityStorage } from '../../src/server/execution-authority-files.ts';
+import { inspectProofFonts } from '../../packages/native-bridge/src/r05/pdf-inspector.ts';
+import { MeasuredOverflow } from '../../packages/native-bridge/src/controlled-fit.ts';
 import crypto from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
@@ -242,6 +245,7 @@ async function handleNativeReadinessRequest(ctx: ServerRouteContext, req: expres
   return res.json({
     mac: process.platform === 'darwin',
     runtime: isSafeRuntimeFile(runtime),
+    authorityStorage: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
     key: Boolean(ctx.approvalHmacKey),
     ...proof,
     sources: sourcesReady,
@@ -290,6 +294,12 @@ function buildProofPackageResponse(file: NativeDeliveryResult['file'], receipt: 
     indd: receipt.indd,
     pdf: receipt.pdf,
     approvedLinks: receipt.images.length,
+    distinctApprovedFiles: new Set(receipt.images.map(image => image.sha256 + '.' + image.ext)).size,
+    linkRepairs: receipt.linkRepairs,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
+    coverage: 'approved-images-only',
+    inventory: 'extracted-and-rehashed',
+    relocationVerified: false,
     fontsIncluded: false,
     download: 'paired-editor-only',
     printReady: false,
@@ -321,6 +331,7 @@ function buildProofSummaryResponse(
     proof: 'native-app-verified',
     overset: false,
     inddReopened: true,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
     indd: receipt.indd,
     pdf: receipt.pdf,
     articles: receipt.articles.slice(offset, end).map(({ occupiedPageIndices, ...article }) => ({
@@ -331,6 +342,7 @@ function buildProofSummaryResponse(
     nextOffset: end < receipt.articles.length ? end : null,
     images: receipt.images.length,
     graphics: receipt.graphicReview,
+    linkRepairs: receipt.linkRepairs,
     flowAdjustments: receipt.flowAdjustments,
     fitChanges: receipt.fitChanges,
     printReady: false,
@@ -338,8 +350,8 @@ function buildProofSummaryResponse(
   };
 }
 
-function resolveProofDeliveryKind(action: SharedProofQuery['action']): 'summary' | 'package' | 'pdf' {
-  if (action === 'page') return 'pdf';
+function resolveProofDeliveryKind({action, offset}: SharedProofQuery): 'summary' | 'package' | 'pdf' {
+  if (action === 'page' || (action === 'review' && offset === 0)) return 'pdf';
   if (action === 'package') return 'package';
   return 'summary';
 }
@@ -368,7 +380,10 @@ async function formatSharedProofAction(params: {
     case 'pagination':
       return buildProofPaginationResponse(receipt);
     case 'review':
-      return proofReview(receipt, query.offset, query.minimumPpi ?? 300);
+      return {
+        ...proofReview(receipt, query.offset, query.minimumPpi ?? 300),
+        fontResources: file ? await inspectProofFonts(file.bytes) : undefined,
+      };
     case 'spreads':
       return proofSpreads(receipt, query.offset);
     default:
@@ -388,14 +403,14 @@ async function resolveSharedProofQuery(ctx: {
   if (!isSharedProofQueryValid(query, input, scope, executionAuthorityRoot)) throw new Error();
   if (query.action === 'status') throw new Error('MONITOR_GRANT_REQUIRED');
 
-  const { receipt, file } = await load(resolveProofDeliveryKind(query.action));
+  const { receipt, file } = await load(resolveProofDeliveryKind(query));
   assertProofReceiptMatches(receipt, initial);
   return formatSharedProofAction({ query, input, file, receipt });
 }
 
 function createMonitorProofAccess(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   params: {
     actorId: string;
     valid: () => boolean;
@@ -411,10 +426,15 @@ function createMonitorProofAccess(
     }
     const current = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
     if (current.scopeDigest !== scopeDigest) throw new Error('STATUS_SCOPE_CHANGED');
-    const failure = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
+    const observed = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
+    const failure = observed instanceof MeasuredOverflow ? observed.code : observed;
     return {
       state: current.state,
       next: classifyMonitorNextStep(current.state, failure),
+      ...(observed instanceof MeasuredOverflow ? {
+        measuredOverset: {positions:observed.positions,trackingRestored:observed.trackingRestored},
+        reviewTool:'review_measured_overflow',reconciliationRequired:current.state==='unknown',
+      } : {}),
       failure,
       automaticRetry: false,
       launchAuthorized: false,
@@ -442,7 +462,7 @@ function isProofRunAuthorized(params: {
 
 async function openProofAccessForRun(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   params: {
     actorId: string;
     key: NonNullable<ServerRouteContext['approvalHmacKey']>;
@@ -478,7 +498,7 @@ async function openProofAccessForRun(
 
 async function handleNativeProofAccessRequest(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
   req: express.Request,
   res: express.Response,
 ) {
@@ -634,7 +654,7 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
 
 export function registerNativeProofAndDeliveryRoutes(
   ctx: ServerRouteContext,
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
 ): void {
   ctx.app.post('/api/native-proof-access', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
     handleNativeProofAccessRequest(ctx, productionFailures, req, res),

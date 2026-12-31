@@ -97,6 +97,7 @@ function isFontFamilyInstalled(
   installedFonts: NativeComposedInspectionReport['fonts'],
   family: string,
 ): boolean {
+  if (!family.trim()) return false;
   const targetLower = family.toLowerCase();
   return installedFonts.some((font) => {
     const ff = font.fontFamily?.toLowerCase();
@@ -106,7 +107,7 @@ function isFontFamilyInstalled(
       ff === targetLower ||
       nm === targetLower ||
       (nm !== undefined && nm.startsWith(`${targetLower}\t`)) ||
-      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower)))
+      (ps !== undefined && (ps === targetLower || ps.startsWith(targetLower + '-')))
     );
   });
 }
@@ -115,12 +116,16 @@ function collectInstalledFontsOrThrow(
   nativeReport: NativeComposedInspectionReport,
 ): NativeComposedInspectionReport['fonts'] {
   if (
+    nativeReport.fonts.some(f => (f.rangeUse?.unavailable ?? 0) > 0) ||
     nativeReport.preflightSummary.hasMissingFonts ||
     nativeReport.preflightSummary.missingFonts.length > 0
   ) {
+    const usage = nativeReport.fonts.filter(f => f.rangeUse).map(f =>
+      [f.postScriptName, f.rangeUse?.installed, f.rangeUse?.documentLocal, f.rangeUse?.unavailable]);
     throw new ComposedIdmlVerificationError(
       'NATIVE_MISSING_FONTS',
-      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].`,
+      `Native preflight reported missing fonts: [${nativeReport.preflightSummary.missingFonts.join(', ')}].` +
+        (usage.length ? ' Ranges [PostScript,installed,local,unavailable] ' + JSON.stringify(usage.slice(0, 10)) : ''),
     );
   }
 

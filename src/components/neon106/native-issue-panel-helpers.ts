@@ -71,6 +71,7 @@ export const STATUS_LABELS: Record<string, string> = {
 export const READINESS_REQUIREMENTS = {
   mac: 'macOS gerekli.',
   runtime: 'InDesign betiğini kurun.',
+  authorityStorage: 'Yerel işlem kayıtları eksik veya erişim izinleri uygun değil. Mevcut kayıtları koruyarak kurulumu denetleyin.',
   key: 'Yerel yayın anahtarını hazırlayın.',
   pdfinfo: 'Poppler pdfinfo bulunamadı.',
   pdftotext: 'Poppler pdftotext bulunamadı.',
