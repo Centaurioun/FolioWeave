@@ -134,6 +134,32 @@ function resolveValidatedLocalApiToken(explicitToken?: string): string {
   return token;
 }
 
+function resolveAgentProposalsEnabled(params: {
+  readOnly: boolean;
+  localPairingEnabled: boolean;
+  automaticLocal: boolean;
+}): boolean {
+  if (params.readOnly || !params.localPairingEnabled) return false;
+  return params.automaticLocal
+    ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
+    : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+}
+
+function registerAppRoutes(routeContext: ServerRouteContext): void {
+  const { app, artifactStore, localPairing, options } = routeContext;
+  registerPreJsonNativeTransportRoutes(routeContext);
+  app.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
+  registerAiDisclosureRoute(routeContext);
+  registerPostJsonNativeTransportRoutes(routeContext);
+  registerWorkspaceRoutes(routeContext);
+  registerArtifactAuditRoute(app, { artifactStore, localPairing, getCookie, now: options.now });
+  registerEditorialRoutes(routeContext);
+  registerExecutionAuthorityDomainRoutes(routeContext);
+  registerOperationsRoutes(routeContext);
+  registerRenderAndAiRoutes(routeContext);
+  app.use(createApiErrorHandler());
+}
+
 async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
   const readOnly = options.readOnly === true;
   assertRepositoryAccessMode(readOnly, repository);
@@ -252,12 +278,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled({
+    readOnly,
+    localPairingEnabled: localPairing.enabled,
+    automaticLocal,
+  });
 
   const routeContext: ServerRouteContext = {
     app,
@@ -294,17 +319,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     isDiscoveryStatusReadRequest: originGuards.isDiscoveryStatusReadRequest,
   };
 
-  registerPreJsonNativeTransportRoutes(routeContext);
-  app.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
-  registerAiDisclosureRoute(routeContext);
-  registerPostJsonNativeTransportRoutes(routeContext);
-  registerWorkspaceRoutes(routeContext);
-  registerArtifactAuditRoute(app, { artifactStore, localPairing, getCookie, now: options.now });
-  registerEditorialRoutes(routeContext);
-  registerExecutionAuthorityDomainRoutes(routeContext);
-  registerOperationsRoutes(routeContext);
-  registerRenderAndAiRoutes(routeContext);
-  app.use(createApiErrorHandler());
+  registerAppRoutes(routeContext);
   return app;
 }
 

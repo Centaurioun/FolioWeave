@@ -1,6 +1,7 @@
 import {
   auditApplicationArtifacts,
   cleanupApplicationArtifacts,
+  type CleanupApplicationArtifactsOptions,
 } from '../src/server/artifact-audit-cleanup.ts';
 import { recoverLatest } from '../src/server/recovery-vault.ts';
 import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
@@ -21,74 +22,120 @@ const USAGE =
   'audit-artifacts <data-root> | ' +
   'cleanup-artifacts <data-root> [--dry-run] [--confirm-quarantine-orphans] [--quarantine-dir <new-dir>] [--confirm-cleanup-derivatives]';
 
-async function main(): Promise<void> {
-  const [operation, ...args] = process.argv.slice(2);
-  if (operation === 'audit-artifacts') {
-    const [dataRoot, ...extra] = args;
-    if (!dataRoot || extra.length > 0) throw new Error(USAGE);
-    const result = await auditApplicationArtifacts(dataRoot);
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return;
-  }
+const BACKUP_OPERATIONS = new Map<string, typeof createLocalBackup>([
+  ['create', createLocalBackup],
+  ['restore', restoreLocalBackup],
+  ['create-application', createApplicationBackup],
+  ['restore-application', restoreApplicationBackup],
+]);
 
-  if (operation === 'cleanup-artifacts') {
-    const [dataRoot, ...flags] = args;
-    if (!dataRoot) throw new Error(USAGE);
-    let dryRun: boolean | undefined;
-    let confirmQuarantineOrphans = false;
-    let confirmCleanupDerivatives = false;
-    let quarantineDir: string | undefined;
-    for (let i = 0; i < flags.length; i += 1) {
-      const flag = flags[i];
-      if (flag === '--dry-run') {
+function parseCleanupArtifactsFlags(flags: string[]): CleanupApplicationArtifactsOptions {
+  let dryRun: boolean | undefined;
+  let confirmQuarantineOrphans = false;
+  let confirmCleanupDerivatives = false;
+  let quarantineDir: string | undefined;
+
+  for (let i = 0; i < flags.length; i += 1) {
+    const flag = flags[i];
+    switch (flag) {
+      case '--dry-run':
         dryRun = true;
-      } else if (flag === '--confirm-quarantine-orphans') {
+        break;
+      case '--confirm-quarantine-orphans':
         confirmQuarantineOrphans = true;
-      } else if (flag === '--confirm-cleanup-derivatives') {
+        break;
+      case '--confirm-cleanup-derivatives':
         confirmCleanupDerivatives = true;
-      } else if (flag === '--quarantine-dir') {
+        break;
+      case '--quarantine-dir': {
         const value = flags[i + 1];
         if (!value || value.startsWith('--')) throw new Error(USAGE);
         quarantineDir = value;
         i += 1;
-      } else {
-        throw new Error(USAGE);
+        break;
       }
+      default:
+        throw new Error(USAGE);
     }
-    const result = await cleanupApplicationArtifacts(dataRoot, {
-      ...(dryRun !== undefined ? { dryRun } : {}),
-      confirmQuarantineOrphans,
-      confirmCleanupDerivatives,
-      ...(quarantineDir ? { quarantineDir } : {}),
-    });
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return;
   }
 
+  return {
+    ...(dryRun !== undefined ? { dryRun } : {}),
+    confirmQuarantineOrphans,
+    confirmCleanupDerivatives,
+    ...(quarantineDir ? { quarantineDir } : {}),
+  };
+}
+
+async function runAuditArtifactsCommand(args: string[]): Promise<void> {
+  const [dataRoot, ...extra] = args;
+  if (!dataRoot || extra.length > 0) throw new Error(USAGE);
+  const result = await auditApplicationArtifacts(dataRoot);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+async function runCleanupArtifactsCommand(args: string[]): Promise<void> {
+  const [dataRoot, ...flags] = args;
+  if (!dataRoot) throw new Error(USAGE);
+  const options = parseCleanupArtifactsFlags(flags);
+  const result = await cleanupApplicationArtifacts(dataRoot, options);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+async function runRecoverLatestCommand(args: string[]): Promise<void> {
   const [source, destination, ...extra] = args;
-  if (operation === 'recover-latest' && extra.length <= 1 && source && destination) {
-    const result = await recoverLatest(source, destination, extra[0]);
-    process.stdout.write(JSON.stringify(result) + '\n');
-    if (!result.verified) process.exitCode = 2;
+  if (!source || !destination) throw new Error(USAGE);
+  if (extra.length > 1) throw new Error(USAGE);
+  const result = await recoverLatest(source, destination, extra[0]);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (!result.verified) process.exitCode = 2;
+}
+
+async function runRecoveryPointCommand(args: string[]): Promise<void> {
+  const [source, destination, ...extra] = args;
+  if (!source || !destination) throw new Error(USAGE);
+  if (extra.length > 0) throw new Error(USAGE);
+  const point = await createRecoveryPoint(source, destination);
+  process.stdout.write(`${JSON.stringify(point)}\n`);
+  if (!point.verified) process.exitCode = 2;
+}
+
+async function runBackupOrRestoreCommand(operation: string, args: string[]): Promise<void> {
+  const handler = BACKUP_OPERATIONS.get(operation);
+  const [source, destination, ...extra] = args;
+  if (!handler || extra.length > 0) throw new Error(USAGE);
+  if (!source || !destination) throw new Error(USAGE);
+  const result = await handler(source, destination);
+  process.stdout.write(
+    `${JSON.stringify({
+      backupId: result.backupId,
+      fileCount: result.fileCount,
+      totalBytes: result.totalBytes,
+      manifestPath: result.manifestPath,
+      applicationEncryptionAtRest: 'not-implemented',
+    })}\n`,
+  );
+}
+
+async function main(): Promise<void> {
+  const [operation, ...args] = process.argv.slice(2);
+  if (operation === 'audit-artifacts') {
+    await runAuditArtifactsCommand(args);
     return;
   }
-  if (operation === 'recovery-point' && !extra.length && source && destination) {
-    const point = await createRecoveryPoint(source, destination);
-    process.stdout.write(JSON.stringify(point) + '\n');
-    if (!point.verified) process.exitCode = 2;
+  if (operation === 'cleanup-artifacts') {
+    await runCleanupArtifactsCommand(args);
     return;
   }
-  if (extra.length || !source || !destination || !['create', 'restore', 'create-application', 'restore-application'].includes(operation ?? '')) {
-    throw new Error(USAGE);
+  if (operation === 'recover-latest') {
+    await runRecoverLatestCommand(args);
+    return;
   }
-  const result = operation === 'create'
-    ? await createLocalBackup(source, destination)
-    : operation === 'restore'
-      ? await restoreLocalBackup(source, destination)
-      : operation === 'create-application'
-        ? await createApplicationBackup(source, destination)
-        : await restoreApplicationBackup(source, destination);
-  process.stdout.write(`${JSON.stringify({ backupId: result.backupId, fileCount: result.fileCount, totalBytes: result.totalBytes, manifestPath: result.manifestPath, applicationEncryptionAtRest: 'not-implemented' })}\n`);
+  if (operation === 'recovery-point') {
+    await runRecoveryPointCommand(args);
+    return;
+  }
+  await runBackupOrRestoreCommand(operation ?? '', args);
 }
 
 main().catch((error: unknown) => {
