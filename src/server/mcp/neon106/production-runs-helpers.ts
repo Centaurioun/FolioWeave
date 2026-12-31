@@ -1,0 +1,448 @@
+import { z } from 'zod';
+import { IssueDraft, ProposalHash } from '../../../../packages/contracts/src/index.ts';
+import { sourceForPlan } from '../../agent-layout.ts';
+import { buildIssueDraft } from '../../agent-proposal-actions.ts';
+import { fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
+import { IssueError } from '../../production/issue.ts';
+import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
+import type { ProjectRepository } from '../../repository.ts';
+import { bounded } from '../production-responses.ts';
+import type { registerAgentProposals } from '../agent-proposals.ts';
+
+export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
+  importRequests: z.array(ProposalHash).min(1).max(10),
+  defaultSection: IssueDraft.shape.manuscripts.element.shape.section,
+  sections: z
+    .array(
+      z
+        .object({
+          sourceSha256: ProposalHash,
+          section: IssueDraft.shape.manuscripts.element.shape.section,
+        })
+        .strict()
+    )
+    .max(100)
+    .default([]),
+  order: z.array(ProposalHash).min(1).max(100).optional(),
+});
+
+export type ImportedIssueInput = z.infer<typeof ImportedIssueSchema>;
+
+type OverviewFile = NonNullable<
+  ReturnType<ProjectRepository['getProjectOverview']>
+>['files'][number];
+type RunStepResult = Awaited<ReturnType<typeof nextRunStep>>;
+
+interface AssetRef {
+  fileId: string;
+  sourceSha256: string;
+}
+
+interface CollectedImportAssets {
+  sources: Map<string, string>;
+  referenceOnly: Array<AssetRef & { kind: string }>;
+  layouts: AssetRef[];
+  images: AssetRef[];
+}
+
+interface ControlledIssueLoopParams {
+  root: string;
+  read: () => Promise<ProjectRepository>;
+  submit: ReturnType<typeof registerAgentProposals>;
+  selection: z.infer<typeof RunSelection>;
+  expectedFirstDigest?:string;
+  allowedStages: ReadonlyArray<'create_issue' | 'bind_stories' | 'plan_images' | 'compose_idml'>;
+  waitSeconds: number;
+  maxProposals: number;
+  signal: AbortSignal;
+}
+
+function isAppliedProjectImport(
+  receipt: Awaited<ReturnType<typeof proposalStatus>>,
+  action: Awaited<ReturnType<typeof loadProposal>>['action'],
+  projectId: string
+): action is Extract<Awaited<ReturnType<typeof loadProposal>>['action'], { kind: 'import_files' }> {
+  if (receipt.state !== 'applied' || receipt.projectId !== projectId) return false;
+  return action.kind === 'import_files' && action.projectId === projectId;
+}
+
+function recordNonDocxAsset(
+  file: { fileId: string; sha256: string; kind: string },
+  seenAssets: Set<string>,
+  collected: CollectedImportAssets
+): void {
+  const ref: AssetRef = { fileId: file.fileId, sourceSha256: file.sha256 };
+  if (seenAssets.has(file.sha256)) return;
+  seenAssets.add(file.sha256);
+  if (file.kind === 'idml') {
+    collected.layouts.push(ref);
+  } else if (file.kind === 'image') {
+    collected.images.push(ref);
+  } else {
+    collected.referenceOnly.push({ ...ref, kind: file.kind });
+  }
+}
+
+function recordImportedFile(
+  repo: ProjectRepository,
+  file: { fileId: string; sha256: string; kind: string },
+  projectId: string,
+  state: { seenAssets: Set<string>; collected: CollectedImportAssets }
+): void {
+  if (file.kind !== 'docx') {
+    recordNonDocxAsset(file, state.seenAssets, state.collected);
+    return;
+  }
+  if (state.collected.sources.has(file.sha256)) throw new IssueError('DUPLICATE_MANUSCRIPT');
+  const article = repo.getArticleByFileId(file.fileId);
+  if (!article || sourceForPlan(repo, projectId, article.articleId).file.fileId !== file.fileId) {
+    throw new IssueError('SOURCE_CHANGED');
+  }
+  state.collected.sources.set(file.sha256, file.fileId);
+}
+
+function resolveUniqueImportedFile(
+  files: ReadonlyArray<OverviewFile>,
+  projectId: string,
+  sha256: string
+): OverviewFile {
+  const matches = files.filter(
+    (f) =>
+      f.sha256 === sha256 &&
+      f.projectId === projectId &&
+      !f.isSampleData &&
+      f.status === 'parsed'
+  );
+  if (matches.length !== 1) throw new IssueError('UNRESOLVED_IMPORT');
+  return matches[0];
+}
+
+async function collectReceiptImportFiles(
+  repo: ProjectRepository,
+  root: string,
+  receiptId: string,
+  projectId: string,
+  files: ReadonlyArray<OverviewFile>,
+  state: { seenAssets: Set<string>; collected: CollectedImportAssets }
+): Promise<void> {
+  const receipt = await proposalStatus(root, receiptId);
+  const { action } = await loadProposal(root, receiptId);
+  if (!isAppliedProjectImport(receipt, action, projectId)) {
+    throw new IssueError('APPLIED_IMPORT_REQUIRED');
+  }
+  for (const row of action.files) {
+    const matched = resolveUniqueImportedFile(files, projectId, row.sha256);
+    recordImportedFile(repo, matched, projectId, state);
+  }
+}
+
+async function collectAssetsFromReceipts(
+  repo: ProjectRepository,
+  root: string,
+  input: ImportedIssueInput
+): Promise<CollectedImportAssets> {
+  const files = repo.getProjectOverview(input.projectId)?.files;
+  if (!files || repo.getProject(input.projectId)?.isSampleData !== false) {
+    throw new IssueError('REAL_PROJECT_REQUIRED');
+  }
+  if (new Set(input.importRequests).size !== input.importRequests.length) {
+    throw new IssueError('DUPLICATE_IMPORT_RECEIPT');
+  }
+
+  const collected: CollectedImportAssets = {
+    sources: new Map<string, string>(),
+    referenceOnly: [],
+    layouts: [],
+    images: [],
+  };
+  const state = { seenAssets: new Set<string>(), collected };
+
+  for (const id of input.importRequests) {
+    await collectReceiptImportFiles(repo, root, id, input.projectId, files, state);
+  }
+  return collected;
+}
+
+function validateOrderAndSections(
+  input: ImportedIssueInput,
+  sources: ReadonlyMap<string, string>
+): { order: string[]; sections: Map<string, string> } {
+  const order = input.order ?? [...sources.keys()];
+  const orderInvalid =
+    new Set(order).size !== sources.size ||
+    order.length !== sources.size ||
+    order.some((k) => !sources.has(k));
+  if (orderInvalid) throw new IssueError('ORDER_MUST_COVER_EVERY_WORD_FILE');
+
+  const sections = new Map(input.sections.map((row) => [row.sourceSha256, row.section]));
+  const sectionsInvalid =
+    sections.size !== input.sections.length ||
+    input.sections.some((row) => !sources.has(row.sourceSha256));
+  if (sectionsInvalid) throw new IssueError('INVALID_SECTION_SOURCE');
+
+  return { order, sections };
+}
+
+export async function buildImportedIssueSummary(
+  repo: ProjectRepository,
+  root: string,
+  input: ImportedIssueInput
+) {
+  const { sources, layouts, images, referenceOnly } = await collectAssetsFromReceipts(
+    repo,
+    root,
+    input
+  );
+  const { order, sections } = validateOrderAndSections(input, sources);
+  const draft = IssueDraft.parse({
+    projectId: input.projectId,
+    issueTitle: input.issueTitle,
+    issueNumber: input.issueNumber,
+    targetPageBudget: input.targetPageBudget,
+    manuscripts: order.map((sourceSha256) => ({
+      sourceSha256,
+      fileId: sources.get(sourceSha256),
+      section: sections.get(sourceSha256) ?? input.defaultSection,
+    })),
+  });
+  const prepared = buildIssueDraft(repo, { ...draft, kind: 'create_issue' });
+  return {
+    draft,
+    layouts,
+    images,
+    referenceOnly,
+    minPages: prepared.minPages,
+    maxPages: prepared.maxPages,
+    expectedDigest: fingerprint([draft, layouts, images, referenceOnly, input.importRequests]),
+  };
+}
+
+export function validateImportedImageDispositions(params: {
+  assignedSources: ReadonlyArray<{ sourceSha256: string; position: number }>;
+  deferredImages: ReadonlyArray<{ sourceSha256: string }>;
+  importedImages: ReadonlyArray<AssetRef>;
+  manuscriptCount: number;
+}): void {
+  const used = new Set<string>();
+  for (const image of params.assignedSources) {
+    if (used.has(image.sourceSha256) || image.position > params.manuscriptCount) {
+      throw new IssueError('INVALID_IMAGE_ASSIGNMENT');
+    }
+    used.add(image.sourceSha256);
+  }
+  validateDeferredImages(used, params);
+}
+
+function validateDeferredImages(used: Set<string>, params: Parameters<typeof validateImportedImageDispositions>[0]): void {
+  const imported = new Set(params.importedImages.map(image => image.sourceSha256));
+  for (const image of params.deferredImages) {
+    if (
+      used.has(image.sourceSha256) ||
+      !imported.has(image.sourceSha256)
+    ) {
+      throw new IssueError('INVALID_IMAGE_DISPOSITION');
+    }
+    used.add(image.sourceSha256);
+  }
+  if (params.importedImages.some((a) => !used.has(a.sourceSha256))) {
+    throw new IssueError('ASSIGN_OR_EXPLICITLY_DEFER_EACH_IMAGE');
+  }
+}
+
+type SavedRecipe = Awaited<ReturnType<typeof savedRecipe>>;
+
+function inspectImageCategoryItems(r: SavedRecipe) {
+  return [
+    ...(r.images?.allowedFrames ?? []).map((frameRef) => ({
+      frameRef,
+      role: 'allowed-replacement',
+    })),
+    ...(r.images?.sources ?? []).map((row) => ({ ...row, role: 'assign' })),
+    ...(r.intake?.deferredImages ?? []).map((row) => ({ ...row, role: 'deferred' })),
+  ];
+}
+
+function inspectReferenceCategoryItems(r: SavedRecipe) {
+  return [
+    ...(r.layout ? [{ ...r.layout, role: 'selected' }] : []),
+    ...(r.references ?? []).map((row) => ({ ...row, role: 'reference' })),
+  ];
+}
+
+function inspectPolicyCategoryItems(r: SavedRecipe) {
+  return [
+    ...(r.policy?.fixedStarts ?? []),
+    ...(r.policy?.reservedPages ?? []).map((reservedPage) => ({ reservedPage })),
+    ...r.excludedStories.map((excludedStory) => ({ excludedStory })),
+  ];
+}
+
+function inspectSourceCategoryItems(r: SavedRecipe) {
+  if (r.source.kind === 'new') {
+    return r.source.manuscripts.map((row, i) => ({ position: i + 1, ...row }));
+  }
+  return [{ planId: r.source.planId, expectedVersion: r.source.expectedVersion }];
+}
+
+function inspectStyleCategoryItems(r: SavedRecipe) {
+  return [...(r.overrides?.styles ?? []), ...(r.overrides?.characterStyles ?? [])];
+}
+
+const CATEGORY_INSPECTORS = {
+  sources: inspectSourceCategoryItems,
+  images: inspectImageCategoryItems,
+  references: inspectReferenceCategoryItems,
+  policy: inspectPolicyCategoryItems,
+  styles: inspectStyleCategoryItems,
+};
+
+export function buildInspectCategoryItems(
+  r: SavedRecipe,
+  category: 'sources' | 'images' | 'references' | 'policy' | 'styles'
+) {
+  return CATEGORY_INSPECTORS[category](r);
+}
+
+function hasWaitDeadlineExpired(waitSeconds: number, end: number): boolean {
+  return Boolean(waitSeconds && Date.now() >= end);
+}
+
+function canWaitForEditor(
+  view: Record<string, unknown>,
+  waitSeconds: number,
+  end: number
+): view is { reason: 'await-editor'; requestId: string; stage: unknown } {
+  if (view.reason !== 'await-editor' || typeof view.requestId !== 'string') return false;
+  if (!view.stage) return false;
+  return Boolean(waitSeconds && Date.now() < end);
+}
+
+function isProposalAllowedToSubmit(params: {
+  actionKind: string;
+  proposed: ReadonlySet<string>;
+  maxProposals: number;
+  allowedStages: ReadonlyArray<string>;
+  waitSeconds: number;
+  end: number;
+}): boolean {
+  if (params.proposed.size >= params.maxProposals) return false;
+  if (params.proposed.has(params.actionKind)) return false;
+  if (!params.allowedStages.some((stage) => stage === params.actionKind)) return false;
+  return !hasWaitDeadlineExpired(params.waitSeconds, params.end);
+}
+
+function isUnchangedProposalStep(
+  fresh: RunStepResult,
+  expectedDigest: string,
+  key: string
+): fresh is RunStepResult & {
+  proposal: NonNullable<RunStepResult['proposal']>;
+} {
+  return Boolean(
+    fresh.proposal && fresh.proposal.expectedDigest === expectedDigest && fresh.proposal.key === key
+  );
+}
+
+type LoopStepOutcome =
+  | { kind: 'finish'; view: unknown }
+  | { kind: 'reply'; response: Awaited<ReturnType<ReturnType<typeof registerAgentProposals>>> }
+  | { kind: 'continue'; step: RunStepResult };
+
+async function advanceAwaitingEditorStep(
+  params: ControlledIssueLoopParams,
+  step: RunStepResult,
+  end: number
+): Promise<LoopStepOutcome> {
+  const view = step.view as Record<string, unknown>;
+  if (!canWaitForEditor(view, params.waitSeconds, end)) {
+    return { kind: 'finish', view };
+  }
+  const receipt = await proposalStatus(params.root, view.requestId);
+  if (receipt.state === 'pending') {
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(2000, Math.max(0, end - Date.now())))
+    );
+    if (Date.now() >= end) {
+      return { kind: 'finish', view: { ...view, reason: 'refresh-editor-decision', requestId: view.requestId } };
+    }
+    return { kind: 'continue', step };
+  }
+  if (receipt.state !== 'applied') {
+    return { kind: 'finish', view: { reason: 'reconcile-request', receipt } };
+  }
+  const next = await nextRunStep(params.root, await params.read(), params.selection);
+  return { kind: 'continue', step: next };
+}
+
+async function advanceProposalStep(
+  params: ControlledIssueLoopParams,
+  step: RunStepResult & { proposal: NonNullable<RunStepResult['proposal']> },
+  proposed: Set<string>,
+  end: number
+): Promise<LoopStepOutcome> {
+  const { key, action, expectedDigest } = step.proposal;
+  if (!proposed.size && params.expectedFirstDigest && expectedDigest!==params.expectedFirstDigest) {
+    return {kind:'finish',view:{reason:'step-changed',next:'resume_issue_run'}};
+  }
+  const canSubmit = isProposalAllowedToSubmit({
+    actionKind: action.kind,
+    proposed,
+    maxProposals: params.maxProposals,
+    allowedStages: params.allowedStages,
+    waitSeconds: params.waitSeconds,
+    end,
+  });
+  if (!canSubmit) return { kind: 'finish', view: step.view };
+
+  const fresh = await nextRunStep(params.root, await params.read(), params.selection);
+  if (!isUnchangedProposalStep(fresh, expectedDigest, key)) {
+    return { kind: 'finish', view: { reason: 'step-changed', next: 'resume_issue_run' } };
+  }
+  if (params.signal.aborted || hasWaitDeadlineExpired(params.waitSeconds, end)) {
+    return { kind: 'finish', view: fresh.view };
+  }
+
+  const response = await params.submit(key, fresh.proposal.action);
+  if (response.isError) return { kind: 'reply', response };
+  proposed.add(action.kind);
+  if (!params.waitSeconds) {
+    return {
+      kind: 'finish',
+      view: { stage: action.kind, receipt: JSON.parse(response.content[0].text) },
+    };
+  }
+  const next = await nextRunStep(params.root, await params.read(), params.selection);
+  return { kind: 'continue', step: next };
+}
+
+export async function runControlledIssueLoop(params: ControlledIssueLoopParams) {
+  const { root, read, selection, waitSeconds, signal } = params;
+  const end = Date.now() + waitSeconds * 1000;
+  const proposed = new Set<string>();
+  const finish = (view: unknown) =>
+    bounded({
+      ...selection,
+      view,
+      submitted: [...proposed],
+      proposed: proposed.size,
+      allowedStages: params.allowedStages,
+      remainingProposals: params.maxProposals-proposed.size,
+      resumeSelection: selection,
+      resume: 'resume_issue_run',
+      editorApprovalRequired: true,
+      publicationApproved: false,
+    });
+
+  let step = await nextRunStep(root, await read(), selection);
+  while (!signal.aborted) {
+    const outcome = step.proposal
+      ? await advanceProposalStep(params, { ...step, proposal: step.proposal }, proposed, end)
+      : await advanceAwaitingEditorStep(params, step, end);
+    if (outcome.kind === 'reply') return outcome.response;
+    if (outcome.kind === 'finish') return finish(outcome.view);
+    step = outcome.step;
+  }
+  return finish({ reason: 'cancelled-check-receipts' });
+}
+
+export { Recipe };

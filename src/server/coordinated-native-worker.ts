@@ -31,6 +31,7 @@ export interface ResolvedCoordinatedNativeRequest {
 export interface CoordinatedNativeWorkerOptions<Scope> {
   readonly trustedDataRoot: string;
   readonly resolveRequest: (input: TrustedExecutionInput<Scope>) => Promise<ResolvedCoordinatedNativeRequest>;
+  readonly onDelivery?: (receipt: Awaited<ReturnType<typeof executeCoordinatedNativePublishingPipeline>>) => Promise<void>;
   readonly verifyApproval?: VerifyNativePublishingApproval;
 }
 
@@ -75,6 +76,7 @@ export function createCoordinatedNativeWorker<Scope>(
     if (!dispatched || receipt.ok !== true || receipt.jobId !== binding.jobId) {
       throw new Error('COORDINATED_NATIVE_RESULT_BINDING_MISMATCH');
     }
+    await options.onDelivery?.(receipt);
     return 'succeeded' as const;
   };
 }
