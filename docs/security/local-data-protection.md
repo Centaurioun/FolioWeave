@@ -41,11 +41,13 @@ This observation command does not change the existing lease requirements for bac
 
 After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
 
-## Future backup v2 authority reprovision design — not implemented
+## Restore marker and future authority checks
 
-`FW-BACKUP-FINDING-REPROVISION-004 — PREMATURE_RESTORE_MARKER_REMOVAL` records a design blocker for a future backup v2 workflow. The current implementation and runbook above remain unchanged by this proposal. In the future design, keep the server stopped and the restore marker present while establishing fresh authority and required key material. Verify identity, binding, and that stale external authority is excluded. Remove the marker only after those prerequisites pass; start the server last. The marker remains a fail-closed barrier until then.
+**Current v1 behavior.** The application manifest still uses [schema version 1](../../src/server/r03/backup-contracts.ts). PR #402 added the offline `reprovision-restored` operation. Under an exclusive lease, [completeRestoreReprovision](../../src/server/r03/restore-reprovision.ts) pins the marker, checks for unresolved jobs, opens the authority store, checks the approval key and rejects nonempty local `approval-records-v1.json` grants. It rechecks marker identity before unlinking it and syncing the directory. The [CLI](../../tools/local-backup.ts) only requests initialization of missing material with an explicit flag. These checks alone do not establish that an existing store or key was created for this restore.
 
-The future design must specify interruption recovery between verification and marker removal, durable removal semantics, stale external configuration overrides, and startup-time revalidation. This section does not authorize or claim an implemented restore, provisioning, key rotation, marker removal, or native operation.
+**Historical concern.** R117 recorded `FW-BACKUP-FINDING-REPROVISION-004` because removing the marker too early could expose stale external authorization settings. The v1 checks above address part of that sequence.
+
+**Proposed v2 design.** Keep the server stopped and the marker in place through provisioning. Verify fresh authority and key material bound to this restore, exclude stale external overrides, then durably remove the marker. Start last and revalidate the binding at startup. The design still needs evidence of interruption recovery across removal and exclusion of previously usable authority after restart. These are future requirements. This proposal changes no operating instructions and grants no permission to restore, provision, remove a marker or run native operations.
 
 ## Encryption decision and operational limits
 
