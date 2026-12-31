@@ -399,11 +399,12 @@ test('Req 5: Mixed 1-col headline + 2-col body spread and 2-col-only spread comp
   assert.equal(mixedGrid.columnCount, 2);
   assert.equal(mixedGrid.gutterWidthPt, 12);
   assert.equal(mixedGrid.columnWidthPt, 249.5);
-  assert.equal(mixedGrid.isAsymmetric, false);
+  assert.equal(mixedGrid.isAsymmetric, true);
 
   const twoColOnly = extractGridStructure([mixedFrames[1]], [], [{ ...pages[0], columnGutterPt: null }]);
   assert.equal(twoColOnly.columnCount, 2);
   assert.equal(twoColOnly.columnWidthPt, 255.5);
+  assert.equal(twoColOnly.isAsymmetric, false);
 
   const sidebarFrame = { ...mixedFrames[1], frameId: 'tf-sidebar', bounds: { top: 110, left: 48, bottom: 400, right: 260 } };
   const asymmetricGrid = extractGridStructure([mixedFrames[1], sidebarFrame], [], pages);

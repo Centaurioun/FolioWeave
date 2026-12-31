@@ -1,6 +1,45 @@
-import { SCHEMA_VERSION, EditorialContentRole, ProvenanceRichLayoutArchetype, ProvenanceRichLayoutArchetypeSchema, ArchetypeSlot, LayoutProvenance, collapseStyleName, normalizeStyleName } from '../../../contracts/src/index.ts';
-import { ExtractedPublicationFeatures, ExtractedSpreadFeatures } from '../extractor/types.ts';
+import {
+  ArchetypeSlot,
+  collapseStyleName,
+  EditorialContentRole,
+  LayoutProvenance,
+  normalizeStyleName,
+  ProvenanceRichLayoutArchetype,
+  ProvenanceRichLayoutArchetypeSchema,
+  SCHEMA_VERSION,
+} from '../../../contracts/src/index.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
+import {
+  ExtractedPageGeometry,
+  ExtractedPublicationFeatures,
+  ExtractedSpreadFeatures,
+} from '../extractor/types.ts';
+
+export type ArchetypeEditorialSlotKey =
+  | 'title'
+  | 'kicker'
+  | 'byline'
+  | 'body'
+  | 'spot'
+  | 'caption'
+  | 'credit'
+  | 'folio'
+  | 'fixed'
+  | 'ad';
+
+export interface RoleSlotObservationSummary {
+  role: ArchetypeEditorialSlotKey;
+  observationCount: number;
+  slotIds: string[];
+}
+
+export interface SignatureBylineDuplicationReport {
+  detected: boolean;
+  bylineSlotIds: string[];
+  signatureSlotIds: string[];
+  requiresEditorDecision: boolean;
+  rationale: string;
+}
 
 interface SpreadSignals {
   detectedRoles: Set<string>;
@@ -11,6 +50,38 @@ interface SpreadSignals {
 }
 
 const INTERVIEW_STYLE_PATTERN = /(?:interview|soylesi|roportaj|soru|cevap|question|answer)/;
+
+const DETECTED_ROLE_TO_SLOT_ROLE: Readonly<Record<string, ArchetypeSlot['role']>> = {
+  subtitle: 'subtitle',
+  byline: 'byline',
+  body: 'body-flow',
+  pullquote: 'pullquote',
+  footnote: 'footnote-zone',
+  caption: 'caption',
+};
+
+const ARCHETYPE_SLOT_TO_EDITORIAL_KEY: Readonly<Record<ArchetypeSlot['role'], ArchetypeEditorialSlotKey>> = {
+  headline: 'title',
+  subtitle: 'spot',
+  byline: 'byline',
+  'lead-paragraph': 'kicker',
+  'body-flow': 'body',
+  pullquote: 'spot',
+  'author-bio': 'byline',
+  'footnote-zone': 'body',
+  'hero-image': 'caption',
+  'secondary-image': 'caption',
+  'author-portrait': 'byline',
+  thumbnail: 'caption',
+  caption: 'caption',
+  'table-zone': 'body',
+};
+
+const positiveOrUndefined = (value: number | null): number | undefined =>
+  value !== null && value > 0 ? value : undefined;
+
+const clampedRatioOrUndefined = (value: number | null): number | undefined =>
+  value === null ? undefined : Math.max(0, Math.min(1, value));
 
 function detectSpreadSignals(spread: ExtractedSpreadFeatures): SpreadSignals {
   const detectedRoles = new Set(spread.typography.detectedRoles.map((r) => r.role));
@@ -27,7 +98,7 @@ function detectSpreadSignals(spread: ExtractedSpreadFeatures): SpreadSignals {
   const hasInterviewEvidence =
     Boolean(spread.structuralSignals?.hasInterviewSignals) ||
     allAppliedStyles.some(
-      (s) => INTERVIEW_STYLE_PATTERN.test(collapseStyleName(s)) || /\bq&?a\b/.test(normalizeStyleName(s))
+      (s) => INTERVIEW_STYLE_PATTERN.test(collapseStyleName(s)) || /\bq&?a\b/.test(normalizeStyleName(s)),
     );
   return { detectedRoles, hasBodyFlow, hasTableEvidence, hasFootnoteEvidence, hasInterviewEvidence };
 }
@@ -35,47 +106,30 @@ function detectSpreadSignals(spread: ExtractedSpreadFeatures): SpreadSignals {
 function inferSpreadContentRole(
   spread: ExtractedSpreadFeatures,
   isSpread: boolean,
-  hasInterviewEvidence: boolean
+  hasInterviewEvidence: boolean,
 ): EditorialContentRole {
-  if (spread.occupancy.imageOccupancyRatio !== null && spread.occupancy.imageOccupancyRatio >= 0.45) {
-    return 'photo-essay';
-  }
+  const imageRatio = spread.occupancy.imageOccupancyRatio;
+  if (imageRatio !== null && imageRatio >= 0.45) return 'photo-essay';
   if (hasInterviewEvidence) return 'interview';
   if (!isSpread) return 'column';
   if (spread.threads.some((t) => t.estimatedWordCapacity > 1500)) return 'dossier';
   return 'essay';
 }
 
-function buildOptionalRoleSlots(
-  spreadId: string,
-  primaryPageId: string,
-  signals: SpreadSignals
-): ArchetypeSlot[] {
-  const candidates: Array<[boolean, ArchetypeSlot['role']]> = [
-    [signals.detectedRoles.has('subtitle'), 'subtitle'],
-    [signals.detectedRoles.has('byline'), 'byline'],
-    [signals.detectedRoles.has('pullquote'), 'pullquote'],
-    [signals.detectedRoles.has('caption'), 'caption'],
-    [signals.hasFootnoteEvidence, 'footnote-zone'],
-    [signals.hasTableEvidence, 'table-zone'],
-  ];
-  return candidates
-    .filter(([present]) => present)
-    .map(([, role]) => ({
-      slotId: `slot-${role}-${spreadId}`,
-      role,
-      isRequired: false,
-      relativeBounds: null,
-      pageId: primaryPageId,
-    }));
+function collectSpreadFrameIds(spread: ExtractedSpreadFeatures): string[] {
+  const frameIds = [
+    spread.titleZone.titleFrameId,
+    ...spread.threads.flatMap((t) => t.frameIdsOrdered),
+    ...spread.occupancy.frames.map((f) => f.frameId),
+  ].filter((id): id is string => Boolean(id));
+  return [...new Set(frameIds)].sort();
 }
 
-function buildNormalizedImageSlot(
+function toNormalizedImageSlot(
   image: ExtractedSpreadFeatures['occupancy']['frames'][number],
-  boundedPages: ExtractedSpreadFeatures['pages']
+  page: ExtractedPageGeometry,
 ): ArchetypeSlot | null {
-  const page = boundedPages.find((item) => item.pageId === image.pageId);
-  if (!page?.pageBounds) return null;
+  if (!page.pageBounds) return null;
   const { top, left, bottom, right } = page.pageBounds;
   const h = bottom - top;
   const w = right - left;
@@ -103,11 +157,99 @@ function buildNormalizedImageSlot(
   };
 }
 
-function collectSpreadSlots(
+function buildImageSlots(
   spread: ExtractedSpreadFeatures,
-  primaryPageId: string,
-  signals: SpreadSignals
+  boundedPages: readonly ExtractedPageGeometry[],
 ): ArchetypeSlot[] {
+  if (boundedPages.length !== spread.pages.length) return [];
+  const slots: ArchetypeSlot[] = [];
+  for (const image of spread.occupancy.frames) {
+    const page = boundedPages.find((item) => item.pageId === image.pageId);
+    if (!page) continue;
+    const slot = toNormalizedImageSlot(image, page);
+    if (slot) slots.push(slot);
+  }
+  return slots;
+}
+
+function resolveDetectedTextSlotRole(role: string, styleName: string): ArchetypeSlot['role'] | undefined {
+  const normStyle = collapseStyleName(styleName);
+  if (/ustimza|marjimza|marginbyline|kenarimza/.test(normStyle)) return 'byline';
+  if (/sonimza|endsignature|authorbio|yazarnotu|imza|signature/.test(normStyle)) return 'author-bio';
+  if (/kicker|ustbaslik/.test(normStyle)) return 'lead-paragraph';
+  return DETECTED_ROLE_TO_SLOT_ROLE[role];
+}
+
+function buildStructuralSlot(
+  spreadId: string,
+  role: ArchetypeSlot['role'],
+  isRequired: boolean,
+  primaryPageId: string | undefined,
+  extra: Partial<Pick<ArchetypeSlot, 'columnSpan' | 'targetFrameId'>> = {},
+): ArchetypeSlot {
+  return {
+    slotId: `slot-${role}-${spreadId}`,
+    role,
+    isRequired,
+    relativeBounds: null,
+    ...extra,
+    ...(primaryPageId ? { pageId: primaryPageId } : {}),
+  };
+}
+
+function buildSupplementalRoleSlots(
+  spread: ExtractedSpreadFeatures,
+  signals: SpreadSignals,
+  seenRoles: Set<string>,
+  primaryPageId: string | undefined,
+  primaryStoryFrame: string | undefined,
+  columnSpan: number | undefined,
+): ArchetypeSlot[] {
+  const candidates: Array<[boolean, ArchetypeSlot['role'], boolean]> = [
+    [signals.hasBodyFlow, 'body-flow', true],
+    [signals.hasFootnoteEvidence, 'footnote-zone', false],
+    [signals.hasTableEvidence, 'table-zone', false],
+  ];
+  return candidates
+    .filter(([present, role]) => present && !seenRoles.has(role))
+    .map(([, role, isRequired]) => {
+      seenRoles.add(role);
+      const isBody = role === 'body-flow';
+      return buildStructuralSlot(spread.spreadId, role, isRequired, primaryPageId, {
+        ...(isBody && columnSpan !== undefined ? { columnSpan } : {}),
+        ...(isBody && primaryStoryFrame ? { targetFrameId: primaryStoryFrame } : {}),
+      });
+    });
+}
+
+function buildObservedTextRoleSlots(
+  spread: ExtractedSpreadFeatures,
+  signals: SpreadSignals,
+): ArchetypeSlot[] {
+  const slots: ArchetypeSlot[] = [];
+  const seenRoles = new Set<string>();
+  const primaryStoryFrame = spread.threads[0]?.frameIdsOrdered[0];
+  const primaryPageId = spread.pages[0]?.pageId;
+  const columnSpan = spread.grid.columnCount ?? undefined;
+
+  for (const detected of spread.typography.detectedRoles) {
+    const slotRole = resolveDetectedTextSlotRole(detected.role, detected.styleName);
+    if (!slotRole || seenRoles.has(slotRole)) continue;
+    seenRoles.add(slotRole);
+    slots.push(
+      buildStructuralSlot(spread.spreadId, slotRole, slotRole === 'body-flow', primaryPageId, {
+        ...(slotRole === 'body-flow' && columnSpan !== undefined ? { columnSpan } : {}),
+        ...(primaryStoryFrame ? { targetFrameId: primaryStoryFrame } : {}),
+      }),
+    );
+  }
+  slots.push(
+    ...buildSupplementalRoleSlots(spread, signals, seenRoles, primaryPageId, primaryStoryFrame, columnSpan),
+  );
+  return slots;
+}
+
+function buildSpreadSlots(spread: ExtractedSpreadFeatures, signals: SpreadSignals): ArchetypeSlot[] {
   const slots: ArchetypeSlot[] = [];
   if (spread.titleZone.availability === 'observed' && spread.titleZone.normalizedBounds) {
     slots.push({
@@ -121,63 +263,65 @@ function collectSpreadSlots(
       pageId: spread.titleZone.pageId ?? undefined,
     });
   }
-  if (signals.hasBodyFlow) {
-    slots.push({
-      slotId: `slot-body-${spread.spreadId}`,
-      role: 'body-flow',
-      isRequired: true,
-      relativeBounds: null,
-      columnSpan: spread.grid.columnCount ?? undefined,
-      targetFrameId: spread.threads[0]?.frameIdsOrdered[0],
-      pageId: primaryPageId,
-    });
-  }
-  slots.push(...buildOptionalRoleSlots(spread.spreadId, primaryPageId, signals));
   const boundedPages = spread.pages.filter((page) => page.pageBounds !== null);
-  if (boundedPages.length === spread.pages.length) {
-    const imageSlots = spread.occupancy.frames
-      .map((image) => buildNormalizedImageSlot(image, boundedPages))
-      .filter((slot): slot is ArchetypeSlot => slot !== null);
-    slots.push(...imageSlots);
-  }
+  slots.push(...buildImageSlots(spread, boundedPages));
+  slots.push(...buildObservedTextRoleSlots(spread, signals));
   return slots;
 }
 
-const positiveOrUndefined = (value: number | null) => (value !== null && value > 0 ? value : undefined);
-const clampedRatioOrUndefined = (value: number | null) =>
-  value === null ? undefined : Math.max(0, Math.min(1, value));
-
-function countPresentTypographyFields(typography: ExtractedSpreadFeatures['typography']): number {
-  return [
-    typography.primaryBodyFontFamily !== null,
-    typography.primaryBodyPointSizePt !== null,
-    typography.primaryBodyLeadingPt !== null,
-  ].filter(Boolean).length;
-}
-
-function buildMeasurementAvailability(
+function buildTypographyProfile(
   spread: ExtractedSpreadFeatures,
-  primary: ExtractedSpreadFeatures['pages'][number],
-  wordCapacityEstimate: number | null
-): ProvenanceRichLayoutArchetype['measurementAvailability'] {
-  const typographyFieldsPresent = countPresentTypographyFields(spread.typography);
+): {
+  typography: ProvenanceRichLayoutArchetype['typography'];
+  availability: NonNullable<ProvenanceRichLayoutArchetype['measurementAvailability']>['typography'];
+} {
+  const { primaryBodyFontFamily, primaryBodyPointSizePt, primaryBodyLeadingPt, primaryHeadingFontFamily, primaryHeadingPointSizePt } = spread.typography;
+  const fieldsPresent = [
+    primaryBodyFontFamily !== null,
+    primaryBodyPointSizePt !== null,
+    primaryBodyLeadingPt !== null,
+  ].filter(Boolean).length;
   return {
-    pageDimensions: primary.widthPt !== null && primary.heightPt !== null ? 'measured' : 'unknown',
-    margins: primary.marginsPt === null ? 'unknown' : 'measured',
-    grid: spread.grid.columnCount === null ? 'unknown' : 'measured',
-    imageOccupancy: spread.occupancy.imageOccupancyRatio === null ? 'unknown' : 'measured',
-    whitespace: spread.whitespace.totalWhitespaceRatio === null ? 'unknown' : 'measured',
-    typography: typographyFieldsPresent === 3 ? 'measured' : typographyFieldsPresent > 0 ? 'partial' : 'unknown',
-    wordCapacity: wordCapacityEstimate === null ? 'unknown' : 'estimated',
+    typography: {
+      bodyFontFamily: primaryBodyFontFamily ?? undefined,
+      bodyPointSizePt: positiveOrUndefined(primaryBodyPointSizePt),
+      bodyLeadingPt: positiveOrUndefined(primaryBodyLeadingPt),
+      headingFontFamily: primaryHeadingFontFamily ?? undefined,
+      headingPointSizePt: positiveOrUndefined(primaryHeadingPointSizePt),
+      appliedParagraphStyles: spread.typography.appliedParagraphStyles,
+      appliedCharacterStyles: spread.typography.appliedCharacterStyles,
+    },
+    availability: fieldsPresent === 3 ? 'measured' : fieldsPresent > 0 ? 'partial' : 'unknown',
   };
 }
 
-function buildArchetypeConstraints(
+function buildArchetypeProperties(
   spread: ExtractedSpreadFeatures,
+  primary: ExtractedPageGeometry,
+  wordCapacityEstimate: number | null,
   signals: SpreadSignals,
-  wordCapacityEstimate: number | null
-): Pick<ProvenanceRichLayoutArchetype, 'hardConstraints' | 'softConstraints'> {
+) {
+  const typo = buildTypographyProfile(spread);
+  const whitespaceRatio = clampedRatioOrUndefined(spread.whitespace.totalWhitespaceRatio);
+  const imageOccupancyRatio = clampedRatioOrUndefined(spread.occupancy.imageOccupancyRatio);
+  const columnCount = spread.grid.columnCount;
+
   return {
+    grid: {
+      columnCount: columnCount !== null ? Math.max(1, Math.min(6, columnCount)) : undefined,
+      columnWidthPt: positiveOrUndefined(spread.grid.columnWidthPt),
+      gutterWidthPt: spread.grid.gutterWidthPt ?? undefined,
+      baselineGridPt: spread.grid.baselineGridPt,
+      marginsPt: primary.marginsPt ?? undefined,
+    },
+    metrics: {
+      whitespaceRatio,
+      imageOccupancyRatio,
+      characterCapacityEstimate:
+        wordCapacityEstimate === null ? undefined : Math.round(wordCapacityEstimate * 6),
+      wordCapacityEstimate: wordCapacityEstimate ?? undefined,
+    },
+    typography: typo.typography,
     hardConstraints: {
       minWords: wordCapacityEstimate === null ? undefined : Math.floor(wordCapacityEstimate * 0.5),
       maxWords: wordCapacityEstimate === null ? undefined : Math.ceil(wordCapacityEstimate * 1.5),
@@ -188,45 +332,39 @@ function buildArchetypeConstraints(
     },
     softConstraints: {
       optimalWords: wordCapacityEstimate ?? undefined,
-      targetWhitespaceRatio: clampedRatioOrUndefined(spread.whitespace.totalWhitespaceRatio),
-      preferredImageOrientation: 'any',
+      targetWhitespaceRatio: whitespaceRatio,
+      preferredImageOrientation: 'any' as const,
     },
+    measurementAvailability: {
+      pageDimensions: primary.widthPt !== null && primary.heightPt !== null ? 'measured' : 'unknown',
+      margins: primary.marginsPt === null ? 'unknown' : 'measured',
+      grid: columnCount === null ? 'unknown' : 'measured',
+      imageOccupancy: spread.occupancy.imageOccupancyRatio === null ? 'unknown' : 'measured',
+      whitespace: spread.whitespace.totalWhitespaceRatio === null ? 'unknown' : 'measured',
+      typography: typo.availability,
+      wordCapacity: wordCapacityEstimate === null ? 'unknown' : 'estimated',
+    } as const,
   };
 }
 
-function buildArchetypeMetricsAndTypography(
-  spread: ExtractedSpreadFeatures,
-  primary: ExtractedSpreadFeatures['pages'][number],
-  wordCapacityEstimate: number | null
-): Pick<ProvenanceRichLayoutArchetype, 'grid' | 'metrics' | 'typography'> {
-  return {
-    grid: {
-      columnCount: spread.grid.columnCount ?? undefined,
-      columnWidthPt: positiveOrUndefined(spread.grid.columnWidthPt),
-      gutterWidthPt: spread.grid.gutterWidthPt ?? undefined,
-      baselineGridPt: spread.grid.baselineGridPt,
-      marginsPt: primary.marginsPt ?? undefined,
-    },
-    metrics: {
-      whitespaceRatio: clampedRatioOrUndefined(spread.whitespace.totalWhitespaceRatio),
-      imageOccupancyRatio: clampedRatioOrUndefined(spread.occupancy.imageOccupancyRatio),
-      characterCapacityEstimate: wordCapacityEstimate === null ? undefined : Math.round(wordCapacityEstimate * 6),
-      wordCapacityEstimate: wordCapacityEstimate ?? undefined,
-    },
-    typography: {
-      bodyFontFamily: spread.typography.primaryBodyFontFamily ?? undefined,
-      bodyPointSizePt: positiveOrUndefined(spread.typography.primaryBodyPointSizePt),
-      bodyLeadingPt: positiveOrUndefined(spread.typography.primaryBodyLeadingPt),
-      headingFontFamily: spread.typography.primaryHeadingFontFamily ?? undefined,
-      headingPointSizePt: positiveOrUndefined(spread.typography.primaryHeadingPointSizePt),
-      appliedParagraphStyles: spread.typography.appliedParagraphStyles,
-      appliedCharacterStyles: spread.typography.appliedCharacterStyles,
-    },
-  };
-}
-
-export function deriveLayoutArchetypes(features:ExtractedPublicationFeatures,eraId='era-default',options:{extractedAt?:string}={}):ProvenanceRichLayoutArchetype[]{
- return features.spreads.map((spread,index)=>deriveArchetypeFromSpread(spread,features.issueId,features.fileName,features.sha256,eraId,index,options)).filter((item):item is ProvenanceRichLayoutArchetype=>item!==null);
+export function deriveLayoutArchetypes(
+  features: ExtractedPublicationFeatures,
+  eraId = 'era-default',
+  options: { extractedAt?: string } = {},
+): ProvenanceRichLayoutArchetype[] {
+  return features.spreads
+    .map((spread, index) =>
+      deriveArchetypeFromSpread(
+        spread,
+        features.issueId,
+        features.fileName,
+        features.sha256,
+        eraId,
+        index,
+        options,
+      ),
+    )
+    .filter((item): item is ProvenanceRichLayoutArchetype => item !== null);
 }
 
 export function deriveArchetypeFromSpread(
@@ -235,24 +373,17 @@ export function deriveArchetypeFromSpread(
   fileName: string,
   sha256: string,
   eraId: string,
-  spreadIndex: number,
-  options: { extractedAt?: string } = {}
+  _spreadIndex: number,
+  options: { extractedAt?: string } = {},
 ): ProvenanceRichLayoutArchetype | null {
-  void spreadIndex;
   if (spread.pages.length === 0 || spread.pages.length > 2) return null;
-  const primary = spread.pages[0];
+  const primary = spread.pages[0]!;
   const isSpread = spread.pages.length >= 2;
-  const frameIds = [
-    spread.titleZone.titleFrameId,
-    ...spread.threads.flatMap((t) => t.frameIdsOrdered),
-    ...spread.occupancy.frames.map((f) => f.frameId),
-  ].filter((id): id is string => Boolean(id));
-  const uniqueFrameIds = [...new Set(frameIds)].sort();
+  const uniqueFrameIds = collectSpreadFrameIds(spread);
   if (!primary.pageBounds || uniqueFrameIds.length === 0) return null;
 
   const signals = detectSpreadSignals(spread);
   const contentRole = inferSpreadContentRole(spread, isSpread, signals.hasInterviewEvidence);
-  const slots = collectSpreadSlots(spread, primary.pageId, signals);
   const capacity = spread.threads.reduce((sum, t) => sum + t.estimatedWordCapacity, 0);
   const wordCapacityEstimate = capacity > 0 ? capacity : null;
   const provenance: LayoutProvenance = {
@@ -266,6 +397,8 @@ export function deriveArchetypeFromSpread(
     extractedAt: options.extractedAt ?? DETERMINISTIC_EXTRACTION_TIMESTAMP,
     reviewLifecycleStatus: 'inferred',
   };
+
+  const properties = buildArchetypeProperties(spread, primary, wordCapacityEstimate, signals);
   const archetype: ProvenanceRichLayoutArchetype = {
     schemaVersion: SCHEMA_VERSION,
     archetypeId: `arch-${issueId}-${spread.spreadId}`.toLowerCase().replace(/[^a-z0-9_-]/g, '_'),
@@ -276,13 +409,55 @@ export function deriveArchetypeFromSpread(
     contentRole,
     provenance,
     secondaryEvidence: [],
-    ...buildArchetypeMetricsAndTypography(spread, primary, wordCapacityEstimate),
-    slots,
-    ...buildArchetypeConstraints(spread, signals, wordCapacityEstimate),
+    slots: buildSpreadSlots(spread, signals),
     adjustableGeometry: true,
     supportCount: 1,
-    measurementAvailability: buildMeasurementAvailability(spread, primary, wordCapacityEstimate),
     status: 'inferred-candidate',
+    ...properties,
   };
   return ProvenanceRichLayoutArchetypeSchema.parse(archetype);
+}
+
+export function summarizeArchetypeRoleSlots(
+  archetypes: readonly ProvenanceRichLayoutArchetype[],
+): RoleSlotObservationSummary[] {
+  const grouped = new Map<ArchetypeEditorialSlotKey, { count: number; slotIds: Set<string> }>();
+  for (const archetype of archetypes) {
+    const multiplier = Math.max(1, archetype.supportCount ?? 1);
+    for (const slot of archetype.slots) {
+      const key = ARCHETYPE_SLOT_TO_EDITORIAL_KEY[slot.role] ?? 'body';
+      const current = grouped.get(key) ?? { count: 0, slotIds: new Set<string>() };
+      current.count += multiplier;
+      current.slotIds.add(slot.slotId);
+      grouped.set(key, current);
+    }
+  }
+  return [...grouped.entries()]
+    .map(([role, entry]) => ({
+      role,
+      observationCount: entry.count,
+      slotIds: [...entry.slotIds].sort((a, b) => a.localeCompare(b)),
+    }))
+    .sort((a, b) => b.observationCount - a.observationCount || a.role.localeCompare(b.role));
+}
+
+export function detectSignatureVsMarginBylineDuplication(
+  archetype: ProvenanceRichLayoutArchetype,
+): SignatureBylineDuplicationReport {
+  const bylineSlotIds = archetype.slots
+    .filter((slot) => slot.role === 'byline')
+    .map((slot) => slot.slotId);
+  const signatureSlotIds = archetype.slots
+    .filter((slot) => slot.role === 'author-bio')
+    .map((slot) => slot.slotId);
+  const detected = bylineSlotIds.length > 0 && signatureSlotIds.length > 0;
+  return {
+    detected,
+    bylineSlotIds,
+    signatureSlotIds,
+    requiresEditorDecision: detected,
+    rationale: detected
+      ? 'Arketipte hem üst/kenar yazar künyesi (byline) hem de yazı sonu imza (author-bio) yuvası bulundu; hiçbiri sessizce silinmeden editör onayına sunulmalıdır.'
+      : 'Çift yazar künyesi/imza yuvası saptanmadı.',
+  };
 }
