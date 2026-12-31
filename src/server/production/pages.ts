@@ -123,12 +123,14 @@ function isValidCandidateStart(start: number, ctx: SlotSearchContext): boolean {
   return !hasStartParityMismatch(start, ctx.section?.startPageParity);
 }
 
+function findLockedContiguousSlot(ctx: SlotSearchContext, lockedStart: number): { spans: Span[]; after: number } | null {
+  if (lockedStart + ctx.length - 1 > ctx.budget || !isValidCandidateStart(lockedStart, ctx)) return null;
+  return tryPlaceGroupAtStart(ctx, lockedStart);
+}
+
 function findContiguousSlot(ctx: SlotSearchContext): { spans: Span[]; after: number } | null {
   const lockedStart = ctx.section?.lockedStartPage;
-  if (lockedStart !== undefined) {
-    if (lockedStart + ctx.length - 1 > ctx.budget || !isValidCandidateStart(lockedStart, ctx)) return null;
-    return tryPlaceGroupAtStart(ctx, lockedStart);
-  }
+  if (lockedStart !== undefined) return findLockedContiguousSlot(ctx, lockedStart);
   for (let start = ctx.cursor; start + ctx.length - 1 <= ctx.budget; start++) {
     if (!isValidCandidateStart(start, ctx)) continue;
     const placed = tryPlaceGroupAtStart(ctx, start);

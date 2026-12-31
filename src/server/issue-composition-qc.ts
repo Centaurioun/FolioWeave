@@ -101,7 +101,7 @@ function isAllowedLayoutEntry(entryPath: string, allowLayoutSpreadChanges: boole
   return entryPath === 'designmap.xml' || (entryPath.startsWith('Spreads/') && entryPath.toLowerCase().endsWith('.xml'));
 }
 
-function countUnchangedEntries(
+function compareSourceEntries(
   sourceSession: ValidatedArchiveSession,
   outputSession: ValidatedArchiveSession,
   mapTargets: ReadonlyMap<string, ExpectedStoryReplacement>,
@@ -117,6 +117,16 @@ function countUnchangedEntries(
       throw new Error(`QC_UNEXPECTED_ENTRY_CHANGE:${entryPath}`);
     }
   }
+  return unchangedEntryCount;
+}
+
+function countUnchangedEntries(
+  sourceSession: ValidatedArchiveSession,
+  outputSession: ValidatedArchiveSession,
+  mapTargets: ReadonlyMap<string, ExpectedStoryReplacement>,
+  allowLayoutSpreadChanges: boolean,
+): number {
+  const unchangedEntryCount = compareSourceEntries(sourceSession, outputSession, mapTargets, allowLayoutSpreadChanges);
   for (const entryPath of outputSession.entries.keys()) {
     if (!sourceSession.entries.has(entryPath) && !isAllowedLayoutEntry(entryPath, allowLayoutSpreadChanges)) {
       throw new Error(`QC_PACKAGE_ENTRY_ADDED:${entryPath}`);

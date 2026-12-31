@@ -118,14 +118,12 @@ function buildExpectedEntries(
     }));
 }
 
-function checkArticleCompleteness(
-  plannedArticles: readonly PlannedArticleExpectation[],
+function collectObservedArticleCounts(
+  plannedIds: ReadonlySet<string>,
   observedArticles: readonly ComposedArticleObservation[],
   diagnostics: TocConvergenceDiagnostic[],
-): void {
-  const plannedIds = new Set(plannedArticles.map((a) => a.articleId));
+): Map<string, number> {
   const seenCounts = new Map<string, number>();
-
   for (const observed of observedArticles) {
     seenCounts.set(observed.articleId, (seenCounts.get(observed.articleId) ?? 0) + 1);
     if (!plannedIds.has(observed.articleId)) {
@@ -136,6 +134,15 @@ function checkArticleCompleteness(
       });
     }
   }
+  return seenCounts;
+}
+
+function checkObservedDuplicatesAndLeftovers(
+  plannedIds: ReadonlySet<string>,
+  observedArticles: readonly ComposedArticleObservation[],
+  diagnostics: TocConvergenceDiagnostic[],
+): void {
+  const seenCounts = collectObservedArticleCounts(plannedIds, observedArticles, diagnostics);
   for (const [articleId, count] of seenCounts) {
     if (count > 1) {
       diagnostics.push({
@@ -145,8 +152,16 @@ function checkArticleCompleteness(
       });
     }
   }
+}
+
+function checkMissingPlannedArticles(
+  plannedArticles: readonly PlannedArticleExpectation[],
+  observedArticles: readonly ComposedArticleObservation[],
+  diagnostics: TocConvergenceDiagnostic[],
+): void {
+  const observedById = new Map(observedArticles.map((a) => [a.articleId, a]));
   for (const planned of plannedArticles) {
-    const match = observedArticles.find((a) => a.articleId === planned.articleId);
+    const match = observedById.get(planned.articleId);
     if (!match || match.physicalStartPage === null) {
       diagnostics.push({
         code: 'MISSING_PLANNED_ARTICLE',
@@ -155,6 +170,16 @@ function checkArticleCompleteness(
       });
     }
   }
+}
+
+function checkArticleCompleteness(
+  plannedArticles: readonly PlannedArticleExpectation[],
+  observedArticles: readonly ComposedArticleObservation[],
+  diagnostics: TocConvergenceDiagnostic[],
+): void {
+  const plannedIds = new Set(plannedArticles.map((a) => a.articleId));
+  checkObservedDuplicatesAndLeftovers(plannedIds, observedArticles, diagnostics);
+  checkMissingPlannedArticles(plannedArticles, observedArticles, diagnostics);
 }
 
 function checkCrossReferences(

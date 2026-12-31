@@ -317,7 +317,10 @@ export async function runVisualProofVerification(
     : { fontCheck: null, warning: 'PDF bytes unavailable for font inspection.' };
   if (fontResult.warning) warnings.push(fontResult.warning);
 
-  const pngResult = await runPngRendering(input);
+  const requiresPngRender = input.proofOrigin === 'rendered-png-proof' || input.proofOrigin === 'print-preflight';
+  const pngResult: { renderedPages: NativeProofPageImage[]; warning?: string } = requiresPngRender
+    ? await runPngRendering(input)
+    : { renderedPages: [] };
   if (pngResult.warning) warnings.push(pngResult.warning);
 
   const { preflight, errors } = buildPreflightDiagnostics({
@@ -327,11 +330,18 @@ export async function runVisualProofVerification(
     renderedPages: pngResult.renderedPages,
     warnings,
   });
-  const hasNativeProof = classification.nativeLayoutVerified && pngResult.renderedPages.length > 0;
+  const fontOkForPrint = input.proofOrigin !== 'print-preflight' || fontResult.fontCheck?.ok === true;
+  const nativeLayoutVerified =
+    classification.nativeLayoutVerified &&
+    errors.length === 0 &&
+    pdfResult.pdfInfo !== null &&
+    pngResult.renderedPages.length > 0 &&
+    fontOkForPrint;
+
   const printPreflight = evaluatePrintVisualPreflight(
     input.preflightSignals ?? {
       assertedPrintReady: false,
-      nativePdfBinaryAvailable: hasNativeProof,
+      nativePdfBinaryAvailable: nativeLayoutVerified,
       nativeFontBinariesAvailable: Boolean(fontResult.fontCheck?.method === 'pdffonts'),
     },
   );
@@ -339,7 +349,7 @@ export async function runVisualProofVerification(
   return {
     proofOrigin: input.proofOrigin,
     proofClassification: classification.proofClassification,
-    nativeLayoutVerified: classification.nativeLayoutVerified,
+    nativeLayoutVerified,
     printReady: false,
     publicationApproved: false,
     selectedPages,

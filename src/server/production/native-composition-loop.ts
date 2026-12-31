@@ -166,7 +166,9 @@ function deriveOverallStatus(params: {
   tocReport: TocFolioConvergenceReport;
   visualReport: VisualProofVerificationReport;
   postReopenImageErrors: number;
+  postReopenVerificationMissing: boolean;
 }): NativeCompositionReport['status'] {
+  if (params.postReopenVerificationMissing) return 'failed';
   if (params.reflowOutcome.rolledBack) return 'rolled-back';
   const hasFailures =
     params.visualReport.preflight.oversetStories > 0 ||
@@ -176,6 +178,54 @@ function deriveOverallStatus(params: {
   if (hasFailures) return 'completed-with-warnings';
   if (params.visualReport.warnings.length > 0 || !params.visualReport.preflight.passed) return 'completed-with-warnings';
   return 'succeeded';
+}
+
+function addResolvedPageForLabel(
+  pageByLabel: ReadonlyMap<string, number>,
+  label: string | null,
+  pages: Set<number>,
+): void {
+  if (!label) return;
+  const pageNumber = pageByLabel.get(label);
+  if (pageNumber !== undefined) pages.add(pageNumber);
+}
+
+function collectFolioMismatchPages(tocReport: TocFolioConvergenceReport): number[] {
+  const pages = new Set<number>(
+    tocReport.folioFindings.map((f) => f.physicalPage).filter((page) => page >= 1),
+  );
+  const pageByLabel = new Map(tocReport.pages.map((p) => [p.pageLabel, p.pageNumber]));
+  for (const mismatch of tocReport.convergence.mismatchedFolios) {
+    addResolvedPageForLabel(pageByLabel, mismatch.actualPage, pages);
+    addResolvedPageForLabel(pageByLabel, mismatch.expectedPage, pages);
+  }
+  return [...pages].sort((a, b) => a - b);
+}
+
+function buildRolledBackTocReport(
+  plannedArticles: readonly PlannedArticleExpectation[],
+): TocFolioConvergenceReport {
+  return {
+    converged: false,
+    roundsExecuted: 0,
+    maxRounds: 0,
+    convergence: {
+      converged: false,
+      iterations: 0,
+      maxIterations: 1,
+      tocEntriesCount: plannedArticles.length,
+      mismatchedFolios: [],
+      blankUnexpectedPages: [],
+    },
+    tocEntries: [],
+    pages: [],
+    folioFindings: [],
+    diagnostics: [{
+      code: 'TOC_CONVERGENCE_UNSTABLE',
+      detail: 'Skipped TOC/folio update after reflow rollback to keep lastVerifiedDerivative immutable.',
+    }],
+    signatureHistory: [],
+  };
 }
 
 async function createBaselineCheckpoint(
@@ -224,7 +274,10 @@ export async function runNativeCompositionQualityLoop(
   });
   assertActiveStoryTargets(composed.storyChecks);
 
-  if (input.driver.placeImagesFn && preImageQc.placements.length > 0) {
+  if (preImageQc.placements.length > 0) {
+    if (!input.driver.placeImagesFn) {
+      throw new Error('NATIVE_IMAGE_PLACEMENT_DRIVER_MISSING');
+    }
     await input.driver.placeImagesFn({
       runDir: input.runDir,
       targetDocument: input.targetDocument,
@@ -260,17 +313,19 @@ export async function runNativeCompositionQualityLoop(
         lastVerifiedDerivative: baseline.checkpoint,
       };
 
-  const tocReport = await runTocAndFolioConvergenceLoop({
-    runDir: input.runDir,
-    targetDocument: input.targetDocument,
-    runner: input.runner,
-    plannedArticles: input.plannedArticles,
-    initialComposedArticles: buildComposedArticleDefaults(input.plannedArticles),
-    ...(input.printedObservations ? { printedObservations: input.printedObservations } : {}),
-    maxRounds: request.verifyTocConvergence ? 3 : 1,
-    ...(input.driver.remeasureTocFlow ? { remeasureFlow: input.driver.remeasureTocFlow } : {}),
-    ...(input.driver.updateTocDriver ? { updateTocDriver: input.driver.updateTocDriver } : {}),
-  });
+  const tocReport = reflowOutcome.rolledBack
+    ? buildRolledBackTocReport(input.plannedArticles)
+    : await runTocAndFolioConvergenceLoop({
+        runDir: input.runDir,
+        targetDocument: input.targetDocument,
+        runner: input.runner,
+        plannedArticles: input.plannedArticles,
+        initialComposedArticles: buildComposedArticleDefaults(input.plannedArticles),
+        ...(input.printedObservations ? { printedObservations: input.printedObservations } : {}),
+        maxRounds: request.verifyTocConvergence ? 3 : 1,
+        ...(input.driver.remeasureTocFlow ? { remeasureFlow: input.driver.remeasureTocFlow } : {}),
+        ...(input.driver.updateTocDriver ? { updateTocDriver: input.driver.updateTocDriver } : {}),
+      });
 
   const finalDerivative = await saveOrReuseRolledBackDerivative(input, reflowOutcome);
   const postReopenFindings = await inspectPostReopenImages(input, finalDerivative.path, preImageQc.placements);
@@ -282,6 +337,7 @@ export async function runNativeCompositionQualityLoop(
   });
 
   const totalPages = Math.max(tocReport.pages.length, pdfProof.pageCount, composed.pageCount);
+  const folioMismatchPages = collectFolioMismatchPages(tocReport);
   const visualReport = await runVisualProofVerification({
     proofOrigin: request.renderProofPngs ? 'rendered-png-proof' : 'native-produced-unreviewed',
     pdfPath: pdfProof.path,
@@ -289,7 +345,7 @@ export async function runNativeCompositionQualityLoop(
     articleSpans: computeArticleSpans(input.plannedArticles, totalPages, tocReport),
     suspectSignals: {
       ...input.suspectSignals,
-      ...(tocReport.convergence.mismatchedFolios.length > 0 ? { folioMismatchPages: [1] } : {}),
+      ...(folioMismatchPages.length > 0 ? { folioMismatchPages } : {}),
       ...(tocReport.convergence.blankUnexpectedPages.length > 0
         ? { unexpectedBlankPages: tocReport.convergence.blankUnexpectedPages }
         : {}),
@@ -315,6 +371,7 @@ export async function runNativeCompositionQualityLoop(
     pdfProof,
     visualReport,
     postReopenImageErrors: postReopenFindings.errorCount,
+    postReopenVerificationMissing: postReopenFindings.missingDriver,
   });
 
   return {
@@ -352,9 +409,12 @@ async function inspectPostReopenImages(
   input: RunNativeCompositionLoopInput,
   derivativePath: string,
   placements: readonly NativeImagePlacementSpec[],
-): Promise<{ errorCount: number; brokenLinks: number; lowResImages: number }> {
-  if (!input.driver.inspectPostReopenImagesFn || placements.length === 0) {
-    return { errorCount: 0, brokenLinks: 0, lowResImages: 0 };
+): Promise<{ errorCount: number; brokenLinks: number; lowResImages: number; missingDriver: boolean }> {
+  if (placements.length === 0) {
+    return { errorCount: 0, brokenLinks: 0, lowResImages: 0, missingDriver: false };
+  }
+  if (!input.driver.inspectPostReopenImagesFn) {
+    return { errorCount: placements.length, brokenLinks: placements.length, lowResImages: 0, missingDriver: true };
   }
   const observed = await input.driver.inspectPostReopenImagesFn({
     runDir: input.runDir,
@@ -367,6 +427,7 @@ async function inspectPostReopenImages(
     errorCount: qc.findings.length,
     brokenLinks: qc.findings.filter((f) => f.code === 'POST_REOPEN_IMAGE_MISSING' || f.code === 'POST_REOPEN_LINK_BROKEN').length,
     lowResImages: qc.findings.filter((f) => f.code === 'POST_REOPEN_PPI_DROPPED').length,
+    missingDriver: false,
   };
 }
 
@@ -380,10 +441,18 @@ function assembleNativeCompositionReport(params: {
   pdfProof: NativePdfProofExportSummary;
   visualReport: VisualProofVerificationReport;
   postReopenImageErrors: number;
+  postReopenVerificationMissing: boolean;
 }): NativeCompositionReport {
-  const { input, composed, prePlacements, reflowOutcome, tocReport, finalDerivative, pdfProof, visualReport, postReopenImageErrors } = params;
+  const { input, composed, prePlacements, reflowOutcome, tocReport, finalDerivative, pdfProof, visualReport, postReopenImageErrors, postReopenVerificationMissing } = params;
   const now = (input.now ?? (() => new Date()))().toISOString();
-  const status = deriveOverallStatus({ reflowOutcome, tocReport, visualReport, postReopenImageErrors });
+  const status = deriveOverallStatus({ reflowOutcome, tocReport, visualReport, postReopenImageErrors, postReopenVerificationMissing });
+  const preflight = postReopenVerificationMissing
+    ? {
+        ...visualReport.preflight,
+        passed: false,
+        errors: [...visualReport.preflight.errors, 'POST_REOPEN_IMAGE_INSPECTION_MISSING: placed images could not be verified after reopen.'],
+      }
+    : visualReport.preflight;
 
   return NativeCompositionReportSchema.parse({
     schemaVersion: SCHEMA_VERSION,
@@ -402,7 +471,7 @@ function assembleNativeCompositionReport(params: {
     imagePlacements: [...prePlacements],
     reflowAdjustments: [...reflowOutcome.adjustments],
     tocAndFolios: tocReport.convergence,
-    preflight: visualReport.preflight,
+    preflight,
     publicationApproved: false,
     printReady: false,
     completedAt: now,

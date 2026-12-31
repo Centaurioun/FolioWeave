@@ -95,6 +95,16 @@ function geometryStatus(frames: readonly IdmlTextFrameRecord[]): 'available' | '
   return 'available';
 }
 
+function appendIndexedFrame(
+  index: Map<string, IdmlTextFrameRecord[]>,
+  key: string,
+  frame: IdmlTextFrameRecord,
+): void {
+  const existing = index.get(key);
+  if (existing) existing.push(frame);
+  else index.set(key, [frame]);
+}
+
 function indexReportFrames(report: IdmlInspectionReport): {
   framesById: Map<string, IdmlTextFrameRecord[]>;
   framesByStoryId: Map<string, IdmlTextFrameRecord[]>;
@@ -102,13 +112,9 @@ function indexReportFrames(report: IdmlInspectionReport): {
   const framesById = new Map<string, IdmlTextFrameRecord[]>();
   const framesByStoryId = new Map<string, IdmlTextFrameRecord[]>();
   for (const frame of report.textFrames) {
-    const group = framesById.get(frame.frameId);
-    if (group) group.push(frame);
-    else framesById.set(frame.frameId, [frame]);
+    appendIndexedFrame(framesById, frame.frameId, frame);
     if (frame.parentStoryId !== null && frame.parentStoryId !== undefined) {
-      const storyFrames = framesByStoryId.get(frame.parentStoryId);
-      if (storyFrames) storyFrames.push(frame);
-      else framesByStoryId.set(frame.parentStoryId, [frame]);
+      appendIndexedFrame(framesByStoryId, frame.parentStoryId, frame);
     }
   }
   return { framesById, framesByStoryId };

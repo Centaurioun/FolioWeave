@@ -166,20 +166,26 @@ function assertNoForbiddenDtdKeyword(xmlText: string, lt: number, entryPath: str
   }
 }
 
+function findDelimitedEnd(
+  xmlText: string,
+  startIndex: number,
+  delimiter: string,
+  errorPrefix: string,
+  entryPath: string,
+): number {
+  const end = xmlText.indexOf(delimiter, startIndex);
+  if (end === -1) {
+    throw new Error(`${errorPrefix}: "${entryPath}" içinde kapatılmamış bölüm tespit edildi.`);
+  }
+  return end + delimiter.length;
+}
+
 function scanBangConstruct(xmlText: string, lt: number, entryPath: string): number {
   if (xmlText.startsWith('<!--', lt)) {
-    const end = xmlText.indexOf('-->', lt + 4);
-    if (end === -1) {
-      throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML yorumu tespit edildi.`);
-    }
-    return end + 3;
+    return findDelimitedEnd(xmlText, lt + 4, '-->', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
   }
   if (xmlText.startsWith('<![CDATA[', lt)) {
-    const end = xmlText.indexOf(']]>', lt + 9);
-    if (end === -1) {
-      throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış CDATA bölümü tespit edildi.`);
-    }
-    return end + 3;
+    return findDelimitedEnd(xmlText, lt + 9, ']]>', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
   }
   assertNoForbiddenDtdKeyword(xmlText, lt, entryPath);
   const declEnd = xmlText.indexOf('>', lt + 2);

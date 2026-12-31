@@ -74,6 +74,29 @@ function hasContiguousPlacements(placements: readonly Placement[]): boolean {
   return true;
 }
 
+function registerPlacementEntry(params: {
+  placement: Placement;
+  plan: VersionedIssuePlan;
+  plannedById: ReadonlyMap<string, PlanArticle>;
+  placementById: Map<string, Placement>;
+  groups: Map<string, Placement[]>;
+  issues: string[];
+}): void {
+  const { placement, plan, plannedById, placementById, groups, issues } = params;
+  if (placementById.has(placement.articleId)) issues.push(`Schedule repeats placement for ${placement.articleId}.`);
+  placementById.set(placement.articleId, placement);
+
+  const planned = plannedById.get(placement.articleId);
+  if (!planned) {
+    issues.push(`Schedule placement ${placement.articleId} is absent from the current issue plan.`);
+    return;
+  }
+  checkPlacementAgainstPlan(placement, planned, plan, issues);
+  const bucket = groups.get(placement.sectionId) ?? [];
+  bucket.push(placement);
+  groups.set(placement.sectionId, bucket);
+}
+
 function collectPlacementGroups(
   plan: VersionedIssuePlan,
   result: WholeIssuePlanningResult,
@@ -84,20 +107,8 @@ function collectPlacementGroups(
   const groups = new Map<string, Placement[]>();
 
   for (const placement of result.placements) {
-    if (placementById.has(placement.articleId)) issues.push(`Schedule repeats placement for ${placement.articleId}.`);
-    placementById.set(placement.articleId, placement);
-
-    const planned = plannedById.get(placement.articleId);
-    if (!planned) {
-      issues.push(`Schedule placement ${placement.articleId} is absent from the current issue plan.`);
-      continue;
-    }
-    checkPlacementAgainstPlan(placement, planned, plan, issues);
-    const bucket = groups.get(placement.sectionId) ?? [];
-    bucket.push(placement);
-    groups.set(placement.sectionId, bucket);
+    registerPlacementEntry({ placement, plan, plannedById, placementById, groups, issues });
   }
-
   for (const planned of plan.articles) {
     if (!placementById.has(planned.articleId)) {
       issues.push(`Current issue-plan article ${planned.articleId} has no scheduled placement.`);

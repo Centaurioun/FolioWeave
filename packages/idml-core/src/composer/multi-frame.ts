@@ -94,6 +94,20 @@ function sha256(value: Buffer | string): string {
  * - independent re-inspection via `inspectIdmlBuffer` confirming unique page resolution
  *   and a cycle-free reciprocal thread chain.
  */
+function validateParagraphCharacterRuns(
+  sourceSession: ValidatedArchiveSession,
+  paragraph: ReturnType<typeof normalizeParagraphs>[number],
+): void {
+  if (paragraph.characterStyleId && !sourceSession.characterStyleIds.has(paragraph.characterStyleId)) {
+    throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
+  }
+  for (const run of paragraph.characterRuns ?? []) {
+    if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
+      throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
+    }
+  }
+}
+
 function validateParagraphStyles(
   sourceSession: ValidatedArchiveSession,
   paragraphs: ReturnType<typeof normalizeParagraphs>
@@ -102,17 +116,7 @@ function validateParagraphStyles(
     if (!sourceSession.paragraphStyleIds.has(paragraph.paragraphStyleId)) {
       throw new Error(`Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`);
     }
-    if (
-      paragraph.characterStyleId &&
-      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
-    ) {
-      throw new Error(`Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`);
-    }
-    for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
-        throw new Error(`Character style ID does not resolve to a document character style: ${run.characterStyleId}`);
-      }
-    }
+    validateParagraphCharacterRuns(sourceSession, paragraph);
   }
 }
 

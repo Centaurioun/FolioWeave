@@ -170,6 +170,68 @@ function needsKeepOrBalancePass(metrics: NativeLayoutQualityMetrics): boolean {
   return metrics.widowOrphanCount > 0 || metrics.keepRuleViolationCount > 0 || metrics.columnImbalanceCount > 0;
 }
 
+async function runOversetFitPass(params: {
+  attempt: number;
+  input: RunBoundedReflowInput;
+  oversetStoryIds: readonly string[];
+  targets: ReadonlyArray<{ readonly storyId: string; readonly position: number }>;
+  adjustFitFn: typeof adjustStoryFit;
+}): Promise<{ records: readonly NativeReflowAdjustmentRecord[]; rolledBack: boolean; rollbackReason?: string }> {
+  const { attempt, input, oversetStoryIds, targets, adjustFitFn } = params;
+  if (oversetStoryIds.length === 0) return { records: [], rolledBack: false };
+  const oversetSet = new Set(oversetStoryIds);
+  const fitTargets = targets.filter((t) => oversetSet.has(t.storyId));
+  const fit = await adjustFitFn({
+    runDir: input.runDir,
+    targetDocument: input.targetDocument,
+    targets: fitTargets.length > 0 ? fitTargets : targets,
+    maxTrackingReduction: input.maxTrackingReduction ?? 10,
+    maxLeadingReductionPt: input.maxLeadingReductionPt ?? 0.5,
+    maxFrameHeightIncreasePt: input.maxFrameHeightIncreasePt ?? 12,
+    runner: input.runner,
+    stepName: `adjust-story-fit-r${attempt}`,
+  });
+  return {
+    records: fit.adjustments,
+    rolledBack: fit.rolledBack,
+    ...(fit.rolledBack ? { rollbackReason: fit.rollbackReason ?? 'NATIVE_ADJUST_FIT_ROLLED_BACK' } : {}),
+  };
+}
+
+async function runParagraphFlowPass(params: {
+  attempt: number;
+  input: RunBoundedReflowInput;
+  beforeMetrics: NativeLayoutQualityMetrics;
+  targets: ReadonlyArray<{ readonly storyId: string; readonly position: number }>;
+  paragraphFlowFn: NonNullable<NativeReflowDriver['adjustParagraphFlowStep']>;
+}): Promise<{ record?: NativeReflowAdjustmentRecord; rolledBack: boolean; rollbackReason?: string }> {
+  const { attempt, input, beforeMetrics, targets, paragraphFlowFn } = params;
+  if (!needsKeepOrBalancePass(beforeMetrics)) return { rolledBack: false };
+  const flow = await paragraphFlowFn({
+    runDir: input.runDir,
+    targetDocument: input.targetDocument,
+    targets,
+    runner: input.runner,
+    stepName: `paragraph-flow-r${attempt}`,
+  });
+  const hasOverset = beforeMetrics.oversetStoryIds.length > 0;
+  return {
+    record: {
+      adjustmentId: `reflow-r${attempt}-flow`,
+      articlePosition: targets[0]?.position ?? 1,
+      strategy: beforeMetrics.columnImbalanceCount > 0 ? 'column-balance' : 'keep-options',
+      appliedValue: `balanced=${flow.balanced},keeps=${flow.keeps}`,
+      attempts: attempt,
+      oversetBefore: hasOverset,
+      oversetAfter: hasOverset,
+      rolledBack: flow.rolledBack,
+      ...(flow.rollbackReason ? { rollbackReason: flow.rollbackReason } : {}),
+    },
+    rolledBack: flow.rolledBack,
+    ...(flow.rolledBack ? { rollbackReason: flow.rollbackReason ?? 'NATIVE_PARAGRAPH_FLOW_ROLLED_BACK' } : {}),
+  };
+}
+
 async function applySingleReflowStep(params: {
   attempt: number;
   input: RunBoundedReflowInput;
@@ -183,56 +245,13 @@ async function applySingleReflowStep(params: {
 }> {
   const { attempt, input, beforeMetrics, adjustFitFn, paragraphFlowFn } = params;
   const targets = input.expectedStories.map((s) => ({ storyId: s.storyId, position: s.articlePosition }));
-  const records: NativeReflowAdjustmentRecord[] = [];
-  let nativeRolledBack = false;
-  let nativeRollbackReason: string | undefined;
-
-  if (beforeMetrics.oversetStoryIds.length > 0) {
-    const oversetSet = new Set(beforeMetrics.oversetStoryIds);
-    const fitTargets = targets.filter((t) => oversetSet.has(t.storyId));
-    const fit = await adjustFitFn({
-      runDir: input.runDir,
-      targetDocument: input.targetDocument,
-      targets: fitTargets.length > 0 ? fitTargets : targets,
-      maxTrackingReduction: input.maxTrackingReduction ?? 10,
-      maxLeadingReductionPt: input.maxLeadingReductionPt ?? 0.5,
-      maxFrameHeightIncreasePt: input.maxFrameHeightIncreasePt ?? 12,
-      runner: input.runner,
-      stepName: `adjust-story-fit-r${attempt}`,
-    });
-    records.push(...fit.adjustments);
-    if (fit.rolledBack) {
-      nativeRolledBack = true;
-      nativeRollbackReason = fit.rollbackReason ?? 'NATIVE_ADJUST_FIT_ROLLED_BACK';
-    }
+  const fitPass = await runOversetFitPass({ attempt, input, oversetStoryIds: beforeMetrics.oversetStoryIds, targets, adjustFitFn });
+  if (fitPass.rolledBack) {
+    return { records: fitPass.records, nativeRolledBack: true, nativeRollbackReason: fitPass.rollbackReason };
   }
-
-  if (!nativeRolledBack && needsKeepOrBalancePass(beforeMetrics)) {
-    const flow = await paragraphFlowFn({
-      runDir: input.runDir,
-      targetDocument: input.targetDocument,
-      targets,
-      runner: input.runner,
-      stepName: `paragraph-flow-r${attempt}`,
-    });
-    const position = targets[0]?.position ?? 1;
-    records.push({
-      adjustmentId: `reflow-r${attempt}-flow`,
-      articlePosition: position,
-      strategy: beforeMetrics.columnImbalanceCount > 0 ? 'column-balance' : 'keep-options',
-      appliedValue: `balanced=${flow.balanced},keeps=${flow.keeps}`,
-      attempts: attempt,
-      oversetBefore: beforeMetrics.oversetStoryIds.length > 0,
-      oversetAfter: beforeMetrics.oversetStoryIds.length > 0,
-      rolledBack: flow.rolledBack,
-      ...(flow.rollbackReason ? { rollbackReason: flow.rollbackReason } : {}),
-    });
-    if (flow.rolledBack) {
-      nativeRolledBack = true;
-      nativeRollbackReason = flow.rollbackReason ?? 'NATIVE_PARAGRAPH_FLOW_ROLLED_BACK';
-    }
-  }
-  return { records, nativeRolledBack, ...(nativeRollbackReason ? { nativeRollbackReason } : {}) };
+  const flowPass = await runParagraphFlowPass({ attempt, input, beforeMetrics, targets, paragraphFlowFn });
+  const records = flowPass.record ? [...fitPass.records, flowPass.record] : fitPass.records;
+  return { records, nativeRolledBack: flowPass.rolledBack, ...(flowPass.rollbackReason ? { nativeRollbackReason: flowPass.rollbackReason } : {}) };
 }
 
 async function performRollbackIfNeeded(params: {

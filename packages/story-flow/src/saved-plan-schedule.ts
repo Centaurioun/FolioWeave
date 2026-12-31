@@ -85,6 +85,43 @@ interface SectionGroup {
   readonly articles: PlanArticle[];
 }
 
+function collectContiguousMembers(
+  ordered: readonly PlanArticle[],
+  startIdx: number,
+  first: PlanArticle,
+): PlanArticle[] {
+  const members: PlanArticle[] = [];
+  for (let idx = startIdx; idx < ordered.length; idx += 1) {
+    const candidate = ordered[idx]!;
+    const sameGroup = first.sectionId
+      ? candidate.sectionId === first.sectionId
+      : !candidate.sectionId && candidate.sectionLabel === first.sectionLabel;
+    if (!sameGroup) break;
+    members.push(candidate);
+  }
+  return members;
+}
+
+function validateSectionEntry(
+  first: PlanArticle,
+  sectionId: string,
+  constraintsById: ReadonlyMap<string, IssueSectionConstraint>,
+  seenSectionIds: ReadonlySet<string>,
+): void {
+  if (first.sectionId && constraintsById.size > 0 && !constraintsById.has(first.sectionId)) {
+    throw new SavedPlanProjectionError(
+      'SAVED_PLAN_SECTION_MISMATCH',
+      `Article ${first.articleId} references unknown section ${first.sectionId}.`,
+    );
+  }
+  if (seenSectionIds.has(sectionId)) {
+    throw new SavedPlanProjectionError(
+      'SAVED_PLAN_SECTION_MISMATCH',
+      `Section ${sectionId} appears discontiguously in saved plan article order.`,
+    );
+  }
+}
+
 function groupArticlesBySection(
   ordered: readonly PlanArticle[],
   constraintsById: ReadonlyMap<string, IssueSectionConstraint>,
@@ -93,36 +130,13 @@ function groupArticlesBySection(
   const seenSectionIds = new Set<string>();
   let orderCounter = 0;
 
-  let idx = 0;
-  while (idx < ordered.length) {
+  for (let idx = 0; idx < ordered.length; ) {
     const first = ordered[idx]!;
     const sectionId = first.sectionId ?? `custom-section-${orderCounter + 1}`;
-    if (first.sectionId && constraintsById.size > 0 && !constraintsById.has(first.sectionId)) {
-      throw new SavedPlanProjectionError(
-        'SAVED_PLAN_SECTION_MISMATCH',
-        `Article ${first.articleId} references unknown section ${first.sectionId}.`,
-      );
-    }
-    if (seenSectionIds.has(sectionId)) {
-      throw new SavedPlanProjectionError(
-        'SAVED_PLAN_SECTION_MISMATCH',
-        `Section ${sectionId} appears discontiguously in saved plan article order.`,
-      );
-    }
+    validateSectionEntry(first, sectionId, constraintsById, seenSectionIds);
     seenSectionIds.add(sectionId);
     const constraint = first.sectionId ? constraintsById.get(first.sectionId) : undefined;
-
-    const members: PlanArticle[] = [];
-    while (idx < ordered.length) {
-      const candidate = ordered[idx]!;
-      const sameGroup = first.sectionId
-        ? candidate.sectionId === first.sectionId
-        : !candidate.sectionId && candidate.sectionLabel === first.sectionLabel;
-      if (!sameGroup) break;
-      members.push(candidate);
-      idx += 1;
-    }
-
+    const members = collectContiguousMembers(ordered, idx, first);
     groups.push({
       sectionId,
       sectionLabel: constraint?.sectionLabel ?? first.sectionLabel,
@@ -131,6 +145,7 @@ function groupArticlesBySection(
       constraint,
       articles: members,
     });
+    idx += members.length;
     orderCounter += 1;
   }
 
@@ -145,23 +160,23 @@ function groupArticlesBySection(
   return groups;
 }
 
+function alignToParity(page: number, parity: 'recto' | 'verso' | 'any'): number {
+  if (parity === 'recto' && page % 2 === 0) return page + 1;
+  if (parity === 'verso' && page % 2 === 1) return page + 1;
+  return page;
+}
+
 function resolveGroupStartPages(
   cursorMin: number,
   cursorMax: number,
   constraint: IssueSectionConstraint | undefined,
 ): { startMin: number; startMax: number; paddingMin: number } {
   const targetStart = constraint?.lockedStartPage;
-  let startMin = targetStart !== undefined ? Math.max(cursorMin, targetStart) : cursorMin;
-  let startMax = targetStart !== undefined ? Math.max(cursorMax, targetStart) : cursorMax;
-
+  const baseMin = targetStart !== undefined ? Math.max(cursorMin, targetStart) : cursorMin;
+  const baseMax = targetStart !== undefined ? Math.max(cursorMax, targetStart) : cursorMax;
   const parity = constraint?.startPageParity ?? 'any';
-  if (parity === 'recto') {
-    if (startMin % 2 === 0) startMin += 1;
-    if (startMax % 2 === 0) startMax += 1;
-  } else if (parity === 'verso') {
-    if (startMin % 2 === 1) startMin += 1;
-    if (startMax % 2 === 1) startMax += 1;
-  }
+  const startMin = alignToParity(baseMin, parity);
+  const startMax = alignToParity(baseMax, parity);
   return { startMin, startMax, paddingMin: Math.max(0, startMin - cursorMin) };
 }
 
