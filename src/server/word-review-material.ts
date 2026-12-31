@@ -328,6 +328,7 @@ function writeEditableRtfEntry(params: {
   writer: ReviewBundleWriter;
   material: WordReviewMaterial;
   rtf: string;
+  readback: ReturnType<typeof import('./production/w01-note-review/rtf-readback.ts').reconcileEditableRtf>;
   issues: ReturnType<typeof editableWord>['issues'];
   lines: string[];
 }): void {
@@ -340,6 +341,7 @@ function writeEditableRtfEntry(params: {
       validationStatus: 'editor-review-required',
       importPreferences: { useTypographersQuotes: false, removeFormatting: false },
       scope: 'text-table-cells-and-note-text',
+      readback: params.readback,
       issues,
       sourceFormattingComplete: false,
       mediaIncluded: false,
@@ -367,7 +369,7 @@ function appendEditableRtfAttachment(
       lines.push('', 'RTF aktarımı yapılamadı. Özgün Word belgesini kullanın.', transfer.reason ?? 'size-limit');
       return;
     }
-    writeEditableRtfEntry({ writer, material, rtf: transfer.rtf, issues: transfer.issues, lines });
+    writeEditableRtfEntry({ writer, material, rtf: transfer.rtf, readback:transfer.readback, issues: transfer.issues, lines });
   } catch {
     lines.push('', 'Düzenlenebilir ek üretilemedi. Özgün Word belgesini inceleyin.');
   }
