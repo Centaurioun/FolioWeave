@@ -2009,6 +2009,17 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});
+
 test('OptimizationPreviewPanel compares candidates side by side, preserves unlocked IDML bindings on stage, supports single-step undo, and persists via explicit versioned save', async ({ page }) => {
   const projectName = `[Planner Candidate Diff E2E] ${Date.now()}`;
   await createSectionConstraintProject(page, projectName);
@@ -2134,5 +2145,3 @@ test('OptimizationPreviewPanel compares candidates side by side, preserves unloc
   expect(savedBody.plan.articles[0].targetStoryId).toBe(activeOptionValue.split('::')[1]);
   await expect(page.getByRole('status').filter({ hasText: 'v2 olarak kaydedildi' })).toBeVisible();
 });
-
-
