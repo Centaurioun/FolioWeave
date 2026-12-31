@@ -13,6 +13,8 @@ const controlled = RunSelection.extend({
     .default([...stages.options]),
   waitSeconds: z.number().int().min(0).max(900).default(0),
   maxProposals: z.number().int().min(1).max(RUN_STEPS.length).default(RUN_STEPS.length),
+  nativeDocumentId: z.union([z.number().int().positive(), z.string().trim().min(1).max(160)]).optional(),
+  nativeDocumentPath: z.string().trim().min(1).max(1024).nullable().optional(),
 });
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const state = RunSelection.extend({
@@ -156,10 +158,15 @@ async function executeNativeStageStep(
       ...selection,
       expectedDigest: view.expectedDigest,
       stage: view.stage,
+      ...(config.nativeDocumentId !== undefined ? { nativeDocumentId: config.nativeDocumentId } : {}),
+      ...(config.nativeDocumentPath !== undefined ? { nativeDocumentPath: config.nativeDocumentPath } : {}),
     });
     const reply = NativeReplySchema.parse(raw);
     sent.add(reply.stage);
-    const failed = reply.record.status === 'failed' || reply.record.status === 'rolled-back';
+    const failed =
+      reply.record.status === 'failed' ||
+      reply.record.status === 'rolled-back' ||
+      reply.record.status === 'reconciliation-required';
     if (!failed && sent.size < config.maxProposals && reply.nextStage) {
       return { continueLoop: true };
     }

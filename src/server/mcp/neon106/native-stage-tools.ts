@@ -27,6 +27,8 @@ const ADVANCE_NATIVE_STAGE_SCHEMA = RunSelection.extend({
   expectedDigest: ProposalHash.optional(),
   stage: z.enum(NATIVE_RUN_STEPS).optional(),
   allowLaunch: z.boolean().default(false),
+  nativeDocumentId: z.union([z.number().int().positive(), z.string().trim().min(1).max(160)]).optional(),
+  nativeDocumentPath: z.string().trim().min(1).max(1024).nullable().optional(),
   minimumPpi: z.number().int().min(1).max(2400).optional(),
   retouchedLayoutFileId: ProposalId.optional(),
   retouchedLayoutSha256: ProposalHash.optional(),
@@ -172,11 +174,23 @@ export function registerNativeStageExecutionTools(
     },
     async (input) => {
       try {
-        const { expectedDigest, stage, allowLaunch, minimumPpi, retouchedLayoutFileId, retouchedLayoutSha256, ...selection } = input;
+        const {
+          expectedDigest,
+          stage,
+          allowLaunch,
+          nativeDocumentId,
+          nativeDocumentPath,
+          minimumPpi,
+          retouchedLayoutFileId,
+          retouchedLayoutSha256,
+          ...selection
+        } = input;
         const result = await advanceNativeStage(settings.root, await read(), selection, {
           expectedDigest,
           stage,
           allowLaunch,
+          nativeDocumentId,
+          nativeDocumentPath,
           minimumPpi,
           retouchedLayoutFileId,
           retouchedLayoutSha256,

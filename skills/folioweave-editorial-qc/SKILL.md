@@ -10,7 +10,7 @@ description: Audit a FolioWeave issue, structural IDML derivative, native InDesi
    - `get_issue_content_ledger` (`folioweave issue ledger`)
    - `reconcile_issue_text` (`folioweave issue reconcile`)
    - `compare_returned_idml` / `compare_returned_word_story` (`folioweave issue compare` / `folioweave word returned`)
-   - `get_manuscript_findings` (`folioweave issue findings`)
+   - `get_manuscript_findings` (`folioweave word findings`)
    Check block order, inline runs, tables, footnotes/endnotes, poetry stanzas, and unsupported objects without normalizing away discrepancies or rewriting text.
 3. Verify native InDesign composition, reflow, links, fonts, and TOC convergence:
    - `inspect_native_image_qc` (`folioweave issue image-qc`) for `JPG/PNG/PDF/AI/PSD/TIFF/EPS` link bytes, PPI thresholds, and document-vs-character-range font reconciliation

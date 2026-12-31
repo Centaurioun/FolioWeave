@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -12,7 +12,6 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
-import type { AppleEventScriptRunner } from '../packages/native-bridge/src/appleevent-runner.ts';
 import { proposalStatus } from '../src/server/agent-proposal-store.ts';
 import { enforceReadOnlyRegistrations } from '../src/server/mcp/read-adapter.ts';
 import { createReadBoundaryStdio } from '../src/server/mcp/read-boundary-stdio.ts';
@@ -28,11 +27,10 @@ import {
   inspectNativeTocAndFolios,
   inspectThreeWayRevision,
   runHistory,
-  saveRecipe,
 } from '../src/server/production/run.ts';
 import { NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS } from '../src/server/production/neon106/run-storage.ts';
-import { controlledIssue } from '../tools/controlled-issue.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function setupSeededWorkspace(t: test.TestContext, prefix: string) {
@@ -55,169 +53,16 @@ async function setupSeededWorkspace(t: test.TestContext, prefix: string) {
   return { root, project, word, idml, report, activeStory, style };
 }
 
-function createMockNativeRunner(): AppleEventScriptRunner {
-  const wrap = (parsedResult: Record<string, unknown>) => ({
-    ok: true,
-    stdout: '{}',
-    stderr: '',
-    durationMs: 5,
-    resultJson: JSON.stringify(parsedResult),
-    paramsPath: '/tmp/params.json',
-    resultPath: '/tmp/result.json',
-    bootstrapPath: '/tmp/bootstrap.jsx',
-    heartbeatPath: '/tmp/heartbeat.json',
-    parsedResult,
-  });
-  return async ({ params }) => {
-    const op = params.operation;
-    if (op === 'compose-multi-article') {
-      const articles = params.articles as Array<{ articleId: string; targetStoryId: string }>;
-      return wrap({
-        ok: true,
-        operation: 'compose-multi-article',
-        documentId: String(params.expectedNativeDocumentId ?? 1),
-        storyChecks: articles.map((a) => ({
-          storyId: a.targetStoryId,
-          isActiveVisible: true,
-          storyContext: 'document-active',
-          visibleFrameCount: 1,
-          frameIds: ['tf-1'],
-          checkStatus: 'verified-active',
-        })),
-        composedArticles: articles.map((a) => ({
-          articleId: a.articleId,
-          storyId: a.targetStoryId,
-          placedBlockCount: 2,
-          paragraphCount: 2,
-          characterCount: 40,
-          overflows: false,
-        })),
-        pageCount: 2,
-        spreadCount: 1,
-        createdPageCount: 0,
-        createdFrameCount: 0,
-        oversetStoryIds: [],
-      });
-    }
-    if (op === 'adjust-story-fit') {
-      const targets = params.targets as Array<{ storyId: string; position?: number }>;
-      return wrap({
-        ok: true,
-        operation: 'adjust-story-fit',
-        documentId: String(params.expectedNativeDocumentId ?? 1),
-        rolledBack: false,
-        adjustments: targets.map((t, idx) => ({
-          adjustmentId: `adj-${idx + 1}`,
-          articlePosition: t.position ?? idx + 1,
-          strategy: 'tracking',
-          appliedValue: '-5',
-          attempts: 1,
-          oversetBefore: false,
-          oversetAfter: false,
-          rolledBack: false,
-        })),
-      });
-    }
-    if (op === 'update-toc-and-folios') {
-      return wrap({
-        ok: true,
-        operation: 'update-toc-and-folios',
-        documentId: String(params.expectedNativeDocumentId ?? 1),
-        converged: true,
-        iterations: 1,
-        maxIterations: 3,
-        tocEntriesCount: 1,
-        tocEntries: ['Article 1 .... 1'],
-        pages: [{ pageIndex: 0, pageNumber: 1, pageLabel: '1', itemCount: 1 }],
-        mismatchedFolios: [],
-        blankUnexpectedPages: [],
-      });
-    }
-    if (op === 'save-indd-derivative') {
-      await writeFile(String(params.destinationPath), Buffer.from('SYNTHETIC-INDD-DERIVATIVE'));
-      return wrap({ ok: true, saved: true, modified: false, capturedAt: new Date().toISOString() });
-    }
-    if (op === 'close-target-document') {
-      return wrap({ ok: true, closed: true });
-    }
-    if (op === 'open-target-document') {
-      const canonical = await realpath(String(params.filePath));
-      return wrap({ ok: true, documentId: 42, filePath: canonical, saved: true, modified: false });
-    }
-    if (op === 'export-pdf-proof') {
-      const minimalPdf = '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n';
-      await writeFile(String(params.destinationPath), minimalPdf);
-      return wrap({
-        ok: true,
-        pdfExportPreset: '[High Quality Print]',
-        pageCount: 2,
-        preflightSummary: {
-          hasOverset: false,
-          oversetStoryIds: [],
-          oversetFrameIds: [],
-          unmeasurableOversetStoryIds: [],
-          unmeasurableOversetFrameIds: [],
-          hasMissingFonts: false,
-          missingFonts: [],
-        },
-        capturedAt: new Date().toISOString(),
-      });
-    }
-    throw new Error(`UNEXPECTED_MOCK_OPERATION:${String(op)}`);
-  };
+async function assertPrivateModeRejected(dataRoot: string, dirPath: string, nonPrivateMode: number) {
+  await chmod(dirPath, nonPrivateMode);
+  assert.throws(
+    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dataRoot } }),
+    (err: unknown) => err instanceof McpPreflightError && err.code === 'DATA_DIR_NOT_PRIVATE',
+  );
+  await chmod(dirPath, 0o700);
 }
 
-test('M7 Containment (#393-#395): DATA_DIR_NOT_PRIVATE, boundedProjectionReply, enforceReadOnlyRegistrations, and cursor-paginated stdio-service', async (t) => {
-  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-m7-contain-')));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  // 1. DATA_DIR_NOT_PRIVATE (0o077) on root, agent-proposals-v1, and production-recipes-v1
-  await chmod(root, 0o755);
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: root } }),
-    (err: unknown) => err instanceof McpPreflightError && err.code === 'DATA_DIR_NOT_PRIVATE',
-  );
-  await chmod(root, 0o700);
-  const proposalsDir = path.join(root, 'agent-proposals-v1');
-  await mkdir(proposalsDir, { mode: 0o750 });
-  await chmod(proposalsDir, 0o750);
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: root } }),
-    (err: unknown) => err instanceof McpPreflightError && err.code === 'DATA_DIR_NOT_PRIVATE',
-  );
-  await chmod(proposalsDir, 0o700);
-  const recipesDir = path.join(root, 'production-recipes-v1');
-  await mkdir(recipesDir, { mode: 0o755 });
-  await chmod(recipesDir, 0o755);
-  assert.throws(
-    () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: root } }),
-    (err: unknown) => err instanceof McpPreflightError && err.code === 'DATA_DIR_NOT_PRIVATE',
-  );
-  await chmod(recipesDir, 0o700);
-
-  // 2. boundedProjectionReply INVALID_PROJECTION & RESULT_TOO_LARGE
-  const schema = z.object({ id: z.string() }).strict();
-  const invalid = boundedProjectionReply(schema, { bad: 1 }, 1024);
-  assert.equal(invalid.isError, true);
-  assert.equal(invalid.content[0]?.text, 'INVALID_PROJECTION');
-  const tooLarge = boundedProjectionReply(schema, { id: 'x'.repeat(200) }, 32);
-  assert.equal(tooLarge.isError, true);
-  assert.equal(tooLarge.content[0]?.text, 'RESULT_TOO_LARGE');
-
-  // 3. enforceReadOnlyRegistrations blocks write or destructive tools
-  const server = new McpServer({ name: 'ro-guard', version: '1.0.0' });
-  enforceReadOnlyRegistrations(server);
-  assert.throws(
-    () =>
-      server.registerTool(
-        'bad_write',
-        { annotations: { readOnlyHint: false }, inputSchema: z.object({}) },
-        async () => ({ content: [{ type: 'text', text: 'nope' }] }),
-      ),
-    /READ_IPC_WRITE_TOOL_FORBIDDEN:bad_write/,
-  );
-
-  // 4. Cursor-paginated tools/list + TOOL_NOT_ALLOWED over stdio-service boundary
+async function verifyStdioPaginationAndAllowlist(root: string) {
   const repo = await createLeasedTestProjectRepository(root);
   await repo.ensureInitialized();
   repo.createProject({ name: 'Boundary', publicationTitle: 'Boundary Pub' });
@@ -268,33 +113,21 @@ test('M7 Containment (#393-#395): DATA_DIR_NOT_PRIVATE, boundedProjectionReply, 
       params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } },
     });
     input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
-
     const discovered: string[] = [];
     let cursor: string | undefined;
     let pageCount = 0;
     let rpcId = 10;
     do {
-      const page = await sendMsg({
-        jsonrpc: '2.0',
-        id: rpcId++,
-        method: 'tools/list',
-        params: cursor ? { cursor } : {},
-      });
+      const page = await sendMsg({ jsonrpc: '2.0', id: rpcId++, method: 'tools/list', params: cursor ? { cursor } : {} });
       assert.ok(Buffer.byteLength(JSON.stringify(page), 'utf8') <= READ_BOUNDARY.outputBytes);
       const res = page.result as { tools: Array<{ name: string }>; nextCursor?: string };
       discovered.push(...res.tools.map((tool) => tool.name));
       cursor = res.nextCursor;
       pageCount += 1;
     } while (cursor && pageCount < 20);
-    assert.ok(pageCount >= 2, `Expected multi-page cursor pagination, got ${pageCount}`);
+    assert.ok(pageCount >= 2);
     assert.equal(discovered.length, 47);
-
-    const denied = await sendMsg({
-      jsonrpc: '2.0',
-      id: 999,
-      method: 'tools/call',
-      params: { name: 'forbidden_tool', arguments: {} },
-    });
+    const denied = await sendMsg({ jsonrpc: '2.0', id: 999, method: 'tools/call', params: { name: 'forbidden_tool', arguments: {} } });
     assert.match(JSON.stringify(denied), /TOOL_NOT_ALLOWED/);
   } finally {
     await hostServer.close();
@@ -302,6 +135,36 @@ test('M7 Containment (#393-#395): DATA_DIR_NOT_PRIVATE, boundedProjectionReply, 
     output.destroy();
     await releaseLeasedTestProjectRepository(repo);
   }
+}
+
+test('M7 Containment (#393-#395): DATA_DIR_NOT_PRIVATE, boundedProjectionReply, enforceReadOnlyRegistrations, and cursor-paginated stdio-service', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-m7-contain-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await assertPrivateModeRejected(root, root, 0o755);
+  const proposalsDir = path.join(root, 'agent-proposals-v1');
+  await mkdir(proposalsDir, { mode: 0o700 });
+  await assertPrivateModeRejected(root, proposalsDir, 0o750);
+  const recipesDir = path.join(root, 'production-recipes-v1');
+  await mkdir(recipesDir, { mode: 0o700 });
+  await assertPrivateModeRejected(root, recipesDir, 0o755);
+
+  const schema = z.object({ id: z.string() }).strict();
+  const invalid = boundedProjectionReply(schema, { bad: 1 }, 1024);
+  assert.equal(invalid.isError, true);
+  assert.equal(invalid.content[0]?.text, 'INVALID_PROJECTION');
+  const tooLarge = boundedProjectionReply(schema, { id: 'x'.repeat(200) }, 32);
+  assert.equal(tooLarge.isError, true);
+  assert.equal(tooLarge.content[0]?.text, 'RESULT_TOO_LARGE');
+
+  const server = new McpServer({ name: 'ro-guard', version: '1.0.0' });
+  enforceReadOnlyRegistrations(server);
+  assert.throws(
+    () => server.registerTool('bad_write', { annotations: { readOnlyHint: false }, inputSchema: z.object({}) }, async () => ({ content: [{ type: 'text', text: 'nope' }] })),
+    /READ_IPC_WRITE_TOOL_FORBIDDEN:bad_write/,
+  );
+
+  await verifyStdioPaginationAndAllowlist(root);
 });
 
 test('M7 Prompt-injection isolation: sanitizeUntrustedLabel neutralizes control and bidi overrides across MCP outputs', async (t) => {
@@ -328,64 +191,124 @@ test('M7 Prompt-injection isolation: sanitizeUntrustedLabel neutralizes control 
   assert.match(msText, /untrustedLabel/);
 });
 
+async function callProposeProject(root: string, env: Record<string, string>, name: string) {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const started = await startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: root, ...env }, transport: serverTransport });
+  const client = new Client({ name: `m7-${name}`, version: '1.0.0' });
+  await client.connect(clientTransport);
+  try {
+    const reply = await client.callTool({
+      name: 'propose_project',
+      arguments: { requestKey: randomUUID(), name, publicationTitle: `${name} Pub` },
+    });
+    return JSON.parse((reply.content as Array<{ text: string }>)[0]!.text) as {
+      state: string;
+      requestId: string;
+      projectId?: string;
+      requiresPairedEditor?: boolean;
+    };
+  } finally {
+    await client.close();
+    await started.server.close();
+  }
+}
+
 test('M7 Auto vs Manual standalone MCP & CLI parity + idempotency guard', async (t) => {
   const { root } = await setupSeededWorkspace(t, 'fw-m7-automode-');
-
-  // Manual mode (secret present) must NOT auto-execute
   assert.equal(isExplicitAutoLocalMode({ FOLIOWEAVE_LOCAL_MODE: 'auto', FOLIOWEAVE_LOCAL_PAIRING_SECRET: 'secret' }), false);
   assert.equal(isExplicitAutoLocalMode({ FOLIOWEAVE_LOCAL_MODE: 'manual' }), false);
   assert.equal(isExplicitAutoLocalMode({ FOLIOWEAVE_LOCAL_MODE: 'auto' }), true);
 
-  // 1. Standalone manual mode queues pending proposal requiring paired editor
-  const [mClientTransport, mServerTransport] = InMemoryTransport.createLinkedPair();
-  const manualStarted = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'manual', FOLIOWEAVE_AGENT_PROPOSALS: '1' },
-    transport: mServerTransport,
-  });
-  const manualClient = new Client({ name: 'm7-manual', version: '1.0.0' });
-  await manualClient.connect(mClientTransport);
-  const manualReply = await manualClient.callTool({
-    name: 'propose_project',
-    arguments: { requestKey: randomUUID(), name: 'ManualPending', publicationTitle: 'Manual Pub' },
-  });
-  const manualBody = JSON.parse((manualReply.content as Array<{ text: string }>)[0]!.text) as {
-    state: string;
-    requestId: string;
-    requiresPairedEditor?: boolean;
-  };
+  const manualBody = await callProposeProject(root, { FOLIOWEAVE_LOCAL_MODE: 'manual', FOLIOWEAVE_AGENT_PROPOSALS: '1' }, 'ManualPending');
   assert.equal(manualBody.state, 'pending');
   assert.equal(manualBody.requiresPairedEditor, true);
-  await manualClient.close();
-  await manualStarted.server.close();
 
-  // 2. Standalone auto mode executes directly under single-writer lease with zero server/PINs
-  const [aClientTransport, aServerTransport] = InMemoryTransport.createLinkedPair();
-  const autoStarted = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
-    transport: aServerTransport,
-  });
-  const autoClient = new Client({ name: 'm7-auto', version: '1.0.0' });
-  await autoClient.connect(aClientTransport);
-  const autoReply = await autoClient.callTool({
-    name: 'propose_project',
-    arguments: { requestKey: randomUUID(), name: 'AutoCreatedProject', publicationTitle: 'Auto Pub' },
-  });
-  const autoBody = JSON.parse((autoReply.content as Array<{ text: string }>)[0]!.text) as {
-    state: string;
-    requestId: string;
-    projectId: string;
-  };
+  const autoBody = await callProposeProject(root, { FOLIOWEAVE_LOCAL_MODE: 'auto' }, 'AutoCreatedProject');
   assert.equal(autoBody.state, 'applied');
   assert.ok(autoBody.projectId);
 
-  // Idempotency guard: re-running executeStandaloneAutoDraft on applied requestId is a safe no-op
   const repeated = await executeStandaloneAutoDraft(root, autoBody.requestId, { FOLIOWEAVE_LOCAL_MODE: 'auto' });
   assert.equal(repeated?.state, 'applied');
   assert.equal((await proposalStatus(root, autoBody.requestId)).state, 'applied');
-
-  await autoClient.close();
-  await autoStarted.server.close();
 });
+
+function runCliJson(root: string, args: string[], stdinPayload?: unknown) {
+  const res = spawnSync(process.execPath, ['--import', 'tsx', 'tools/folioweave.ts', ...args], {
+    cwd: process.cwd(),
+    ...(stdinPayload !== undefined ? { input: JSON.stringify(stdinPayload) } : {}),
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: { ...process.env, FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  return JSON.parse(res.stdout) as { ok: boolean; data: Record<string, unknown> };
+}
+
+async function callMcpJson<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
+  const res = await client.callTool({ name, arguments: args });
+  assert.notEqual(res.isError, true, (res.content as Array<{ text: string }>)[0]?.text);
+  return JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as T;
+}
+
+async function bindAndStartSecondRunInMcp(params: {
+  mcpClient: Client;
+  projectId: string;
+  word: { fileId: string; sha256: string };
+  idml: { fileId: string; sha256: string };
+}) {
+  const { mcpClient, projectId, word, idml } = params;
+  const plansReply = await callMcpJson<{ items: Array<{ planId: string; sample: boolean; articleCount: number }> }>(
+    mcpClient,
+    'list_issue_plans',
+    { projectId },
+  );
+  const planId = plansReply.items.find((p) => !p.sample && p.articleCount === 1)!.planId;
+  const targetsReply = await callMcpJson<{ items: Array<{ storyRef: string }> }>(mcpClient, 'inspect_layout_targets', {
+    projectId,
+    planId,
+    expectedVersion: 1,
+    layoutFileId: idml.fileId,
+    layoutSha256: idml.sha256,
+    view: 'stories',
+  });
+  const bindReply = await callMcpJson<{ state: string }>(mcpClient, 'propose_story_bindings', {
+    requestKey: randomUUID(),
+    projectId,
+    planId,
+    expectedVersion: 1,
+    layoutFileId: idml.fileId,
+    layoutSha256: idml.sha256,
+    assignments: [{ fileId: word.fileId, sourceSha256: word.sha256, storyRef: targetsReply.items[0]!.storyRef }],
+  });
+  assert.equal(bindReply.state, 'applied');
+
+  const msStyles = await callMcpJson<{ items: Array<{ sourceRef: string; kind: string }> }>(mcpClient, 'inspect_manuscript_styles', {
+    projectId,
+    planId,
+    expectedVersion: 2,
+    layoutFileId: idml.fileId,
+    layoutSha256: idml.sha256,
+    fileId: word.fileId,
+    sourceSha256: word.sha256,
+  });
+  const layoutStyles = await callMcpJson<{ items: Array<{ reference: string }> }>(mcpClient, 'inspect_layout_targets', {
+    projectId,
+    planId,
+    expectedVersion: 2,
+    layoutFileId: idml.fileId,
+    layoutSha256: idml.sha256,
+    view: 'paragraph',
+  });
+  const paraRef = layoutStyles.items[0]!.reference;
+  const styleMappings = msStyles.items.filter((s) => s.kind === 'paragraph').map((s) => ({ sourceRef: s.sourceRef, paragraphRef: paraRef }));
+  const started = await callMcpJson<{ runRef: string }>(mcpClient, 'start_issue_run', {
+    requestKey: randomUUID(),
+    layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
+    source: { kind: 'existing', projectId, planId, expectedVersion: 2 },
+    overrides: { styles: styleMappings },
+  });
+  return started.runRef;
+}
 
 test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', async (t) => {
   assert.deepEqual(PROPOSAL_RUN_STEPS, ['create_issue', 'bind_stories', 'plan_images', 'compose_idml']);
@@ -400,43 +323,27 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(RUN_STEPS.length, 10);
 
   const { root, project, word, idml } = await setupSeededWorkspace(t, 'fw-m7-resume-');
-  const recipe = {
-    requestKey: randomUUID(),
-    layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
-    source: {
-      kind: 'new' as const,
-      projectId: project.projectId,
-      issueTitle: 'CrossClient Issue',
-      issueNumber: '99',
-      targetPageBudget: 16,
-      manuscripts: [{ fileId: word.fileId, sourceSha256: word.sha256, section: 'Essays' }],
+  const cliOut = runCliJson(root, ['issue', 'produce', '-'], {
+    recipe: {
+      requestKey: randomUUID(),
+      layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
+      source: {
+        kind: 'new',
+        projectId: project.projectId,
+        issueTitle: 'CrossClient Issue',
+        issueNumber: '99',
+        targetPageBudget: 16,
+        manuscripts: [{ fileId: word.fileId, sourceSha256: word.sha256, section: 'Essays' }],
+      },
     },
-  };
-
-  // Start in CLI (`issue produce -`) under FOLIOWEAVE_LOCAL_MODE=auto stopping after create_issue
-  const cliStart = spawnSync(
-    process.execPath,
-    ['--import', 'tsx', 'tools/folioweave.ts', 'issue', 'produce', '-'],
-    {
-      cwd: process.cwd(),
-      input: JSON.stringify({ recipe, allowedStages: ['create_issue'], maxProposals: 1 }),
-      encoding: 'utf8',
-      timeout: 30_000,
-      env: { ...process.env, FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
-    },
-  );
-  assert.equal(cliStart.status, 0, cliStart.stdout + cliStart.stderr);
-  const cliOut = JSON.parse(cliStart.stdout) as { ok: boolean; data: { proposed: number; view: { planId: string }; resume: { runRef: string } } };
+    allowedStages: ['create_issue'],
+    maxProposals: 1,
+  });
   assert.equal(cliOut.ok, true);
   assert.equal(cliOut.data.proposed, 1);
-  const runRef = cliOut.data.resume.runRef;
 
-  // Bind the active story to the created plan via MCP propose_story_bindings (auto-applied in auto mode!)
   const [cTransport, sTransport] = InMemoryTransport.createLinkedPair();
-  const mcpServer = await startStdioMcpServer({
-    env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
-    transport: sTransport,
-  });
+  const mcpServer = await startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' }, transport: sTransport });
   const mcpClient = new Client({ name: 'm7-resume-client', version: '1.0.0' });
   await mcpClient.connect(cTransport);
   t.after(async () => {
@@ -444,112 +351,24 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
     await mcpServer.server.close();
   });
 
-  const plansReply = JSON.parse(
-    ((await mcpClient.callTool({ name: 'list_issue_plans', arguments: { projectId: project.projectId } })).content as Array<{ text: string }>)[0]!.text,
-  ) as { items: Array<{ planId: string; sample: boolean; articleCount: number }> };
-  const planId = plansReply.items.find((p) => !p.sample && p.articleCount === 1)!.planId;
-
-  const targetsReply = JSON.parse(
-    ((await mcpClient.callTool({
-      name: 'inspect_layout_targets',
-      arguments: {
-        projectId: project.projectId,
-        planId,
-        expectedVersion: 1,
-        layoutFileId: idml.fileId,
-        layoutSha256: idml.sha256,
-        view: 'stories',
-      },
-    })).content as Array<{ text: string }>)[0]!.text,
-  ) as { items: Array<{ storyRef: string }> };
-  const bindReply = JSON.parse(
-    ((await mcpClient.callTool({
-      name: 'propose_story_bindings',
-      arguments: {
-        requestKey: randomUUID(),
-        projectId: project.projectId,
-        planId,
-        expectedVersion: 1,
-        layoutFileId: idml.fileId,
-        layoutSha256: idml.sha256,
-        assignments: [{ fileId: word.fileId, sourceSha256: word.sha256, storyRef: targetsReply.items[0]!.storyRef }],
-      },
-    })).content as Array<{ text: string }>)[0]!.text,
-  ) as { state: string };
-  assert.equal(bindReply.state, 'applied');
-
-  // Inspect manuscript styles and start a resumable run on plan v2 in MCP
-  const msStyles = JSON.parse(
-    ((await mcpClient.callTool({
-      name: 'inspect_manuscript_styles',
-      arguments: {
-        projectId: project.projectId,
-        planId,
-        expectedVersion: 2,
-        layoutFileId: idml.fileId,
-        layoutSha256: idml.sha256,
-        fileId: word.fileId,
-        sourceSha256: word.sha256,
-      },
-    })).content as Array<{ text: string }>)[0]!.text,
-  ) as { items: Array<{ sourceRef: string; kind: string }> };
-  const layoutStyles = JSON.parse(
-    ((await mcpClient.callTool({
-      name: 'inspect_layout_targets',
-      arguments: {
-        projectId: project.projectId,
-        planId,
-        expectedVersion: 2,
-        layoutFileId: idml.fileId,
-        layoutSha256: idml.sha256,
-        view: 'paragraph',
-      },
-    })).content as Array<{ text: string }>)[0]!.text,
-  ) as { items: Array<{ reference: string }> };
-  const paraRef = layoutStyles.items[0]!.reference;
-  const styleMappings = msStyles.items
-    .filter((s) => s.kind === 'paragraph')
-    .map((s) => ({ sourceRef: s.sourceRef, paragraphRef: paraRef }));
-
-  const startedRun2 = JSON.parse(
-    ((await mcpClient.callTool({
-      name: 'start_issue_run',
-      arguments: {
-        requestKey: randomUUID(),
-        layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
-        source: { kind: 'existing', projectId: project.projectId, planId, expectedVersion: 2 },
-        overrides: { styles: styleMappings },
-      },
-    })).content as Array<{ text: string }>)[0]!.text,
-  ) as { runRef: string };
-  const runRef2 = startedRun2.runRef;
-
-  // Resume MCP-created runRef2 from CLI (`folioweave issue auto -`) to execute compose_idml!
-  const cliCompose = spawnSync(
-    process.execPath,
-    ['--import', 'tsx', 'tools/folioweave.ts', 'issue', 'auto', '-'],
-    {
-      cwd: process.cwd(),
-      input: JSON.stringify({ projectId: project.projectId, runRef: runRef2, allowedStages: ['compose_idml'], maxProposals: 1 }),
-      encoding: 'utf8',
-      timeout: 30_000,
-      env: { ...process.env, FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
-    },
-  );
-  assert.equal(cliCompose.status, 0, cliCompose.stdout + cliCompose.stderr);
-  const cliComposed = JSON.parse(cliCompose.stdout) as { ok: boolean; data: { proposed: number } };
-  assert.equal(cliComposed.ok, true);
+  const runRef2 = await bindAndStartSecondRunInMcp({ mcpClient, projectId: project.projectId, word, idml });
+  const cliComposed = runCliJson(root, ['issue', 'auto', '-'], {
+    projectId: project.projectId,
+    runRef: runRef2,
+    allowedStages: ['compose_idml'],
+    maxProposals: 1,
+  });
   assert.equal(cliComposed.data.proposed, 1);
 
-  // Resume the exact same CLI-composed runRef2 back in MCP (`resume_issue_run`) -> offers native_compose!
-  const nextView = JSON.parse(
-    ((await mcpClient.callTool({ name: 'resume_issue_run', arguments: { projectId: project.projectId, runRef: runRef2 } })).content as Array<{ text: string }>)[0]!.text,
-  ) as { stage?: string; readyForNativeStage?: boolean; expectedDigest?: string; nativeLayoutVerified?: boolean };
+  const nextView = await callMcpJson<{ stage?: string; readyForNativeStage?: boolean; expectedDigest?: string; nativeLayoutVerified?: boolean }>(
+    mcpClient,
+    'resume_issue_run',
+    { projectId: project.projectId, runRef: runRef2 },
+  );
   assert.equal(nextView.stage, 'native_compose');
   assert.equal(nextView.readyForNativeStage, true);
   assert.equal(nextView.nativeLayoutVerified, false);
 
-  // Honest fail-closed when no live InDesign host is connected on test runner
   const hostUnavailable = await mcpClient.callTool({
     name: 'advance_native_stage',
     arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
@@ -557,37 +376,25 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(hostUnavailable.isError, true);
   assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
 
-  // Now drive all native stages using injected mock AppleEventScriptRunner (simulating live InDesign 2027)
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
   const mockRunner = createMockNativeRunner();
-  for (const expectedStage of [
-    'native_compose',
-    'native_reflow',
-    'native_image_qc',
-    'native_toc_convergence',
-    'native_proof_render',
-  ] as const) {
+  for (const expectedStage of ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const) {
     const advanced = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner });
     assert.equal(advanced.stage, expectedStage);
     assert.equal(advanced.record.status, 'completed');
   }
-  await assert.rejects(
-    () => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner }),
-    /ALL_NATIVE_STAGES_COMPLETED/,
-  );
-  const explicitSkip = await advanceNativeStage(
-    root,
-    repo,
-    { projectId: project.projectId, runRef: runRef2 },
-    { runner: mockRunner, stage: 'three_way_revision' },
-  );
+  await assert.rejects(() => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
+  const explicitSkip = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner, stage: 'three_way_revision' });
   assert.equal(explicitSkip.record.status, 'skipped');
+
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(stagesInspection.nextNativeStage, null);
   assert.equal(stagesInspection.nativeLayoutVerified, true);
   assert.equal(stagesInspection.publicationApproved, false);
   assert.equal(stagesInspection.printReady, false);
+  const composeStage = stagesInspection.stages.find((s) => s.kind === 'native' && s.stage === 'native_compose');
+  assert.equal(composeStage?.kind === 'native' && composeStage.workingDocumentPath?.endsWith('.idml'), true);
 
   const imageQc = await inspectNativeImageQc(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(imageQc.publicationApproved, false);
@@ -595,25 +402,11 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(toc.convergence?.converged, true);
   const threeWay = await inspectThreeWayRevision(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(threeWay.applicable, false);
-
   const history = await runHistory(root, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(history.blocked, false);
   assert.ok(history.items.some((i) => i.stage === 'native_proof_render'));
 
-  // Finally inspect completed native stages back from CLI (`folioweave issue native-stages`)
-  const cliInspect = spawnSync(
-    process.execPath,
-    ['--import', 'tsx', 'tools/folioweave.ts', 'issue', 'native-stages', JSON.stringify({ projectId: project.projectId, runRef: runRef2 })],
-    {
-      cwd: process.cwd(),
-      encoding: 'utf8',
-      timeout: 20_000,
-      env: { ...process.env, FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
-    },
-  );
-  assert.equal(cliInspect.status, 0, cliInspect.stdout + cliInspect.stderr);
-  const cliStages = JSON.parse(cliInspect.stdout) as { ok: boolean; data: { nativeLayoutVerified: boolean; publicationApproved: boolean } };
-  assert.equal(cliStages.ok, true);
-  assert.equal(cliStages.data.nativeLayoutVerified, true);
-  assert.equal(cliStages.data.publicationApproved, false);
+  const cliInspect = runCliJson(root, ['issue', 'native-stages', JSON.stringify({ projectId: project.projectId, runRef: runRef2 })]);
+  assert.equal(cliInspect.data.nativeLayoutVerified, true);
+  assert.equal(cliInspect.data.publicationApproved, false);
 });

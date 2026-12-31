@@ -91,6 +91,7 @@ const aliases = new Map(
     'word objects': 'inspect_word_objects',
     'word compare': 'compare_manuscript_versions',
     'word findings': 'get_manuscript_findings',
+    'issue findings': 'get_manuscript_findings',
     'inbox rehearsal': 'rehearse_inbox_issue',
     'inbox references': 'review_inbox_references',
     'inbox manuscripts': 'review_inbox_manuscripts',

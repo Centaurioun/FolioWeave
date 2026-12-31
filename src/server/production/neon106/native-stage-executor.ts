@@ -2,10 +2,8 @@ import path from 'node:path';
 import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import {
   isIssueCompositionRecordComplete,
-  SUPPORTED_NON_FONT_LINK_EXTENSIONS,
   validateStoryTarget,
   type IssueCompositionRecordV2,
-  type NativeFontReconciliationEntry,
   type NativeStoryTargetCheck,
   type SemanticDocumentContext,
 } from '../../../../packages/contracts/src/index.ts';
@@ -13,7 +11,6 @@ import { createOsascriptAppleEventRunner, type AppleEventScriptRunner } from '..
 import { evaluateLiveNativeBridgeStatus } from '../../../../packages/native-bridge/src/live-bridge-status.ts';
 import {
   adjustStoryFit,
-  applySelectiveStoryRevision,
   composeMultiArticle,
   exportNativePdfProof,
   inspectProofFonts,
@@ -39,6 +36,12 @@ import {
   type NativeStageLedger,
   type NativeStageRecord,
 } from './native-run-stages.ts';
+import {
+  evaluateNativeImageAndLinkQc,
+  executeAllSelectiveRevisions,
+  resolveOrOpenComposeTargetDocument,
+  resolveTargetDocumentForStage,
+} from './native-stage-document.ts';
 import { lookupPastStep, type NativeRunStep, type RunSelectionData } from './run-storage.ts';
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
@@ -55,6 +58,7 @@ export interface NativeStageExecutionOptions {
   readonly retouchedLayoutFileId?: string;
   readonly retouchedLayoutSha256?: string;
   readonly minimumPpi?: number;
+  readonly popplerSearchDirs?: readonly string[];
   readonly env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
 }
 
@@ -246,13 +250,11 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
   if (storyChecks.some((c) => c.checkStatus !== 'verified-active')) {
     throw new IssueError('NATIVE_STORY_TARGET_INVALID');
   }
+  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx);
   const articles = await compileComposeArticlePayloads(ctx);
   const receipt = await composeMultiArticle({
     runDir: ctx.runDir,
-    targetDocument: {
-      nativeDocumentId: ctx.options.nativeDocumentId ?? 1,
-      filePath: ctx.options.nativeDocumentPath,
-    },
+    targetDocument,
     allowContinuationPages: true,
     maxContinuationPages: 8,
     articles,
@@ -264,6 +266,7 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
     updatedAt: new Date().toISOString(),
     digest: makeStageDigest(ctx, 'native_compose'),
     documentId: receipt.documentId,
+    ...(targetDocument.filePath ? { workingDocumentPath: targetDocument.filePath } : {}),
     pageCount: receipt.pageCount,
     storyChecks: [...receipt.storyChecks],
     oversetStoryIds: [...receipt.oversetStoryIds],
@@ -271,16 +274,13 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
 }
 
 async function runNativeReflowStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
-  const prevCompose = ctx.ledger.stages.native_compose;
+  const targetDocument = await resolveTargetDocumentForStage(ctx);
   const targets = ctx.plan.articles
     .filter((a) => Boolean(a.targetStoryId))
     .map((a) => ({ storyId: a.targetStoryId!, position: a.position }));
   const result = await adjustStoryFit({
     runDir: ctx.runDir,
-    targetDocument: {
-      nativeDocumentId: ctx.options.nativeDocumentId ?? prevCompose?.documentId ?? 1,
-      filePath: ctx.options.nativeDocumentPath,
-    },
+    targetDocument,
     targets,
     maxTrackingReduction: 10,
     maxLeadingReductionPt: 1.5,
@@ -299,66 +299,31 @@ async function runNativeReflowStage(ctx: NativeStageContext): Promise<NativeStag
   };
 }
 
-function inspectPlannedImageLinks(ctx: NativeStageContext) {
-  const planned = ctx.plan.plannedImages ?? [];
-  const supportedExts = new Set<string>(SUPPORTED_NON_FONT_LINK_EXTENSIONS);
-  const warnings: string[] = [];
-  let brokenLinks = 0;
-  for (const image of planned) {
-    const file = ctx.repo.getFile(image.fileId);
-    const ext = file ? path.extname(file.sanitizedName).slice(1).toLowerCase() : '';
-    if (!file || !ctx.repo.getFileBuffer(image.fileId)) {
-      brokenLinks += 1;
-      warnings.push(`MISSING_LINK:${image.fileId}`);
-    } else if (ext && !supportedExts.has(ext)) {
-      warnings.push(`UNSUPPORTED_EXTENSION:${ext}`);
-    }
-  }
-  return { totalImages: planned.length, brokenLinks, warnings };
-}
-
 async function runNativeImageQcStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const minimumPpi = ctx.options.minimumPpi ?? 300;
-  const report = ctx.repo.getIdmlReport(ctx.composition.idmlSourceFileId);
-  const fontReconciliation: NativeFontReconciliationEntry[] = (report?.fonts ?? []).map((fontName) => ({
-    fontFamily: fontName,
-    fullName: fontName,
-    inDocumentFontList: true,
-    inCharacterRangeFonts: true,
-    documentStatus: 'unknown',
-    reconciliationStatus: 'document-list-only',
-    affectedStoryIds: [],
-  }));
-  const linkAudit = inspectPlannedImageLinks(ctx);
+  const targetDocument = await resolveTargetDocumentForStage(ctx);
+  const evaluation = await evaluateNativeImageAndLinkQc(ctx, targetDocument, minimumPpi);
   return {
     stage: 'native_image_qc',
-    status: linkAudit.brokenLinks > 0 ? 'failed' : 'completed',
+    status: evaluation.status,
     updatedAt: new Date().toISOString(),
     digest: makeStageDigest(ctx, 'native_image_qc'),
-    fontReconciliation,
-    imageQc: {
-      totalImages: linkAudit.totalImages,
-      minimumPpi,
-      belowMinimumPpi: 0,
-      brokenLinks: linkAudit.brokenLinks,
-      outsideRootLinks: 0,
-      supportedExtensions: [...SUPPORTED_NON_FONT_LINK_EXTENSIONS],
-      warnings: linkAudit.warnings,
-    },
+    documentId: targetDocument.nativeDocumentId,
+    fontReconciliation: evaluation.fontReconciliation,
+    imageQc: evaluation.imageQc,
+    ...(evaluation.errorCode ? { errorCode: evaluation.errorCode } : {}),
+    ...(evaluation.reason ? { reason: evaluation.reason } : {}),
   };
 }
 
 async function runNativeTocConvergenceStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
-  const prevCompose = ctx.ledger.stages.native_compose;
+  const targetDocument = await resolveTargetDocumentForStage(ctx);
   const expectedEntries = ctx.plan.articles.map((item) => ({
     label: ctx.repo.getArticle(item.articleId)?.title ?? `Article ${item.position}`,
   }));
   const toc = await updateTocAndFolios({
     runDir: ctx.runDir,
-    targetDocument: {
-      nativeDocumentId: ctx.options.nativeDocumentId ?? prevCompose?.documentId ?? 1,
-      filePath: ctx.options.nativeDocumentPath,
-    },
+    targetDocument,
     maxIterations: 3,
     expectedEntries,
     runner: ctx.runner,
@@ -380,48 +345,84 @@ async function runNativeTocConvergenceStage(ctx: NativeStageContext): Promise<Na
   };
 }
 
+function evaluateProofVerificationFailure(
+  fontSummary: Awaited<ReturnType<typeof inspectProofFonts>>,
+  renderedPageCount: number,
+): { errorCode: string; reason: string } | null {
+  if (renderedPageCount === 0) {
+    return {
+      errorCode: 'PROOF_ZERO_PAGES_RENDERED',
+      reason: 'Proof rendering yielded zero PNG pages.',
+    };
+  }
+  if (fontSummary.state === 'unavailable') {
+    return {
+      errorCode: 'PROOF_FONT_INSPECTION_UNAVAILABLE',
+      reason: 'Proof PDF font inspection was unavailable or rejected the exported PDF.',
+    };
+  }
+  if (fontSummary.notEmbedded > 0) {
+    return {
+      errorCode: 'PROOF_UNEMBEDDED_FONTS',
+      reason: `Proof PDF contains ${fontSummary.notEmbedded} non-embedded font(s).`,
+    };
+  }
+  return null;
+}
+
 async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
-  const prevCompose = ctx.ledger.stages.native_compose;
-  const docId = Number(ctx.options.nativeDocumentId ?? prevCompose?.documentId ?? 1);
+  const targetDocument = await resolveTargetDocumentForStage(ctx);
+  const docId = Number(targetDocument.nativeDocumentId);
+  if (!Number.isSafeInteger(docId) || docId <= 0) {
+    throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
+  }
   const inddPath = path.join(ctx.runDir, `derivative-${ctx.selection.runRef.slice(0, 12)}.indd`);
   const pdfPath = path.join(ctx.runDir, `proof-${ctx.selection.runRef.slice(0, 12)}.pdf`);
   const indd = await saveAndVerifyReopenInddDerivative({
     runDir: ctx.runDir,
-    targetDocument: { nativeDocumentId: docId, filePath: ctx.options.nativeDocumentPath ?? null },
-    allowUnsavedTarget: true,
+    targetDocument: { nativeDocumentId: docId, filePath: targetDocument.filePath },
+    allowUnsavedTarget: targetDocument.filePath === null || targetDocument.filePath.endsWith('.idml'),
     destinationInddPath: inddPath,
     sourceFilesToProtect: [],
     runner: ctx.runner,
   });
+  const activeDocId = indd.reopenedNativeDocumentId ?? docId;
   const pdf = await exportNativePdfProof({
     runDir: ctx.runDir,
-    targetDocument: { nativeDocumentId: docId, filePath: indd.derivativeInddPath },
+    targetDocument: { nativeDocumentId: activeDocId, filePath: indd.derivativeInddPath },
     destinationPdfPath: pdfPath,
     allowedFolder: ctx.runDir,
     jobId: ctx.composition.jobId,
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
+    ...(ctx.options.popplerSearchDirs ? { popplerSearchDirs: ctx.options.popplerSearchDirs } : {}),
     runner: ctx.runner,
   });
   const pdfBytes = await readFile(pdf.pdfPath);
-  await inspectProofFonts(pdfBytes).catch(() => undefined);
+  const searchOpts = ctx.options.popplerSearchDirs ? { searchDirs: ctx.options.popplerSearchDirs } : undefined;
+  const fontSummary = await inspectProofFonts(pdfBytes, undefined, searchOpts);
   const pngPages = await renderAllProofPagesToPng(pdf.pdfPath, {
-    outputDir: path.join(ctx.runDir, 'proof-pages'),
+    outputDir: path.join(ctx.runDir, `proof-pages-${Date.now()}`),
     dpi: 150,
-  }).catch(() => []);
+    ...(searchOpts ?? {}),
+  });
+  const verificationFailure = evaluateProofVerificationFailure(fontSummary, pngPages.length);
   return {
     stage: 'native_proof_render',
-    status: 'completed',
+    status: verificationFailure ? 'failed' : 'completed',
     updatedAt: new Date().toISOString(),
     digest: makeStageDigest(ctx, 'native_proof_render'),
-    documentId: String(docId),
+    documentId: String(activeDocId),
+    workingDocumentPath: indd.derivativeInddPath,
     derivativeInddPath: indd.derivativeInddPath,
     derivativeInddSha256: indd.derivativeSha256,
     reopenVerified: indd.reopenVerified,
     pdfProofPath: pdf.pdfPath,
     pdfProofSha256: pdf.pdfSha256,
+    pdfFontSummary: fontSummary,
     pageCount: pdf.pageCount ?? pdf.pdfInspection?.pageCount,
     proofPages: pngPages.map((p) => p.metadata),
+    ...(verificationFailure ? verificationFailure : {}),
   };
 }
 
@@ -440,42 +441,6 @@ function buildSkippedThreeWayRecord(ctx: NativeStageContext): NativeStageRecord 
       notes: ['Not a revision plan; 3-way revision stage skipped.'],
     },
   };
-}
-
-function hasReadySelectiveRevisionTarget(
-  ctx: NativeStageContext,
-  preview: Awaited<ReturnType<typeof retouchedLayout>>,
-): preview is Extract<Awaited<ReturnType<typeof retouchedLayout>>, { kind: 'preview' }> {
-  return Boolean(ctx.options.runner && preview.kind === 'preview' && preview.edits.length);
-}
-
-async function applyNativeRevisionEditIfNeeded(
-  ctx: NativeStageContext,
-  preview: Awaited<ReturnType<typeof retouchedLayout>>,
-): Promise<boolean> {
-  if (!hasReadySelectiveRevisionTarget(ctx, preview)) return false;
-  const firstChange = ctx.plan.derivedFrom?.changes[0];
-  const targetArticle = firstChange ? ctx.plan.articles.find((a) => a.position === firstChange.position) : undefined;
-  if (!targetArticle?.targetStoryId) return false;
-  const firstEdit = preview.edits[0]!;
-  const rev = await applySelectiveStoryRevision({
-    runDir: ctx.runDir,
-    targetDocument: {
-      nativeDocumentId: ctx.options.nativeDocumentId ?? ctx.ledger.stages.native_compose?.documentId ?? 1,
-      filePath: ctx.options.nativeDocumentPath,
-    },
-    targetStoryId: targetArticle.targetStoryId,
-    expectedParagraphCount: Math.max(firstEdit.paragraph, 1),
-    edits: [
-      {
-        paragraphIndex: firstEdit.paragraph - 1,
-        expectedCurrentText: firstEdit.previousText ?? '',
-        replacementText: firstEdit.revisedText ?? '',
-      },
-    ],
-    runner: ctx.runner,
-  });
-  return !rev.overflows;
 }
 
 async function runThreeWayRevisionStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
@@ -497,19 +462,29 @@ async function runThreeWayRevisionStage(ctx: NativeStageContext): Promise<Native
     },
     true,
   );
-  const remeasuredOverset = await applyNativeRevisionEditIfNeeded(ctx, preview);
+  if (preview.kind !== 'preview' || preview.edits.length === 0) {
+    throw new IssueError('NO_TEXT_EDITS');
+  }
+  const targetDocument = await resolveTargetDocumentForStage(ctx);
+  const applied = await executeAllSelectiveRevisions(ctx, targetDocument, preview.edits);
   return {
     stage: 'three_way_revision',
     status: 'completed',
     updatedAt: new Date().toISOString(),
     digest: makeStageDigest(ctx, 'three_way_revision'),
+    documentId: applied.documentId,
+    workingDocumentPath: applied.revisedInddPath,
+    derivativeInddPath: applied.revisedInddPath,
+    derivativeInddSha256: applied.revisedInddSha256,
+    reopenVerified: applied.reopenVerified,
     threeWayRevision: {
       applicable: true,
-      editedBlocks: preview.kind === 'preview' ? preview.edits.length : 0,
-      preservedRetouches: preview.kind === 'preview' ? preview.preserved.length : 0,
+      editedBlocks: applied.editedBlocks,
+      preservedRetouches: preview.preserved.length,
       conflicts: 0,
-      remeasuredOverset,
-      notes: ['Three-way revision verified with preserved manual layout retouches.'],
+      revisedInddSha256: applied.revisedInddSha256,
+      remeasuredOverset: applied.remeasuredOverset,
+      notes: ['All three-way selective story revisions verified and saved to reopened INDD derivative.'],
     },
   };
 }
@@ -603,7 +578,7 @@ function selectTargetStageAndVerifyDigest(params: {
   ledger: NativeStageLedger;
   options: NativeStageExecutionOptions;
   requiresThreeWay: boolean;
-}): NativeRunStep {
+}): { nextStage: NativeRunStep; currentDigest: string } {
   const { selection, plan, composition, ledger, options, requiresThreeWay } = params;
   const nextStage = options.stage ?? resolveNextNativeStageFromLedger({ ledger, requiresThreeWayRevision: requiresThreeWay });
   if (!nextStage) throw new IssueError('ALL_NATIVE_STAGES_COMPLETED');
@@ -621,7 +596,80 @@ function selectTargetStageAndVerifyDigest(params: {
   if (options.expectedDigest && options.expectedDigest !== currentDigest) {
     throw new IssueError('STEP_CHANGED_RESUME_FIRST');
   }
-  return nextStage;
+  return { nextStage, currentDigest };
+}
+
+function extractFailureDetails(error: unknown): { errorCode: string; reason: string } {
+  const reason = error instanceof Error ? error.message : String(error);
+  const explicitCode =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : error instanceof IssueError
+        ? error.message
+        : 'NATIVE_STAGE_EXECUTION_FAILED';
+  return {
+    errorCode: explicitCode.slice(0, 128),
+    reason: reason.slice(0, 256),
+  };
+}
+
+async function runStageWithRunningAndReconciliationGuards(params: {
+  root: string;
+  repo: ProjectRepository;
+  selection: RunSelectionData;
+  plan: IssuePlan;
+  composition: CompositionRecord;
+  ledger: NativeStageLedger;
+  nextStage: NativeRunStep;
+  currentDigest: string;
+  runDir: string;
+  runner: AppleEventScriptRunner;
+  options: NativeStageExecutionOptions;
+}): Promise<NativeStageRecord> {
+  const { root, ledger, nextStage, currentDigest } = params;
+  const runningAt = new Date().toISOString();
+  const runningLedger = await writeNativeStageLedger(root, {
+    ...ledger,
+    updatedAt: runningAt,
+    stages: {
+      ...ledger.stages,
+      [nextStage]: { stage: nextStage, status: 'running', updatedAt: runningAt, digest: currentDigest },
+    },
+  });
+  try {
+    return await STAGE_HANDLERS[nextStage]({
+      root,
+      repo: params.repo,
+      selection: params.selection,
+      plan: params.plan,
+      composition: params.composition,
+      ledger: runningLedger,
+      runDir: params.runDir,
+      runner: params.runner,
+      options: params.options,
+    });
+  } catch (error) {
+    const failedAt = new Date().toISOString();
+    const { errorCode, reason } = extractFailureDetails(error);
+    const knownDocId = runningLedger.stages.native_compose?.documentId;
+    await writeNativeStageLedger(root, {
+      ...runningLedger,
+      updatedAt: failedAt,
+      stages: {
+        ...runningLedger.stages,
+        [nextStage]: {
+          stage: nextStage,
+          status: 'reconciliation-required',
+          updatedAt: failedAt,
+          digest: currentDigest,
+          ...(knownDocId ? { documentId: knownDocId } : {}),
+          errorCode,
+          reason,
+        },
+      },
+    });
+    throw error;
+  }
 }
 
 export async function advanceNativeStage(
@@ -637,16 +685,25 @@ export async function advanceNativeStage(
     const composition = resolveCompositionForRun(repo, plan);
     const ledger = await loadOrInitLedger({ root, selection, plan, composition });
     const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
-    const nextStage = selectTargetStageAndVerifyDigest({ selection, plan, composition, ledger, options, requiresThreeWay });
+    const { nextStage, currentDigest } = selectTargetStageAndVerifyDigest({
+      selection,
+      plan,
+      composition,
+      ledger,
+      options,
+      requiresThreeWay,
+    });
     const runner = await resolveStageRunner({ root, options });
     const runDir = await ensurePrivateRunDir(root, selection.runRef);
-    const record = await STAGE_HANDLERS[nextStage]({
+    const record = await runStageWithRunningAndReconciliationGuards({
       root,
       repo,
       selection,
       plan,
       composition,
       ledger,
+      nextStage,
+      currentDigest,
       runDir,
       runner,
       options,

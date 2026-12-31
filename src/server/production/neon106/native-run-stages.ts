@@ -65,6 +65,20 @@ export const ThreeWayRevisionStageSummarySchema = z
   })
   .strict();
 
+export const PdfProofFontSummarySchema = z
+  .object({
+    state: z.enum(['measured', 'unavailable']),
+    total: z.number().int().nonnegative().optional(),
+    embedded: z.number().int().nonnegative().optional(),
+    notEmbedded: z.number().int().nonnegative().optional(),
+    subset: z.number().int().nonnegative().optional(),
+    withoutUnicodeMap: z.number().int().nonnegative().optional(),
+    scope: z.string().max(64).optional(),
+    matching: z.number().int().nonnegative().optional(),
+    matchingEmbedded: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
 export const NativeStageRecordSchema = z
   .object({
     stage: z.enum(NATIVE_RUN_STEPS),
@@ -74,10 +88,12 @@ export const NativeStageRecordSchema = z
     executionRunId: z.string().min(1).max(160).optional(),
     jobId: z.string().min(1).max(160).optional(),
     documentId: z.string().min(1).max(160).optional(),
+    workingDocumentPath: z.string().min(1).max(1024).optional(),
     derivativeInddPath: z.string().min(1).max(1024).optional(),
     derivativeInddSha256: ProposalHash.optional(),
     pdfProofPath: z.string().min(1).max(1024).optional(),
     pdfProofSha256: ProposalHash.optional(),
+    pdfFontSummary: PdfProofFontSummarySchema.optional(),
     pageCount: z.number().int().positive().optional(),
     reopenVerified: z.boolean().optional(),
     proofPages: z.array(NativeProofPageImageSchema).max(500).optional(),

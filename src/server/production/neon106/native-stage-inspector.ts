@@ -90,15 +90,22 @@ export async function inspectNativeStages(
       status: rec?.status ?? (step === 'three_way_revision' && !requiresThreeWay ? 'skipped' : 'pending'),
       updatedAt: rec?.updatedAt ?? null,
       documentId: rec?.documentId ?? null,
+      workingDocumentPath: rec?.workingDocumentPath ?? null,
       derivativeInddSha256: rec?.derivativeInddSha256 ?? null,
+      revisedInddSha256: rec?.threeWayRevision?.revisedInddSha256 ?? null,
       pdfProofSha256: rec?.pdfProofSha256 ?? null,
       pageCount: rec?.pageCount ?? null,
       reopenVerified: rec?.reopenVerified ?? false,
       rolledBack: rec?.rolledBack ?? false,
       oversetAfter: rec?.oversetAfter ?? null,
       tocConverged: rec?.tocConvergence?.converged ?? null,
+      errorCode: rec?.errorCode ?? null,
+      reason: rec?.reason ?? null,
     };
   });
+  const blocked = Object.values(ledger?.stages ?? {}).some(
+    (rec) => rec && (rec.status === 'running' || rec.status === 'reconciliation-required'),
+  );
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
@@ -108,9 +115,10 @@ export async function inspectNativeStages(
     derivativeSha256: compSha,
     totalSteps: RUN_STEPS.length,
     stages: [...proposalStages, ...nativeStages],
-    nextNativeStage,
-    expectedDigest,
-    resumable: Boolean(nextNativeStage || proposalStages.some((s) => s.status === 'pending')),
+    blocked,
+    nextNativeStage: blocked ? null : nextNativeStage,
+    expectedDigest: blocked ? null : expectedDigest,
+    resumable: !blocked && Boolean(nextNativeStage || proposalStages.some((s) => s.status === 'pending')),
     nativeLayoutVerified: Boolean(ledger?.stages.native_proof_render?.status === 'completed'),
     publicationApproved: false,
     printReady: false,

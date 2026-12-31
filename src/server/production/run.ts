@@ -531,6 +531,7 @@ export async function previewAdjustment(root: string, repo: ProjectRepository, i
   const selection = { projectId, runRef };
   const original = await savedRecipe(root, selection);
   if (requestKey === original.requestKey) throw new IssueError('NEW_REQUEST_KEY_REQUIRED');
+  await assertNoActiveNativeStage(root, selection);
 
   const prior = original.source;
   const replayed = await replayAdjustmentHistory({
@@ -554,7 +555,6 @@ export async function previewAdjustment(root: string, repo: ProjectRepository, i
     replayedBase: replayed.base,
     replayedVersion: replayed.version,
   });
-  await assertNoActiveNativeStage(root, selection);
   const source = { kind: 'existing' as const, projectId, planId, expectedVersion };
   const { layout, images } = applyAdjustmentChanges({ repo, plan, source, replayed, changes });
   const policy = changes.policy ?? original.policy;
@@ -687,6 +687,8 @@ export async function runHistory(root: string, selection: Selection) {
         documentId: rec.documentId,
         derivativeInddSha256: rec.derivativeInddSha256,
         pdfProofSha256: rec.pdfProofSha256,
+        ...(rec.errorCode ? { errorCode: rec.errorCode } : {}),
+        ...(rec.reason ? { reason: rec.reason } : {}),
       });
     }
   }

@@ -212,6 +212,21 @@ export async function buildCompletedOutputStop(ctx: {
       Object.entries(nativeLedger?.stages ?? {}).map(([k, v]) => [k, v?.status ?? 'pending']),
     ),
   };
+  const blockedStageEntry = Object.entries(nativeLedger?.stages ?? {}).find(
+    ([, rec]) => rec && (rec.status === 'running' || rec.status === 'reconciliation-required'),
+  );
+  if (blockedStageEntry) {
+    const [blockedStage, blockedRec] = blockedStageEntry;
+    return makeStopResult(selection, 'reconcile-native-stage', {
+      ...baseDetails,
+      stage: blockedStage,
+      state: blockedRec!.status,
+      errorCode: blockedRec!.errorCode,
+      stageReason: blockedRec!.reason,
+      readyForNativeStage: false,
+      next: 'inspect_native_stages',
+    });
+  }
   if (!nextNativeStage) {
     return makeStopResult(selection, 'native-workflow-complete', {
       ...baseDetails,
