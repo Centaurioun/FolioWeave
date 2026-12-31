@@ -84,22 +84,25 @@ function normalizeSuggestionName(value: string): string {
 
 /** Suggest only unique exact name matches; suggestions never modify the palette themselves. */
 export function suggestEmphasisStyleMappings(input: {
-  requirements: Pick<ArticleEmphasisRequirements, 'directEmphasisKeys' | 'characterStyles'>;
-  characterStyles: readonly Pick<IdmlStyleRecord, 'styleId' | 'name'>[];
+  requirements: Pick<ArticleEmphasisRequirements, 'directEmphasisKeys' | 'characterStyles'> &
+    Partial<Pick<ArticleEmphasisRequirements, 'combinedRunKeys'>>;
+  characterStyles: readonly (Pick<IdmlStyleRecord, 'styleId' | 'name'> & Partial<Pick<IdmlStyleRecord, 'kind'>>)[];
   existing: IssueEmphasisPaletteState;
 }): EmphasisStyleSuggestion {
   const direct: EmphasisStyleSuggestion['direct'] = {};
   const characterStyles: Record<string, string> = {};
   const ambiguous: string[] = [];
   const basis: EmphasisStyleSuggestion['basis'] = {};
-  const candidates = input.characterStyles.map((style) => ({
-    style,
-    name: normalizeSuggestionName(style.name),
-    id: normalizeSuggestionName(style.styleId.split('/').at(-1) ?? style.styleId),
-  }));
+  const candidates = input.characterStyles
+    .filter((style) => style.kind === undefined || style.kind === 'character')
+    .map((style) => ({
+      style,
+      name: normalizeSuggestionName(style.name),
+      id: normalizeSuggestionName(style.styleId.split('/').at(-1) ?? style.styleId),
+    }));
 
   for (const key of input.requirements.directEmphasisKeys) {
-    if (input.existing.direct[key]) continue;
+    if (input.existing.direct[key] || input.requirements.combinedRunKeys?.has(`direct:${key}`)) continue;
     const aliases = EXACT_DIRECT_STYLE_NAMES[key];
     const nameMatches = candidates.filter((item) => aliases.has(item.name));
     const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => aliases.has(item.id));
@@ -112,7 +115,7 @@ export function suggestEmphasisStyleMappings(input: {
   }
 
   for (const sourceName of input.requirements.characterStyles) {
-    if (input.existing.characterStyles[sourceName]) continue;
+    if (input.existing.characterStyles[sourceName] || input.requirements.combinedRunKeys?.has(`character:${sourceName}`)) continue;
     const target = normalizeSuggestionName(sourceName);
     if (!target) continue;
     const nameMatches = candidates.filter((item) => item.name === target);
@@ -157,6 +160,11 @@ export interface NamedCharacterStyleRequirement {
   blockCount: number;
 }
 
+interface CombinedRunPair {
+  key: BlockDirectEmphasisKey;
+  styleName: string;
+}
+
 export interface ArticleEmphasisRequirements {
   directEmphasis: DirectEmphasisRequirement[];
   namedCharacterStyles: NamedCharacterStyleRequirement[];
@@ -169,6 +177,10 @@ export interface ArticleEmphasisRequirements {
   strictDirectEmphasisKeys: BlockDirectEmphasisKey[];
   /** All distinct named DOCX character styles observed across compiled runs, in first-seen order. */
   characterStyles: string[];
+  /** The server needs a single explicit target for named and direct emphasis on the same run. */
+  combinedRunKeys: ReadonlySet<string>;
+  /** Only pairs actually observed on a run must share a target. */
+  combinedRunPairs: CombinedRunPair[];
   /** Per-(role, sourceStyleName) group direct emphasis keys observed in compiled runs (when available). */
   directKeysByStyleGroup: Record<string, BlockDirectEmphasisKey[]>;
   /** Whether any block in the article contains partial inline run formatting. */
@@ -199,6 +211,7 @@ export interface ResolvedArticleEmphasisState {
   missingDirectKeys: BlockDirectEmphasisKey[];
   /** Named DOCX character styles required by this article that are currently unmapped. */
   missingCharacterStyles: string[];
+  conflictingRunPairs: CombinedRunPair[];
   /** Count of active per-article overrides for keys required by this article. */
   overrideCount: number;
 }
@@ -351,6 +364,8 @@ export function extractArticleEmphasisRequirements(
   const partialDirectKeys = new Set<BlockDirectEmphasisKey>();
   const strictDirectSet = new Set<BlockDirectEmphasisKey>();
   const namedStyleBlockCounts = new Map<string, number>();
+  const combinedRunKeys = new Set<string>();
+  const combinedRunPairs = new Map<string, CombinedRunPair>();
   const groupKeysMap = new Map<string, Set<BlockDirectEmphasisKey>>();
   let hasPartialInlineFormatting = false;
 
@@ -392,6 +407,11 @@ export function extractArticleEmphasisRequirements(
           if (emphasisKey !== null) {
             blockDirectKeys.add(emphasisKey);
             addGroupKey(groupKey, emphasisKey);
+            if (hasNamedStyle) {
+              combinedRunKeys.add(`direct:${emphasisKey}`);
+              combinedRunKeys.add(`character:${namedStyle}`);
+              combinedRunPairs.set(`${emphasisKey}:${namedStyle}`, { key: emphasisKey, styleName: namedStyle });
+            }
             if (blockHasPartialRuns || hasNamedStyle) {
               strictDirectSet.add(emphasisKey);
             }
@@ -516,6 +536,8 @@ export function extractArticleEmphasisRequirements(
     strictDirectEmphasisKeys,
     characterStyles,
     directKeysByStyleGroup,
+    combinedRunKeys,
+    combinedRunPairs: [...combinedRunPairs.values()],
     hasPartialInlineRuns: hasPartialInlineFormatting,
   };
 }
@@ -671,6 +693,12 @@ export function resolveArticleEmphasisState(input: {
   const missingDirectKeys = requiredDirectKeys.filter((key) => !mappedDirect[key]);
   const missingCharacterStyles = requirements.characterStyles.filter((styleName) => !mappedCharacterStyles[styleName]);
 
+  const conflictingRunPairs = requirements.combinedRunPairs.filter(({ key, styleName }) => {
+    const directId = mappedDirect[key];
+    const namedId = mappedCharacterStyles[styleName];
+    return directId && namedId && directId !== namedId;
+  });
+
   const hasDirectMappings = Object.keys(mappedDirect).length > 0;
   const hasCharacterStyleMappings = Object.keys(mappedCharacterStyles).length > 0;
   const mappings: CompositionEmphasisStyleMappings | undefined =
@@ -687,6 +715,7 @@ export function resolveArticleEmphasisState(input: {
     characterStyles,
     missingDirectKeys,
     missingCharacterStyles,
+    conflictingRunPairs,
     overrideCount,
   };
 }

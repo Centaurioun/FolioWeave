@@ -1,16 +1,25 @@
 import React from 'react';
+import type { SharedEmphasisAction } from './r26/draftStateHelpers.ts';
 import { type IdmlStyleRecord, type StructuredArticle } from '../../packages/contracts/src/index.ts';
 import {
   type ArticleComposerMappingState,
   type ArticleEmphasisRequirements,
   type BlockDirectEmphasisKey,
-  suggestEmphasisStyleMappings,
-  type EmphasisStyleSuggestion,
   formatDirectEmphasisLabel,
   type IssueEmphasisPaletteState,
   type IssueEmphasisRequirements,
   type ResolvedArticleEmphasisState,
 } from './composerEmphasisPalette.ts';
+
+export function ComposerStyleOptions({ styles }: { styles: readonly IdmlStyleRecord[] }) {
+  const counts = new Map<string, number>();
+  for (const { name } of styles) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return styles.map(({ styleId, name }) => (
+    <option key={styleId} value={styleId}>
+      {counts.get(name)! > 1 ? `${name} · ${styleId}` : name}
+    </option>
+  ));
+}
 
 export interface ComposerEmphasisPaletteSectionProps {
   issueEmphasisRequirements: IssueEmphasisRequirements;
@@ -25,15 +34,74 @@ export interface ComposerEmphasisPaletteSectionProps {
   currentArticleOverrideCount: number;
   onUpdateIssueDirectEmphasis: (key: BlockDirectEmphasisKey, styleId: string) => void;
   onUpdateIssueCharacterStyleEmphasis: (styleName: string, styleId: string) => void;
-  onApplyEmphasisSuggestions: (articleId: string, suggestions: EmphasisStyleSuggestion) => void;
+  emphasisAction: SharedEmphasisAction;
   onToggleArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, enabled: boolean) => void;
   onUpdateArticleDirectEmphasisOverride: (articleId: string, key: BlockDirectEmphasisKey, styleId: string) => void;
   onToggleArticleCharacterStyleOverride: (articleId: string, styleName: string, enabled: boolean) => void;
   onUpdateArticleCharacterStyleOverride: (articleId: string, styleName: string, styleId: string) => void;
 }
 
+function suggestionSource(key: string) {
+  return key.startsWith('direct:')
+    ? formatDirectEmphasisLabel(key.slice('direct:'.length) as BlockDirectEmphasisKey)
+    : key.slice('character:'.length);
+}
+
+export function ComposerEmphasisSuggestions({ action, disabled, onApplied }: {
+  action: SharedEmphasisAction;
+  disabled: boolean;
+  onApplied?: (palette: IssueEmphasisPaletteState, message: string) => void;
+}) {
+  return (
+    <div className="space-y-1.5 border-t border-[#E7E2D8] pt-3 text-xs leading-5 text-[#57534E]">
+      <p className="font-semibold text-[#1C1917]">Stil adlarına göre boş eşlemeleri öner</p>
+      <p>Etkin makaleden gelen öneriler, aynı vurguyu kullanan tüm makalelerin ortak paletine eklenir. Mevcut seçimler korunur.</p>
+      {!action && <p>Öneriler için seçili makalelerin biçim raporları gerekiyor.</p>}
+      {action && (
+        <div role="status" className="space-y-1 break-words">
+          {Object.entries(action.basis).map(([key, basis]) => {
+            const styleId = key.startsWith('direct:')
+              ? action.direct[key.slice('direct:'.length) as BlockDirectEmphasisKey]
+              : action.characterStyles[key.slice('character:'.length)];
+            return (
+              <p key={key}>
+                {suggestionSource(key)} → {styleId} ({basis === 'exact-style-name' ? 'tam stil adı' : 'tam stil kimliği son eki'})
+              </p>
+            );
+          })}
+          {action.ambiguous.length > 0 && <p>Belirsiz eşleşmeler atlandı — {action.ambiguous.map(suggestionSource).join(', ')}</p>}
+          {action.protectedKeys.length > 0 && <p>Mevcut karakter stili korundu — {action.protectedKeys.map(formatDirectEmphasisLabel).join(', ')}</p>}
+          {action.combined.length > 0 && (
+            <p>Birlikte kullanılan vurgular için aynı karakter stilini elle seçin — {action.combined.map(suggestionSource).join(', ')}</p>
+          )}
+          {!action.count && <p>Uygulanabilecek başka öneri yok.</p>}
+        </div>
+      )}
+      <button
+        type="button"
+        disabled={disabled || !action?.count}
+        onClick={() => {
+          if (disabled || !action?.count) return;
+          const palette = action.apply();
+          const names = Object.values(action.basis).filter((basis) => basis === 'exact-style-name').length;
+          if (palette) onApplied?.(palette,
+            `Ortak palete ${action.count} eşleme eklendi (${names} tam stil adı, ${action.count - names} tam stil kimliği son eki).`
+          );
+        }}
+        className="inline-flex items-center rounded border border-[#D6CEBE] bg-white px-2 py-1 font-semibold text-[#9A3412] hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        Önerileri ortak palete uygula
+      </button>
+    </div>
+  );
+}
+
 export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSectionProps) {
-  const [suggestionFeedback, setSuggestionFeedback] = React.useState<{ articleId: string; text: string } | null>(null);
+  const [feedback, setFeedback] = React.useState<{
+    articleId: string;
+    palette: IssueEmphasisPaletteState;
+    message: string;
+  } | null>(null);
   const {
     issueEmphasisRequirements,
     issueEmphasisPalette,
@@ -47,7 +115,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
     currentArticleOverrideCount,
     onUpdateIssueDirectEmphasis,
     onUpdateIssueCharacterStyleEmphasis,
-    onApplyEmphasisSuggestions,
+    emphasisAction,
     onToggleArticleDirectEmphasisOverride,
     onUpdateArticleDirectEmphasisOverride,
     onToggleArticleCharacterStyleOverride,
@@ -96,11 +164,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                 onChange={(event) => onUpdateIssueDirectEmphasis(key, event.target.value)}
               >
                 <option value="">Stil seçilmedi</option>
-                {characterStyles.map((style) => (
-                  <option key={style.styleId} value={style.styleId}>
-                    {style.name}
-                  </option>
-                ))}
+                <ComposerStyleOptions styles={characterStyles} />
               </select>
             </div>
           );
@@ -128,11 +192,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                 onChange={(event) => onUpdateIssueCharacterStyleEmphasis(styleName, event.target.value)}
               >
                 <option value="">Stil seçilmedi</option>
-                {characterStyles.map((style) => (
-                  <option key={style.styleId} value={style.styleId}>
-                    {style.name}
-                  </option>
-                ))}
+                <ComposerStyleOptions styles={characterStyles} />
               </select>
             </div>
           );
@@ -143,8 +203,16 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
         currentArticleEmphasisRequirements &&
         (currentArticleEmphasisRequirements.directEmphasisKeys.length > 0 ||
           currentArticleEmphasisRequirements.characterStyles.length > 0) && (
-          <div className="space-y-2.5 border-t border-[#E7E2D8] pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-2.5">
+            <ComposerEmphasisSuggestions
+              action={emphasisAction}
+              disabled={disabled}
+              onApplied={(palette, message) => setFeedback({ articleId: currentArticle.articleId, palette, message })}
+            />
+            {feedback?.articleId === currentArticle.articleId && feedback.palette === issueEmphasisPalette && (
+              <p role="status" className="text-xs text-[#57534E]">{feedback.message}</p>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E2D8] pt-3">
               <p className="text-xs font-semibold text-[#1C1917]">
                 Etkin makale geçersiz kılmaları
               </p>
@@ -152,35 +220,6 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                 {currentArticleOverrideCount} özel geçersiz kılma
               </span>
             </div>
-            <p className="text-[11px] leading-4 text-[#625C56]">
-              Öneriler yalnızca eşsiz, tam stil adı veya stil kimliği son eki eşleşmelerine dayanır. Mevcut eşlemeler ve makale özel geçersiz kılmaları korunur.
-            </p>
-            <button
-              type="button"
-              disabled={disabled || characterStyles.length === 0}
-              onClick={() => {
-                const suggestions = suggestEmphasisStyleMappings({
-                  requirements: currentArticleEmphasisRequirements,
-                  characterStyles,
-                  existing: issueEmphasisPalette,
-                });
-                onApplyEmphasisSuggestions(currentArticle.articleId, suggestions);
-                const count = Object.keys(suggestions.direct).length + Object.keys(suggestions.characterStyles).length;
-                const nameCount = Object.values(suggestions.basis).filter((basis) => basis === 'exact-style-name').length;
-                const idCount = count - nameCount;
-                setSuggestionFeedback({
-                  articleId: currentArticle.articleId,
-                  text: `${count} boş eşleme önerisi uygulandı (${nameCount} tam stil adı, ${idCount} tam stil kimliği son eki); ${suggestions.ambiguous.length} belirsiz eşleşme atlandı.`,
-                });
-              }}
-              className="inline-flex items-center gap-1 rounded border border-[#D6CEBE] bg-white px-2 py-1 text-[11px] font-semibold text-[#9A3412] transition-colors hover:bg-[#FFF7ED] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9A3412] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Stil adlarına göre boş eşlemeleri öner
-            </button>
-            {suggestionFeedback?.articleId === currentArticle.articleId && (
-              <p role="status" className="text-[11px] leading-4 text-[#625C56]">{suggestionFeedback.text}</p>
-            )}
-
             {currentArticleEmphasisRequirements.directEmphasisKeys.map((key) => {
               const hasOverride =
                 currentArticleMapping?.emphasisOverrides?.direct !== undefined &&
@@ -244,11 +283,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                         }
                       >
                         <option value="">Stil seçilmedi</option>
-                        {characterStyles.map((style) => (
-                          <option key={style.styleId} value={style.styleId}>
-                            {style.name}
-                          </option>
-                        ))}
+                        <ComposerStyleOptions styles={characterStyles} />
                       </select>
                     </div>
                   ) : (
@@ -325,11 +360,7 @@ export function ComposerEmphasisPaletteSection(props: ComposerEmphasisPaletteSec
                         }
                       >
                         <option value="">Stil seçilmedi</option>
-                        {characterStyles.map((style) => (
-                          <option key={style.styleId} value={style.styleId}>
-                            {style.name}
-                          </option>
-                        ))}
+                        <ComposerStyleOptions styles={characterStyles} />
                       </select>
                     </div>
                   ) : (
@@ -376,6 +407,11 @@ export function ComposerEffectiveEmphasisSummary(props: ComposerEffectiveEmphasi
           </span>
         )}
       </div>
+      {resolvedEmphasis.conflictingRunPairs.map(({ key, styleName }) => (
+        <p key={`${key}:${styleName}`} role="alert" className="break-words font-semibold text-[#9A3412]">
+          {formatDirectEmphasisLabel(key)} ile {styleName} aynı metinde farklı stillere eşlenmiş. Bu makalede ikisi için aynı karakter stilini elle seçin.
+        </p>
+      ))}
       <ul className="space-y-1 font-mono-tabular">
         {emphasisRequirements.directEmphasisKeys.map((key) => {
           const entry = resolvedEmphasis.direct[key];

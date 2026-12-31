@@ -34,6 +34,7 @@ import {
   getActiveEditableStories,
   getStyleGroupKey,
   type IssueEmphasisPaletteState,
+  type ComposerArticleMappings,
   resolveArticleEmphasisState,
   resolveBlockStyleMapping,
   sanitizeEmphasisStyleMappings,
@@ -56,6 +57,9 @@ import {
   buildComposerMappingContextKey,
   suggestEmphasisStyleMappings,
 } from '../src/components/composerEmphasisPalette.ts';
+
+import { createSharedEmphasisAction } from '../src/components/r26/draftStateHelpers.ts';
+import { ComposerEffectiveEmphasisSummary, ComposerEmphasisSuggestions } from '../src/components/ComposerEmphasisControls.tsx';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -1898,6 +1902,213 @@ function makeRequestedCompositionArticle(
   };
 }
 
+const suggestionStyles: IdmlStyleRecord[] = [
+  { ...STYLES[4]!, styleId: 'CharacterStyle/StrongLabel', name: 'Kalın' },
+  { ...STYLES[4]!, styleId: 'CharacterStyle/Group/Bold', name: 'Different' },
+  { ...STYLES[4]!, styleId: 'CharacterStyle/Group/Italic', name: 'Slanted' },
+  { ...STYLES[4]!, styleId: 'CharacterStyle/BoldItalic', name: 'Bold Italic' },
+  { ...STYLES[4]!, styleId: 'CharacterStyle/Emphasis', name: 'Emphasis' },
+];
+
+async function suggestionArticle(articleId: string, bytes: Buffer) {
+  const article = await parseDocxBuffer(bytes, {
+    articleId, sourceFileId: `file-${articleId}`, fileName: `${articleId}.docx`,
+  });
+  const { contract } = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
+  return { article, contract };
+}
+
+test('shared suggestions use the displayed action, unique names before suffixes and invalidate the confirmation key', async () => {
+  const { article, contract } = await suggestionArticle('suggest', await buildInlineEmphasisAndNamedStyleDocx());
+  const articleMappings: ComposerArticleMappings = {
+    suggest: { targetStoryId: 's1', seededFromPlan: true, roleStyles: {} },
+  };
+  let palette = createEmptyIssueEmphasisPalette();
+  const options = {
+    currentArticleId: article.articleId, articles: [article], selectedArticleIds: [article.articleId],
+    contractFor: () => contract, articleMappings, palette, characterStyles: suggestionStyles,
+    setPalette: (update: (previous: IssueEmphasisPaletteState) => IssueEmphasisPaletteState) => {
+      palette = update(palette);
+    },
+  };
+  const proposalKey = () => buildProposalInputsKey({
+    mode: 'single', selectedArticleIds: [article.articleId], sourceIdmlFileId: 'idml-1', sourceHash: SHA_IDML,
+    projectId: 'proj-1', planId: 'plan-1', planVersion: 1, articleMappings,
+    articles: [{
+      article, lossReportDigest: SHA_B, blocks: article.segments, targetStoryId: 's1',
+      styleGroups: summarizeArticleStyleGroups(article.segments),
+      resolvedEmphasis: resolveArticleEmphasisState({
+        requirements: extractArticleEmphasisRequirements(article.segments, contract), issuePalette: palette,
+      }),
+    }],
+  });
+  const initialKey = proposalKey();
+  const action = createSharedEmphasisAction({
+    ...options, characterStyles: [...suggestionStyles, { ...STYLES[0]!, name: 'Bold' }],
+  });
+  assert.ok(action);
+  let message = '';
+  const control = ComposerEmphasisSuggestions({
+    action, disabled: false, onApplied: (_next, status) => { message = status; },
+  });
+  const html = renderToStaticMarkup(control);
+  assert.match(html, /ortak palete uygula/);
+  assert.match(html, /tam stil adı/);
+  assert.match(html, /stil kimliği son eki/);
+  assert.match(html, /CharacterStyle\/StrongLabel/);
+  const button = React.Children.toArray(control.props.children).find(
+    (child): child is React.ReactElement<{ onClick: () => void; disabled: boolean }> =>
+      React.isValidElement(child) && child.type === 'button'
+  );
+  assert.ok(button && !button.props.disabled);
+  assert.deepEqual(palette, createEmptyIssueEmphasisPalette());
+  button.props.onClick();
+  assert.match(message, /3 eşleme eklendi \(2 tam stil adı, 1 tam stil kimliği son eki\)/);
+  assert.deepEqual(palette, {
+    direct: { bold: 'CharacterStyle/StrongLabel', italic: 'CharacterStyle/Group/Italic' },
+    characterStyles: { Emphasis: 'CharacterStyle/Emphasis' },
+  });
+  assert.notEqual(proposalKey(), initialKey);
+  palette = { direct: { bold: 'CharacterStyle/Owner' }, characterStyles: {} };
+  button.props.onClick();
+  assert.deepEqual(palette, { direct: { bold: 'CharacterStyle/Owner' }, characterStyles: {} });
+  assert.equal(createSharedEmphasisAction({ ...options, contractFor: () => null }), null);
+  assert.equal(createSharedEmphasisAction({ ...options, contractFor: () => ({ ...contract, docxSha256: SHA_B }) }), null);
+  assert.equal(createSharedEmphasisAction({ ...options, currentArticleId: 'unselected' }), null);
+});
+
+test('shared suggestions protect existing palette entries, overrides and role or source-group choices in other articles', async () => {
+  const active = await suggestionArticle('active', await buildInlineEmphasisAndNamedStyleDocx());
+  const block = makeBlock(0, { inlineFormatting: { ...makeBlock(0).inlineFormatting, hasBold: true } });
+  const other = makeArticle('other', 'Diğer', [block]);
+  const contract = makeCompiledContract(other, [{
+    sourceBlockId: block.sourceBlockId, orderIndex: 0, kind: 'paragraph', role: block.role,
+    text: block.text, codePointCount: block.text.length, classification: 'supported-text',
+    runs: [{
+      id: 'r1', sourceOrder: 0, text: block.text, startUtf16: 0, endUtf16: block.text.length,
+      startCodePoint: 0, endCodePoint: block.text.length,
+      formatting: { bold: true, italic: false, underline: false, characterStyle: null },
+    }],
+    unsupportedConstructs: [],
+  }]);
+  for (const mappingKey of ['body', getStyleGroupKey('body', 'Normal')]) {
+    const articleMappings: ComposerArticleMappings = {
+      active: { targetStoryId: 's1', seededFromPlan: true, roleStyles: {},
+        emphasisOverrides: { direct: {}, characterStyles: { Emphasis: 'CharacterStyle/OwnerNote' } } },
+      other: { targetStoryId: 's2', seededFromPlan: true, roleStyles: {
+        [mappingKey]: { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: 'CharacterStyle/OwnerBold' },
+      } },
+    };
+    const original = structuredClone(articleMappings);
+    let palette: IssueEmphasisPaletteState = { direct: { italic: 'CharacterStyle/OwnerItalic' }, characterStyles: {} };
+    const action = createSharedEmphasisAction({
+      currentArticleId: 'active', articles: [active.article, other], selectedArticleIds: ['active', 'other'],
+      contractFor: (article) => article === other ? contract : active.contract,
+      characterStyles: suggestionStyles, articleMappings, palette, setPalette: (update) => { palette = update(palette); },
+    });
+    assert.ok(action);
+    action.apply();
+    assert.deepEqual(palette, { direct: { italic: 'CharacterStyle/OwnerItalic' }, characterStyles: {} });
+    assert.deepEqual(articleMappings, original);
+    assert.match(renderToStaticMarkup(ComposerEmphasisSuggestions({ action, disabled: false })), /mevcut karakter stili/i);
+  }
+});
+
+test('a combined named and direct run in any affected article stays manual without blocking independent suggestions', async () => {
+  const active = await suggestionArticle('active', await buildInlineEmphasisAndNamedStyleDocx());
+  const combined = await suggestionArticle('combined', await buildCombinedNamedStyleAndDirectEmphasisDocx());
+  const raw = suggestEmphasisStyleMappings({
+    requirements: extractArticleEmphasisRequirements(combined.article.segments, combined.contract),
+    characterStyles: suggestionStyles,
+    existing: createEmptyIssueEmphasisPalette(),
+  });
+  assert.deepEqual(raw.direct, { bold: 'CharacterStyle/StrongLabel', italic: 'CharacterStyle/Group/Italic' });
+  assert.deepEqual(raw.characterStyles, {});
+  for (const currentArticleId of ['active', 'combined']) {
+    let palette = createEmptyIssueEmphasisPalette();
+    const action = createSharedEmphasisAction({
+      currentArticleId, articles: [active.article, combined.article], selectedArticleIds: ['active', 'combined'],
+      contractFor: (article) => article === combined.article ? combined.contract : active.contract,
+      characterStyles: [...suggestionStyles, { ...STYLES[4]!, styleId: 'CharacterStyle/GroupB/Italic' }],
+      articleMappings: {}, palette, setPalette: (update) => { palette = update(palette); },
+    });
+    assert.ok(action);
+    const html = renderToStaticMarkup(ComposerEmphasisSuggestions({ action, disabled: false }));
+    assert.match(html, /belirsiz/i);
+    assert.match(html, /İtalik/);
+    assert.match(html, /Emphasis/);
+    assert.match(html, /aynı karakter stilini/);
+    action.apply();
+    assert.deepEqual(palette, { direct: { bold: 'CharacterStyle/StrongLabel' }, characterStyles: {} });
+  }
+});
+
+test('selecting an uncached article checks each newly combined run against retained shared defaults and its own overrides', async () => {
+  const bytes = await buildInlineEmphasisAndNamedStyleDocx();
+  const first = await suggestionArticle('first', bytes);
+  const secondZip = await JSZip.loadAsync(bytes);
+  const xml = await secondZip.file('word/document.xml')!.async('string');
+  secondZip.file('word/document.xml', xml
+    .replace('<w:b/>', '<w:rStyle w:val="Emphasis"/><w:b/>')
+    .replace('<w:i/>', '<w:rStyle w:val="Aside"/><w:i/>'));
+  const secondBytes = await secondZip.generateAsync({ type: 'nodebuffer' });
+  const second = await suggestionArticle('second', secondBytes);
+  const articles = [first.article, second.article];
+  const articleMappings: ComposerArticleMappings = Object.fromEntries(articles.map((article, index) => [
+    article.articleId, {
+      targetStoryId: `s${index}`, seededFromPlan: true,
+      roleStyles: Object.fromEntries(summarizeArticleStyleGroups(article.segments).map((group) => [
+        group.groupKey, { paragraphStyleId: 'ParagraphStyle/Body', characterStyleId: null },
+      ])),
+    },
+  ]));
+  let palette = createEmptyIssueEmphasisPalette();
+  const action = createSharedEmphasisAction({
+    currentArticleId: 'first', articles, selectedArticleIds: ['first'],
+    contractFor: (article) => article === first.article ? first.contract : null,
+    articleMappings, characterStyles: suggestionStyles, palette,
+    setPalette: (update) => { palette = update(palette); },
+  });
+  assert.ok(action);
+  action.apply();
+  const original = structuredClone(palette);
+  assert.equal(original.direct.bold, 'CharacterStyle/StrongLabel');
+  assert.equal(original.characterStyles.Emphasis, 'CharacterStyle/Emphasis');
+
+  const selected = {
+    selectedArticles: articles,
+    sortedBlocksByArticleId: new Map(articles.map((article) => [article.articleId, article.segments])),
+    roleSummariesByArticleId: new Map(articles.map((article) => [article.articleId, summarizeArticleRoles(article.segments)])),
+    compiledContractsByArticleId: new Map([['first', first.contract], ['second', second.contract]]),
+    activeEditableStoryIds: new Set(['s0', 's1']),
+    issueEmphasisPalette: palette,
+  };
+  const withAside = setArticleCharacterStyleOverride(articleMappings, 'second', 'Aside', palette.direct.italic!);
+  const readiness = evaluateArticleReadiness({ ...selected, articleMappings: withAside });
+  const conflict = readiness[1]!;
+  assert.equal(readiness[0]!.ready, true);
+  assert.equal(conflict.missingEmphasisCount, 0);
+  assert.equal(conflict.ready, false, 'different IDs on the same run must block confirmation');
+  assert.deepEqual(conflict.resolvedEmphasis.conflictingRunPairs, [{ key: 'bold', styleName: 'Emphasis' }]);
+  const html = renderToStaticMarkup(React.createElement(ComposerEffectiveEmphasisSummary, {
+    articleTitle: second.article.title, emphasisRequirements: conflict.emphasisRequirements,
+    resolvedEmphasis: conflict.resolvedEmphasis, stylesById: new Map(),
+  }));
+  assert.match(html, /role="alert"[^>]*>[^<]*Kalın \(bold\)[^<]*Emphasis[^<]*aynı karakter stilini elle seçin/);
+  assert.throws(() => buildIssueCompositionProposal({
+    projectId: 'proj-1', sourceIdml: IDML_SOURCES[0]!, plan: makePlan(articles), mode: 'issue',
+    articleReadiness: readiness, articleMappings: withAside, issueEmphasisPalette: palette,
+    compiledContractsByArticleId: selected.compiledContractsByArticleId, idempotencyKey: 'combined-conflict',
+  }), /COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:second/);
+
+  const fixed = setArticleCharacterStyleOverride(withAside, 'second', 'Emphasis', palette.direct.bold!);
+  const corrected = evaluateArticleReadiness({ ...selected, articleMappings: fixed });
+  assert.deepEqual(corrected.map((item) => item.ready), [true, true]);
+  assert.deepEqual(corrected[1]!.resolvedEmphasis.conflictingRunPairs, []);
+  assert.equal(corrected[0]!.resolvedEmphasis.mappings?.characterStyles?.Emphasis, 'CharacterStyle/Emphasis');
+  assert.deepEqual(palette, original);
+});
+
 test('synthetic DOCX named style and direct emphasis expose both Composer mappings and require one explicit composite target', async () => {
   const docxBytes = await buildCombinedNamedStyleAndDirectEmphasisDocx();
   const article = await parseDocxBuffer(docxBytes, {
@@ -2430,7 +2641,11 @@ test('EditableIssueComposerPanel renders shared issue emphasis palette, per-arti
       onSourceIdmlFileIdChange: () => {},
       articles: [article],
       activeStories: [makeStory('u1a4')],
-      styles: STYLES,
+      styles: [
+        ...STYLES,
+        { ...STYLES[4]!, styleId: 'CharacterStyle/A/Bold', name: 'Bold' },
+        { ...STYLES[4]!, styleId: 'CharacterStyle/B/Bold', name: 'Bold' },
+      ],
       confirmed: false,
       onConfirmationChange: () => {},
       onCompose: () => {},
@@ -2445,7 +2660,12 @@ test('EditableIssueComposerPanel renders shared issue emphasis palette, per-arti
   assert.match(html, /İtalik \(italic\)/);
   assert.match(html, /id="issue-emphasis-direct-bold"/);
   assert.match(html, /id="issue-emphasis-direct-italic"/);
+  assert.match(html, /<option value="CharacterStyle\/A\/Bold">Bold · CharacterStyle\/A\/Bold<\/option>/);
+  assert.match(html, /<option value="CharacterStyle\/B\/Bold">Bold · CharacterStyle\/B\/Bold<\/option>/);
+  assert.match(html, /<option value="CharacterStyle\/Italic">Italic_Emphasis<\/option>/);
   assert.match(html, /Stil adlarına göre boş eşlemeleri öner/);
+  assert.match(html, /ortak palete uygula/);
+  assert.match(html, /<button[^>]+disabled=""[^>]*>[^<]*ortak palete uygula/);
   assert.match(html, /Etkin makale geçersiz kılmaları/);
   assert.match(html, /Bu makale için geçersiz kıl/);
   // Column 3 renders effective emphasis summary

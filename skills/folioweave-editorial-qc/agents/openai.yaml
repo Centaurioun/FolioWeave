@@ -1,0 +1,4 @@
+interface:
+  display_name: "FolioWeave Editorial QC"
+  short_description: "Audit prose fidelity, image/font QC, TOC convergence, 3-way revisions, and native proofs"
+  default_prompt: "Use $folioweave-editorial-qc to audit the latest issue run, native stages, image/TOC QC, and rendered proofs."
