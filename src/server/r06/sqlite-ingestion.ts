@@ -29,6 +29,29 @@ export interface PublishAcceptedSourceParams {
   targetArtifactStore?: LocalArtifactStore;
 }
 
+export interface IngestPublishedSourceRequest {
+  projectId: string;
+  originalName: string;
+  artifact: NativeArtifactMetadata;
+  isSampleData: boolean;
+  source?: { bytes?: Buffer; sourceFilePath?: string };
+}
+
+export interface IngestFilePathRequest {
+  projectId: string;
+  originalName: string;
+  sourceFilePath: string;
+  isSampleData: boolean;
+  targetArtifactStore?: LocalArtifactStore;
+}
+
+export interface IngestBufferRequest {
+  projectId: string;
+  originalName: string;
+  buffer: Buffer;
+  isSampleData: boolean;
+}
+
 export interface SqliteIngestionHost {
   assertWritable: () => void;
   requireStatements: () => PreparedStatements;
@@ -53,716 +76,500 @@ export interface IngestSourceResult {
   designDnaExtraction?: AutoDesignDnaExtractionStatus;
 }
 
-export async function ingestPublishedSourceImpl(
-  host: SqliteIngestionHost,
-  projectId: string,
-  originalName: string,
-  artifact: NativeArtifactMetadata,
-  isSampleData: boolean,
-  source?: { bytes?: Buffer; sourceFilePath?: string },
-): Promise<IngestSourceResult> {
-  host.assertWritable();
+type SourceFileCategory = 'indd' | 'idml' | 'docx' | 'pdf' | 'png' | 'jpeg';
+
+interface BaseIngestionContext {
+  fileId: string;
+  projectId: string;
+  originalName: string;
+  sanitizedName: string;
+  category: SourceFileCategory;
+  uploadedAt: string;
+  isSampleData: boolean;
+}
+
+interface FileRecordSeed extends BaseIngestionContext {
+  sizeBytes: number;
+  sha256: string;
+}
+
+interface SourcePersistenceAdapter {
+  readMetaAndBytesForParsing: () => Promise<{ buffer: Buffer; sha256: string; sizeBytes: number }>;
+  readMetaOnly: () => { sha256: string; sizeBytes: number };
+  persistAccepted: (
+    record: UploadedFileRecord,
+    extras?: PublishAcceptedSourceParams['extras'],
+  ) => Promise<NativeArtifactMetadata | undefined>;
+  includeArtifactInResult: boolean;
+  catchReadErrorsAsRejected: boolean;
+}
+
+const EXTENSION_CATEGORY: Record<string, SourceFileCategory> = {
+  '.indd': 'indd',
+  '.indt': 'indd',
+  '.idml': 'idml',
+  '.zip': 'idml',
+  '.docx': 'docx',
+  '.pdf': 'pdf',
+  '.png': 'png',
+  '.jpg': 'jpeg',
+  '.jpeg': 'jpeg',
+};
+
+const HEADER_CHECKS: Partial<
+  Record<
+    SourceFileCategory,
+    {
+      magic: Buffer;
+      sniffFile: (filePath: string) => boolean;
+      errorMessage: string;
+    }
+  >
+> = {
+  pdf: {
+    magic: Buffer.from('%PDF-', 'ascii'),
+    sniffFile: sniffPdfHeaderFromFile,
+    errorMessage: 'GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.',
+  },
+  png: {
+    magic: PNG_MAGIC,
+    sniffFile: sniffPngHeaderFromFile,
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.',
+  },
+  jpeg: {
+    magic: JPEG_MAGIC,
+    sniffFile: sniffJpegHeaderFromFile,
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.',
+  },
+};
+
+function assertProjectExists(host: SqliteIngestionHost, projectId: string): void {
   const stmts = host.requireStatements();
   if (!stmts.getProject.get(projectId)) {
     throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
   }
-  if (artifact.kind !== 'source' || artifact.projectId !== projectId || !SAFE_ARTIFACT_ID.test(artifact.artifactId)) {
+}
+
+function assertValidPublishedArtifact(artifact: NativeArtifactMetadata, projectId: string): void {
+  if (artifact.kind !== 'source') {
     throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
   }
+  if (artifact.projectId !== projectId) {
+    throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+  }
+  if (!SAFE_ARTIFACT_ID.test(artifact.artifactId)) {
+    throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+  }
+}
 
-  const sanitizedName = host.sanitizeFilename(originalName);
-  const lower = sanitizedName.toLowerCase();
-  if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+function extractExtension(sanitizedName: string): string {
+  const dotIndex = sanitizedName.lastIndexOf('.');
+  return dotIndex >= 0 ? sanitizedName.slice(dotIndex).toLowerCase() : '';
+}
+
+function classifySourceFile(sanitizedName: string): SourceFileCategory {
+  const category = EXTENSION_CATEGORY[extractExtension(sanitizedName)];
+  if (!category) {
     throw new Error(
       `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
     );
   }
+  return category;
+}
 
-  const resolveBytesForParsing = async (): Promise<Buffer> => {
-    if (source?.bytes) return source.bytes;
-    if (source?.sourceFilePath) return readPrivateSourceFileSync(source.sourceFilePath);
-    const store = host.resolveArtifactStoreForId(artifact.artifactId);
-    if (!store) throw new Error('Artifact store is unavailable');
-    return store.read(artifact.artifactId);
+function createBaseIngestionContext(
+  host: SqliteIngestionHost,
+  params: { projectId: string; originalName: string; isSampleData: boolean },
+): BaseIngestionContext {
+  const sanitizedName = host.sanitizeFilename(params.originalName);
+  const category = classifySourceFile(sanitizedName);
+  return {
+    fileId: `file-${crypto.randomUUID().slice(0, 8)}`,
+    projectId: params.projectId,
+    originalName: params.originalName,
+    sanitizedName,
+    category,
+    uploadedAt: new Date().toISOString(),
+    isSampleData: params.isSampleData,
   };
+}
 
-  if (lower.endsWith('.pdf')) {
-    const hasValidPdfHeader = source?.bytes
-      ? source.bytes.length >= 5 && source.bytes.subarray(0, 5).toString('ascii') === '%PDF-'
-      : source?.sourceFilePath
-        ? sniffPdfHeaderFromFile(source.sourceFilePath)
-        : (await resolveBytesForParsing()).subarray(0, 5).toString('ascii') === '%PDF-';
-    if (!hasValidPdfHeader) {
-      throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-    }
-  }
-  if (lower.endsWith('.png')) {
-    const hasValidPngHeader = source?.bytes
-      ? source.bytes.length >= PNG_MAGIC.length && source.bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)
-      : source?.sourceFilePath
-        ? sniffPngHeaderFromFile(source.sourceFilePath)
-        : (await resolveBytesForParsing()).subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC);
-    if (!hasValidPngHeader) {
-      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
-    }
-  }
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-    const hasValidJpegHeader = source?.bytes
-      ? source.bytes.length >= JPEG_MAGIC.length && source.bytes.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)
-      : source?.sourceFilePath
-        ? sniffJpegHeaderFromFile(source.sourceFilePath)
-        : (await resolveBytesForParsing()).subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC);
-    if (!hasValidJpegHeader) {
-      throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
-    }
-  }
+function hasBufferMagic(buffer: Buffer, magic: Buffer): boolean {
+  if (buffer.length < magic.length) return false;
+  return buffer.subarray(0, magic.length).equals(magic);
+}
 
-  const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
-  const uploadedAt = new Date().toISOString();
-  const sha256 = artifact.sha256;
-  const sizeBytes = artifact.sizeBytes;
+function assertBufferHeaderValid(category: SourceFileCategory, buffer: Buffer): void {
+  const rule = HEADER_CHECKS[category];
+  if (!rule) return;
+  if (!hasBufferMagic(buffer, rule.magic)) {
+    throw new Error(rule.errorMessage);
+  }
+}
 
-  const persistFile = (
-    record: UploadedFileRecord,
-    artifactId: string | null,
-    extras?: { idmlReport?: IdmlInspectionReport; article?: StructuredArticle },
-  ) => {
-    host.runWriteTransaction(() => {
-      const s = host.requireStatements();
-      s.insertFile.run(
-        record.fileId,
-        record.projectId,
-        artifactId,
-        record.sha256,
-        record.sizeBytes,
-        record.kind,
-        JSON.stringify(record),
+function assertFileHeaderValid(category: SourceFileCategory, sourceFilePath: string): void {
+  const rule = HEADER_CHECKS[category];
+  if (!rule) return;
+  if (!rule.sniffFile(sourceFilePath)) {
+    throw new Error(rule.errorMessage);
+  }
+}
+
+async function assertPublishedHeaderValid(
+  category: SourceFileCategory,
+  resolveBytes: () => Promise<Buffer>,
+  source?: { bytes?: Buffer; sourceFilePath?: string },
+): Promise<void> {
+  const rule = HEADER_CHECKS[category];
+  if (!rule) return;
+  if (source?.bytes) {
+    assertBufferHeaderValid(category, source.bytes);
+    return;
+  }
+  if (source?.sourceFilePath) {
+    assertFileHeaderValid(category, source.sourceFilePath);
+    return;
+  }
+  assertBufferHeaderValid(category, await resolveBytes());
+}
+
+type FileRecordDetails = Pick<
+  UploadedFileRecord,
+  'kind' | 'mimeType' | 'status' | 'proofKind' | 'statusMessage'
+>;
+
+function createFileRecord(seed: FileRecordSeed, details: FileRecordDetails): UploadedFileRecord {
+  return {
+    fileId: seed.fileId,
+    projectId: seed.projectId,
+    originalName: seed.originalName,
+    sanitizedName: seed.sanitizedName,
+    sizeBytes: seed.sizeBytes,
+    sha256: seed.sha256,
+    uploadedAt: seed.uploadedAt,
+    isSampleData: seed.isSampleData,
+    ...details,
+  };
+}
+
+function buildUnsupportedInddRecord(seed: FileRecordSeed): UploadedFileRecord {
+  return createFileRecord(seed, {
+    kind: 'unsupported',
+    mimeType: 'application/x-indesign',
+    status: 'unsupported',
+    proofKind: 'none',
+    statusMessage:
+      'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
+  });
+}
+
+function buildRejectedRecord(
+  seed: FileRecordSeed,
+  kind: 'idml' | 'docx',
+  err: unknown,
+): UploadedFileRecord {
+  return createFileRecord(seed, {
+    kind,
+    mimeType: 'application/octet-stream',
+    status: 'rejected',
+    proofKind: 'none',
+    statusMessage: (err as Error).message,
+  });
+}
+
+function buildAcceptedIdmlRecord(seed: FileRecordSeed, report: IdmlInspectionReport): UploadedFileRecord {
+  const statusMessage =
+    report.findings.length > 0
+      ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
+      : 'IDML yapısal olarak eksiksiz ayrıştırıldı.';
+  return createFileRecord(seed, {
+    kind: 'idml',
+    mimeType: 'application/vnd.adobe.indesign-idml-package',
+    status: report.status,
+    proofKind: 'approximate-structural-idml',
+    statusMessage,
+  });
+}
+
+function buildAcceptedDocxRecord(seed: FileRecordSeed, article: StructuredArticle): UploadedFileRecord {
+  const status = article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed';
+  return createFileRecord(seed, {
+    kind: 'docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    status,
+    proofKind: 'none',
+    statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
+  });
+}
+
+function buildPdfRecord(seed: FileRecordSeed): UploadedFileRecord {
+  return createFileRecord(seed, {
+    kind: 'pdf',
+    mimeType: 'application/pdf',
+    status: 'parsed',
+    proofKind: 'source-proof-pdf',
+    statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
+  });
+}
+
+function buildImageRecord(seed: FileRecordSeed): UploadedFileRecord {
+  const mimeType = seed.category === 'png' ? 'image/png' : 'image/jpeg';
+  return createFileRecord(seed, {
+    kind: 'image',
+    mimeType,
+    status: 'parsed',
+    proofKind: 'none',
+    statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
+  });
+}
+
+function persistPublishedAcceptedFile(
+  host: SqliteIngestionHost,
+  record: UploadedFileRecord,
+  artifactId: string,
+  extras?: PublishAcceptedSourceParams['extras'],
+): void {
+  host.runWriteTransaction(() => {
+    const s = host.requireStatements();
+    s.insertFile.run(
+      record.fileId,
+      record.projectId,
+      artifactId,
+      record.sha256,
+      record.sizeBytes,
+      record.kind,
+      JSON.stringify(record),
+    );
+    if (extras?.idmlReport) {
+      s.insertIdmlReport.run(record.fileId, extras.idmlReport.sha256, JSON.stringify(extras.idmlReport));
+    }
+    if (extras?.article) {
+      s.insertArticle.run(
+        extras.article.articleId,
+        extras.article.sourceFileId,
+        extras.article.sourceSha256,
+        JSON.stringify(extras.article),
       );
-      if (extras?.idmlReport) {
-        s.insertIdmlReport.run(record.fileId, extras.idmlReport.sha256, JSON.stringify(extras.idmlReport));
-      }
-      if (extras?.article) {
-        s.insertArticle.run(
-          extras.article.articleId,
-          extras.article.sourceFileId,
-          extras.article.sourceSha256,
-          JSON.stringify(extras.article),
-        );
-      }
+    }
+  });
+  host.recordActiveBlob(record.sizeBytes);
+}
+
+async function resolvePublishedBytesForParsing(
+  host: SqliteIngestionHost,
+  artifactId: string,
+  source?: { bytes?: Buffer; sourceFilePath?: string },
+): Promise<Buffer> {
+  if (source?.bytes) return source.bytes;
+  if (source?.sourceFilePath) return readPrivateSourceFileSync(source.sourceFilePath);
+  const store = host.resolveArtifactStoreForId(artifactId);
+  if (!store) throw new Error('Artifact store is unavailable');
+  return store.read(artifactId);
+}
+
+async function parseIdmlWithRejection(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<{ seed: FileRecordSeed; report: IdmlInspectionReport }> {
+  const loaded = adapter.catchReadErrorsAsRejected ? null : await adapter.readMetaAndBytesForParsing();
+  const meta = loaded ?? adapter.readMetaOnly();
+  const seed: FileRecordSeed = { ...base, sha256: meta.sha256, sizeBytes: meta.sizeBytes };
+  try {
+    const buffer = loaded ? loaded.buffer : (await adapter.readMetaAndBytesForParsing()).buffer;
+    const report = await inspectIdmlBuffer(buffer, {
+      fileId: base.fileId,
+      fileName: base.sanitizedName,
+      isSampleData: base.isSampleData,
     });
-    if (artifactId !== null) {
-      host.recordActiveBlob(record.sizeBytes);
-    }
+    return { seed, report };
+  } catch (err) {
+    host.persistMetadataOnlyFile(buildRejectedRecord(seed, 'idml', err));
+    throw err;
+  }
+}
+
+async function parseDocxWithRejection(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<{ seed: FileRecordSeed; article: StructuredArticle }> {
+  const loaded = adapter.catchReadErrorsAsRejected ? null : await adapter.readMetaAndBytesForParsing();
+  const meta = loaded ?? adapter.readMetaOnly();
+  const seed: FileRecordSeed = { ...base, sha256: meta.sha256, sizeBytes: meta.sizeBytes };
+  const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    const buffer = loaded ? loaded.buffer : (await adapter.readMetaAndBytesForParsing()).buffer;
+    const article = await parseDocxBuffer(buffer, {
+      articleId,
+      sourceFileId: base.fileId,
+      fileName: base.sanitizedName,
+      isSampleData: base.isSampleData,
+    });
+    return { seed, article };
+  } catch (err) {
+    host.persistMetadataOnlyFile(buildRejectedRecord(seed, 'docx', err));
+    throw err;
+  }
+}
+
+function ingestInddSource(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): IngestSourceResult {
+  const meta = adapter.readMetaOnly();
+  const record = buildUnsupportedInddRecord({ ...base, sha256: meta.sha256, sizeBytes: meta.sizeBytes });
+  host.persistMetadataOnlyFile(record);
+  return { file: record };
+}
+
+async function ingestIdmlSource(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<IngestSourceResult> {
+  const { seed, report } = await parseIdmlWithRejection(host, base, adapter);
+  const record = buildAcceptedIdmlRecord(seed, report);
+  const artifact = await adapter.persistAccepted(record, { idmlReport: report });
+  const designDnaExtraction = host.runAutoDesignDnaExtraction(base.projectId, base.isSampleData, report);
+  if (adapter.includeArtifactInResult) {
+    return { file: record, idmlReport: report, artifact, designDnaExtraction };
+  }
+  return { file: record, idmlReport: report, designDnaExtraction };
+}
+
+async function ingestDocxSource(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<IngestSourceResult> {
+  const { seed, article } = await parseDocxWithRejection(host, base, adapter);
+  const record = buildAcceptedDocxRecord(seed, article);
+  const artifact = await adapter.persistAccepted(record, { article });
+  if (adapter.includeArtifactInResult) {
+    return { file: record, article, artifact };
+  }
+  return { file: record, article };
+}
+
+async function ingestPdfSource(
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<IngestSourceResult> {
+  const meta = adapter.readMetaOnly();
+  const record = buildPdfRecord({ ...base, sha256: meta.sha256, sizeBytes: meta.sizeBytes });
+  const artifact = await adapter.persistAccepted(record);
+  return adapter.includeArtifactInResult ? { file: record, artifact } : { file: record };
+}
+
+async function ingestImageSource(
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<IngestSourceResult> {
+  const meta = adapter.readMetaOnly();
+  const record = buildImageRecord({ ...base, sha256: meta.sha256, sizeBytes: meta.sizeBytes });
+  const artifact = await adapter.persistAccepted(record);
+  return adapter.includeArtifactInResult ? { file: record, artifact } : { file: record };
+}
+
+async function dispatchSourceIngestion(
+  host: SqliteIngestionHost,
+  base: BaseIngestionContext,
+  adapter: SourcePersistenceAdapter,
+): Promise<IngestSourceResult> {
+  if (base.category === 'indd') return ingestInddSource(host, base, adapter);
+  if (base.category === 'idml') return ingestIdmlSource(host, base, adapter);
+  if (base.category === 'docx') return ingestDocxSource(host, base, adapter);
+  if (base.category === 'pdf') return ingestPdfSource(base, adapter);
+  return ingestImageSource(base, adapter);
+}
+
+export async function ingestPublishedSourceImpl(
+  host: SqliteIngestionHost,
+  request: IngestPublishedSourceRequest,
+): Promise<IngestSourceResult> {
+  host.assertWritable();
+  assertProjectExists(host, request.projectId);
+  assertValidPublishedArtifact(request.artifact, request.projectId);
+  const base = createBaseIngestionContext(host, request);
+  const resolveBytes = () => resolvePublishedBytesForParsing(host, request.artifact.artifactId, request.source);
+  await assertPublishedHeaderValid(base.category, resolveBytes, request.source);
+
+  const adapter: SourcePersistenceAdapter = {
+    readMetaAndBytesForParsing: async () => ({
+      buffer: await resolveBytes(),
+      sha256: request.artifact.sha256,
+      sizeBytes: request.artifact.sizeBytes,
+    }),
+    readMetaOnly: () => ({
+      sha256: request.artifact.sha256,
+      sizeBytes: request.artifact.sizeBytes,
+    }),
+    persistAccepted: async (record, extras) => {
+      persistPublishedAcceptedFile(host, record, request.artifact.artifactId, extras);
+      return undefined;
+    },
+    includeArtifactInResult: false,
+    catchReadErrorsAsRejected: true,
   };
-
-  if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'unsupported',
-      mimeType: 'application/x-indesign',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'unsupported',
-      proofKind: 'none',
-      statusMessage:
-        'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
-      isSampleData,
-    };
-    persistFile(record, null);
-    return { file: record };
-  }
-
-  if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
-    try {
-      const buffer = await resolveBytesForParsing();
-      const report = await inspectIdmlBuffer(buffer, {
-        fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'idml',
-        mimeType: 'application/vnd.adobe.indesign-idml-package',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: report.status,
-        proofKind: 'approximate-structural-idml',
-        statusMessage:
-          report.findings.length > 0
-            ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
-            : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
-        isSampleData,
-      };
-      persistFile(record, artifact.artifactId, { idmlReport: report });
-      const designDnaExtraction = host.runAutoDesignDnaExtraction(projectId, isSampleData, report);
-      return { file: record, idmlReport: report, designDnaExtraction };
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'idml',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      persistFile(record, null);
-      throw err;
-    }
-  }
-
-  if (lower.endsWith('.docx')) {
-    try {
-      const buffer = await resolveBytesForParsing();
-      const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-      const article = await parseDocxBuffer(buffer, {
-        articleId,
-        sourceFileId: fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'docx',
-        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
-        proofKind: 'none',
-        statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
-        isSampleData,
-      };
-      persistFile(record, artifact.artifactId, { article });
-      return { file: record, article };
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'docx',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      persistFile(record, null);
-      throw err;
-    }
-  }
-
-  if (lower.endsWith('.pdf')) {
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'source-proof-pdf',
-      statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-      isSampleData,
-    };
-    persistFile(record, artifact.artifactId);
-    return { file: record };
-  }
-
-  if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'image',
-      mimeType,
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'none',
-      statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-      isSampleData,
-    };
-    persistFile(record, artifact.artifactId);
-    return { file: record };
-  }
-
-  throw new Error(
-    `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
-  );
+  return dispatchSourceIngestion(host, base, adapter);
 }
 
 export async function ingestFilePathImpl(
   host: SqliteIngestionHost,
-  projectId: string,
-  originalName: string,
-  sourceFilePath: string,
-  isSampleData: boolean,
-  targetArtifactStore?: LocalArtifactStore,
+  request: IngestFilePathRequest,
 ): Promise<IngestSourceResult> {
-  const stmts = host.requireStatements();
-  if (!stmts.getProject.get(projectId)) {
-    throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
-  }
+  assertProjectExists(host, request.projectId);
+  const base = createBaseIngestionContext(host, request);
+  assertFileHeaderValid(base.category, request.sourceFilePath);
 
-  const sanitizedName = host.sanitizeFilename(originalName);
-  const lower = sanitizedName.toLowerCase();
-  if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
-    throw new Error(
-      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
-    );
-  }
-  if (lower.endsWith('.pdf') && !sniffPdfHeaderFromFile(sourceFilePath)) {
-    throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-  }
-  if (lower.endsWith('.png') && !sniffPngHeaderFromFile(sourceFilePath)) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
-  }
-  if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && !sniffJpegHeaderFromFile(sourceFilePath)) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
-  }
-
-  const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
-  const uploadedAt = new Date().toISOString();
-
-  if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-    const { sha256, sizeBytes } = hashPrivateSourceFileSync(sourceFilePath);
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'unsupported',
-      mimeType: 'application/x-indesign',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'unsupported',
-      proofKind: 'none',
-      statusMessage:
-        'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
-      isSampleData,
-    };
-    host.persistMetadataOnlyFile(record);
-    return { file: record };
-  }
-
-  if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
-    const buffer = readPrivateSourceFileSync(sourceFilePath);
-    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-    const sizeBytes = buffer.byteLength;
-    let report: IdmlInspectionReport;
-    try {
-      report = await inspectIdmlBuffer(buffer, {
-        fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'idml',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      host.persistMetadataOnlyFile(record);
-      throw err;
-    }
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'idml',
-      mimeType: 'application/vnd.adobe.indesign-idml-package',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: report.status,
-      proofKind: 'approximate-structural-idml',
-      statusMessage:
-        report.findings.length > 0
-          ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
-          : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
-      isSampleData,
-    };
-    const artifact = await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { sourceFilePath },
-      extras: { idmlReport: report },
-      targetArtifactStore,
-    });
-    const designDnaExtraction = host.runAutoDesignDnaExtraction(projectId, isSampleData, report);
-    return { file: record, idmlReport: report, artifact, designDnaExtraction };
-  }
-
-  if (lower.endsWith('.docx')) {
-    const buffer = readPrivateSourceFileSync(sourceFilePath);
-    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-    const sizeBytes = buffer.byteLength;
-    const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-    let article: StructuredArticle;
-    try {
-      article = await parseDocxBuffer(buffer, {
-        articleId,
-        sourceFileId: fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'docx',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      host.persistMetadataOnlyFile(record);
-      throw err;
-    }
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'docx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
-      proofKind: 'none',
-      statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
-      isSampleData,
-    };
-    const artifact = await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { sourceFilePath },
-      extras: { article },
-      targetArtifactStore,
-    });
-    return { file: record, article, artifact };
-  }
-
-  const { sha256, sizeBytes } = hashPrivateSourceFileSync(sourceFilePath);
-  if (lower.endsWith('.pdf')) {
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'source-proof-pdf',
-      statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-      isSampleData,
-    };
-    const artifact = await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { sourceFilePath },
-      targetArtifactStore,
-    });
-    return { file: record, artifact };
-  }
-
-  if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'image',
-      mimeType,
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'none',
-      statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-      isSampleData,
-    };
-    const artifact = await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { sourceFilePath },
-      targetArtifactStore,
-    });
-    return { file: record, artifact };
-  }
-
-  throw new Error(
-    `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
-  );
+  const adapter: SourcePersistenceAdapter = {
+    readMetaAndBytesForParsing: async () => {
+      const buffer = readPrivateSourceFileSync(request.sourceFilePath);
+      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      return { buffer, sha256, sizeBytes: buffer.byteLength };
+    },
+    readMetaOnly: () => hashPrivateSourceFileSync(request.sourceFilePath),
+    persistAccepted: (record, extras) =>
+      host.publishAndPersistAcceptedSource({
+        projectId: request.projectId,
+        record,
+        input: { sourceFilePath: request.sourceFilePath },
+        extras,
+        targetArtifactStore: request.targetArtifactStore,
+      }),
+    includeArtifactInResult: true,
+    catchReadErrorsAsRejected: false,
+  };
+  return dispatchSourceIngestion(host, base, adapter);
 }
 
 export async function ingestBufferImpl(
   host: SqliteIngestionHost,
-  projectId: string,
-  originalName: string,
-  buffer: Buffer,
-  isSampleData: boolean,
+  request: IngestBufferRequest,
 ): Promise<IngestSourceResult> {
   host.assertWritable();
-  const stmts = host.requireStatements();
-  if (!stmts.getProject.get(projectId)) {
-    throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
-  }
+  assertProjectExists(host, request.projectId);
+  const base = createBaseIngestionContext(host, request);
+  assertBufferHeaderValid(base.category, request.buffer);
 
-  const sanitizedName = host.sanitizeFilename(originalName);
-  const lower = sanitizedName.toLowerCase();
-  if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
-    throw new Error(
-      `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
-    );
-  }
-  if (lower.endsWith('.pdf') && (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-')) {
-    throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
-  }
-  if (lower.endsWith('.png') && (buffer.length < PNG_MAGIC.length || !buffer.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
-  }
-  if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && (buffer.length < JPEG_MAGIC.length || !buffer.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
-  }
-
-  const immutableBytes = Buffer.from(buffer);
+  const immutableBytes = Buffer.from(request.buffer);
   const sha256 = crypto.createHash('sha256').update(immutableBytes).digest('hex');
   const sizeBytes = immutableBytes.byteLength;
-  const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
-  const uploadedAt = new Date().toISOString();
 
-  if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'unsupported',
-      mimeType: 'application/x-indesign',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'unsupported',
-      proofKind: 'none',
-      statusMessage:
-        'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
-      isSampleData,
-    };
-    host.persistMetadataOnlyFile(record);
-    return { file: record };
-  }
-
-  if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
-    let report: IdmlInspectionReport;
-    try {
-      report = await inspectIdmlBuffer(immutableBytes, {
-        fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'idml',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      host.persistMetadataOnlyFile(record);
-      throw err;
-    }
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'idml',
-      mimeType: 'application/vnd.adobe.indesign-idml-package',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: report.status,
-      proofKind: 'approximate-structural-idml',
-      statusMessage:
-        report.findings.length > 0
-          ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
-          : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
-      isSampleData,
-    };
-    await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { bytes: immutableBytes },
-      extras: { idmlReport: report },
-    });
-    const designDnaExtraction = host.runAutoDesignDnaExtraction(projectId, isSampleData, report);
-    return { file: record, idmlReport: report, designDnaExtraction };
-  }
-
-  if (lower.endsWith('.docx')) {
-    const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-    let article: StructuredArticle;
-    try {
-      article = await parseDocxBuffer(immutableBytes, {
-        articleId,
-        sourceFileId: fileId,
-        fileName: sanitizedName,
-        isSampleData,
-      });
-    } catch (err) {
-      const record: UploadedFileRecord = {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        kind: 'docx',
-        mimeType: 'application/octet-stream',
-        sizeBytes,
-        sha256,
-        uploadedAt,
-        status: 'rejected',
-        proofKind: 'none',
-        statusMessage: (err as Error).message,
-        isSampleData,
-      };
-      host.persistMetadataOnlyFile(record);
-      throw err;
-    }
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'docx',
-      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
-      proofKind: 'none',
-      statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
-      isSampleData,
-    };
-    await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { bytes: immutableBytes },
-      extras: { article },
-    });
-    return { file: record, article };
-  }
-
-  if (lower.endsWith('.pdf')) {
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'pdf',
-      mimeType: 'application/pdf',
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'source-proof-pdf',
-      statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-      isSampleData,
-    };
-    await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { bytes: immutableBytes },
-    });
-    return { file: record };
-  }
-
-  if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-    const record: UploadedFileRecord = {
-      fileId,
-      projectId,
-      originalName,
-      sanitizedName,
-      kind: 'image',
-      mimeType,
-      sizeBytes,
-      sha256,
-      uploadedAt,
-      status: 'parsed',
-      proofKind: 'none',
-      statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-      isSampleData,
-    };
-    await host.publishAndPersistAcceptedSource({
-      projectId,
-      record,
-      input: { bytes: immutableBytes },
-    });
-    return { file: record };
-  }
-
-  throw new Error(
-    `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`,
-  );
+  const adapter: SourcePersistenceAdapter = {
+    readMetaAndBytesForParsing: async () => ({ buffer: immutableBytes, sha256, sizeBytes }),
+    readMetaOnly: () => ({ sha256, sizeBytes }),
+    persistAccepted: (record, extras) =>
+      host.publishAndPersistAcceptedSource({
+        projectId: request.projectId,
+        record,
+        input: { bytes: immutableBytes },
+        extras,
+      }),
+    includeArtifactInResult: false,
+    catchReadErrorsAsRejected: false,
+  };
+  return dispatchSourceIngestion(host, base, adapter);
 }

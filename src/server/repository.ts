@@ -70,6 +70,8 @@ import {
   ingestBufferImpl,
   ingestFilePathImpl,
   ingestPublishedSourceImpl,
+  type IngestFilePathRequest,
+  type IngestPublishedSourceRequest,
   type IngestSourceResult,
   type PublishAcceptedSourceParams,
   type SqliteIngestionHost,
@@ -103,6 +105,8 @@ import {
 
 export { WORKSPACE_DB_FILENAME };
 export type {
+  IngestFilePathRequest,
+  IngestPublishedSourceRequest,
   ProjectWorkspaceSnapshot,
   SourceStorageAccountingSnapshot,
   SourceStorageAccountingUnreliableReason,
@@ -141,22 +145,6 @@ export interface ProjectRepositoryOptions {
 }
 
 export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {}
-
-export interface IngestPublishedSourceRequest {
-  projectId: string;
-  originalName: string;
-  artifact: NativeArtifactMetadata;
-  isSampleData: boolean;
-  source?: { bytes?: Buffer; sourceFilePath?: string };
-}
-
-export interface IngestFilePathRequest {
-  projectId: string;
-  originalName: string;
-  sourceFilePath: string;
-  isSampleData: boolean;
-  targetArtifactStore?: LocalArtifactStore;
-}
 
 export class ProjectRepository {
   private db: DatabaseSync | null = null;
@@ -376,7 +364,13 @@ export class ProjectRepository {
     await runSeedDemoWorkspace({
       runWriteTransaction: (fn) => this.runWriteTransaction(fn),
       requireStatements: () => this.requireStatements(),
-      ingestBufferInternal: (pid, name, buf, sample) => ingestBufferImpl(this.getIngestionHost(), pid, name, buf, sample),
+      ingestBufferInternal: (pid, name, buf, sample) =>
+        ingestBufferImpl(this.getIngestionHost(), {
+          projectId: pid,
+          originalName: name,
+          buffer: buf,
+          isSampleData: sample,
+        }),
     });
     this.initialized = true;
   }
@@ -720,14 +714,7 @@ export class ProjectRepository {
     const ingest = async () => {
       this.assertWritable();
       if (!this.initialized && !this.initializing) await this.ensureInitialized();
-      return ingestPublishedSourceImpl(
-        this.getIngestionHost(),
-        request.projectId,
-        request.originalName,
-        request.artifact,
-        request.isSampleData,
-        request.source,
-      );
+      return ingestPublishedSourceImpl(this.getIngestionHost(), request);
     };
     if (this.isReadOnly) return ingest();
     return withProjectWriterOperation(this, ingest);
@@ -830,14 +817,7 @@ export class ProjectRepository {
   async ingestFilePath(request: IngestFilePathRequest): Promise<IngestSourceResult> {
     this.assertWritable();
     if (!this.initialized) await this.ensureInitialized();
-    return ingestFilePathImpl(
-      this.getIngestionHost(),
-      request.projectId,
-      request.originalName,
-      request.sourceFilePath,
-      request.isSampleData,
-      request.targetArtifactStore,
-    );
+    return ingestFilePathImpl(this.getIngestionHost(), request);
   }
 
   async ingestBuffer(
@@ -861,7 +841,12 @@ export class ProjectRepository {
     buffer: Buffer,
     isSampleData: boolean,
   ): Promise<IngestSourceResult> {
-    return ingestBufferImpl(this.getIngestionHost(), projectId, originalName, buffer, isSampleData);
+    return ingestBufferImpl(this.getIngestionHost(), {
+      projectId,
+      originalName,
+      buffer,
+      isSampleData,
+    });
   }
 
   getFile(fileId: string): UploadedFileRecord | undefined {
