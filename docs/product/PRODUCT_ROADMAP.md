@@ -1,3 +1,5 @@
+> **Güncel başlangıç** — [Teamwork P26–P40 üretim ve kabul planı](TEAMWORK.md). Aşağıdaki eski sürüm, eşleştirme ve bekleme notları tarihsel kayıttır.
+
 # Kalan üretim planı
 
 Bunlar çalışma paketleridir. Her pakette mevcut işlevi önce doğrula, eksik davranışı tamamla ve ilgili V senaryosunu güncelle. Sıra bağımlılıkları gösterir. MCP erişimini her dilimde koru.
