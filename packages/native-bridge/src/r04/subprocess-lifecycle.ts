@@ -108,36 +108,36 @@ export async function stageRunnerIpcArtifacts(
   };
 }
 
+function createStreamLimitHandler(
+  child: ChildProcess,
+  kind: 'stdout' | 'stderr',
+  limit: number,
+  capture: OutputCaptureState,
+) {
+  return (chunk: Buffer | string) => {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const current = kind === 'stdout' ? capture.stdoutBytes : capture.stderrBytes;
+    if (current.byteLength + buffer.byteLength > limit) {
+      capture.outputLimitError = new RunnerSandboxError(
+        'RUNNER_OUTPUT_LIMIT_EXCEEDED',
+        `Runner ${kind} exceeded ${limit} bytes.`,
+      );
+      try { child.kill('SIGKILL'); } catch { /* process close remains authority */ }
+      return;
+    }
+    if (kind === 'stdout') capture.stdoutBytes = Buffer.concat([current, buffer]);
+    else capture.stderrBytes = Buffer.concat([current, buffer]);
+  };
+}
+
 function attachBoundedStreamCapture(
   child: ChildProcess,
   maxStdoutBytes: number,
   maxStderrBytes: number,
   capture: OutputCaptureState,
 ): void {
-  child.stdout?.on('data', (chunk: Buffer | string) => {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (capture.stdoutBytes.byteLength + buffer.byteLength > maxStdoutBytes) {
-      capture.outputLimitError = new RunnerSandboxError(
-        'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-        `Runner stdout exceeded ${maxStdoutBytes} bytes.`,
-      );
-      try { child.kill('SIGKILL'); } catch { /* process close remains authority */ }
-      return;
-    }
-    capture.stdoutBytes = Buffer.concat([capture.stdoutBytes, buffer]);
-  });
-  child.stderr?.on('data', (chunk: Buffer | string) => {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (capture.stderrBytes.byteLength + buffer.byteLength > maxStderrBytes) {
-      capture.outputLimitError = new RunnerSandboxError(
-        'RUNNER_OUTPUT_LIMIT_EXCEEDED',
-        `Runner stderr exceeded ${maxStderrBytes} bytes.`,
-      );
-      try { child.kill('SIGKILL'); } catch { /* process close remains authority */ }
-      return;
-    }
-    capture.stderrBytes = Buffer.concat([capture.stderrBytes, buffer]);
-  });
+  child.stdout?.on('data', createStreamLimitHandler(child, 'stdout', maxStdoutBytes, capture));
+  child.stderr?.on('data', createStreamLimitHandler(child, 'stderr', maxStderrBytes, capture));
 }
 
 async function raceWithDeadlineAndAbort<T>(
@@ -146,6 +146,7 @@ async function raceWithDeadlineAndAbort<T>(
   combinedSignal: AbortSignal | undefined,
   abortMessage: string,
   timeoutMessage: string,
+  details?: Record<string, unknown>,
 ): Promise<T> {
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -154,16 +155,16 @@ async function raceWithDeadlineAndAbort<T>(
   const abortRace = new Promise<never>((_, reject) => {
     if (!combinedSignal) return;
     if (combinedSignal.aborted) {
-      reject(new RunnerSandboxError('RUNNER_CANCELLED_UNKNOWN_OUTCOME', abortMessage));
+      reject(new RunnerSandboxError('RUNNER_CANCELLED_UNKNOWN_OUTCOME', abortMessage, details));
       return;
     }
-    onAbort = (): void => reject(new RunnerSandboxError('RUNNER_CANCELLED_UNKNOWN_OUTCOME', abortMessage));
+    onAbort = (): void => reject(new RunnerSandboxError('RUNNER_CANCELLED_UNKNOWN_OUTCOME', abortMessage, details));
     combinedSignal.addEventListener('abort', onAbort, { once: true });
   });
 
   const timeoutRace = new Promise<never>((_, reject) => {
     timeoutHandle = setTimeout(
-      () => reject(new RunnerSandboxError('RUNNER_TIMEOUT_UNKNOWN_OUTCOME', timeoutMessage)),
+      () => reject(new RunnerSandboxError('RUNNER_TIMEOUT_UNKNOWN_OUTCOME', timeoutMessage, details)),
       remaining,
     );
   });
@@ -178,6 +179,34 @@ async function raceWithDeadlineAndAbort<T>(
   }
 }
 
+function isTimeoutOrCancelSandboxError(error: unknown): boolean {
+  return (
+    error instanceof RunnerSandboxError &&
+    (error.code === 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME' || error.code === 'RUNNER_CANCELLED_UNKNOWN_OUTCOME')
+  );
+}
+
+async function waitForForcedChildExit(
+  child: ChildProcess | undefined,
+  closePromise: Promise<CloseResult>,
+): Promise<CloseResult | undefined> {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGKILL'); } catch { /* close event remains authority */ }
+  }
+  return Promise.race([
+    closePromise,
+    new Promise<undefined>((resolveClose) => setTimeout(() => resolveClose(undefined), 1000)),
+  ]).catch(() => undefined);
+}
+
+async function safeEmitLifecycle(
+  emit: RunnerLifecycleEmitter,
+  state: Parameters<RunnerLifecycleEmitter>[0],
+  fields: Parameters<RunnerLifecycleEmitter>[1],
+): Promise<void> {
+  try { await emit(state, fields); } catch { /* telemetry failure must not block lock preservation */ }
+}
+
 async function handleDispatchedSubprocessFailure(params: {
   readonly error: unknown;
   readonly child: ChildProcess | undefined;
@@ -188,46 +217,22 @@ async function handleDispatchedSubprocessFailure(params: {
   readonly dispatchState: SubprocessDispatchState;
 }): Promise<void> {
   const { error, child, closePromise, durableLock, stepName, emit, dispatchState } = params;
-  if (!dispatchState.dispatched && durableLock?.state !== 'dispatched') {
-    return;
-  }
+  if (!dispatchState.dispatched && durableLock?.state !== 'dispatched') return;
 
-  const isTimeoutOrAbort =
-    error instanceof RunnerSandboxError &&
-    (error.code === 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME' || error.code === 'RUNNER_CANCELLED_UNKNOWN_OUTCOME');
+  const isTimeoutOrAbort = isTimeoutOrCancelSandboxError(error);
   const reason = error instanceof Error ? error.message : String(error);
 
   if (isTimeoutOrAbort) {
-    try {
-      await emit('cancellation-requested', { pid: child?.pid, reason });
-    } catch {
-      /* telemetry failure must not skip kill/lock preservation */
-    }
+    await safeEmitLifecycle(emit, 'cancellation-requested', { pid: child?.pid, reason });
   }
-  if (child && child.exitCode === null && child.signalCode === null) {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      /* close event remains authority */
-    }
-  }
-  const observedExit = await Promise.race([
-    closePromise,
-    new Promise<undefined>((resolveClose) => setTimeout(() => resolveClose(undefined), 1000)),
-  ]).catch(() => undefined);
-
+  const observedExit = await waitForForcedChildExit(child, closePromise);
   if (isTimeoutOrAbort && observedExit !== undefined) {
-    try {
-      await emit('termination-acknowledged', {
-        pid: child?.pid,
-        exitCode: observedExit.code,
-        exitSignal: observedExit.signal,
-      });
-    } catch {
-      /* preserve lock */
-    }
+    await safeEmitLifecycle(emit, 'termination-acknowledged', {
+      pid: child?.pid,
+      exitCode: observedExit.code,
+      exitSignal: observedExit.signal,
+    });
   }
-
   if (durableLock && durableLock.state === 'dispatched') {
     // Never auto-release an ambiguous/dispatched durable host lock.
     await durableLock.transitionState('unknown-outcome', {
@@ -237,50 +242,22 @@ async function handleDispatchedSubprocessFailure(params: {
     }).catch(() => undefined);
   }
   dispatchState.unknownOutcomeEmitted = true;
-  try {
-    await emit('unknown-outcome', {
-      pid: child?.pid,
-      exitCode: observedExit?.code,
-      exitSignal: observedExit?.signal,
-      reason,
-    });
-  } catch {
-    /* preserve lock and rethrow */
-  }
+  await safeEmitLifecycle(emit, 'unknown-outcome', {
+    pid: child?.pid,
+    exitCode: observedExit?.code,
+    exitSignal: observedExit?.signal,
+    reason,
+  });
 }
 
-export async function runBoundedOsascriptSubprocess(
+function initializeBoundedChildProcess(
   opts: RunBoundedSubprocessOptions,
-): Promise<AppleEventDispatchOutput> {
-  const {
-    preflight,
-    staged,
-    input,
-    maxStdoutBytes,
-    maxStderrBytes,
-    spawnFn,
-    beforeSpawn,
-    durableLock,
-    combinedSignal,
-    emit,
-    dispatchState,
-    decodeResponse,
-  } = opts;
-
+  capture: OutputCaptureState,
+): { child: ChildProcess | undefined; closePromise: Promise<CloseResult> } {
   let child: ChildProcess | undefined;
-  const capture: OutputCaptureState = {
-    stdoutBytes: Buffer.alloc(0),
-    stderrBytes: Buffer.alloc(0),
-    outputLimitError: undefined,
-  };
-
-  const startMs = performance.now();
-  const deadlineAt = startMs + preflight.timeoutMs;
-
-  beforeSpawn?.(input);
   const closePromise = new Promise<CloseResult>((resolveClose, rejectClose) => {
     try {
-      child = spawnFn(preflight.verifiedExecutable, staged.osascriptArgs, {
+      child = opts.spawnFn(opts.preflight.verifiedExecutable, opts.staged.osascriptArgs, {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
@@ -290,80 +267,58 @@ export async function runBoundedOsascriptSubprocess(
       rejectClose(error);
       return;
     }
-
-    attachBoundedStreamCapture(child, maxStdoutBytes, maxStderrBytes, capture);
+    attachBoundedStreamCapture(child, opts.maxStdoutBytes, opts.maxStderrBytes, capture);
     child.on('error', rejectClose);
     child.on('close', (code, signal) => resolveClose({ code, signal }));
   });
+  return { child, closePromise };
+}
+
+export async function runBoundedOsascriptSubprocess(
+  opts: RunBoundedSubprocessOptions,
+): Promise<AppleEventDispatchOutput> {
+  const capture: OutputCaptureState = { stdoutBytes: Buffer.alloc(0), stderrBytes: Buffer.alloc(0), outputLimitError: undefined };
+  const startMs = performance.now();
+  const deadlineAt = startMs + opts.preflight.timeoutMs;
+  opts.beforeSpawn?.(opts.input);
+  const { child, closePromise } = initializeBoundedChildProcess(opts, capture);
 
   try {
-    if (!child) {
-      throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Runner child process failed to initialize.');
-    }
+    if (!child) throw new RunnerSandboxError('RUNNER_PROCESS_FAILED', 'Runner child process failed to initialize.');
     const spawned = new Promise<void>((resolveSpawn, rejectSpawn) => {
-      child!.once('spawn', resolveSpawn);
-      child!.once('error', rejectSpawn);
+      child.once('spawn', resolveSpawn);
+      child.once('error', rejectSpawn);
     });
-
-    await raceWithDeadlineAndAbort(
-      spawned,
-      deadlineAt,
-      combinedSignal,
-      'Runner cancelled during startup; outcome unknown.',
-      'Runner startup deadline elapsed; outcome unknown.',
-    );
-
-    dispatchState.dispatched = true;
-    await emit('dispatched', { pid: child.pid });
-
-    const close = await raceWithDeadlineAndAbort(
-      closePromise,
-      deadlineAt,
-      combinedSignal,
-      'Runner cancelled after dispatch; outcome unknown.',
-      `Runner timed out after ${preflight.timeoutMs}ms; outcome unknown.`,
-    );
-
-    const durationMs = Math.max(0, Math.round((performance.now() - startMs) * 1000) / 1000);
-
-    const decoded = await decodeResponse(
-      {
-        pid: child.pid,
-        exitCode: close.code,
-        exitSignal: close.signal,
-        stdoutBytes: capture.stdoutBytes,
-        stderrBytes: capture.stderrBytes,
-        outputLimitError: capture.outputLimitError,
-        durationMs,
-      },
-      staged.resultPath,
-      staged.heartbeatPath,
-    );
-
-    await emit('response-received', { pid: child.pid, exitCode: close.code });
-    if (durableLock && durableLock.state === 'dispatched') {
-      await durableLock.transitionState('response-received', { stepName: preflight.stepName, durationMs });
-    }
-
-    return {
-      stdout: decoded.stdout,
-      resultJson: decoded.resultJson,
-      parsedResult: decoded.parsedResult,
-      durationMs,
-      paramsPath: staged.paramsPath,
-      resultPath: staged.resultPath,
-      bootstrapPath: staged.bootstrapPath,
-      heartbeatPath: staged.heartbeatPath,
+    const ipcDetails = {
+      stepName: opts.preflight.stepName,
+      paramsPath: opts.staged.paramsPath,
+      resultPath: opts.staged.resultPath,
+      heartbeatPath: opts.staged.heartbeatPath,
     };
+    await raceWithDeadlineAndAbort(spawned, deadlineAt, opts.combinedSignal,
+      'Runner cancelled during startup; outcome unknown.', 'Runner startup deadline elapsed; outcome unknown.', ipcDetails);
+    opts.dispatchState.dispatched = true;
+    await opts.emit('dispatched', { pid: child.pid });
+
+    const close = await raceWithDeadlineAndAbort(closePromise, deadlineAt, opts.combinedSignal,
+      'Runner cancelled after dispatch; outcome unknown.', `Runner timed out after ${opts.preflight.timeoutMs}ms; outcome unknown.`, ipcDetails);
+    const durationMs = Math.max(0, Math.round((performance.now() - startMs) * 1000) / 1000);
+    const decoded = await opts.decodeResponse(
+      { pid: child.pid, exitCode: close.code, exitSignal: close.signal, stdoutBytes: capture.stdoutBytes,
+        stderrBytes: capture.stderrBytes, outputLimitError: capture.outputLimitError, durationMs },
+      opts.staged.resultPath,
+      opts.staged.heartbeatPath,
+    );
+    await opts.emit('response-received', { pid: child.pid, exitCode: close.code });
+    if (opts.durableLock && opts.durableLock.state === 'dispatched') {
+      await opts.durableLock.transitionState('response-received', { stepName: opts.preflight.stepName, durationMs });
+    }
+    return { ...decoded, durationMs, paramsPath: opts.staged.paramsPath, resultPath: opts.staged.resultPath,
+      bootstrapPath: opts.staged.bootstrapPath, heartbeatPath: opts.staged.heartbeatPath };
   } catch (error) {
     await handleDispatchedSubprocessFailure({
-      error,
-      child,
-      closePromise,
-      durableLock,
-      stepName: preflight.stepName,
-      emit,
-      dispatchState,
+      error, child, closePromise, durableLock: opts.durableLock,
+      stepName: opts.preflight.stepName, emit: opts.emit, dispatchState: opts.dispatchState,
     });
     throw error;
   }

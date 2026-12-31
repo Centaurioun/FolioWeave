@@ -1,5 +1,11 @@
 import { MeasuredOverflow } from '../packages/native-bridge/src/controlled-fit.ts';
+import {
+  hasCachedLiveBridgeProbe,
+  probeLiveNativeBridge,
+  recordLiveBridgeExecutionResult,
+} from '../packages/native-bridge/src/live-bridge-status.ts';
 import path from 'node:path';
+import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.ts';
@@ -31,6 +37,7 @@ function registerLocalIdentityRoutes(ctx: ServerRouteContext): void {
       pairingConfigured: localPairing.enabled,
       paired: Boolean(identity),
       expiresAt: identity?.expiresAt ?? null,
+      automaticLocal: Boolean(ctx.app.locals.automaticLocal),
     });
   });
 
@@ -38,6 +45,12 @@ function registerLocalIdentityRoutes(ctx: ServerRouteContext): void {
     res.setHeader('Cache-Control', 'no-store');
     if (!isSameOriginLoopbackBrowserRequest(req)) {
       return res.status(403).json({ error: 'LOCAL_PAIRING_ORIGIN_REQUIRED' });
+    }
+    if (ctx.app.locals.automaticLocal === true) {
+      const existing = localPairing.authenticate(getCookie(req, 'folio_local_session'));
+      if (existing) {
+        return res.json({ paired: true, actorId: existing.actorId, expiresAt: existing.expiresAt, automaticLocal: true });
+      }
     }
     if (!localPairing.enabled) {
       return res.status(503).json({ error: 'LOCAL_PAIRING_NOT_CONFIGURED', nativeMutationEnabled: false });
@@ -116,7 +129,30 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
-    execute: (authority, input) => executeAuthorityRun(ctx, authority, input, productionFailures),
+    execute: async (authority, input) => {
+      const automaticLocal = Boolean(ctx.app.locals.automaticLocal);
+      const authSnapshot = {
+        automaticLocal,
+        localPairingEnabled: localPairing.enabled,
+        sessionAuthenticated: true,
+        executionAuthorityProvisioned: inspectAuthorityStorage(executionAuthorityRoot) === 'present',
+        approvalKeyConfigured: Boolean(approvalHmacKey),
+      };
+      if (!hasCachedLiveBridgeProbe(app)) {
+        await probeLiveNativeBridge(app, authSnapshot, { allowLaunch: false, timeoutMs: 4000 }).catch(() => undefined);
+      }
+      try {
+        const result = await executeAuthorityRun(ctx, authority, input, productionFailures);
+        recordLiveBridgeExecutionResult(app, { ok: true });
+        return result;
+      } catch (error) {
+        recordLiveBridgeExecutionResult(app, {
+          ok: false,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    },
     ...(options.now ? { now: options.now } : {}),
   });
 }

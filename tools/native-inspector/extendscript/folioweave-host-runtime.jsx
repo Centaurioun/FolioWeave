@@ -9,7 +9,7 @@
   var MAX_INPUT_CHARS = 524288;
   var MAX_OUTPUT_CHARS = 524288;
   var MAX_ITEMS = 5000;
-  var MAX_TOTAL_ITEMS = 8000;
+  var MAX_TOTAL_ITEMS = 50000;
   var MAX_TEXT = 256;
   var MAX_PATH_CHARS = 2048;
   var MAX_STORY_CHARS = 262144;
@@ -1239,10 +1239,42 @@
     };
   }
 
+  function isSupportedImageFileName(name, sha256) {
+    if (typeof name !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) return false;
+    var prefix = "fw-" + sha256 + ".";
+    if (name.indexOf(prefix) !== 0) return false;
+    var ext = name.slice(prefix.length).toLowerCase();
+    return (
+      ext === "png" || ext === "jpg" || ext === "jpeg" ||
+      ext === "pdf" || ext === "ai" || ext === "psd" ||
+      ext === "tif" || ext === "tiff" || ext === "eps"
+    );
+  }
+
+  function extractEffectivePpiPair(graphic) {
+    try {
+      var pair = graphic.effectivePpi;
+      if (pair && pair.length === 2 && isFiniteNum(pair[0]) && isFiniteNum(pair[1]) && pair[0] > 0 && pair[1] > 0) {
+        return [Math.round(pair[0] * 100) / 100, Math.round(pair[1] * 100) / 100];
+      }
+    } catch (_ePpi) {}
+    return null;
+  }
+
+  function extractLinkXmpString(link, prop) {
+    try {
+      if (link && link.linkXmp && typeof link.linkXmp[prop] === "string") {
+        var val = link.linkXmp[prop].replace(/^\s+|\s+$/g, "");
+        if (val.length > 0) return val.slice(0, 512);
+      }
+    } catch (_eXmp) {}
+    return null;
+  }
+
   function handleIssueImages(params, heartbeatPath) {
     var docs = app.documents, apply = params.apply === true;
     if (docs.length !== 1 || getModalState() !== false || !isArray(params.items) ||
-        !params.items.length || params.items.length > 100 || (!apply && !params.expectedPath)) {
+        !params.items.length || params.items.length > 4997 || (!apply && !params.expectedPath)) {
       throw new Error("image-scope-invalid");
     }
     var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath, apply);
@@ -1269,8 +1301,7 @@
       var groups = {};
       for (var i = 0; i < params.items.length; i++) {
         var row = params.items[i], page = pages[row.pageIndex];
-        if (!page || !/^[a-f0-9]{64}$/.test(row.sha256) ||
-            (row.name !== "fw-" + row.sha256 + ".png" && row.name !== "fw-" + row.sha256 + ".jpg") ||
+        if (!page || !isSupportedImageFileName(row.name, row.sha256) ||
             (row.fit !== "cover" && row.fit !== "contain")) throw new Error("image-row-invalid");
         var file = new File(dir.fsName + "/" + row.name);
         if (!file.exists || file.alias || file.parent.fsName !== dir.fsName) throw new Error("image-file-unavailable");
@@ -1284,8 +1315,8 @@
             if (row.originalName !== "empty-frame" || frame.graphics.length !== 0 ||
                 frame.allPageItems.length !== 0 || frame.contentType !== ContentType.GRAPHIC_TYPE) continue;
           } else {
-            if (frame.graphics.length !== 1 || frame.images.length !== 1) continue;
-            var link = frame.images.item(0).itemLink;
+            if (frame.allGraphics.length !== 1) continue;
+            var link = frame.allGraphics.item(0).itemLink;
             if (!link || !link.isValid || link.name !== (apply ? row.originalName : row.name)) continue;
           }
           if (target || frame.locked || !frame.visible || frame.nonprinting || !frame.itemLayer.visible ||
@@ -1306,27 +1337,48 @@
         if (apply) {
           writeHeartbeat(heartbeatPath, "placing-image", { index: n });
           if (item.emptyGraphicRectangle === true) {
-            if (box.graphics.length || box.allPageItems.length || box.contentType !== ContentType.GRAPHIC_TYPE)
+            if (box.allGraphics.length || box.allPageItems.length || box.contentType !== ContentType.GRAPHIC_TYPE)
               throw new Error("image-frame-occupied");
             box.place(task.file, false);
-            if (box.images.length !== 1 || box.graphics.length !== 1) throw new Error("image-place-failed");
-          } else box.images.item(0).itemLink.relink(task.file);
-          if (box.images.item(0).itemLink.status === LinkStatus.LINK_OUT_OF_DATE) box.images.item(0).itemLink.update();
+            if (box.allGraphics.length !== 1) throw new Error("image-place-failed");
+          } else box.allGraphics.item(0).itemLink.relink(task.file);
+          if (box.allGraphics.item(0).itemLink.status === LinkStatus.LINK_OUT_OF_DATE) box.allGraphics.item(0).itemLink.update();
           box.fit(item.fit === "cover" ? FitOptions.FILL_PROPORTIONALLY : FitOptions.PROPORTIONALLY);
           box.fit(FitOptions.CENTER_CONTENT);
         }
-        var image = box.images.item(0), current = image.itemLink;
+        var graphicObj = box.allGraphics.item(0), current = graphicObj.itemLink;
         if (!current.isValid || current.status !== LinkStatus.NORMAL || new File(current.filePath).fsName !== task.file.fsName ||
-            !aligned(box, task.page, item) || image.absoluteRotationAngle !== 0 || image.absoluteShearAngle !== 0 ||
-            image.absoluteHorizontalScale <= 0 || image.absoluteVerticalScale <= 0 ||
-            !near(image.absoluteHorizontalScale, image.absoluteVerticalScale)) throw new Error("image-placement-changed");
-        var b = relativeBounds(box, task.page), g = relativeBounds(image, task.page);
+            !aligned(box, task.page, item) || graphicObj.absoluteRotationAngle !== 0 || graphicObj.absoluteShearAngle !== 0 ||
+            graphicObj.absoluteHorizontalScale <= 0 || graphicObj.absoluteVerticalScale <= 0 ||
+            !near(graphicObj.absoluteHorizontalScale, graphicObj.absoluteVerticalScale)) throw new Error("image-placement-changed");
+        var b = relativeBounds(box, task.page), g = relativeBounds(graphicObj, task.page);
         var dx = g[3] - g[1] - (b[3] - b[1]), dy = g[2] - g[0] - (b[2] - b[0]);
         if (!near((b[0]+b[2])/2, (g[0]+g[2])/2) || !near((b[1]+b[3])/2, (g[1]+g[3])/2) ||
             (!near(dx,0) && !near(dy,0)) || (item.fit === "cover" ? dx < -0.25 || dy < -0.25 : dx > 0.25 || dy > 0.25)) {
           throw new Error("image-fit-mismatch");
         }
-        frames.push({ frameRef: item.frameRef, sha256: item.sha256, pageIndex: item.pageIndex, bounds: b, graphic: g });
+        var ppiPair = extractEffectivePpiPair(graphicObj);
+        var minPpi = ppiPair ? Math.min(ppiPair[0], ppiPair[1]) : null;
+        var cropBounds = {
+          topPt: Math.round((g[0] - b[0]) * 1000) / 1000,
+          leftPt: Math.round((g[1] - b[1]) * 1000) / 1000,
+          bottomPt: Math.round((b[2] - g[2]) * 1000) / 1000,
+          rightPt: Math.round((b[3] - g[3]) * 1000) / 1000
+        };
+        var captionText = extractLinkXmpString(current, "description");
+        var creditText = extractLinkXmpString(current, "author");
+        var frameResult = {
+          frameRef: item.frameRef,
+          sha256: item.sha256,
+          pageIndex: item.pageIndex,
+          bounds: b,
+          graphic: g,
+          cropBounds: cropBounds
+        };
+        if (minPpi !== null) frameResult.measuredEffectivePpi = minPpi;
+        if (captionText !== null) frameResult.captionText = captionText;
+        if (creditText !== null) frameResult.creditText = creditText;
+        frames.push(frameResult);
       }
       if (!apply && doc.modified) throw new Error("image-inspection-mutated-document");
       return { ok: true, operation: "issue-images", documentId: numericId(doc.id), applied: apply, frames: frames };
@@ -1349,7 +1401,7 @@
   // Runs only on the unsaved working copy. Never edit contents or a named style.
   function handleParagraphFlow(params) {
     var docs = app.documents, targets = params.targets;
-    if (!targets || !targets.length || targets.length > 100 || docs.length !== 1 ||
+    if (!targets || !targets.length || targets.length > 256 || docs.length !== 1 ||
         !isSafeInt(params.expectedNativeDocumentId)) throw new Error("flow-scope");
     var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
     function guard() {
@@ -1363,7 +1415,7 @@
       var t=targets[i], s=null;
       for (var j=0;j<stories.length;j++) if (numericId(stories[j].id)===t.storyId) s=stories[j];
       if (!s || seen["s"+s.id] || !t.frameIds.length || s.textContainers.length!==t.frameIds.length ||
-          s.paragraphs.length!==t.paragraphs || (count+=t.paragraphs)>5000) throw new Error("flow-identity");
+          s.paragraphs.length!==t.paragraphs || (count+=t.paragraphs)>20000) throw new Error("flow-identity");
       seen["s"+s.id]=true;
       for (var f=0;f<t.frameIds.length;f++) {
         var frame=s.textContainers[f];
@@ -1404,12 +1456,12 @@
           var para=story.paragraphs.item(p);
           if (headings["p"+p]) {
             if (para.keepWithNext===0 && change(para,"keepWithNext",1)) keeps++;
-          } else if (para.lines.length>=4 && para.keepAllLinesTogether===false && para.keepLinesTogether===false) {
-            if (change(para,"keepLinesTogether",true)) {
-              if (para.keepFirstLines<2) change(para,"keepFirstLines",2);
-              if (para.keepLastLines<2) change(para,"keepLastLines",2);
-              keeps++;
-            }
+          } else if (para.lines.length>=4 && para.keepAllLinesTogether===false) {
+            var changedPara = false;
+            if (para.keepLinesTogether===false && change(para,"keepLinesTogether",true)) changedPara = true;
+            if (para.keepFirstLines<2 && change(para,"keepFirstLines",2)) changedPara = true;
+            if (para.keepLastLines<2 && change(para,"keepLastLines",2)) changedPara = true;
+            if (changedPara) keeps++;
           }
         }
       }
@@ -1427,8 +1479,9 @@
     var docs = app.documents;
     var max = params.maximum;
     var targets = params.targets;
+    var maxTargets = params.allowExtendedFit === true ? 64 : 8;
     if ((max !== 5 && max !== 10) || !targets || !isSafeInt(targets.length) ||
-        targets.length < 1 || targets.length > 8 || getModalState() !== false ||
+        targets.length < 1 || targets.length > maxTargets || getModalState() !== false ||
         !docs || docs.length !== 1 || !isSafeInt(params.expectedNativeDocumentId)) throw new Error("fit-scope-invalid");
     var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
     var docId = numericId(doc.id);
@@ -1501,6 +1554,182 @@
     }
   }
 
+  function handleAdjustStoryFit(params) {
+    var docs = app.documents;
+    var targets = params && params.targets;
+    if (!targets || !isArray(targets) || targets.length < 1 || targets.length > 64 ||
+        getModalState() !== false || !docs || docs.length !== 1 || !isSafeInt(params.expectedNativeDocumentId)) {
+      throw new Error("adjust-fit-scope-invalid");
+    }
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, null, true);
+    var docId = numericId(doc.id);
+    if (doc.saved !== false) throw new Error("adjust-fit-working-copy-required");
+
+    var maxTrackingReduction = isSafeInt(params.maxTrackingReduction) && params.maxTrackingReduction >= 0
+      ? Math.min(params.maxTrackingReduction, 15) : 10;
+    var maxLeadingReductionPt = typeof params.maxLeadingReductionPt === "number" && isFiniteNum(params.maxLeadingReductionPt) && params.maxLeadingReductionPt >= 0
+      ? Math.min(params.maxLeadingReductionPt, 1.5) : 0;
+    var maxFrameHeightIncreasePt = typeof params.maxFrameHeightIncreasePt === "number" && isFiniteNum(params.maxFrameHeightIncreasePt) && params.maxFrameHeightIncreasePt >= 0
+      ? Math.min(params.maxFrameHeightIncreasePt, 18) : 0;
+
+    var stories = readCollection(doc.stories, "story", { totalItems: 0 });
+    var undoStack = [];
+    var snapshots = [];
+    var adjustments = [];
+
+    function revertAll() {
+      for (var r = undoStack.length - 1; r >= 0; r--) {
+        var u = undoStack[r];
+        if (u.kind === "tracking") u.target.texts[0].tracking = u.prev;
+        else if (u.kind === "leading") u.target.leading = u.prev;
+        else if (u.kind === "frameBounds") u.target.geometricBounds = u.prev;
+      }
+      doc.recompose();
+    }
+
+    try {
+      for (var i = 0; i < targets.length; i++) {
+        var t = targets[i], story = null;
+        for (var j = 0; j < stories.length; j++) {
+          if (numericId(stories[j].id) === String(t.storyId)) { story = stories[j]; break; }
+        }
+        if (!story || !story.textContainers || !story.textContainers.length) throw new Error("adjust-fit-story-missing");
+        var origText = String(story.contents);
+        snapshots.push({ story: story, originalText: origText });
+        if (story.overflows !== true) continue;
+
+        var attempts = 0;
+        var resolved = false;
+
+        // 1. Bounded uniform tracking
+        if (maxTrackingReduction > 0 && readUniformTracking(story) === 0) {
+          var prevTrk = 0;
+          for (var trk = -5; trk >= -maxTrackingReduction; trk -= 5) {
+            attempts++;
+            story.texts[0].tracking = trk;
+            undoStack.push({ kind: "tracking", target: story, prev: prevTrk });
+            prevTrk = trk;
+            doc.recompose();
+            if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
+            if (story.overflows === false) {
+              adjustments.push({
+                adjustmentId: "adj-" + i + "-trk",
+                articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
+                strategy: "tracking",
+                appliedValue: String(trk),
+                attempts: attempts,
+                oversetBefore: true,
+                oversetAfter: false,
+                rolledBack: false
+              });
+              resolved = true;
+              break;
+            }
+          }
+        }
+
+        // 2. Bounded leading reduction (only if still overset and permitted)
+        if (!resolved && maxLeadingReductionPt > 0 && story.paragraphs.length > 0) {
+          var stepLead = 0.5;
+          var steps = Math.floor(maxLeadingReductionPt / stepLead);
+          for (var ls = 1; ls <= steps; ls++) {
+            attempts++;
+            var changedAny = false;
+            for (var pi = 0; pi < story.paragraphs.length; pi++) {
+              var para = story.paragraphs.item(pi);
+              var curLead = safeNum(para.leading);
+              var curPt = safeNum(para.pointSize);
+              if (curLead !== null && curPt !== null && curLead - stepLead >= curPt) {
+                undoStack.push({ kind: "leading", target: para, prev: para.leading });
+                para.leading = curLead - stepLead;
+                changedAny = true;
+              }
+            }
+            if (!changedAny) break;
+            doc.recompose();
+            if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
+            if (story.overflows === false) {
+              adjustments.push({
+                adjustmentId: "adj-" + i + "-lead",
+                articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
+                strategy: "leading",
+                appliedValue: "-" + (ls * stepLead) + "pt",
+                attempts: attempts,
+                oversetBefore: true,
+                oversetAfter: false,
+                rolledBack: false
+              });
+              resolved = true;
+              break;
+            }
+          }
+        }
+
+        // 3. Bounded last-frame height extension within page bottom bound
+        if (!resolved && maxFrameHeightIncreasePt > 0) {
+          var lastFrame = story.textContainers[story.textContainers.length - 1];
+          var lastPage = null;
+          try { lastPage = lastFrame.parentPage; } catch (_eP) {}
+          var fb = roundBounds(lastFrame.geometricBounds);
+          var pb = lastPage ? roundBounds(lastPage.bounds) : null;
+          if (fb && pb && lastFrame.locked === false) {
+            var availBottom = pb[2] - fb[2];
+            var delta = Math.min(maxFrameHeightIncreasePt, Math.max(0, availBottom - 6));
+            if (delta >= 1) {
+              attempts++;
+              undoStack.push({ kind: "frameBounds", target: lastFrame, prev: lastFrame.geometricBounds });
+              lastFrame.geometricBounds = [fb[0], fb[1], fb[2] + delta, fb[3]];
+              doc.recompose();
+              if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
+              if (story.overflows === false) {
+                adjustments.push({
+                  adjustmentId: "adj-" + i + "-frm",
+                  articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
+                  strategy: "frame-continuation",
+                  appliedValue: "+" + Math.round(delta * 100) / 100 + "pt",
+                  attempts: attempts,
+                  oversetBefore: true,
+                  oversetAfter: false,
+                  rolledBack: false
+                });
+                resolved = true;
+              }
+            }
+          }
+        }
+
+        if (!resolved && story.overflows === true) {
+          throw new Error("adjust-fit-limit-reached:" + (t.position || (i + 1)));
+        }
+      }
+
+      for (var si = 0; si < snapshots.length; si++) {
+        if (String(snapshots[si].story.contents) !== snapshots[si].originalText) {
+          throw new Error("adjust-fit-text-mutated");
+        }
+      }
+      return {
+        ok: true,
+        operation: "adjust-story-fit",
+        capturedAt: isoNow(),
+        documentId: docId,
+        rolledBack: false,
+        adjustments: adjustments
+      };
+    } catch (err) {
+      revertAll();
+      return {
+        ok: true,
+        operation: "adjust-story-fit",
+        capturedAt: isoNow(),
+        documentId: docId,
+        rolledBack: true,
+        rollbackReason: err && err.message ? String(err.message) : String(err),
+        adjustments: []
+      };
+    }
+  }
+
     // Compare every external target after save, including inherited template links.
   function measureLinkRoots(checkedLinks, documentPath) {
       var roots = { inside: 0, outside: 0, unresolved: 0 };
@@ -1553,6 +1782,100 @@
         if (record.status !== "installed" && record.postScriptName) record.rangeUse = wanted["$" + record.postScriptName];
       }
     } catch (_unknownFontUse) {}
+  }
+
+  function classifyDocumentFontStatus(fntStatus, installedStatus) {
+    if (fntStatus === installedStatus) return "installed";
+    try {
+      if (typeof FontStatus !== "undefined" && typeof FontStatus.SUBSTITUTED !== "undefined" && fntStatus === FontStatus.SUBSTITUTED) {
+        return "substituted";
+      }
+    } catch (_eSub) {}
+    if (fntStatus === 1718842210) return "substituted";
+    if (typeof fntStatus === "undefined" || fntStatus === null) return "unknown";
+    return "missing";
+  }
+
+  function reconcileDocumentAndCharacterRangeFonts(stories, fonts, installedStatus, budget) {
+    var byKey = {};
+    var order = [];
+
+    function upsertEntry(fontObj, inDocList, inCharRange, storyId) {
+      var fullName = null;
+      var family = null;
+      var style = null;
+      var statusVal = null;
+      try { fullName = boundedTextSafe(fontObj.name || fontObj.postScriptName || fontObj.fontFamily, 256); } catch (_eN) {}
+      try { family = boundedTextSafe(fontObj.fontFamily, 160); } catch (_eF) {}
+      try { style = boundedTextSafe(fontObj.fontStyleName, 80); } catch (_eS) {}
+      try { statusVal = fontObj.status; } catch (_eSt) {}
+      if (!fullName) fullName = family || "unknown-font";
+      if (!family) family = fullName.split("\t")[0] || fullName;
+      var key = "$" + fullName;
+      if (!Object.prototype.hasOwnProperty.call(byKey, key)) {
+        var entry = {
+          fontFamily: family,
+          fullName: fullName,
+          inDocumentFontList: false,
+          inCharacterRangeFonts: false,
+          documentStatus: classifyDocumentFontStatus(statusVal, installedStatus),
+          reconciliationStatus: "unknown",
+          affectedStoryIds: [],
+          _storySeen: {}
+        };
+        if (style) entry.fontStyle = style;
+        byKey[key] = entry;
+        order.push(entry);
+      }
+      var rec = byKey[key];
+      if (inDocList) {
+        rec.inDocumentFontList = true;
+        rec.documentStatus = classifyDocumentFontStatus(statusVal, installedStatus);
+      }
+      if (inCharRange) rec.inCharacterRangeFonts = true;
+      if (storyId && !Object.prototype.hasOwnProperty.call(rec._storySeen, storyId) && rec.affectedStoryIds.length < 256) {
+        rec._storySeen[storyId] = true;
+        rec.affectedStoryIds.push(storyId);
+      }
+    }
+
+    for (var fi = 0; fi < fonts.length; fi++) {
+      upsertEntry(fonts[fi], true, false, null);
+    }
+
+    try {
+      for (var si = 0; si < stories.length; si++) {
+        var st = stories[si];
+        var sid = numericId(st && st.id);
+        var ranges = readCollection(st.textStyleRanges, "reconcile-font-range", budget);
+        for (var ri = 0; ri < ranges.length; ri++) {
+          var rf = null;
+          try { rf = ranges[ri].appliedFont; } catch (_eRf) {}
+          if (rf && typeof rf === "object") {
+            upsertEntry(rf, false, true, sid);
+          }
+        }
+      }
+    } catch (_eRangeScan) {}
+
+    var out = [];
+    for (var i = 0; i < order.length && i < 512; i++) {
+      var item = order[i];
+      if (!item.inDocumentFontList && item.inCharacterRangeFonts) {
+        item.reconciliationStatus = "character-range-mismatch";
+      } else if (item.inDocumentFontList && !item.inCharacterRangeFonts) {
+        item.reconciliationStatus = "document-list-only";
+      } else if (item.documentStatus === "missing" || item.documentStatus === "substituted") {
+        item.reconciliationStatus = "missing-from-system";
+      } else if (item.documentStatus === "installed") {
+        item.reconciliationStatus = "verified-installed";
+      } else {
+        item.reconciliationStatus = "unknown";
+      }
+      delete item._storySeen;
+      out.push(item);
+    }
+    return out;
   }
 
   function handleInspectComposedDocument(params) {
@@ -1869,6 +2192,7 @@
     } catch (_eUnits) {}
 
     measureFontUse(stories, fontRecords, installedStatus, paths.fullName, budget);
+    var fontReconciliation = reconcileDocumentAndCharacterRangeFonts(stories, fonts, installedStatus, budget);
     var rasterEvidence = null;
     try {
       var graphics = readCollection(doc.allGraphics, "placed-graphic", budget);
@@ -1931,6 +2255,7 @@
       textFrames: frameRecords,
       stories: storyRecords,
       fonts: fontRecords,
+      fontReconciliation: fontReconciliation,
       preflightSummary: {
         hasOverset: oversetStoryIds.length > 0 || oversetFrameIds.length > 0,
         oversetStoryIds: oversetStoryIds,
@@ -1946,6 +2271,662 @@
     }
 
     return result;
+  }
+
+  function evaluateStoryActiveVisibleCheck(doc, targetStoryId) {
+    var story = null;
+    var numericStoryId = Number(targetStoryId);
+    try {
+      if (isSafeInt(numericStoryId)) story = doc.stories.itemByID(numericStoryId);
+    } catch (_eById) {}
+    if (!story || !story.isValid) {
+      for (var s = 0; s < doc.stories.length; s++) {
+        var candidate = doc.stories.item(s);
+        if (String(numericId(candidate && candidate.id)) === String(targetStoryId) || String(candidate.id) === String(targetStoryId)) {
+          story = candidate;
+          break;
+        }
+      }
+    }
+    if (!story || !story.isValid) {
+      return {
+        story: null,
+        check: {
+          storyId: String(targetStoryId),
+          isActiveVisible: false,
+          storyContext: "unknown",
+          visibleFrameCount: 0,
+          frameIds: [],
+          checkStatus: "rejected-missing"
+        }
+      };
+    }
+    var containers = story.textContainers;
+    var len = containers ? containers.length : 0;
+    if (len === 0) {
+      return {
+        story: story,
+        check: {
+          storyId: numericId(story.id) || String(targetStoryId),
+          isActiveVisible: false,
+          storyContext: "orphan",
+          visibleFrameCount: 0,
+          frameIds: [],
+          checkStatus: "rejected-orphan"
+        }
+      };
+    }
+    var frameIds = [];
+    var docSpreadFrames = 0;
+    var visibleDocSpreadFrames = 0;
+    var masterOnlyFrames = 0;
+    for (var i = 0; i < len; i++) {
+      var tf = containers[i];
+      var fid = numericId(tf && tf.id);
+      if (fid) frameIds.push(fid);
+      var parentSpread = null;
+      var parentPage = null;
+      try { parentPage = tf.parentPage; } catch (_ePp) {}
+      try { parentSpread = parentPage ? parentPage.parent : tf.parent; } catch (_ePs) {}
+      var isMaster = false;
+      try {
+        if (parentSpread && parentSpread.constructor && parentSpread.constructor.name === "MasterSpread") isMaster = true;
+      } catch (_eMs) {}
+      if (isMaster || !parentPage || isNothing(parentPage)) {
+        masterOnlyFrames++;
+        continue;
+      }
+      docSpreadFrames++;
+      var isVisible = tf.visible !== false;
+      try {
+        if (tf.itemLayer && tf.itemLayer.visible === false) isVisible = false;
+      } catch (_eLy) {}
+      if (isVisible) visibleDocSpreadFrames++;
+    }
+    var sid = numericId(story.id) || String(targetStoryId);
+    if (visibleDocSpreadFrames > 0) {
+      return {
+        story: story,
+        check: {
+          storyId: sid,
+          isActiveVisible: true,
+          storyContext: "document-active",
+          visibleFrameCount: visibleDocSpreadFrames,
+          frameIds: frameIds,
+          checkStatus: "verified-active"
+        }
+      };
+    }
+    if (docSpreadFrames === 0 && masterOnlyFrames > 0) {
+      return {
+        story: story,
+        check: {
+          storyId: sid,
+          isActiveVisible: false,
+          storyContext: "master-spread-only",
+          visibleFrameCount: 0,
+          frameIds: frameIds,
+          checkStatus: "rejected-master-only"
+        }
+      };
+    }
+    return {
+      story: story,
+      check: {
+        storyId: sid,
+        isActiveVisible: false,
+        storyContext: "hidden-only",
+        visibleFrameCount: 0,
+        frameIds: frameIds,
+        checkStatus: "rejected-hidden"
+      }
+    };
+  }
+
+  function resolveParagraphStyleByName(doc, styleName) {
+    if (!styleName || typeof styleName !== "string") return null;
+    var candidates = [styleName];
+    if (styleName.indexOf("ParagraphStyle/") === 0) {
+      candidates.push(styleName.slice("ParagraphStyle/".length));
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      try {
+        var st = doc.paragraphStyles.itemByName(candidates[i]);
+        if (st && st.isValid) return st;
+      } catch (_ePs) {}
+    }
+    return null;
+  }
+
+  function resolveCharacterStyleByName(doc, styleName) {
+    if (!styleName || typeof styleName !== "string") return null;
+    var candidates = [styleName];
+    if (styleName.indexOf("CharacterStyle/") === 0) {
+      candidates.push(styleName.slice("CharacterStyle/".length));
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      try {
+        var st = doc.characterStyles.itemByName(candidates[i]);
+        if (st && st.isValid) return st;
+      } catch (_eCs) {}
+    }
+    return null;
+  }
+
+  function handleExportIdmlFromIndd(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-export-idml-params");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 0) throw new Error("all-documents-must-be-closed");
+
+    var sourceInddPath = params.sourceInddPath;
+    var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
+    var destinationIdmlPath = params.destinationIdmlPath;
+    if (!sourceInddPath || !expectedOutputDir || !destinationIdmlPath) {
+      throw new Error("missing-export-idml-paths");
+    }
+    if (!isWithinFolder(destinationIdmlPath, expectedOutputDir) || !/\.idml$/i.test(destinationIdmlPath)) {
+      throw new Error("export-idml-destination-invalid");
+    }
+    if (params.allowedSourceDir && !isWithinFolder(sourceInddPath, params.allowedSourceDir)) {
+      throw new Error("export-idml-source-outside-allowed-dir");
+    }
+    var srcFile = new File(sourceInddPath);
+    if (!srcFile.exists) throw new Error("source-indd-not-found:" + sourceInddPath);
+    var outFile = new File(destinationIdmlPath);
+    if (outFile.exists) throw new Error("destination-idml-already-exists");
+
+    writeHeartbeat(heartbeatPath, "opening-indd-for-idml-export", { sourceInddPath: sourceInddPath });
+    var doc = null;
+    try {
+      doc = app.open(srcFile, false);
+      if (!doc || !doc.isValid || (doc.saved !== true && doc.converted !== true)) {
+        throw new Error("opened-indd-invalid-or-unsaved");
+      }
+      var id = numericId(doc.id);
+      var pageCount = doc.pages ? doc.pages.length : 0;
+      var spreadCount = doc.spreads ? doc.spreads.length : 0;
+      var storyCount = doc.stories ? doc.stories.length : 0;
+      var missingFonts = [];
+      var installedStatus = (typeof FontStatus !== "undefined" && FontStatus.INSTALLED) ? FontStatus.INSTALLED : 1718841198;
+      try {
+        for (var fi = 0; fi < doc.fonts.length; fi++) {
+          var fnt = doc.fonts.item(fi);
+          if (fnt.status !== installedStatus) {
+            var missingFontName = boundedText(fnt.name);
+            if (missingFontName) missingFonts.push(missingFontName);
+          }
+        }
+      } catch (_eFnt) {}
+      var linkCount = doc.links ? doc.links.length : 0;
+      var missingLinks = 0;
+      try {
+        for (var li = 0; li < doc.links.length; li++) {
+          if (doc.links.item(li).status === LinkStatus.LINK_MISSING) missingLinks++;
+        }
+      } catch (_eLnk) {}
+
+      writeHeartbeat(heartbeatPath, "exporting-idml-from-indd", { destinationIdmlPath: destinationIdmlPath });
+      var idmlFormat = (typeof ExportFormat !== "undefined" && ExportFormat.INDESIGN_MARKUP) ? ExportFormat.INDESIGN_MARKUP : 1768189292;
+      doc.exportFile(idmlFormat, outFile, false);
+      if (!outFile.exists) throw new Error("idml-export-file-not-created");
+
+      return {
+        ok: true,
+        operation: "export-idml-from-indd",
+        capturedAt: isoNow(),
+        documentId: id,
+        sourcePath: sourceInddPath,
+        exportedIdmlPath: fsPathOf(outFile) || destinationIdmlPath,
+        pageCount: pageCount,
+        spreadCount: spreadCount,
+        storyCount: storyCount,
+        missingFonts: missingFonts,
+        linkSummary: { total: linkCount, missing: missingLinks }
+      };
+    } finally {
+      if (doc && doc.isValid) {
+        try {
+          var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
+          doc.close(saveNo);
+        } catch (_eClose) {}
+      }
+    }
+  }
+
+  function extendStoryWithContinuationPage(doc, story, maxNewPages) {
+    var createdPages = 0;
+    var createdFrames = 0;
+    var units = app.scriptPreferences.measurementUnit;
+    try {
+      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+      while (story.overflows === true && createdPages < maxNewPages) {
+        var containers = story.textContainers;
+        if (!containers || containers.length === 0) break;
+        var lastFrame = containers[containers.length - 1];
+        var lastPage = null;
+        try { lastPage = lastFrame.parentPage; } catch (_eLp) {}
+        if (!lastPage || isNothing(lastPage)) break;
+
+        var frameBounds = roundBounds(lastFrame.geometricBounds);
+        var lastPageBounds = roundBounds(lastPage.bounds);
+        if (!frameBounds || !lastPageBounds) break;
+        var relTop = frameBounds[0] - lastPageBounds[0];
+        var relLeft = frameBounds[1] - lastPageBounds[1];
+        var relBottom = frameBounds[2] - lastPageBounds[0];
+        var relRight = frameBounds[3] - lastPageBounds[1];
+
+        var newPage = doc.pages.add(LocationOptions.AFTER, lastPage);
+        createdPages++;
+        try {
+          if (lastPage.appliedMaster && !isNothing(lastPage.appliedMaster)) {
+            newPage.appliedMaster = lastPage.appliedMaster;
+          }
+        } catch (_eAm) {}
+        var newPageBounds = roundBounds(newPage.bounds);
+        if (!newPageBounds) break;
+        var newFrame = newPage.textFrames.add({
+          geometricBounds: [
+            newPageBounds[0] + relTop,
+            newPageBounds[1] + relLeft,
+            newPageBounds[0] + relBottom,
+            newPageBounds[1] + relRight
+          ]
+        });
+        createdFrames++;
+        try {
+          if (lastFrame.textFramePreferences && newFrame.textFramePreferences) {
+            newFrame.textFramePreferences.textColumnCount = lastFrame.textFramePreferences.textColumnCount;
+            newFrame.textFramePreferences.textColumnGutter = lastFrame.textFramePreferences.textColumnGutter;
+          }
+        } catch (_ePref) {}
+        lastFrame.nextTextFrame = newFrame;
+        doc.recompose();
+      }
+    } finally {
+      app.scriptPreferences.measurementUnit = units;
+    }
+    return { createdPages: createdPages, createdFrames: createdFrames };
+  }
+
+  function applyParagraphStyleMapping(doc, para, block, pMap) {
+    var mappedName = block.styleName || (block.styleRole && pMap ? pMap[block.styleRole] : null);
+    if (!mappedName) return;
+    var pStyle = resolveParagraphStyleByName(doc, mappedName);
+    if (pStyle) para.appliedParagraphStyle = pStyle;
+  }
+
+  function applyInlineRunStyles(doc, para, inlineRuns, cMap) {
+    if (!isArray(inlineRuns) || inlineRuns.length === 0) return;
+    var cursor = 0;
+    var totalChars = para.characters.length;
+    for (var ri = 0; ri < inlineRuns.length; ri++) {
+      var run = inlineRuns[ri];
+      var rText = typeof run.text === "string" ? run.text : "";
+      var rLen = rText.length;
+      if (rLen <= 0) continue;
+      var startIdx = cursor;
+      var endIdx = cursor + rLen - 1;
+      cursor += rLen;
+      if (startIdx >= totalChars || endIdx >= totalChars) break;
+      var charStyleName = run.styleName || (run.role && cMap ? cMap[run.role] : null);
+      if (charStyleName) {
+        var cStyle = resolveCharacterStyleByName(doc, charStyleName);
+        if (cStyle) {
+          try {
+            para.characters.itemByRange(startIdx, endIdx).appliedCharacterStyle = cStyle;
+          } catch (_eCsRange) {}
+        }
+      }
+    }
+  }
+
+  function handleComposeMultiArticle(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-compose-multi-article-params");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
+
+    var allowUnsaved = params.allowUnsaved !== false;
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
+    var articles = params.articles;
+    if (!isArray(articles) || articles.length === 0 || articles.length > 200) {
+      throw new Error("compose-multi-article-invalid-articles");
+    }
+
+    // Pass 1: Self="uc29" Active/Visible Story Check for ALL articles before mutating
+    var resolvedTargets = [];
+    var storyChecks = [];
+    for (var ai = 0; ai < articles.length; ai++) {
+      var art = articles[ai];
+      if (!art || !art.targetStoryId || !isArray(art.blocks) || art.blocks.length === 0) {
+        throw new Error("compose-article-entry-invalid:" + ai);
+      }
+      var evalRes = evaluateStoryActiveVisibleCheck(doc, art.targetStoryId);
+      storyChecks.push(evalRes.check);
+      if (!evalRes.story || evalRes.check.checkStatus !== "verified-active") {
+        throw new Error("target-story-not-active-visible:" + art.targetStoryId + ":" + evalRes.check.checkStatus);
+      }
+      resolvedTargets.push({ article: art, story: evalRes.story });
+    }
+
+    var allowContinuation = params.allowContinuationPages !== false;
+    var maxCont = isSafeInt(params.maxContinuationPages) && params.maxContinuationPages >= 0
+      ? Math.min(params.maxContinuationPages, 16)
+      : 8;
+
+    var createdPageCount = 0;
+    var createdFrameCount = 0;
+    var composedArticles = [];
+    var oversetStoryIds = [];
+
+    withLiteralText(doc, function () {
+      for (var ti = 0; ti < resolvedTargets.length; ti++) {
+        var entry = resolvedTargets[ti];
+        var art = entry.article;
+        var story = entry.story;
+        writeHeartbeat(heartbeatPath, "composing-article", { articleId: art.articleId, storyId: art.targetStoryId });
+        story.contents = "";
+
+        for (var bi = 0; bi < art.blocks.length; bi++) {
+          var block = art.blocks[bi];
+          if (block.kind === "table" && isArray(block.rows) && block.rows.length > 0) {
+            if (bi > 0) story.insertionPoints.item(-1).contents = "\r";
+            var colCount = isArray(block.rows[0]) ? block.rows[0].length : 0;
+            if (colCount > 0) {
+              var tbl = story.insertionPoints.item(-1).tables.add({
+                bodyRowCount: block.rows.length,
+                columnCount: colCount
+              });
+              for (var rr = 0; rr < block.rows.length; rr++) {
+                var rowCells = block.rows[rr];
+                for (var cc = 0; cc < colCount; cc++) {
+                  tbl.rows.item(rr).cells.item(cc).contents = String((rowCells && rowCells[cc]) || "");
+                }
+              }
+            }
+            continue;
+          }
+
+          var rawText = typeof block.text === "string" ? block.text.replace(/\r\n?|\n/g, "\u2028") : "";
+          story.insertionPoints.item(-1).contents = bi > 0 ? ("\r" + rawText) : rawText;
+          var targetPara = story.paragraphs.item(-1);
+          applyParagraphStyleMapping(doc, targetPara, block, art.paragraphStyleMap || null);
+          applyInlineRunStyles(doc, targetPara, block.inlineRuns, art.characterStyleMap || null);
+
+          if (isArray(block.footnotes) && block.footnotes.length > 0) {
+            for (var fni = 0; fni < block.footnotes.length; fni++) {
+              var fnSpec = block.footnotes[fni];
+              var fn = targetPara.insertionPoints.item(-1).footnotes.add();
+              fn.texts.item(0).contents = String((fnSpec && fnSpec.text) || "");
+            }
+          }
+        }
+
+        doc.recompose();
+        if (story.overflows === true && allowContinuation && maxCont > 0) {
+          var cont = extendStoryWithContinuationPage(doc, story, maxCont);
+          createdPageCount += cont.createdPages;
+          createdFrameCount += cont.createdFrames;
+        }
+        var sid = numericId(story.id);
+        var isOver = Boolean(story.overflows === true);
+        if (isOver && sid) oversetStoryIds.push(sid);
+        composedArticles.push({
+          articleId: String(art.articleId || ""),
+          storyId: sid,
+          placedBlockCount: art.blocks.length,
+          paragraphCount: story.paragraphs.length,
+          characterCount: story.characters.length,
+          overflows: isOver
+        });
+      }
+    });
+
+    return {
+      ok: true,
+      operation: "compose-multi-article",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      storyChecks: storyChecks,
+      composedArticles: composedArticles,
+      pageCount: doc.pages ? doc.pages.length : 0,
+      spreadCount: doc.spreads ? doc.spreads.length : 0,
+      createdPageCount: createdPageCount,
+      createdFrameCount: createdFrameCount,
+      oversetStoryIds: oversetStoryIds
+    };
+  }
+
+  function handleUpdateTocAndFolios(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-toc-params");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
+
+    var allowUnsaved = params.allowUnsaved !== false;
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
+    var maxIterations = isSafeInt(params.maxIterations) && params.maxIterations >= 1
+      ? Math.min(params.maxIterations, 5)
+      : 3;
+
+    var tocStyle = null;
+    if (params.tocStyleName && typeof params.tocStyleName === "string") {
+      try {
+        var candidateToc = doc.tocStyles.itemByName(params.tocStyleName);
+        if (candidateToc && candidateToc.isValid) tocStyle = candidateToc;
+      } catch (_eTocStyle) {}
+    }
+
+    var tocStory = null;
+    if (params.tocStoryId) {
+      tocStory = evaluateStoryActiveVisibleCheck(doc, params.tocStoryId).story;
+    }
+
+    var expectedEntries = isArray(params.expectedEntries) ? params.expectedEntries : [];
+    var prevSignature = null;
+    var converged = false;
+    var iterations = 0;
+    var pagesOut = [];
+    var tocEntries = [];
+    var mismatchedFolios = [];
+    var blankUnexpectedPages = [];
+
+    for (var iter = 1; iter <= maxIterations; iter++) {
+      iterations = iter;
+      writeHeartbeat(heartbeatPath, "updating-toc-and-folios", { iteration: iter });
+      if (tocStyle && typeof doc.createTOC === "function") {
+        try { doc.createTOC(tocStyle, true); } catch (_eCreateToc) {}
+      }
+      try {
+        if (doc.crossReferenceSources && doc.crossReferenceSources.length > 0) {
+          doc.crossReferenceSources.everyItem().update();
+        }
+      } catch (_eXref) {}
+      doc.recompose();
+
+      pagesOut = [];
+      blankUnexpectedPages = [];
+      var pageSigParts = [];
+      var pageLabelMap = {};
+      for (var pi = 0; pi < doc.pages.length; pi++) {
+        var pg = doc.pages.item(pi);
+        var pLabel = boundedText(pg.name) || String(pi + 1);
+        var itemCount = pg.allPageItems ? pg.allPageItems.length : 0;
+        pagesOut.push({
+          pageIndex: pi,
+          pageNumber: pi + 1,
+          pageLabel: pLabel,
+          itemCount: itemCount
+        });
+        pageSigParts.push(pLabel + ":" + itemCount);
+        pageLabelMap[pLabel] = pi + 1;
+        if (itemCount === 0) blankUnexpectedPages.push(pi + 1);
+      }
+
+      tocEntries = [];
+      if (tocStory && tocStory.isValid && tocStory.paragraphs) {
+        for (var tpi = 0; tpi < tocStory.paragraphs.length; tpi++) {
+          var line = String(tocStory.paragraphs.item(tpi).contents || "").replace(/[\r\n]+$/g, "");
+          if (line.length > 0) tocEntries.push(boundedTextSafe(line, 256));
+        }
+      }
+
+      mismatchedFolios = [];
+      for (var ei = 0; ei < expectedEntries.length; ei++) {
+        var exp = expectedEntries[ei];
+        if (!exp || typeof exp.label !== "string") continue;
+        var expPage = exp.expectedPage ? String(exp.expectedPage) : null;
+        var actualFound = null;
+        if (exp.pageIndex !== undefined && isSafeInt(exp.pageIndex) && pagesOut[exp.pageIndex]) {
+          actualFound = pagesOut[exp.pageIndex].pageLabel;
+        } else if (expPage && Object.prototype.hasOwnProperty.call(pageLabelMap, expPage)) {
+          actualFound = expPage;
+        }
+        if (expPage && actualFound !== expPage) {
+          mismatchedFolios.push({
+            label: boundedTextSafe(exp.label, 160) || "entry",
+            expectedPage: boundedTextSafe(expPage, 64) || "",
+            actualPage: actualFound
+          });
+        }
+      }
+
+      var currSignature = pageSigParts.join("|") + "::" + tocEntries.join("|");
+      if (iter > 1 && currSignature === prevSignature && mismatchedFolios.length === 0) {
+        converged = true;
+        break;
+      }
+      if (iter === 1 && !tocStyle && mismatchedFolios.length === 0 && maxIterations === 1) {
+        converged = true;
+        break;
+      }
+      prevSignature = currSignature;
+    }
+
+    return {
+      ok: true,
+      operation: "update-toc-and-folios",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      converged: converged,
+      iterations: iterations,
+      maxIterations: maxIterations,
+      tocEntriesCount: tocEntries.length > 0 ? tocEntries.length : expectedEntries.length,
+      tocEntries: tocEntries,
+      pages: pagesOut,
+      mismatchedFolios: mismatchedFolios,
+      blankUnexpectedPages: blankUnexpectedPages
+    };
+  }
+
+  function handleApplySelectiveStoryRevision(params, heartbeatPath) {
+    if (!params || typeof params !== "object") throw new Error("missing-selective-revision-params");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
+    var docs = app && app.documents;
+    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
+
+    var allowUnsaved = params.allowUnsaved !== false;
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
+    var targetStoryId = params.targetStoryId;
+    if (!targetStoryId) throw new Error("missing-target-story-id");
+
+    var evalRes = evaluateStoryActiveVisibleCheck(doc, targetStoryId);
+    if (!evalRes.story || evalRes.check.checkStatus !== "verified-active") {
+      throw new Error("target-story-not-active-visible:" + targetStoryId);
+    }
+    var story = evalRes.story;
+    var edits = params.edits;
+    if (!isArray(edits) || edits.length === 0) throw new Error("missing-selective-revision-edits");
+    if (!isSafeInt(params.expectedParagraphCount) || story.paragraphs.length !== params.expectedParagraphCount) {
+      throw new Error("selective-revision-paragraph-count-mismatch");
+    }
+
+    var pCount = story.paragraphs.length;
+    var editByIndex = {};
+    var updatedIndices = [];
+    for (var i = 0; i < edits.length; i++) {
+      var ed = edits[i];
+      if (!ed || !isSafeInt(ed.paragraphIndex) || ed.paragraphIndex < 0 || ed.paragraphIndex >= pCount) {
+        throw new Error("selective-revision-index-out-of-range");
+      }
+      var pKey = "p" + ed.paragraphIndex;
+      if (Object.prototype.hasOwnProperty.call(editByIndex, pKey)) {
+        throw new Error("selective-revision-duplicate-index");
+      }
+      var currPara = story.paragraphs.item(ed.paragraphIndex);
+      var currText = String(currPara.contents || "").replace(/\r$/, "");
+      if (typeof ed.expectedCurrentText !== "string" || currText !== ed.expectedCurrentText) {
+        throw new Error("selective-revision-source-mismatch:" + ed.paragraphIndex);
+      }
+      if (typeof ed.replacementText !== "string") {
+        throw new Error("selective-revision-invalid-replacement");
+      }
+      editByIndex[pKey] = ed;
+      updatedIndices.push(ed.paragraphIndex);
+    }
+
+    // Snapshot untouched paragraphs to verify zero drift after selective mutation
+    var untouchedSnapshot = [];
+    for (var pi = 0; pi < pCount; pi++) {
+      if (Object.prototype.hasOwnProperty.call(editByIndex, "p" + pi)) continue;
+      var uPara = story.paragraphs.item(pi);
+      var uStyleName = null;
+      try { uStyleName = uPara.appliedParagraphStyle ? String(uPara.appliedParagraphStyle.name) : null; } catch (_eUs) {}
+      untouchedSnapshot.push({
+        index: pi,
+        text: String(uPara.contents || "").replace(/\r$/, ""),
+        styleName: uStyleName
+      });
+    }
+
+    writeHeartbeat(heartbeatPath, "applying-selective-story-revision", {
+      targetStoryId: targetStoryId,
+      editCount: updatedIndices.length
+    });
+
+    withLiteralText(doc, function () {
+      for (var ei = 0; ei < edits.length; ei++) {
+        var item = edits[ei];
+        var para = story.paragraphs.item(item.paragraphIndex);
+        var origRaw = String(para.contents || "");
+        var hasTrailingCr = origRaw.length > 0 && origRaw.charAt(origRaw.length - 1) === "\r";
+        var nextText = item.replacementText.replace(/\r\n?|\n/g, "\u2028");
+        para.contents = hasTrailingCr ? (nextText + "\r") : nextText;
+        if (item.styleName) {
+          var pStyle = resolveParagraphStyleByName(doc, item.styleName);
+          if (pStyle) para.appliedParagraphStyle = pStyle;
+        }
+      }
+    });
+
+    doc.recompose();
+    if (story.paragraphs.length !== pCount) {
+      throw new Error("selective-revision-paragraph-structure-changed");
+    }
+    for (var ui = 0; ui < untouchedSnapshot.length; ui++) {
+      var snap = untouchedSnapshot[ui];
+      var checkPara = story.paragraphs.item(snap.index);
+      var afterText = String(checkPara.contents || "").replace(/\r$/, "");
+      var afterStyle = null;
+      try { afterStyle = checkPara.appliedParagraphStyle ? String(checkPara.appliedParagraphStyle.name) : null; } catch (_eAs) {}
+      if (afterText !== snap.text || afterStyle !== snap.styleName) {
+        throw new Error("selective-revision-corrupted-untouched-paragraph:" + snap.index);
+      }
+    }
+
+    updatedIndices.sort(function (a, b) { return a - b; });
+    return {
+      ok: true,
+      operation: "apply-selective-story-revision",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      targetStoryId: numericId(story.id),
+      updatedParagraphIndices: updatedIndices,
+      preservedParagraphCount: untouchedSnapshot.length,
+      paragraphCountAfter: story.paragraphs.length,
+      overflows: Boolean(story.overflows === true)
+    };
   }
 
   function handleOpenTargetDocument(params) {
@@ -2033,6 +3014,7 @@
         if (op === "issue-images") return handleIssueImages(params, heartbeatPath);
         if (op === "paragraph-flow") return handleParagraphFlow(params);
         if (op === "fit-overset-tracking") return handleBoundedTracking(params);
+        if (op === "adjust-story-fit") return handleAdjustStoryFit(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
         if (op === "close-synthetic-fixture") return handleCloseSyntheticFixture(params);
         if (op === "place-docx-target-story") return handlePlaceDocxTargetStory(params, heartbeatPath);
@@ -2040,6 +3022,10 @@
         if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
         if (op === "open-target-document") return handleOpenTargetDocument(params);
         if (op === "close-target-document") return handleCloseTargetDocument(params);
+        if (op === "export-idml-from-indd") return handleExportIdmlFromIndd(params, heartbeatPath);
+        if (op === "compose-multi-article") return handleComposeMultiArticle(params, heartbeatPath);
+        if (op === "update-toc-and-folios") return handleUpdateTocAndFolios(params, heartbeatPath);
+        if (op === "apply-selective-story-revision") return handleApplySelectiveStoryRevision(params, heartbeatPath);
         throw new Error("unsupported-operation:" + op);
       });
 
