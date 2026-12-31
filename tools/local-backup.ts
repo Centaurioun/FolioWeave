@@ -6,8 +6,10 @@ import {
 import { recoverLatest } from '../src/server/recovery-vault.ts';
 import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
 import {
+  completeRestoreReprovision,
   createApplicationBackup,
   createLocalBackup,
+  quarantineOrphanArtifacts,
   restoreApplicationBackup,
   restoreLocalBackup,
 } from '../src/server/local-backup.ts';
@@ -19,6 +21,8 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | ' +
   'recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
+  'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
+  'reprovision-restored <restored-data-root> [--init-missing] | ' +
   'audit-artifacts <data-root> | ' +
   'cleanup-artifacts <data-root> [--dry-run] [--confirm-quarantine-orphans] [--quarantine-dir <new-dir>] [--confirm-cleanup-derivatives]';
 
@@ -82,6 +86,23 @@ async function runCleanupArtifactsCommand(args: string[]): Promise<void> {
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
+async function runQuarantineOrphansCommand(args: string[]): Promise<void> {
+  const [source, destination, ...extra] = args;
+  if (!source || !destination || extra.length > 0) throw new Error(USAGE);
+  const result = await quarantineOrphanArtifacts(source, destination);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+async function runReprovisionRestoredCommand(args: string[]): Promise<void> {
+  const [source, flag, ...extra] = args;
+  if (!source || extra.length > 0) throw new Error(USAGE);
+  if (flag && flag !== '--init-missing') throw new Error(USAGE);
+  const result = await completeRestoreReprovision(source, {
+    initializeIfMissing: flag === '--init-missing',
+  });
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
 async function runRecoverLatestCommand(args: string[]): Promise<void> {
   const [source, destination, ...extra] = args;
   if (!source || !destination) throw new Error(USAGE);
@@ -117,22 +138,20 @@ async function runBackupOrRestoreCommand(operation: string, args: string[]): Pro
   );
 }
 
+const COMMAND_HANDLERS = new Map<string, (args: string[]) => Promise<void>>([
+  ['audit-artifacts', runAuditArtifactsCommand],
+  ['cleanup-artifacts', runCleanupArtifactsCommand],
+  ['quarantine-orphans', runQuarantineOrphansCommand],
+  ['reprovision-restored', runReprovisionRestoredCommand],
+  ['recover-latest', runRecoverLatestCommand],
+  ['recovery-point', runRecoveryPointCommand],
+]);
+
 async function main(): Promise<void> {
   const [operation, ...args] = process.argv.slice(2);
-  if (operation === 'audit-artifacts') {
-    await runAuditArtifactsCommand(args);
-    return;
-  }
-  if (operation === 'cleanup-artifacts') {
-    await runCleanupArtifactsCommand(args);
-    return;
-  }
-  if (operation === 'recover-latest') {
-    await runRecoverLatestCommand(args);
-    return;
-  }
-  if (operation === 'recovery-point') {
-    await runRecoveryPointCommand(args);
+  const handler = operation ? COMMAND_HANDLERS.get(operation) : undefined;
+  if (handler) {
+    await handler(args);
     return;
   }
   await runBackupOrRestoreCommand(operation ?? '', args);
