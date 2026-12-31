@@ -24,7 +24,7 @@ import { LocalPairing } from './src/server/local-pairing.ts';
 import { LocalArtifactStore, assertArtifactStoreWriterFenceBinding, bindArtifactStoreWriterFence } from './src/server/artifact-store.ts';
 import { acquireProjectWriterLease, assertProjectRepositoryWritable, bindProjectRepository, getProjectWriterFenceToken, isProjectRepositoryBound, isProjectWriterAuthorityError, withProjectWriterOperation, type WriterFenceToken } from './src/server/writer-authority.ts';
 import { assertAuxiliaryFsFenceBinding, createFencedAuxiliaryFs, createOwnedTokenFileController, createReadOnlyAuxiliaryFs, type FencedAuxiliaryFs } from './src/server/fenced-auxiliary-fs.ts';
-import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
+import { closeServerAndDrainWriter, registerServerShutdownHandlers } from './src/server/graceful-shutdown.ts';
 import { NativeJobStore, assertNativeJobStoreWriterFenceBinding, bindNativeJobStoreWriterFence } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
@@ -682,39 +682,25 @@ function resolveServerPort(rawPort: string | undefined): number {
   return port;
 }
 
-function registerServerShutdownHandlers(
-  listener: ReturnType<typeof listenLocalOnly>,
-  spa: { close: () => Promise<void> },
-  lease: Awaited<ReturnType<typeof acquireProjectWriterLease>>,
-  tokenFile: ReturnType<typeof createOwnedTokenFileController>,
-  hooks?: { stopLocalQueue?: () => void; removeAnnouncement?: () => Promise<void> | void },
-): void {
-  let shutdownStarted = false;
-  const handleSignal = () => shutdown('SIGTERM');
-  const handleInterrupt = () => shutdown('SIGINT');
-  const shutdown = (signal: NodeJS.Signals) => {
-    if (shutdownStarted) return;
-    shutdownStarted = true;
-    hooks?.stopLocalQueue?.();
-    const shutdownKeepAlive = setInterval(() => {
-      console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
-    }, 30_000);
-    void Promise.resolve(hooks?.removeAnnouncement?.()).catch(() => undefined)
-      .then(() => closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: () => tokenFile.cleanup() }))
-      .then(({ spaError }) => {
-        clearInterval(shutdownKeepAlive);
-        if (spaError !== undefined) console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(`FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`, error);
-      });
-  };
-  process.on('SIGTERM', handleSignal);
-  process.on('SIGINT', handleInterrupt);
-  process.once('exit', () => { tokenFile.cleanupSync(); lease.releaseSync(); });
+async function loadConfiguredApprovalKey(dataRoot: string): Promise<string | undefined> {
+  const approvalKey = await loadNativeApprovalKey({ dataRoot });
+  if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
+  }
+  return approvalKey;
+}
+
+async function attachConfiguredSpaFrontend(app: express.Express): Promise<{ close: () => Promise<void> }> {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    return attachSpaFrontend(app, { mode: 'vite', createViteServer });
+  } else {
+    return attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
+  }
+}
+
+function isAutomaticLocalMode(): boolean {
+  return process.env.FOLIOWEAVE_LOCAL_MODE !== 'manual' && !process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET;
 }
 
 async function startServer() {
@@ -724,37 +710,27 @@ async function startServer() {
   bindProjectRepository(lease, repository);
   const auxiliaryFs = createFencedAuxiliaryFs(getProjectWriterFenceToken(repository));
   const tokenFile = createOwnedTokenFileController(auxiliaryFs, path.join(dataRoot, 'local-api-token'));
-  let approvalKey: string | undefined;
   try {
-    approvalKey = await loadNativeApprovalKey({ dataRoot });
-    if (approvalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
-      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
-    }
+    const approvalKey = await loadConfiguredApprovalKey(dataRoot);
     const port = resolveServerPort(process.env.PORT);
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,
-      automaticLocal: process.env.FOLIOWEAVE_LOCAL_MODE !== 'manual' && !process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
+      automaticLocal: isAutomaticLocalMode(),
       port,
       auxiliaryFs,
       ...(approvalKey ? { approvalHmacKey: approvalKey } : {}),
     });
     await tokenFile.write(app.locals.localApiToken as string);
-
-    let spa: { close: () => Promise<void> };
-    if (process.env.NODE_ENV !== 'production') {
-      const { createServer: createViteServer } = await import('vite');
-      spa = await attachSpaFrontend(app, { mode: 'vite', createViteServer });
-    } else {
-      spa = await attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
-    }
-
+    const spa = await attachConfiguredSpaFrontend(app);
     const removeAnnouncement = app.locals.startLocalQueue ? await announceDraftWriter(dataRoot) : undefined;
     const listener = listenLocalOnly(app, port, () => {
       app.locals.startLocalQueue?.();
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    registerServerShutdownHandlers(listener, spa, lease, tokenFile, {
+    registerServerShutdownHandlers({
+      drain: () => closeServerAndDrainWriter(listener, spa, lease, { beforeLeaseRelease: () => tokenFile.cleanup() }),
+      onExit: () => { tokenFile.cleanupSync(); lease.releaseSync(); },
       stopLocalQueue: app.locals.stopLocalQueue,
       removeAnnouncement,
     });
