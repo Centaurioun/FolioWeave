@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
+import { proposalBaseline } from '../../src/server/agent-proposal-actions.ts';
+import { enqueueProposal } from '../../src/server/agent-proposal-store.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { closeServerAndDrainWriter } from '../../src/server/graceful-shutdown.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
@@ -38,6 +41,8 @@ async function start() {
     const activeLease = lease;
     const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
     bindProjectRepository(activeLease, repository);
+    const pilot = process.env.E2E_EMPTY_PILOT === '1';
+    if (pilot) process.env.FOLIOWEAVE_AGENT_PROPOSALS = '1';
     const app = await createAppServer({
       projectRepository: repository,
       dataRoot,
@@ -82,7 +87,11 @@ async function start() {
     }
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
-    await withProjectWriterOperation(repository, async () => {
+    if (pilot) {
+      const action = {kind: 'create_project' as const, name: 'Synthetic pilot', publicationTitle: 'Test edition'};
+      await enqueueProposal(dataRoot, {version: 1, created: Date.now(), requestKey: randomUUID(),
+        before: proposalBaseline(repository, action), action});
+    } else await withProjectWriterOperation(repository, async () => {
       const project = repository.createProject({
         name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
         publicationTitle: '[G2 SYNTHETIC TEST] FolioWeave',
