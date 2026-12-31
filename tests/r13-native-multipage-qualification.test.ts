@@ -134,15 +134,20 @@ async function resolveCliJobLifecycleHooks(
   return createDurableJobLifecycleHooks(jobs);
 }
 
+function resolveActiveLockFileOption(explicitLockFilePath?: string): { lockFilePath?: string } {
+  return activeTestLockFilePath && !explicitLockFilePath
+    ? { lockFilePath: activeTestLockFilePath }
+    : {};
+}
+
 const runNativePublishingCli = async (args: string[], options: CliOptions) => {
   const jobLifecycleHooks = await resolveCliJobLifecycleHooks(args, options.jobLifecycleHooks);
-  const lockFilePath = options.lockFilePath || activeTestLockFilePath;
   return runNativePublishingCliImpl(args, {
     ...options,
     runner: options.runner ?? defaultUnconfiguredSyntheticRunner,
     admissionClaimVerifier: verifySyntheticNativeClaim,
     ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
-    ...(lockFilePath ? { lockFilePath } : {}),
+    ...resolveActiveLockFileOption(options.lockFilePath),
   });
 };
 
