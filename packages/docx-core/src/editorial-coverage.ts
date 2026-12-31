@@ -1,3 +1,4 @@
+import { inventoryWordTextBoxes } from './text-box-inventory.ts';
 import { findEmptyMarginParts, omitEmptyMarginReferences } from './empty-margin-parts.ts';
 import { parseDocxDocumentBody } from './document-body.ts';
 import { createHash } from 'node:crypto';
@@ -609,6 +610,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     bodyBlocks,
     paragraphs: state.paragraphs,
     reviewFragments: state.reviewFragments,
+    textBoxes: inventoryWordTextBoxes(xml),
     omittedFragments: state.omittedFragments,
     findings: [...state.findings.values()],
     requiresReview: state.findings.size > 0,

@@ -254,6 +254,8 @@ async function buildWordReviewMaterialCore(
       media,
       objects,
       reviewFragments: coverage.reviewFragments,
+      textBoxes: coverage.textBoxes.rows,
+      omittedTextBoxes: coverage.textBoxes.omitted,
       paragraphs: coverage.paragraphs,
       ir,
       lossReport,

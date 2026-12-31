@@ -46,3 +46,24 @@ test('PDF comparison recognizes a rendered footnote label at the source anchor',
     expectedTextParagraphs,
   }), /PDF_TEXT_COVERAGE_FAILED/);
 });
+
+test('Word text boxes retain source anchors and distinct drawing alternatives', async () => {
+  const { inventoryWordTextBoxes } = await import('../packages/docx-core/src/text-box-inventory.ts');
+  const box = '<w:txbxContent>' + paragraph('Kutu metni') + '</w:txbxContent>';
+  const source = '<w:document xmlns:w="' + namespace + '" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"' +
+    ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>' +
+    paragraph('Birinci') + '<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><wp:anchor>' +
+    '<wp:positionH relativeFrom="column"><wp:posOffset>-12700</wp:posOffset></wp:positionH>' +
+    '<wp:extent cx="127000" cy="254000"/>' + box + '</wp:anchor></w:drawing></mc:Choice>' +
+    '<mc:Fallback><w:pict>' + box + '</w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>';
+  const { rows, omitted } = inventoryWordTextBoxes(new Map([['word/document.xml', source]]));
+  assert.equal(omitted, 0);
+  assert.deepEqual(rows.map(({ variant, bodyPosition, alternativeGroup }) => [variant, bodyPosition, alternativeGroup]), [
+    ['choice', 2, 1], ['fallback', 2, 1],
+  ]);
+  assert.equal(rows[0]?.anchor?.horizontal?.offsetEmu, -12700);
+  assert.equal(rows[0]?.anchor?.widthEmu, 127000);
+  assert.equal(rows[0]?.contentSha256, rows[1]?.contentSha256);
+  assert.equal(rows[1]?.anchor, null);
+  assert.ok(!JSON.stringify(rows).includes('Kutu metni'));
+});

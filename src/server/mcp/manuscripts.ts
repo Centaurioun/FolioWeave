@@ -46,7 +46,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
     title: 'Locate Word notes, tables, media, revisions and link references',
     description: 'Use findings for unplaced Word structures across parts and paragraphs for source text hashes, whitespace and compiler alignment. Does not return manuscript text or open links. Project media matches compare stored digests only. Placement and reproduction rights are not implied.',
     annotations: hints, inputSchema: z.object({ projectId: identifier, fileId: identifier, sourceSha256: digest,
-      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'findings','readback']), ...page }).strict(),
+      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'textBoxes', 'findings','readback']), ...page }).strict(),
   }, async options => {
     try {
       const material = await wordReviewMaterial(await read(), options.projectId, options.fileId, options.sourceSha256);
@@ -60,7 +60,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
       const rows = options.view === 'findings' ? editorialFindings : material[options.view];
       const result = slicePage<unknown>(rows, JSON.stringify([options.projectId, options.fileId,
         options.sourceSha256, options.view, material.lossReportDigest]), options);
-      return result ? reply({ summary, editorialFindingGroups: editorialFindings.length, ...result }) : reply('RESTART_PAGINATION', true);
+      return result ? reply({ summary, omittedTextBoxes: material.omittedTextBoxes, editorialFindingGroups: editorialFindings.length, ...result }) : reply('RESTART_PAGINATION', true);
     } catch { return reply('WORD_OBJECTS_UNAVAILABLE', true); }
   });
   server.registerTool('list_project_page', {
