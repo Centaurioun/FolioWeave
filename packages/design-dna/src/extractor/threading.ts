@@ -1,130 +1,158 @@
 import { IdmlStoryRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
-import { ExtractedStoryThreading } from './types.ts';
+import { ExtractedStoryThreading, ExtractedTypographyHierarchy } from './types.ts';
 import { usableFrameBounds } from './geometry-evidence.ts';
+
+const BASE_WORDS_PER_PT2 = 0.0042;
+const BASE_CELL_AREA_PT2 = 10 * 14;
+const MIN_WORDS_PER_PT2 = 0.001;
+const MAX_WORDS_PER_PT2 = 0.02;
 
 export interface ThreadingCapacityOptions {
   bodyPointSizePt?: number | null;
   bodyLeadingPt?: number | null;
 }
 
+export type ThreadingTypographyHint = Pick<
+  ExtractedTypographyHierarchy,
+  'primaryBodyPointSizePt' | 'primaryBodyLeadingPt'
+>;
+
+export type ThreadingTypographyInput = ThreadingTypographyHint | ThreadingCapacityOptions;
+
+export function computeWordsPerPt2(typography?: ThreadingTypographyInput | null): number {
+  const rawSize =
+    typography && 'primaryBodyPointSizePt' in typography
+      ? typography.primaryBodyPointSizePt
+      : typography?.bodyPointSizePt;
+  const pointSize =
+    typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 10;
+  const rawLeading =
+    typography && 'primaryBodyLeadingPt' in typography
+      ? typography.primaryBodyLeadingPt
+      : typography?.bodyLeadingPt;
+  const leading =
+    typeof rawLeading === 'number' && Number.isFinite(rawLeading) && rawLeading > 0
+      ? rawLeading
+      : pointSize * 1.4;
+  const scaled = BASE_WORDS_PER_PT2 * (BASE_CELL_AREA_PT2 / (pointSize * leading));
+  return Math.min(MAX_WORDS_PER_PT2, Math.max(MIN_WORDS_PER_PT2, scaled));
+}
+
+function findThreadHead(storyFrames: readonly IdmlTextFrameRecord[]): IdmlTextFrameRecord {
+  const storyFrameIds = new Set(storyFrames.map((f) => f.frameId));
+  return (
+    storyFrames.find((f) => !f.previousFrameId || !storyFrameIds.has(f.previousFrameId)) ??
+    storyFrames[0]!
+  );
+}
+
+function traverseStoryThread(
+  storyFrames: readonly IdmlTextFrameRecord[],
+  frameMap: ReadonlyMap<string, IdmlTextFrameRecord>,
+): {
+  orderedFrames: IdmlTextFrameRecord[];
+  hasCycle: boolean;
+  isReciprocal: boolean;
+} {
+  const orderedFrames: IdmlTextFrameRecord[] = [];
+  const visited = new Set<string>();
+  let curr: IdmlTextFrameRecord | undefined = findThreadHead(storyFrames);
+  let hasCycle = false;
+  let isReciprocal = true;
+
+  while (curr) {
+    if (visited.has(curr.frameId)) {
+      hasCycle = true;
+      break;
+    }
+    visited.add(curr.frameId);
+    orderedFrames.push(curr);
+    const next: IdmlTextFrameRecord | undefined = curr.nextFrameId
+      ? frameMap.get(curr.nextFrameId)
+      : undefined;
+    if (!next) break;
+    if (next.previousFrameId && next.previousFrameId !== curr.frameId) {
+      isReciprocal = false;
+    }
+    curr = next;
+  }
+
+  for (const frame of storyFrames) {
+    if (!visited.has(frame.frameId)) {
+      orderedFrames.push(frame);
+    }
+  }
+
+  return { orderedFrames, hasCycle, isReciprocal };
+}
+
+function computeStoryAreaPt2(orderedFrames: readonly IdmlTextFrameRecord[]): number {
+  let totalAreaPt2 = 0;
+  for (const frame of orderedFrames) {
+    const bounds = usableFrameBounds(frame);
+    if (!bounds) continue;
+    const width = Math.max(0, bounds.right - bounds.left);
+    const height = Math.max(0, bounds.bottom - bounds.top);
+    totalAreaPt2 += width * height;
+  }
+  return totalAreaPt2;
+}
+
+function resolveContinuationType(
+  orderedFrames: readonly IdmlTextFrameRecord[],
+): { continuationType: ExtractedStoryThreading['continuationType']; pageSpanCount: number } {
+  const pagesTouched = new Set(
+    orderedFrames.map((f) => f.pageId || f.pageName).filter((p): p is string => Boolean(p)),
+  );
+  const spreadsTouched = new Set(orderedFrames.map((f) => f.spreadId));
+  let continuationType: ExtractedStoryThreading['continuationType'] = 'single-page';
+  if (spreadsTouched.size > 1) {
+    continuationType = 'cross-spread';
+  } else if (pagesTouched.size > 1) {
+    continuationType = 'intra-spread';
+  }
+  return { continuationType, pageSpanCount: Math.max(1, pagesTouched.size) };
+}
+
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
   textFrames: IdmlTextFrameRecord[],
-  options?: ThreadingCapacityOptions
+  typography?: ThreadingTypographyInput | null,
 ): ExtractedStoryThreading[] {
-  const frameMap = new Map<string, IdmlTextFrameRecord>();
-  for (const f of textFrames) {
-    frameMap.set(f.frameId, f);
+  const frameMap = new Map(textFrames.map((f) => [f.frameId, f]));
+  const framesByStoryId = new Map<string, IdmlTextFrameRecord[]>();
+  for (const frame of textFrames) {
+    if (!frame.parentStoryId) continue;
+    const bucket = framesByStoryId.get(frame.parentStoryId) ?? [];
+    bucket.push(frame);
+    framesByStoryId.set(frame.parentStoryId, bucket);
   }
 
-  // Filter for active document stories strictly
-  const activeStories = stories.filter(
-    (s) => s.isActive && s.storyContext === 'document-active'
-  );
-
+  const wordsPerPt2 = computeWordsPerPt2(typography);
   const results: ExtractedStoryThreading[] = [];
 
-  for (const story of activeStories) {
-    // Collect all text frames belonging to this story
-    const storyFrames = textFrames.filter((f) => f.parentStoryId === story.storyId);
+  for (const story of stories) {
+    if (!story.isActive || story.storyContext !== 'document-active') continue;
+    const storyFrames = framesByStoryId.get(story.storyId) ?? [];
     if (storyFrames.length === 0) continue;
 
-    // Find head frame (frame with no previousFrameId, or previousFrameId not in storyFrames)
-    const storyFrameIds = new Set(storyFrames.map((f) => f.frameId));
-    let head = storyFrames.find(
-      (f) => !f.previousFrameId || !storyFrameIds.has(f.previousFrameId)
-    );
-    if (!head) head = storyFrames[0];
-
-    // Traverse thread
-    const orderedFrames: IdmlTextFrameRecord[] = [];
-    const visited = new Set<string>();
-    let curr: IdmlTextFrameRecord | undefined = head;
-    let hasCycle = false;
-    let isReciprocal = true;
-
-    while (curr) {
-      if (visited.has(curr.frameId)) {
-        hasCycle = true;
-        break;
-      }
-      visited.add(curr.frameId);
-      orderedFrames.push(curr);
-
-      if (curr.nextFrameId) {
-        const next = frameMap.get(curr.nextFrameId);
-        if (next) {
-          if (next.previousFrameId && next.previousFrameId !== curr.frameId) {
-            isReciprocal = false;
-          }
-          curr = next;
-        } else {
-          break;
-        }
-      } else {
-        break;
-      }
-    }
-
-    // Add any unvisited frames in this story (e.g. disconnected)
-    for (const f of storyFrames) {
-      if (!visited.has(f.frameId)) {
-        orderedFrames.push(f);
-      }
-    }
-
-    const frameIdsOrdered = orderedFrames.map((f) => f.frameId);
-    const pagesTouched = new Set(
-      orderedFrames
-        .map((f) => f.pageId || f.pageName)
-        .filter((p): p is string => Boolean(p))
-    );
-    const spreadsTouched = new Set(orderedFrames.map((f) => f.spreadId));
-
-    let continuationType: 'single-page' | 'intra-spread' | 'cross-spread' = 'single-page';
-    if (spreadsTouched.size > 1) {
-      continuationType = 'cross-spread';
-    } else if (pagesTouched.size > 1) {
-      continuationType = 'intra-spread';
-    }
-
-    // Compute estimated word and character capacity from usable frame geometry
-    let totalAreaPt2 = 0;
-    for (const f of orderedFrames) {
-      const bounds = usableFrameBounds(f);
-      if (bounds) {
-        const w = Math.max(0, bounds.right - bounds.left);
-        const h = Math.max(0, bounds.bottom - bounds.top);
-        totalAreaPt2 += w * h;
-      }
-    }
-
-    // Calibrated heuristic capacity: ~0.0042 words per pt^2 at 10pt text on 14pt leading,
-    // scaled inversely with (bodyPointSizePt * bodyLeadingPt). No artificial floor on zero/null bounds.
-    const sizePt =
-      options?.bodyPointSizePt && Number.isFinite(options.bodyPointSizePt) && options.bodyPointSizePt > 0
-        ? options.bodyPointSizePt
-        : 10;
-    const leadingPt =
-      options?.bodyLeadingPt && Number.isFinite(options.bodyLeadingPt) && options.bodyLeadingPt > 0
-        ? options.bodyLeadingPt
-        : sizePt * 1.4;
-    const wordsPerPt2 = 0.0042 * ((10 * 14) / (sizePt * leadingPt));
+    const { orderedFrames, hasCycle, isReciprocal } = traverseStoryThread(storyFrames, frameMap);
+    const { continuationType, pageSpanCount } = resolveContinuationType(orderedFrames);
+    const totalAreaPt2 = computeStoryAreaPt2(orderedFrames);
     const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
-    const estimatedCharacterCapacity = estimatedWordCapacity * 6;
 
     results.push({
       storyId: story.storyId,
       isActive: story.isActive,
       storyContext: story.storyContext,
       frameCount: orderedFrames.length,
-      frameIdsOrdered,
-      pageSpanCount: Math.max(1, pagesTouched.size),
+      frameIdsOrdered: orderedFrames.map((f) => f.frameId),
+      pageSpanCount,
       continuationType,
       hasCycle,
       isReciprocal,
       estimatedWordCapacity,
-      estimatedCharacterCapacity,
+      estimatedCharacterCapacity: estimatedWordCapacity * 6,
     });
   }
 

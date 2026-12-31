@@ -18,7 +18,7 @@ export { extractWhitespaceMetrics } from './whitespace.ts';
 export { extractTypographyHierarchy } from './typography.ts';
 export { extractImageOccupancy } from './occupancy.ts';
 export { extractTitlePlacementZones } from './zones.ts';
-export { extractStoryThreading } from './threading.ts';
+export { extractStoryThreading, computeWordsPerPt2 } from './threading.ts';
 
 export function extractPublicationLayoutFeatures(
   report: IdmlInspectionReport
@@ -39,10 +39,7 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = extractStoryThreading(report.stories, textFrames, {
-      bodyPointSizePt: typography.primaryBodyPointSizePt,
-      bodyLeadingPt: typography.primaryBodyLeadingPt,
-    });
+    const threads = extractStoryThreading(report.stories, textFrames, typography);
 
     const spreadStoryIds = new Set(
       textFrames
