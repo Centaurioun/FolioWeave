@@ -25,7 +25,7 @@ import {
   withProjectWriterOperation,
   type ProjectWriterLease,
 } from './src/server/writer-authority.ts';
-import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
+import { registerGracefulShutdown } from './src/server/graceful-shutdown.ts';
 import { startHostReadIpc, type HostReadIpcHandle } from './src/server/mcp/read-ipc-host.ts';
 import { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -392,77 +392,48 @@ async function createConfiguredSpaFrontend(app: express.Express) {
   }
 }
 
-function registerServerShutdown(params: {
-  app: express.Express;
-  listener: ReturnType<typeof listenLocalOnly>;
-  spa: { close: () => Promise<void> };
-  lease: ProjectWriterLease;
-  cleanupTokenFile: () => void;
-  removeAnnouncement?: () => Promise<void>;
-  beforeWriterRelease?: () => Promise<void>;
-  onSyncCleanup?: () => void;
-  onBeforeReleaseError?: (error: unknown) => void;
-}): void {
-  const {
-    app,
-    listener,
-    spa,
-    lease,
-    cleanupTokenFile,
-    removeAnnouncement,
-    beforeWriterRelease,
-    onSyncCleanup,
-    onBeforeReleaseError,
-  } = params;
-  let shutdownStarted = false;
-  const shutdown = (signal: NodeJS.Signals) => {
-    if (shutdownStarted) return;
-    shutdownStarted = true;
-    app.locals.stopLocalQueue?.();
-    const keepAlive = setInterval(() => {
-      console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
-    }, 30_000);
-    void Promise.resolve(removeAnnouncement?.())
-      .catch(() => undefined)
-      .then(() =>
-        closeServerAndDrainWriter(listener, spa, lease, {
-          ...(beforeWriterRelease ? { beforeWriterRelease } : {}),
-        }),
-      )
-      .then(({ spaError, beforeReleaseError }) => {
-        clearInterval(keepAlive);
-        cleanupTokenFile();
-        if (spaError !== undefined) {
-          console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        }
-        if (beforeReleaseError !== undefined) {
-          if (onBeforeReleaseError) {
-            onBeforeReleaseError(beforeReleaseError);
-          } else {
-            console.error('FolioWeave pre-release shutdown hook reported an error before writer release.', beforeReleaseError);
-          }
-        }
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        clearInterval(keepAlive);
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(
-          `FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`,
-          error,
-        );
-      });
+function createReadIpcLifecycle() {
+  let handle: HostReadIpcHandle | undefined;
+  return {
+    attach(next: HostReadIpcHandle) {
+      handle = next;
+    },
+    refresh() {
+      void handle?.refresh().catch(() => {});
+    },
+    close() {
+      return handle ? handle.close() : Promise.resolve();
+    },
+    cleanupSync() {
+      handle?.cleanupSync();
+    },
   };
-  const handleSignal = () => shutdown('SIGTERM');
-  const handleInterrupt = () => shutdown('SIGINT');
-  process.on('SIGTERM', handleSignal);
-  process.on('SIGINT', handleInterrupt);
-  listener.once('close', cleanupTokenFile);
-  process.once('exit', () => {
-    onSyncCleanup?.();
-    cleanupTokenFile();
-    lease.releaseSync();
+}
+
+async function exportLegacyApprovalKeyIfEnabled(
+  dataRoot: string,
+  existingApprovalKey: string | undefined,
+): Promise<void> {
+  if (process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV !== '1') return;
+  const effectiveApprovalKey = existingApprovalKey ?? await loadNativeApprovalKey({ dataRoot });
+  if (effectiveApprovalKey) {
+    process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = effectiveApprovalKey;
+  }
+}
+
+async function announceDraftWriterIfEnabled(
+  app: express.Express,
+  dataRoot: string,
+  lease: ProjectWriterLease,
+  port: number,
+): Promise<(() => Promise<void>) | undefined> {
+  if (!app.locals.startLocalQueue) return undefined;
+  const lockIdentity = getProjectWriterLockIdentity(lease);
+  return announceDraftWriter(dataRoot, {
+    lockPath: lockIdentity.lockPath,
+    lockDev: lockIdentity.lockDev,
+    lockIno: lockIdentity.lockIno,
+    port,
   });
 }
 
@@ -472,7 +443,7 @@ async function startServer() {
   const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
   bindProjectRepository(lease, repository);
   const jobStore = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
-  let readIpcHost: HostReadIpcHandle | undefined;
+  const readIpc = createReadIpcLifecycle();
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   let tokenFileIdentity: LocalApiTokenFileIdentity | undefined;
   const cleanupTokenFile = () => {
@@ -489,53 +460,36 @@ async function startServer() {
       jobStore,
       port,
       ...(existingApprovalKey ? { approvalHmacKey: existingApprovalKey } : {}),
-      onReadScopeChange: () => {
-        void readIpcHost?.refresh().catch(() => {});
-      },
+      onReadScopeChange: readIpc.refresh,
     });
-    const effectiveApprovalKey = existingApprovalKey ?? await loadNativeApprovalKey({ dataRoot });
-    if (effectiveApprovalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
-      process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = effectiveApprovalKey;
-    }
+    await exportLegacyApprovalKeyIfEnabled(dataRoot, existingApprovalKey);
     tokenFileIdentity = await publishLocalApiTokenFile(
       tokenFilePath,
       app.locals.localApiToken as string,
       getLeaseWriterFenceToken(lease),
     );
-    readIpcHost = await startHostReadIpc({
-      dataRoot,
-      repository,
-      jobStore,
-    });
+    readIpc.attach(await startHostReadIpc({ dataRoot, repository, jobStore }));
     const spa = await createConfiguredSpaFrontend(app);
-    const lockIdentity = getProjectWriterLockIdentity(lease);
-    const removeAnnouncement = app.locals.startLocalQueue
-      ? await announceDraftWriter(dataRoot, {
-          lockPath: lockIdentity.lockPath,
-          lockDev: lockIdentity.lockDev,
-          lockIno: lockIdentity.lockIno,
-          port,
-        })
-      : undefined;
+    const removeAnnouncement = await announceDraftWriterIfEnabled(app, dataRoot, lease, port);
     const listener = listenLocalOnly(app, port, () => {
       app.locals.startLocalQueue?.();
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    registerServerShutdown({
-      app,
+    registerGracefulShutdown({
       listener,
       spa,
       lease,
-      cleanupTokenFile,
+      onShutdownStart: () => app.locals.stopLocalQueue?.(),
       removeAnnouncement,
-      beforeWriterRelease: async () => { await readIpcHost?.close(); },
-      onSyncCleanup: () => { readIpcHost?.cleanupSync(); },
+      beforeWriterRelease: readIpc.close,
+      onSyncCleanup: readIpc.cleanupSync,
+      onCleanupTokenFile: cleanupTokenFile,
       onBeforeReleaseError: (error) => {
         console.error('FolioWeave MCP read IPC shutdown reported an error before writer release.', error);
       },
     });
   } catch (error) {
-    readIpcHost?.cleanupSync();
+    readIpc.cleanupSync();
     cleanupTokenFile();
     lease.releaseSync();
     throw error;
