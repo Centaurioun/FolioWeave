@@ -3,6 +3,12 @@ import { z } from 'zod';
 
 export const PagePolicy = z.object({
   reservedPages: z.array(z.number().int().min(1).max(2000)).max(500).default([]),
+  fixedPageAssets: z.array(z.object({
+    page: z.number().int().min(1).max(2000),
+    fileId: z.string().min(1).max(160),
+    sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    role: z.enum(['cover', 'advertisement']),
+  }).strict()).max(500).optional(),
   fixedStarts: z.array(
     z.object({ position: z.number().int().positive(), page: z.number().int().positive().max(2000) }).strict(),
   ).max(100).default([]),
@@ -346,7 +352,9 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
   const fixed = new Map(policy.fixedStarts.map((p) => [p.position, p.page]));
   const blocked = new Set(policy.reservedPages);
 
-  if (hasInvalidReservationsOrPlan(budget, items, policy, { fixed, blocked })) {
+  const assetPages = (policy.fixedPageAssets ?? []).map(({ page }) => page);
+  const invalidAssetPages = new Set(assetPages).size !== assetPages.length || assetPages.some(page => !blocked.has(page));
+  if (invalidAssetPages || hasInvalidReservationsOrPlan(budget, items, policy, { fixed, blocked })) {
     return buildPlanPagesResult(policy, budget, blocked.size, {
       items,
       spans: [],

@@ -28,6 +28,7 @@ import type { ProjectRepository } from '../../repository.ts';
 import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
+import { applyOrVerifyFixedPageAssets, resolveFixedPageAssets, stageFixedPageAssets } from '../fixed-page-assets.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
 import {
   createEmptyNativeStageLedger,
@@ -341,9 +342,26 @@ async function runNativeReflowStage(ctx: NativeStageContext): Promise<NativeStag
   };
 }
 
+async function fixedPagesForNativeRun(ctx: NativeStageContext) {
+  const { savedRecipe } = await import('../run.ts');
+  const recipe = await savedRecipe(ctx.root, ctx.selection);
+  if (!recipe.policy?.fixedPageAssets?.length) return null;
+  if (!isExplicitAutoLocalMode(ctx.options.env ?? process.env) || ctx.options.nativeDocumentId !== undefined) {
+    throw new IssueError('FIXED_PAGE_AUTOMATIC_DERIVATIVE_REQUIRED');
+  }
+  return stageFixedPageAssets(ctx.runDir, resolveFixedPageAssets(ctx.repo, ctx.plan.projectId, recipe.policy));
+}
+
 async function runNativeImageQcStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const minimumPpi = ctx.options.minimumPpi ?? 300;
   const targetDocument = await resolveTargetDocumentForStage(ctx);
+  const fixedPages = await fixedPagesForNativeRun(ctx);
+  if (fixedPages) {
+    await applyOrVerifyFixedPageAssets({
+      runDir: ctx.runDir, staged: fixedPages, target: { id: targetDocument.nativeDocumentId, filePath: null },
+      apply: true, runner: ctx.runner,
+    });
+  }
   const evaluation = await evaluateNativeImageAndLinkQc(ctx, targetDocument, minimumPpi);
   return {
     stage: 'native_image_qc',
@@ -434,6 +452,13 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     runner: ctx.runner,
   });
   const activeDocId = indd.reopenedNativeDocumentId ?? docId;
+  const fixedPages = await fixedPagesForNativeRun(ctx);
+  if (fixedPages) {
+    await applyOrVerifyFixedPageAssets({
+      runDir: ctx.runDir, staged: fixedPages, target: { id: activeDocId, filePath: indd.derivativeInddPath },
+      apply: false, runner: ctx.runner,
+    });
+  }
   const images = await resolveAutomaticPlannedImages(ctx, ctx.ledger.stages.native_compose?.workingDocumentPath ?? null);
   if (images) {
     await placeOrInspectImages(ctx.runner, ctx.runDir, {

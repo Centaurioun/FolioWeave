@@ -18,6 +18,7 @@ import type { ProjectRepository } from '../repository.ts';
 import { IssueError, IssueKey } from './issue.ts';
 import { ImageBatch, AutomaticStyles } from './drafts.ts';
 import { plannedImageSource } from '../issue-image-plan.ts';
+import { resolveFixedPageAssets } from './fixed-page-assets.ts';
 import { PagePolicy, planPages } from './pages.ts';
 import {
   lookupPastStep,
@@ -173,6 +174,7 @@ function verifyPlannedRecipeImages(ctx: {
 // The immutable recipe is a cursor, never an approval. Live plan versions and proposal receipts determine progress.
 export async function saveRecipe(root: string, repo: ProjectRepository, recipe: RecipeData) {
   const projectId = assertSaveRecipePreconditions({ repo, recipe });
+  if (recipe.policy?.fixedPageAssets?.length) resolveFixedPageAssets(repo, projectId, recipe.policy);
   const runRef = fingerprint(recipe);
   const folder = await recipeDirectory(root);
   const name = path.join(folder, runRef + '.json');

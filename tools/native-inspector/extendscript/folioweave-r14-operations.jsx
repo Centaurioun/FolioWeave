@@ -681,18 +681,19 @@
     };
   }
 
+  function assertTableRowShape(row, width, index, rowIndex) {
+    if (!rt.isArray(row) || row.length !== width) throw new Error("native-table-shape-invalid:" + index);
+    for (var column = 0; column < width; column++) {
+      if (typeof row[column] !== "string") throw new Error("native-table-cell-invalid:" + index + ":" + rowIndex + ":" + column);
+    }
+  }
+
   function assertTableBlockShape(block, index) {
     if (!isTableBlockReady(block) || !rt.isArray(block.rows[0]) || !block.rows[0].length) {
       throw new Error("native-table-shape-invalid:" + index);
     }
     var width = block.rows[0].length;
-    for (var r = 0; r < block.rows.length; r++) {
-      var row = block.rows[r];
-      if (!rt.isArray(row) || row.length !== width) throw new Error("native-table-shape-invalid:" + index);
-      for (var c = 0; c < width; c++) {
-        if (typeof row[c] !== "string") throw new Error("native-table-cell-invalid:" + index + ":" + r + ":" + c);
-      }
-    }
+    for (var row = 0; row < block.rows.length; row++) assertTableRowShape(block.rows[row], width, index, row);
   }
 
   function assertFootnoteAnchors(block, index) {
@@ -1068,8 +1069,78 @@
     };
   }
 
+  function resolveFixedPageAsset(doc, folder, row, seen, apply) {
+    if (!row || !rt.isSafeInt(row.page) || row.page < 1 || row.page > doc.pages.length || seen[row.page] ||
+        !/^[a-f0-9]{64}$/.test(row.sourceSha256) || row.name !== "fw-fixed-" + row.sourceSha256 + ".pdf") {
+      throw new Error("fixed-page-target-invalid");
+    }
+    seen[row.page] = true;
+    var file = new File(folder.fsName + "/" + row.name);
+    if (!file.exists || file.alias || file.parent.fsName !== folder.fsName) throw new Error("fixed-page-asset-unavailable");
+    var page = doc.pages.item(row.page - 1);
+    var items = page.pageItems;
+    var label = "FolioWeave.FixedPage.v1:" + row.sourceSha256;
+    var frame = items.length === 1 && items.item(0).label === label ? items.item(0) : null;
+    if (!frame && (!apply || items.length !== 0 || page.masterPageItems.length !== 0)) {
+      throw new Error("fixed-page-target-occupied:" + row.page);
+    }
+    return { page: page, number: row.page, frame: frame, file: file, label: label };
+  }
+
+  function verifyFixedPageFrame(task, frame) {
+    var graphic = frame.allGraphics.length === 1 ? frame.allGraphics[0] : null;
+    var link = graphic && graphic.itemLink;
+    if (!link || !link.isValid || link.status !== LinkStatus.NORMAL ||
+        new File(link.filePath).fsName !== task.file.fsName || graphic.pdfAttributes.pageNumber !== 1) {
+      throw new Error("fixed-page-link-mismatch:" + task.number);
+    }
+    var pageBounds = task.page.bounds, bounds = frame.geometricBounds;
+    for (var k = 0; k < 4; k++) {
+      if (!rt.isFiniteNum(bounds[k]) || Math.abs(bounds[k] - pageBounds[k]) > 0.25) {
+        throw new Error("fixed-page-bounds-mismatch:" + task.number);
+      }
+    }
+  }
+
+  function placeOrVerifyFixedPage(task) {
+    var frame = task.frame;
+    if (!frame) {
+      frame = task.page.rectangles.add({ geometricBounds: task.page.bounds, strokeWeight: 0, label: task.label });
+      frame.place(task.file);
+      frame.fit(FitOptions.PROPORTIONALLY);
+      frame.fit(FitOptions.CENTER_CONTENT);
+    }
+    verifyFixedPageFrame(task, frame);
+    return task.number;
+  }
+
+  function handleFixedPageAssets(params) {
+    var doc = requireSingleDocTarget(params, "fixed-page-parameters-missing");
+    var apply = params.apply === true;
+    if ((apply && doc.saved !== false) || (!apply && (!doc.saved || doc.modified))) throw new Error("fixed-page-document-state");
+    var folder = new Folder(params.folder);
+    if (!folder.exists || folder.alias || folder.name !== "Links" || folder.fsName !== params.folder ||
+        !rt.isArray(params.rows) || params.rows.length < 1 || params.rows.length > 500) {
+      throw new Error("fixed-page-scope-invalid");
+    }
+    var tasks = [], seen = {}, pages = [];
+    for (var i = 0; i < params.rows.length; i++) tasks.push(resolveFixedPageAsset(doc, folder, params.rows[i], seen, apply));
+    var prefs = app.pdfPlacePreferences, oldPage = prefs.pageNumber, oldCrop = prefs.pdfCrop;
+    var oldUnit = app.scriptPreferences.measurementUnit;
+    try {
+      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+      if (apply) { prefs.pageNumber = 1; prefs.pdfCrop = PDFCrop.CROP_MEDIA; }
+      for (var j = 0; j < tasks.length; j++) pages.push(placeOrVerifyFixedPage(tasks[j]));
+    } finally {
+      app.scriptPreferences.measurementUnit = oldUnit;
+      if (apply) { prefs.pageNumber = oldPage; prefs.pdfCrop = oldCrop; }
+    }
+    return { ok: true, operation: "fixed-page-assets", documentId: rt.numericId(doc.id), pages: pages };
+  }
+
   var R14_HANDLERS = {
     "adjust-story-fit": handleAdjustStoryFit,
+    "fixed-page-assets": handleFixedPageAssets,
     "export-idml-from-indd": handleExportIdmlFromIndd,
     "compose-multi-article": handleComposeMultiArticle,
     "update-toc-and-folios": handleUpdateTocAndFolios,
