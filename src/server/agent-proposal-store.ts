@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { open, link, unlink, mkdir, lstat, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { AgentProposal, ProposalHash, ProposalReceipt } from '../../packages/contracts/src/agent-proposals.ts';
@@ -7,11 +7,27 @@ import { AgentProposal, ProposalHash, ProposalReceipt } from '../../packages/con
 export const lifetime = 15 * 60_000;
 export const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-async function privateDir(root: string) {
+const INTERRUPTED_STATES = new Set(['claimed_or_uncertain', 'uncertain', 'partial']);
+
+function isOwnerPrivateMode(stat: Stats): boolean {
+  return stat.uid === process.getuid!() && (stat.mode & 0o077) === 0;
+}
+
+function isSafeRecordStat(stat: Stats): boolean {
+  return stat.isFile() && stat.size <= 65536 && stat.nlink === 1 && isOwnerPrivateMode(stat);
+}
+
+function isErrorCode(error: unknown, code: string): boolean {
+  return (error as NodeJS.ErrnoException).code === code;
+}
+
+async function privateDir(root: string): Promise<string> {
   const dir = path.join(await realpath(root), 'agent-proposals-v1');
-  await mkdir(dir, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  await mkdir(dir, { mode: 0o700 }).catch((error) => {
+    if (!isErrorCode(error, 'EEXIST')) throw error;
+  });
   const stat = await lstat(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o077)) throw new Error('UNSAFE_QUEUE');
+  if (!stat.isDirectory() || !isOwnerPrivateMode(stat)) throw new Error('UNSAFE_QUEUE');
   return dir;
 }
 
@@ -19,23 +35,76 @@ async function readRecord(file: string) {
   const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await fd.stat();
-    if (!stat.isFile() || stat.size > 65536 || stat.nlink !== 1 ||
-        stat.uid !== process.getuid!() || (stat.mode & 0o077)) throw new Error('UNSAFE_ENTRY');
+    if (!isSafeRecordStat(stat)) throw new Error('UNSAFE_ENTRY');
     return JSON.parse(await fd.readFile('utf8'));
-  } finally { await fd.close(); }
+  } finally {
+    await fd.close();
+  }
 }
 
-async function publish(dir: string, name: string, value: unknown) {
+async function publish(dir: string, name: string, value: unknown): Promise<void> {
   const bytes = Buffer.from(JSON.stringify(value));
   if (bytes.length > 65536) throw new Error('PROPOSAL_TOO_LARGE');
   const tmp = path.join(dir, '.' + randomUUID());
   const fd = await open(tmp, 'wx', 0o600);
   try {
-    try { await fd.writeFile(bytes); await fd.sync(); } finally { await fd.close(); }
+    try {
+      await fd.writeFile(bytes);
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
     await link(tmp, path.join(dir, name));
-  } finally { await unlink(tmp); }
+  } finally {
+    await unlink(tmp);
+  }
   const parent = await open(dir, 'r');
-  try { await parent.sync(); } finally { await parent.close(); }
+  try {
+    await parent.sync();
+  } finally {
+    await parent.close();
+  }
+}
+
+async function readOptionalReceipt(dir: string, id: string): Promise<ProposalReceipt | null> {
+  try {
+    const receipt = ProposalReceipt.parse(await readRecord(path.join(dir, id + '.receipt')));
+    if (receipt.requestId !== id) throw new Error('RECEIPT_CHANGED');
+    return receipt;
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) return null;
+    throw error;
+  }
+}
+
+async function hasClaimFile(dir: string, id: string): Promise<boolean> {
+  try {
+    await lstat(path.join(dir, id + '.claim'));
+    return true;
+  } catch (error) {
+    if (isErrorCode(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+async function collectBoundedIds(
+  dir: string,
+  pattern: RegExp,
+  limit: number,
+  cursor?: string,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for await (const file of await opendir(dir)) {
+    if (!file.isFile() || !pattern.test(file.name)) continue;
+    const id = file.name.slice(0, 64);
+    if (cursor && id <= cursor) continue;
+    ids.push(id);
+    if (ids.length > limit) {
+      ids.sort();
+      ids.pop();
+    }
+  }
+  return ids.sort();
 }
 
 export async function loadProposal(root: string, requestId: string) {
@@ -45,25 +114,18 @@ export async function loadProposal(root: string, requestId: string) {
   if (fingerprint(proposal) !== id) throw new Error('PROPOSAL_CHANGED');
   return proposal;
 }
+
 export async function proposalStatus(root: string, requestId: string) {
   const dir = await privateDir(root);
   const id = ProposalHash.parse(requestId);
-  try {
-    const receipt = ProposalReceipt.parse(await readRecord(path.join(dir, id + '.receipt')));
-    if (receipt.requestId !== id) throw new Error('RECEIPT_CHANGED');
-    return receipt;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  try {
-    await lstat(path.join(dir, id + '.claim'));
+  const receipt = await readOptionalReceipt(dir, id);
+  if (receipt) return receipt;
+  if (await hasClaimFile(dir, id)) {
     return { requestId: id, state: 'claimed_or_uncertain' as const };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   const proposal = await loadProposal(root, id);
   const age = Date.now() - proposal.created;
-  return { requestId: id, state: age < 0 || age >= lifetime ? 'expired' as const : 'pending' as const };
+  return { requestId: id, state: age < 0 || age >= lifetime ? ('expired' as const) : ('pending' as const) };
 }
 
 export async function pendingProposals(root: string) {
@@ -76,7 +138,39 @@ export async function pendingProposals(root: string) {
     pending.push({ requestId, proposal: await loadProposal(root, requestId) });
     if (pending.length === 32) break;
   }
-  return pending.sort((a,b) => a.proposal.created - b.proposal.created);
+  return pending.sort((a, b) => a.proposal.created - b.proposal.created);
+}
+
+// A project creation has no projectId yet. Include surviving claims so a
+// restart cannot turn an uncertain creation back into a fresh recommendation.
+export async function unresolvedProjectCreations(root: string) {
+  const dir = await privateDir(root);
+  const requests = [];
+  for await (const file of await opendir(dir)) {
+    if (!file.isFile() || !/^[a-f0-9]{64}\.request$/.test(file.name)) continue;
+    const requestId = file.name.slice(0,64);
+    const {state} = await proposalStatus(root,requestId);
+    if (state !== 'pending' && !INTERRUPTED_STATES.has(state)) continue;
+    const proposal = await loadProposal(root,requestId);
+    if (proposal.action.kind !== 'create_project') continue;
+    requests.push({requestId, state, operation:proposal.action.kind, expiresAt:proposal.created+lifetime});
+    if (requests.length === 32) break;
+  }
+  return requests.sort((a,b)=>a.expiresAt-b.expiresAt);
+}
+
+async function resolveExistingEnqueueKey(
+  root: string,
+  dir: string,
+  entry: { key: string; intent: string; requestKey: string },
+) {
+  const existing = await readRecord(path.join(dir, entry.key + '.key'));
+  if (existing.intent !== entry.intent) throw new Error('REQUEST_KEY_CONFLICT');
+  const previous = await loadProposal(root, existing.requestId);
+  if (previous.requestKey !== entry.requestKey || fingerprint(previous.action) !== entry.intent) {
+    throw new Error('REQUEST_KEY_CONFLICT');
+  }
+  return proposalStatus(root, existing.requestId);
 }
 
 export async function enqueueProposal(root: string, value: AgentProposal) {
@@ -85,17 +179,22 @@ export async function enqueueProposal(root: string, value: AgentProposal) {
   const requestId = fingerprint(proposal);
   const key = fingerprint(proposal.requestKey);
   const request = { requestId, intent: fingerprint(proposal.action) };
-  if ((await pendingProposals(root)).length >= 32) throw new Error('QUEUE_FULL');
-  try { await publish(dir, key + '.key', request); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const existing = await readRecord(path.join(dir, key + '.key'));
-    if (existing.intent !== request.intent) throw new Error('REQUEST_KEY_CONFLICT');
-    const previous = await loadProposal(root, existing.requestId);
-    if (previous.requestKey !== proposal.requestKey || fingerprint(previous.action) !== request.intent) {
-      throw new Error('REQUEST_KEY_CONFLICT');
+  if ((await pendingProposals(root)).length >= 32) {
+    try { return await resolveExistingEnqueueKey(root,dir,{...request,key,requestKey:proposal.requestKey}); }
+    catch (error) {
+      if (!isErrorCode(error,'ENOENT')) throw error;
+      throw new Error('QUEUE_FULL');
     }
-    return proposalStatus(root, existing.requestId);
+  }
+  try {
+    await publish(dir, key + '.key', request);
+  } catch (error) {
+    if (!isErrorCode(error, 'EEXIST')) throw error;
+    return resolveExistingEnqueueKey(root, dir, {
+      key,
+      intent: request.intent,
+      requestKey: proposal.requestKey,
+    });
   }
   await publish(dir, requestId + '.request', proposal);
   return proposalStatus(root, requestId);
@@ -109,34 +208,55 @@ export async function claimProposal(root: string, requestId: string, actorId: st
   await publish(dir, requestId + '.claim', { requestId, actorId, decision, at: Date.now() });
   return proposal;
 }
+
 export async function finishProposal(root: string, value: ProposalReceipt) {
   const receipt = ProposalReceipt.parse(value);
   await publish(await privateDir(root), receipt.requestId + '.receipt', receipt);
   return receipt;
 }
 
+function isAppliedProjectCompositionReceipt(
+  receipt: Awaited<ReturnType<typeof proposalStatus>>,
+  projectId: string,
+): receipt is ProposalReceipt & { state: 'applied'; compositionId: string; derivativeSha256: string } {
+  return (
+    receipt.state === 'applied' &&
+    receipt.projectId === projectId &&
+    Boolean(receipt.compositionId) &&
+    Boolean(receipt.derivativeSha256)
+  );
+}
+
+function isMatchingComposeAction(
+  action: AgentProposal['action'],
+  receipt: ProposalReceipt,
+  projectId: string,
+): action is Extract<AgentProposal['action'], { kind: 'compose_idml' }> {
+  if (action.kind !== 'compose_idml' || action.projectId !== projectId) return false;
+  return action.planId === receipt.planId && action.expectedVersion === receipt.planVersion;
+}
+
 export async function appliedCompositionRequests(root: string, projectId: string, cursor?: string) {
   const dir = await privateDir(root);
-  const ids: string[] = [];
-  for await (const file of await opendir(dir)) {
-    if (!file.isFile() || !/^[0-9a-f]{64}\.receipt$/.test(file.name)) continue;
-    const id = file.name.slice(0, 64);
-    if (cursor && id <= cursor) continue;
-    ids.push(id);
-    if (ids.length > 64) { ids.sort(); ids.pop(); }
-  }
+  const ids = await collectBoundedIds(dir, /^[0-9a-f]{64}\.receipt$/, 64, cursor);
   const items = [];
   let last: string | undefined;
-  for (const id of ids.sort()) {
+  for (const id of ids) {
     last = id;
     const receipt = await proposalStatus(root, id);
-    if (receipt.state !== 'applied' || receipt.projectId !== projectId || !receipt.compositionId || !receipt.derivativeSha256) continue;
+    if (!isAppliedProjectCompositionReceipt(receipt, projectId)) continue;
     const { action, created } = await loadProposal(root, id);
-    if (action.kind !== 'compose_idml' || action.projectId !== projectId || action.planId !== receipt.planId ||
-        action.expectedVersion !== receipt.planVersion) continue;
-    items.push({ requestId: id, created, compositionId: receipt.compositionId, planId: action.planId,
-      version: action.expectedVersion, layoutSha256: action.layoutSha256, paragraphMappings: action.styles.length,
-      characterMappings: action.characterStyles?.length ?? 0 });
+    if (!isMatchingComposeAction(action, receipt, projectId)) continue;
+    items.push({
+      requestId: id,
+      created,
+      compositionId: receipt.compositionId,
+      planId: action.planId,
+      version: action.expectedVersion,
+      layoutSha256: action.layoutSha256,
+      paragraphMappings: action.styles.length,
+      characterMappings: action.characterStyles?.length ?? 0,
+    });
     if (items.length === 10) break;
   }
   return { items, nextCursor: ids.length === 64 || items.length === 10 ? last ?? null : null };
@@ -155,25 +275,46 @@ export async function lookupRequestKey(root: string, requestKey: string) {
 
 export async function interruptedRequests(root: string, projectId: string, cursor?: string) {
   const dir = await privateDir(root);
-  const ids: string[] = [];
-  for await (const file of await opendir(dir)) {
-    if (!file.isFile() || !/^[a-f0-9]{64}\.claim$/.test(file.name)) continue;
-    const id = file.name.slice(0, 64);
-    if (cursor && id <= cursor) continue;
-    ids.push(id);
-    if (ids.length > 48) { ids.sort(); ids.pop(); }
-  }
+  const ids = await collectBoundedIds(dir, /^[a-f0-9]{64}\.claim$/, 48, cursor);
   const items = [];
   let last: string | null = null;
-  for (const id of ids.sort()) {
+  for (const id of ids) {
     last = id;
     const status = await proposalStatus(root, id);
-    if (!['claimed_or_uncertain', 'uncertain', 'partial'].includes(status.state)) continue;
+    if (!INTERRUPTED_STATES.has(status.state)) continue;
     const proposal = await loadProposal(root, id);
     if (!('projectId' in proposal.action) || proposal.action.projectId !== projectId) continue;
-    items.push({ requestId: id, state: status.state, operation: proposal.action.kind,
-      created: proposal.created, planId: 'planId' in proposal.action ? proposal.action.planId : null });
+    items.push({
+      requestId: id,
+      state: status.state,
+      operation: proposal.action.kind,
+      created: proposal.created,
+      planId: 'planId' in proposal.action ? proposal.action.planId : null,
+    });
     if (items.length === 12) break;
   }
   return { items, nextCursor: ids.length === 48 || items.length === 12 ? last : null };
+}
+
+// Discovery only. A marker cannot authorize an operation or create a receipt.
+export async function localDraftWriterRunning(root: string) {
+  try {
+    const directory = path.join(await realpath(root),'agent-proposals-v1');
+    const info = await lstat(directory);
+    if (!info.isDirectory() || !isOwnerPrivateMode(info)) return false;
+    const marker = await readRecord(path.join(directory,'automatic-writer.json'));
+    if (!Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+    process.kill(marker.pid,0);
+    return true;
+  } catch { return false; }
+}
+
+export async function announceDraftWriter(root: string) {
+  const directory = await privateDir(root);
+  const name = 'automatic-writer.json';
+  const file = path.join(directory,name);
+  // The exclusive workspace lease has already been acquired.
+  await unlink(file).catch(error=>{if (!isErrorCode(error,'ENOENT')) throw error;});
+  await publish(directory,name,{pid:process.pid});
+  return () => unlink(file);
 }
