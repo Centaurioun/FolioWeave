@@ -25,6 +25,7 @@ import {
   resolvePublicationCompositionProfile,
   type ResolvedPublicationCompositionProfile,
 } from './overflow-composition-profile.ts';
+import { requireCurrentProfile } from './production/profile-identity.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export interface CompositionProfileResolveOpts {
@@ -202,6 +203,7 @@ export function createServerCompositionProfileRuntime(repository: ProjectReposit
           const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
           const plan = repository.getIssuePlan(request.planId);
           if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+          requireCurrentProfile(repository, plan);
           const articles = request.articles.map((item) => {
             const rawSourceDocx = repository.getFile(item.docxFileId);
             const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
