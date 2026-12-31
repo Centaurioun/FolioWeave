@@ -430,6 +430,66 @@ function collectArtifactManifestBlockers(
   return actualShaByPath;
 }
 
+function verifyBundleHumanReview(
+  bundle: OfflineProofBundle,
+  actualShaByPath: ReadonlyMap<string, string>,
+  blockers: string[],
+): boolean {
+  if (bundle.humanReview === null) {
+    return false;
+  }
+  const expectedReviewRole: OfflineArtifactRole =
+    bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
+  const matchedArtifact = bundle.artifacts.find(
+    (artifact) =>
+      artifact.role === expectedReviewRole &&
+      artifact.sha256 === bundle.humanReview!.artifactSha256,
+  );
+  const expectedReviewArtifactSha256 = matchedArtifact
+    ? (actualShaByPath.get(matchedArtifact.path) ?? '')
+    : '';
+  const reviewCheck = verifyHumanEditorialReviewRecord(bundle.humanReview, {
+    projectId: bundle.projectId,
+    artifactSha256: expectedReviewArtifactSha256,
+    proofKind: bundle.proofKind,
+  });
+  if (!reviewCheck.valid) {
+    blockers.push(...reviewCheck.blockers);
+    return false;
+  }
+  return reviewCheck.approved;
+}
+
+function verifyBundleNativeTrust(
+  bundle: OfflineProofBundle,
+  artifactMap: ReadonlyMap<string, Buffer>,
+  trust: OfflineProofBundleTrustContext,
+  blockers: string[],
+): boolean {
+  const requiresNativeTrust =
+    bundle.nativeLayoutVerified || bundle.proofKind === 'native-app-verified';
+  if (!requiresNativeTrust) {
+    return false;
+  }
+  if (typeof trust.verifyNativeBundleTrust !== 'function') {
+    blockers.push(
+      'Native layout verification requires an external trust verifier callback (fail-closed).',
+    );
+    return false;
+  }
+  let verified = false;
+  try {
+    verified = trust.verifyNativeBundleTrust(bundle, artifactMap) === true;
+  } catch {
+    blockers.push('External native bundle trust verifier threw an exception.');
+    return false;
+  }
+  if (!verified) {
+    blockers.push('External native bundle trust verifier rejected native layout verification.');
+  }
+  return verified;
+}
+
 export function verifyOfflineProofBundle(
   bundleInput: unknown,
   actualArtifacts: ReadonlyMap<string, Buffer> | Readonly<Record<string, Buffer>>,
@@ -462,53 +522,8 @@ export function verifyOfflineProofBundle(
       ? actualArtifacts
       : new Map<string, Buffer>(Object.entries(actualArtifacts));
   const actualShaByPath = collectArtifactManifestBlockers(bundle.artifacts, artifactMap, blockers);
-
-  let humanReviewApproved = false;
-  if (bundle.humanReview !== null) {
-    const expectedReviewRole: OfflineArtifactRole =
-      bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
-    const matchedArtifact = bundle.artifacts.find(
-      (artifact) =>
-        artifact.role === expectedReviewRole &&
-        artifact.sha256 === bundle.humanReview!.artifactSha256,
-    );
-    const expectedReviewArtifactSha256 = matchedArtifact
-      ? (actualShaByPath.get(matchedArtifact.path) ?? '')
-      : '';
-    const reviewCheck = verifyHumanEditorialReviewRecord(bundle.humanReview, {
-      projectId: bundle.projectId,
-      artifactSha256: expectedReviewArtifactSha256,
-      proofKind: bundle.proofKind,
-    });
-    if (!reviewCheck.valid) {
-      blockers.push(...reviewCheck.blockers);
-    } else {
-      humanReviewApproved = reviewCheck.approved;
-    }
-  }
-
-  const requiresNativeTrust =
-    bundle.nativeLayoutVerified || bundle.proofKind === 'native-app-verified';
-  let nativeTrustVerified = false;
-  if (requiresNativeTrust) {
-    if (typeof trust.verifyNativeBundleTrust !== 'function') {
-      blockers.push(
-        'Native layout verification requires an external trust verifier callback (fail-closed).',
-      );
-    } else {
-      let verifierThrew = false;
-      try {
-        nativeTrustVerified = trust.verifyNativeBundleTrust(bundle, artifactMap) === true;
-      } catch {
-        nativeTrustVerified = false;
-        verifierThrew = true;
-        blockers.push('External native bundle trust verifier threw an exception.');
-      }
-      if (!nativeTrustVerified && !verifierThrew) {
-        blockers.push('External native bundle trust verifier rejected native layout verification.');
-      }
-    }
-  }
+  const humanReviewApproved = verifyBundleHumanReview(bundle, actualShaByPath, blockers);
+  const nativeTrustVerified = verifyBundleNativeTrust(bundle, artifactMap, trust, blockers);
 
   const valid = blockers.length === 0;
   return {
