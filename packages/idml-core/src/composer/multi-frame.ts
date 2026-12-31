@@ -258,6 +258,14 @@ export async function composeMultiFrameIdmlPackage(
     fileName: 'source.idml',
   });
   const sourceEntries = sourceSession.entries;
+  for (const frame of request.frames) {
+    const undeclaredSpreadPath = `Spreads/Spread_${frame.spreadId}.xml`;
+    if (!sourceSession.spreadsById.has(frame.spreadId) && sourceEntries.has(undeclaredSpreadPath)) {
+      throw new Error(
+        `Target spread "${undeclaredSpreadPath}" is not registered via <idPkg:Spread src="..."/> in designmap.xml.`
+      );
+    }
+  }
 
   const storyMatches = sourceSession.storiesById.get(request.storyId) ?? [];
   if (storyMatches.length !== 1) {
