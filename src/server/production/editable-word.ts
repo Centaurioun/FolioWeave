@@ -1,3 +1,4 @@
+import { reconcileEditableRtf } from './w01-note-review/rtf-readback.ts';
 import { isEligibleNoteSource, reconstructNoteParagraphs } from './w01-note-review/note-provenance.ts';
 import {
   collectParagraphNoteAnchors,
@@ -100,5 +101,10 @@ export function editableWord(material: WordReviewMaterial): EditableResult {
   }
 
   if (!reconcileFinalNotes(material.ir.notes, state)) return { reason: 'review-notes', position: null };
-  return { rtf: buffer.finish(), issues };
+  const rtf=buffer.finish();
+  try {
+    return {rtf,issues,readback:reconcileEditableRtf(material.ir,rtf)};
+  } catch {
+    return {reason:'rtf-reconciliation-failed',position:null};
+  }
 }

@@ -57,23 +57,33 @@ export interface SemanticDocumentContext {
 
 type ResolvedFieldValue = string | number | boolean | null;
 type OperationPrecondition = EditOperation['preconditions'][number];
+type AllowedFieldKind = 'string' | 'boolean' | 'nullable-string' | 'sha256';
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const FORBIDDEN_TARGET_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function resolveAllowedFieldKind(field: string): 'string' | 'boolean' | 'nullable-string' | 'sha256' | null {
+const ALLOWED_STORY_PROPERTIES: Readonly<Record<string, AllowedFieldKind>> = {
+  active: 'boolean',
+  storyContext: 'string',
+  editSafety: 'string',
+};
+const ALLOWED_FRAME_PROPERTIES: Readonly<Record<string, AllowedFieldKind>> = {
+  parentStoryId: 'nullable-string',
+  boundsHash: 'sha256',
+};
+
+function resolveAllowedFieldKind(field: string): AllowedFieldKind | null {
   if (field === 'document.fingerprint') return 'string';
   if (field === 'document.sha256') return 'sha256';
   const match = /^(story|frame):([A-Za-z0-9][A-Za-z0-9._-]*)\.([A-Za-z][A-Za-z0-9]*)$/.exec(field);
   if (!match) return null;
   const [, kind, id, property] = match;
-  if (['__proto__', 'constructor', 'prototype'].includes(id)) return null;
-  if (kind === 'story' && property === 'active') return 'boolean';
-  if (kind === 'story' && (property === 'storyContext' || property === 'editSafety')) return 'string';
-  if (kind === 'frame' && property === 'parentStoryId') return 'nullable-string';
-  if (kind === 'frame' && property === 'boundsHash') return 'sha256';
-  return null;
+  if (!id || !property) return null;
+  if (FORBIDDEN_TARGET_IDS.has(id)) return null;
+  const table = kind === 'story' ? ALLOWED_STORY_PROPERTIES : ALLOWED_FRAME_PROPERTIES;
+  return Object.hasOwn(table, property) ? table[property]! : null;
 }
 
-function isValueOfKind(value: ResolvedFieldValue, kind: ReturnType<typeof resolveAllowedFieldKind>): boolean {
+function isValueOfKind(value: ResolvedFieldValue, kind: AllowedFieldKind | null): boolean {
   switch (kind) {
     case 'string':
       return typeof value === 'string';
@@ -88,26 +98,34 @@ function isValueOfKind(value: ResolvedFieldValue, kind: ReturnType<typeof resolv
   }
 }
 
-function assertPreconditionShape(condition: OperationPrecondition): void {
-  if (condition.operator === 'exists' && condition.value !== undefined) {
-    throw new Error(`ES_ON_KOSUL_SEMASI: exists işleci value kabul etmez (${condition.field}).`);
-  }
-  if (condition.operator !== 'exists' && condition.value === undefined) {
+function isSha256String(value: unknown): boolean {
+  return typeof value === 'string' && SHA256_PATTERN.test(value);
+}
+
+function assertNonExistsPreconditionValue(condition: OperationPrecondition): void {
+  if (condition.value === undefined) {
     throw new Error(`ES_ON_KOSUL_SEMASI: ${condition.operator} işleci için value gereklidir (${condition.field}).`);
   }
-  if (condition.operator === 'unchanged-hash' &&
-      (typeof condition.value !== 'string' || !SHA256_PATTERN.test(condition.value))) {
+  if (condition.operator === 'unchanged-hash' && !isSha256String(condition.value)) {
     throw new Error(`ES_ON_KOSUL_SEMASI: unchanged-hash için küçük harfli SHA-256 gerekir (${condition.field}).`);
   }
 }
 
-/** Evaluate preconditions against one server-resolved pre-operation snapshot. */
-export function evaluateOperationPreconditions(
-  op: EditOperation,
-  resolvedFieldSnapshot: ReadonlyMap<string, ResolvedFieldValue>
-): { valid: true; checked: number } {
+function assertPreconditionShape(condition: OperationPrecondition): void {
+  if (condition.operator !== 'exists') {
+    assertNonExistsPreconditionValue(condition);
+    return;
+  }
+  if (condition.value !== undefined) {
+    throw new Error(`ES_ON_KOSUL_SEMASI: exists işleci value kabul etmez (${condition.field}).`);
+  }
+}
+
+function groupValidatedPreconditions(
+  preconditions: ReadonlyArray<OperationPrecondition>,
+): Map<string, OperationPrecondition[]> {
   const byField = new Map<string, OperationPrecondition[]>();
-  for (const condition of op.preconditions) {
+  for (const condition of preconditions) {
     assertPreconditionShape(condition);
     const kind = resolveAllowedFieldKind(condition.field);
     if (!kind) {
@@ -120,48 +138,122 @@ export function evaluateOperationPreconditions(
     fieldConditions.push(condition);
     byField.set(condition.field, fieldConditions);
   }
+  return byField;
+}
 
+function hasConflictingEqualsAndHash(
+  values: ReadonlyArray<OperationPrecondition>,
+  hashes: ReadonlyArray<OperationPrecondition>,
+): boolean {
+  if (values.length === 0 || hashes.length === 0) return false;
+  return values[0]!.value !== hashes[0]!.value;
+}
+
+function assertConsistentFieldPreconditions(field: string, conditions: ReadonlyArray<OperationPrecondition>): void {
+  const values = conditions.filter((condition) => condition.operator === 'equals');
+  const hashes = conditions.filter((condition) => condition.operator === 'unchanged-hash');
+  const distinctValues = new Set(values.map((condition) => JSON.stringify(condition.value)));
+  const distinctHashes = new Set(hashes.map((condition) => condition.value));
+  if (distinctValues.size > 1 || distinctHashes.size > 1) {
+    throw new Error(`ES_ON_KOSUL_CELISKISI: Aynı alan için birbiriyle çelişen koşullar var (${field}).`);
+  }
+  if (hasConflictingEqualsAndHash(values, hashes)) {
+    throw new Error(`ES_ON_KOSUL_CELISKISI: equals ve unchanged-hash aynı değer için çelişiyor (${field}).`);
+  }
+}
+
+function assertEqualsPreconditionMatches(
+  field: string,
+  expected: ResolvedFieldValue,
+  actual: ResolvedFieldValue,
+  kind: AllowedFieldKind | null,
+): void {
+  if (!isValueOfKind(expected, kind)) {
+    throw new Error(`ES_ON_KOSUL_TIP_UYUSMAZ: Beklenen değer alan türüyle uyuşmuyor (${field}).`);
+  }
+  if (!Object.is(actual, expected)) {
+    throw new Error(`ES_ON_KOSUL_UYUSMAZ: Alan beklenen değerle eşleşmiyor (${field}).`);
+  }
+}
+
+function assertSinglePreconditionMatches(
+  field: string,
+  condition: OperationPrecondition,
+  actual: ResolvedFieldValue,
+  kind: AllowedFieldKind | null,
+): void {
+  if (condition.operator === 'exists') return;
+  if (condition.operator === 'equals') {
+    assertEqualsPreconditionMatches(field, condition.value as ResolvedFieldValue, actual, kind);
+    return;
+  }
+  if (actual !== condition.value) {
+    throw new Error(`ES_ON_KOSUL_HASH_UYUSMAZ: Alanın SHA-256 parmak izi değişmiş (${field}).`);
+  }
+}
+
+function evaluateFieldPreconditions(
+  field: string,
+  conditions: ReadonlyArray<OperationPrecondition>,
+  resolvedFieldSnapshot: ReadonlyMap<string, ResolvedFieldValue>,
+): void {
+  assertConsistentFieldPreconditions(field, conditions);
+  if (!resolvedFieldSnapshot.has(field)) {
+    throw new Error(`ES_ON_KOSUL_ALANI_YOK: Alan geçerli kaynak anlık görüntüsünde çözümlenemedi (${field}).`);
+  }
+  const actual = resolvedFieldSnapshot.get(field)!;
+  const kind = resolveAllowedFieldKind(field);
+  if (!isValueOfKind(actual, kind)) {
+    throw new Error(`ES_ON_KOSUL_TIP_UYUSMAZ: Alanın çözümlenen değeri beklenen türde değil (${field}).`);
+  }
+  for (const condition of conditions) {
+    assertSinglePreconditionMatches(field, condition, actual, kind);
+  }
+}
+
+/** Evaluate preconditions against one server-resolved pre-operation snapshot. */
+export function evaluateOperationPreconditions(
+  op: EditOperation,
+  resolvedFieldSnapshot: ReadonlyMap<string, ResolvedFieldValue>
+): { valid: true; checked: number } {
+  const byField = groupValidatedPreconditions(op.preconditions);
   for (const [field, conditions] of byField) {
-    const values = conditions.filter((condition) => condition.operator === 'equals');
-    const hashes = conditions.filter((condition) => condition.operator === 'unchanged-hash');
-    const distinctValues = new Set(values.map((condition) => JSON.stringify(condition.value)));
-    const distinctHashes = new Set(hashes.map((condition) => condition.value));
-    if (distinctValues.size > 1 || distinctHashes.size > 1) {
-      throw new Error(`ES_ON_KOSUL_CELISKISI: Aynı alan için birbiriyle çelişen koşullar var (${field}).`);
-    }
-    if (values.length > 0 && hashes.length > 0 && values[0]!.value !== hashes[0]!.value) {
-      throw new Error(`ES_ON_KOSUL_CELISKISI: equals ve unchanged-hash aynı değer için çelişiyor (${field}).`);
-    }
-
-    if (!resolvedFieldSnapshot.has(field)) {
-      throw new Error(`ES_ON_KOSUL_ALANI_YOK: Alan geçerli kaynak anlık görüntüsünde çözümlenemedi (${field}).`);
-    }
-    const actual = resolvedFieldSnapshot.get(field)!;
-    const kind = resolveAllowedFieldKind(field);
-    if (!isValueOfKind(actual, kind)) {
-      throw new Error(`ES_ON_KOSUL_TIP_UYUSMAZ: Alanın çözümlenen değeri beklenen türde değil (${field}).`);
-    }
-    for (const condition of conditions) {
-      if (condition.operator === 'exists') continue;
-      if (condition.operator === 'equals') {
-        if (!isValueOfKind(condition.value as ResolvedFieldValue, kind)) {
-          throw new Error(`ES_ON_KOSUL_TIP_UYUSMAZ: Beklenen değer alan türüyle uyuşmuyor (${field}).`);
-        }
-        if (!Object.is(actual, condition.value)) {
-          throw new Error(`ES_ON_KOSUL_UYUSMAZ: Alan beklenen değerle eşleşmiyor (${field}).`);
-        }
-      } else if (actual !== condition.value) {
-        throw new Error(`ES_ON_KOSUL_HASH_UYUSMAZ: Alanın SHA-256 parmak izi değişmiş (${field}).`);
-      }
-    }
+    evaluateFieldPreconditions(field, conditions, resolvedFieldSnapshot);
   }
   return { valid: true, checked: op.preconditions.length };
 }
 
+function isSupportedPreserveField(field: string): boolean {
+  if (resolveAllowedFieldKind(field) === null || !field.startsWith('frame:')) return false;
+  return field.endsWith('.parentStoryId') || field.endsWith('.boundsHash');
+}
+
 function assertSupportedPreserveField(field: string): void {
-  if (resolveAllowedFieldKind(field) !== null && field.startsWith('frame:') &&
-      (field.endsWith('.parentStoryId') || field.endsWith('.boundsHash'))) return;
-  throw new Error(`KORUMA_KOSULU_DESTEKLENMIYOR: Bu koruma alanı desteklenmiyor (${field}).`);
+  if (!isSupportedPreserveField(field)) {
+    throw new Error(`KORUMA_KOSULU_DESTEKLENMIYOR: Bu koruma alanı desteklenmiyor (${field}).`);
+  }
+}
+
+function readTypedSnapshotField(
+  snapshot: ReadonlyMap<string, ResolvedFieldValue>,
+  field: string,
+  kind: AllowedFieldKind | null,
+  phase: 'pre' | 'post',
+): ResolvedFieldValue {
+  if (!snapshot.has(field)) {
+    const message = phase === 'pre'
+      ? `KORUMA_KOSULU_DOGRULANAMADI: Ön işlem değerini kaynak anlık görüntüsünden alamadım (${field}).`
+      : `KORUMA_KOSULU_DOGRULANAMADI: Son işlem değerini türev anlık görüntüsünden alamadım (${field}).`;
+    throw new Error(message);
+  }
+  const value = snapshot.get(field)!;
+  if (!isValueOfKind(value, kind)) {
+    const message = phase === 'pre'
+      ? `KORUMA_KOSULU_DOGRULANAMADI: Ön işlem değeri alan türüyle uyuşmuyor (${field}).`
+      : `KORUMA_KOSULU_DOGRULANAMADI: Son işlem değeri alan türüyle uyuşmuyor (${field}).`;
+    throw new Error(message);
+  }
+  return value;
 }
 
 /** Compare explicitly allowlisted values captured before and after a derivative operation. */
@@ -172,25 +264,57 @@ export function validatePreserveConstraints(
 ): { valid: true; status: 'pending' | 'verified' } {
   for (const field of preserve) {
     assertSupportedPreserveField(field);
-    if (!before.has(field)) {
-      throw new Error(`KORUMA_KOSULU_DOGRULANAMADI: Ön işlem değerini kaynak anlık görüntüsünden alamadım (${field}).`);
-    }
     const kind = resolveAllowedFieldKind(field);
-    if (!isValueOfKind(before.get(field)!, kind)) {
-      throw new Error(`KORUMA_KOSULU_DOGRULANAMADI: Ön işlem değeri alan türüyle uyuşmuyor (${field}).`);
-    }
+    const beforeValue = readTypedSnapshotField(before, field, kind, 'pre');
     if (!after) continue;
-    if (!after.has(field)) {
-      throw new Error(`KORUMA_KOSULU_DOGRULANAMADI: Son işlem değerini türev anlık görüntüsünden alamadım (${field}).`);
-    }
-    if (!isValueOfKind(after.get(field)!, kind)) {
-      throw new Error(`KORUMA_KOSULU_DOGRULANAMADI: Son işlem değeri alan türüyle uyuşmuyor (${field}).`);
-    }
-    if (!Object.is(before.get(field), after.get(field))) {
+    const afterValue = readTypedSnapshotField(after, field, kind, 'post');
+    if (!Object.is(beforeValue, afterValue)) {
       throw new Error(`KORUMA_KOSULU_IHLALI: Korunması gereken değer değişti (${field}).`);
     }
   }
   return { valid: true, status: after ? 'verified' : 'pending' };
+}
+
+function assertStoryNotExcluded(storyId: string, document: SemanticDocumentContext): void {
+  if (document.masterOnlyStoryIds?.has(storyId)) {
+    throw new Error(
+      `MASTER_SPREAD_OYKUSU_HEDEFLENDI: Hedeflenen öykü (${storyId}) yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi olarak değiştirilemez.`
+    );
+  }
+  if (document.hiddenStoryIds?.has(storyId)) {
+    throw new Error(`GIZLI_OYKU_HEDEFLENDI: Hedeflenen öykü (${storyId}) yalnızca gizli çerçevelerde referans alınıyor.`);
+  }
+  if (document.orphanStoryIds.has(storyId)) {
+    throw new Error(
+      `YETIM_OYKU_HEDEFLENDI: Hedeflenen öykü (${storyId}) belge yayılımında hiçbir TextFrame tarafından referans alınmıyor (yetim öykü).`
+    );
+  }
+}
+
+function assertStoryIsEditable(storyId: string, document: SemanticDocumentContext): void {
+  assertStoryNotExcluded(storyId, document);
+  if (!document.activeStoryIds.has(storyId)) {
+    throw new Error(`AKTIF_OLMAYAN_OYKU: Hedeflenen öykü (${storyId}) bu belgede aktif değil.`);
+  }
+  if (document.unsupportedStoryIds?.has(storyId)) {
+    throw new Error(
+      `DESTEKLENMEYEN_YAPI_KORUMASI: Hedeflenen öykü (${storyId}) desteklenmeyen veya bozuk zincir yapıları içerdiği için güvenli düzenlenebilir (safe-editable) değil.`
+    );
+  }
+}
+
+function assertFrameMatchesStory(
+  frameId: string,
+  storyId: string,
+  document: SemanticDocumentContext,
+  resolvedFields: ReadonlyMap<string, ResolvedFieldValue>,
+): void {
+  const frameBindingField = `frame:${frameId}.parentStoryId`;
+  const hasKnownFrame = document.knownFrameIds.has(frameId);
+  const matchesStory = resolvedFields.has(frameBindingField) && resolvedFields.get(frameBindingField) === storyId;
+  if (!hasKnownFrame || !matchesStory) {
+    throw new Error(`HEDEF_CERCEVE_OYKU_ESLESMIYOR: Hedef çerçeve öykü bağlantısıyla uyuşmuyor (${frameId}).`);
+  }
 }
 
 function assertActiveStoryTarget(
@@ -201,41 +325,44 @@ function assertActiveStoryTarget(
   if (!op.target.storyId) {
     throw new Error(`HEDEF_OYKU_EKSIK: ${op.operation} işlemi için geçerli bir storyId gereklidir.`);
   }
-  if (document.masterOnlyStoryIds?.has(op.target.storyId)) {
-    throw new Error(
-      `MASTER_SPREAD_OYKUSU_HEDEFLENDI: Hedeflenen öykü (${op.target.storyId}) yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi olarak değiştirilemez.`
-    );
-  }
-  if (document.hiddenStoryIds?.has(op.target.storyId)) {
-    throw new Error(`GIZLI_OYKU_HEDEFLENDI: Hedeflenen öykü (${op.target.storyId}) yalnızca gizli çerçevelerde referans alınıyor.`);
-  }
-  if (document.orphanStoryIds.has(op.target.storyId)) {
-    throw new Error(
-      `YETIM_OYKU_HEDEFLENDI: Hedeflenen öykü (${op.target.storyId}) belge yayılımında hiçbir TextFrame tarafından referans alınmıyor (yetim öykü).`
-    );
-  }
-  if (!document.activeStoryIds.has(op.target.storyId)) {
-    throw new Error(
-      `AKTIF_OLMAYAN_OYKU: Hedeflenen öykü (${op.target.storyId}) bu belgede aktif değil.`
-    );
-  }
-  if (document.unsupportedStoryIds?.has(op.target.storyId)) {
-    throw new Error(
-      `DESTEKLENMEYEN_YAPI_KORUMASI: Hedeflenen öykü (${op.target.storyId}) desteklenmeyen veya bozuk zincir yapıları içerdiği için güvenli düzenlenebilir (safe-editable) değil.`
-    );
-  }
+  assertStoryIsEditable(op.target.storyId, document);
   if (op.bindingState !== 'confirmed') {
     throw new Error(
       'DOGRULANMAMIS_BAGLANTI: Yıkıcı/değiştirici öykü işlemleri için onaylanmış (confirmed) bağlantı zorunludur.'
     );
   }
   if (op.target.frameId) {
-    const frameBindingField = `frame:${op.target.frameId}.parentStoryId`;
-    if (!document.knownFrameIds.has(op.target.frameId) ||
-        !resolvedFields.has(frameBindingField) ||
-        resolvedFields.get(frameBindingField) !== op.target.storyId) {
-      throw new Error(`HEDEF_CERCEVE_OYKU_ESLESMIYOR: Hedef çerçeve öykü bağlantısıyla uyuşmuyor (${op.target.frameId}).`);
-    }
+    assertFrameMatchesStory(op.target.frameId, op.target.storyId, document, resolvedFields);
+  }
+}
+
+function assertKnownFrameTarget(frameId: string | undefined, knownFrameIds: ReadonlySet<string>): void {
+  if (!frameId || !knownFrameIds.has(frameId)) {
+    throw new Error(`HEDEF_CERCEVE_GECERSIZ: replace_linked_asset işlemi için bilinen bir frameId gereklidir.`);
+  }
+}
+
+function assertKnownArchetypeTarget(archetypeId: string | undefined, knownArchetypeIds: ReadonlySet<string>): void {
+  if (!archetypeId || !knownArchetypeIds.has(archetypeId)) {
+    throw new Error(
+      `BILINMEYEN_ARKETIP: Hedeflenen mizanpaj arketipi (${archetypeId ?? 'boş'}) kayıtlı değil.`
+    );
+  }
+}
+
+function assertOperationTargetRequirements(
+  op: EditOperation,
+  document: SemanticDocumentContext,
+  resolvedFields: ReadonlyMap<string, ResolvedFieldValue>,
+): void {
+  if (op.operation === 'replace_story_content' || op.operation === 'assign_article_to_layout') {
+    assertActiveStoryTarget(op, document, resolvedFields);
+  }
+  if (op.operation === 'replace_linked_asset') {
+    assertKnownFrameTarget(op.target.frameId, document.knownFrameIds);
+  }
+  if (op.operation === 'assign_article_to_layout') {
+    assertKnownArchetypeTarget(op.target.archetypeId, document.knownArchetypeIds);
   }
 }
 
@@ -259,24 +386,8 @@ export function validateStoryTarget(
   // report preservation as verified.
   const preservation = validatePreserveConstraints(op.preserve, resolvedFields);
 
-  // 3. Active Story check (guarding against modifying orphan stories like Self="uc29" or master-only stories)
-  if (op.operation === 'replace_story_content' || op.operation === 'assign_article_to_layout') {
-    assertActiveStoryTarget(op, document, resolvedFields);
-  }
-
-  if (op.operation === 'replace_linked_asset' &&
-      (!op.target.frameId || !document.knownFrameIds.has(op.target.frameId))) {
-    throw new Error(`HEDEF_CERCEVE_GECERSIZ: replace_linked_asset işlemi için bilinen bir frameId gereklidir.`);
-  }
-
-  // 4. Archetype validation
-  if (op.operation === 'assign_article_to_layout') {
-    if (!op.target.archetypeId || !document.knownArchetypeIds.has(op.target.archetypeId)) {
-      throw new Error(
-        `BILINMEYEN_ARKETIP: Hedeflenen mizanpaj arketipi (${op.target.archetypeId ?? 'boş'}) kayıtlı değil.`
-      );
-    }
-  }
+  // 3 & 4. Target story, frame, and archetype validation
+  assertOperationTargetRequirements(op, document, resolvedFields);
 
   // 5. Server-side approval verification
   if (op.requiresApproval && !document.approvedOperationIds.has(op.operationId)) {
