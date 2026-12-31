@@ -29,6 +29,10 @@ import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
 } from '../src/server/issue-plan-optimizer-preview.ts';
+import {
+  evaluateJointIssuePlan,
+  JointPlannerError,
+} from '../src/server/production/joint-planner.ts';
 import { CompositionRefusalError } from '../src/server/overflow-composition-profile.ts';
 import { reviewSavedImages } from '../src/server/issue-image-plan.ts';
 import { buildStructuralDelivery, DeliveryRequest, LinkedDeliveryRequest } from '../src/server/structural-delivery.ts';
@@ -613,6 +617,21 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
     return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
   });
   app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res) => handleOptimizePreviewRequest(ctx, req, res));
+  app.post('/api/projects/:id/issue-plans/joint-schedule', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      return res.json(evaluateJointIssuePlan(repository, req.params.id, req.body));
+    } catch (error) {
+      if (error instanceof JointPlannerError) {
+        return res.status(error.status).json({
+          error: error.code,
+          message: error.message,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      return res.status(422).json({ error: 'JOINT_PLANNER_FAILED', message: (error as Error).message });
+    }
+  });
   app.patch('/api/issue-plans/:id', (req, res) => handlePatchIssuePlanRequest(ctx, req, res));
   app.get('/api/issue-plans/:id/export', (req, res) => handleExportIssuePlanRequest(ctx, req, res));
   app.post('/api/issue-image-review', (req, res) => handleIssueImageReviewRequest(ctx, req, res));
