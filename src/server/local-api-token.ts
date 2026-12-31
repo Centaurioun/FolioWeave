@@ -90,6 +90,14 @@ export async function publishLocalApiTokenFile(
   return { dev: stat.dev, ino: stat.ino, token };
 }
 
+function matchesOwnedTokenFd(fd: number, identity: LocalApiTokenFileIdentity): boolean {
+  const fdStat = fstatSync(fd);
+  if (!fdStat.isFile() || fdStat.dev !== identity.dev || fdStat.ino !== identity.ino || fdStat.size > 256) {
+    return false;
+  }
+  return isValidLocalApiToken(readFileSync(fd, 'utf8').trim(), identity.token);
+}
+
 /** Removes local-api-token only if its current (dev, ino) and token content match the recorded identity. */
 export function cleanupOwnedLocalApiTokenFileSync(
   tokenFilePath: string,
@@ -98,27 +106,14 @@ export function cleanupOwnedLocalApiTokenFileSync(
   if (!identity) return false;
   try {
     const current = lstatSync(tokenFilePath);
-    if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) {
-      return false;
-    }
+    const sameFile = current.isFile() && !current.isSymbolicLink() &&
+      current.dev === identity.dev && current.ino === identity.ino;
+    if (!sameFile) return false;
     const fd = openSync(tokenFilePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    let matchesToken = false;
     try {
-      const fdStat = fstatSync(fd);
-      if (
-        fdStat.isFile()
-        && fdStat.dev === identity.dev
-        && fdStat.ino === identity.ino
-        && fdStat.size <= 256
-      ) {
-        const content = readFileSync(fd, 'utf8');
-        matchesToken = isValidLocalApiToken(content.trim(), identity.token);
-      }
+      if (!matchesOwnedTokenFd(fd, identity)) return false;
     } finally {
       closeSync(fd);
-    }
-    if (!matchesToken) {
-      return false;
     }
     unlinkSync(tokenFilePath);
     return true;
