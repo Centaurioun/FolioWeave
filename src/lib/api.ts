@@ -284,6 +284,58 @@ export interface IssuePlanOptimizePreviewResponse {
   candidatePlans: AlternativeIssuePlanProposal[];
 }
 
+function readStringField(data: Record<string, unknown>, key: string): string | null {
+  const value = data[key];
+  return typeof value === 'string' ? value : null;
+}
+
+function resolveAISuggestionErrorMessage(
+  data: Record<string, unknown>,
+  code: string,
+  errorField: string | null,
+  status: number
+): string {
+  const explicitMessage = readStringField(data, 'message');
+  if (explicitMessage !== null) {
+    return explicitMessage;
+  }
+  if (code === 'AI_PROVIDER_REQUEST_FAILED') {
+    return 'Yapay zekâ sağlayıcısına ulaşılamadı. Lütfen bağlantınızı kontrol edip yeniden deneyin veya manuel seçim yapın.';
+  }
+  return errorField ?? `İstek başarısız oldu (HTTP ${status})`;
+}
+
+function createAISuggestionApiError(
+  data: Record<string, unknown>,
+  status: number
+): AISuggestionApiError {
+  const errorField = readStringField(data, 'error');
+  const code = readStringField(data, 'code') ?? errorField ?? `HTTP_${status}`;
+  const message = resolveAISuggestionErrorMessage(data, code, errorField, status);
+  return new AISuggestionApiError(message, code, status);
+}
+
+function parseAISuggestionResponse(
+  data: Record<string, unknown>,
+  fallbackArticleId: string
+): AISuggestionResponse {
+  if (data.outcome === 'no-match') {
+    return {
+      outcome: 'no-match',
+      code: 'AI_NO_MATCH',
+      articleId: readStringField(data, 'articleId') ?? fallbackArticleId,
+      message:
+        readStringField(data, 'message') ??
+        'Mevcut arketip kataloğunda bu makale için güvenilir bir eşleşme bulunamadı.',
+      reviewRequired: true,
+    };
+  }
+  return {
+    outcome: 'proposal',
+    proposal: data.proposal as AIArticleProposal,
+  };
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -550,37 +602,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({})) as Record<string, unknown>;
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      const code = typeof data.code === 'string'
-        ? data.code
-        : typeof data.error === 'string'
-        ? data.error
-        : `HTTP_${res.status}`;
-      const message = typeof data.message === 'string'
-        ? data.message
-        : code === 'AI_PROVIDER_REQUEST_FAILED'
-        ? 'Yapay zekâ sağlayıcısına ulaşılamadı. Lütfen bağlantınızı kontrol edip yeniden deneyin veya manuel seçim yapın.'
-        : typeof data.error === 'string'
-        ? data.error
-        : `İstek başarısız oldu (HTTP ${res.status})`;
-      throw new AISuggestionApiError(message, code, res.status);
+      throw createAISuggestionApiError(data, res.status);
     }
-    if (data.outcome === 'no-match') {
-      return {
-        outcome: 'no-match',
-        code: 'AI_NO_MATCH',
-        articleId: typeof data.articleId === 'string' ? data.articleId : payload.articleId,
-        message: typeof data.message === 'string'
-          ? data.message
-          : 'Mevcut arketip kataloğunda bu makale için güvenilir bir eşleşme bulunamadı.',
-        reviewRequired: true,
-      };
-    }
-    return {
-      outcome: 'proposal',
-      proposal: data.proposal as AIArticleProposal,
-    };
+    return parseAISuggestionResponse(data, payload.articleId);
   },
 
   consentToAISuggestion(payload: {
