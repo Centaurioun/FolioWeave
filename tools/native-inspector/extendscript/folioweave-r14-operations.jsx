@@ -578,28 +578,34 @@
     return nativeParagraphText(text.slice(0, note.anchorUtf16)).length;
   }
 
+  function verifyNoteAnchorPrefix(story, start, offset, expectedPrefix) {
+    if (offset === 0) return;
+    var prefix = story.characters.itemByRange(start, start + offset - 1).contents;
+    if ((rt.isArray(prefix) ? prefix.join("") : prefix) !== expectedPrefix) {
+      throw new Error("native-footnote-anchor-readback-mismatch");
+    }
+  }
+
+  function placeAnchoredFootnote(story, start, text, note) {
+    var offset = noteAnchorOffset(text, note);
+    verifyNoteAnchorPrefix(story, start, offset, nativeParagraphText(text.slice(0, note.anchorUtf16)));
+    var item = story.insertionPoints.item(start + offset).footnotes.add();
+    var noteText = note.text.replace(/\r\n?|\n/g, "\r");
+    var initial = item.texts.item(0).contents;
+    if (typeof initial !== "string" || initial.charCodeAt(0) !== 4) throw new Error("native-footnote-marker-unavailable");
+    item.texts.item(0).insertionPoints.item(-1).contents = noteText;
+    if (item.storyOffset.index !== start + offset || item.texts.item(0).contents !== initial + noteText) {
+      throw new Error("native-footnote-text-readback-mismatch");
+    }
+  }
+
   function appendParagraphBlock(story, block, addLeadingBreak) {
     var text = typeof block.text === "string" ? block.text : "";
     var start = story.insertionPoints.item(-1).index + (addLeadingBreak ? 1 : 0);
     story.insertionPoints.item(-1).contents = (addLeadingBreak ? "\r" : "") + nativeParagraphText(text);
     if (!rt.isArray(block.footnotes)) return;
     var ordered = block.footnotes.slice().sort(function (a, b) { return b.anchorUtf16 - a.anchorUtf16; });
-    for (var i = 0; i < ordered.length; i++) {
-      var note = ordered[i];
-      var offset = noteAnchorOffset(text, note);
-      var expectedPrefix = nativeParagraphText(text.slice(0, note.anchorUtf16));
-      if (offset > 0) {
-        var prefix = story.characters.itemByRange(start, start + offset - 1).contents;
-        if ((rt.isArray(prefix) ? prefix.join("") : prefix) !== expectedPrefix) {
-          throw new Error("native-footnote-anchor-readback-mismatch");
-        }
-      }
-      var item = story.insertionPoints.item(start + offset).footnotes.add();
-      var noteText = note.text.replace(/\r\n?|\n/g, "\r");
-      var range = item.texts.item(0);
-      range.contents = noteText;
-      if (range.contents !== noteText) throw new Error("native-footnote-text-readback-mismatch");
-    }
+    for (var i = 0; i < ordered.length; i++) placeAnchoredFootnote(story, start, text, ordered[i]);
   }
 
   function applyPendingParagraphStyles(doc, story, pendingStyles, art) {
@@ -1138,9 +1144,64 @@
     return { ok: true, operation: "fixed-page-assets", documentId: rt.numericId(doc.id), pages: pages };
   }
 
-  function verifyReopenedPlainStory(entry, ordinal) {
-    var expected = expectedPlainArticleText(entry.article.blocks);
-    if (expected === null) throw new Error("native-reopened-structured-readback-unavailable:" + ordinal);
+  function verifyReopenedTableRow(row, values, ordinal) {
+    for (var c = 0; c < values.length; c++) {
+      var text = values[c].replace(/\r\n?|\n/g, "\r");
+      if (row.cells.item(c).contents !== text) throw new Error("native-reopened-table-cell-mismatch:" + ordinal + ":" + c);
+    }
+  }
+
+  function verifyReopenedTable(table, rows, anchor) {
+    if (!table || table.storyOffset.index !== anchor || table.rows.length !== rows.length ||
+        table.columns.length !== rows[0].length) throw new Error("native-reopened-table-shape-mismatch");
+    for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), rows[r], r);
+  }
+
+  function appendExpectedFootnote(state, note, prefix, anchor) {
+    var nativeNote = state.story.footnotes.item(state.notes);
+    var text = note.text.replace(/\r\n?|\n/g, "\r");
+    if (!nativeNote || !nativeNote.isValid || nativeNote.storyOffset.index !== anchor ||
+        nativeNote.texts.item(0).contents !== prefix + text) throw new Error("native-reopened-footnote-mismatch:" + state.notes);
+    state.notes++;
+  }
+
+  function appendStructuredParagraph(state, block) {
+    var text = typeof block.text === "string" ? block.text : "";
+    var body = nativeParagraphText(text);
+    var notes = (block.footnotes || []).slice().sort(function (a, b) { return a.anchorUtf16 - b.anchorUtf16; });
+    var cursor = 0;
+    for (var i = 0; i < notes.length; i++) {
+      var note = notes[i], offset = noteAnchorOffset(text, note);
+      state.expected += body.slice(cursor, offset);
+      appendExpectedFootnote(state, note, state.notePrefix, state.expected.length);
+      state.expected += "\u0004";
+      cursor = offset;
+    }
+    state.expected += body.slice(cursor);
+  }
+
+  function expectedStructuredStory(doc, entry) {
+    var state = { story: entry.story, expected: "", notes: 0, tables: 0, notePrefix: "\u0004" + String(doc.footnoteOptions.separatorText) };
+    for (var i = 0; i < entry.article.blocks.length; i++) {
+      var block = entry.article.blocks[i];
+      if (i > 0) state.expected += "\r";
+      if (block.kind === "table") {
+        var table = state.story.tables.item(state.tables++);
+        verifyReopenedTable(table, block.rows, state.expected.length);
+        state.expected += "\u0016";
+      } else {
+        appendStructuredParagraph(state, block);
+      }
+    }
+    if (state.tables !== state.story.tables.length || state.notes !== state.story.footnotes.length) {
+      throw new Error("native-reopened-structured-count-mismatch");
+    }
+    return state.expected;
+  }
+
+  function verifyReopenedStory(doc, entry, ordinal) {
+    var plain = expectedPlainArticleText(entry.article.blocks);
+    var expected = plain === null ? expectedStructuredStory(doc, entry) : plain;
     var actual = entry.story.contents;
     if (actual !== expected && actual !== expected + "\r") {
       throw new Error("native-reopened-story-text-mismatch:" + ordinal);
@@ -1153,7 +1214,7 @@
     var doc = requireSingleDocTarget(params, "native-reopened-target-missing");
     if (!doc.saved || doc.modified) throw new Error("native-reopened-target-not-saved");
     var targets = resolveComposeTargets(doc, params.articles).resolvedTargets;
-    for (var i = 0; i < targets.length; i++) verifyReopenedPlainStory(targets[i], i + 1);
+    for (var i = 0; i < targets.length; i++) verifyReopenedStory(doc, targets[i], i + 1);
     return { ok: true, operation: "verify-reopened-article-stories", documentId: rt.numericId(doc.id), verified: targets.length };
   }
 
