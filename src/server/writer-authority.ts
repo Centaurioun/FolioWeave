@@ -79,6 +79,7 @@ export function isProjectWriterAuthorityError(error: unknown): error is Error {
 const leases = new WeakMap<ProjectWriterLease, LeaseRecord>();
 const repositories = new WeakMap<WriterBoundRepository, LeaseRecord>();
 const fenceTokens = new WeakMap<WriterFenceToken, FenceTokenBinding>();
+const readOnlyFenceTokens = new WeakSet<WriterFenceToken>();
 const recordTokens = new WeakMap<LeaseRecord, WriterFenceToken>();
 const operationContext = new AsyncLocalStorage<OperationContext>();
 
@@ -262,6 +263,35 @@ export async function tryAcquireProjectWriterLease(
       message,
     };
   }
+}
+
+/** Return an opaque, non-serializable deny-all fence token for read-only server mode. */
+export function createReadOnlyWriterFenceToken(): WriterFenceToken {
+  const token: WriterFenceToken = Object.freeze({
+    [WRITER_FENCE_TOKEN_BRAND]: true as const,
+    get leaseEpoch() {
+      return 0;
+    },
+    assertWritable(): never {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    },
+    toJSON(): never {
+      throw new Error('PROJECT_WRITER_FENCE_TOKEN_NOT_SERIALIZABLE');
+    },
+  });
+  readOnlyFenceTokens.add(token);
+  return token;
+}
+
+/** Return whether a fence token is a genuine read-only deny-all token. */
+export function isReadOnlyWriterFenceToken(token?: WriterFenceToken): boolean {
+  return token !== undefined && readOnlyFenceTokens.has(token);
+}
+
+/** Verify a fence token at store-binding time (allows genuine read-only deny tokens or active writer tokens). */
+export function assertBindableWriterFenceToken(token: WriterFenceToken): void {
+  if (readOnlyFenceTokens.has(token)) return;
+  assertWriterFenceToken(token);
 }
 
 /** Verify an optional WriterFenceToken against its lease epoch, drain state, and lock inode. */

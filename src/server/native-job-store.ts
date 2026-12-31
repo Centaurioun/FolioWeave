@@ -15,7 +15,7 @@ import {
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertBindableWriterFenceToken, assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 const ZERO_DIGEST = '0'.repeat(64);
@@ -96,7 +96,7 @@ export class NativeJobStore {
   [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
     const current = this.options.fenceToken;
     if (current && current !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
-    assertWriterFenceToken(token);
+    assertBindableWriterFenceToken(token);
     if (bind) this.options.fenceToken = token;
   }
 
@@ -646,6 +646,7 @@ export class NativeJobStore {
   }
 
   private serialized<T>(work: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.options.fenceToken);
     this.assertLoaded();
     return this.enqueue(work);
   }
@@ -656,7 +657,7 @@ export class NativeJobStore {
     return result;
   }
   private assertLoaded(): void { if (!this.loaded) throw new Error('Native job store must be loaded before use'); }
-  private assertWritable(): void { this.assertLoaded(); if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
+  private assertWritable(): void { assertWriterFenceToken(this.options.fenceToken); this.assertLoaded(); if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing'); }
   private corrupt(message: string): Error { this.diagnostics.push(`Journal corruption: ${message}`); return new Error(`Native job journal ${message}; writes are blocked`); }
 }
 

@@ -3,7 +3,7 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertWriterFenceToken, isReadOnlyWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
 import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, UxpRuntimeVersionSchema, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 
@@ -162,6 +162,7 @@ export class NativeDiscoverySessionStore {
       enabled?: boolean;
       fault?: (point: string) => void;
       fenceToken?: WriterFenceToken;
+      readOnly?: boolean;
     } = {},
   ) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
@@ -286,11 +287,17 @@ export class NativeDiscoverySessionStore {
       const record = this.journal.records.find((item) => item.sessionId === sessionId);
       if (!record) return null;
       if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
+        if (this.isReadOnly()) {
+          return { sessionId: record.sessionId, state: 'expired', expiresAt: record.expiresAt };
+        }
         record.state = 'expired';
         await this.tryPersistRecordOrMarkUncertain(record);
       }
       return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
     });
+  }
+  private isReadOnly(): boolean {
+    return this.options.readOnly === true || isReadOnlyWriterFenceToken(this.options.fenceToken);
   }
   /** Safe owner-console recovery view. Never exposes ticket credentials, digests, report data, or version claims. */
   async list(): Promise<Array<{ sessionId: string; state: DiscoveryState; expiresAt: string }>> {

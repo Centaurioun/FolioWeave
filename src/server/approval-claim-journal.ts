@@ -7,7 +7,7 @@ import {
 import type { LocalApprovalStore } from './approval-store.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertBindableWriterFenceToken, assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 import {
   computeTargetSafetyFacts,
   resolveExistingClaimForAdmission,
@@ -137,7 +137,7 @@ export class ApprovalClaimJournal {
 
   [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
     if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
-    assertWriterFenceToken(token);
+    assertBindableWriterFenceToken(token);
     if (bind) this.fenceToken = token;
   }
 
@@ -632,6 +632,7 @@ export class ApprovalClaimJournal {
   }
 
   private serialized<T>(work: () => Promise<T>): Promise<T> {
+    assertWriterFenceToken(this.fenceToken);
     this.assertLoaded();
     const result = this.queue.then(work);
     this.queue = result.then(() => undefined, () => undefined);
@@ -645,6 +646,7 @@ export class ApprovalClaimJournal {
   }
 
   private assertWritable(): void {
+    assertWriterFenceToken(this.fenceToken);
     this.assertLoaded();
     if (this.poisoned) {
       throw new ApprovalAdmissionError(

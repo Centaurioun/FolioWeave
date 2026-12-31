@@ -3,7 +3,7 @@ import { constants as fsConstants } from 'node:fs';
 import { link, lstat, mkdir, open, readFile, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertBindableWriterFenceToken, assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 export interface ApprovalScope {
   projectId: string;
@@ -431,7 +431,7 @@ export class LocalApprovalStore {
 
   [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
     if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
-    assertWriterFenceToken(token);
+    assertBindableWriterFenceToken(token);
     if (bind) this.fenceToken = token;
   }
 

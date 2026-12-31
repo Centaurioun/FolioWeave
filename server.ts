@@ -18,6 +18,7 @@ import {
   acquireProjectWriterLease,
   assertProjectRepositoryWritable,
   bindProjectRepository,
+  createReadOnlyWriterFenceToken,
   getLeaseWriterFenceToken,
   getProjectWriterFenceToken,
   getProjectWriterLockIdentity,
@@ -69,6 +70,7 @@ import {
   createLoopbackOriginGuards,
   createReadOnlyApiGate,
   installWriterRouteWrapper,
+  isApiRequestPath,
 } from './r01/server-security-middleware.ts';
 
 const dryRunAdapter = new DryRunStructuralRendererAdapter();
@@ -153,7 +155,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   await repository.ensureInitialized();
   if (!readOnly) assertProjectRepositoryWritable(repository);
 
-  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
+  const writerFenceToken = readOnly ? createReadOnlyWriterFenceToken() : getProjectWriterFenceToken(repository);
   const approvalHmacKey = await initializeAutoModeAuthority({
     dataRoot,
     executionAuthorityRoot,
@@ -206,6 +208,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     {
       now: options.now,
       enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      fenceToken: writerFenceToken,
+      readOnly,
     },
   );
   if (!readOnly) {
@@ -234,7 +238,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
 
   const assertWritable = () => {
-    if (!readOnly) assertProjectRepositoryWritable(repository);
+    if (readOnly) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    assertProjectRepositoryWritable(repository);
   };
   const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly);
 
@@ -345,7 +350,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      if (isApiRequestPath(req)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -361,7 +366,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    if (isApiRequestPath(req)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);

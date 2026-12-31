@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertBindableWriterFenceToken, assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
 export const LocalArtifactManifestSchema = z.object({ schemaVersion: z.literal(1), artifacts: z.array(NativeArtifactMetadataSchema) }).strict();
@@ -42,7 +42,7 @@ export class LocalArtifactStore {
 
   [BIND_SERVER_WRITER_FENCE](token: WriterFenceToken, bind = true): void {
     if (this.fenceToken && this.fenceToken !== token) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
-    assertWriterFenceToken(token);
+    assertBindableWriterFenceToken(token);
     if (bind) this.fenceToken = token;
   }
 
@@ -121,6 +121,7 @@ export class LocalArtifactStore {
 
   async putDerivative(input: { projectId: string; sourceArtifactId: string; jobId: string; bytes: Buffer; validationStatus?: ValidationStatus; cleanupEligible?: boolean }): Promise<NativeArtifactMetadata> {
     return this.serialize(async () => {
+      assertWriterFenceToken(this.fenceToken);
       this.requireLoaded();
       const source = this.artifacts.get(input.sourceArtifactId);
       if (!source || source.kind !== 'source' || source.projectId !== input.projectId) throw new Error('Derivative source artifact is missing or mismatched');
@@ -410,6 +411,7 @@ export class LocalArtifactStore {
   }
 
   private requireWritable(): void {
+    assertWriterFenceToken(this.fenceToken);
     this.requireLoaded();
     if (this.poisoned) throw new Error('Artifact store writer is poisoned after an uncertain manifest commit; restart and reconcile before writing');
   }
