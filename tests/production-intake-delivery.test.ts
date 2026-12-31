@@ -318,7 +318,7 @@ test('MCP template preview explains holds without exposing source content or gra
   const JSZip = (await import('jszip')).default;
   const {buildSyntheticDocxBuffer} = await import('../packages/fixtures/src/index.ts');
   const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
-  for (const [label,props] of [['plain',''],['held','<w:bCs/>'],['direction','<w:rtl w:val="0"/>'],['section','']]) {
+  for (const [label,props] of [['plain',''],['held','<w:bCs/>'],['direction','<w:rtl w:val="1"/>'],['section','']]) {
     zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
       <w:p>${label==='section'?'<w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr>':''}<w:r><w:rPr>${props}</w:rPr><w:t>Gizli kaynak</w:t></w:r></w:p></w:body></w:document>`);
     await writeFile(join(root,label+'.docx'),await zip.generateAsync({type:'nodebuffer'}));
