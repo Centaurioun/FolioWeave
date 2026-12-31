@@ -74,3 +74,8 @@ Aynı sayının alternatif sürümü, farklı sayıda aynı dosya ve değerlendi
 ### P36 ve P40 — çevrimdışı hazırlık
 
 Depo varlığı, SQLite içeriği, kimlik, yazıcı kilidi veya kullanıcı yetkisinin doğrulandığını göstermez. Canlı Adobe işlemi yapılmadı.
+
+
+### P27 — Word önizlemesi ve inceleme nedenleri
+
+Önizleme kapsamı 68’den 73’e çıktı. Word biçimlerinin şablonla değiştirilmesi ayrıca editör onayı gerektiriyor. Bu tarama Adobe çıktısını doğrulamaz.

@@ -83,3 +83,8 @@ MCP review_inbox_references ve CLI inbox references sayı ve dosya referansları
 ### P36 ve P40 — çevrimdışı hazırlık
 
 Pilotun ayrı yetki deposu resmî araçla çevrimdışı kuruldu. Sunucu bef5b6ca ile yeniden açıldı. İstemciyi kaynaktan çalıştır. Yerel eşleştirme ve kullanıcı kararı bekleniyor. Süreli talebi kendiliğinden yineleme.
+
+
+### P27 — Word önizlemesi ve inceleme nedenleri
+
+MCP review_inbox_manuscripts taramasında 144 kaydın 73’ü önizlenebiliyor. Aktarım onayı verilmedi. Pilot sunucuya yeni kodun yüklenmesi için yeniden başlatma gerekir.

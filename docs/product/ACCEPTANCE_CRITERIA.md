@@ -98,3 +98,8 @@ V09 hazırlığı için 15 özel kopyanın SHA-256 ölçümü kaynak envanteriyl
 ### P36 ve P40 — çevrimdışı hazırlık
 
 V13 ve V15 hazırlığında 65 test ve lint geçti. Boş, eksik, bağlantılı veya izinleri uygun olmayan depo denetimleri dosya oluşturmaz.
+
+
+### P27 — Word önizlemesi ve inceleme nedenleri
+
+Sıfır kalınlıklı kapalı kenarlık ve standart bağlamsal ligatür yalnız tam eşleşmede biçim kararı olarak listelenir. 24 odaklı test geçti. Yerel MCP taramasında 144 kaydın tamamında approved=false doğrulandı.

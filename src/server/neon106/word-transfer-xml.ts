@@ -89,7 +89,12 @@ function classifyPresentationNode(
     return 'white-background';
   }
   if (group === 'run') {
-    return tag === 'w14:ligatures' && hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
+    if (tag === 'w:bdr' && hasExactAttributes(node, {
+      'w:val': 'none', 'w:sz': '0', 'w:space': '0', 'w:color': 'auto', 'w:frame': '1',
+    })) return 'no-border';
+    if (tag !== 'w14:ligatures') return null;
+    if (hasExactAttributes(node, { 'w14:val': 'standardContextual' })) return 'ligatures-standard-contextual';
+    return hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
   }
   return classifyParagraphPresentation(node, position);
 }
@@ -140,6 +145,8 @@ function inspectSinglePropertyNode(params: {
     state.allowed.add('paragraph-property:w:rPr');
     return;
   }
+  if (group === 'paragraph' && tag === 'w:sectPr') refuseTransfer('section_layout');
+  if (tag === 'w:rtl' || tag === 'w:bidi') refuseTransfer('text_direction');
   const choice = classifyPresentationNode(node, group, state.paragraphs.length + 1);
   if (choice) {
     if (!paragraphMark) state.allowed.add(`${group}-property:${tag}`);

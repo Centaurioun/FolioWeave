@@ -380,11 +380,23 @@ export async function inspectManuscriptSource(...input: Parameters<typeof assess
   return (await assessSource(...input)).report;
 }
 
+const reviewAction: Record<TransferReviewRequired['reason'] | 'editorial_structure', string> = {
+  section_layout: 'Word bölüm sonlarını, sütunları ve okuma sırasını inceleyin.',
+  text_direction: 'Word’de yazı yönünü, noktalama ve sayıların sırasını inceleyin.',
+  word_structure: 'Şablonun karşılayamadığı Word öğelerini kaynak kopyada inceleyin.',
+  complex_script_format: 'Farklı yazı sistemleri için kalın ve italik ayarlarını inceleyin.',
+  bookmark: 'Yer imlerinin kapsadığı metni ve bağlantılarını inceleyin.',
+  property: 'Paragraf ve karakter biçimlerini kaynak kopyada inceleyin.',
+  loss_accounting: 'Aktarımda korunamayan öğeleri kayıp raporunda inceleyin.',
+  paragraph_identity: 'Kaynakla aktarım arasındaki metin ve paragraf sırası farklarını inceleyin.',
+  editorial_structure: 'Dipnot, tablo ve diğer editoryal öğeler için bulguları inceleyin.',
+};
+
 export async function inspectInboxManuscript(fileId: string, sha: string, article: StructuredArticle, bytes: Buffer) {
   const { report, compiled } = await assessSource(fileId, sha, article, bytes);
   const preview = async () => {
     if (!compiled || report.status === 'unavailable') return { state: 'unavailable' };
-    if (compiled.coverage.requiresReview) return { state: 'held', reason: 'editorial_structure' };
+    if (compiled.coverage.requiresReview) return { state: 'held', reason: 'editorial_structure', nextAction: reviewAction.editorial_structure };
     try {
       const transfer = await reviewWordTransfer(article, bytes, compiled.compilation,
         compiled.lossReportDigest, null, true);
@@ -392,7 +404,7 @@ export async function inspectInboxManuscript(fileId: string, sha: string, articl
         formattingDecisions: transfer.properties.length };
     } catch (error) {
       return error instanceof TransferReviewRequired
-        ? { state: 'held', reason: error.reason } : { state: 'unavailable' };
+        ? { state: 'held', reason: error.reason, nextAction: reviewAction[error.reason] } : { state: 'unavailable' };
     }
   };
   return { ...report, templatePreview: { ...await preview(), approved: false } };

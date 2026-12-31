@@ -289,22 +289,25 @@ test('MCP template preview explains holds without exposing source content or gra
   const JSZip = (await import('jszip')).default;
   const {buildSyntheticDocxBuffer} = await import('../packages/fixtures/src/index.ts');
   const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
-  for (const [label,props] of [['plain',''],['held','<w:bCs/>']]) {
+  for (const [label,props] of [['plain',''],['held','<w:bCs/>'],['direction','<w:rtl w:val="0"/>'],['section','']]) {
     zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-      <w:p><w:r><w:rPr>${props}</w:rPr><w:t>Gizli kaynak</w:t></w:r></w:p></w:body></w:document>`);
+      <w:p>${label==='section'?'<w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr>':''}<w:r><w:rPr>${props}</w:rPr><w:t>Gizli kaynak</w:t></w:r></w:p></w:body></w:document>`);
     await writeFile(join(root,label+'.docx'),await zip.generateAsync({type:'nodebuffer'}));
   }
   const query = await connectInbox(t,root,root+'-workspace');
   const page = await query('preview_inbox',{});
-  assert.equal(page.items.length,2);
+  assert.equal(page.items.length,4);
   for (const row of page.items) {
     const result = await query('inspect_inbox_manuscript',{reference:row.reference,snapshot:page.snapshot});
     assert.doesNotMatch(JSON.stringify(result),/Gizli kaynak|word\/document|w:bCs/);
     const preview = result.templatePreview;
     assert.equal(preview.approved,false);
-    if (row.untrustedLabel==='held.docx') {
+    const reason = new Map([['held.docx','complex_script_format'],['direction.docx','text_direction'],
+      ['section.docx','section_layout']]).get(row.untrustedLabel);
+    if (reason) {
       assert.equal(preview.state,'held');
-      assert.equal(preview.reason,'complex_script_format');
+      assert.equal(preview.reason,reason);
+      assert.match(preview.nextAction,/inceleyin/);
     } else assert.equal(preview.state,'preview-only');
   }
 });

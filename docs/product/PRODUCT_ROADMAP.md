@@ -104,3 +104,8 @@ Yetkili iç sayı seçimi ve izinli IDML dışa aktarımı ardından inspect_des
 ### P36 ve P40 — çevrimdışı hazırlık
 
 İlk eşleştirme, proje ve içe aktarma sonrasında gerçek pilotta izinli açılışı ölç. Yetki deposunu tekrar kurma.
+
+
+### P27 — Word önizlemesi ve inceleme nedenleri
+
+Bölüm düzenini ve metin yönünü koruyan aktarımı doğrulamadan bu engelleri kaldırma. İlk engel giderilince başka neden çıkabilir.

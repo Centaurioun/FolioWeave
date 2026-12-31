@@ -151,3 +151,17 @@ test('revision compares real compiled Word styles and refuses even a single chan
   await assert.rejects(compare(await make('İkinci dize',480)),/MANUAL_REVISION_REQUIRED/);
   await assert.rejects(compare(await make('İkinci dize',240,true)),/MANUAL_REVISION_REQUIRED/);
 });
+
+test('template review records exact no-border and contextual ligature choices only', async () => {
+  const border = '<w:bdr w:val="none" w:sz="0" w:space="0" w:color="auto" w:frame="1"/>';
+  const ligatures = '<w14:ligatures w14:val="standardContextual"/>';
+  const {result} = await review(border + ligatures);
+  assert.ok(result.properties.includes('run/no-border'));
+  assert.ok(result.properties.includes('run/ligatures-standard-contextual'));
+  for (const props of [
+    border.replace('none', 'single'), border.replace('sz="0"', 'sz="1"'),
+    ligatures.replace('standardContextual', 'all'),
+    ligatures.replace('/>', ' w:val="none"/>'),
+    border.replace('/>', '><w:vanish/></w:bdr>'), '<w:rtl w:val="0"/>',
+  ]) await assert.rejects(review(props), /WORD_TEMPLATE_TRANSFER/);
+});

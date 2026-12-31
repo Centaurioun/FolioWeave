@@ -90,3 +90,8 @@ Yalnız bu işte hazırlanmış JPEG ve PNG kopyaları için kapatmadan önce ve
 ### P36 ve P40 — çevrimdışı hazırlık
 
 Yeni production_doctor çıktısı salt dosya özellikleri üzerinden varsayılan işlem deposunu, pdfinfo ve pdftotext varlığını bildirir. Yeni sunucuda depo eksikse Adobe aşamasından önce editörü uyarır.
+
+
+### P27 — Word önizlemesi ve inceleme nedenleri
+
+138 farklı SHA-256 doğrulandı. Önizleme dışında 56 editoryal yapı, 4 bölüm düzeni, 4 yer imi, 3 yazı yönü, 3 karmaşık yazı biçimi ve 1 okunamayan kayıt var.
