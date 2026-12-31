@@ -974,3 +974,25 @@ export function assertNativeJobStoreWriterFenceBinding(store: NativeJobStore, to
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
   store[BIND_SERVER_WRITER_FENCE](token, false);
 }
+
+export type NativeJobStoreReloadPolicy = 'fail-closed' | 'reconcile';
+
+export interface NativeJobStoreReloadResult {
+  clearedPoisoned: boolean;
+  diagnostics: readonly string[];
+}
+
+export async function reloadNativeJobStore(
+  jobStore: NativeJobStore,
+  policy: NativeJobStoreReloadPolicy,
+): Promise<NativeJobStoreReloadResult> {
+  if (policy === 'reconcile' && typeof jobStore.reloadAndReconcile === 'function') {
+    return jobStore.reloadAndReconcile();
+  }
+  if (policy !== 'fail-closed' && policy !== 'reconcile') {
+    throw new Error(`Unsupported native job store reload policy: ${String(policy)}`);
+  }
+  await jobStore.reload();
+  const diagnostics = typeof jobStore.getRecoveryDiagnostics === 'function' ? jobStore.getRecoveryDiagnostics() : [];
+  return { clearedPoisoned: false, diagnostics };
+}
