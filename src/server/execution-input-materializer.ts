@@ -40,9 +40,9 @@ export async function materializeExecutionInput(
   extension: 'docx' | 'idml',
   options?: MaterializeExecutionInputOptions,
 ): Promise<string> {
+  assertWriterFenceToken(options?.fenceToken);
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
       !['docx', 'idml'].includes(extension) || !Buffer.isBuffer(bytes) || hash(bytes) !== sha256) unsafe();
-  assertWriterFenceToken(options?.fenceToken);
   await privateDirectory(dataRoot);
   const directory = join(dataRoot, 'execution-inputs-v1');
   await mkdir(directory, { mode: 0o700 }).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
