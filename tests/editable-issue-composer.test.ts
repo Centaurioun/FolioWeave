@@ -227,6 +227,23 @@ test('composer style suggestions are exact, unambiguous, additive, and leave ove
   assert.equal(existing.characterStyles['Editorial Note'], 'CharacterStyle/OwnerNote');
 });
 
+test('composer style suggestions reject colliding exact style-ID suffixes', () => {
+  const collidingCharacterStyles: Pick<IdmlStyleRecord, 'styleId' | 'name' | 'kind'>[] = [
+    { styleId: 'CharacterStyle/GroupA/Bold', name: 'Heavy A', kind: 'character' },
+    { styleId: 'CharacterStyle/GroupB/Bold', name: 'Heavy B', kind: 'character' },
+    { styleId: 'CharacterStyle/GroupA/EditorialNote', name: 'Comment A', kind: 'character' },
+    { styleId: 'CharacterStyle/GroupB/EditorialNote', name: 'Comment B', kind: 'character' },
+  ];
+  const suggested = suggestEmphasisStyleMappings({
+    requirements: { directEmphasisKeys: ['bold'], characterStyles: ['Editorial Note'] },
+    characterStyles: collidingCharacterStyles,
+    existing: createEmptyIssueEmphasisPalette(),
+  });
+  assert.deepEqual(suggested.direct, {});
+  assert.deepEqual(suggested.characterStyles, {});
+  assert.deepEqual(suggested.ambiguous, ['direct:bold', 'character:Editorial Note']);
+});
+
 const IDML_SOURCES: UploadedFileRecord[] = [
   {
     fileId: 'idml-1',
