@@ -1690,6 +1690,44 @@
     return out;
   }
 
+  var COMPOSED_INVENTORY_KEYS = ["spreads", "pages", "textFrames", "stories", "fonts", "fontReconciliation", "graphicMeasurements"];
+
+  function pageComposedInspection(result, offset) {
+    var limit = 8, totals = {}, largest = 0, page = {};
+    var key;
+    for (key in result) {
+      if (Object.prototype.hasOwnProperty.call(result, key)) page[key] = result[key];
+    }
+    for (var i = 0; i < COMPOSED_INVENTORY_KEYS.length; i++) {
+      key = COMPOSED_INVENTORY_KEYS[i];
+      var rows = result[key] || [];
+      totals[key] = rows.length;
+      largest = Math.max(largest, rows.length);
+      if (result[key]) page[key] = rows.slice(offset, offset + limit);
+    }
+    if (offset > 0 && offset >= largest) throw new Error("composed-inspection-offset-out-of-range");
+    page.inventoryPage = { offset: offset, nextOffset: offset + limit < largest ? offset + limit : null, totals: totals };
+    return page;
+  }
+
+  function publishComposedInventory(result, capture) {
+    if (typeof capture !== "string" || !/^[a-f0-9]{32}$/.test(capture)) {
+      throw new Error("invalid-composed-inventory-capture");
+    }
+    var first = pageComposedInspection(result, 0);
+    for (var offset = first.inventoryPage.nextOffset; offset !== null;) {
+      var page = pageComposedInspection(result, offset);
+      var serialized = jsonStringify(page);
+      if (serialized.length > MAX_OUTPUT_CHARS) throw new Error("composed-inspection-page-exceeds-size-limit");
+      var pagePath = __FW_RESULT_PATH + ".inventory-" + capture + "-" + offset + ".json";
+      if (new File(pagePath).exists) throw new Error("composed-inventory-page-already-exists");
+      writeUtf8File(pagePath, serialized);
+      offset = page.inventoryPage.nextOffset;
+    }
+    first.inventoryCapture = capture;
+    return first;
+  }
+
   function handleInspectComposedDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-inspect-composed-params");
     if (getModalState() !== false) throw new Error("host-in-modal-state");
@@ -1732,6 +1770,10 @@
       recomposed = true;
     }
     var includeStoryContents = params.includeStoryContents !== false;
+    var offset = params.inventoryOffset;
+    if (typeof offset !== "undefined" && (!isSafeInt(offset) || offset < 0 || offset % 8 !== 0)) {
+      throw new Error("invalid-composed-inspection-offset");
+    }
     var paths = resolveDocumentFilePaths(doc);
     var budget = { totalItems: 0 };
     var spreads = readCollection(doc.spreads, "spread", budget);
@@ -1756,7 +1798,7 @@
       pageRecords.push({ id: pgId, index: pgi, name: boundedText(pg.name), spreadId: pgSpreadId, bounds: roundBounds(pg.bounds) });
     }
     var frameData = collectComposedTextFrames(doc, spreadIdByPageId, budget);
-    var storyData = collectComposedStories(doc, frameData.frameByStory, includeStoryContents, budget);
+    var storyData = collectComposedStories(doc, frameData.frameByStory, includeStoryContents, budget, offset);
     var frames = frameData.frames;
     var stories = storyData.stories;
     var frameRecords = frameData.frameRecords;
@@ -1875,9 +1917,13 @@
       }
     };
 
-    var serialized = jsonStringify(result);
-    if (serialized.length > MAX_OUTPUT_CHARS) {
-      throw new Error("composed-inspection-report-exceeds-size-limit");
+    if (typeof offset !== "undefined" || jsonStringify(result).length > MAX_OUTPUT_CHARS) {
+      result = typeof params.inventoryCapture !== "undefined" && typeof offset === "undefined"
+        ? publishComposedInventory(result, params.inventoryCapture)
+        : pageComposedInspection(result, typeof offset === "undefined" ? 0 : offset);
+    }
+    if (jsonStringify(result).length > MAX_OUTPUT_CHARS) {
+      throw new Error("composed-inspection-page-exceeds-size-limit");
     }
 
     return result;
@@ -1919,7 +1965,7 @@
     return { frames: frames, frameByStory: frameByStory, oversetFrameIds: oversetFrameIds, frameRecords: frameRecords };
   }
 
-  function collectComposedStories(doc, frameByStory, includeStoryContents, budget) {
+  function collectComposedStories(doc, frameByStory, includeStoryContents, budget, offset) {
     var stories = readCollection(doc.stories, "story", budget);
     var storyRecords = [], oversetStoryIds = [], totalStoryChars = 0;
     for (var si = 0; si < stories.length; si++) {
@@ -1932,6 +1978,10 @@
       }
       var sOverset = typeof story.overflows === "boolean" ? story.overflows : null;
       if (sOverset === true) oversetStoryIds.push(sId);
+      if (typeof offset === "number" && (si < offset || si >= offset + 8)) {
+        storyRecords.push(null);
+        continue;
+      }
       var paragraphs = readCollection(story.paragraphs, "paragraph", budget), paragraphRecords = [];
       for (var pi = 0; pi < paragraphs.length; pi++) {
         var para = paragraphs[pi], pStyle = null, pStyleName = null, pFont = null, pFontName = null, pPt = null, pLead = null, pCnt = null;
@@ -1955,7 +2005,7 @@
         var rawStoryText = "";
         try { rawStoryText = isNothing(story.contents) ? "" : String(story.contents); } catch (_eSct) { throw new Error("story-content-unreadable"); }
         totalStoryChars += rawStoryText.length;
-        if (totalStoryChars > MAX_STORY_CHARS) throw new Error("story-contents-exceeds-size-limit");
+        if (rawStoryText.length > MAX_STORY_CHARS || totalStoryChars > MAX_STORY_CHARS * (typeof offset === "number" ? 1 : 32)) throw new Error("story-contents-exceeds-size-limit");
         storyContentsOut = rawStoryText;
       }
       storyRecords.push({
