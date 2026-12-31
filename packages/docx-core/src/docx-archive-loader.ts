@@ -8,6 +8,7 @@ import {
   IMAGE_RELATIONSHIP_TYPE,
   parseRelationships,
   resolvePartTarget,
+  type RelationshipEntry,
 } from './ooxml-traversal.ts';
 
 const LEDGER_RELATIONSHIP_SOURCE_PARTS = [
@@ -34,6 +35,46 @@ export async function loadDocxXmlEntries(archive: ValidatedZipArchive): Promise<
   return { entries, decodedXmlEntries };
 }
 
+function resolveReferencedImageTarget(
+  entries: Map<string, ValidatedZipEntry>,
+  archive: ValidatedZipArchive,
+  partPath: string,
+  rel: RelationshipEntry,
+): string | null {
+  if (rel.type !== IMAGE_RELATIONSHIP_TYPE || rel.external || rel.ambiguous) {
+    return null;
+  }
+  const target = resolvePartTarget(partPath, rel.target);
+  if (!target || entries.has(target) || !archive.has(target)) {
+    return null;
+  }
+  return target;
+}
+
+function collectPartImageTargets(
+  entries: Map<string, ValidatedZipEntry>,
+  archive: ValidatedZipArchive,
+  partPath: string,
+  targets: Set<string>,
+): void {
+  if (!entries.has(partPath)) return;
+  for (const rel of parseRelationships(entries, partPath).values()) {
+    const target = resolveReferencedImageTarget(entries, archive, partPath, rel);
+    if (target) targets.add(target);
+  }
+}
+
+async function readReferencedMediaEntries(
+  archive: ValidatedZipArchive,
+  targets: ReadonlySet<string>,
+  entries: Map<string, ValidatedZipEntry>,
+): Promise<void> {
+  for (const target of targets) {
+    const mediaEntry = await archive.readEntry(target);
+    if (mediaEntry) entries.set(target, mediaEntry);
+  }
+}
+
 /**
  * Extracts `.xml`/`.rels` entries, validates XML security, and lazily extracts only
  * media assets explicitly targeted by image relationships in document/footnote/endnote parts.
@@ -46,21 +87,9 @@ export async function loadDocxLedgerEntries(archive: ValidatedZipArchive): Promi
 
   const referencedMediaTargets = new Set<string>();
   for (const partPath of LEDGER_RELATIONSHIP_SOURCE_PARTS) {
-    if (!entries.has(partPath)) continue;
-    const rels = parseRelationships(entries, partPath);
-    for (const rel of rels.values()) {
-      if (rel.type !== IMAGE_RELATIONSHIP_TYPE || rel.external || rel.ambiguous) continue;
-      const target = resolvePartTarget(partPath, rel.target);
-      if (target && !entries.has(target) && archive.has(target)) {
-        referencedMediaTargets.add(target);
-      }
-    }
+    collectPartImageTargets(entries, archive, partPath, referencedMediaTargets);
   }
 
-  for (const target of referencedMediaTargets) {
-    const mediaEntry = await archive.readEntry(target);
-    if (mediaEntry) entries.set(target, mediaEntry);
-  }
-
+  await readReferencedMediaEntries(archive, referencedMediaTargets, entries);
   return { entries, decodedXmlEntries };
 }

@@ -295,6 +295,150 @@ function resolveAndValidateExpectedStyleMetrics(input: {
   return effectiveExpectedStyleMetrics;
 }
 
+interface ComposedIssueStory {
+  position: number;
+  storyId: string;
+  frameIds: string[];
+  blocks: Array<{ text: string; styleName: string | null }>;
+  sourceSha256: string;
+}
+
+type IssueTextCheckItem = NonNullable<NativePublishingRequest['issueTextChecks']>[number];
+
+async function verifyTargetStoryParagraphs(
+  archive: ReturnType<typeof openValidatedZipArchive>,
+  targetStoryFilePath: string,
+  targetStoryId: string,
+  ledgerParagraphBlocks: DocxContentLedger['blocks'],
+): Promise<Array<{ text: string; styleName: string | null }>> {
+  const storyXml = await archive.readText(targetStoryFilePath);
+  if (storyXml === undefined) {
+    throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStoryFilePath}" not found in IDML archive.`);
+  }
+  const idmlParagraphs = extractStoryParagraphsFromXml(storyXml);
+  if (idmlParagraphs.length !== ledgerParagraphBlocks.length) {
+    throw new DocxPlacementError(
+      'METIN_UYUSMAZLIGI',
+      `Composed IDML story "${targetStoryId}" paragraph count (${idmlParagraphs.length}) does not match DOCX Content Ledger (${ledgerParagraphBlocks.length}).`,
+    );
+  }
+  for (let i = 0; i < ledgerParagraphBlocks.length; i += 1) {
+    const expectedNormalized = ledgerParagraphBlocks[i]!.text.replace(/\r\n?|\n/g, '\u2028');
+    if (idmlParagraphs[i]!.text !== expectedNormalized) {
+      throw new DocxPlacementError(
+        'METIN_UYUSMAZLIGI',
+        `Composed IDML story "${targetStoryId}" text mismatch against DOCX Content Ledger at paragraph ${i}.`,
+      );
+    }
+  }
+  return ledgerParagraphBlocks.map((b, idx) => ({
+    text: b.text,
+    styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
+  }));
+}
+
+function validateIssueTextChecksScope(
+  checks: readonly IssueTextCheckItem[],
+  targetStoryId: string,
+  docxSha256: string,
+): void {
+  if (checks.length === 0) return;
+  const hasMatchingTarget = checks.some(
+    (c) => c.storyId === targetStoryId && c.sourceSha256 === docxSha256,
+  );
+  const hasUniqueStories = new Set(checks.map((c) => c.storyId)).size === checks.length;
+  const hasUniquePositions = new Set(checks.map((c) => c.position)).size === checks.length;
+  if (!hasMatchingTarget || !hasUniqueStories || !hasUniquePositions) {
+    throw new Error('NATIVE_ISSUE_SCOPE_INVALID');
+  }
+}
+
+async function verifySingleIssueStoryCheck(
+  archive: ReturnType<typeof openValidatedZipArchive>,
+  check: IssueTextCheckItem,
+  composedReport: IdmlInspectionReport,
+  storyFlows: ReturnType<typeof analyzeStoryFlows>,
+): Promise<ComposedIssueStory> {
+  const stories = composedReport.stories.filter((s) => s.storyId === check.storyId);
+  const flow = storyFlows.find((f) => f.storyId === check.storyId);
+  const story = stories.length === 1 ? stories[0] : undefined;
+  const storyAvailable =
+    story !== undefined &&
+    story.isActive &&
+    story.storyContext === 'document-active' &&
+    story.editSafety === 'safe-editable';
+  const flowAvailable =
+    flow !== undefined &&
+    flow.status === 'verified-structural-chain' &&
+    flow.orderedFrameIds.length > 0;
+  if (!storyAvailable || !flowAvailable) {
+    throw new Error('NATIVE_ISSUE_STORY_UNAVAILABLE');
+  }
+  const checkStoryXml = await archive.readText(story.filePath);
+  if (checkStoryXml === undefined) {
+    throw new Error('NATIVE_ISSUE_STORY_MISSING');
+  }
+  const blocks = extractStoryParagraphsFromXml(checkStoryXml).map((p) => ({
+    text: p.text,
+    styleName: p.paragraphStyleId || null,
+  }));
+  const digest = createHash('sha256')
+    .update(JSON.stringify(blocks.map((b) => b.text)))
+    .digest('hex');
+  if (blocks.length === 0 || digest !== check.paragraphsSha256) {
+    throw new Error('NATIVE_ISSUE_SOURCE_TEXT_MISMATCH');
+  }
+  return {
+    position: check.position,
+    storyId: check.storyId,
+    frameIds: flow.orderedFrameIds,
+    blocks,
+    sourceSha256: check.sourceSha256,
+  };
+}
+
+async function loadAndVerifyComposedStories(input: {
+  readonly composedIdmlBuffer: Buffer;
+  readonly targetStoryFilePath: string;
+  readonly targetStoryId: string;
+  readonly docxSha256: string;
+  readonly ledgerParagraphBlocks: DocxContentLedger['blocks'];
+  readonly checks: readonly IssueTextCheckItem[];
+  readonly composedReport: IdmlInspectionReport;
+  readonly storyFlows: ReturnType<typeof analyzeStoryFlows>;
+}): Promise<{
+  expectedBlocks: Array<{ text: string; styleName: string | null }>;
+  issueStories: ComposedIssueStory[];
+}> {
+  const archive = openValidatedZipArchive(input.composedIdmlBuffer, {
+    archiveLabel: 'IDML',
+    maxCompressedBytes: 25 * 1024 * 1024,
+    maxUncompressedBytes: 80 * 1024 * 1024,
+    maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
+    maxEntries: 1500,
+    maxCompressionRatio: 120,
+  });
+  try {
+    const expectedBlocks = await verifyTargetStoryParagraphs(
+      archive,
+      input.targetStoryFilePath,
+      input.targetStoryId,
+      input.ledgerParagraphBlocks,
+    );
+    validateIssueTextChecksScope(input.checks, input.targetStoryId, input.docxSha256);
+    const orderedChecks = [...input.checks].sort((a, b) => a.position - b.position);
+    const issueStories: ComposedIssueStory[] = [];
+    for (const check of orderedChecks) {
+      issueStories.push(
+        await verifySingleIssueStoryCheck(archive, check, input.composedReport, input.storyFlows),
+      );
+    }
+    return { expectedBlocks, issueStories };
+  } finally {
+    archive.close();
+  }
+}
+
 export async function runComposedIdmlPreDispatchGate(input: {
   readonly request: NativePublishingRequest;
   readonly guards: ExhaustivePlacementGuardFields;
@@ -376,76 +520,16 @@ export async function runComposedIdmlPreDispatchGate(input: {
     });
   }
 
-  const archive = openValidatedZipArchive(composedIdmlBuffer, {
-    archiveLabel: 'IDML',
-    maxCompressedBytes: 25 * 1024 * 1024,
-    maxUncompressedBytes: 80 * 1024 * 1024,
-    maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
-    maxEntries: 1500,
-    maxCompressionRatio: 120,
+  const { expectedBlocks, issueStories } = await loadAndVerifyComposedStories({
+    composedIdmlBuffer,
+    targetStoryFilePath: targetStory.filePath,
+    targetStoryId: request.targetStoryId,
+    docxSha256: docxStat.sha256,
+    ledgerParagraphBlocks,
+    checks: request.issueTextChecks ?? [],
+    composedReport,
+    storyFlows,
   });
-  let expectedBlocks: Array<{ text: string; styleName: string | null }>;
-  const issueStories: Array<{
-    position: number;
-    storyId: string;
-    frameIds: string[];
-    blocks: Array<{ text: string; styleName: string | null }>;
-    sourceSha256: string;
-  }> = [];
-  try {
-    const storyXml = await archive.readText(targetStory.filePath);
-    if (storyXml === undefined) {
-      throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
-    }
-    const idmlParagraphs = extractStoryParagraphsFromXml(storyXml);
-    if (idmlParagraphs.length !== ledgerParagraphBlocks.length) {
-      throw new DocxPlacementError(
-        'METIN_UYUSMAZLIGI',
-        `Composed IDML story "${request.targetStoryId}" paragraph count (${idmlParagraphs.length}) does not match DOCX Content Ledger (${ledgerParagraphBlocks.length}).`,
-      );
-    }
-    for (let i = 0; i < ledgerParagraphBlocks.length; i += 1) {
-      const expectedNormalized = ledgerParagraphBlocks[i]!.text.replace(/\r\n?|\n/g, '\u2028');
-      if (idmlParagraphs[i]!.text !== expectedNormalized) {
-        throw new DocxPlacementError(
-          'METIN_UYUSMAZLIGI',
-          `Composed IDML story "${request.targetStoryId}" text mismatch against DOCX Content Ledger at paragraph ${i}.`,
-        );
-      }
-    }
-
-    expectedBlocks = ledgerParagraphBlocks.map((b, idx) => ({
-      text: b.text,
-      styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
-    }));
-
-    const checks = request.issueTextChecks ?? [];
-    if (checks.length && (!checks.some(c => c.storyId === request.targetStoryId && c.sourceSha256 === docxStat.sha256) ||
-        new Set(checks.map(c => c.storyId)).size !== checks.length ||
-        new Set(checks.map(c => c.position)).size !== checks.length)) throw new Error('NATIVE_ISSUE_SCOPE_INVALID');
-    for (const check of [...checks].sort((a, b) => a.position - b.position)) {
-      const stories = composedReport.stories.filter(s => s.storyId === check.storyId);
-      const flow = storyFlows.find(f => f.storyId === check.storyId);
-      if (stories.length !== 1 || !stories[0].isActive || stories[0].storyContext !== 'document-active' ||
-          stories[0].editSafety !== 'safe-editable' || !flow || flow.status !== 'verified-structural-chain' ||
-          !flow.orderedFrameIds.length) throw new Error('NATIVE_ISSUE_STORY_UNAVAILABLE');
-      const checkStoryXml = await archive.readText(stories[0].filePath);
-      if (checkStoryXml === undefined) throw new Error('NATIVE_ISSUE_STORY_MISSING');
-      const blocks = extractStoryParagraphsFromXml(checkStoryXml).map(p =>
-        ({ text: p.text, styleName: p.paragraphStyleId || null }));
-      if (!blocks.length || createHash('sha256').update(JSON.stringify(blocks.map(b => b.text))).digest('hex') !==
-          check.paragraphsSha256) throw new Error('NATIVE_ISSUE_SOURCE_TEXT_MISMATCH');
-      issueStories.push({
-        position: check.position,
-        storyId: check.storyId,
-        frameIds: flow.orderedFrameIds,
-        blocks,
-        sourceSha256: check.sourceSha256,
-      });
-    }
-  } finally {
-    archive.close();
-  }
   const effectiveExpectedStyleMetrics = resolveAndValidateExpectedStyleMetrics({
     composedReport,
     requestedMetrics: request.expectedStyleMetrics,
