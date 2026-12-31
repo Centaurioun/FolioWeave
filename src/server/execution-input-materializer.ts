@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const unsafe = (): never => { throw new Error('EXECUTION_INPUT_UNSAFE'); };
@@ -27,8 +28,13 @@ async function verifyFile(path: string, expected: string, size: number): Promise
 
 /** Materialize only server-resolved, digest-checked bytes. Never replace an existing input. */
 export async function materializeExecutionInput(
-  dataRoot: string, bytes: Buffer, sha256: string, extension: 'docx' | 'idml',
+  dataRoot: string,
+  bytes: Buffer,
+  sha256: string,
+  extension: 'docx' | 'idml',
+  options?: { fenceToken?: WriterFenceToken },
 ): Promise<string> {
+  assertWriterFenceToken(options?.fenceToken);
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
       !['docx', 'idml'].includes(extension) || !Buffer.isBuffer(bytes) || hash(bytes) !== sha256) unsafe();
   await privateDirectory(dataRoot);
@@ -44,6 +50,7 @@ export async function materializeExecutionInput(
       await file.chmod(0o400);
       await file.sync();
     } finally { await file.close(); }
+    assertWriterFenceToken(options?.fenceToken);
     await link(temporary, target).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
   } finally { await unlink(temporary); }
   const dir = await open(directory, constants.O_RDONLY);

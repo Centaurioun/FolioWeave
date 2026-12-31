@@ -90,7 +90,7 @@ test('verifyAndNormalizeApplicationPayload reports bounded orphan, missing, and 
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /^Artifact backup failed integrity or orphan checks/);
-      assert.ok(error.message.includes(`corrupt=${report.artifactId}`), error.message);
+      assert.ok(error.message.includes(`corrupt=[${report.artifactId}]`), error.message);
       return true;
     },
   );
@@ -103,15 +103,15 @@ test('verifyAndNormalizeApplicationPayload reports bounded orphan, missing, and 
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /^Artifact backup failed integrity or orphan checks/);
-      assert.ok(error.message.includes(`missing=${report.artifactId}`), error.message);
+      assert.ok(error.message.includes(`missing=[${report.artifactId}]`), error.message);
       return true;
     },
   );
   await writeFile(reportPath, originalReport, { mode: 0o600 });
 
-  // 3. More than 10 orphans are bounded with (+N more)
+  // 3. More than 20 orphans are bounded with +N more]
   const orphanIds: string[] = [];
-  for (let i = 0; i < 12; i += 1) {
+  for (let i = 0; i < 22; i += 1) {
     const id = `art_${randomUUID()}`;
     orphanIds.push(id);
     await writeFile(path.join(dataRoot, 'artifacts-v1', 'objects', 'derivative', `${id}.blob`), Buffer.from(`orphan-${i}`), { mode: 0o600 });
@@ -121,7 +121,7 @@ test('verifyAndNormalizeApplicationPayload reports bounded orphan, missing, and 
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /^Artifact backup failed integrity or orphan checks/);
-      assert.ok(error.message.includes('(+2 more)'), error.message);
+      assert.ok(error.message.includes('+2 more]'), error.message);
       assert.ok(!error.message.includes(source.artifactId), 'manifested artifact must not be listed as orphan');
       return true;
     },

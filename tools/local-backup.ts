@@ -1,56 +1,90 @@
 import { recoverLatest } from '../src/server/recovery-vault.ts';
 import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
-import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
+import {
+  completeRestoreReprovision,
+  createApplicationBackup,
+  createLocalBackup,
+  quarantineOrphanArtifacts,
+  restoreApplicationBackup,
+  restoreLocalBackup,
+} from '../src/server/local-backup.ts';
 
-const USAGE = 'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | recover-latest <private-vault> <separate-private-parent> [nextCursor]';
+const USAGE =
+  'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | ' +
+  'restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | ' +
+  'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
+  'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
+  'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
+  'reprovision-restored <restored-data-root> [--init-missing]';
 
-const VALID_OPERATIONS = new Set([
-  'create',
-  'restore',
-  'create-application',
-  'restore-application',
-  'recovery-point',
-  'recover-latest',
-]);
-
-async function main(): Promise<void> {
-  const [operation, ...args] = process.argv.slice(2);
-  if (!VALID_OPERATIONS.has(operation ?? '')) {
-    throw new Error(USAGE);
-  }
+function extractExcludeOrphanFlag(operation: string, args: string[]): {
+  excludeOrphanArtifacts: boolean;
+  remainingArgs: string[];
+} {
   let excludeOrphanArtifacts = false;
-  const positional: string[] = [];
+  const remainingArgs: string[] = [];
   for (const arg of args) {
     if (arg === '--exclude-orphan-artifacts') {
       if (excludeOrphanArtifacts) throw new Error(USAGE);
       excludeOrphanArtifacts = true;
       continue;
     }
-    if (arg.startsWith('-')) {
-      throw new Error(USAGE);
-    }
-    positional.push(arg);
-  }
-  const maxPositional = operation === 'recover-latest' ? 3 : 2;
-  if (positional.length < 2 || positional.length > maxPositional) {
-    throw new Error(USAGE);
+    remainingArgs.push(arg);
   }
   if (excludeOrphanArtifacts && operation !== 'create-application') {
     throw new Error(`--exclude-orphan-artifacts is only supported for create-application. ${USAGE}`);
   }
-  const [source, destination, nextCursor] = positional as [string, string, string | undefined];
-  if (operation === 'recover-latest') {
-    const result = await recoverLatest(source, destination, nextCursor);
-    process.stdout.write(JSON.stringify(result) + '\n');
+  return { excludeOrphanArtifacts, remainingArgs };
+}
+
+async function runVaultOperation(
+  operation: string,
+  source: string,
+  destination: string,
+  extra: string[],
+): Promise<boolean> {
+  if (operation === 'recover-latest' && extra.length <= 1) {
+    const result = await recoverLatest(source, destination, extra[0]);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
     if (!result.verified) process.exitCode = 2;
-    return;
+    return true;
   }
-  if (operation === 'recovery-point') {
+  if (operation === 'recovery-point' && extra.length === 0) {
     const point = await createRecoveryPoint(source, destination);
-    process.stdout.write(JSON.stringify(point) + '\n');
+    process.stdout.write(`${JSON.stringify(point)}\n`);
     if (!point.verified) process.exitCode = 2;
-    return;
+    return true;
   }
+  return false;
+}
+
+async function runMaintenanceOperation(
+  operation: string,
+  source: string,
+  destination: string | undefined,
+  extra: string[],
+): Promise<boolean> {
+  if (operation === 'quarantine-orphans' && destination && extra.length === 0) {
+    const result = await quarantineOrphanArtifacts(source, destination);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return true;
+  }
+  if (operation === 'reprovision-restored' && (!destination || destination === '--init-missing') && extra.length === 0) {
+    const result = await completeRestoreReprovision(source, {
+      initializeIfMissing: destination === '--init-missing',
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return true;
+  }
+  return false;
+}
+
+async function runBackupOrRestore(
+  operation: string,
+  source: string,
+  destination: string,
+  excludeOrphanArtifacts: boolean,
+): Promise<void> {
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)
     : operation === 'restore'
@@ -66,6 +100,22 @@ async function main(): Promise<void> {
     ...(result.excludedOrphanArtifacts !== undefined ? { excludedOrphanArtifacts: result.excludedOrphanArtifacts } : {}),
     applicationEncryptionAtRest: 'not-implemented',
   })}\n`);
+}
+
+async function main(): Promise<void> {
+  const [operation, ...rawArgs] = process.argv.slice(2);
+  if (!operation) throw new Error(USAGE);
+  const { excludeOrphanArtifacts, remainingArgs } = extractExcludeOrphanFlag(operation, rawArgs);
+  const [source, destination, ...extra] = remainingArgs;
+  if (!source) throw new Error(USAGE);
+  if (await runMaintenanceOperation(operation, source, destination, extra)) return;
+  if (!destination) throw new Error(USAGE);
+  if (await runVaultOperation(operation, source, destination, extra)) return;
+  const standardOps = ['create', 'restore', 'create-application', 'restore-application'];
+  if (extra.length > 0 || !standardOps.includes(operation) || source.startsWith('-') || destination.startsWith('-')) {
+    throw new Error(USAGE);
+  }
+  await runBackupOrRestore(operation, source, destination, excludeOrphanArtifacts);
 }
 
 main().catch((error: unknown) => {
