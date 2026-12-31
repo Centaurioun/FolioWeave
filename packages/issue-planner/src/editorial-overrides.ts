@@ -141,6 +141,89 @@ export interface ResolvedEditorialArchetypeSelection {
   notes: string;
 }
 
+interface EditorialArchetypeValidationContext {
+  designDna: DesignDnaProvider;
+  targetEraId: string;
+  fallbackArchetypes?: readonly LayoutArchetype[];
+  knownArchetypeIds?: ReadonlySet<string>;
+}
+
+function validateFallbackEditorialArchetype(
+  candidateId: string,
+  context: EditorialArchetypeValidationContext
+): void {
+  const { fallbackArchetypes, designDna, knownArchetypeIds } = context;
+  if (!fallbackArchetypes) {
+    return;
+  }
+  const matched = fallbackArchetypes.find((arch) => arch.archetypeId === candidateId);
+  if (matched?.status === 'rejected') {
+    throw new Error(
+      `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" reddedilmiş.`
+    );
+  }
+  if (!matched && !designDna.isAvailable() && !knownArchetypeIds) {
+    throw new Error(
+      `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" bulunamadı.`
+    );
+  }
+}
+
+function validateEditorialArchetypeCandidate(
+  candidateId: string,
+  context: EditorialArchetypeValidationContext
+): void {
+  if (candidateId === UNASSIGNED_ARCHETYPE_ID) {
+    return;
+  }
+  const { designDna, targetEraId, knownArchetypeIds } = context;
+  if (knownArchetypeIds && !knownArchetypeIds.has(candidateId)) {
+    throw new Error(
+      `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" bilinen arketip havuzunda bulunmuyor.`
+    );
+  }
+  if (designDna.isAvailable()) {
+    designDna.assertEraCompatibility(targetEraId, [candidateId]);
+  }
+  validateFallbackEditorialArchetype(candidateId, context);
+}
+
+function resolveDesignDnaEditorialSelection(
+  archetypeCandidates: string[],
+  primaryArchId: string,
+  designDna: DesignDnaProvider
+): ResolvedEditorialArchetypeSelection | undefined {
+  if (!designDna.isAvailable()) {
+    return undefined;
+  }
+  const dnaArch = designDna.getArchetype(primaryArchId);
+  if (!dnaArch) {
+    return undefined;
+  }
+  const provenanceVerified = isVerifiedRealProvenance(dnaArch.provenance, dnaArch.status);
+  const primaryDnaRec: DesignDnaRecommendation = {
+    archetypeId: dnaArch.archetypeId,
+    label: dnaArch.label,
+    pageCount: dnaArch.pageCount,
+    heuristicAffinityScore: 1.0,
+    sourceIssueId: dnaArch.provenance.issueId,
+    ...(dnaArch.provenance.sourceSha256 ? { sourceSha256: dnaArch.provenance.sourceSha256 } : {}),
+    designEraId: dnaArch.designEraId,
+    reviewLifecycleStatus: dnaArch.provenance.reviewLifecycleStatus,
+    factorRationales: ['Editoryal arketip seçimi.'],
+  };
+  const isConfirmed =
+    dnaArch.provenance.reviewLifecycleStatus === 'approved' && provenanceVerified;
+  return {
+    archetypeCandidates,
+    bindingStatus: isConfirmed ? 'confirmed' : 'inferred',
+    primaryDnaRec,
+    noMatchDiagnostics: [],
+    provenanceVerified,
+    notes: `Editoryal arketip seçimi (${primaryArchId}).`,
+  };
+}
+
 export function resolveEditorialOverrideArchetype(options: {
   candidates: readonly string[];
   designDna: DesignDnaProvider;
@@ -148,34 +231,10 @@ export function resolveEditorialOverrideArchetype(options: {
   fallbackArchetypes?: readonly LayoutArchetype[];
   knownArchetypeIds?: ReadonlySet<string>;
 }): ResolvedEditorialArchetypeSelection {
-  const { candidates, designDna, targetEraId, fallbackArchetypes, knownArchetypeIds } = options;
+  const { candidates, designDna, fallbackArchetypes } = options;
 
   for (const candidateId of candidates) {
-    if (candidateId === UNASSIGNED_ARCHETYPE_ID) continue;
-
-    if (knownArchetypeIds && !knownArchetypeIds.has(candidateId)) {
-      throw new Error(
-        `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" bilinen arketip havuzunda bulunmuyor.`
-      );
-    }
-
-    if (designDna.isAvailable()) {
-      designDna.assertEraCompatibility(targetEraId, [candidateId]);
-    }
-
-    if (fallbackArchetypes) {
-      const matched = fallbackArchetypes.find((arch) => arch.archetypeId === candidateId);
-      if (matched?.status === 'rejected') {
-        throw new Error(
-          `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" reddedilmiş.`
-        );
-      }
-      if (!matched && !designDna.isAvailable() && !knownArchetypeIds) {
-        throw new Error(
-          `MISSING_OR_UNSUPPORTED_ARCHETYPE: Editoryal arketip seçimi "${candidateId}" bulunamadı.`
-        );
-      }
-    }
+    validateEditorialArchetypeCandidate(candidateId, options);
   }
 
   const archetypeCandidates = [...candidates];
@@ -191,33 +250,13 @@ export function resolveEditorialOverrideArchetype(options: {
     };
   }
 
-  if (designDna.isAvailable()) {
-    const dnaArch = designDna.getArchetype(primaryArchId);
-    if (dnaArch) {
-      const provenanceVerified = isVerifiedRealProvenance(dnaArch.provenance, dnaArch.status);
-      const primaryDnaRec: DesignDnaRecommendation = {
-        archetypeId: dnaArch.archetypeId,
-        label: dnaArch.label,
-        pageCount: dnaArch.pageCount,
-        heuristicAffinityScore: 1.0,
-        sourceIssueId: dnaArch.provenance.issueId,
-        ...(dnaArch.provenance.sourceSha256 ? { sourceSha256: dnaArch.provenance.sourceSha256 } : {}),
-        designEraId: dnaArch.designEraId,
-        reviewLifecycleStatus: dnaArch.provenance.reviewLifecycleStatus,
-        factorRationales: ['Editoryal arketip seçimi.'],
-      };
-      return {
-        archetypeCandidates,
-        bindingStatus:
-          dnaArch.provenance.reviewLifecycleStatus === 'approved' && provenanceVerified
-            ? 'confirmed'
-            : 'inferred',
-        primaryDnaRec,
-        noMatchDiagnostics: [],
-        provenanceVerified,
-        notes: `Editoryal arketip seçimi (${primaryArchId}).`,
-      };
-    }
+  const dnaSelection = resolveDesignDnaEditorialSelection(
+    archetypeCandidates,
+    primaryArchId,
+    designDna
+  );
+  if (dnaSelection) {
+    return dnaSelection;
   }
 
   const matchedFallbackArch = fallbackArchetypes?.find((arch) => arch.archetypeId === primaryArchId);
