@@ -428,7 +428,7 @@ export async function transitionClaimToUnknownOutcome(params: {
       'INVALID_CLAIM_UNKNOWN_OUTCOME_STATE',
     );
   }
-  await jobStore.reload();
+  await jobStore.reloadAndReconcile();
   await transitionAmbiguousJobToReconciliationRequired(jobStore, claim.jobId);
   const identity = buildClaimEventIdentity(claim);
   await appendEvent({
@@ -452,7 +452,7 @@ async function finalizeReconcilingJob(
   details: { resultArtifactIds?: string[]; failureCode?: string },
 ): Promise<void> {
   if (!jobId) return;
-  await jobStore.reload();
+  await jobStore.reloadAndReconcile();
   const job = await jobStore.get(jobId);
   if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
     await jobStore.transition(job.jobId, nextState, details);

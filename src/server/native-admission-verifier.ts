@@ -425,21 +425,21 @@ export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): Native
       };
     },
     async onSucceeded({ jobId }) {
-      await jobStore.reload();
+      await jobStore.reloadAndReconcile();
       const job = await jobStore.get(jobId);
       if (job && job.state === 'running') {
         await jobStore.transition(jobId, 'succeeded');
       }
     },
     async onFailed({ jobId, stage }) {
-      await jobStore.reload();
+      await jobStore.reloadAndReconcile();
       const job = await jobStore.get(jobId);
       if (job && (job.state === 'queued' || (job.state === 'running' && stage === 'dispatch-preflight'))) {
         await jobStore.transition(jobId, 'failed', { failureCode: stage });
       }
     },
     async onUnknownOutcome({ jobId, stage }) {
-      await jobStore.reload();
+      await jobStore.reloadAndReconcile();
       const job = await jobStore.get(jobId);
       if (job && (job.state === 'running' || (job.state === 'queued' && stage === 'host-preflight'))) {
         await jobStore.transition(jobId, 'unknown-outcome', { failureCode: stage });

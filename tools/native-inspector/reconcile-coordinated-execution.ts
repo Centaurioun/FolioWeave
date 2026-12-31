@@ -187,7 +187,7 @@ export async function synchronizeVerifiedNativeJob(
   outcome: 'succeeded' | 'failed',
 ): Promise<{ jobId: string; projectId: string; state: 'succeeded' | 'failed'; jobVersion: number }> {
   try {
-    await jobStore.reload();
+    await jobStore.reloadAndReconcile();
     const current = await jobStore.get(binding.jobId);
     if (!current || current.jobId !== binding.jobId || current.projectId !== expectedProjectId) {
       throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
@@ -205,7 +205,7 @@ export async function synchronizeVerifiedNativeJob(
     } catch (error) {
       // A post-append fault can report an error after the journal committed.
       try {
-        await jobStore.reload();
+        await jobStore.reloadAndReconcile();
       } catch (diagnostic) {
         throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: new AggregateError([error, diagnostic]) });
       }
