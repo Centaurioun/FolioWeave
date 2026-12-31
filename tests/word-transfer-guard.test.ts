@@ -198,3 +198,24 @@ test('a strictly matched body cursor end does not become an authored block', asy
   const referencedInspection = await inspectInboxManuscript('f', referenced.sourceSha256, referenced, referencedBytes);
   assert.equal(referencedInspection.templatePreview.state, 'held');
 });
+
+test('only a referenced Word margin with no authored content can be ignored', async () => {
+  const { inspectInboxManuscript } = await import('../src/server/manuscript-readiness.ts');
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  zip.file('word/document.xml', '<w:document xmlns:w="' + word + '" xmlns:r="' + rel + '">' +
+    '<w:body><w:p><w:r><w:t>İçerik</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId9"/>' +
+    '</w:sectPr></w:body></w:document>');
+  zip.file('word/_rels/document.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId9" Type="' + rel + '/header" Target="header1.xml"/></Relationships>');
+  async function preview(content: string) {
+    zip.file('word/header1.xml', '<w:hdr xmlns:w="' + word + '">' + content + '</w:hdr>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const article = await parseDocxBuffer(bytes, { fileName: 'source.docx', articleId: 'a', sourceFileId: 'f' });
+    return inspectInboxManuscript('f', article.sourceSha256, article, bytes);
+  }
+  assert.equal((await preview('<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr></w:p>')).templatePreview.state, 'preview-only');
+  assert.equal((await preview('<w:p><w:r><w:t>Künye</w:t></w:r></w:p>')).templatePreview.state, 'held');
+  assert.equal((await preview('<w:p><w:r><w:fldSimple w:instr="PAGE"/></w:r></w:p>')).templatePreview.state, 'held');
+});

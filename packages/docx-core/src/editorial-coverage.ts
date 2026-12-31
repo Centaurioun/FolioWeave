@@ -1,3 +1,4 @@
+import { findEmptyMarginParts, omitEmptyMarginReferences } from './empty-margin-parts.ts';
 import { parseDocxDocumentBody } from './document-body.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../idml-core/src/index.ts';
@@ -146,6 +147,7 @@ interface CoverageState {
   captured: number;
   omittedFragments: number;
   visited: number;
+  ignoredMarginParts: Set<string>;
   usedStyles: Map<string, number>;
   styles: Map<string, { base: string | null; features: string[] }>;
 }
@@ -343,6 +345,7 @@ function resolveDocumentBodyNode(
   );
   if (roots.length !== 1) throw new Error('WORD_DOCUMENT_AMBIGUOUS');
   if (roots[0][':@']?.['@_xmlns:w'] !== WORD_NAMESPACE) flagFinding(state, 'namespace', 'body');
+  for (const path of omitEmptyMarginReferences(roots[0]!, findEmptyMarginParts(xml))) state.ignoredMarginParts.add(path);
   const bodies = getChildren(roots[0]).filter((n) => getTagName(n) === 'w:body');
   if (bodies.length !== 1) throw new Error('WORD_BODY_AMBIGUOUS');
   return bodies[0];
@@ -462,6 +465,7 @@ function scanAuxiliaryPartRoot(
 
 function scanAuxiliaryParts(state: CoverageState, xml: ReadonlyMap<string, string>): void {
   for (const [path, content] of xml) {
+    if (state.ignoredMarginParts.has(path)) continue;
     const match = /^word\/(header|footer|comments|footnotes|endnotes)\d*\.xml$/i.exec(path);
     if (!match) continue;
     const part = match[1].toLowerCase();
@@ -590,6 +594,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     captured: 0,
     omittedFragments: 0,
     visited: 0,
+    ignoredMarginParts: new Set(),
     usedStyles: new Map(),
     styles: new Map(),
   };
