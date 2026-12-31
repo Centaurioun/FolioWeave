@@ -1,4 +1,4 @@
-import { StyleHistory, styleConsensus } from '../production/style-consensus.ts';
+import { discoverStyleHistory, StyleHistory, styleConsensus } from '../production/style-consensus.ts';
 import { AutomaticStyles } from '../production/drafts.ts';
 import { IssueError, Window, windowOf } from '../production/issue.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -35,22 +35,30 @@ function registerStyleAndImportTools(
     'preview_issue_style_history',
     {
       description:
-        'Compare one to six applied composition request IDs across independent plans in the same project. Match the current issue by source key and unique style metadata. Review conflicts and visual equivalence. No authority or blank paragraph policy transfers.',
+        'Omit styleHistory to discover up to recentIssues applied plans for this exact template. Pass returned styleHistory to a new recipe or adjustment. Compare one to six applied composition request IDs across independent plans in the same project. Match the current issue by source key and unique style metadata. Review conflicts and visual equivalence. No authority or blank paragraph policy transfers.',
       annotations: readHints,
       inputSchema: AutomaticStyles.extend({
         ...Window,
-        styleHistory: StyleHistory,
+        styleHistory: StyleHistory.optional(),
+        recentIssues: z.number().int().min(1).max(6).default(3),
         conflictsOnly: z.boolean().default(false),
       }),
     },
-    async ({ styleHistory, overrides, offset, expectedSnapshot, conflictsOnly, ...selection }) => {
+    async ({ styleHistory, recentIssues, overrides, offset, expectedSnapshot, conflictsOnly, ...selection }) => {
       try {
-        const result = await styleConsensus(root, await read(), selection, styleHistory, overrides);
+        const repo=await read();
+        if (repo.getProject(selection.projectId)?.isSampleData!==false) throw new IssueError('REAL_PROJECT_REQUIRED');
+        if (offset && !styleHistory) throw new IssueError('PIN_STYLE_HISTORY_FOR_PAGINATION');
+        const history=styleHistory ?? await discoverStyleHistory(root,selection,recentIssues);
+        const result = await styleConsensus(root, repo, selection, history, overrides);
         return bounded({
           ...windowOf(conflictsOnly ? result.unresolved : result.items, { offset, expectedSnapshot }, [
             result.snapshot,
             conflictsOnly,
           ]),
+          styleHistory: history,
+          templateSha256: selection.layoutSha256,
+          styleProfile:result.profile,
           conflicts: result.unresolved.length,
           reviewRequired: true,
           visualEquivalenceVerified: false,
@@ -151,6 +159,7 @@ function registerStyleAndImportTools(
           policy,
           images,
           styleHistory,
+          styleProfile:input.styleProfile,
           excludedStories,
           intake: {
             receipts: input.importRequests,
@@ -260,6 +269,7 @@ function registerRunInspectionTools(
           scenario: r.policy?.scenario ?? 'conservative',
           minimumPpi: r.images?.minimumPpi,
           maximumEmptyPercent: r.images?.maximumEmptyPercent,
+          styleProfile:r.styleProfile,
           emphasis: r.overrides?.emphasis,
           typography: r.overrides?.templateTypography,
           items: items.slice(offset, offset + 12),
@@ -330,6 +340,7 @@ function registerRunAdvancementTools(
         'Continue a saved issue through paired editor decisions. Submit only explicitly permitted proposal types. Stop at any unknown outcome, changed version, unsupported content or missing choice. Does not start Adobe or approve publication.',
       annotations: proposalHints,
       inputSchema: RunSelection.extend({
+        expectedFirstDigest:ProposalHash.optional(),
         allowedStages: z
           .array(z.enum(['create_issue', 'bind_stories', 'plan_images', 'compose_idml']))
           .min(1)
@@ -338,7 +349,7 @@ function registerRunAdvancementTools(
         maxProposals: z.number().int().positive().max(4).default(1),
       }),
     },
-    async ({ allowedStages, waitSeconds, maxProposals, ...selection }, extra) => {
+    async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {
       if (activeRuns.has(selection.projectId)) {
         return proposalReply('PROJECT_ALREADY_ADVANCING', true);
       }
@@ -350,6 +361,7 @@ function registerRunAdvancementTools(
           submit,
           selection,
           allowedStages,
+          expectedFirstDigest,
           waitSeconds,
           maxProposals,
           signal: extra.signal,
