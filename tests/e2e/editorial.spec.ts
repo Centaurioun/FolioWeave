@@ -298,9 +298,9 @@ test('clears saved optional numeric section constraints without losing other sec
 
 test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {
   await page.goto('/local-pairing');
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const pairPromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
@@ -322,15 +322,17 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
 test('local pairing page submits through natural same-origin browser headers and receives an HttpOnly cookie', async ({ page, context }) => {
   await page.goto('/local-pairing');
   const requestPromise = page.waitForRequest((request) => request.url().endsWith('/api/local-identity/pair'));
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const responsePromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   const [response, request] = await Promise.all([responsePromise, requestPromise]);
   const headers = await request.allHeaders();
   expect(response.status()).toBe(200);
   expect(headers.origin).toBe(new URL(page.url()).origin);
   expect(headers['sec-fetch-site']).toBe('same-origin');
-  expect(await page.getByRole('status').textContent()).toBe('Local owner session established.');
+  await expect(page.getByRole('status')).toHaveText('Bu tarayıcı eşleştirildi.');
+  await expect(page.getByLabel('Yerel eşleştirme anahtarı')).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'Çalışma alanına dön'})).toHaveAttribute('href','/');
   const cookie = (await context.cookies()).find((item) => item.name === 'folio_local_session');
   expect(cookie?.httpOnly).toBe(true);
   expect(cookie?.sameSite).toBe('Strict');
@@ -390,7 +392,7 @@ test('keeps ambiguous and legacy geometry visibly unresolved', async ({ page }) 
   const projects = (await projectsResponse.json()).projects as Array<{ projectId: string; name: string }>;
   const legacy = projects.find((project) => project.name === '[G2 SYNTHETIC TEST] Legacy and ambiguous geometry');
   expect(legacy).toBeTruthy();
-  await page.route(`**/api/projects/${legacy!.projectId}/idml-reports*`, async (route) => {
+  await page.route(`**/api/projects/${legacy!.projectId}/idml-reports**`, async (route) => {
     const response = await route.fetch();
     const payload = await response.json();
     const reports = Array.isArray(payload.items)

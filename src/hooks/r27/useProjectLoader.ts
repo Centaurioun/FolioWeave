@@ -410,9 +410,13 @@ export function useProjectLoader({
     setStatusBanner,
   ]);
 
+  const isSelectedArticleHydrated = Boolean(
+    activeProjectStore && selectedArticleId && activeProjectStore.articlesById[selectedArticleId]
+  );
+
   // Lazy article detail hydration when viewing a selected article
   useEffect(() => {
-    if (!activeProjectStore || !selectedArticleId) return;
+    if (!activeProjectStore || !selectedArticleId || isSelectedArticleHydrated) return;
     if (
       activeNav !== 'icerik-kutuphanesi' &&
       activeNav !== 'mizanpaj-calisma-alani' &&
@@ -420,7 +424,6 @@ export function useProjectLoader({
     ) {
       return;
     }
-    if (activeProjectStore.articlesById[selectedArticleId]) return;
     const projectId = activeProjectStore.projectId;
     const session = sessionController.getCurrentSession();
     const controller = new AbortController();
@@ -428,7 +431,7 @@ export function useProjectLoader({
     void apiClient
       .getProjectArticle(projectId, selectedArticleId, controller.signal)
       .then((res) => {
-        if (!sessionController.isSessionCurrent(session)) return;
+        if (!sessionController.isSessionCurrent(session) || !res?.article) return;
         setProjectStore((prev) =>
           prev && prev.projectId === projectId
             ? hydrateArticleDetail(prev, res.article, res.projectRevision)
@@ -450,32 +453,44 @@ export function useProjectLoader({
   }, [
     activeNav,
     activeProjectStore?.projectId,
-    activeProjectStore?.articlesById,
+    isSelectedArticleHydrated,
     apiClient,
     selectedArticleId,
     sessionController,
     setStatusBanner,
   ]);
 
+  const candidateIdmlFileId =
+    activeNav === 'mizanpaj-calisma-alani' ? selectedIdmlFileId : selectedFileId;
+  const candidateIdmlFileRecord =
+    activeProjectStore && candidateIdmlFileId
+      ? activeProjectStore.filesById[candidateIdmlFileId]
+      : undefined;
+  const isCandidateIdmlInspectable = Boolean(
+    candidateIdmlFileRecord &&
+      candidateIdmlFileRecord.kind === 'idml' &&
+      candidateIdmlFileRecord.status !== 'rejected'
+  );
+  const isCandidateIdmlReportHydrated = Boolean(
+    activeProjectStore &&
+      candidateIdmlFileId &&
+      activeProjectStore.idmlReportsById[candidateIdmlFileId]
+  );
+
   // Lazy IDML report detail hydration when inspecting an IDML file
   useEffect(() => {
     if (!activeProjectStore) return;
     if (activeNav !== 'dergi-arsivi' && activeNav !== 'mizanpaj-calisma-alani') return;
-    const candidateFileId =
-      activeNav === 'mizanpaj-calisma-alani' ? selectedIdmlFileId : selectedFileId;
-    if (!candidateFileId) return;
-    const fileRecord = activeProjectStore.filesById[candidateFileId];
-    if (!fileRecord || fileRecord.kind !== 'idml' || fileRecord.status === 'rejected') return;
-    if (activeProjectStore.idmlReportsById[candidateFileId]) return;
+    if (!candidateIdmlFileId || !isCandidateIdmlInspectable || isCandidateIdmlReportHydrated) return;
 
     const projectId = activeProjectStore.projectId;
     const session = sessionController.getCurrentSession();
     const controller = new AbortController();
-    setHydratingIdmlFileId(candidateFileId);
+    setHydratingIdmlFileId(candidateIdmlFileId);
     void apiClient
-      .getProjectIdmlReport(projectId, candidateFileId, controller.signal)
+      .getProjectIdmlReport(projectId, candidateIdmlFileId, controller.signal)
       .then((res) => {
-        if (!sessionController.isSessionCurrent(session)) return;
+        if (!sessionController.isSessionCurrent(session) || !res?.idmlReport) return;
         setProjectStore((prev) =>
           prev && prev.projectId === projectId
             ? hydrateIdmlReportDetail(prev, res.idmlReport, res.projectRevision)
@@ -488,7 +503,7 @@ export function useProjectLoader({
       })
       .finally(() => {
         if (sessionController.isSessionCurrent(session)) {
-          setHydratingIdmlFileId((current) => (current === candidateFileId ? null : current));
+          setHydratingIdmlFileId((current) => (current === candidateIdmlFileId ? null : current));
         }
       });
     return () => {
@@ -497,11 +512,10 @@ export function useProjectLoader({
   }, [
     activeNav,
     activeProjectStore?.projectId,
-    activeProjectStore?.filesById,
-    activeProjectStore?.idmlReportsById,
+    candidateIdmlFileId,
+    isCandidateIdmlInspectable,
+    isCandidateIdmlReportHydrated,
     apiClient,
-    selectedFileId,
-    selectedIdmlFileId,
     sessionController,
     setStatusBanner,
   ]);
