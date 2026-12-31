@@ -147,6 +147,35 @@ export interface ComposeMultiArticleInput {
   readonly stepName?: string;
 }
 
+export async function verifyReopenedArticleStories(input: {
+  readonly runDir: string;
+  readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath: string };
+  readonly articles: ComposeMultiArticleInput['articles'];
+  readonly runner: AppleEventScriptRunner;
+}): Promise<void> {
+  const reply = await input.runner({
+    runDir: input.runDir,
+    stepName: 'verify-reopened-article-stories',
+    params: {
+      operation: 'verify-reopened-article-stories',
+      expectedNativeDocumentId: input.targetDocument.nativeDocumentId,
+      expectedPath: input.targetDocument.filePath,
+      allowUnsaved: false,
+      articles: input.articles,
+    },
+    timeoutMs: 60_000,
+  });
+  const result = z.object({
+    ok: z.literal(true),
+    operation: z.literal('verify-reopened-article-stories'),
+    documentId: NativeIdSchema,
+    verified: z.number().int().positive(),
+  }).parse(reply.parsedResult);
+  if (result.documentId !== String(input.targetDocument.nativeDocumentId) || result.verified !== input.articles.length) {
+    throw new Error('NATIVE_REOPENED_ARTICLE_RECEIPT_MISMATCH');
+  }
+}
+
 const ComposeMultiArticleReplySchema = z.object({
   ok: z.literal(true),
   operation: z.literal('compose-multi-article'),

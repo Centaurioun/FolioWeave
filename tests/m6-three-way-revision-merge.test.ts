@@ -313,3 +313,20 @@ test('native production preserves the composed story and its styles when source 
   assert.equal(outcome.ok, true);
   assert.deepEqual(paras, before);
 });
+
+test('native reopened verification rejects changed text in an active story', async () => {
+  const { execR14, paras } = await compileVmHostFixture();
+  const blocks = paras.map((paragraph) => ({ text: paragraph.contents.replace(/\r$/, '') }));
+  const params = {
+    expectedNativeDocumentId: 501,
+    expectedPath: '/tmp/work.indd',
+    allowUnsaved: false,
+    articles: [{ articleId: 'reopen-fixture', targetStoryId: '77', blocks }],
+  };
+  assert.equal(execR14('verify-reopened-article-stories', params, 'heartbeat.json').verified, 1);
+  paras[1]!.contents = 'Farklı cümle.\r';
+  assert.throws(
+    () => execR14('verify-reopened-article-stories', params, 'heartbeat.json'),
+    /native-reopened-story-text-mismatch:1/,
+  );
+});

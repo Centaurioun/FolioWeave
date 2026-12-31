@@ -19,6 +19,7 @@ import {
   renderAllProofPagesToPng,
   saveAndVerifyReopenInddDerivative,
   updateTocAndFolios,
+  verifyReopenedArticleStories,
 } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { fingerprint } from '../../agent-proposal-store.ts';
 import { compileArticleForComposition } from '../../compiled-manuscript-composition.ts';
@@ -430,6 +431,19 @@ function evaluateProofVerificationFailure(
   return null;
 }
 
+function mapReopenedVerificationTargets(
+  ctx: NativeStageContext,
+  articles: Awaited<ReturnType<typeof compileComposeArticlePayloads>>,
+) {
+  const checks = ctx.ledger.stages.native_compose?.storyChecks ?? [];
+  if (checks.length !== articles.length) throw new IssueError('NATIVE_STORY_MAPPING_UNAVAILABLE');
+  return articles.map((article, index) => {
+    const check = checks[index];
+    if (!check?.storyId || check.checkStatus !== 'verified-active') throw new IssueError('NATIVE_STORY_MAPPING_UNAVAILABLE');
+    return { ...article, targetStoryId: check.storyId };
+  });
+}
+
 async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const targetDocument = await resolveTargetDocumentForStage(ctx);
   const docId = Number(targetDocument.nativeDocumentId);
@@ -452,6 +466,12 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     runner: ctx.runner,
   });
   const activeDocId = indd.reopenedNativeDocumentId ?? docId;
+  await verifyReopenedArticleStories({
+    runDir: ctx.runDir,
+    targetDocument: { nativeDocumentId: activeDocId, filePath: indd.derivativeInddPath },
+    articles: mapReopenedVerificationTargets(ctx, articles),
+    runner: ctx.runner,
+  });
   const fixedPages = await fixedPagesForNativeRun(ctx);
   if (fixedPages) {
     await applyOrVerifyFixedPageAssets({

@@ -1138,9 +1138,29 @@
     return { ok: true, operation: "fixed-page-assets", documentId: rt.numericId(doc.id), pages: pages };
   }
 
+  function verifyReopenedPlainStory(entry, ordinal) {
+    var expected = expectedPlainArticleText(entry.article.blocks);
+    if (expected === null) throw new Error("native-reopened-structured-readback-unavailable:" + ordinal);
+    var actual = entry.story.contents;
+    if (actual !== expected && actual !== expected + "\r") {
+      throw new Error("native-reopened-story-text-mismatch:" + ordinal);
+    }
+    if (entry.story.overflows !== false) throw new Error("native-reopened-story-fit-unverified:" + ordinal);
+  }
+
+  function handleVerifyReopenedArticleStories(params) {
+    if (params.allowUnsaved !== false || !params.expectedPath) throw new Error("native-reopened-target-path-required");
+    var doc = requireSingleDocTarget(params, "native-reopened-target-missing");
+    if (!doc.saved || doc.modified) throw new Error("native-reopened-target-not-saved");
+    var targets = resolveComposeTargets(doc, params.articles).resolvedTargets;
+    for (var i = 0; i < targets.length; i++) verifyReopenedPlainStory(targets[i], i + 1);
+    return { ok: true, operation: "verify-reopened-article-stories", documentId: rt.numericId(doc.id), verified: targets.length };
+  }
+
   var R14_HANDLERS = {
     "adjust-story-fit": handleAdjustStoryFit,
     "fixed-page-assets": handleFixedPageAssets,
+    "verify-reopened-article-stories": handleVerifyReopenedArticleStories,
     "export-idml-from-indd": handleExportIdmlFromIndd,
     "compose-multi-article": handleComposeMultiArticle,
     "update-toc-and-folios": handleUpdateTocAndFolios,

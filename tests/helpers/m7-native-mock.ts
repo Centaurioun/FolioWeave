@@ -162,6 +162,12 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
         oversetStoryIds: [],
       };
     },
+    'verify-reopened-article-stories': async (params) => ({
+      ok: true,
+      operation: 'verify-reopened-article-stories',
+      documentId: String(params.expectedNativeDocumentId),
+      verified: (params.articles as unknown[]).length,
+    }),
     'adjust-story-fit': async (p) => ({
       ok: true,
       operation: 'adjust-story-fit',
