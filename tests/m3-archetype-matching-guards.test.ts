@@ -62,6 +62,18 @@ test('M3 (P30): separates all 10 editorial role slots with observation counts an
   assert.deepEqual(dup.marginBylineStyles, ['Margin Byline']);
   assert.deepEqual(dup.authorSignatureStyles, ['Author Signature']);
 
+  // Regression: Turkish margin-byline vs end-signature styles containing "İmza"
+  const turkishDup = detectBylineSignatureDuplication(['Üst İmza', 'Son İmza']);
+  assert.equal(turkishDup.detected, true);
+  assert.equal(turkishDup.resolutionRequired, true);
+  assert.deepEqual(turkishDup.marginBylineStyles, ['Üst İmza']);
+  assert.deepEqual(turkishDup.authorSignatureStyles, ['Son İmza']);
+
+  const marjDup = detectBylineSignatureDuplication(['Marj İmza', 'Yazar İmzası']);
+  assert.equal(marjDup.detected, true);
+  assert.deepEqual(marjDup.marginBylineStyles, ['Marj İmza']);
+  assert.deepEqual(marjDup.authorSignatureStyles, ['Yazar İmzası']);
+
   // Also test archetype-level role slot summary and byline/signature duplication
   const syntheticReport: IdmlInspectionReport = {
     schemaVersion: SCHEMA_VERSION,

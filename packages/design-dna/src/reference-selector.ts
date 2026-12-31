@@ -15,6 +15,7 @@ import {
   deriveStyleSummary,
   type NeighborIssueBaseline,
   type ReferenceCandidateInput,
+  selectPrimaryCandidateIdsBySha,
 } from './reference-selector-baselines.ts';
 import { computeCandidateSignals } from './reference-selector-scoring.ts';
 
@@ -184,30 +185,37 @@ export function assessReferenceCandidates(
     (a, b) => a.relativePath.localeCompare(b.relativePath) || a.sha256.localeCompare(b.sha256),
   );
   const baselines = computeFolderBaselines(sortedInputs, options.neighbors ?? []);
-  const primaryBySha = new Map<string, string>();
-
-  const prepared = sortedInputs.map((input, idx) => {
+  const staged = sortedInputs.map((input, idx) => {
     const shaLower = input.sha256.toLowerCase();
     const id = input.candidateId ?? `cand-${idx + 1}-${shaLower.slice(0, 10)}`;
-    const isExactDuplicateSecondary = primaryBySha.has(shaLower);
-    if (!isExactDuplicateSecondary) primaryBySha.set(shaLower, id);
-
     const pageCount = input.idmlReport ? input.idmlReport.counts.pages : (input.pageCount ?? null);
     const linked = deriveLinkedAssets(input);
     const styles = deriveStyleSummary(input);
     const normalizedInput = { ...input, sha256: shaLower };
-    const classification = classifyCandidateKind(normalizedInput, pageCount, baselines, isExactDuplicateSecondary);
+    return { id, input: normalizedInput, pageCount, linked, styles };
+  });
+
+  const primaryBySha = selectPrimaryCandidateIdsBySha(staged, baselines);
+
+  const prepared = staged.map((entry) => {
+    const isExactDuplicateSecondary = primaryBySha.get(entry.input.sha256) !== entry.id;
+    const classification = classifyCandidateKind(
+      entry.input,
+      entry.pageCount,
+      baselines,
+      isExactDuplicateSecondary,
+    );
     const signals = computeCandidateSignals({
-      input: normalizedInput,
+      input: entry.input,
       classification,
-      pageCount,
-      linked,
-      styles,
+      pageCount: entry.pageCount,
+      linked: entry.linked,
+      styles: entry.styles,
       baselines,
       isExactDuplicateSecondary,
       issueIdentifier: options.issueIdentifier,
     });
-    return { id, input: normalizedInput, pageCount, linked, styles, classification, signals };
+    return { ...entry, classification, signals };
   });
 
   const preliminary = prepared.map((entry) =>

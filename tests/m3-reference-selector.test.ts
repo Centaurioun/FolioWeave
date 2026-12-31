@@ -151,3 +151,47 @@ test('M3 Reference Selector: escalates requiresHumanTiebreak ONLY on genuinely u
   assert.ok(ambiguous.assessment.tiebreakReason);
   assert.equal(ambiguous.assessment.preservedAlternatives.length, 2);
 });
+
+test('M3 Reference Selector: earlier-sorting backup duplicate does not shadow canonical interior of same SHA-256', () => {
+  const sharedSha = sha('canonical-issue-88');
+  const sharedProps = {
+    format: 'indd' as const,
+    sha256: sharedSha,
+    fileSizeBytes: 56_000_000,
+    modifiedAt: '2026-10-20T12:00:00.000Z',
+    pageCount: 96,
+    linkedAssets: { totalLinks: 80, missingLinks: 0, outOfDateLinks: 0, supportedExtensions: ['jpg', 'png'] },
+    styles: { paragraphStyleCount: 22, characterStyleCount: 6, objectStyleCount: 4 },
+  };
+
+  // Case 1: 00_backup/Issue88.indd sorts alphabetically before Issue88.indd
+  const rootVsBackup = assessReferenceCandidates(
+    [
+      { ...sharedProps, candidateId: 'backup-early', relativePath: '00_backup/Issue88.indd' },
+      { ...sharedProps, candidateId: 'canonical-root', relativePath: 'Issue88.indd' },
+    ],
+    { issueIdentifier: '88' },
+  );
+  assert.equal(rootVsBackup.selectedBy, 'auto-confident');
+  assert.equal(rootVsBackup.assessment.selectedCandidateId, 'canonical-root');
+  assert.equal(rootVsBackup.assessment.requiresHumanTiebreak, false);
+  const earlyBackup = rootVsBackup.assessment.candidates.find((c) => c.candidateId === 'backup-early')!;
+  assert.equal(earlyBackup.classification, 'backup');
+  assert.ok(earlyBackup.duplicateLinks.some((d) => d.relatedCandidateId === 'canonical-root' && d.relationship === 'exact-sha256'));
+
+  // Case 2: backup/interior_14.indd sorts alphabetically before interior/interior_14.indd (equal depth)
+  const subBackupVsSubInterior = assessReferenceCandidates(
+    [
+      { ...sharedProps, candidateId: 'sub-backup', relativePath: 'backup/interior_14.indd' },
+      { ...sharedProps, candidateId: 'sub-interior', relativePath: 'interior/interior_14.indd' },
+    ],
+    { issueIdentifier: '14' },
+  );
+  assert.equal(subBackupVsSubInterior.selectedBy, 'auto-confident');
+  assert.equal(subBackupVsSubInterior.assessment.selectedCandidateId, 'sub-interior');
+  assert.equal(subBackupVsSubInterior.assessment.requiresHumanTiebreak, false);
+  assert.equal(
+    subBackupVsSubInterior.assessment.candidates.find((c) => c.candidateId === 'sub-backup')!.classification,
+    'backup',
+  );
+});

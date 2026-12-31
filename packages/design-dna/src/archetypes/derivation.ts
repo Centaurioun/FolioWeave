@@ -139,7 +139,8 @@ function buildImageSlots(
 
 function resolveDetectedTextSlotRole(role: string, styleName: string): ArchetypeSlot['role'] | undefined {
   const normStyle = collapseStyleName(styleName);
-  if (/imza|signature|authorbio/.test(normStyle)) return 'author-bio';
+  if (/ustimza|marjimza|marginbyline|kenarimza/.test(normStyle)) return 'byline';
+  if (/sonimza|endsignature|authorbio|yazarnotu|imza|signature/.test(normStyle)) return 'author-bio';
   if (/kicker|ustbaslik/.test(normStyle)) return 'lead-paragraph';
   return DETECTED_ROLE_TO_SLOT_ROLE[role];
 }

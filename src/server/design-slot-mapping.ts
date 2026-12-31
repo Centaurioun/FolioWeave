@@ -1,3 +1,5 @@
+import { collapseStyleName } from '../../packages/contracts/src/index.ts';
+
 export type EditorialSlotRole =
   | 'title'
   | 'kicker'
@@ -96,10 +98,14 @@ export function detectBylineSignatureDuplication(
   const marginBylines: string[] = [];
   const signatures: string[] = [];
   for (const name of styleNames) {
-    const norm = normalizeSlotName(name);
-    if (/imza|signature|sonimza|endsignature|authorbio|yazarnotu/.test(norm)) {
+    const norm = collapseStyleName(name);
+    if (/ustimza|marjimza|marginbyline|kenarimza/.test(norm)) {
+      marginBylines.push(name);
+    } else if (/sonimza|endsignature|authorbio|yazarnotu/.test(norm)) {
       signatures.push(name);
-    } else if (/byline|yazar|author|ustimza|marjimza|marginbyline|hazirlayan/.test(norm)) {
+    } else if (/imza|signature/.test(norm)) {
+      signatures.push(name);
+    } else if (/byline|yazar|author|hazirlayan/.test(norm)) {
       marginBylines.push(name);
     }
   }

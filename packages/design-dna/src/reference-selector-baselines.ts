@@ -115,19 +115,25 @@ export function deriveStyleSummary(input: ReferenceCandidateInput): ReferenceSty
   };
 }
 
+function computeMaxEditableSizeByFormat(
+  editable: readonly ReferenceCandidateInput[],
+): Partial<Record<ReferenceCandidateFormat, number>> {
+  const result: Partial<Record<ReferenceCandidateFormat, number>> = {};
+  for (const item of editable) {
+    const rawName = normalizeMatchText(item.displayName ?? item.relativePath.split('/').at(-1) ?? '');
+    if (COVER_TOKEN_RE.test(rawName) || BACKUP_OR_DRAFT_TOKEN_RE.test(rawName)) continue;
+    const prev = result[item.format] ?? 0;
+    if (item.fileSizeBytes > prev) result[item.format] = item.fileSizeBytes;
+  }
+  return result;
+}
+
 export function computeFolderBaselines(
   inputs: readonly ReferenceCandidateInput[],
   neighbors: readonly NeighborIssueBaseline[],
 ): FolderBaselineStats {
   const editable = inputs.filter((c) => c.format === 'indd' || c.format === 'idml');
   const sizes = editable.map((c) => c.fileSizeBytes).filter((n) => n > 0);
-  const maxEditableSizeByFormat: Partial<Record<ReferenceCandidateFormat, number>> = {};
-  for (const item of editable) {
-    const rawName = normalizeMatchText(item.displayName ?? item.relativePath.split('/').at(-1) ?? '');
-    if (COVER_TOKEN_RE.test(rawName) || BACKUP_OR_DRAFT_TOKEN_RE.test(rawName)) continue;
-    const prev = maxEditableSizeByFormat[item.format] ?? 0;
-    if (item.fileSizeBytes > prev) maxEditableSizeByFormat[item.format] = item.fileSizeBytes;
-  }
   const mtimes = editable
     .map((c) => (c.modifiedAt ? Date.parse(c.modifiedAt) : Number.NaN))
     .filter((ms) => Number.isFinite(ms));
@@ -138,7 +144,7 @@ export function computeFolderBaselines(
 
   return {
     maxEditableSizeBytes: sizes.length > 0 ? Math.max(...sizes) : 0,
-    maxEditableSizeByFormat,
+    maxEditableSizeByFormat: computeMaxEditableSizeByFormat(editable),
     maxEditablePages: editablePages.length > 0 ? Math.max(...editablePages) : 0,
     medianEditableSizeBytes: computeMedian(sizes),
     neighborMedianSizeBytes: computeMedian(positiveNumbers(neighbors.map((n) => n.canonicalFileSizeBytes))),
@@ -160,9 +166,25 @@ function isCoverCandidate(
   baselines: FolderBaselineStats,
 ): boolean {
   const hasFewPages = pageCount !== null && pageCount <= 4;
-  if (COVER_TOKEN_RE.test(baseName) && (pageCount === null || hasFewPages)) return true;
-  const hasMultiPagePeer = (baselines.neighborMedianPages ?? baselines.maxEditablePages) >= 12;
-  return hasFewPages && hasMultiPagePeer;
+  if (COVER_TOKEN_RE.test(baseName)) {
+    return pageCount === null || hasFewPages;
+  }
+  const peerPages = baselines.neighborMedianPages ?? baselines.maxEditablePages;
+  return hasFewPages && peerPages >= 12;
+}
+
+function isBackupPathOrName(normPath: string, baseName: string): boolean {
+  if (BACKUP_OR_DRAFT_TOKEN_RE.test(baseName)) return true;
+  if (normPath.includes('backup') || normPath.includes('yedek')) return true;
+  return normPath.split('/').some((segment) => BACKUP_OR_DRAFT_TOKEN_RE.test(segment));
+}
+
+function isUndersizedForInterior(
+  input: ReferenceCandidateInput,
+  baselines: FolderBaselineStats,
+): boolean {
+  const refSize = baselines.neighborMedianSizeBytes ?? baselines.maxEditableSizeByFormat[input.format] ?? 0;
+  return refSize > 0 && input.fileSizeBytes > 0 && input.fileSizeBytes < refSize * 0.45;
 }
 
 export function classifyCandidateKind(
@@ -179,14 +201,68 @@ export function classifyCandidateKind(
   const rawBase = input.displayName ?? input.relativePath.split('/').at(-1) ?? input.relativePath;
   const baseName = normalizeMatchText(rawBase);
 
-  if (BACKUP_OR_DRAFT_TOKEN_RE.test(baseName) || normPath.includes('backup') || normPath.includes('yedek')) {
-    return 'backup';
-  }
+  if (isBackupPathOrName(normPath, baseName)) return 'backup';
   if (isCoverCandidate(baseName, pageCount, baselines)) return 'cover';
-
-  const refSize = baselines.neighborMedianSizeBytes ?? baselines.maxEditableSizeByFormat[input.format] ?? 0;
-  if (refSize > 0 && input.fileSizeBytes > 0 && input.fileSizeBytes < refSize * 0.45) {
-    return 'backup';
-  }
+  if (isUndersizedForInterior(input, baselines)) return 'backup';
   return 'interior';
+}
+
+const CLASSIFICATION_PRIORITY: Readonly<Record<ReferenceCandidateKind, number>> = {
+  interior: 0,
+  cover: 1,
+  'proof-pdf': 2,
+  backup: 3,
+  unknown: 4,
+};
+
+const FORMAT_PRIORITY: Readonly<Record<ReferenceCandidateFormat, number>> = {
+  idml: 0,
+  indd: 1,
+  pdf: 2,
+};
+
+interface DuplicateCandidateRank {
+  id: string;
+  classRank: number;
+  depth: number;
+  formatRank: number;
+  relativePath: string;
+}
+
+function compareDuplicateRank(a: DuplicateCandidateRank, b: DuplicateCandidateRank): number {
+  return (
+    a.classRank - b.classRank ||
+    a.depth - b.depth ||
+    a.formatRank - b.formatRank ||
+    a.relativePath.localeCompare(b.relativePath)
+  );
+}
+
+export function selectPrimaryCandidateIdsBySha(
+  entries: ReadonlyArray<{
+    id: string;
+    input: ReferenceCandidateInput;
+    pageCount: number | null;
+  }>,
+  baselines: FolderBaselineStats,
+): Map<string, string> {
+  const bestBySha = new Map<string, DuplicateCandidateRank>();
+
+  for (const entry of entries) {
+    const shaLower = entry.input.sha256.toLowerCase();
+    const intrinsicKind = classifyCandidateKind(entry.input, entry.pageCount, baselines, false);
+    const rank: DuplicateCandidateRank = {
+      id: entry.id,
+      classRank: CLASSIFICATION_PRIORITY[intrinsicKind],
+      depth: entry.input.relativePath.split('/').filter(Boolean).length,
+      formatRank: FORMAT_PRIORITY[entry.input.format],
+      relativePath: entry.input.relativePath,
+    };
+    const existing = bestBySha.get(shaLower);
+    if (!existing || compareDuplicateRank(rank, existing) < 0) {
+      bestBySha.set(shaLower, rank);
+    }
+  }
+
+  return new Map([...bestBySha.entries()].map(([sha, winner]) => [sha, winner.id]));
 }
