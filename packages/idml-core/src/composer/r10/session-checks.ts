@@ -15,17 +15,75 @@ export interface ValidatedStoryReplacementTarget {
   paragraphs: ComposeIdmlParagraph[];
 }
 
+type NormalizeParagraphRequest = Pick<
+  ComposeIdmlStoryRequest,
+  'text' | 'paragraphs' | 'paragraphStyleId' | 'characterStyleId'
+>;
+
+const XML_INVALID_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+
 function sha256(value: Buffer): string {
   return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function isInvalidCharacterRun(run: { text: unknown; characterStyleId?: unknown }): boolean {
+  if (typeof run.text !== 'string') return true;
+  if (run.characterStyleId === undefined) return false;
+  return typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0;
+}
+
+function normalizeCharacterRuns(
+  item: ComposeIdmlParagraph,
+): ComposeIdmlParagraph['characterRuns'] | undefined {
+  if (!item.characterRuns) return undefined;
+  const runs = item.characterRuns.map((run) => ({
+    text: run.text,
+    ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
+  }));
+  const isValidPartition =
+    runs.length > 0 &&
+    !runs.some(isInvalidCharacterRun) &&
+    runs.map((run) => run.text).join('') === item.text;
+  if (!isValidPartition) {
+    throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
+  }
+  return runs;
+}
+
+function normalizeSingleParagraph(
+  item: string | ComposeIdmlParagraph,
+  request: NormalizeParagraphRequest,
+): ComposeIdmlParagraph {
+  if (typeof item === 'string') {
+    if (!request.paragraphStyleId) {
+      throw new Error('paragraphStyleId is required when paragraphs are strings.');
+    }
+    return {
+      text: item,
+      paragraphStyleId: request.paragraphStyleId,
+      characterStyleId: request.characterStyleId,
+    };
+  }
+  if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) {
+    throw new Error('Mapped paragraphs require text and paragraphStyleId.');
+  }
+  if ('runs' in item && (item as { runs?: unknown }).runs !== undefined) {
+    throw new Error('Partial multi-run formatting is not supported by the offline Story composer.');
+  }
+  const characterRuns = normalizeCharacterRuns(item);
+  return {
+    text: item.text,
+    paragraphStyleId: item.paragraphStyleId,
+    characterStyleId: item.characterStyleId ?? request.characterStyleId,
+    ...(characterRuns ? { characterRuns } : {}),
+  };
 }
 
 /**
  * Normalize and validate single-story or batch paragraph inputs without mutating
  * caller text, preserving exact validation order and error messages.
  */
-export function normalizeParagraphs(
-  request: Pick<ComposeIdmlStoryRequest, 'text' | 'paragraphs' | 'paragraphStyleId' | 'characterStyleId'>,
-): ComposeIdmlParagraph[] {
+export function normalizeParagraphs(request: NormalizeParagraphRequest): ComposeIdmlParagraph[] {
   if (request.text !== undefined && request.paragraphs !== undefined) {
     throw new Error('Provide either text or paragraphs, not both.');
   }
@@ -36,74 +94,29 @@ export function normalizeParagraphs(
   if (!Array.isArray(inputParagraphs) || inputParagraphs.length === 0) {
     throw new Error('Paragraphs must be a non-empty ordered array.');
   }
-  const paragraphs = inputParagraphs.map((item): ComposeIdmlParagraph => {
-    if (typeof item === 'string') {
-      if (!request.paragraphStyleId) {
-        throw new Error('paragraphStyleId is required when paragraphs are strings.');
-      }
-      return {
-        text: item,
-        paragraphStyleId: request.paragraphStyleId,
-        characterStyleId: request.characterStyleId,
-      };
-    }
-    if (!item || typeof item !== 'object' || typeof item.text !== 'string' || !item.paragraphStyleId) {
-      throw new Error('Mapped paragraphs require text and paragraphStyleId.');
-    }
-    if ('runs' in item && (item as { runs?: unknown }).runs !== undefined) {
-      throw new Error('Partial multi-run formatting is not supported by the offline Story composer.');
-    }
-    const characterRuns = item.characterRuns?.map((run) => ({
-      text: run.text,
-      ...(run.characterStyleId !== undefined ? { characterStyleId: run.characterStyleId } : {}),
-    }));
-    if (
-      characterRuns &&
-      (characterRuns.length === 0 ||
-        characterRuns.some(
-          (run) =>
-            typeof run.text !== 'string' ||
-            (run.characterStyleId !== undefined &&
-              (typeof run.characterStyleId !== 'string' || run.characterStyleId.trim().length === 0)),
-        ) ||
-        characterRuns.map((run) => run.text).join('') !== item.text)
-    ) {
-      throw new Error('Character-style runs must be a non-empty ordered partition of paragraph text.');
-    }
-    return {
-      text: item.text,
-      paragraphStyleId: item.paragraphStyleId,
-      characterStyleId: item.characterStyleId ?? request.characterStyleId,
-      ...(characterRuns ? { characterRuns } : {}),
-    };
-  });
-  if (paragraphs.some(({ text }) => /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text))) {
+  const paragraphs = inputParagraphs.map((item) => normalizeSingleParagraph(item, request));
+  if (paragraphs.some(({ text }) => XML_INVALID_CONTROL_PATTERN.test(text))) {
     throw new Error('Text contains XML-invalid control characters.');
   }
   return paragraphs;
 }
 
+function isUnsafeStoryId(id: unknown): boolean {
+  if (typeof id !== 'string' || !id) return true;
+  return id.includes('/') || id.includes('\\') || id.includes('\0');
+}
+
 export function validateComposeStoriesRequest(request: ComposeIdmlStoriesRequest): string[] {
-  if (
-    !request ||
-    !Buffer.isBuffer(request.source) ||
-    !Array.isArray(request.replacements) ||
-    request.replacements.length === 0
-  ) {
+  const hasReplacements =
+    Boolean(request) &&
+    Buffer.isBuffer(request.source) &&
+    Array.isArray(request.replacements) &&
+    request.replacements.length > 0;
+  if (!hasReplacements) {
     throw new Error('At least one Story replacement is required.');
   }
   const ids = request.replacements.map((item) => item?.storyId);
-  if (
-    ids.some(
-      (id) =>
-        typeof id !== 'string' ||
-        !id ||
-        id.includes('/') ||
-        id.includes('\\') ||
-        id.includes('\0'),
-    ) ||
-    new Set(ids).size !== ids.length
-  ) {
+  if (ids.some(isUnsafeStoryId) || new Set(ids).size !== ids.length) {
     throw new Error('Duplicate or unsafe Story target.');
   }
   return ids;
@@ -126,6 +139,15 @@ export async function resolveSourceArchiveSession(
   });
 }
 
+function assertCharacterStyleId(
+  styleId: string | undefined,
+  validCharacterStyles: ReadonlySet<string>,
+): void {
+  if (styleId && !validCharacterStyles.has(styleId)) {
+    throw new Error(`Character style ID does not resolve to a document character style: ${styleId}`);
+  }
+}
+
 function validateParagraphStyleBindings(
   paragraphs: ComposeIdmlParagraph[],
   sourceSession: ValidatedArchiveSession,
@@ -136,20 +158,9 @@ function validateParagraphStyleBindings(
         `Paragraph style ID does not resolve to a document paragraph style: ${paragraph.paragraphStyleId}`,
       );
     }
-    if (
-      paragraph.characterStyleId &&
-      !sourceSession.characterStyleIds.has(paragraph.characterStyleId)
-    ) {
-      throw new Error(
-        `Character style ID does not resolve to a document character style: ${paragraph.characterStyleId}`,
-      );
-    }
+    assertCharacterStyleId(paragraph.characterStyleId, sourceSession.characterStyleIds);
     for (const run of paragraph.characterRuns ?? []) {
-      if (run.characterStyleId && !sourceSession.characterStyleIds.has(run.characterStyleId)) {
-        throw new Error(
-          `Character style ID does not resolve to a document character style: ${run.characterStyleId}`,
-        );
-      }
+      assertCharacterStyleId(run.characterStyleId, sourceSession.characterStyleIds);
     }
   }
 }

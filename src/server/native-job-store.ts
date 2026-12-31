@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -110,8 +110,10 @@ export class NativeJobStore {
   async load(): Promise<void> {
     return this.enqueue(async () => {
       if (this.loaded) return;
+      assertWriterFenceToken(this.options.fenceToken);
       await this.ensurePrivateRoot();
       await this.withWriterLock(async (lock) => {
+        assertWriterFenceToken(this.options.fenceToken);
         await writeLockOwnerPid(lock);
         const staging = new NativeJobStore(this.root, this.options);
         try {
@@ -131,34 +133,35 @@ export class NativeJobStore {
     await this.ensurePrivateRoot();
     const checkpoint = await this.readSnapshotCheckpoint();
     const journalPath = path.join(this.root, 'jobs.journal');
-    let bytes: Buffer;
-    let journalIdentity: { dev: number; ino: number } | undefined;
-    try {
-      const journal = await readPrivateFileWithIdentity(journalPath);
-      bytes = journal.bytes;
-      journalIdentity = { dev: journal.dev, ino: journal.ino };
-    } catch (error) {
-      if (isMissing(error)) {
-        if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
-        this.replayedJournal = null;
-        this.loaded = true;
-        return;
-      }
-      throw error;
+    const journal = await this.readJournalOrEmptyCheckpoint(journalPath, checkpoint);
+    if (!journal) {
+      this.replayedJournal = null;
+      this.loaded = true;
+      return;
     }
-    const completeLength = bytes.lastIndexOf(0x0a) + 1;
-    const completeBytes = bytes.subarray(0, completeLength);
-    const tailBytes = bytes.subarray(completeLength);
+    const completeLength = journal.bytes.lastIndexOf(0x0a) + 1;
+    const completeBytes = journal.bytes.subarray(0, completeLength);
+    const tailBytes = journal.bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
       await this.recoverTornJournalTail(journalPath, completeLength, tailBytes);
     }
     this.replayJournalLines(completeBytes, checkpoint);
-    if (!journalIdentity) throw new Error('Native job journal identity was not captured during replay');
     this.replayedJournal = {
-      ...journalIdentity,
+      dev: journal.dev,
+      ino: journal.ino,
       sha256: createHash('sha256').update(completeBytes).digest('hex'),
     };
     this.loaded = true;
+  }
+
+  private async readJournalOrEmptyCheckpoint(journalPath: string, checkpoint?: Snapshot) {
+    try {
+      return await readPrivateFileWithIdentity(journalPath);
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+      if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; writes are blocked');
+      return null;
+    }
   }
 
   private async readSnapshotCheckpoint(): Promise<Snapshot | undefined> {
@@ -187,7 +190,7 @@ export class NativeJobStore {
     const handle = await open(journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const after = await handle.stat();
-      if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+      if (!isPrivateRegularFile(after) || !hasSameDevInode(before, after)) {
         throw new Error('Native job journal changed before torn-tail recovery');
       }
       await handle.truncate(completeLength);
@@ -197,25 +200,32 @@ export class NativeJobStore {
   }
 
   private replayJournalLines(completeBytes: Buffer, checkpoint?: Snapshot): void {
-    let checkpointMatched = checkpoint?.sequence === 0;
-    if (checkpointMatched && checkpoint?.lastDigest !== ZERO_DIGEST) throw this.corrupt('snapshot genesis digest mismatch');
+    let checkpointMatched = assertGenesisCheckpoint(checkpoint, (msg) => this.corrupt(msg));
     for (const line of completeBytes.toString('utf8').split('\n').filter(Boolean)) {
-      let event: DiskEvent;
-      try { event = DiskEventSchema.parse(JSON.parse(line)); }
-      catch { throw this.corrupt('complete journal record is invalid'); }
-      if (event.sequence !== this.sequence + 1) throw this.corrupt('journal sequence gap');
-      if (event.previousDigest !== this.lastDigest) throw this.corrupt('journal hash-chain predecessor mismatch');
-      const { digest, ...body } = event;
-      if (hash(canonicalJson(body)) !== digest) throw this.corrupt('journal digest mismatch');
+      const event = this.parseAndVerifyChainEvent(line);
       this.applyEvent(event);
-      if (checkpoint?.sequence === this.sequence) {
-        if (checkpoint.lastDigest !== this.lastDigest || canonicalJobs(checkpoint.jobs) !== canonicalJobs([...this.jobs.values()])) {
-          throw this.corrupt('snapshot does not match journal checkpoint');
-        }
-        checkpointMatched = true;
-      }
+      checkpointMatched = this.checkReplayCheckpoint(checkpoint, checkpointMatched);
     }
     if (checkpoint && !checkpointMatched) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
+  }
+
+  private parseAndVerifyChainEvent(line: string): DiskEvent {
+    let event: DiskEvent;
+    try { event = DiskEventSchema.parse(JSON.parse(line)); }
+    catch { throw this.corrupt('complete journal record is invalid'); }
+    if (event.sequence !== this.sequence + 1) throw this.corrupt('journal sequence gap');
+    if (event.previousDigest !== this.lastDigest) throw this.corrupt('journal hash-chain predecessor mismatch');
+    const { digest, ...body } = event;
+    if (hash(canonicalJson(body)) !== digest) throw this.corrupt('journal digest mismatch');
+    return event;
+  }
+
+  private checkReplayCheckpoint(checkpoint: Snapshot | undefined, alreadyMatched: boolean): boolean {
+    if (checkpoint?.sequence !== this.sequence) return alreadyMatched;
+    const digestMismatch = checkpoint.lastDigest !== this.lastDigest;
+    const jobsMismatch = canonicalJobs(checkpoint.jobs) !== canonicalJobs([...this.jobs.values()]);
+    if (digestMismatch || jobsMismatch) throw this.corrupt('snapshot does not match journal checkpoint');
+    return true;
   }
 
   async create(input: Omit<NativeJobRecord, 'schemaVersion' | 'jobId' | 'state' | 'jobVersion' | 'createdAt' | 'updatedAt' | 'idmlInddLineage'>): Promise<NativeJobRecord> {
@@ -305,38 +315,15 @@ export class NativeJobStore {
     return this.serialized(async () => {
       this.assertWritable();
       const current = this.jobs.get(jobId);
-      if (!current || current.state !== 'succeeded') throw new Error('IDML-to-INDD lineage requires a succeeded native job');
-      if (current.idmlInddLineage) throw new Error('IDML-to-INDD lineage is already attached and immutable');
-      const lineage = IdmlInddLineageRecordSchema.parse(lineageInput);
-      if (!matchesJobLineageIdentity(current, lineage)) {
-        throw new Error('IDML-to-INDD lineage does not match immutable job identity or approval');
-      }
-      const approvalScope = lineage.approval.scope;
-      const lineageScopeDigest = idmlInddLineageScopeDigest(lineage.scope);
-      if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(approvalScope)) {
-        throw new Error('IDML-to-INDD lineage approval scope digest mismatch');
-      }
-      if (!matchesJobLineageApprovalScope(current, lineage, lineageScopeDigest)) {
-        throw new Error('IDML-to-INDD lineage approval scope does not match the immutable job and lineage');
-      }
-      if (!approvalStore || !current.approvalId || !current.operationDigest ||
-          !await approvalStore.verifyConsumedLineageApproval({
-            approvalId: lineage.approval.approvalId,
-            actorId: lineage.approval.actorId,
-            approvedAt: lineage.approval.approvedAt,
-            expiresAt: lineage.approval.expiresAt,
-            consumedAt: lineage.approval.consumedAt,
-            scope: approvalScope,
-          })) {
-        throw new Error('Persisted consumed lineage approval is missing or does not match the job and lineage scope');
-      }
-      const validation = evaluateIdmlInddLineage(lineage, {
-        now: this.options.now(), currentIssuePlanId: currentPlan.issuePlanId,
-        currentIssuePlanVersion: currentPlan.issuePlanVersion, currentIssuePlanDigest: currentPlan.issuePlanDigest,
+      const lineage = await verifyNewJobLineageRecord({
+        current,
+        lineageInput,
+        currentPlan,
+        nowMs: this.options.now(),
+        approvalStore,
       });
-      if (validation.status !== 'valid-untrusted-lineage') throw new Error(`IDML-to-INDD lineage is invalid: ${validation.reason}`);
       const updated = NativeJobRecordSchema.parse({
-        ...current, idmlInddLineage: lineage, jobVersion: current.jobVersion + 1,
+        ...current!, idmlInddLineage: lineage, jobVersion: current!.jobVersion + 1,
         updatedAt: new Date(this.options.now()).toISOString(),
       });
       await this.append('idml-indd-lineage', updated);
@@ -398,38 +385,47 @@ export class NativeJobStore {
   private async ensurePrivateRoot(): Promise<void> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const rootStat = await lstat(this.root);
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+    if (!isPrivateDirectoryStat(rootStat)) {
       throw new Error('Native job store root must be a private, non-symlink directory');
     }
   }
 
   async reload(): Promise<void> {
-    return this.reloadLocked(false);
-  }
-
-  async reloadAndReconcile(): Promise<void> {
-    return this.reloadLocked(true);
-  }
-
-  private async reloadLocked(allowPoisoned: boolean): Promise<void> {
     return this.enqueue(async () => {
-      if (this.poisoned && !allowPoisoned) {
-        throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      if (this.poisoned) throw new Error('Native job store writer is poisoned; reload and reconcile before writing');
+      await this.reloadUnderWriterLock(false);
+    });
+  }
+
+  /**
+   * Replays and fsyncs the authoritative journal under the writer lock, clearing
+   * a poisoned writer state only after full reconciliation succeeds.
+   */
+  async reloadAndReconcile(): Promise<{ clearedPoisoned: boolean; diagnostics: readonly string[] }> {
+    return this.enqueue(async () => {
+      const wasPoisoned = this.poisoned;
+      await this.reloadUnderWriterLock(true);
+      return { clearedPoisoned: wasPoisoned && !this.poisoned, diagnostics: this.getRecoveryDiagnostics() };
+    });
+  }
+
+  private async reloadUnderWriterLock(clearPoisoned: boolean): Promise<void> {
+    assertWriterFenceToken(this.options.fenceToken);
+    await this.ensurePrivateRoot();
+    await this.withWriterLock(async (lock) => {
+      // Readers use the same cross-process lock as append so they cannot replay
+      // a complete journal line before its writer has synced it.
+      assertWriterFenceToken(this.options.fenceToken);
+      await writeLockOwnerPid(lock);
+      const staging = new NativeJobStore(this.root, this.options);
+      try {
+        await staging.loadUnlocked();
+        await staging.syncReplayedJournal();
+        this.replaceProjection(staging, clearPoisoned);
+      } catch (error) {
+        if (staging.diagnostics.length > 0) this.diagnostics = [...staging.diagnostics];
+        throw error;
       }
-      await this.withWriterLock(async (lock) => {
-        // Readers use the same cross-process lock as append so they cannot replay
-        // a complete journal line before its writer has synced it.
-        await writeLockOwnerPid(lock);
-        const staging = new NativeJobStore(this.root, this.options);
-        try {
-          await staging.loadUnlocked();
-          await staging.syncReplayedJournal();
-          this.replaceProjection(staging, allowPoisoned);
-        } catch (error) {
-          if (staging.diagnostics.length > 0) this.diagnostics = [...staging.diagnostics];
-          throw error;
-        }
-      });
     });
   }
 
@@ -456,31 +452,28 @@ export class NativeJobStore {
     const journalPath = path.join(this.root, 'jobs.journal');
     const handle = await open(journalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.nlink !== 1 || (opened.mode & 0o077) !== 0 ||
-          opened.dev !== replayed.dev || opened.ino !== replayed.ino) {
-        throw new Error('Native job journal identity changed after replay');
-      }
-      const bytes = await handle.readFile();
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
-      if (sha256 !== replayed.sha256) throw new Error('Native job journal content changed after replay');
-
-      // A complete record may be visible after its writer's sync failed. Recovery
-      // can establish durability later, but only for the exact validated journal
-      // held stable under the existing writer lock.
+      const opened = await this.verifyOpenedJournalForSync(handle, replayed);
       await this.options.fault?.('recovery-journal-sync');
       await handle.sync();
       await this.options.fault?.('recovery-journal-directory-sync');
       await this.syncRootDirectory();
-
-      const after = await lstatOptional(journalPath);
-      if (!after || !after.isFile() || after.isSymbolicLink() || after.nlink !== 1 ||
-          after.dev !== opened.dev || after.ino !== opened.ino || after.size !== opened.size) {
-        throw new Error('Native job journal changed during recovery synchronization');
-      }
+      await verifyPostSyncJournalStat(journalPath, opened);
     } finally {
       await handle.close();
     }
+  }
+
+  private async verifyOpenedJournalForSync(
+    handle: Awaited<ReturnType<typeof open>>,
+    replayed: { dev: number; ino: number; sha256: string },
+  ): Promise<Stats> {
+    const opened = await handle.stat();
+    if (!isPrivateRegularFile(opened) || !hasSameDevInode(opened, replayed)) {
+      throw new Error('Native job journal identity changed after replay');
+    }
+    const sha256 = createHash('sha256').update(await handle.readFile()).digest('hex');
+    if (sha256 !== replayed.sha256) throw new Error('Native job journal content changed after replay');
+    return opened;
   }
 
   private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
@@ -521,16 +514,17 @@ export class NativeJobStore {
   private async withWriterLock<T>(work: (lock: Awaited<ReturnType<typeof acquireWriterLock>>) => Promise<T>): Promise<T> {
     const lockPath = path.join(this.root, 'jobs.writer-lock');
     const lock = await acquireWriterLock(lockPath);
+    const lockStat = await lock.stat();
     try {
       return await work(lock);
     } finally {
       await lock.close();
-      await rm(lockPath, { force: true });
+      await unlinkOwnedLock(lockPath, lockStat);
     }
   }
 
   private applyEvent(event: DiskEvent): void {
-    if (event.jobId !== event.job.jobId || event.jobVersion !== event.job.jobVersion || event.state !== event.job.state) {
+    if (!matchesEventHeader(event)) {
       throw this.corrupt('event summary does not match job payload');
     }
     const prior = this.jobs.get(event.jobId);
@@ -545,7 +539,7 @@ export class NativeJobStore {
   }
 
   private validateJobCreatedEvent(prior: NativeJobRecord | undefined, job: NativeJobRecord): void {
-    if (prior || job.state !== 'queued' || job.jobVersion !== 1 || job.idmlInddLineage) {
+    if (!isValidNewCreatedJob(prior, job)) {
       throw this.corrupt('invalid job creation event');
     }
     if (this.idempotency.has(idempotencyKey(job.projectId, job.idempotencyKey))) {
@@ -554,39 +548,12 @@ export class NativeJobStore {
   }
 
   private validateJobUpdateEvent(prior: NativeJobRecord | undefined, event: DiskEvent): void {
-    if (!prior || event.job.jobVersion !== prior.jobVersion + 1) {
-      throw this.corrupt('invalid transition event');
-    }
-    if (event.eventType !== 'idml-indd-lineage' && canonicalJson(prior.idmlInddLineage ?? null) !== canonicalJson(event.job.idmlInddLineage ?? null)) {
+    if (!prior || event.job.jobVersion !== prior.jobVersion + 1) throw this.corrupt('invalid transition event');
+    if (lineageMutatedOutsideEvent(prior, event)) {
       throw this.corrupt('lineage record changed outside its immutable lineage event');
     }
-    switch (event.eventType) {
-      case 'idml-indd-lineage': {
-        if (!isValidLineageAttachmentEvent(prior, event.job.idmlInddLineage)) {
-          throw this.corrupt('invalid, duplicate or job-unbound IDML-to-INDD lineage event');
-        }
-        break;
-      }
-      case 'worker-lifecycle': {
-        const after = event.job.workerSession;
-        if (!after || event.job.state !== prior.state || !isValidWorkerSessionUpdate(prior.workerSession, after)) {
-          throw this.corrupt('invalid worker lifecycle event');
-        }
-        break;
-      }
-      case 'host-channel-session': {
-        if (event.job.state !== prior.state || !isValidHostChannelSessionUpdate(prior.hostChannelSession, event.job.hostChannelSession!)) {
-          throw this.corrupt('invalid host channel session event');
-        }
-        break;
-      }
-      default: {
-        if (!isAllowedNativeJobTransition(prior.state, event.job.state)) {
-          throw this.corrupt('invalid transition event');
-        }
-        break;
-      }
-    }
+    const failure = findEventUpdateFailure(prior, event);
+    if (failure) throw this.corrupt(failure);
     if (immutableIdentity(prior) !== immutableIdentity(event.job)) {
       throw this.corrupt('job identity changed across transition');
     }
@@ -616,31 +583,40 @@ export class NativeJobStore {
   }
 
   private async assertJournalHeadMatchesMemory(): Promise<void> {
-    const journalPath = path.join(this.root, 'jobs.journal');
-    let bytes: Buffer;
-    try { bytes = await readPrivateFile(journalPath); }
-    catch (error) {
-      if (isMissing(error) && this.sequence === 0) return;
-      this.poisoned = true;
-      throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
-    }
-    if (bytes.length === 0) {
-      if (this.sequence === 0) return;
-      this.poisoned = true;
-      throw new Error('Native job journal lost its committed history; stale writer is blocked');
-    }
+    const bytes = await this.readJournalBytesForHeadCheck();
+    if (!bytes) return;
     if (bytes.at(-1) !== 0x0a) {
       this.poisoned = true;
       throw new Error('Native job journal has an uncommitted tail; writes are blocked');
     }
-    const lines = bytes.toString('utf8').trimEnd().split('\n');
+    const lastLine = bytes.toString('utf8').trimEnd().split('\n').at(-1);
     try {
-      const last = DiskEventSchema.parse(JSON.parse(lines.at(-1)!));
+      const last = DiskEventSchema.parse(JSON.parse(lastLine ?? ''));
       if (last.sequence !== this.sequence || last.digest !== this.lastDigest) throw new Error('head mismatch');
     } catch {
       this.poisoned = true;
       throw new Error('Native job journal head differs from the loaded projection; stale writer is blocked');
     }
+  }
+
+  private async readJournalBytesForHeadCheck(): Promise<Buffer | null> {
+    const journalPath = path.join(this.root, 'jobs.journal');
+    try {
+      const bytes = await readPrivateFile(journalPath);
+      if (bytes.length > 0) return bytes;
+      if (this.sequence === 0) return null;
+      this.poisoned = true;
+      throw new Error('Native job journal lost its committed history; stale writer is blocked');
+    } catch (error) {
+      return this.handleHeadReadError(error);
+    }
+  }
+
+  private handleHeadReadError(error: unknown): null {
+    if (isMissing(error) && this.sequence === 0) return null;
+    this.poisoned = true;
+    if (error instanceof Error && error.message.includes('lost its committed history')) throw error;
+    throw new Error('Native job journal changed or disappeared since load; stale writer is blocked');
   }
 
   private async preserveTornTail(tail: Buffer): Promise<void> {
@@ -702,6 +678,119 @@ async function lstatOptional(filePath: string) {
   try { return await lstat(filePath); }
   catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
+function assertGenesisCheckpoint(checkpoint: Snapshot | undefined, corrupt: (msg: string) => Error): boolean {
+  const matched = checkpoint?.sequence === 0;
+  if (matched && checkpoint?.lastDigest !== ZERO_DIGEST) throw corrupt('snapshot genesis digest mismatch');
+  return matched;
+}
+
+function isPrivateDirectoryStat(st: Stats): boolean {
+  return st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o077) === 0;
+}
+
+function matchesEventHeader(event: DiskEvent): boolean {
+  return event.jobId === event.job.jobId && event.jobVersion === event.job.jobVersion && event.state === event.job.state;
+}
+
+function isValidNewCreatedJob(prior: NativeJobRecord | undefined, job: NativeJobRecord): boolean {
+  return !prior && job.state === 'queued' && job.jobVersion === 1 && !job.idmlInddLineage;
+}
+
+function lineageMutatedOutsideEvent(prior: NativeJobRecord, event: DiskEvent): boolean {
+  if (event.eventType === 'idml-indd-lineage') return false;
+  return canonicalJson(prior.idmlInddLineage ?? null) !== canonicalJson(event.job.idmlInddLineage ?? null);
+}
+
+function findEventUpdateFailure(prior: NativeJobRecord, event: DiskEvent): string | null {
+  if (event.eventType === 'idml-indd-lineage') {
+    return isValidLineageAttachmentEvent(prior, event.job.idmlInddLineage)
+      ? null
+      : 'invalid, duplicate or job-unbound IDML-to-INDD lineage event';
+  }
+  if (event.eventType === 'worker-lifecycle') {
+    const after = event.job.workerSession;
+    return after && event.job.state === prior.state && isValidWorkerSessionUpdate(prior.workerSession, after)
+      ? null
+      : 'invalid worker lifecycle event';
+  }
+  if (event.eventType === 'host-channel-session') {
+    return event.job.state === prior.state && isValidHostChannelSessionUpdate(prior.hostChannelSession, event.job.hostChannelSession!)
+      ? null
+      : 'invalid host channel session event';
+  }
+  return isAllowedNativeJobTransition(prior.state, event.job.state) ? null : 'invalid transition event';
+}
+
+function isPrivateRegularFile(st: Stats): boolean {
+  return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && (st.mode & 0o077) === 0;
+}
+
+function hasSameDevInode(a: { dev: number | bigint; ino: number | bigint }, b: { dev: number | bigint; ino: number | bigint }): boolean {
+  return Number(a.dev) === Number(b.dev) && Number(a.ino) === Number(b.ino);
+}
+
+async function verifyPostSyncJournalStat(journalPath: string, opened: Stats): Promise<void> {
+  const after = await lstatOptional(journalPath);
+  if (!after || !isPrivateRegularFile(after) || !hasSameDevInode(after, opened) || after.size !== opened.size) {
+    throw new Error('Native job journal changed during recovery synchronization');
+  }
+}
+
+async function verifyNewJobLineageRecord(params: {
+  current: NativeJobRecord | undefined;
+  lineageInput: IdmlInddLineageRecord;
+  currentPlan: { issuePlanId: string; issuePlanVersion: number; issuePlanDigest: string };
+  nowMs: number;
+  approvalStore?: LocalApprovalStore;
+}): Promise<IdmlInddLineageRecord> {
+  const { current, lineageInput, currentPlan, nowMs, approvalStore } = params;
+  if (!current || current.state !== 'succeeded') throw new Error('IDML-to-INDD lineage requires a succeeded native job');
+  if (current.idmlInddLineage) throw new Error('IDML-to-INDD lineage is already attached and immutable');
+  const lineage = IdmlInddLineageRecordSchema.parse(lineageInput);
+  assertLineageMatchesJobAndScope(current, lineage);
+  await assertConsumedLineageApproval(current, lineage, approvalStore);
+  const validation = evaluateIdmlInddLineage(lineage, {
+    now: nowMs,
+    currentIssuePlanId: currentPlan.issuePlanId,
+    currentIssuePlanVersion: currentPlan.issuePlanVersion,
+    currentIssuePlanDigest: currentPlan.issuePlanDigest,
+  });
+  if (validation.status !== 'valid-untrusted-lineage') throw new Error(`IDML-to-INDD lineage is invalid: ${validation.reason}`);
+  return lineage;
+}
+
+function assertLineageMatchesJobAndScope(current: NativeJobRecord, lineage: IdmlInddLineageRecord): void {
+  if (!matchesJobLineageIdentity(current, lineage)) {
+    throw new Error('IDML-to-INDD lineage does not match immutable job identity or approval');
+  }
+  const lineageScopeDigest = idmlInddLineageScopeDigest(lineage.scope);
+  if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(lineage.approval.scope)) {
+    throw new Error('IDML-to-INDD lineage approval scope digest mismatch');
+  }
+  if (!matchesJobLineageApprovalScope(current, lineage, lineageScopeDigest)) {
+    throw new Error('IDML-to-INDD lineage approval scope does not match the immutable job and lineage');
+  }
+}
+
+async function assertConsumedLineageApproval(
+  current: NativeJobRecord,
+  lineage: IdmlInddLineageRecord,
+  approvalStore?: LocalApprovalStore,
+): Promise<void> {
+  const verified = approvalStore && current.approvalId && current.operationDigest &&
+    await approvalStore.verifyConsumedLineageApproval({
+      approvalId: lineage.approval.approvalId,
+      actorId: lineage.approval.actorId,
+      approvedAt: lineage.approval.approvedAt,
+      expiresAt: lineage.approval.expiresAt,
+      consumedAt: lineage.approval.consumedAt,
+      scope: lineage.approval.scope,
+    });
+  if (!verified) {
+    throw new Error('Persisted consumed lineage approval is missing or does not match the job and lineage scope');
+  }
+}
+
 async function readPrivateFile(filePath: string): Promise<Buffer> {
   return (await readPrivateFileWithIdentity(filePath)).bytes;
 }
@@ -711,16 +800,16 @@ async function readPrivateFileWithIdentity(filePath: string): Promise<{
   ino: number;
 }> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+  if (!isPrivateRegularFile(before)) {
     throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
   }
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 || before.dev !== after.dev || before.ino !== after.ino) {
+    if (!isPrivateRegularFile(after) || !hasSameDevInode(before, after)) {
       throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
     }
-    return { bytes: await handle.readFile(), dev: after.dev, ino: after.ino };
+    return { bytes: await handle.readFile(), dev: Number(after.dev), ino: Number(after.ino) };
   } finally { await handle.close(); }
 }
 function matchesJobLineageIdentity(job: NativeJobRecord, lineage: IdmlInddLineageRecord): boolean {
@@ -760,45 +849,51 @@ function isValidLineageAttachmentEvent(
 function immutableIdentity(job: NativeJobRecord): string {
   return JSON.stringify({ projectId: job.projectId, idempotencyKey: job.idempotencyKey, requestDigest: job.requestDigest, mode: job.mode, documentId: job.documentId, sourceArtifactId: job.sourceArtifactId, sourceSha256: job.sourceSha256, issuePlanId: job.issuePlanId, issuePlanVersion: job.issuePlanVersion, operationDigest: job.operationDigest, approvalId: job.approvalId, createdAt: job.createdAt });
 }
-function isValidWorkerSessionUpdate(before: NativeJobRecord['workerSession'], after: NonNullable<NativeJobRecord['workerSession']>): boolean {
-  if (after.hostContacted !== false) return false;
+const WORKER_IMMUTABLE_KEYS = ['sessionId', 'requestDigest', 'nonceDigest', 'deadlineAt'] as const;
+const WORKER_MONOTONIC_OPT_KEYS = ['childPid', 'responseDigest'] as const;
+const WORKER_MONOTONIC_DEF_KEYS = ['exitCode', 'exitSignal'] as const;
+const HOST_CHANNEL_IMMUTABLE_KEYS = [
+  'sessionId', 'requestId', 'credentialDigest', 'nonceDigest', 'targetScopeDigest',
+  'activationScopeDigest', 'expectedHostVersion', 'expectedUxpVersion', 'pluginSha256', 'issuedAt', 'expiresAt',
+] as const;
+
+function matchesImmutableFields<T extends object>(before: T, after: T, keys: readonly (keyof T)[]): boolean {
+  return keys.every((key) => before[key] === after[key]);
+}
+
+function isValidWorkerTerminationState(after: NonNullable<NativeJobRecord['workerSession']>): boolean {
   const hasExitEvidence = after.exitCode != null || after.exitSignal !== undefined;
-  if (after.phase === 'termination-acknowledged' && (after.terminationAcknowledged !== true || !hasExitEvidence)) return false;
-  if (after.terminationAcknowledged === true && (!hasExitEvidence || !TERMINATION_ACKNOWLEDGED_PHASES.has(after.phase))) {
-    return false;
-  }
+  if (after.phase === 'termination-acknowledged') return after.terminationAcknowledged === true && hasExitEvidence;
+  return after.terminationAcknowledged !== true || (hasExitEvidence && TERMINATION_ACKNOWLEDGED_PHASES.has(after.phase));
+}
+
+function preservesMonotonicWorkerFields(
+  before: NonNullable<NativeJobRecord['workerSession']>,
+  after: NonNullable<NativeJobRecord['workerSession']>,
+): boolean {
+  const optOk = WORKER_MONOTONIC_OPT_KEYS.every((k) => !before[k] || before[k] === after[k]);
+  const defOk = WORKER_MONOTONIC_DEF_KEYS.every((k) => before[k] === undefined || before[k] === after[k]);
+  const ackOk = before.terminationAcknowledged !== true || after.terminationAcknowledged === true;
+  return optOk && defOk && ackOk;
+}
+
+function isValidWorkerSessionUpdate(before: NativeJobRecord['workerSession'], after: NonNullable<NativeJobRecord['workerSession']>): boolean {
+  if (after.hostContacted !== false || !isValidWorkerTerminationState(after)) return false;
   if (!before) {
     return after.phase === 'starting' && after.terminationAcknowledged !== true && after.exitCode === undefined && after.responseDigest === undefined;
   }
-  const immutableIdentityMatches = before.sessionId === after.sessionId &&
-    before.requestDigest === after.requestDigest &&
-    before.nonceDigest === after.nonceDigest &&
-    before.deadlineAt === after.deadlineAt;
-  if (!immutableIdentityMatches) return false;
-  const monotonicFieldsPreserved = (!before.childPid || before.childPid === after.childPid) &&
-    (!before.responseDigest || before.responseDigest === after.responseDigest) &&
-    (before.exitCode === undefined || before.exitCode === after.exitCode) &&
-    (before.exitSignal === undefined || before.exitSignal === after.exitSignal) &&
-    (before.terminationAcknowledged !== true || after.terminationAcknowledged === true);
-  return monotonicFieldsPreserved && WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
+  return matchesImmutableFields(before, after, WORKER_IMMUTABLE_KEYS) &&
+    preservesMonotonicWorkerFields(before, after) &&
+    WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
+
 function isValidHostChannelSessionUpdate(before: NativeJobRecord['hostChannelSession'], after: NonNullable<NativeJobRecord['hostChannelSession']>): boolean {
   if (!after) return false;
   if (after.phase === 'response-received' && after.responseDigest === undefined) return false;
   if (before === undefined) return after.phase === 'pairing-active' && after.responseDigest === undefined;
-  const immutableIdentityMatches = before.sessionId === after.sessionId &&
-    before.requestId === after.requestId &&
-    before.credentialDigest === after.credentialDigest &&
-    before.nonceDigest === after.nonceDigest &&
-    before.targetScopeDigest === after.targetScopeDigest &&
-    before.activationScopeDigest === after.activationScopeDigest &&
-    before.expectedHostVersion === after.expectedHostVersion &&
-    before.expectedUxpVersion === after.expectedUxpVersion &&
-    before.pluginSha256 === after.pluginSha256 &&
-    before.issuedAt === after.issuedAt &&
-    before.expiresAt === after.expiresAt;
-  if (!immutableIdentityMatches) return false;
-  return (before.responseDigest === undefined || before.responseDigest === after.responseDigest) &&
+  const responsePreserved = before.responseDigest === undefined || before.responseDigest === after.responseDigest;
+  return matchesImmutableFields(before, after, HOST_CHANNEL_IMMUTABLE_KEYS) &&
+    responsePreserved &&
     HOST_CHANNEL_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
 function canonicalJobs(jobs: NativeJobRecord[]): string {
@@ -808,6 +903,22 @@ async function writeLockOwnerPid(lock: Awaited<ReturnType<typeof acquireWriterLo
   await lock.writeFile(`${process.pid}\n`);
   await lock.sync();
 }
+function isMissingProcessError(probeError: unknown): boolean {
+  return typeof probeError === 'object' && probeError !== null && 'code' in probeError && probeError.code === 'ESRCH';
+}
+
+function assertProcessNotRunning(ownerPid: number): void {
+  try {
+    process.kill(ownerPid, 0);
+    throw new Error('Native job store writer lock is held by a live process');
+  } catch (probeError) {
+    if (probeError instanceof Error && probeError.message.includes('held by a live process')) throw probeError;
+    if (!isMissingProcessError(probeError)) {
+      throw new Error('Cannot verify writer lock owner; writes are blocked');
+    }
+  }
+}
+
 async function clearStaleWriterLock(lockPath: string): Promise<void> {
   let ownerPid: number;
   try { ownerPid = Number((await readPrivateFile(lockPath)).toString('utf8').trim()); }
@@ -815,27 +926,24 @@ async function clearStaleWriterLock(lockPath: string): Promise<void> {
   if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
     throw new Error('Native job store writer lock has invalid owner; writes are blocked');
   }
-  try {
-    process.kill(ownerPid, 0);
-    throw new Error('Native job store writer lock is held by a live process');
-  } catch (probeError) {
-    if (probeError instanceof Error && probeError.message.includes('held by a live process')) throw probeError;
-    if (!(typeof probeError === 'object' && probeError !== null && 'code' in probeError && probeError.code === 'ESRCH')) {
-      throw new Error('Cannot verify writer lock owner; writes are blocked');
-    }
-  }
+  assertProcessNotRunning(ownerPid);
   await rm(lockPath);
 }
+
+async function openExclusivePrivateLock(lockPath: string) {
+  const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+  const stat = await handle.stat();
+  if (!isPrivateRegularFile(stat)) {
+    await handle.close();
+    throw new Error('Native job store lock file is not private and regular');
+  }
+  return handle;
+}
+
 async function acquireWriterLock(lockPath: string) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-        await handle.close();
-        throw new Error('Native job store lock file is not private and regular');
-      }
-      return handle;
+      return await openExclusivePrivateLock(lockPath);
     } catch (error) {
       if (attempt > 0 || !isAlreadyExists(error)) throw new Error('Native job store writer lock is held; single-process writer required');
       await clearStaleWriterLock(lockPath);
@@ -844,6 +952,18 @@ async function acquireWriterLock(lockPath: string) {
   throw new Error('Unable to acquire native job writer lock');
 }
 function isAlreadyExists(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST'; }
+
+async function unlinkOwnedLock(lockPath: string, expected: { dev: number; ino: number }): Promise<void> {
+  try {
+    const current = await lstat(lockPath);
+    const sameRegularFile = current.isFile() && !current.isSymbolicLink() && hasSameDevInode(current, expected);
+    if (sameRegularFile) {
+      await rm(lockPath, { force: true });
+    }
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+}
 
 export function bindNativeJobStoreWriterFence(store: NativeJobStore, token: WriterFenceToken): void {
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
