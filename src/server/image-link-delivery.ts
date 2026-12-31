@@ -1,16 +1,38 @@
 import JSZip from 'jszip';
 import { createHash } from 'node:crypto';
+import { extname } from 'node:path';
 import {
   inspectIdmlArchiveSession,
   scanArchiveXmlEntries,
   type ValidatedArchiveSession,
 } from '@folioweave/idml-core';
-import type { IdmlInspectionReport, VersionedIssuePlan } from '@folioweave/contracts';
+import {
+  SUPPORTED_NON_FONT_LINK_EXTENSIONS,
+  type IdmlInspectionReport,
+  type SupportedNonFontLinkExtension,
+  type UploadedFileRecord,
+  type VersionedIssuePlan,
+} from '@folioweave/contracts';
 import { imagePlanState, imageTargets, plannedImageSource } from './issue-image-plan.ts';
 import type { ProjectRepository } from './repository.ts';
 
 type PlannedImageRow = NonNullable<VersionedIssuePlan['plannedImages']>[number];
 type ImageFrame = ReturnType<typeof imageTargets> extends Map<string, infer V> ? V : never;
+
+export interface PortableAssetBundleInput {
+  readonly name: string;
+  readonly bytes: Buffer;
+  readonly sha256: string;
+  readonly mtimeMs: number;
+}
+
+export interface PortableAssetManifestEntry {
+  readonly name: string;
+  readonly ext: SupportedNonFontLinkExtension;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+}
 
 interface LinkBuildState {
   repo: ProjectRepository;
@@ -29,6 +51,43 @@ interface LinkBuildState {
 const MAX_IMAGE_DELIVERY_BYTES = 128 * 1024 * 1024;
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const date = new Date('2000-01-01T00:00:00Z');
+const SUPPORTED_EXT_SET = new Set<string>(SUPPORTED_NON_FONT_LINK_EXTENSIONS);
+
+const MIME_TO_EXTENSIONS: Readonly<Record<string, readonly SupportedNonFontLinkExtension[]>> = {
+  'image/png': ['png'],
+  'image/jpeg': ['jpg', 'jpeg'],
+  'application/pdf': ['pdf', 'ai'],
+  'application/postscript': ['eps', 'ai'],
+  'application/illustrator': ['ai'],
+  'image/vnd.adobe.photoshop': ['psd'],
+  'application/x-photoshop': ['psd'],
+  'image/tiff': ['tif', 'tiff'],
+  'image/x-eps': ['eps'],
+};
+
+const EXT_MATCHERS: Readonly<Record<SupportedNonFontLinkExtension, RegExp>> = {
+  png: /\.png$/i,
+  jpg: /\.jpe?g$/i,
+  jpeg: /\.jpe?g$/i,
+  pdf: /\.pdf$/i,
+  ai: /\.ai$/i,
+  psd: /\.psd$/i,
+  tif: /\.tiff?$/i,
+  tiff: /\.tiff?$/i,
+  eps: /\.eps$/i,
+};
+
+export function resolveNonFontLinkExtension(file: Pick<UploadedFileRecord, 'mimeType' | 'sanitizedName'>): SupportedNonFontLinkExtension {
+  const fileExt = extname(file.sanitizedName).slice(1).toLowerCase();
+  const mimeAllowed = MIME_TO_EXTENSIONS[file.mimeType.toLowerCase()];
+  if (fileExt && SUPPORTED_EXT_SET.has(fileExt)) {
+    const ext = fileExt as SupportedNonFontLinkExtension;
+    if (mimeAllowed && !mimeAllowed.includes(ext)) throw new Error('INCOMPATIBLE_LINK_TYPE');
+    return ext;
+  }
+  if (!mimeAllowed?.length) throw new Error('INCOMPATIBLE_LINK_TYPE');
+  return mimeAllowed[0]!;
+}
 
 function validateImageApprovals(
   report: IdmlInspectionReport | undefined,
@@ -68,9 +127,8 @@ function resolveValidatedLinkTarget(state: LinkBuildState, row: PlannedImageRow)
   const frame = state.frames.get(row.frameRef);
   const target = frame ? state.actual.get(frame.frameId) : undefined;
   if (!frame || !target) throw new Error('IMAGE_LINK_TARGET_UNAVAILABLE');
-  if (!hasMatchingLinkGeometry(frame, target, state.desired) || !hasMatchingLinkUri(frame, target)) {
-    throw new Error('IMAGE_LINK_TARGET_UNAVAILABLE');
-  }
+  if (!hasMatchingLinkGeometry(frame, target, state.desired)) throw new Error('IMAGE_LINK_TARGET_UNAVAILABLE');
+  if (!hasMatchingLinkUri(frame, target)) throw new Error('IMAGE_LINK_TARGET_UNAVAILABLE');
   return target;
 }
 
@@ -86,27 +144,43 @@ function replaceUniqueLinkUri(text: string, oldUri: string, nextUri: string): Bu
   return Buffer.from(text.slice(0, index) + 'LinkResourceURI="' + nextUri + '"' + text.slice(index + token.length));
 }
 
-function recordLinkedImageBytes(
+function addLinkedImageBytes(
   state: LinkBuildState,
   name: string,
-  file: ReturnType<typeof plannedImageSource>,
+  bytes: Buffer,
 ): void {
-  if (state.images.has(name)) return;
-  const bytes = state.repo.getFileBuffer(file.fileId);
-  if (!bytes || sha(bytes) !== file.sha256) throw new Error('IMAGE_CHANGED');
+  const existing = state.images.get(name);
+  if (existing) {
+    if (!existing.equals(bytes)) throw new Error('CONFLICTING_SHARED_ASSET');
+    return;
+  }
   state.totalBytes += bytes.length;
   if (state.totalBytes > MAX_IMAGE_DELIVERY_BYTES) throw new Error('IMAGE_DELIVERY_LIMIT');
   state.images.set(name, Buffer.from(bytes));
 }
 
-function resolveEditableSpreadBuffer(state: LinkBuildState, spreadId: string): { spreadPath: string; raw: Buffer } {
-  const spread = state.source.report.spreads.find(
+function recordLinkedImageBytes(
+  state: LinkBuildState,
+  name: string,
+  file: ReturnType<typeof plannedImageSource>,
+): void {
+  const bytes = state.repo.getFileBuffer(file.fileId);
+  if (!bytes || sha(bytes) !== file.sha256) throw new Error('IMAGE_CHANGED');
+  addLinkedImageBytes(state, name, bytes);
+}
+
+function findDocumentSpreadPath(source: ValidatedArchiveSession, spreadId: string): string {
+  const spread = source.report.spreads.find(
     (s) => s.spreadId === spreadId && s.spreadType === 'document-spread',
   );
   if (!spread || !spread.filePath.startsWith('Spreads/')) {
     throw new Error('IMAGE_SPREAD_UNAVAILABLE');
   }
-  const spreadPath = spread.filePath;
+  return spread.filePath;
+}
+
+function resolveEditableSpreadBuffer(state: LinkBuildState, spreadId: string): { spreadPath: string; raw: Buffer } {
+  const spreadPath = findDocumentSpreadPath(state.source, spreadId);
   const edited = state.edits.get(spreadPath);
   if (edited) return { spreadPath, raw: edited };
   const raw = state.source.entries.get(spreadPath)?.buffer;
@@ -119,10 +193,9 @@ function resolveEditableSpreadBuffer(state: LinkBuildState, spreadId: string): {
 function applyImageLinkRow(state: LinkBuildState, row: PlannedImageRow): void {
   const target = resolveValidatedLinkTarget(state, row);
   const file = plannedImageSource(state.repo, state.plan.projectId, row.fileId, row.sourceSha256);
-  const ext = file.mimeType === 'image/png' ? 'png' : 'jpg';
+  const ext = resolveNonFontLinkExtension(file);
   const oldUri = target.linkedResourceUri!;
-  const extPattern = ext === 'png' ? /\.png$/i : /\.jpe?g$/i;
-  if (!extPattern.test(oldUri) || /[<>"'&\r\n]/.test(oldUri)) {
+  if (!EXT_MATCHERS[ext].test(oldUri) || /[<>"'&\r\n]/.test(oldUri)) {
     throw new Error('INCOMPATIBLE_LINK_TYPE');
   }
   const name = 'Links/fw-' + file.sha256 + '.' + ext;
@@ -206,6 +279,61 @@ function verifyLinkedCopyOutput(
   }
   verifyLinkedCopyEntries(source, output, edits);
   verifyLinkedCopyImageFrames(source, output, desired);
+}
+
+function isSafeLinkRelativeName(name: string): boolean {
+  if (!name.startsWith('Links/') || name.includes('..')) return false;
+  return !name.slice('Links/'.length).includes('/');
+}
+
+function isValidPortableAssetTime(mtimeMs: number): boolean {
+  if (!Number.isSafeInteger(mtimeMs)) return false;
+  return mtimeMs >= Date.UTC(1980, 0) && mtimeMs < Date.UTC(2108, 0);
+}
+
+function assertValidPortableAssetDigest(bytes: Buffer, expectedSha256: string): void {
+  if (bytes.length === 0 || sha(bytes) !== expectedSha256) {
+    throw new Error('ASSET_INTEGRITY_MISMATCH');
+  }
+}
+
+function validatePortableAssetEntry(asset: PortableAssetBundleInput): PortableAssetManifestEntry {
+  if (!isSafeLinkRelativeName(asset.name)) throw new Error('UNSAFE_ASSET_PATH');
+  const ext = extname(asset.name).slice(1).toLowerCase();
+  if (!SUPPORTED_EXT_SET.has(ext)) throw new Error('UNSUPPORTED_ASSET_EXTENSION');
+  if (!isValidPortableAssetTime(asset.mtimeMs)) throw new Error('INVALID_LINK_DATE');
+  assertValidPortableAssetDigest(asset.bytes, asset.sha256);
+  return {
+    name: asset.name,
+    ext: ext as SupportedNonFontLinkExtension,
+    sha256: asset.sha256,
+    sizeBytes: asset.bytes.length,
+    mtimeMs: asset.mtimeMs,
+  };
+}
+
+function matchesSharedManifestEntry(existing: PortableAssetManifestEntry, next: PortableAssetManifestEntry): boolean {
+  return existing.sha256 === next.sha256 && existing.sizeBytes === next.sizeBytes && existing.mtimeMs === next.mtimeMs;
+}
+
+/**
+ * Builds a deterministic, conflict-checked manifest for all non-font template assets
+ * (`JPG/PNG/PDF/AI/PSD/TIFF/EPS`) with SHA-256 and mtime verification.
+ */
+export function buildPortableAssetManifest(
+  assets: readonly PortableAssetBundleInput[],
+): PortableAssetManifestEntry[] {
+  const byName = new Map<string, PortableAssetManifestEntry>();
+  for (const asset of assets) {
+    const entry = validatePortableAssetEntry(asset);
+    const existing = byName.get(entry.name);
+    if (existing) {
+      if (!matchesSharedManifestEntry(existing, entry)) throw new Error('CONFLICTING_SHARED_ASSET');
+      continue;
+    }
+    byName.set(entry.name, entry);
+  }
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 export async function buildLinkedCopy(
