@@ -10,6 +10,7 @@ import JSZip from 'jszip';
 import {
   SCHEMA_VERSION,
   digestIssueCompositionProposal,
+  type IdmlInspectionReport,
   type IssueCompositionEmphasisStyleMappings,
 } from '../packages/contracts/src/index.ts';
 import {
@@ -35,6 +36,7 @@ import {
   OVERFLOW_SAFE_V1_PROFILE_CONTENT,
   OVERFLOW_SAFE_V1_PROFILE_REF,
 } from '../src/server/overflow-composition-profile.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const EMPHASIS_MAPPINGS: IssueCompositionEmphasisStyleMappings = {
@@ -133,47 +135,59 @@ async function buildPartialEmphasisDocx(): Promise<Buffer> {
   `);
 }
 
-async function setupServerFixture(
-  t: test.TestContext,
-  input: { idmlBytes: Buffer; docxBytes: Buffer; withOverflowProfile?: boolean },
-) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-run-fidelity-'));
-  t.after(async () => rm(root, { recursive: true, force: true }));
-  const dataRoot = path.join(root, 'runtime');
-  const repository = await createLeasedTestProjectRepository(dataRoot);
-  t.after(async () => {
-    await releaseLeasedTestProjectRepository(repository);
-  });
-  await repository.ensureInitialized();
-  const project = repository.createProject({ name: 'Run Fidelity Synthetic', publicationTitle: 'FolioWeave' });
-  const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', input.idmlBytes, false);
-  const docx = await repository.ingestBuffer(project.projectId, 'article.docx', input.docxBytes, false);
-  assert.ok(idml.idmlReport);
-  assert.ok(docx.article);
-  const activeStory = idml.idmlReport.stories.find((story) => story.isActive && story.editSafety === 'safe-editable');
-  assert.ok(activeStory);
+async function buildMultiPagePartialEmphasisDocx(baseDocxBuffer: Buffer): Promise<Buffer> {
+  const docxZip = await JSZip.loadAsync(baseDocxBuffer);
+  let docXml = await docxZip.file('word/document.xml')!.async('string');
+  const bodyCloseIdx = docXml.lastIndexOf('</w:body>');
+  assert.ok(bodyCloseIdx > 0);
+  const partialParagraph = `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>` +
+    `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Söyleşi: </w:t></w:r>` +
+    `<w:r><w:t xml:space="preserve">Boğaz kıyısında </w:t></w:r>` +
+    `<w:r><w:rPr><w:i/></w:rPr><w:t>italik kesit</w:t></w:r>` +
+    `<w:r><w:t xml:space="preserve">, </w:t></w:r>` +
+    `<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>altı çizili not</w:t></w:r>` +
+    `<w:r><w:t xml:space="preserve"> ve </w:t></w:r>` +
+    `<w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>kalın italik vurgu</w:t></w:r>` +
+    `<w:r><w:t> korunur.</w:t></w:r></w:p>` +
+    `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t>Tamamen italik gövde paragrafı.</w:t></w:r></w:p>`;
+  docXml = docXml.slice(0, bodyCloseIdx) + partialParagraph + docXml.slice(bodyCloseIdx);
+  docxZip.file('word/document.xml', docXml);
+  return docxZip.generateAsync({ type: 'nodebuffer' });
+}
 
-  const initialPlan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+function seedIssuePlanForArticle(
+  repository: ProjectRepository,
+  input: { projectId: string; idmlFileId: string; storyId: string; articleId: string; withOverflowProfile?: boolean },
+) {
+  const initialPlan = repository.getWorkspaceSnapshot(input.projectId)!.issuePlans[0]!;
   const plan = {
     ...initialPlan,
     version: initialPlan.version + 1,
     updatedAt: new Date().toISOString(),
     ...(input.withOverflowProfile ? { compositionProfileRef: OVERFLOW_SAFE_V1_PROFILE_REF } : {}),
     articles: [{
-      articleId: docx.article.articleId,
+      articleId: input.articleId,
       position: 1,
       sectionLabel: 'Feature',
       archetypeCandidates: ['synthetic'],
       estimatedPages: { min: 1, max: 3, source: 'heuristic-unmeasured' as const },
-      targetIssueFileId: idml.file.fileId,
-      targetStoryId: activeStory.storyId,
+      targetIssueFileId: input.idmlFileId,
+      targetStoryId: input.storyId,
       bindingStatus: 'confirmed' as const,
       locked: false,
       reviewRequired: false,
     }],
   };
   repository.saveIssuePlan(plan);
+  return plan;
+}
 
+async function startRunFidelityServer(
+  t: test.TestContext,
+  root: string,
+  dataRoot: string,
+  repository: ProjectRepository,
+) {
   const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts'));
   const jobStore = new NativeJobStore(path.join(root, 'jobs'));
   const approvalStore = new LocalApprovalStore(path.join(root, 'runtime', 'approvals.json'));
@@ -195,7 +209,36 @@ async function setupServerFixture(
   });
   const target = await listen(app);
   t.after(async () => new Promise<void>((resolve, reject) => target.server.close((err) => err ? reject(err) : resolve())));
+  return { artifactStore, jobStore, baseUrl: target.baseUrl };
+}
 
+async function setupServerFixture(
+  t: test.TestContext,
+  input: { idmlBytes: Buffer; docxBytes: Buffer; withOverflowProfile?: boolean },
+) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-run-fidelity-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'runtime');
+  const repository = await createLeasedTestProjectRepository(dataRoot);
+  t.after(async () => { await releaseLeasedTestProjectRepository(repository); });
+  await repository.ensureInitialized();
+
+  const project = repository.createProject({ name: 'Run Fidelity Synthetic', publicationTitle: 'FolioWeave' });
+  const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', input.idmlBytes, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'article.docx', input.docxBytes, false);
+  assert.ok(idml.idmlReport);
+  assert.ok(docx.article);
+  const activeStory = idml.idmlReport.stories.find((story) => story.isActive && story.editSafety === 'safe-editable');
+  assert.ok(activeStory);
+
+  const plan = seedIssuePlanForArticle(repository, {
+    projectId: project.projectId,
+    idmlFileId: idml.file.fileId,
+    storyId: activeStory.storyId,
+    articleId: docx.article.articleId,
+    withOverflowProfile: input.withOverflowProfile,
+  });
+  const serverEnv = await startRunFidelityServer(t, root, dataRoot, repository);
   const pStyles = new Map(idml.idmlReport.styles.filter((s) => s.kind === 'paragraph').map((s) => [s.name, s.styleId]));
   const roleStyleMappings = [...new Set(docx.article.segments.map((segment) => segment.role))].map((role) => ({
     role,
@@ -206,22 +249,134 @@ async function setupServerFixture(
     sourceFileId: docx.file.fileId,
     fileName: 'composition-source.docx',
   });
-  const lossReportDigest = computeDocxLossReportDigest(compiled.lossReport);
-
   return {
     root,
     repository,
-    artifactStore,
-    jobStore,
+    ...serverEnv,
     project,
     idml,
     docx,
     activeStory,
     plan,
     roleStyleMappings,
-    lossReportDigest,
-    baseUrl: target.baseUrl,
+    lossReportDigest: computeDocxLossReportDigest(compiled.lossReport),
   };
+}
+
+type ServerFixtureEnv = Awaited<ReturnType<typeof setupServerFixture>>;
+
+async function buildSignedCompositionRequest(
+  env: ServerFixtureEnv,
+  options: {
+    idempotencyKey: string;
+    emphasisStyleMappings?: IssueCompositionEmphasisStyleMappings;
+    roleStyleMappings?: ServerFixtureEnv['roleStyleMappings'];
+    producer?: 'overflow-safe-v1';
+    profileRef?: typeof OVERFLOW_SAFE_V1_PROFILE_REF;
+  },
+) {
+  const unsigned = {
+    schemaVersion: SCHEMA_VERSION,
+    projectId: env.project.projectId,
+    idmlSourceFileId: env.idml.file.fileId,
+    idmlSourceSha256: env.idml.file.sha256,
+    planId: env.plan.planId,
+    planVersion: env.plan.version,
+    mode: 'single' as const,
+    ...(options.producer ? { producer: options.producer } : {}),
+    ...(options.profileRef ? { profileRef: options.profileRef } : {}),
+    articles: [{
+      articleId: env.docx.article!.articleId,
+      docxFileId: env.docx.file.fileId,
+      docxSha256: env.docx.file.sha256,
+      targetStoryId: env.activeStory.storyId,
+      lossReportDigest: env.lossReportDigest,
+      roleStyleMappings: options.roleStyleMappings ?? env.roleStyleMappings,
+      ...(options.emphasisStyleMappings !== undefined ? { emphasisStyleMappings: options.emphasisStyleMappings } : {}),
+      blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId,
+        orderIndex,
+        role: segment.role,
+        preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: options.idempotencyKey,
+  };
+  return { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
+}
+
+async function postComposeIdml(env: ServerFixtureEnv, request: Record<string, unknown>): Promise<Response> {
+  return fetch(`${env.baseUrl}/api/issue-plans/${encodeURIComponent(env.plan.planId)}/compose-idml`, {
+    method: 'POST',
+    headers: { Origin: env.baseUrl, 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+}
+
+async function downloadOutputBuffer(baseUrl: string, downloadUrl: string): Promise<Buffer> {
+  const downloaded = await fetch(`${baseUrl}${downloadUrl}`);
+  assert.equal(downloaded.status, 200);
+  return Buffer.from(await downloaded.arrayBuffer());
+}
+
+async function extractStoryParagraphsFromIdml(idmlBuffer: Buffer, storyFilePath: string) {
+  const zip = await JSZip.loadAsync(idmlBuffer);
+  return extractStoryParagraphsFromXml(await zip.file(storyFilePath)!.async('string'));
+}
+
+async function assertCompositionRefused(response: Response, codePattern: RegExp): Promise<void> {
+  assert.equal(response.status, 422);
+  const body = await response.json() as { error: string; refusalCode?: string };
+  assert.match(body.refusalCode ?? body.error, codePattern);
+}
+
+function solveSingleStoryOverflowLayout(
+  report: IdmlInspectionReport,
+  story: IdmlInspectionReport['stories'][number],
+  blocks: EditorialFlowBlock[],
+) {
+  const initialFrame = report.textFrames.find((f) => f.parentStoryId === story.storyId && f.isVisible)!;
+  const spread = report.spreads.find((s) => s.spreadId === initialFrame.spreadId)!;
+  const page = spread.pages.find((p) => p.pageId === initialFrame.pageId)!;
+  const frameWidthPt = Number((initialFrame.bounds!.right - initialFrame.bounds!.left).toFixed(4));
+  const frameHeightPt = Number((initialFrame.bounds!.bottom - initialFrame.bounds!.top).toFixed(4));
+  const pageWidthPt = Number((page.rawBounds!.right - page.rawBounds!.left).toFixed(4));
+  const pageHeightPt = Number((page.rawBounds!.bottom - page.rawBounds!.top).toFixed(4));
+
+  return solveOverflowLayout({
+    storyId: story.storyId,
+    blocks,
+    initialFrames: [{
+      frameId: initialFrame.frameId,
+      pageIndex: 0,
+      pageId: initialFrame.pageId!,
+      spreadId: initialFrame.spreadId!,
+      widthPt: frameWidthPt,
+      heightPt: frameHeightPt,
+      columnCount: initialFrame.columnCount ?? 1,
+      columnGutterPt: 0,
+      topPt: initialFrame.bounds!.top,
+      leftPt: initialFrame.bounds!.left,
+      pageBoundsPt: page.rawBounds!,
+    }],
+    typography: {
+      ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography,
+      marginsPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt },
+      insetPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt },
+    },
+    existingTotalPageCount: report.counts.pages,
+    pageBoundsPt: page.rawBounds!,
+    planRevision: 1,
+    sourceDocumentSha256: report.sha256,
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 3,
+      targetPageBudget: 4,
+      templatePageGeometry: { pageWidthPt, pageHeightPt, frameWidthPt, frameHeightPt, columnCount: 1, columnGutterPt: 0 },
+    },
+  });
 }
 
 test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs and mixed role emphasis and passes QC', async (t) => {
@@ -231,38 +386,11 @@ test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs a
   const docxCopy = Buffer.from(docxBytes);
   const env = await setupServerFixture(t, { idmlBytes, docxBytes });
 
-  const unsigned = {
-    schemaVersion: SCHEMA_VERSION,
-    projectId: env.project.projectId,
-    idmlSourceFileId: env.idml.file.fileId,
-    idmlSourceSha256: env.idml.file.sha256,
-    planId: env.plan.planId,
-    planVersion: env.plan.version,
-    mode: 'single' as const,
-    articles: [{
-      articleId: env.docx.article!.articleId,
-      docxFileId: env.docx.file.fileId,
-      docxSha256: env.docx.file.sha256,
-      targetStoryId: env.activeStory.storyId,
-      lossReportDigest: env.lossReportDigest,
-      roleStyleMappings: env.roleStyleMappings,
-      emphasisStyleMappings: EMPHASIS_MAPPINGS,
-      blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
-        sourceBlockId: segment.sourceBlockId,
-        orderIndex,
-        role: segment.role,
-        preservationStatus: segment.preservationStatus,
-      })),
-    }],
+  const request = await buildSignedCompositionRequest(env, {
     idempotencyKey: 'run-fidelity-existing-story-001',
-  };
-  const request = { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
-
-  const response = await fetch(`${env.baseUrl}/api/issue-plans/${encodeURIComponent(env.plan.planId)}/compose-idml`, {
-    method: 'POST',
-    headers: { Origin: env.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
+    emphasisStyleMappings: EMPHASIS_MAPPINGS,
   });
+  const response = await postComposeIdml(env, request);
   assert.equal(response.status, 201, await response.clone().text());
   const body = await response.json() as {
     composition: { classification: string; nativeLayoutVerified: boolean; derivativeSha256: string };
@@ -273,15 +401,10 @@ test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs a
   assert.equal(body.composition.nativeLayoutVerified, false);
   assert.equal(body.nativeLayoutVerified, false);
 
-  const downloaded = await fetch(`${env.baseUrl}${body.idmlDownloadUrl}`);
-  assert.equal(downloaded.status, 200);
-  const outputBuffer = Buffer.from(await downloaded.arrayBuffer());
+  const outputBuffer = await downloadOutputBuffer(env.baseUrl, body.idmlDownloadUrl);
   assert.equal(crypto.createHash('sha256').update(outputBuffer).digest('hex'), body.composition.derivativeSha256);
 
-  // Independently verify Story XML CharacterStyleRange nodes and validateIssueCompositionOutput.
-  const outputZip = await JSZip.loadAsync(outputBuffer);
-  const outputStoryXml = await outputZip.file(env.activeStory.filePath)!.async('string');
-  const extracted = extractStoryParagraphsFromXml(outputStoryXml);
+  const extracted = await extractStoryParagraphsFromIdml(outputBuffer, env.activeStory.filePath);
   assert.equal(extracted.length, 4);
   assert.deepEqual(extracted[1]!.characterRuns, [
     { text: 'Moderatör: ', characterStyleId: 'CharacterStyle/Konusmaci_Kalin' },
@@ -300,23 +423,13 @@ test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs a
     storyId: env.activeStory.storyId,
     paragraphs: [
       { text: 'Kıyı Belleği ve Yeni Eşikler', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
-      {
-        text: extracted[1]!.text,
-        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
-        characterRuns: extracted[1]!.characterRuns,
-      },
-      {
-        text: extracted[2]!.text,
-        paragraphStyleId: 'ParagraphStyle/Govde_Metin',
-        characterRuns: [{ text: extracted[2]!.text, characterStyleId: 'CharacterStyle/Vurgu_Italik' }],
-      },
+      { text: extracted[1]!.text, paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterRuns: extracted[1]!.characterRuns },
+      { text: extracted[2]!.text, paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterRuns: [{ text: extracted[2]!.text, characterStyleId: 'CharacterStyle/Vurgu_Italik' }] },
       { text: extracted[3]!.text, paragraphStyleId: 'ParagraphStyle/Govde_Metin' },
     ],
   }]);
   assert.equal(qc.status, 'passed');
   assert.equal(qc.nativeLayoutVerified, false);
-
-  // Source bytes remain immutable.
   assert.deepEqual(env.repository.getFileBuffer(env.idml.file.fileId), idmlCopy);
   assert.deepEqual(env.repository.getFileBuffer(env.docx.file.fileId), docxCopy);
 });
@@ -324,60 +437,16 @@ test('existing-story-v1 composes partial bold/italic/underline/boldItalic runs a
 test('overflow-safe-v1 composes multi-page Turkish manuscript with partial/mixed emphasis across continuation frames', async (t) => {
   const pair = await buildTurkishMultiPageSyntheticPair();
   const idmlBytes = await withFullEmphasisCharacterStyles(pair.baseIdmlBuffer);
-  // Inject partial bold, italic, underline, boldItalic runs and an all-italic body paragraph into the multi-page DOCX.
-  const docxZip = await JSZip.loadAsync(pair.docxBuffer);
-  let docXml = await docxZip.file('word/document.xml')!.async('string');
-  const bodyCloseIdx = docXml.lastIndexOf('</w:body>');
-  assert.ok(bodyCloseIdx > 0);
-  const partialParagraph = `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr>` +
-    `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Söyleşi: </w:t></w:r>` +
-    `<w:r><w:t xml:space="preserve">Boğaz kıyısında </w:t></w:r>` +
-    `<w:r><w:rPr><w:i/></w:rPr><w:t>italik kesit</w:t></w:r>` +
-    `<w:r><w:t xml:space="preserve">, </w:t></w:r>` +
-    `<w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>altı çizili not</w:t></w:r>` +
-    `<w:r><w:t xml:space="preserve"> ve </w:t></w:r>` +
-    `<w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>kalın italik vurgu</w:t></w:r>` +
-    `<w:r><w:t> korunur.</w:t></w:r></w:p>` +
-    `<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t>Tamamen italik gövde paragrafı.</w:t></w:r></w:p>`;
-  docXml = docXml.slice(0, bodyCloseIdx) + partialParagraph + docXml.slice(bodyCloseIdx);
-  docxZip.file('word/document.xml', docXml);
-  const docxBytes = await docxZip.generateAsync({ type: 'nodebuffer' });
-
+  const docxBytes = await buildMultiPagePartialEmphasisDocx(pair.docxBuffer);
   const env = await setupServerFixture(t, { idmlBytes, docxBytes, withOverflowProfile: true });
-  const unsigned = {
-    schemaVersion: SCHEMA_VERSION,
-    projectId: env.project.projectId,
-    idmlSourceFileId: env.idml.file.fileId,
-    idmlSourceSha256: env.idml.file.sha256,
-    planId: env.plan.planId,
-    planVersion: env.plan.version,
-    mode: 'single' as const,
-    producer: 'overflow-safe-v1' as const,
-    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
-    articles: [{
-      articleId: env.docx.article!.articleId,
-      docxFileId: env.docx.file.fileId,
-      docxSha256: env.docx.file.sha256,
-      targetStoryId: env.activeStory.storyId,
-      lossReportDigest: env.lossReportDigest,
-      roleStyleMappings: env.roleStyleMappings,
-      emphasisStyleMappings: EMPHASIS_MAPPINGS,
-      blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
-        sourceBlockId: segment.sourceBlockId,
-        orderIndex,
-        role: segment.role,
-        preservationStatus: segment.preservationStatus,
-      })),
-    }],
-    idempotencyKey: 'run-fidelity-overflow-safe-001',
-  };
-  const request = { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
 
-  const response = await fetch(`${env.baseUrl}/api/issue-plans/${encodeURIComponent(env.plan.planId)}/compose-idml`, {
-    method: 'POST',
-    headers: { Origin: env.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
+  const request = await buildSignedCompositionRequest(env, {
+    idempotencyKey: 'run-fidelity-overflow-safe-001',
+    producer: 'overflow-safe-v1',
+    profileRef: OVERFLOW_SAFE_V1_PROFILE_REF,
+    emphasisStyleMappings: EMPHASIS_MAPPINGS,
   });
+  const response = await postComposeIdml(env, request);
   assert.equal(response.status, 201, await response.clone().text());
   const body = await response.json() as {
     composition: {
@@ -392,17 +461,14 @@ test('overflow-safe-v1 composes multi-page Turkish manuscript with partial/mixed
   assert.ok(body.composition.producerBinding.totalPagesUsed >= 2);
   assert.ok(body.composition.producerBinding.totalFramesUsed >= 2);
 
-  const downloaded = await fetch(`${env.baseUrl}${body.idmlDownloadUrl}`);
-  assert.equal(downloaded.status, 200);
-  const outputBuffer = Buffer.from(await downloaded.arrayBuffer());
+  const outputBuffer = await downloadOutputBuffer(env.baseUrl, body.idmlDownloadUrl);
   const outputReport = await inspectIdmlBuffer(outputBuffer, { fileId: 'overflow-out', fileName: 'overflow-out.idml' });
   const flow = analyzeStoryFlows(outputReport).find((item) => item.storyId === env.activeStory.storyId);
   assert.ok(flow && flow.status === 'verified-structural-chain');
   assert.ok(flow.orderedFrameIds.length >= 2);
 
   const outputStory = outputReport.stories.find((story) => story.storyId === env.activeStory.storyId)!;
-  const outputZip = await JSZip.loadAsync(outputBuffer);
-  const extracted = extractStoryParagraphsFromXml(await outputZip.file(outputStory.filePath)!.async('string'));
+  const extracted = await extractStoryParagraphsFromIdml(outputBuffer, outputStory.filePath);
   const mixedParagraph = extracted.find((p) => p.text.startsWith('Söyleşi: '));
   assert.ok(mixedParagraph);
   assert.deepEqual(mixedParagraph.characterRuns, [
@@ -422,70 +488,33 @@ test('overflow-safe-v1 composes multi-page Turkish manuscript with partial/mixed
 
 test('IssueCompositionService rejects unmapped emphasis combinations and invalid IDML character style IDs before job creation', async (t) => {
   const idmlBytes = await withFullEmphasisCharacterStyles(await buildSyntheticIdmlBuffer('minimal-valid'));
-  const partialDocx = await buildPartialEmphasisDocx();
-  const env = await setupServerFixture(t, { idmlBytes, docxBytes: partialDocx });
+  const env = await setupServerFixture(t, { idmlBytes, docxBytes: await buildPartialEmphasisDocx() });
 
-  const postWithEmphasis = async (
-    idempotencyKey: string,
-    emphasisStyleMappings?: IssueCompositionEmphasisStyleMappings,
-  ) => {
-    const unsigned = {
-      schemaVersion: SCHEMA_VERSION,
-      projectId: env.project.projectId,
-      idmlSourceFileId: env.idml.file.fileId,
-      idmlSourceSha256: env.idml.file.sha256,
-      planId: env.plan.planId,
-      planVersion: env.plan.version,
-      mode: 'single' as const,
-      articles: [{
-        articleId: env.docx.article!.articleId,
-        docxFileId: env.docx.file.fileId,
-        docxSha256: env.docx.file.sha256,
-        targetStoryId: env.activeStory.storyId,
-        lossReportDigest: env.lossReportDigest,
-        roleStyleMappings: env.roleStyleMappings,
-        ...(emphasisStyleMappings !== undefined ? { emphasisStyleMappings } : {}),
-        blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
-          sourceBlockId: segment.sourceBlockId,
-          orderIndex,
-          role: segment.role,
-          preservationStatus: segment.preservationStatus,
-        })),
-      }],
-      idempotencyKey,
-    };
-    const request = { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
-    return fetch(`${env.baseUrl}/api/issue-plans/${encodeURIComponent(env.plan.planId)}/compose-idml`, {
-      method: 'POST',
-      headers: { Origin: env.baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    });
-  };
-
-  // Missing boldItalic mapping
-  const missingEmphasis = await postWithEmphasis('reject-missing-emphasis-001', {
-    bold: EMPHASIS_MAPPINGS.bold,
-    italic: EMPHASIS_MAPPINGS.italic,
-    underline: EMPHASIS_MAPPINGS.underline,
+  const missingEmphasisReq = await buildSignedCompositionRequest(env, {
+    idempotencyKey: 'reject-missing-emphasis-001',
+    emphasisStyleMappings: {
+      bold: EMPHASIS_MAPPINGS.bold,
+      italic: EMPHASIS_MAPPINGS.italic,
+      underline: EMPHASIS_MAPPINGS.underline,
+    },
   });
-  assert.equal(missingEmphasis.status, 422);
-  const missingEmphasisBody = await missingEmphasis.json() as { error: string; refusalCode?: string };
-  assert.match(missingEmphasisBody.refusalCode ?? missingEmphasisBody.error, /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/);
+  await assertCompositionRefused(
+    await postComposeIdml(env, missingEmphasisReq),
+    /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/,
+  );
 
-  // Invalid IDML character style ID
-  const invalidStyle = await postWithEmphasis('reject-invalid-style-001', {
-    ...EMPHASIS_MAPPINGS,
-    bold: 'CharacterStyle/DoesNotExist',
+  const invalidStyleReq = await buildSignedCompositionRequest(env, {
+    idempotencyKey: 'reject-invalid-style-001',
+    emphasisStyleMappings: { ...EMPHASIS_MAPPINGS, bold: 'CharacterStyle/DoesNotExist' },
   });
-  assert.equal(invalidStyle.status, 422);
-  const invalidStyleBody = await invalidStyle.json() as { error: string; refusalCode?: string };
-  assert.match(invalidStyleBody.refusalCode ?? invalidStyleBody.error, /COMPOSITION_CHARACTER_STYLE_INVALID/);
+  await assertCompositionRefused(
+    await postComposeIdml(env, invalidStyleReq),
+    /COMPOSITION_CHARACTER_STYLE_INVALID/,
+  );
 
-  // No jobs or derivative artifacts created
   assert.equal((await env.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
   assert.equal(env.repository.listIssueCompositions(env.project.projectId).length, 0);
 
-  // Unmapped bold+underline combination
   const boldUnderlineDocx = await buildDocxFromBodyXml(`
     <w:p>
       <w:pPr><w:pStyle w:val="Normal"/></w:pPr>
@@ -494,40 +523,14 @@ test('IssueCompositionService rejects unmapped emphasis combinations and invalid
     </w:p>
   `);
   const envCombo = await setupServerFixture(t, { idmlBytes, docxBytes: boldUnderlineDocx });
-  const comboUnsigned = {
-    schemaVersion: SCHEMA_VERSION,
-    projectId: envCombo.project.projectId,
-    idmlSourceFileId: envCombo.idml.file.fileId,
-    idmlSourceSha256: envCombo.idml.file.sha256,
-    planId: envCombo.plan.planId,
-    planVersion: envCombo.plan.version,
-    mode: 'single' as const,
-    articles: [{
-      articleId: envCombo.docx.article!.articleId,
-      docxFileId: envCombo.docx.file.fileId,
-      docxSha256: envCombo.docx.file.sha256,
-      targetStoryId: envCombo.activeStory.storyId,
-      lossReportDigest: envCombo.lossReportDigest,
-      roleStyleMappings: envCombo.roleStyleMappings,
-      emphasisStyleMappings: EMPHASIS_MAPPINGS,
-      blocks: envCombo.docx.article!.segments.map((segment, orderIndex) => ({
-        sourceBlockId: segment.sourceBlockId,
-        orderIndex,
-        role: segment.role,
-        preservationStatus: segment.preservationStatus,
-      })),
-    }],
+  const comboReq = await buildSignedCompositionRequest(envCombo, {
     idempotencyKey: 'reject-bold-underline-001',
-  };
-  const comboReq = { ...comboUnsigned, proposalDigest: await digestIssueCompositionProposal(comboUnsigned) };
-  const comboRes = await fetch(`${envCombo.baseUrl}/api/issue-plans/${encodeURIComponent(envCombo.plan.planId)}/compose-idml`, {
-    method: 'POST',
-    headers: { Origin: envCombo.baseUrl, 'Content-Type': 'application/json' },
-    body: JSON.stringify(comboReq),
+    emphasisStyleMappings: EMPHASIS_MAPPINGS,
   });
-  assert.equal(comboRes.status, 422);
-  const comboBody = await comboRes.json() as { error: string; refusalCode?: string };
-  assert.match(comboBody.refusalCode ?? comboBody.error, /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/);
+  await assertCompositionRefused(
+    await postComposeIdml(envCombo, comboReq),
+    /COMPOSITION_(CHARACTER|EMPHASIS)_STYLE_MAPPING_REQUIRED/,
+  );
   assert.equal((await envCombo.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
 });
 
@@ -593,44 +596,16 @@ for (const unsupportedCase of unsupportedCases) {
     const pStyles = new Map(env.idml.idmlReport!.styles.filter((s) => s.kind === 'paragraph').map((s) => [s.name, s.styleId]));
     const fallbackStyle = pStyles.get('Govde_Metin')!;
 
-    const unsigned = {
-      schemaVersion: SCHEMA_VERSION,
-      projectId: env.project.projectId,
-      idmlSourceFileId: env.idml.file.fileId,
-      idmlSourceSha256: env.idml.file.sha256,
-      planId: env.plan.planId,
-      planVersion: env.plan.version,
-      mode: 'single' as const,
-      articles: [{
-        articleId: env.docx.article!.articleId,
-        docxFileId: env.docx.file.fileId,
-        docxSha256: env.docx.file.sha256,
-        targetStoryId: env.activeStory.storyId,
-        lossReportDigest: env.lossReportDigest,
-        roleStyleMappings: [...new Set(env.docx.article!.segments.map((segment) => segment.role))].map((role) => ({
-          role,
-          paragraphStyleId: fallbackStyle,
-        })),
-        emphasisStyleMappings: EMPHASIS_MAPPINGS,
-        blocks: env.docx.article!.segments.map((segment, orderIndex) => ({
-          sourceBlockId: segment.sourceBlockId,
-          orderIndex,
-          role: segment.role,
-          preservationStatus: segment.preservationStatus,
-        })),
-      }],
+    const request = await buildSignedCompositionRequest(env, {
       idempotencyKey: `reject-unsupported-${unsupportedCase.name.replace(/\s+/g, '-')}`,
-    };
-    const request = { ...unsigned, proposalDigest: await digestIssueCompositionProposal(unsigned) };
-    const response = await fetch(`${env.baseUrl}/api/issue-plans/${encodeURIComponent(env.plan.planId)}/compose-idml`, {
-      method: 'POST',
-      headers: { Origin: env.baseUrl, 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
+      emphasisStyleMappings: EMPHASIS_MAPPINGS,
+      roleStyleMappings: [...new Set(env.docx.article!.segments.map((segment) => segment.role))].map((role) => ({
+        role,
+        paragraphStyleId: fallbackStyle,
+      })),
     });
-    assert.equal(response.status, 422);
-    const body = await response.json() as { error: string; refusalCode?: string };
-    assert.match(
-      body.refusalCode ?? body.error,
+    await assertCompositionRefused(
+      await postComposeIdml(env, request),
       /^COMPOSITION_(CAPABILITY_DISABLED|TRACKED_REVISIONS_UNSUPPORTED|DOCX_FIDELITY_UNSUPPORTED|DOCX_FORMAT_OR_REVISION_UNSUPPORTED|CHARACTER_STYLE_MAPPING_REQUIRED):/,
     );
     assert.equal((await env.artifactStore.list()).filter((a) => a.kind === 'derivative').length, 0);
@@ -642,52 +617,11 @@ test('composeMultiFrameIdmlFromOverflowLayout preserves characterRuns from both 
   const idmlBytes = await withFullEmphasisCharacterStyles(await buildSyntheticIdmlBuffer('turkish-multipage-base'));
   const report = await inspectIdmlBuffer(idmlBytes, { fileId: 'mf-base', fileName: 'mf-base.idml' });
   const story = report.stories.find((s) => s.isActive && s.editSafety === 'safe-editable')!;
-  const initialFrame = report.textFrames.find((f) => f.parentStoryId === story.storyId && f.isVisible)!;
-  const spread = report.spreads.find((s) => s.spreadId === initialFrame.spreadId)!;
-  const page = spread.pages.find((p) => p.pageId === initialFrame.pageId)!;
-  const frameWidthPt = Number((initialFrame.bounds!.right - initialFrame.bounds!.left).toFixed(4));
-  const frameHeightPt = Number((initialFrame.bounds!.bottom - initialFrame.bounds!.top).toFixed(4));
-  const pageWidthPt = Number((page.rawBounds!.right - page.rawBounds!.left).toFixed(4));
-  const pageHeightPt = Number((page.rawBounds!.bottom - page.rawBounds!.top).toFixed(4));
-
   const blocks: EditorialFlowBlock[] = [
     { sourceBlockId: 'b-1', orderIndex: 0, role: 'headline', text: 'Başlık Satırı', styleName: 'Title', headingLevel: 1 },
     { sourceBlockId: 'b-2', orderIndex: 1, role: 'body', text: 'Kalın ve italik vurgu.', styleName: 'Normal', headingLevel: null },
   ];
-  const layout = solveOverflowLayout({
-    storyId: story.storyId,
-    blocks,
-    initialFrames: [{
-      frameId: initialFrame.frameId,
-      pageIndex: 0,
-      pageId: initialFrame.pageId!,
-      spreadId: initialFrame.spreadId!,
-      widthPt: frameWidthPt,
-      heightPt: frameHeightPt,
-      columnCount: initialFrame.columnCount ?? 1,
-      columnGutterPt: 0,
-      topPt: initialFrame.bounds!.top,
-      leftPt: initialFrame.bounds!.left,
-      pageBoundsPt: page.rawBounds!,
-    }],
-    typography: {
-      ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography,
-      marginsPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.marginsPt },
-      insetPt: { ...OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography.insetPt },
-    },
-    existingTotalPageCount: report.counts.pages,
-    pageBoundsPt: page.rawBounds!,
-    planRevision: 1,
-    sourceDocumentSha256: report.sha256,
-    policy: {
-      allowFrameExpansion: false,
-      allowPageExpansion: true,
-      maxContinuationFrames: 0,
-      maxContinuationPages: 3,
-      targetPageBudget: 4,
-      templatePageGeometry: { pageWidthPt, pageHeightPt, frameWidthPt, frameHeightPt, columnCount: 1, columnGutterPt: 0 },
-    },
-  });
+  const layout = solveSingleStoryOverflowLayout(report, story, blocks);
   assert.equal(layout.status, 'fit');
 
   const expectedBodyRuns = [
@@ -697,24 +631,20 @@ test('composeMultiFrameIdmlFromOverflowLayout preserves characterRuns from both 
     { text: ' vurgu.' },
   ];
 
-  // Path 1: options.paragraphs
   const viaParagraphs = await composeMultiFrameIdmlFromOverflowLayout(idmlBytes, layout, {
     paragraphs: [
       { text: blocks[0]!.text, paragraphStyleId: 'ParagraphStyle/Baslik_Ana' },
       { text: blocks[1]!.text, paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterRuns: expectedBodyRuns },
     ],
   });
-  const zip1 = await JSZip.loadAsync(viaParagraphs.buffer);
-  const extracted1 = extractStoryParagraphsFromXml(await zip1.file(story.filePath)!.async('string'));
+  const extracted1 = await extractStoryParagraphsFromIdml(viaParagraphs.buffer, story.filePath);
   assert.deepEqual(extracted1[1]!.characterRuns, expectedBodyRuns);
 
-  // Path 2: options.resolveBlockStyle
   const viaResolver = await composeMultiFrameIdmlFromOverflowLayout(idmlBytes, layout, {
     resolveBlockStyle: (block) => block.orderIndex === 0
       ? { paragraphStyleId: 'ParagraphStyle/Baslik_Ana' }
       : { paragraphStyleId: 'ParagraphStyle/Govde_Metin', characterRuns: expectedBodyRuns },
   });
-  const zip2 = await JSZip.loadAsync(viaResolver.buffer);
-  const extracted2 = extractStoryParagraphsFromXml(await zip2.file(story.filePath)!.async('string'));
+  const extracted2 = await extractStoryParagraphsFromIdml(viaResolver.buffer, story.filePath);
   assert.deepEqual(extracted2[1]!.characterRuns, expectedBodyRuns);
 });

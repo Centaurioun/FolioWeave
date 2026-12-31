@@ -24,6 +24,7 @@ import type {
 } from '../../packages/contracts/src/index.ts';
 import { IdempotencyConflictError } from './native-job-store.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
+import { assertRequestedCharacterStylesExist } from './issue-composition-style-validation.ts';
 import {
   CompositionRefusalError,
   validateAndResolveCompiledArticle,
@@ -380,39 +381,6 @@ export class IssueCompositionService {
     throw new CompositionRefusalError(refusalCode);
   }
 
-  private assertEmphasisCharacterStylesExist(
-    articleId: string,
-    emphasisMappings: IssueCompositionRequest['articles'][number]['emphasisStyleMappings'],
-    validCharacterStyleIds: ReadonlySet<string>,
-  ): void {
-    if (!emphasisMappings) return;
-    for (const [key, value] of Object.entries(emphasisMappings)) {
-      if (typeof value === 'string' && !validCharacterStyleIds.has(value)) {
-        throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${articleId}:emphasis:${key}:${value}`);
-      }
-    }
-    const namedStyles = emphasisMappings.characterStyles;
-    if (!namedStyles) return;
-    for (const [name, styleId] of Object.entries(namedStyles)) {
-      if (!validCharacterStyleIds.has(styleId)) {
-        throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${articleId}:characterStyle:${name}:${styleId}`);
-      }
-    }
-  }
-
-  private assertRequestedCharacterStylesExist(
-    requested: IssueCompositionRequest['articles'][number],
-    validCharacterStyleIds: ReadonlySet<string>,
-  ): void {
-    const emphasisMappings = requested.emphasisStyleMappings ?? requested.compiledManuscript?.emphasisStyleMappings;
-    this.assertEmphasisCharacterStylesExist(requested.articleId, emphasisMappings, validCharacterStyleIds);
-    for (const roleMapping of requested.roleStyleMappings) {
-      if (roleMapping.characterStyleId !== undefined && !validCharacterStyleIds.has(roleMapping.characterStyleId)) {
-        throw new Error(`COMPOSITION_CHARACTER_STYLE_INVALID:${requested.articleId}:role:${roleMapping.role}:${roleMapping.characterStyleId}`);
-      }
-    }
-  }
-
   private async validate(
     request: IssueCompositionRequest,
     context: ResolvedIssueComposition,
@@ -440,7 +408,7 @@ export class IssueCompositionService {
       const binding = plan.articles.find((item) => item.articleId === requested.articleId);
       this.assertArticleAndBindingIdentity(project.projectId, sourceIdml.fileId, requested, resolved, binding);
       this.assertBlockLedgerMatches(requested, resolved.article);
-      this.assertRequestedCharacterStylesExist(requested, validCharacterStyleIds);
+      assertRequestedCharacterStylesExist(requested, validCharacterStyleIds);
       const compiled = await validateAndResolveCompiledArticle({
         reviewedTransfer: editorTransfers?.get(requested.articleId),
         article: resolved.article,
