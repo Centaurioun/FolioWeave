@@ -10,6 +10,7 @@ import {
 } from '../backup-verifier.ts';
 import {
   APP_STORE_ROOTS,
+  RESTORED_AUDIT_ARCHIVE_DIR,
   SOURCES,
   WORKSPACE,
   type LocalBackupOptions,
@@ -243,11 +244,12 @@ export async function sealStagedLocalRestore(
 
 async function scanApplicationStorePaths(params: {
   rootDir: string;
+  storeRoots: readonly string[];
   maxFiles: number;
   validatePath: (relativePath: string) => void;
   label: string;
 }): Promise<Set<string>> {
-  const { rootDir, maxFiles, validatePath, label } = params;
+  const { rootDir, storeRoots, maxFiles, validatePath, label } = params;
   const paths = new Set<string>();
 
   async function visit(currentPath: string, relativePath: string): Promise<void> {
@@ -268,10 +270,30 @@ async function scanApplicationStorePaths(params: {
     }
   }
 
-  for (const storeRoot of APP_STORE_ROOTS) {
+  for (const storeRoot of storeRoots) {
     await visit(join(rootDir, storeRoot), storeRoot);
   }
   return paths;
+}
+
+async function assertRestoredAuditPermissions(
+  rootDir: string,
+  expectedFiles: readonly BackupPayloadFileEntry[],
+  errorPrefix: string,
+): Promise<void> {
+  const auditDir = join(rootDir, RESTORED_AUDIT_ARCHIVE_DIR);
+  const dirStat = await lstat(auditDir);
+  if ((dirStat.mode & 0o777) !== 0o700) {
+    throw new Error(`${errorPrefix}: ${RESTORED_AUDIT_ARCHIVE_DIR} permissions must be 0700`);
+  }
+  const prefix = `${RESTORED_AUDIT_ARCHIVE_DIR}/`;
+  for (const entry of expectedFiles) {
+    if (!entry.path.startsWith(prefix)) continue;
+    const fileStat = await lstat(join(rootDir, ...entry.path.split('/')));
+    if ((fileStat.mode & 0o777) !== 0o400) {
+      throw new Error(`${errorPrefix}: ${entry.path} permissions must be 0400`);
+    }
+  }
 }
 
 async function verifyRestoreStateMarkerFile(params: {
@@ -319,15 +341,22 @@ export async function sealStagedApplicationRestore(
   const errorPrefix = `${label} final pre-publication integrity check failed`;
   assertPrivateOwnedDirectoryStat(await lstat(request.rootDir), `${label} root`);
 
-  const expectedRootEntries = request.restoreState
-    ? [...APP_STORE_ROOTS, request.restoreState.relativePath]
+  const hasRestoredAudit = request.expectedFiles.some(
+    (entry) => entry.path.startsWith(`${RESTORED_AUDIT_ARCHIVE_DIR}/`),
+  );
+  const storeRoots = hasRestoredAudit
+    ? [...APP_STORE_ROOTS, RESTORED_AUDIT_ARCHIVE_DIR]
     : [...APP_STORE_ROOTS];
+  const expectedRootEntries = request.restoreState
+    ? [...storeRoots, request.restoreState.relativePath]
+    : [...storeRoots];
   if (!hasExactSortedEntries(await readdir(request.rootDir), expectedRootEntries)) {
     throw new Error(`${errorPrefix}: unexpected or missing root entries`);
   }
 
   const onDiskPaths = await scanApplicationStorePaths({
     rootDir: request.rootDir,
+    storeRoots,
     maxFiles: request.maxFiles,
     validatePath: request.validatePath,
     label,
@@ -337,6 +366,10 @@ export async function sealStagedApplicationRestore(
     expectedFiles: request.expectedFiles,
     errorPrefix,
   });
+
+  if (hasRestoredAudit) {
+    await assertRestoredAuditPermissions(request.rootDir, request.expectedFiles, errorPrefix);
+  }
 
   await verifyPersistedPayloadEntries({
     expectedFiles: request.expectedFiles,

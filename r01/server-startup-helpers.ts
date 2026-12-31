@@ -115,6 +115,11 @@ function readValidatedRestoreMarker(restoreMarker: string): string | null {
   return validateRestoreMarkerPayload(parsed);
 }
 
+export function hasActiveRestoreMarker(dataRoot: string): boolean {
+  const root = path.resolve(dataRoot);
+  return readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE)) !== null;
+}
+
 export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
   const root = path.resolve(dataRoot);
   const restoredId = readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
@@ -122,6 +127,18 @@ export function resolveApprovalStorePath(dataRoot: string, configuredPath?: stri
     return path.join(root, `approval-records-restored-${restoredId}.json`);
   }
   return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
+}
+
+export function resolveExecutionAuthorityRoot(dataRoot: string, configuredRoot?: string): string {
+  if (hasActiveRestoreMarker(dataRoot)) {
+    return resolveDefaultExecutionAuthorityRoot(dataRoot);
+  }
+  return path.resolve(configuredRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot));
+}
+
+export async function loadFencedNativeApprovalKey(dataRoot: string): Promise<string | undefined> {
+  if (hasActiveRestoreMarker(dataRoot)) return undefined;
+  return loadNativeApprovalKey({ dataRoot });
 }
 
 async function isPrivateOwnedDirectory(dirPath: string): Promise<boolean> {
@@ -154,6 +171,7 @@ async function ensureAutoApprovalHmacKey(params: {
   automaticLocal: boolean;
   readOnly: boolean;
 }): Promise<string | undefined> {
+  if (hasActiveRestoreMarker(params.dataRoot)) return undefined;
   const existing = await loadNativeApprovalKey({ envKey: params.envKey, dataRoot: params.dataRoot });
   if (existing) return existing;
   if (params.readOnly || !params.automaticLocal) return undefined;
@@ -196,6 +214,7 @@ export async function initializeAutoModeAuthority(params: {
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
+  if (hasActiveRestoreMarker(params.dataRoot)) return undefined;
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,

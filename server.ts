@@ -7,7 +7,7 @@ import {
   DryRunStructuralRendererAdapter,
 } from './packages/renderer-contracts/src/index.ts';
 import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/src/index.ts';
-import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
+import { initializeNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import type { LocalApprovalStore } from './src/server/approval-store.ts';
@@ -60,8 +60,9 @@ import {
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
+  loadFencedNativeApprovalKey,
   resolveApprovalStorePath,
-  resolveDefaultExecutionAuthorityRoot,
+  resolveExecutionAuthorityRoot,
 } from './r01/server-startup-helpers.ts';
 import {
   createApiAuthMiddleware,
@@ -109,7 +110,7 @@ export function listenLocalOnly(app: express.Express, port: number, callback?: (
   return app.listen(port, LOCAL_SERVER_HOST, callback);
 }
 
-export { initializeNativeApprovalKey, resolveApprovalStorePath };
+export { initializeNativeApprovalKey, resolveApprovalStorePath, resolveExecutionAuthorityRoot };
 
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
@@ -138,9 +139,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const executionAuthorityRoot = path.resolve(
-    options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
-  );
+  const executionAuthorityRoot = resolveExecutionAuthorityRoot(dataRoot, options.executionAuthorityRoot);
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
     automaticLocal: options.automaticLocal,
@@ -452,14 +451,14 @@ async function startServer() {
   };
   try {
     const port = resolveListenPort(process.env.PORT);
-    const existingApprovalKey = await loadNativeApprovalKey({ dataRoot });
+    const existingApprovalKey = await loadFencedNativeApprovalKey(dataRoot);
     const app = await createAppServer({
       dataRoot,
       projectRepository: repository,
       port,
       ...(existingApprovalKey ? { approvalHmacKey: existingApprovalKey } : {}),
     });
-    const effectiveApprovalKey = existingApprovalKey ?? await loadNativeApprovalKey({ dataRoot });
+    const effectiveApprovalKey = existingApprovalKey ?? await loadFencedNativeApprovalKey(dataRoot);
     if (effectiveApprovalKey && process.env.FOLIOWEAVE_LEGACY_EXPORT_APPROVAL_HMAC_KEY_ENV === '1') {
       process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = effectiveApprovalKey;
     }

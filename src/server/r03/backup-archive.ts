@@ -42,6 +42,10 @@ import {
   writePrivateFile,
 } from './backup-fs.ts';
 import {
+  prepareQuiescentAuditSnapshots,
+  writePreparedAuditSnapshots,
+} from './backup-audit-export.ts';
+import {
   prepareLocalBackupSourceInventory,
   verifyPersistedApplicationPayloadForPublication,
   verifyPersistedLocalPayloadForPublication,
@@ -351,6 +355,7 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    const auditSnapshots = await prepareQuiescentAuditSnapshots(source, maxBytes);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -362,6 +367,14 @@ export async function createApplicationBackup(
       await requirePrivateDirectory(from, `${storeRoot} store`);
       await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed);
     }
+    await writePreparedAuditSnapshots({
+      payload,
+      snapshots: auditSnapshots,
+      state,
+      maxBytes,
+      maxFiles,
+      onFileHashed: options.onFileHashed,
+    });
     if (state.fileMap.size === 0) throw new Error('Application backup has no durable payload');
     if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
       throw new Error('Application backup exceeds configured file or byte limit');

@@ -1,5 +1,5 @@
 import type { Stats } from 'node:fs';
-import { lstat, mkdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
@@ -7,6 +7,7 @@ import { openExecutionAuthority } from '../execution-authority-store.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../native-approval-key.ts';
 import { NativeJobStore } from '../native-job-store.ts';
 import { streamHashPrivateFileWithIdentity } from '../backup-verifier.ts';
+import { CLAIM_JOURNAL_FILENAME, CLAIM_WRITER_LOCK_FILENAME } from '../r02/claim-journal-io.ts';
 import { APPLICATION_RESTORE_STATE, MAX_MANIFEST_BYTES } from './backup-contracts.ts';
 import {
   exists,
@@ -176,6 +177,33 @@ async function assertNoCarriedOverApprovalGrants(dataRoot: string): Promise<void
   }
 }
 
+async function assertCleanApprovalClaimsStore(dataRoot: string): Promise<void> {
+  const claimsRoot = join(dataRoot, 'approval-claims-v1');
+  if (!(await exists(claimsRoot))) return;
+  try {
+    await requirePrivateDirectory(claimsRoot, 'approval claims store');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims store is unsafe', { cause: error });
+  }
+  const entries = await readdir(claimsRoot);
+  if (entries.length === 0) return;
+  if (entries.includes(CLAIM_WRITER_LOCK_FILENAME)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims store has an active or stale writer lock');
+  }
+  if (entries.some((name) => name !== CLAIM_JOURNAL_FILENAME)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims store contains carried-over or unexpected files');
+  }
+  let journalBytes: Buffer;
+  try {
+    journalBytes = await readPrivateFile(join(claimsRoot, CLAIM_JOURNAL_FILENAME), MAX_MANIFEST_BYTES, 'approval claims journal');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims journal is unsafe', { cause: error });
+  }
+  if (journalBytes.length > 0) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: prior session approval claims must not carry over');
+  }
+}
+
 function matchesPinnedMarker(
   rechecked: { dev: number; ino: number; sizeBytes: number; sha256: string },
   marker: PinnedRestoreMarker,
@@ -206,6 +234,7 @@ export async function completeRestoreReprovision(
     await ensureAndVerifyFreshAuthority(authorityRoot, initializeIfMissing);
     await ensureAndVerifyApprovalKey(canonicalDataRoot, initializeIfMissing);
     await assertNoCarriedOverApprovalGrants(canonicalDataRoot);
+    await assertCleanApprovalClaimsStore(canonicalDataRoot);
 
     const rechecked = await streamHashPrivateFileWithIdentity(marker.markerPath, MAX_MANIFEST_BYTES, 'restore marker');
     if (!matchesPinnedMarker(rechecked, marker)) {

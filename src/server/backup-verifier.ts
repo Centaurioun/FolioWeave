@@ -21,6 +21,11 @@ import {
   requirePrivateDirectory,
   syncDirectory,
 } from './r03/backup-fs.ts';
+import {
+  verifyAuditArchiveStore,
+  type AuditArchiveDirName,
+} from './r03/backup-audit-verifier.ts';
+import { AUDIT_ARCHIVE_DIR } from './r03/backup-contracts.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
@@ -83,6 +88,7 @@ export interface VerifyApplicationPayloadOptions {
   dryRunRepositoryLoad?: boolean;
   maxDryRunBlobBytes?: number;
   onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  auditArchiveDirName?: AuditArchiveDirName;
 }
 
 export interface ApplicationPayloadNormalizationResult {
@@ -948,6 +954,14 @@ export async function verifyAndNormalizeApplicationPayload(
     maxFileBytes,
     modifiedPaths,
     addedPaths,
+  });
+
+  await verifyAuditArchiveStore({
+    payloadRoot: payload,
+    auditDirName: options.auditArchiveDirName ?? AUDIT_ARCHIVE_DIR,
+    maxFileBytes,
+    verifiedDigests: options.verifiedDigests,
+    onFileHashed: options.onFileHashed,
   });
 
   return {

@@ -8,13 +8,17 @@ import {
 } from '../project-store-contract.ts';
 import {
   APP_STORE_ROOTS,
+  AUDIT_ARCHIVE_DIR,
+  AUDIT_ARCHIVE_FILES,
   HASH,
+  RESTORED_AUDIT_ARCHIVE_DIR,
   SOURCE_ID,
   SOURCES,
   WORKSPACE,
 } from './backup-contracts.ts';
 
 const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set(APP_STORE_ROOTS);
+const AUDIT_ARCHIVE_FILE_SET: ReadonlySet<string> = new Set(AUDIT_ARCHIVE_FILES);
 const ARTIFACT_OBJECT_KINDS = new Set(['source', 'derivative', 'report']);
 const ARTIFACT_BLOB_PATTERN = /^art_[a-f0-9-]{36}\.blob$/;
 const NATIVE_JOB_FILES = new Set(['jobs.snapshot', 'jobs.journal']);
@@ -67,10 +71,22 @@ function isValidNativeJobsFilePath(parts: string[]): boolean {
   return NATIVE_JOB_FILES.has(name) || NATIVE_JOB_RECOVERY_PATTERN.test(name);
 }
 
+function isValidAuditArchiveFilePath(parts: string[]): boolean {
+  return parts.length === 1 && AUDIT_ARCHIVE_FILE_SET.has(parts[0]!);
+}
+
 const APPLICATION_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boolean> = new Map([
   ['projects-v1', isValidProjectsFilePath],
   ['artifacts-v1', isValidArtifactsFilePath],
   ['native-jobs-v1', isValidNativeJobsFilePath],
+  [AUDIT_ARCHIVE_DIR, isValidAuditArchiveFilePath],
+]);
+
+const RESTORED_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boolean> = new Map([
+  ['projects-v1', isValidProjectsFilePath],
+  ['artifacts-v1', isValidArtifactsFilePath],
+  ['native-jobs-v1', isValidNativeJobsFilePath],
+  [RESTORED_AUDIT_ARCHIVE_DIR, isValidAuditArchiveFilePath],
 ]);
 
 export function validateApplicationFilePath(value: string): void {
@@ -81,9 +97,21 @@ export function validateApplicationFilePath(value: string): void {
   }
 }
 
-function isValidApplicationDirectoryPath(target: { store: string; parts: string[] }): boolean {
-  const { store, parts } = target;
-  if (parts.length === 0) return APP_STORE_ROOT_SET.has(store);
+export function validateRestoredApplicationFilePath(value: string): void {
+  const [store, ...parts] = assertSafeApplicationRelativePath(value);
+  const validator = store ? RESTORED_STORE_VALIDATORS.get(store) : undefined;
+  if (!validator || !validator(parts)) {
+    throw new Error('Application restore contains an unsupported store path');
+  }
+}
+
+function isValidApplicationDirectoryPath(target: {
+  store: string;
+  parts: string[];
+  auditDir: string;
+}): boolean {
+  const { store, parts, auditDir } = target;
+  if (parts.length === 0) return APP_STORE_ROOT_SET.has(store) || store === auditDir;
   if (store === 'projects-v1') return parts.length === 1 && parts[0] === SOURCES;
   if (store === 'artifacts-v1' && parts[0] === 'objects') {
     return parts.length === 1 || (parts.length === 2 && ARTIFACT_OBJECT_KINDS.has(parts[1]!));
@@ -93,8 +121,14 @@ function isValidApplicationDirectoryPath(target: { store: string; parts: string[
 
 export function validateApplicationPath(value: string): void {
   const [store, ...parts] = assertSafeApplicationRelativePath(value);
-  if (store && isValidApplicationDirectoryPath({ store, parts })) return;
+  if (store && isValidApplicationDirectoryPath({ store, parts, auditDir: AUDIT_ARCHIVE_DIR })) return;
   validateApplicationFilePath(value);
+}
+
+export function validateRestoredApplicationPath(value: string): void {
+  const [store, ...parts] = assertSafeApplicationRelativePath(value);
+  if (store && isValidApplicationDirectoryPath({ store, parts, auditDir: RESTORED_AUDIT_ARCHIVE_DIR })) return;
+  validateRestoredApplicationFilePath(value);
 }
 
 export function parseWorkspace(bytes: Buffer): ValidatedPersistedWorkspace {

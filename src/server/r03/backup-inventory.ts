@@ -10,8 +10,10 @@ import {
   APP_STORE_ROOTS,
   APPLICATION_MANIFEST,
   ApplicationManifestSchema,
+  AUDIT_ARCHIVE_DIR,
   BACKUP_MANIFEST,
   BackupManifestSchema,
+  LEGACY_APP_DISPOSITIONS,
   MAX_MANIFEST_BYTES,
   SOURCES,
   WORKSPACE,
@@ -190,12 +192,28 @@ export async function validateLocalBackupInventory(
 
 async function verifyApplicationPayloadDirectories(payload: string): Promise<void> {
   await requirePrivateDirectory(payload, 'application backup payload');
-  if (!hasExactSortedEntries(await readdir(payload), APP_STORE_ROOTS)) {
+  const entries = (await readdir(payload)).sort();
+  const hasAuditArchive = entries.includes(AUDIT_ARCHIVE_DIR);
+  const expectedDirs = hasAuditArchive
+    ? [...APP_STORE_ROOTS, AUDIT_ARCHIVE_DIR]
+    : [...APP_STORE_ROOTS];
+  if (!hasExactSortedEntries(entries, expectedDirs)) {
     throw new Error('Application backup payload has missing or unexpected store roots');
   }
   for (const storeRoot of APP_STORE_ROOTS) {
     await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   }
+  if (hasAuditArchive) {
+    await requirePrivateDirectory(join(payload, AUDIT_ARCHIVE_DIR), `${AUDIT_ARCHIVE_DIR} backup store`);
+  }
+}
+
+function isSupportedDispositionSet(manifest: ApplicationManifest): boolean {
+  const serialized = JSON.stringify(manifest.stores);
+  if (serialized === JSON.stringify(APP_DISPOSITIONS)) return true;
+  const hasAuditFiles = manifest.files.some((file) => file.path.startsWith(`${AUDIT_ARCHIVE_DIR}/`));
+  if (hasAuditFiles) return false;
+  return serialized === JSON.stringify(LEGACY_APP_DISPOSITIONS);
 }
 
 function assertValidApplicationManifest(request: {
@@ -207,7 +225,7 @@ function assertValidApplicationManifest(request: {
   if (!hasMatchingManifestCounts({ manifest, maxBytes, maxFiles })) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
-  if (JSON.stringify(manifest.stores) !== JSON.stringify(APP_DISPOSITIONS)) {
+  if (!isSupportedDispositionSet(manifest)) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
 }

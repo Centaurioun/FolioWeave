@@ -15,8 +15,16 @@ export const APPLICATION_MANIFEST = 'application-backup-manifest-v1.json';
 export const APPLICATION_FORMAT = 'folioweave-application-backup-v1';
 export const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
 export const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
+export const AUDIT_ARCHIVE_DIR = 'audit-archive-v1';
+export const RESTORED_AUDIT_ARCHIVE_DIR = 'restored-audit-archive-v1';
+export const EXECUTION_AUTHORITY_AUDIT_FILE = 'execution-authority-audit-v1.json';
+export const APPROVAL_CLAIMS_AUDIT_FILE = 'approval-claims-audit-v1.json';
+export const AUDIT_ARCHIVE_FILES = [
+  EXECUTION_AUTHORITY_AUDIT_FILE,
+  APPROVAL_CLAIMS_AUDIT_FILE,
+] as const;
 
-export const APP_DISPOSITIONS = [
+export const LEGACY_APP_DISPOSITIONS = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
   { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
@@ -28,6 +36,89 @@ export const APP_DISPOSITIONS = [
   { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
   { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
 ] as const;
+
+export const APP_DISPOSITIONS = [
+  { id: 'projects', disposition: 'included-and-validated' },
+  { id: 'artifacts', disposition: 'included-and-validated' },
+  { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
+  { id: 'native-job-writer-lock', disposition: 'refuse-if-present' },
+  { id: 'approvals', disposition: 'excluded-reauthorize' },
+  { id: 'execution-authority', disposition: 'excluded-live-audit-exported' },
+  { id: 'approval-claims', disposition: 'excluded-live-audit-exported' },
+  { id: 'approval-hmac-key', disposition: 'excluded-reprovision-required' },
+  { id: 'native-discovery', disposition: 'excluded-recreate-empty' },
+  { id: 'native-materializations', disposition: 'excluded-regenerable-copies' },
+  { id: 'native-worker-locks', disposition: 'excluded-ephemeral' },
+  { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
+  { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
+] as const;
+
+export const ExecutionAuthorityAuditRunSchema = z.object({
+  runId: z.string().min(1).max(200),
+  productionRunId: z.string().min(1).max(200),
+  actorId: z.string().min(1).max(200),
+  scopeDigest: z.string().regex(HASH),
+  state: z.enum(['succeeded', 'failed', 'retired']),
+  retirementDigest: z.string().regex(HASH).nullable(),
+}).strict();
+
+export const ExecutionAuthorityAuditRetirementSchema = z.object({
+  retirementDigest: z.string().regex(HASH),
+  runId: z.string().min(1).max(200),
+  approvalId: z.string().min(1).max(200),
+  admissionId: z.string().min(1).max(200).nullable(),
+  reservationId: z.string().min(1).max(200).nullable(),
+  recordJson: z.string(),
+}).strict();
+
+export const ExecutionAuthorityAuditEventSchema = z.object({
+  seq: z.number().int().positive(),
+  at: z.number().int().nonnegative(),
+  event: z.string().min(1).max(200),
+  runId: z.string().min(1).max(200),
+  detail: z.string(),
+}).strict();
+
+export const ExecutionAuthorityAuditSnapshotSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-execution-authority-audit-v1'),
+  readOnlyForensicArchive: z.literal(true),
+  runs: z.array(ExecutionAuthorityAuditRunSchema),
+  retirements: z.array(ExecutionAuthorityAuditRetirementSchema),
+  audit: z.array(ExecutionAuthorityAuditEventSchema),
+}).strict();
+
+export const ApprovalClaimsAuditRecordSchema = z.object({
+  claimId: z.string().min(1).max(128),
+  approvalId: z.string().min(1).max(128),
+  actorId: z.string().min(1).max(128),
+  projectId: z.string().min(1).max(128),
+  idempotencyKey: z.string().min(1).max(256),
+  requestDigest: z.string().regex(HASH),
+  mode: z.enum(['mutate', 'inspect', 'compose-idml']).optional(),
+  nativeAuthorityVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+  bindingDigest: z.string().regex(HASH),
+  operationDigest: z.string().regex(HASH),
+  resolvedTargetDigest: z.string().regex(HASH),
+  sourceArtifactId: z.string().min(1).max(128),
+  expiresAt: z.string().datetime(),
+  state: z.enum(['reconciled_completed', 'reconciled_aborted', 'rejected_before_consume']),
+  sequence: z.number().int().positive(),
+  lastDigest: z.string().regex(HASH),
+  updatedAt: z.string().datetime(),
+  jobId: z.string().min(1).max(128).optional(),
+  reason: z.string().min(1).max(256).optional(),
+}).strict();
+
+export const ApprovalClaimsAuditSnapshotSchema = z.object({
+  schemaVersion: z.literal(1),
+  format: z.literal('folioweave-approval-claims-audit-v1'),
+  readOnlyForensicArchive: z.literal(true),
+  claims: z.array(ApprovalClaimsAuditRecordSchema),
+}).strict();
+
+export type ExecutionAuthorityAuditSnapshot = z.infer<typeof ExecutionAuthorityAuditSnapshotSchema>;
+export type ApprovalClaimsAuditSnapshot = z.infer<typeof ApprovalClaimsAuditSnapshotSchema>;
 
 export const LOCAL_DATA_LEASE_BOUNDARY = {
   isolationModel: 'single-user-local-os-account',
@@ -60,7 +151,9 @@ export const ApplicationManifestSchema = z.object({
   createdAt: z.string().datetime(),
   fileCount: z.number().int().positive().max(DEFAULT_MAX_FILES),
   totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
-  stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict()).length(APP_DISPOSITIONS.length),
+  stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict())
+    .min(LEGACY_APP_DISPOSITIONS.length)
+    .max(APP_DISPOSITIONS.length),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 

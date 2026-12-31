@@ -13,9 +13,11 @@ import {
 import {
   APP_STORE_ROOTS,
   APPLICATION_RESTORE_STATE,
+  AUDIT_ARCHIVE_DIR,
   BACKUP_MANIFEST,
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_FILES,
+  RESTORED_AUDIT_ARCHIVE_DIR,
   RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
@@ -32,8 +34,8 @@ import {
   requirePrivateDirectory,
   syncDirectory,
   syncTreeDirectories,
-  validateApplicationFilePath,
-  validateApplicationPath,
+  validateRestoredApplicationFilePath,
+  validateRestoredApplicationPath,
 } from './backup-fs.ts';
 import {
   validateApplicationBackupInventory,
@@ -174,6 +176,18 @@ async function stageLocalBackupFiles(
   return { verifiedDigests, expectedIdentities };
 }
 
+function mapBackupPathToStagedPath(backupRelativePath: string): {
+  stagedRelativePath: string;
+  isAuditArchive: boolean;
+} {
+  const auditPrefix = `${AUDIT_ARCHIVE_DIR}/`;
+  if (!backupRelativePath.startsWith(auditPrefix)) {
+    return { stagedRelativePath: backupRelativePath, isAuditArchive: false };
+  }
+  const fileName = backupRelativePath.slice(auditPrefix.length);
+  return { stagedRelativePath: `${RESTORED_AUDIT_ARCHIVE_DIR}/${fileName}`, isAuditArchive: true };
+}
+
 async function stageApplicationBackupFiles(
   payload: string,
   staged: string,
@@ -193,17 +207,21 @@ async function stageApplicationBackupFiles(
   const identityMap = new Map<string, FileInodeIdentity>();
   let totalBytes = 0;
   for (const file of files) {
+    const { stagedRelativePath, isAuditArchive } = mapBackupPathToStagedPath(file.path);
     const sourcePath = join(payload, ...file.path.split('/'));
-    const destinationPath = join(staged, ...file.path.split('/'));
+    const destinationPath = join(staged, ...stagedRelativePath.split('/'));
     await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
     const copied = await streamCopyAndHashPrivateFileWithIdentity(sourcePath, destinationPath, maxBytes - totalBytes, file.path);
-    onFileHashed?.({ path: file.path, phase: 'transfer' });
+    onFileHashed?.({ path: stagedRelativePath, phase: 'transfer' });
     if (copied.sizeBytes !== file.sizeBytes || copied.sha256 !== file.sha256) {
       throw new Error(`Application backup payload integrity check failed: ${file.path}`);
     }
+    if (isAuditArchive) {
+      await chmod(destinationPath, 0o400);
+    }
     totalBytes += copied.sizeBytes;
-    fileMap.set(file.path, { path: file.path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
-    identityMap.set(file.path, { dev: copied.dev, ino: copied.ino });
+    fileMap.set(stagedRelativePath, { path: stagedRelativePath, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
+    identityMap.set(stagedRelativePath, { dev: copied.dev, ino: copied.ino });
   }
   if (totalBytes !== expectedTotalBytes) {
     throw new Error('Application backup has inconsistent size metadata');
@@ -314,6 +332,7 @@ async function prepareAndSealStagedApplication(params: {
     dryRunRepositoryLoad: options.dryRunRepositoryLoad ?? true,
     maxDryRunBlobBytes: options.maxDryRunBlobBytes,
     onRepositoryDryRun: options.onRepositoryDryRun,
+    auditArchiveDirName: RESTORED_AUDIT_ARCHIVE_DIR,
   });
   await deltaRehashApplicationPaths({
     rootDir: staged,
@@ -322,7 +341,7 @@ async function prepareAndSealStagedApplication(params: {
     addedPaths: payloadVerification.addedPaths,
     maxFiles,
     maxBytes,
-    validateFilePath: validateApplicationFilePath,
+    validateFilePath: validateRestoredApplicationFilePath,
     onFileHashed: options.onFileHashed,
   });
 
@@ -346,16 +365,20 @@ async function prepareAndSealStagedApplication(params: {
     expectedTotalBytes: deltaState.totalBytes,
     maxFiles,
     maxBytes,
-    validatePath: validateApplicationPath,
+    validatePath: validateRestoredApplicationPath,
     restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
     label: 'Application restore',
   });
 
+  const restoredAuditPaths = expectedFiles
+    .filter((entry) => entry.path.startsWith(`${RESTORED_AUDIT_ARCHIVE_DIR}/`))
+    .map((entry) => entry.path);
   const anchors: SealedRestoreAnchor[] = [
     { relativePath: APPLICATION_RESTORE_STATE, expected: restoreStateIdentity },
     ...collectSealedIdentities(expectedFiles, deltaState.fileMap, deltaState.identityMap, [
       'projects-v1/workspace-v1.json',
       'artifacts-v1/artifact-manifest-v1.json',
+      ...restoredAuditPaths,
     ]),
   ];
   return { anchors, projectStoreVerification: payloadVerification.projectStoreVerification };
