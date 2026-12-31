@@ -1,4 +1,4 @@
 interface:
   display_name: "FolioWeave Issue Production"
-  short_description: "Plan a magazine issue or review a revision"
-  default_prompt: "Use $folioweave-issue-production to plan the next issue."
+  short_description: "Plan, compose, verify, and resume a 10-stage magazine issue via MCP or CLI"
+  default_prompt: "Use $folioweave-issue-production to discover capabilities, plan or resume an issue run, inspect intermediate stages, and drive native InDesign production."
