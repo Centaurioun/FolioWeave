@@ -30,7 +30,10 @@ import {
   isProjectWriterAuthorityError,
   type WriterFenceToken,
 } from '../src/server/writer-authority.ts';
-import { persistCommittedSourceArtifactHelper } from '../src/server/upload-temp-storage.ts';
+import {
+  createPrivateDiskUploader,
+  persistCommittedSourceArtifactHelper,
+} from '../src/server/upload-temp-storage.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { IssueCompositionService } from '../src/server/issue-composition-service.ts';
 import { validateAndResolveCompiledArticle } from '../src/server/compiled-manuscript-composition.ts';
@@ -291,7 +294,18 @@ export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   const stores = { jobStore, artifactStore, approvalStore, claimJournal };
   bindStoreFenceTokens(stores, writerFenceToken);
   if (!readOnly) await loadAndRecoverBoundStores(stores, repository);
-  return stores;
+  const upload = await createPrivateDiskUploader(dataRoot, readOnly);
+  return { ...stores, upload };
+}
+
+export function resolveAgentProposalsEnabled(
+  readOnly: boolean,
+  pairingEnabled: boolean,
+  automaticLocal: boolean,
+): boolean {
+  if (readOnly || !pairingEnabled) return false;
+  if (automaticLocal) return process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0';
+  return process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
 }
 
 type CompositionResolveRequest = Parameters<

@@ -2,23 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { constants as fsConstants, openSync, closeSync, readFileSync, lstatSync, fstatSync, readdirSync } from 'node:fs';
 import { lstat, open, rename, unlink, type FileHandle } from 'node:fs/promises';
-import {
-  SCHEMA_VERSION,
-  type DesignProfile,
-  type IssueCompositionRecordV2Schema,
-  type ProjectRecord,
-  type StructuredArticle,
-  type UploadedFileRecord,
-  type VersionedIssuePlan,
-} from '../../packages/contracts/src/index.ts';
-import { estimateHeuristicPageRange } from '../../packages/issue-planner/src/index.ts';
-import {
-  buildSampleSourceProofPdfBuffer,
-  buildSyntheticDocxBuffer,
-  buildSyntheticIdmlBuffer,
-  getSampleArchetypes,
-  getSampleDesignProfile,
-} from '../../packages/fixtures/src/index.ts';
+import { type UploadedFileRecord } from '../../packages/contracts/src/index.ts';
 import { isSourceBlobRequired } from './project-store-contract.ts';
 import type {
   ProjectRepositoryFaultStage,
@@ -527,38 +511,6 @@ export function scanSourceStorageDirectory(
   };
 }
 
-type CompositionV2 = ReturnType<typeof IssueCompositionRecordV2Schema.parse>;
-
-export function sameCompositionIdentity(a: CompositionV2, b: CompositionV2): boolean {
-  return (
-    a.compositionId === b.compositionId &&
-    a.jobId === b.jobId &&
-    a.projectId === b.projectId &&
-    a.planId === b.planId &&
-    a.planVersion === b.planVersion &&
-    a.idmlSourceFileId === b.idmlSourceFileId &&
-    a.idmlSourceSha256 === b.idmlSourceSha256 &&
-    JSON.stringify(a.articles) === JSON.stringify(b.articles) &&
-    a.requestDigest === b.requestDigest
-  );
-}
-
-export function canAdvanceComposition(
-  from: CompositionV2['lifecycleStatus'],
-  to: CompositionV2['lifecycleStatus'],
-): boolean {
-  if (from === to) return true;
-  const transitions: Record<CompositionV2['lifecycleStatus'], readonly CompositionV2['lifecycleStatus'][]> = {
-    queued: ['running', 'reconciliation-required', 'failed'],
-    running: ['artifacts-published', 'reconciliation-required', 'failed'],
-    'artifacts-published': ['completed', 'reconciliation-required'],
-    'reconciliation-required': ['artifacts-published', 'completed', 'failed'],
-    completed: [],
-    failed: [],
-  };
-  return transitions[from].includes(to);
-}
-
 export async function requireExistingPrivateDirectory(
   directory: string,
   label: string,
@@ -581,116 +533,4 @@ export async function requireExistingPrivateDirectory(
   if ((metadata.mode & 0o077) !== 0) {
     throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
   }
-}
-
-export async function seedDemoWorkspace(params: {
-  projects: Map<string, ProjectRecord>;
-  designProfiles: Map<string, DesignProfile>;
-  files: Map<string, UploadedFileRecord>;
-  issuePlans: Map<string, VersionedIssuePlan>;
-  ingestBufferInternal: (
-    projectId: string,
-    originalName: string,
-    buffer: Buffer,
-    isSampleData: boolean,
-  ) => Promise<{ article?: StructuredArticle }>;
-}): Promise<void> {
-  const { projects, designProfiles, files, issuePlans, ingestBufferInternal } = params;
-  const demoProjectId = 'project-demo-mizan';
-  const now = new Date().toISOString();
-
-  const demoProject: ProjectRecord = {
-    projectId: demoProjectId,
-    name: 'Mizan & Bellek — Sayı 49 Hazırlık (ÖRNEK VERİ)',
-    publicationTitle: 'Mizan & Bellek Mimarlık ve Kültür Dergisi',
-    issnOrCode: 'ISSN 2791-402X (DEMO)',
-    createdAt: now,
-    isSampleData: true,
-  };
-  projects.set(demoProjectId, demoProject);
-  designProfiles.set(demoProjectId, getSampleDesignProfile());
-
-  // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
-  const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-  await ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
-
-  // 2. Seed real parsed synthetic IDML #2 (threaded-story)
-  const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-  await ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
-
-  // 3. Seed real parsed synthetic DOCX #1 (simple-article)
-  const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-  const resDocx1 = await ingestBufferInternal(
-    demoProjectId,
-    'makale01_anadolu_brutalizm.docx',
-    docxBuf1,
-    true,
-  );
-
-  // 4. Seed real parsed synthetic DOCX #2 (complex-article)
-  const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-  const resDocx2 = await ingestBufferInternal(
-    demoProjectId,
-    'makale02_kursun_hurufat_soylesi.docx',
-    docxBuf2,
-    true,
-  );
-
-  // 5. Seed real sample source proof PDF
-  const pdfBuf = buildSampleSourceProofPdfBuffer();
-  await ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
-
-  // 6. Seed initial sample Issue Plan
-  const archetypes = getSampleArchetypes();
-  const art1 = resDocx1.article!;
-  const art2 = resDocx2.article!;
-  const idmlFile1 = Array.from(files.values()).find(
-    (f) => f.projectId === demoProjectId && f.originalName.includes('yetim_oykulu'),
-  );
-
-  const demoPlan: VersionedIssuePlan = {
-    schemaVersion: SCHEMA_VERSION,
-    planId: 'plan-demo-01',
-    projectId: demoProjectId,
-    publicationId: 'pub-demo-mizan',
-    issueTitle: 'Sayı 49 — Kıyı, Beton ve Tipografik Bellek (ÖRNEK VERİ)',
-    issueNumber: '49',
-    version: 1,
-    updatedAt: now,
-    status: 'proposed',
-    targetPageBudget: 64,
-    articles: [
-      {
-        articleId: art1.articleId,
-        position: 1,
-        sectionLabel: 'Mimari Dosya',
-        archetypeCandidates: ['sample-essay-two-col'],
-        estimatedPages: estimateHeuristicPageRange(art1, archetypes[1]),
-        targetIssueFileId: idmlFile1?.fileId ?? null,
-        targetStoryId: 'u320',
-        bindingStatus: 'inferred',
-        locked: false,
-        reviewRequired: true,
-        notes: 'Örnek veri — u320 aktif gövde öyküsüne aday eşleştirme.',
-      },
-      {
-        articleId: art2.articleId,
-        position: 2,
-        sectionLabel: 'Matbaa Tarihi Söyleşisi',
-        archetypeCandidates: ['sample-interview-opener', 'sample-dossier-table-spread'],
-        estimatedPages: estimateHeuristicPageRange(art2, archetypes[0]),
-        targetIssueFileId: idmlFile1?.fileId ?? null,
-        targetStoryId: 'u310',
-        bindingStatus: 'inferred',
-        locked: false,
-        reviewRequired: true,
-        notes: 'Tablo ve dipnot içerdiği için tasarımcı incelemesi zorunludur.',
-      },
-    ],
-    createdBy: 'sample-seed',
-    nativeLayoutVerified: false,
-    isSampleData: true,
-  };
-
-  issuePlans.set(demoPlan.planId, demoPlan);
 }

@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { constants as fsConstants, existsSync } from 'node:fs';
-import { chmod, lstat, mkdir, open } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import {
   DesignProfile,
   IdmlInspectionReport,
@@ -14,8 +13,6 @@ import {
   UploadedFileRecord,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { parseDocxBuffer } from '../../packages/docx-core/src/index.ts';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
@@ -33,28 +30,34 @@ import {
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';
 import {
-  isSourceBlobRequired,
-  parseAndValidatePersistedWorkspace,
   PROJECT_SOURCE_FILE_ID,
-  projectSourceBlobFileName,
   type PersistedWorkspace,
 } from './project-store-contract.ts';
 import {
   BoundedBlobLruCache,
-  STREAM_CHUNK_BYTES,
-  hashPrivateUploadFile,
-  readPrivateUploadFileBuffer,
   readVerifiedBlobAsync,
   readVerifiedBlobSync,
-  requireExistingPrivateDirectory as requireExistingPrivateDirectoryAsync,
   scanSourceStorageDirectory,
   unlinkOrMeasureUnreferencedBlob,
-  validateHeaderMagic,
-  verifyBlobOnDisk,
   writeBlobFileFromBuffer,
   writeBlobFileFromPrivateSource,
   writeWorkspaceManifestAtomically,
 } from './repository-blob-io.ts';
+import {
+  createMissingManifestError,
+  isMissingManifestError,
+  loadAndVerifyPersistedWorkspace,
+  prepareWorkspaceDirectories,
+  resolveRepositoryLimits,
+  type LoadedPersistedWorkspace,
+} from './repository-workspace-io.ts';
+import {
+  dispatchIngestedSource,
+  prepareFileSourceIngestion,
+  type IncomingFileMetadata,
+  type IngestSourceResult,
+  type PreparedSourceIngestion,
+} from './repository-ingestion.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 import {
   getProjectArchetypesProjection,
@@ -112,11 +115,6 @@ export type {
   SourceStorageAccountingUnreliableReason,
 };
 
-const MAX_WORKSPACE_MANIFEST_BYTES = 64 * 1024 * 1024;
-const DEFAULT_MAX_WORKSPACE_STORED_FILES = 256;
-const DEFAULT_MAX_WORKSPACE_STORED_BYTES = 256 * 1024 * 1024;
-const DEFAULT_MAX_BLOB_CACHE_BYTES = 16 * 1024 * 1024;
-
 export type ProjectRepositoryAccessMode = 'read-write' | 'read-only';
 
 export interface ProjectRepositoryOptions {
@@ -128,17 +126,6 @@ export interface ProjectRepositoryLimits extends ProjectRepositoryOptions {
   maxStoredBytes?: number;
   maxManifestBytes?: number;
   maxBlobCacheBytes?: number;
-}
-
-interface IncomingFileMetadata {
-  fileId: string;
-  projectId: string;
-  originalName: string;
-  sanitizedName: string;
-  sizeBytes: number;
-  sha256: string;
-  uploadedAt: string;
-  isSampleData: boolean;
 }
 
 /**
@@ -197,24 +184,11 @@ export class ProjectRepository {
   ) {
     if (!path.isAbsolute(dataRoot)) throw new Error('Project data root must be absolute');
     this.dataRoot = path.resolve(dataRoot);
-    this.maxStoredFiles = limits.maxStoredFiles ?? DEFAULT_MAX_WORKSPACE_STORED_FILES;
-    this.maxStoredBytes = limits.maxStoredBytes ?? DEFAULT_MAX_WORKSPACE_STORED_BYTES;
-    if (
-      limits.maxManifestBytes !== undefined &&
-      (!Number.isSafeInteger(limits.maxManifestBytes) ||
-        limits.maxManifestBytes <= 0 ||
-        limits.maxManifestBytes > MAX_WORKSPACE_MANIFEST_BYTES)
-    ) {
-      throw new Error(
-        `Invalid maxManifestBytes limit: must be a positive integer <= ${MAX_WORKSPACE_MANIFEST_BYTES}`,
-      );
-    }
-    this.maxManifestBytes = limits.maxManifestBytes ?? MAX_WORKSPACE_MANIFEST_BYTES;
-    const configuredBlobCacheBytes = limits.maxBlobCacheBytes ?? DEFAULT_MAX_BLOB_CACHE_BYTES;
-    if (!Number.isFinite(configuredBlobCacheBytes) || configuredBlobCacheBytes < 0) {
-      throw new Error('Invalid maxBlobCacheBytes limit: must be a non-negative finite number');
-    }
-    this.blobCache = new BoundedBlobLruCache(Math.floor(configuredBlobCacheBytes));
+    const resolved = resolveRepositoryLimits(limits);
+    this.maxStoredFiles = resolved.maxStoredFiles;
+    this.maxStoredBytes = resolved.maxStoredBytes;
+    this.maxManifestBytes = resolved.maxManifestBytes;
+    this.blobCache = new BoundedBlobLruCache(resolved.maxBlobCacheBytes);
     this.accessModeValue = limits.accessMode ?? 'read-write';
   }
 
@@ -268,79 +242,51 @@ export class ProjectRepository {
     return this.initializationPromise;
   }
 
+  private applyLoadedWorkspace(loaded: LoadedPersistedWorkspace): void {
+    const { validated, activeFileIds, activeBlobBytes } = loaded;
+    for (const [id, project] of validated.projectsById) this.projects.set(id, project);
+    for (const [id, file] of validated.filesById) this.files.set(id, file);
+    for (const fileId of activeFileIds) this.activeFileIds.add(fileId);
+    this.activeBlobBytes += activeBlobBytes;
+    for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
+    for (const [id, value] of validated.articlesById) this.articles.set(id, value);
+    for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
+    for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
+    for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
+    this.issuePlanTransitions = [...validated.issuePlanTransitions];
+    for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
+    this.reconcileSourceStorageDirectory();
+    this.initialized = true;
+    this.rememberCommittedWorkspace(validated.workspace);
+  }
+
   private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
+    if (!readOnly) this.assertWritable();
+    await prepareWorkspaceDirectories(this.dataRoot, blobsDir, readOnly);
+
     let manifestExists = false;
-    if (readOnly) {
-      await requireExistingPrivateDirectoryAsync(this.dataRoot, 'project persistence root', (m) => new WorkspaceNotInitializedError(m));
-      await requireExistingPrivateDirectoryAsync(blobsDir, 'project source storage directory', (m) => new WorkspaceNotInitializedError(m));
-    } else {
-      this.assertWritable();
-      await mkdir(this.dataRoot, { recursive: true, mode: 0o700 });
-      const rootStat = await lstat(this.dataRoot);
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('Unsafe project persistence root');
-      if ((rootStat.mode & 0o077) !== 0) await chmod(this.dataRoot, 0o700);
-      await mkdir(blobsDir, { recursive: true, mode: 0o700 });
-      const blobStat = await lstat(blobsDir);
-      if (!blobStat.isDirectory() || blobStat.isSymbolicLink()) throw new Error('Unsafe project source storage directory');
-      if ((blobStat.mode & 0o077) !== 0) await chmod(blobsDir, 0o700);
-    }
     try {
-      const manifestStat = await lstat(manifestPath);
-      manifestExists = true;
-      if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.nlink !== 1 || (manifestStat.mode & 0o077) !== 0) {
-        throw new Error('Unsafe persisted project manifest');
-      }
-      if (manifestStat.size > this.maxManifestBytes) throw new Error('Persisted project manifest exceeds the supported size limit');
-      const manifestHandle = await open(manifestPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-      let manifestBytes: string;
-      try { manifestBytes = await manifestHandle.readFile('utf8'); } finally { await manifestHandle.close(); }
-      const validated = parseAndValidatePersistedWorkspace(manifestBytes);
-      const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-      const activeFileIds = new Set<string>();
-      let activeBlobBytes = 0;
-      for (const file of validated.workspace.files) {
-        if (!isSourceBlobRequired(file.status)) continue;
-        const blobPath = path.join(blobsDir, projectSourceBlobFileName(file.fileId));
-        await verifyBlobOnDisk(blobPath, file, chunk);
-        activeFileIds.add(file.fileId);
-        activeBlobBytes += file.sizeBytes;
-      }
-      for (const [id, project] of validated.projectsById) this.projects.set(id, project);
-      for (const [id, file] of validated.filesById) this.files.set(id, file);
-      for (const fileId of activeFileIds) this.activeFileIds.add(fileId);
-      this.activeBlobBytes += activeBlobBytes;
-      for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
-      for (const [id, value] of validated.articlesById) this.articles.set(id, value);
-      for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
-      for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
-      for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
-      this.issuePlanTransitions = [...validated.issuePlanTransitions];
-      for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
-      this.reconcileSourceStorageDirectory();
-      this.initialized = true;
-      this.rememberCommittedWorkspace(validated.workspace);
+      const loaded = await loadAndVerifyPersistedWorkspace(
+        manifestPath,
+        blobsDir,
+        this.maxManifestBytes,
+        () => { manifestExists = true; },
+      );
+      this.applyLoadedWorkspace(loaded);
       return;
     } catch (error) {
+      if (!isMissingManifestError(error, manifestExists)) {
+        this.resetUninitializedState();
+        throw error;
+      }
       if (readOnly) {
         this.resetUninitializedState();
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !manifestExists) {
-          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
-        }
-        throw error;
+        throw createMissingManifestError();
       }
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || manifestExists) {
-        this.resetUninitializedState();
-        throw error;
-      }
-    }
-
-    if (readOnly) {
-      this.resetUninitializedState();
-      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
     }
 
     this.reconcileSourceStorageDirectory();
@@ -545,24 +491,22 @@ export class ProjectRepository {
     return this.getSourceStorageAccounting();
   }
 
+  private runWriterScoped<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.isReadOnly) return operation();
+    return withProjectWriterOperation(this, operation);
+  }
+
   async ingestBuffer(
     projectId: string,
     originalName: string,
     buffer: Buffer,
-    isSampleData: boolean
-  ): Promise<{
-    file: UploadedFileRecord;
-    idmlReport?: IdmlInspectionReport;
-    article?: StructuredArticle;
-    designDnaExtraction?: AutoDesignDnaExtractionStatus;
-  }> {
-    const ingest = async () => {
+    isSampleData: boolean,
+  ): Promise<IngestSourceResult> {
+    return this.runWriterScoped(async () => {
       this.assertWritable();
       if (!this.initialized) await this.ensureInitialized();
       return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
-    };
-    if (this.isReadOnly) return ingest();
-    return withProjectWriterOperation(this, ingest);
+    });
   }
 
   private async ingestBufferInternal(
@@ -570,12 +514,7 @@ export class ProjectRepository {
     originalName: string,
     buffer: Buffer,
     isSampleData: boolean,
-  ): Promise<{
-    file: UploadedFileRecord;
-    idmlReport?: IdmlInspectionReport;
-    article?: StructuredArticle;
-    designDnaExtraction?: AutoDesignDnaExtractionStatus;
-  }> {
+  ): Promise<IngestSourceResult> {
     this.assertWritable();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
@@ -609,19 +548,12 @@ export class ProjectRepository {
     originalName: string,
     sourceFilePath: string,
     isSampleData: boolean,
-  ): Promise<{
-    file: UploadedFileRecord;
-    idmlReport?: IdmlInspectionReport;
-    article?: StructuredArticle;
-    designDnaExtraction?: AutoDesignDnaExtractionStatus;
-  }> {
-    const ingest = async () => {
+  ): Promise<IngestSourceResult> {
+    return this.runWriterScoped(async () => {
       this.assertWritable();
       if (!this.initialized && !this.initializing) await this.ensureInitialized();
       return this.ingestFileInternal(projectId, originalName, sourceFilePath, isSampleData);
-    };
-    if (this.isReadOnly) return ingest();
-    return withProjectWriterOperation(this, ingest);
+    });
   }
 
   private async ingestFileInternal(
@@ -629,115 +561,24 @@ export class ProjectRepository {
     originalName: string,
     sourceFilePath: string,
     isSampleData: boolean,
-  ): Promise<{
-    file: UploadedFileRecord;
-    idmlReport?: IdmlInspectionReport;
-    article?: StructuredArticle;
-    designDnaExtraction?: AutoDesignDnaExtractionStatus;
-  }> {
+  ): Promise<IngestSourceResult> {
     this.assertWritable();
     if (!this.projects.has(projectId)) {
       throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
     }
-
-    const sanitizedName = sanitizeFilename(originalName);
-    const lower = sanitizedName.toLowerCase();
-    if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
-      throw new Error(
-        `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
-      );
-    }
-
-    let sizeBytes = 0;
-    const probeHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    try {
-      const st = await probeHandle.stat();
-      if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-        throw new Error('Unsafe temporary upload source file');
-      }
-      sizeBytes = st.size;
-      if (lower.endsWith('.pdf') || lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-        const header = Buffer.alloc(8);
-        const { bytesRead } = await probeHandle.read(header, 0, header.length, 0);
-        validateHeaderMagic(lower, header.subarray(0, bytesRead));
-      }
-    } finally {
-      await probeHandle.close();
-    }
-
-    const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
-    const uploadedAt = new Date().toISOString();
-
-    if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-      const hashed = await hashPrivateUploadFile(sourceFilePath);
-      return this.finalizeIngestedSource({
-        meta: {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          sizeBytes: hashed.sizeBytes,
-          sha256: hashed.sha256,
-          uploadedAt,
-          isSampleData,
-        },
-        lower,
-        loadParserBuffer: async () => Buffer.alloc(0),
-        writeAcceptedBlob: async () => {
-          throw new Error('Unsupported binary files must not persist source blobs');
-        },
-      });
-    }
-
-    if (lower.endsWith('.idml') || lower.endsWith('.zip') || lower.endsWith('.docx')) {
-      const buffer = await readPrivateUploadFileBuffer(sourceFilePath);
-      const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-      return this.finalizeIngestedSource({
-        meta: {
-          fileId,
-          projectId,
-          originalName,
-          sanitizedName,
-          sizeBytes: buffer.byteLength,
-          sha256,
-          uploadedAt,
-          isSampleData,
-        },
-        lower,
-        loadParserBuffer: async () => buffer,
-        writeAcceptedBlob: () => this.persistAcceptedBlobFromBuffer(fileId, buffer),
-      });
-    }
-
-    return this.finalizeIngestedSource({
-      meta: {
-        fileId,
-        projectId,
-        originalName,
-        sanitizedName,
-        sizeBytes,
-        sha256: '',
-        uploadedAt,
-        isSampleData,
-      },
-      lower,
-      loadParserBuffer: async () => readPrivateUploadFileBuffer(sourceFilePath),
-      writeAcceptedBlob: () => this.persistAcceptedBlobFromFile(fileId, sourceFilePath, sizeBytes),
+    const prepared = await prepareFileSourceIngestion({
+      projectId,
+      originalName,
+      sourceFilePath,
+      isSampleData,
+      persistFromBuffer: (fileId, buffer) => this.persistAcceptedBlobFromBuffer(fileId, buffer),
+      persistFromFile: (fileId, filePath, expectedBytes) =>
+        this.persistAcceptedBlobFromFile(fileId, filePath, expectedBytes),
     });
+    return this.finalizeIngestedSource(prepared);
   }
 
-  private async finalizeIngestedSource(input: {
-    meta: IncomingFileMetadata;
-    lower: string;
-    loadParserBuffer: () => Promise<Buffer>;
-    writeAcceptedBlob: () => Promise<{ blobPath: string; byteLength: number; sha256: string }>;
-  }): Promise<{
-    file: UploadedFileRecord;
-    idmlReport?: IdmlInspectionReport;
-    article?: StructuredArticle;
-    designDnaExtraction?: AutoDesignDnaExtractionStatus;
-  }> {
-    const { meta, lower } = input;
+  private async finalizeIngestedSource(input: PreparedSourceIngestion): Promise<IngestSourceResult> {
     const commitMetadata = async (mutate: () => void): Promise<void> => {
       if (!this.initialized) {
         mutate();
@@ -764,153 +605,15 @@ export class ProjectRepository {
       return this.serializeWrite(run);
     };
 
-    // Reject native binary .indd / .indt with honest message (Rule 6) without storing unused binary blobs.
-    if (lower.endsWith('.indd') || lower.endsWith('.indt')) {
-      const record: UploadedFileRecord = {
-        ...meta,
-        kind: 'unsupported',
-        mimeType: 'application/x-indesign',
-        status: 'unsupported',
-        proofKind: 'none',
-        statusMessage:
-          'Doğrudan .indd/.indt ikili (binary) dosyaları tarayıcıda ayrıştırılamaz. Lütfen InDesign üzerinden .idml olarak dışa aktarın veya Faz D yerel InDesign UXP adaptörünü bekleyin.',
-      };
-      await commitMetadata(() => {
-        this.files.set(meta.fileId, record);
-      });
-      return { file: record };
-    }
-
-    if (lower.endsWith('.idml') || lower.endsWith('.zip')) {
-      let report: IdmlInspectionReport;
-      try {
-        const buffer = await input.loadParserBuffer();
-        report = await inspectIdmlBuffer(buffer, {
-          fileId: meta.fileId,
-          fileName: meta.sanitizedName,
-          isSampleData: meta.isSampleData,
-        });
-      } catch (err) {
-        const record: UploadedFileRecord = {
-          ...meta,
-          kind: 'idml',
-          mimeType: 'application/octet-stream',
-          status: 'rejected',
-          proofKind: 'none',
-          statusMessage: (err as Error).message,
-        };
-        await commitMetadata(() => {
-          this.files.set(meta.fileId, record);
-        });
-        throw err;
-      }
-
-      const record = await commitAcceptedWithBlob((written) => {
-        const nextRecord: UploadedFileRecord = {
-          ...meta,
-          sizeBytes: written.byteLength,
-          sha256: written.sha256,
-          kind: 'idml',
-          mimeType: 'application/vnd.adobe.indesign-idml-package',
-          status: report.status,
-          proofKind: 'approximate-structural-idml',
-          statusMessage:
-            report.findings.length > 0
-              ? `IDML ayrıştırıldı (${report.findings.length} bulgu/uyarı mevcut).`
-              : 'IDML yapısal olarak eksiksiz ayrıştırıldı.',
-        };
-        this.files.set(meta.fileId, nextRecord);
-        this.idmlReports.set(meta.fileId, report);
-        return nextRecord;
-      });
-      const designDnaExtraction = await this.maybeAutoExtractDesignDna(meta.projectId, meta.isSampleData, report);
-      return { file: record, idmlReport: report, designDnaExtraction };
-    }
-
-    if (lower.endsWith('.docx')) {
-      const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
-      let article: StructuredArticle;
-      try {
-        const buffer = await input.loadParserBuffer();
-        article = await parseDocxBuffer(buffer, {
-          articleId,
-          sourceFileId: meta.fileId,
-          fileName: meta.sanitizedName,
-          isSampleData: meta.isSampleData,
-        });
-      } catch (err) {
-        const record: UploadedFileRecord = {
-          ...meta,
-          kind: 'docx',
-          mimeType: 'application/octet-stream',
-          status: 'rejected',
-          proofKind: 'none',
-          statusMessage: (err as Error).message,
-        };
-        await commitMetadata(() => {
-          this.files.set(meta.fileId, record);
-        });
-        throw err;
-      }
-
-      const record = await commitAcceptedWithBlob((written) => {
-        const nextRecord: UploadedFileRecord = {
-          ...meta,
-          sizeBytes: written.byteLength,
-          sha256: written.sha256,
-          kind: 'docx',
-          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
-          proofKind: 'none',
-          statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
-        };
-        this.files.set(meta.fileId, nextRecord);
-        this.articles.set(articleId, article);
-        return nextRecord;
-      });
-      return { file: record, article };
-    }
-
-    if (lower.endsWith('.pdf')) {
-      const record = await commitAcceptedWithBlob((written) => {
-        const nextRecord: UploadedFileRecord = {
-          ...meta,
-          sizeBytes: written.byteLength,
-          sha256: written.sha256,
-          kind: 'pdf',
-          mimeType: 'application/pdf',
-          status: 'parsed',
-          proofKind: 'source-proof-pdf',
-          statusMessage: 'Kullanıcı tarafından sağlanan kaynak PDF provası (Source Proof).',
-        };
-        this.files.set(meta.fileId, nextRecord);
-        return nextRecord;
-      });
-      return { file: record };
-    }
-
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-      const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
-      const record = await commitAcceptedWithBlob((written) => {
-        const nextRecord: UploadedFileRecord = {
-          ...meta,
-          sizeBytes: written.byteLength,
-          sha256: written.sha256,
-          kind: 'image',
-          mimeType,
-          status: 'parsed',
-          proofKind: 'none',
-          statusMessage: 'Görsel varlığı kaynak bütünlüğü korunarak kaydedildi.',
-        };
-        this.files.set(meta.fileId, nextRecord);
-        return nextRecord;
-      });
-      return { file: record };
-    }
-
-    throw new Error(
-      `DESTEKLENMEYEN_DOSYA_TURU: "${meta.sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg.`
-    );
+    return dispatchIngestedSource(input, {
+      commitMetadata,
+      commitAcceptedWithBlob,
+      setFile: (fileId, record) => { this.files.set(fileId, record); },
+      setIdmlReport: (fileId, report) => { this.idmlReports.set(fileId, report); },
+      setArticle: (articleId, article) => { this.articles.set(articleId, article); },
+      maybeAutoExtractDesignDna: (projectId, isSampleData, report) =>
+        this.maybeAutoExtractDesignDna(projectId, isSampleData, report),
+    });
   }
 
   private async maybeAutoExtractDesignDna(
@@ -947,9 +650,15 @@ export class ProjectRepository {
     return this.files.get(fileId);
   }
 
+  private getActiveFileRecord(fileId: string): UploadedFileRecord | undefined {
+    if (!PROJECT_SOURCE_FILE_ID.test(fileId)) return undefined;
+    if (!this.activeFileIds.has(fileId)) return undefined;
+    return this.files.get(fileId);
+  }
+
   getFileBuffer(fileId: string): Buffer | undefined {
-    const file = this.files.get(fileId);
-    if (!file || !PROJECT_SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
+    const file = this.getActiveFileRecord(fileId);
+    if (!file) return undefined;
     const cached = this.blobCache.get(fileId);
     if (cached) return cached;
     const bytes = readVerifiedBlobSync(this.dataRoot, fileId, file.sizeBytes, file.sha256);
@@ -958,8 +667,8 @@ export class ProjectRepository {
   }
 
   async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
-    const file = this.files.get(fileId);
-    if (!file || !PROJECT_SOURCE_FILE_ID.test(fileId) || !this.activeFileIds.has(fileId)) return undefined;
+    const file = this.getActiveFileRecord(fileId);
+    if (!file) return undefined;
     const cached = this.blobCache.get(fileId);
     if (cached) return Buffer.from(cached);
     const bytes = await readVerifiedBlobAsync(this.dataRoot, fileId, file.sizeBytes, file.sha256);

@@ -44,7 +44,6 @@ import {
 import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
-import { createPrivateDiskUploader } from './src/server/upload-temp-storage.ts';
 import { LOCAL_SERVER_HOST, type ServerRouteContext } from './r01/server-context.ts';
 import {
   registerPostJsonNativeTransportRoutes,
@@ -61,6 +60,7 @@ import {
   getDefaultDataRoot,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
+  resolveAgentProposalsEnabled,
   resolveApprovalStorePath,
   resolveDefaultExecutionAuthorityRoot,
 } from './r01/server-startup-helpers.ts';
@@ -139,7 +139,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const upload = await createPrivateDiskUploader(dataRoot, readOnly);
   const executionAuthorityRoot = path.resolve(
     options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
   );
@@ -167,7 +166,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     writerFenceToken,
   });
 
-  const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
+  const { jobStore, artifactStore, approvalStore, claimJournal, upload } = await initializeBoundServerStores({
     dataRoot,
     readOnly,
     writerFenceToken,
@@ -253,12 +252,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled(readOnly, localPairing.enabled, automaticLocal);
 
   const routeContext: ServerRouteContext = {
     app,
