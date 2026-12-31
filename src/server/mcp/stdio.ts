@@ -406,7 +406,7 @@ function isDirectRun(): boolean {
   }
 }
 
-if (isDirectRun() && !['folioweave.js','folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
+if (isDirectRun() && !['folioweave.js', 'folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
   startStdioMcpServer().catch((error: unknown) => {
     const payload = formatPreflightError(error);
     process.stderr.write(`${JSON.stringify(payload)}\n`);

@@ -1,5 +1,4 @@
 import { lstatSync } from 'node:fs';
-import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { localDraftWriterRunning } from '../agent-proposal-store.ts';
@@ -14,8 +13,15 @@ import { registerIssueWorkflow } from './issue-workflow.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerProduction } from './production.ts';
 import { registerPublicationDesign } from './publication-design.ts';
+import { enforceReadOnlyRegistrations } from './read-adapter.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
-import { McpPreflightError, preflightMcpDataDir, type PreflightMcpDataDirOptions } from './stdio.ts';
+import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import {
+  McpPreflightError,
+  preflightMcpDataDir,
+  type PreflightMcpDataDirOptions,
+  type ValidatedMcpDataDir,
+} from './stdio-preflight.ts';
 import { registerStyleHistory } from './style-history.ts';
 
 export class CliWorkspaceNotInitializedError extends Error {
@@ -31,64 +37,98 @@ export interface StartCliInMemoryMcpServerOptions extends PreflightMcpDataDirOpt
   transport: Transport;
 }
 
-export async function startCliInMemoryMcpServer(
-  options: StartCliInMemoryMcpServerOptions,
-): Promise<{ server: McpServer; repository: ProjectRepository }> {
-  const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const projectsRoot = path.join(preflight.canonicalDataDir, 'projects-v1');
-  const repository = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
+async function openInitializedReadOnlyRepository(preflight: ValidatedMcpDataDir): Promise<ProjectRepository> {
+  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
   try {
     await repository.ensureInitialized();
+    return repository;
   } catch (error) {
     if (error instanceof WorkspaceNotInitializedError) {
       throw new CliWorkspaceNotInitializedError(error.message);
     }
     throw error;
   }
+}
 
-  const rootIdentity = lstatSync(projectsRoot);
+function isSameRootIdentity(
+  expectedRoot: string,
+  actualRoot: string,
+  expectedStat: { dev: number | bigint; ino: number | bigint },
+  actualStat: { dev: number | bigint; ino: number | bigint },
+): boolean {
+  if (actualRoot !== expectedRoot) return false;
+  if (actualStat.dev !== expectedStat.dev) return false;
+  return actualStat.ino === expectedStat.ino;
+}
+
+function createPinnedSnapshotReader(preflight: ValidatedMcpDataDir): () => Promise<ProjectRepository> {
+  const rootIdentity = lstatSync(preflight.projectsRoot);
   let loading: Promise<ProjectRepository> | undefined;
   async function openSnapshot(): Promise<ProjectRepository> {
     const fresh = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: preflight.canonicalDataDir } });
-    const freshProjectsRoot = path.join(fresh.canonicalDataDir, 'projects-v1');
-    const identity = lstatSync(freshProjectsRoot);
-    if (
-      freshProjectsRoot !== projectsRoot ||
-      identity.dev !== rootIdentity.dev ||
-      identity.ino !== rootIdentity.ino
-    ) {
+    const identity = lstatSync(fresh.projectsRoot);
+    if (!isSameRootIdentity(preflight.projectsRoot, fresh.projectsRoot, rootIdentity, identity)) {
       throw new Error('WORKSPACE_REPLACED');
     }
-    const latest = new ProjectRepository(freshProjectsRoot, undefined, { accessMode: 'read-only' });
+    const latest = new ProjectRepository(fresh.projectsRoot, undefined, { accessMode: 'read-only' });
     await latest.ensureInitialized();
     return latest;
   }
+  return () => {
+    loading ??= openSnapshot().finally(() => {
+      loading = undefined;
+    });
+    return loading;
+  };
+}
 
-  const read = () => (loading ??= openSnapshot().finally(() => {
-    loading = undefined;
-  }));
+async function shouldEnableProposals(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  canonicalDataDir: string,
+): Promise<boolean> {
+  const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
+  if (proposalMode === '1') return true;
+  if (proposalMode !== undefined) return false;
+  if (isExplicitAutoLocalMode(env)) return true;
+  return localDraftWriterRunning(canonicalDataDir);
+}
+
+export async function startCliInMemoryMcpServer(
+  options: StartCliInMemoryMcpServerOptions,
+): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
+  const env = options.env ?? process.env;
+  const preflight = preflightMcpDataDir({ env, homeDir: options.homeDir });
+  const repository = await openInitializedReadOnlyRepository(preflight);
+  const read = createPinnedSnapshotReader(preflight);
   const server = createFolioWeaveMcpServer(repository, read);
+
+  const proposalsEnabled = await shouldEnableProposals(env, preflight.canonicalDataDir);
+  if (!proposalsEnabled) enforceReadOnlyRegistrations(server);
+
   registerManuscriptTools(server, read);
   registerPublicationDesign(server, read);
   registerIssuePlanning(server, read);
   registerEditorialDiagnostics(server, read);
 
-  const env = options.env ?? process.env;
   const inbox = env.FOLIOWEAVE_INBOX_DIR;
-  const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
-  const proposalsEnabled =
-    proposalMode === '1' ||
-    (proposalMode === undefined && (await localDraftWriterRunning(preflight.canonicalDataDir)));
-  const submit = proposalsEnabled ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
+  const submit = proposalsEnabled
+    ? registerAgentProposals(server, preflight.canonicalDataDir, read, env)
+    : undefined;
   if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
-  registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
-  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
+
+  const workflowSettings = {
+    root: preflight.canonicalDataDir,
+    proposals: Boolean(submit),
+    inbox: Boolean(inbox),
+  };
+  registerIssueWorkflow(server, read, workflowSettings);
+  registerProduction(server, read, workflowSettings, submit);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
   if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
 
   await server.connect(options.transport);
-  return { server, repository };
+  return { server, repository, preflight };
 }
 
 export { McpPreflightError };
