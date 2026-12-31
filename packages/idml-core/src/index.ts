@@ -1,54 +1,32 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
+import { createSafeXmlParser } from './xml-security-gate.ts';
 import {
-  assertXmlSafeNoEntities,
-  assertXmlTraversalDepth,
-  createSafeXmlParser,
-  DEFAULT_MAX_XML_DEPTH,
-  MAX_SUPPORTED_XML_DEPTH,
-  decodeAndValidateXmlBuffer,
-  detectAndDecodeXmlBuffer,
-  parseSafeXml,
-  resolveXmlDepthLimit,
-  scanArchiveXmlEntries,
-  validateXmlSecurity,
-  type DecodedXmlBuffer,
-  type SafeXmlEntityDecodingConfig,
-  type SafeXmlParser,
-  type SafeXmlParserConfig,
-  type SupportedXmlEncoding,
-  type XmlSecurityValidationOptions,
-} from './xml-security-gate.ts';
-import {
-  IdmlImageFrameRecord,
-  IdmlInspectionReport,
+  type IdmlInspectionReport,
   IdmlInspectionReportSchema,
-  IdmlSpreadRecord,
-  IdmlStoryRecord,
-  IdmlStyleRecord,
-  IdmlTextFrameRecord,
-  IdmlValidationFinding,
   SCHEMA_VERSION,
-  ZipManifestEntry,
 } from '../../contracts/src/index.ts';
 import {
-  boundsToPolygon,
-  composeTransformResolutions,
-  parseAffineTransform,
-  resolvePolygonPage,
-  transformBounds,
-  transformPolygon,
-  type Point2D,
-  type TransformResolution,
-} from './geometry.ts';
-import { analyzeStoryXml } from './composer/index.ts';
+  buildArchiveSessionCacheKey,
+  buildValidatedArchiveSession,
+  getActiveArchiveSessionScopeCache,
+  MAX_SCOPED_ARCHIVE_SESSIONS,
+  projectCachedSessionForOptions,
+  resolveIdmlZipLimits,
+  type IdmlParseOptions,
+  type ValidatedArchiveSession,
+} from './r08/session-cache.ts';
 import {
-  inspectRawZipCentralDirectory,
-  isUnsafeArchivePath,
-  loadAndValidateZipArchive,
-  type ValidatedZipEntry,
-  type ZipSecurityLimits,
-} from './zip-reader.ts';
+  discoverIdmlArchive,
+  parseDesignMapAndLayers,
+  parseIdmlResources,
+} from './r08/archive-discovery.ts';
+import { resolveSpreadsAndFrames } from './r08/spread-frame-resolution.ts';
+import {
+  classifyIdmlStories,
+  validateStoryThreadingAndFinalizeSafety,
+} from './r08/story-classification.ts';
+import { createFindingRecorder } from './r08/shared.ts';
+
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
 export {
@@ -79,1153 +57,66 @@ export {
   type SupportedXmlEncoding,
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
-
-export interface IdmlParseOptions {
-  fileId: string;
-  fileName: string;
-  isSampleData?: boolean;
-  maxCompressedBytes?: number;
-  maxUncompressedBytes?: number;
-  maxSingleEntryUncompressedBytes?: number;
-  maxEntries?: number;
-  maxCompressionRatio?: number;
-}
-
-export interface ValidatedArchiveSession {
-  readonly sha256: string;
-  readonly totalUncompressedBytes: number;
-  readonly entries: ReadonlyMap<string, ValidatedZipEntry>;
-  readonly report: IdmlInspectionReport;
-  readonly storiesById: ReadonlyMap<string, readonly IdmlStoryRecord[]>;
-  readonly storyIdByPath: ReadonlyMap<string, string>;
-  readonly paragraphStyleIds: ReadonlySet<string>;
-  readonly characterStyleIds: ReadonlySet<string>;
-  readonly objectStyleIds: ReadonlySet<string>;
-  readonly tableStyleIds: ReadonlySet<string>;
-  readonly spreadsById: ReadonlyMap<string, IdmlSpreadRecord>;
-  readonly textFramesById: ReadonlyMap<string, IdmlTextFrameRecord>;
-  readonly pagesById: ReadonlyMap<
-    string,
-    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
-  >;
-  readonly spreadPageTransforms: ReadonlyMap<string, string>;
-  readonly duplicateSpreadPageIds: ReadonlySet<string>;
-}
-
+export type { IdmlParseOptions, ValidatedArchiveSession } from './r08/session-cache.ts';
+export { withIdmlArchiveSessionScope } from './r08/session-cache.ts';
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
 export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
 export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
-const DEFAULT_MAX_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
-const DEFAULT_MAX_UNCOMPRESSED_BYTES = 80 * 1024 * 1024; // 80 MB
-const DEFAULT_MAX_SINGLE_ENTRY_BYTES = 25 * 1024 * 1024; // 25 MB per single entry
-const DEFAULT_MAX_ENTRIES = 1500;
-const DEFAULT_MAX_COMPRESSION_RATIO = 120;
-const MAX_SCOPED_ARCHIVE_SESSIONS = 2;
-
-const idmlArchiveSessionScopeStorage = new AsyncLocalStorage<Map<string, ValidatedArchiveSession>>();
-
-function buildArchiveSessionCacheKey(sha256: string, limits: ZipSecurityLimits): string {
-  return [
+function computeDocumentFingerprint(
+  sha256: string,
+  stories: IdmlInspectionReport['stories'],
+  textFrames: IdmlInspectionReport['textFrames']
+): string {
+  const fingerprintPayload = JSON.stringify({
     sha256,
-    limits.archiveLabel,
-    limits.maxCompressedBytes,
-    limits.maxUncompressedBytes,
-    limits.maxSingleEntryUncompressedBytes,
-    limits.maxEntries,
-    limits.maxCompressionRatio,
-  ].join('|');
-}
-
-function projectCachedSessionForOptions(
-  cached: ValidatedArchiveSession,
-  options: IdmlParseOptions
-): ValidatedArchiveSession {
-  const isSampleData = Boolean(options.isSampleData);
-  const report = structuredClone({
-    ...cached.report,
-    fileId: options.fileId,
-    fileName: options.fileName,
-    isSampleData,
+    activeStoryIds: stories
+      .filter((s) => s.isActive)
+      .map((s) => s.storyId)
+      .sort(),
+    frameBindings: textFrames
+      .map((tf) => `${tf.frameId}->${tf.parentStoryId ?? 'none'}`)
+      .sort(),
   });
-  const entries = new Map<string, ValidatedZipEntry>();
-  for (const [entryPath, entry] of cached.entries) {
-    entries.set(entryPath, {
-      ...entry,
-      buffer: Buffer.from(entry.buffer),
-    });
-  }
-  return Object.freeze({
-    ...cached,
-    entries,
-    report,
-    storiesById: new Map(
-      [...cached.storiesById].map(([storyId, stories]) => [storyId, structuredClone(stories)])
-    ),
-    storyIdByPath: new Map(cached.storyIdByPath),
-    paragraphStyleIds: new Set(cached.paragraphStyleIds),
-    characterStyleIds: new Set(cached.characterStyleIds),
-    objectStyleIds: new Set(cached.objectStyleIds),
-    tableStyleIds: new Set(cached.tableStyleIds),
-    spreadsById: new Map(
-      [...cached.spreadsById].map(([spreadId, spread]) => [spreadId, structuredClone(spread)])
-    ),
-    textFramesById: new Map(
-      [...cached.textFramesById].map(([frameId, frame]) => [frameId, structuredClone(frame)])
-    ),
-    pagesById: new Map(
-      [...cached.pagesById].map(([pageId, page]) => [pageId, structuredClone(page)])
-    ),
-    spreadPageTransforms: new Map(cached.spreadPageTransforms),
-    duplicateSpreadPageIds: new Set(cached.duplicateSpreadPageIds),
-  });
+  return `idml-fp-${crypto
+    .createHash('sha256')
+    .update(fingerprintPayload)
+    .digest('hex')
+    .slice(0, 16)}`;
 }
 
-/**
- * Runs an async operation inside an isolated, request-scoped IDML archive session cache.
- * Validated sessions are keyed by exact buffer SHA-256 and normalized ZipSecurityLimits,
- * capped at two distinct archives, and discarded when the scope settles (resolve or reject).
- */
-export async function withIdmlArchiveSessionScope<T>(fn: () => Promise<T>): Promise<T> {
-  const scopeCache = new Map<string, ValidatedArchiveSession>();
-  return idmlArchiveSessionScopeStorage.run(scopeCache, async () => {
-    try {
-      return await fn();
-    } finally {
-      scopeCache.clear();
-    }
-  });
-}
-
-function toArray<T>(val: T | T[] | undefined | null): T[] {
-  if (val === undefined || val === null) return [];
-  return Array.isArray(val) ? val : [val];
-}
-
-type XmlObject = Record<string, unknown>;
-
-function asXmlObject(value: unknown): XmlObject | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as XmlObject)
-    : null;
-}
-
-function toXmlObjects(value: unknown): XmlObject[] {
-  return toArray(value).map(asXmlObject).filter((item): item is XmlObject => item !== null);
-}
-
-function getXmlStringRef(node: XmlObject): string | undefined {
-  const src = node['@_src'];
-  return typeof src === 'string' && src.length > 0 ? src : undefined;
-}
-
-function getXmlTextValue(value: unknown): string | null {
-  if (typeof value === 'string') return value;
-  const obj = asXmlObject(value);
-  if (obj && obj['#text'] !== undefined && obj['#text'] !== null && obj['#text'] !== '') {
-    return String(obj['#text']);
-  }
-  return null;
-}
-
-function classifyZipEntry(path: string): ZipManifestEntry['category'] {
-  if (path === 'designmap.xml') return 'designmap';
-  if (path.startsWith('Stories/')) return 'story';
-  if (path.startsWith('Spreads/')) return 'spread';
-  if (path.startsWith('MasterSpreads/')) return 'master-spread';
-  if (path === 'Resources/Styles.xml') return 'styles';
-  if (path === 'Resources/Graphic.xml') return 'graphic';
-  if (path === 'Resources/Fonts.xml') return 'fonts';
-  if (path === 'Resources/Preferences.xml') return 'preferences';
-  if (path.startsWith('META-INF/') || path === 'mimetype') return 'metadata';
-  return 'other';
-}
-
-function parseBoundsAttribute(rawBounds: unknown): {
-  top: number;
-  left: number;
-  bottom: number;
-  right: number;
-} | null {
-  if (typeof rawBounds !== 'string') return null;
-  const parts = rawBounds
-    .trim()
-    .split(/\s+/)
-    .map((n) => Number(n));
-  if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
-    return { top: parts[0], left: parts[1], bottom: parts[2], right: parts[3] };
-  }
-  return null;
-}
-
-function extractBoundsFromGeometry(node: Record<string, any>): {
-  top: number;
-  left: number;
-  bottom: number;
-  right: number;
-} | null {
-  const rawPathGeometry = node.Properties?.PathGeometry;
-  if (rawPathGeometry !== undefined) {
-    const geomTypes = toArray(rawPathGeometry?.GeometryPathType);
-    const xs: number[] = [];
-    const ys: number[] = [];
-    for (const gt of geomTypes) {
-      const points = toArray(gt?.PathPointArray?.PathPointType);
-      for (const pt of points) {
-        const anchor = pt?.['@_Anchor'];
-        if (typeof anchor !== 'string') return null;
-        const parts = anchor.trim().split(/\s+/);
-        if (parts.length !== 2) return null;
-        const x = Number(parts[0]);
-        const y = Number(parts[1]);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-        xs.push(x);
-        ys.push(y);
-      }
-    }
-    if (geomTypes.length === 0 || xs.length < 2 || ys.length < 2) return null;
-    return {
-      top: Math.min(...ys),
-      left: Math.min(...xs),
-      bottom: Math.max(...ys),
-      right: Math.max(...xs),
-    };
-  }
-  return parseBoundsAttribute(node['@_GeometricBounds']);
-}
-
-function resolveNodeBoundsInSpread(
-  node: Record<string, any>,
-  parentTransformChain: TransformResolution[]
-): { rawBounds: { top: number; left: number; bottom: number; right: number }; worldBounds: { top: number; left: number; bottom: number; right: number } | null; polygon: Point2D[] } | null {
-  const localBounds = extractBoundsFromGeometry(node);
-  if (!localBounds) return null;
-  const resolution = composeTransformResolutions([
-    parseAffineTransform(node['@_ItemTransform']),
-    ...parentTransformChain.slice().reverse(),
-  ]);
-  if (resolution.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: [] };
-  try {
-    const polygon = transformPolygon(resolution.transform, boundsToPolygon(localBounds));
-    return { rawBounds: localBounds, worldBounds: transformBounds(resolution.transform, localBounds), polygon };
-  } catch {
-    return null;
-  }
-}
-
-interface DiscoveredFrameItem {
-  kind: 'textFrame' | 'graphicFrame';
-  node: Record<string, any>;
-  parentGroupId: string | null;
-  nestingDepth: number;
-  visible: boolean;
-  transformChain: TransformResolution[];
-}
-
-function isVisibleAttribute(value: unknown): boolean {
-  if (value === undefined || value === null) return true;
-  if (value === true || value === 'true' || value === '1') return true;
-  if (value === false || value === 'false' || value === '0') return false;
-  return false;
-}
-
-/**
- * Recursively collects TextFrames and Graphic/Image frames (Rectangle, Oval, Polygon)
- * across Spread, Page, and bounded Group containers.
- */
-function collectFramesRecursively(
-  container: Record<string, any>,
-  parentGroupId: string | null = null,
-  nestingDepth = 0,
-  acc: DiscoveredFrameItem[] = [],
-  ancestorsVisible = true,
-  parentTransformChain: TransformResolution[] = []
-): DiscoveredFrameItem[] {
-  if (!container || typeof container !== 'object') return acc;
-  if (nestingDepth > DEFAULT_MAX_XML_DEPTH) {
-    throw new Error(`GUVENLIK_IHLALI_XML_DEPTH: IDML Group traversal exceeded ${DEFAULT_MAX_XML_DEPTH} levels.`);
-  }
-
-  for (const tf of toArray(container.TextFrame)) {
-    if (tf && typeof tf === 'object') {
-      acc.push({
-        kind: 'textFrame',
-        node: tf,
-        parentGroupId,
-        nestingDepth,
-        visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
-        transformChain: [...parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
-      });
-    }
-  }
-
-  for (const shapeTag of ['Rectangle', 'Oval', 'Polygon'] as const) {
-    for (const shapeNode of toArray(container[shapeTag])) {
-      if (shapeNode && typeof shapeNode === 'object') {
-        acc.push({
-          kind: 'graphicFrame',
-          node: shapeNode,
-          parentGroupId,
-          nestingDepth,
-          visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
-          transformChain: [...parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
-        });
-      }
-    }
-  }
-
-  // Recurse into nested <Group> elements
-  for (const grp of toArray(container.Group)) {
-    if (grp && typeof grp === 'object') {
-      const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
-      collectFramesRecursively(
-        grp,
-        groupId,
-        nestingDepth + 1,
-        acc,
-        ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
-        [...parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])]
-      );
-    }
-  }
-
-  return acc;
-}
-
-export async function inspectIdmlArchiveSession(
-  buffer: Buffer,
-  options: IdmlParseOptions
-): Promise<ValidatedArchiveSession> {
-  const limits: ZipSecurityLimits = {
-    archiveLabel: 'IDML',
-    maxCompressedBytes: options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES,
-    maxUncompressedBytes: options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES,
-    maxSingleEntryUncompressedBytes:
-      options.maxSingleEntryUncompressedBytes ??
-      Math.min(options.maxUncompressedBytes ?? DEFAULT_MAX_UNCOMPRESSED_BYTES, DEFAULT_MAX_SINGLE_ENTRY_BYTES),
-    maxEntries: options.maxEntries ?? DEFAULT_MAX_ENTRIES,
-    maxCompressionRatio: options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
-  };
-
-  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-  const scopeCache = idmlArchiveSessionScopeStorage.getStore();
-  const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
-  if (scopeCache && cacheKey) {
-    const cached = scopeCache.get(cacheKey);
-    if (cached) {
-      return projectCachedSessionForOptions(cached, options);
-    }
-  }
-  const { entries, totalUncompressedBytes } = await loadAndValidateZipArchive(buffer, limits);
-
-  const zipManifest: ZipManifestEntry[] = [];
-  const rawFiles = new Map<string, string>();
-
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
-
-  for (const [name, entry] of entries.entries()) {
-    zipManifest.push({
-      path: name,
-      compressedBytes: entry.compressedBytes,
-      uncompressedBytes: entry.uncompressedBytes,
-      compressionRatio: entry.compressionRatio,
-      category: classifyZipEntry(name),
-    });
-
-    if (name.toLowerCase().endsWith('.xml')) {
-      const text = decodedXmlEntries.get(name);
-      if (text !== undefined) rawFiles.set(name, text);
-    } else if (name === 'mimetype') {
-      rawFiles.set(name, entry.buffer.toString('utf8'));
-    }
-  }
-
-  // Verify required IDML structure
-  if (!rawFiles.has('designmap.xml')) {
-    throw new Error(
-      'GECERSIZ_IDML_ARSIVI: Arşivde "designmap.xml" bulunamadı. Standart bir ZIP veya DOCX dosyası IDML olarak kabul edilemez.'
-    );
-  }
-
-  const xmlParser = createSafeXmlParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    parseTagValue: false,
-    trimValues: false,
-  });
-
-  const findings: IdmlValidationFinding[] = [];
-  let findingCounter = 1;
-  const addFinding = (
-    severity: IdmlValidationFinding['severity'],
-    code: IdmlValidationFinding['code'],
-    message: string,
-    targetId?: string,
-    filePath?: string
-  ) => {
-    findings.push({
-      findingId: `finding-${findingCounter++}`,
-      severity,
-      code,
-      message,
-      targetId,
-      filePath,
-    });
-  };
-
-  let designMapDoc: XmlObject | null;
-  try {
-    designMapDoc = asXmlObject(xmlParser.parse(rawFiles.get('designmap.xml')!, 'designmap.xml'));
-  } catch (err) {
-    throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
-  }
-
-  const docNode = asXmlObject(designMapDoc?.Document);
-  if (!docNode) {
-    throw new Error('GECERSIZ_IDML_DESIGNMAP: designmap.xml kök <Document> öğesi içermiyor.');
-  }
-
-  const idmlVersion = typeof docNode['@_DOMVersion'] === 'string' ? docNode['@_DOMVersion'] : null;
-
-  const declaredStoryRefs = toXmlObjects(docNode['idPkg:Story']).map(getXmlStringRef).filter((s): s is string => Boolean(s));
-  const declaredSpreadRefs = toXmlObjects(docNode['idPkg:Spread']).map(getXmlStringRef).filter((s): s is string => Boolean(s));
-  const declaredMasterRefs = toXmlObjects(docNode['idPkg:MasterSpread']).map(getXmlStringRef).filter((s): s is string => Boolean(s));
-  const declaredLayerRefs = toXmlObjects(docNode['idPkg:Layer']).map(getXmlStringRef).filter((s): s is string => Boolean(s));
-  const layerVisibility = new Map<string, boolean>();
-  for (const layer of toXmlObjects(docNode.Layer)) {
-    const layerId = typeof layer['@_Self'] === 'string' ? layer['@_Self'] : undefined;
-    if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
-  }
-
-  for (const ref of [...declaredStoryRefs, ...declaredSpreadRefs, ...declaredMasterRefs, ...declaredLayerRefs]) {
-    if (!rawFiles.has(ref)) {
-      addFinding(
-        'error',
-        'MISSING_DESIGNMAP_TARGET',
-        `designmap.xml içinde referans verilen "${ref}" paketi arşiv içinde bulunamadı.`,
-        ref,
-        'designmap.xml'
-      );
-    }
-  }
-
-  for (const ref of declaredLayerRefs) {
-    const xmlText = rawFiles.get(ref);
-    if (!xmlText) continue;
-    let parsedLayer: XmlObject | null;
-    try {
-      parsedLayer = asXmlObject(xmlParser.parse(xmlText, ref));
-    } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
-    }
-    const layerRoot = asXmlObject(parsedLayer?.['idPkg:Layer']) ?? parsedLayer;
-    for (const layer of toXmlObjects(layerRoot?.Layer)) {
-      const layerId = typeof layer['@_Self'] === 'string' ? layer['@_Self'] : undefined;
-      if (layerId) layerVisibility.set(layerId, isVisibleAttribute(layer['@_Visible']));
-    }
-  }
-
-  // Parse Spreads & MasterSpreads, separating document-spread bindings from master-spread bindings
-  const spreads: IdmlSpreadRecord[] = [];
-  const textFrames: IdmlTextFrameRecord[] = [];
-  const imageFrames: IdmlImageFrameRecord[] = [];
-  const spreadPageTransforms = new Map<string, string>();
-  const duplicateSpreadPageIds = new Set<string>();
-
-  const docStoryToFramesMap = new Map<string, Set<string>>();
-  const docStoryToSpreadsMap = new Map<string, Set<string>>();
-  const visibleDocStoryToFramesMap = new Map<string, Set<string>>();
-  const masterStoryToFramesMap = new Map<string, Set<string>>();
-  const masterStoryToSpreadsMap = new Map<string, Set<string>>();
-  let nestedGroupFramesCount = 0;
-
-  const spreadEntries = zipManifest.filter(
-    (e) => e.category === 'spread' || e.category === 'master-spread'
-  );
-
-  for (const entry of spreadEntries) {
-    const xmlText = rawFiles.get(entry.path);
-    if (!xmlText) continue;
-
-    let parsed: XmlObject | null;
-    try {
-      parsed = asXmlObject(xmlParser.parse(xmlText, entry.path));
-    } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
-    }
-
-    const pkgNode = asXmlObject(parsed?.['idPkg:Spread']) ?? asXmlObject(parsed?.['idPkg:MasterSpread']) ?? parsed;
-    const spreadNode = asXmlObject(pkgNode?.Spread) ?? asXmlObject(pkgNode?.MasterSpread);
-    if (!spreadNode) continue;
-
-    const spreadType: 'document-spread' | 'master-spread' =
-      entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
-    const spreadId = String(spreadNode['@_Self'] || entry.path);
-
-    const pageNodes = toXmlObjects(spreadNode.Page);
-    if (
-      spreadType === 'document-spread' &&
-      entry.path.toLowerCase().endsWith('.xml') &&
-      asXmlObject(parsed?.['idPkg:Spread'])?.Spread
-    ) {
-      for (const p of pageNodes) {
-        const pageId = p['@_Self'];
-        const pageTransform = p['@_ItemTransform'];
-        if (typeof pageId === 'string' && typeof pageTransform === 'string') {
-          if (spreadPageTransforms.has(pageId)) {
-            duplicateSpreadPageIds.add(pageId);
-          } else {
-            spreadPageTransforms.set(pageId, pageTransform);
-          }
-        }
-      }
-    }
-    const pageGeometries = pageNodes.map((p) => {
-      const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
-      const transform = parseAffineTransform(p['@_ItemTransform']);
-      if (!localBounds || transform.status !== 'resolved') return { rawBounds: localBounds, worldBounds: null, polygon: null };
-      try {
-        const polygon = transformPolygon(transform.transform, boundsToPolygon(localBounds));
-        return { rawBounds: localBounds, worldBounds: transformBounds(transform.transform, localBounds), polygon };
-      } catch {
-        return { rawBounds: localBounds, worldBounds: null, polygon: null };
-      }
-    });
-    const pages = pageNodes.map((p, idx) => ({
-      pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
-      name: String(p['@_Name'] || `${idx + 1}`),
-      appliedMaster:
-        p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-      // Preserve the established raw IDML attribute semantics. World coordinates
-      // are exposed separately for the structural preview and geometry consumers.
-      geometricBounds: pageGeometries[idx]!.rawBounds,
-      rawBounds: pageGeometries[idx]!.rawBounds,
-      worldBounds: pageGeometries[idx]!.worldBounds,
-      coordinateFrame: 'raw-object' as const,
-      polygon: pageGeometries[idx]!.polygon,
-    }));
-
-    // Collect frames at spread level, inside nested groups, and inside page nodes if any
-    const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
-    for (const pNode of pageNodes) {
-      collectFramesRecursively(pNode, null, 0, discoveredFrames);
-    }
-
-    const spreadTfIds: string[] = [];
-    const spreadImgIds: string[] = [];
-    const seenFrameIdsInSpread = new Set<string>();
-
-    for (const item of discoveredFrames) {
-      if (item.kind === 'textFrame') {
-        const tf = item.node;
-        const frameId = String(tf['@_Self'] || '');
-        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
-        seenFrameIdsInSpread.add(frameId);
-        spreadTfIds.push(frameId);
-
-        if (item.nestingDepth > 0) {
-          nestedGroupFramesCount++;
-          addFinding(
-            'info',
-            'NESTED_GROUP_FRAME',
-            `TextFrame (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor; koordinat çözümlemesi yaklaşık grup geometrisine dayanır.`,
-            frameId,
-            entry.path
-          );
-        }
-
-        const rawParentStory = tf['@_ParentStory'];
-        const parentStoryId =
-          rawParentStory && rawParentStory !== 'n' && String(rawParentStory).trim() !== ''
-            ? String(rawParentStory)
-            : null;
-
-        const rawPrev = tf['@_PreviousTextFrame'];
-        const previousFrameId =
-          rawPrev && rawPrev !== 'n' && String(rawPrev).trim() !== '' ? String(rawPrev) : null;
-
-        const rawNext = tf['@_NextTextFrame'];
-        const nextFrameId =
-          rawNext && rawNext !== 'n' && String(rawNext).trim() !== '' ? String(rawNext) : null;
-
-        const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
-        const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
-        const resolvedGeometry = resolveNodeBoundsInSpread(tf, item.transformChain.slice(0, -1));
-        const bounds = resolvedGeometry?.rawBounds ?? null;
-        const worldBounds = resolvedGeometry?.worldBounds ?? null;
-        const pageAssignment = resolvedGeometry
-          ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
-          : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
-        const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
-        const layerId = tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined;
-        const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
-        const isVisible = item.visible && layerVisible;
-
-        let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
-        if (!worldBounds) {
-          resolutionConfidence = 'ambiguous';
-          addFinding(
-            'warning',
-            'AMBIGUOUS_RESOLUTION',
-            `TextFrame (${frameId}) için kesin geometrik sınırlar (GeometricBounds / PathGeometry) çözümlenemedi.`,
-            frameId,
-            entry.path
-          );
-        } else if (item.nestingDepth > 0) {
-          resolutionConfidence = 'nested-group-approximate';
-        }
-        if (!attributedPage) {
-          resolutionConfidence = 'ambiguous';
-          addFinding('warning', 'AMBIGUOUS_RESOLUTION', `TextFrame (${frameId}) tek bir sayfaya güvenle atanamadı (${pageAssignment.status === 'ambiguous' ? pageAssignment.reason : 'unknown'}).`, frameId, entry.path);
-        }
-
-        if (parentStoryId) {
-          if (spreadType === 'document-spread') {
-            if (!docStoryToFramesMap.has(parentStoryId)) {
-              docStoryToFramesMap.set(parentStoryId, new Set());
-            }
-            docStoryToFramesMap.get(parentStoryId)!.add(frameId);
-
-            if (!docStoryToSpreadsMap.has(parentStoryId)) {
-              docStoryToSpreadsMap.set(parentStoryId, new Set());
-            }
-            docStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
-            if (isVisible) {
-              if (!visibleDocStoryToFramesMap.has(parentStoryId)) visibleDocStoryToFramesMap.set(parentStoryId, new Set());
-              visibleDocStoryToFramesMap.get(parentStoryId)!.add(frameId);
-            }
-          } else {
-            if (!masterStoryToFramesMap.has(parentStoryId)) {
-              masterStoryToFramesMap.set(parentStoryId, new Set());
-            }
-            masterStoryToFramesMap.get(parentStoryId)!.add(frameId);
-
-            if (!masterStoryToSpreadsMap.has(parentStoryId)) {
-              masterStoryToSpreadsMap.set(parentStoryId, new Set());
-            }
-            masterStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
-          }
-        }
-
-        textFrames.push({
-          frameId,
-          spreadId,
-          spreadType,
-          isVisible,
-          pageId: attributedPage?.pageId,
-          pageName: attributedPage?.name,
-          parentStoryId,
-          parentStoryResolved: false,
-          previousFrameId,
-          nextFrameId,
-          parentGroupId: item.parentGroupId,
-          nestingDepth: item.nestingDepth,
-          resolutionConfidence,
-          objectStyle: tf['@_AppliedObjectStyle'] ? String(tf['@_AppliedObjectStyle']) : undefined,
-          bounds,
-          rawBounds: bounds,
-          worldBounds,
-          geometry: {
-            version: '1.0.0',
-            coordinateFrame: 'raw-object',
-            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
-            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
-              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
-            polygon: resolvedGeometry?.polygon ?? undefined,
-          },
-          columnCount:
-            Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
-          layerId,
-        });
-      } else {
-        const rect = item.node;
-        const imgNode = rect.Image || rect.PDF || rect.EPS;
-        const contentType = rect['@_ContentType'] ? String(rect['@_ContentType']) : undefined;
-        if (!imgNode && contentType !== 'GraphicType') continue;
-
-        const frameId = String(rect['@_Self'] || '');
-        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
-        seenFrameIdsInSpread.add(frameId);
-        spreadImgIds.push(frameId);
-
-        if (item.nestingDepth > 0) {
-          nestedGroupFramesCount++;
-          addFinding(
-            'info',
-            'NESTED_GROUP_FRAME',
-            `Görsel çerçevesi (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor.`,
-            frameId,
-            entry.path
-          );
-        }
-
-        const linkUri = imgNode?.Link?.['@_LinkResourceURI']
-          ? String(imgNode.Link['@_LinkResourceURI'])
-          : null;
-
-        if (!linkUri) {
-          addFinding(
-            'warning',
-            'UNLINKED_IMAGE_ASSET',
-            `Görsel çerçevesi (${frameId}) içinde bağlı bir kaynak URI (LinkResourceURI) bulunamadı.`,
-            frameId,
-            entry.path
-          );
-        }
-
-        const resolvedGeometry = resolveNodeBoundsInSpread(rect, item.transformChain.slice(0, -1));
-        const bounds = resolvedGeometry?.rawBounds ?? null;
-        const worldBounds = resolvedGeometry?.worldBounds ?? null;
-        const pageAssignment = resolvedGeometry
-          ? resolvePolygonPage(resolvedGeometry.polygon, pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon })))
-          : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
-        const attributedPage = pageAssignment.status === 'resolved' ? pages.find((page) => page.pageId === pageAssignment.pageId) : undefined;
-        const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] = !worldBounds || !attributedPage
-          ? 'ambiguous'
-          : item.nestingDepth > 0
-          ? 'nested-group-approximate'
-          : 'exact';
-        const imageLayerId = rect['@_ItemLayer'] ? String(rect['@_ItemLayer']) : undefined;
-        const imageLayerVisible = imageLayerId ? layerVisibility.get(imageLayerId) === true : true;
-
-        imageFrames.push({
-          frameId,
-          spreadId,
-          spreadType,
-          isVisible: item.visible && imageLayerVisible,
-          pageId: attributedPage?.pageId,
-          pageName: attributedPage?.name,
-          parentGroupId: item.parentGroupId,
-          nestingDepth: item.nestingDepth,
-          resolutionConfidence,
-          linkedResourceUri: linkUri,
-          contentType,
-          bounds,
-          rawBounds: bounds,
-          worldBounds,
-          geometry: {
-            version: '1.0.0',
-            coordinateFrame: 'raw-object',
-            geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
-            pageAssignment: { status: pageAssignment.status, candidatePageIds: pageAssignment.candidatePageIds,
-              ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}) },
-            polygon: resolvedGeometry?.polygon ?? undefined,
-          },
-        });
-      }
-    }
-
-    spreads.push({
-      spreadId,
-      filePath: entry.path,
-      spreadType,
-      pageCount: pages.length,
-      pages,
-      textFrameIds: spreadTfIds,
-      imageFrameIds: spreadImgIds,
-    });
-  }
-
-  // Parse Stories/*.xml
-  const stories: IdmlStoryRecord[] = [];
-  const storyMap = new Map<string, IdmlStoryRecord>();
-  const storyEntries = zipManifest.filter((e) => e.category === 'story');
-
-  for (const entry of storyEntries) {
-    const xmlText = rawFiles.get(entry.path);
-    if (!xmlText) continue;
-
-    let analysis: ReturnType<typeof analyzeStoryXml>;
-    try {
-      analysis = analyzeStoryXml(xmlText, entry.path);
-    } catch (err) {
-      const message = (err as Error).message;
-      if (message.includes('GUVENLIK_IHLALI_XXE')) {
-        throw err;
-      }
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${message}).`);
-    }
-
-    if (!analysis) continue;
-
-    const {
-      storyId,
-      storyTitle,
-      fullText,
-      paragraphRangeCount,
-      paragraphMarkCount,
-      appliedParagraphStyles,
-      appliedCharacterStyles,
-      unsupportedConstructs,
-    } = analysis;
-
-    const words = fullText ? fullText.split(/\s+/).filter(Boolean) : [];
-    const referencedByFrameIds = Array.from(docStoryToFramesMap.get(storyId) ?? []);
-    const referencedOnSpreadIds = Array.from(docStoryToSpreadsMap.get(storyId) ?? []);
-    const referencedByMasterFrameIds = Array.from(masterStoryToFramesMap.get(storyId) ?? []);
-    const referencedOnMasterSpreadIds = Array.from(masterStoryToSpreadsMap.get(storyId) ?? []);
-
-    // A Story is active for document editorial operations ONLY if referenced on a document-spread
-    const isActive = (visibleDocStoryToFramesMap.get(storyId)?.size ?? 0) > 0;
-    const isHiddenOnly = !isActive && referencedByFrameIds.length > 0;
-    const isMasterOnly = !isActive && !isHiddenOnly && referencedByMasterFrameIds.length > 0;
-    const storyContext: IdmlStoryRecord['storyContext'] = isActive
-      ? 'document-active'
-      : isMasterOnly
-      ? 'master-spread-only'
-      : isHiddenOnly
-      ? 'hidden-only'
-      : 'orphan';
-
-    if (storyContext === 'master-spread-only') {
-      addFinding(
-        'warning',
-        'MASTER_SPREAD_ONLY_STORY',
-        `Öykü (Self="${storyId}") yalnızca MasterSpread (${referencedOnMasterSpreadIds.join(', ')}) kalıp çerçeveleri tarafından referans alınıyor; belge sayfası makale hedefi olarak kullanılamaz.`,
-        storyId,
-        entry.path
-      );
-    } else if (storyContext === 'hidden-only') {
-      addFinding(
-        'warning',
-        'HIDDEN_STORY_REFERENCE',
-        `Öykü (${storyId}) yalnızca gizli belge çerçevelerinde referans alınıyor; düzenleme hedefi olarak kullanılamaz.`,
-        storyId,
-        entry.path
-      );
-    } else if (storyContext === 'orphan') {
-      addFinding(
-        'warning',
-        'ORPHAN_STORY',
-        `Öykü (Self="${storyId}") arşivde mevcut ancak belge yayılımındaki hiçbir TextFrame tarafından referans alınmıyor (yetim öykü). Düzenleme işlemlerinde hedef alınmamalıdır.`,
-        storyId,
-        entry.path
-      );
-    }
-
-    for (const construct of unsupportedConstructs) {
-      addFinding(
-        'warning',
-        'UNSUPPORTED_CONSTRUCT',
-        `Öykü (${storyId}) içinde karmaşık/desteklenmeyen InDesign yapısı tespit edildi: ${construct}. Otomatik öykü değiştirme için salt-okunur (unsupported-read-only) olarak işaretlendi.`,
-        storyId,
-        entry.path
-      );
-    }
-
-    const editSafety: IdmlStoryRecord['editSafety'] =
-      !isActive || unsupportedConstructs.length > 0
-        ? 'unsupported-read-only'
-        : 'safe-editable';
-
-    const record: IdmlStoryRecord = {
-      storyId,
-      filePath: entry.path,
-      storyTitle,
-      characterCount: fullText.length,
-      wordCount: words.length,
-      paragraphCount: paragraphRangeCount === 0 ? 0 : paragraphMarkCount + 1,
-      sampleExcerpt: fullText.slice(0, 260),
-      appliedParagraphStyles,
-      appliedCharacterStyles,
-      referencedByFrameIds,
-      referencedOnSpreadIds,
-      referencedByMasterFrameIds,
-      referencedOnMasterSpreadIds,
-      isActive,
-      storyContext,
-      editSafety,
-      unsupportedConstructs,
-    };
-
-    stories.push(record);
-    storyMap.set(storyId, record);
-  }
-
-  // Resolve ParentStory references & validate threading graph
-  const frameById = new Map<string, IdmlTextFrameRecord>();
-  for (const tf of textFrames) {
-    frameById.set(tf.frameId, tf);
-  }
-
-  const storiesWithThreadErrors = new Set<string>();
-  const storiesWithNestedOrAmbiguousFrames = new Set<string>();
-  const nextTargetToSources = new Map<string, string[]>();
-  const prevTargetToSources = new Map<string, string[]>();
-
-  for (const tf of textFrames) {
-    if (tf.parentStoryId) {
-      if (storyMap.has(tf.parentStoryId)) {
-        tf.parentStoryResolved = true;
-      } else {
-        tf.parentStoryResolved = false;
-        addFinding(
-          'error',
-          'DANGLING_PARENT_STORY',
-          `TextFrame (${tf.frameId}) mevcut olmayan bir ParentStory ("${tf.parentStoryId}") kimliğine referans veriyor.`,
-          tf.frameId,
-          tf.spreadId
-        );
-      }
-
-      if (tf.resolutionConfidence !== 'exact') {
-        storiesWithNestedOrAmbiguousFrames.add(tf.parentStoryId);
-      }
-    }
-
-    if (tf.nextFrameId) {
-      const nextFrame = frameById.get(tf.nextFrameId);
-      if (!nextFrame) {
-        if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-        addFinding(
-          'error',
-          'BROKEN_THREAD_LINK',
-          `TextFrame (${tf.frameId}) mevcut olmayan bir NextTextFrame ("${tf.nextFrameId}") çerçevesine işaret ediyor.`,
-          tf.frameId,
-          tf.spreadId
-        );
-      } else {
-        // Track duplicate next targets
-        const list = nextTargetToSources.get(tf.nextFrameId) ?? [];
-        list.push(tf.frameId);
-        nextTargetToSources.set(tf.nextFrameId, list);
-
-        // Reciprocal check: nextFrame.previousFrameId must be tf.frameId
-        if (nextFrame.previousFrameId !== tf.frameId) {
-          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-          if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
-          addFinding(
-            'error',
-            'NON_RECIPROCAL_THREAD',
-            `TextFrame (${tf.frameId}) NextTextFrame olarak "${tf.nextFrameId}" gösteriyor, ancak "${tf.nextFrameId}" PreviousTextFrame olarak "${nextFrame.previousFrameId ?? 'n'}" gösteriyor.`,
-            tf.frameId,
-            tf.spreadId
-          );
-        }
-
-        // Story consistency check across thread
-        if (tf.parentStoryId !== nextFrame.parentStoryId) {
-          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-          if (nextFrame.parentStoryId) storiesWithThreadErrors.add(nextFrame.parentStoryId);
-          addFinding(
-            'error',
-            'NON_RECIPROCAL_THREAD',
-            `Zincirli TextFrame çifti (${tf.frameId} -> ${nextFrame.frameId}) farklı ParentStory kimliklerine sahip ("${tf.parentStoryId}" vs "${nextFrame.parentStoryId}").`,
-            tf.frameId,
-            tf.spreadId
-          );
-        }
-      }
-    }
-
-    if (tf.previousFrameId) {
-      const prevFrame = frameById.get(tf.previousFrameId);
-      if (!prevFrame) {
-        if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-        addFinding(
-          'error',
-          'BROKEN_THREAD_LINK',
-          `TextFrame (${tf.frameId}) mevcut olmayan bir PreviousTextFrame ("${tf.previousFrameId}") çerçevesine işaret ediyor.`,
-          tf.frameId,
-          tf.spreadId
-        );
-      } else {
-        const list = prevTargetToSources.get(tf.previousFrameId) ?? [];
-        list.push(tf.frameId);
-        prevTargetToSources.set(tf.previousFrameId, list);
-
-        if (prevFrame.nextFrameId !== tf.frameId) {
-          if (tf.parentStoryId) storiesWithThreadErrors.add(tf.parentStoryId);
-          if (prevFrame.parentStoryId) storiesWithThreadErrors.add(prevFrame.parentStoryId);
-          addFinding(
-            'error',
-            'NON_RECIPROCAL_THREAD',
-            `TextFrame (${tf.frameId}) PreviousTextFrame olarak "${tf.previousFrameId}" gösteriyor, ancak "${tf.previousFrameId}" NextTextFrame olarak "${prevFrame.nextFrameId ?? 'n'}" gösteriyor.`,
-            tf.frameId,
-            tf.spreadId
-          );
-        }
-      }
-    }
-  }
-
-  // Check duplicate thread targets (multiple frames claiming same nextFrameId or previousFrameId)
-  for (const [targetFrameId, sources] of nextTargetToSources.entries()) {
-    if (sources.length > 1) {
-      const targetFrame = frameById.get(targetFrameId);
-      if (targetFrame?.parentStoryId) storiesWithThreadErrors.add(targetFrame.parentStoryId);
-      addFinding(
-        'error',
-        'DUPLICATE_THREAD_TARGET',
-        `Birden fazla TextFrame (${sources.join(', ')}) aynı NextTextFrame ("${targetFrameId}") hedefine işaret ediyor.`,
-        targetFrameId,
-        targetFrame?.spreadId
-      );
-    }
-  }
-
-  for (const [targetFrameId, sources] of prevTargetToSources.entries()) {
-    if (sources.length > 1) {
-      const targetFrame = frameById.get(targetFrameId);
-      if (targetFrame?.parentStoryId) storiesWithThreadErrors.add(targetFrame.parentStoryId);
-      addFinding(
-        'error',
-        'DUPLICATE_THREAD_TARGET',
-        `Birden fazla TextFrame (${sources.join(', ')}) aynı PreviousTextFrame ("${targetFrameId}") hedefine işaret ediyor.`,
-        targetFrameId,
-        targetFrame?.spreadId
-      );
-    }
-  }
-
-  // Detect thread cycles along NextTextFrame and PreviousTextFrame chains
-  const globallyVisitedNext = new Set<string>();
-  for (const tf of textFrames) {
-    if (globallyVisitedNext.has(tf.frameId)) continue;
-    const pathVisited = new Set<string>();
-    let curr: IdmlTextFrameRecord | undefined = tf;
-    while (curr && curr.nextFrameId) {
-      if (pathVisited.has(curr.frameId)) {
-        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
-        addFinding(
-          'error',
-          'THREAD_CYCLE_DETECTED',
-          `Metin zincirinde (NextTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
-          curr.frameId,
-          curr.spreadId
-        );
-        break;
-      }
-      pathVisited.add(curr.frameId);
-      globallyVisitedNext.add(curr.frameId);
-      curr = frameById.get(curr.nextFrameId);
-    }
-  }
-
-  const globallyVisitedPrev = new Set<string>();
-  for (const tf of textFrames) {
-    if (globallyVisitedPrev.has(tf.frameId)) continue;
-    const pathVisited = new Set<string>();
-    let curr: IdmlTextFrameRecord | undefined = tf;
-    while (curr && curr.previousFrameId) {
-      if (pathVisited.has(curr.frameId)) {
-        if (curr.parentStoryId) storiesWithThreadErrors.add(curr.parentStoryId);
-        if (!findings.some((f) => f.code === 'THREAD_CYCLE_DETECTED' && f.targetId === curr!.frameId)) {
-          addFinding(
-            'error',
-            'THREAD_CYCLE_DETECTED',
-            `Metin zincirinde (PreviousTextFrame thread) döngü tespit edildi: ${curr.frameId}.`,
-            curr.frameId,
-            curr.spreadId
-          );
-        }
-        break;
-      }
-      pathVisited.add(curr.frameId);
-      globallyVisitedPrev.add(curr.frameId);
-      curr = frameById.get(curr.previousFrameId);
-    }
-  }
-
-  // Finalize Story editSafety after thread & frame resolution checks
-  for (const story of stories) {
-    if (
-      !story.isActive ||
-      story.unsupportedConstructs.length > 0 ||
-      storiesWithThreadErrors.has(story.storyId)
-    ) {
-      story.editSafety = 'unsupported-read-only';
-    } else if (storiesWithNestedOrAmbiguousFrames.has(story.storyId)) {
-      story.editSafety = 'review-required';
-    } else {
-      story.editSafety = 'safe-editable';
-    }
-  }
-
-  // Parse Resources/Styles.xml (including nested style groups)
-  const styles: IdmlStyleRecord[] = [];
-  if (rawFiles.has('Resources/Styles.xml')) {
-    try {
-      const stylesDoc = xmlParser.parse<any>(rawFiles.get('Resources/Styles.xml')!, 'Resources/Styles.xml');
-      const root = stylesDoc['idPkg:Styles'] || stylesDoc;
-
-      const collectStyles = (
-        groupNode: unknown,
-        tagName: string,
-        subGroupTag: string,
-        kind: IdmlStyleRecord['kind']
-      ) => {
-        const groupObj = asXmlObject(groupNode);
-        if (!groupObj) return;
-        const direct = toXmlObjects(groupObj[tagName]);
-        for (const s of direct) {
-          const styleId = String(s['@_Self'] || '');
-          if (!styleId) continue;
-          const props = asXmlObject(s.Properties);
-          const fontFamily = getXmlTextValue(props?.AppliedFont);
-          const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
-          const leadingProp = props?.Leading;
-          const leading =
-            typeof leadingProp === 'string' || typeof leadingProp === 'number'
-              ? String(leadingProp)
-              : getXmlTextValue(leadingProp);
-          const basedOn = getXmlTextValue(props?.BasedOn);
-
-          styles.push({
-            styleId,
-            name: String(s['@_Name'] || styleId),
-            kind,
-            basedOn,
-            fontFamily,
-            pointSize: Number.isFinite(pointSize) ? pointSize : null,
-            leading,
-          });
-        }
-        for (const sub of toArray(groupObj[subGroupTag])) {
-          collectStyles(sub, tagName, subGroupTag, kind);
-        }
-      };
-
-      collectStyles(root.RootParagraphStyleGroup, 'ParagraphStyle', 'ParagraphStyleGroup', 'paragraph');
-      collectStyles(root.RootCharacterStyleGroup, 'CharacterStyle', 'CharacterStyleGroup', 'character');
-      collectStyles(root.RootObjectStyleGroup, 'ObjectStyle', 'ObjectStyleGroup', 'object');
-      collectStyles(root.RootTableStyleGroup, 'TableStyle', 'TableStyleGroup', 'table');
-    } catch {
-      // Non-fatal style parse warning
-    }
-  }
-
-  // Parse Resources/Graphic.xml for swatches
-  const swatches: string[] = [];
-  if (rawFiles.has('Resources/Graphic.xml')) {
-    try {
-      const graphicDoc = xmlParser.parse<any>(rawFiles.get('Resources/Graphic.xml')!, 'Resources/Graphic.xml');
-      const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
-      for (const c of toArray(root.Color)) {
-        if (c['@_Self'] || c['@_Name']) {
-          swatches.push(String(c['@_Name'] || c['@_Self']));
-        }
-      }
-    } catch {
-      // Ignore optional graphic parse errors
-    }
-  }
-
-  // Parse Resources/Fonts.xml for font families
-  const fonts: string[] = [];
-  if (rawFiles.has('Resources/Fonts.xml')) {
-    try {
-      const fontsDoc = xmlParser.parse<any>(rawFiles.get('Resources/Fonts.xml')!, 'Resources/Fonts.xml');
-      const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
-      for (const ff of toArray(root.FontFamily)) {
-        if (ff['@_Name']) {
-          fonts.push(String(ff['@_Name']));
-        }
-      }
-    } catch {
-      // Ignore optional font parse errors
-    }
-  }
+function buildInspectionReport(params: {
+  options: IdmlParseOptions;
+  sha256: string;
+  totalUncompressedBytes: number;
+  idmlVersion: string | null;
+  zipManifest: IdmlInspectionReport['zipManifest'];
+  spreads: IdmlInspectionReport['spreads'];
+  stories: IdmlInspectionReport['stories'];
+  textFrames: IdmlInspectionReport['textFrames'];
+  imageFrames: IdmlInspectionReport['imageFrames'];
+  nestedGroupFramesCount: number;
+  styles: IdmlInspectionReport['styles'];
+  swatches: string[];
+  fonts: string[];
+  findings: IdmlInspectionReport['findings'];
+}): IdmlInspectionReport {
+  const {
+    options,
+    sha256,
+    totalUncompressedBytes,
+    idmlVersion,
+    zipManifest,
+    spreads,
+    stories,
+    textFrames,
+    imageFrames,
+    nestedGroupFramesCount,
+    styles,
+    swatches,
+    fonts,
+    findings,
+  } = params;
 
   const activeStoriesCount = stories.filter((s) => s.isActive).length;
   const masterOnlyStoriesCount = stories.filter((s) => s.storyContext === 'master-spread-only').length;
@@ -1237,28 +128,12 @@ export async function inspectIdmlArchiveSession(
     .filter((s) => s.spreadType === 'document-spread')
     .reduce((acc, s) => acc + s.pageCount, 0);
 
-  const fingerprintPayload = JSON.stringify({
-    sha256,
-    activeStoryIds: stories
-      .filter((s) => s.isActive)
-      .map((s) => s.storyId)
-      .sort(),
-    frameBindings: textFrames
-      .map((tf) => `${tf.frameId}->${tf.parentStoryId ?? 'none'}`)
-      .sort(),
-  });
-  const documentFingerprint = `idml-fp-${crypto
-    .createHash('sha256')
-    .update(fingerprintPayload)
-    .digest('hex')
-    .slice(0, 16)}`;
-
-  const report: IdmlInspectionReport = {
+  return {
     schemaVersion: SCHEMA_VERSION,
     fileId: options.fileId,
     fileName: options.fileName,
     sha256,
-    documentFingerprint,
+    documentFingerprint: computeDocumentFingerprint(sha256, stories, textFrames),
     inspectedAt: new Date().toISOString(),
     idmlVersion,
     status: hasErrors ? 'partially-parsed' : 'parsed',
@@ -1292,63 +167,94 @@ export async function inspectIdmlArchiveSession(
     findings,
     isSampleData: Boolean(options.isSampleData),
   };
+}
+
+export async function inspectIdmlArchiveSession(
+  buffer: Buffer,
+  options: IdmlParseOptions
+): Promise<ValidatedArchiveSession> {
+  const limits = resolveIdmlZipLimits(options);
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+
+  const scopeCache = getActiveArchiveSessionScopeCache();
+  const cacheKey = scopeCache ? buildArchiveSessionCacheKey(sha256, limits) : null;
+  if (scopeCache && cacheKey) {
+    const cached = scopeCache.get(cacheKey);
+    if (cached) {
+      return projectCachedSessionForOptions(cached, options);
+    }
+  }
+
+  const { entries, totalUncompressedBytes, zipManifest, rawFiles } =
+    await discoverIdmlArchive(buffer, limits);
+
+  const xmlParser = createSafeXmlParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+    parseTagValue: false,
+    trimValues: false,
+  });
+
+  const { findings, addFinding } = createFindingRecorder();
+  const { idmlVersion, layerVisibility } = parseDesignMapAndLayers(rawFiles, xmlParser, addFinding);
+
+  const {
+    spreads,
+    textFrames,
+    imageFrames,
+    spreadPageTransforms,
+    duplicateSpreadPageIds,
+    storyReferences,
+    nestedGroupFramesCount,
+  } = resolveSpreadsAndFrames({
+    zipManifest,
+    rawFiles,
+    xmlParser,
+    layerVisibility,
+    addFinding,
+  });
+
+  const { stories, storyMap } = classifyIdmlStories({
+    zipManifest,
+    rawFiles,
+    storyReferences,
+    addFinding,
+  });
+
+  validateStoryThreadingAndFinalizeSafety({
+    stories,
+    storyMap,
+    textFrames,
+    findings,
+    addFinding,
+  });
+
+  const { styles, swatches, fonts } = parseIdmlResources(rawFiles, xmlParser);
+
+  const report = buildInspectionReport({
+    options,
+    sha256,
+    totalUncompressedBytes,
+    idmlVersion,
+    zipManifest,
+    spreads,
+    stories,
+    textFrames,
+    imageFrames,
+    nestedGroupFramesCount,
+    styles,
+    swatches,
+    fonts,
+    findings,
+  });
 
   const validatedReport = IdmlInspectionReportSchema.parse(report);
 
-  const storiesById = new Map<string, IdmlStoryRecord[]>();
-  const storyIdByPath = new Map<string, string>();
-  for (const story of validatedReport.stories) {
-    const bucket = storiesById.get(story.storyId);
-    if (bucket) {
-      bucket.push(story);
-    } else {
-      storiesById.set(story.storyId, [story]);
-    }
-    storyIdByPath.set(story.filePath, story.storyId);
-  }
-
-  const paragraphStyleIds = new Set<string>();
-  const characterStyleIds = new Set<string>();
-  const objectStyleIds = new Set<string>();
-  const tableStyleIds = new Set<string>();
-  for (const style of validatedReport.styles) {
-    if (style.kind === 'paragraph') paragraphStyleIds.add(style.styleId);
-    else if (style.kind === 'character') characterStyleIds.add(style.styleId);
-    else if (style.kind === 'object') objectStyleIds.add(style.styleId);
-    else if (style.kind === 'table') tableStyleIds.add(style.styleId);
-  }
-
-  const spreadsById = new Map<string, IdmlSpreadRecord>();
-  const pagesById = new Map<
-    string,
-    { readonly page: IdmlSpreadRecord['pages'][number]; readonly spreadId: string }
-  >();
-  for (const spread of validatedReport.spreads) {
-    spreadsById.set(spread.spreadId, spread);
-    for (const page of spread.pages) {
-      pagesById.set(page.pageId, Object.freeze({ page, spreadId: spread.spreadId }));
-    }
-  }
-
-  const textFramesById = new Map<string, IdmlTextFrameRecord>();
-  for (const frame of validatedReport.textFrames) {
-    textFramesById.set(frame.frameId, frame);
-  }
-
-  const session: ValidatedArchiveSession = Object.freeze({
+  const session = buildValidatedArchiveSession({
     sha256,
     totalUncompressedBytes,
     entries,
-    report: validatedReport,
-    storiesById,
-    storyIdByPath,
-    paragraphStyleIds,
-    characterStyleIds,
-    objectStyleIds,
-    tableStyleIds,
-    spreadsById,
-    textFramesById,
-    pagesById,
+    validatedReport,
     spreadPageTransforms,
     duplicateSpreadPageIds,
   });

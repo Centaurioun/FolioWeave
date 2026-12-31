@@ -125,6 +125,230 @@ function nonEmptyString(value: unknown): value is string {
 }
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const COVERED_ADMISSION_SCHEMA_ROOTS = new Set([
+  'schemaVersion',
+  'sourceSha256',
+  'rights',
+  'reviewLifecycleStatus',
+  'designEraId',
+  'eraVerificationStatus',
+]);
+
+type AdmissionFailureRecorder = (
+  reason: DesignDnaCorpusAdmissionRejectionReason,
+  message: string
+) => void;
+
+function rejectedAdmissionResult(
+  reasons: DesignDnaCorpusAdmissionRejectionReason[],
+  messages: string[]
+): Extract<DesignDnaCorpusAdmissionResult, { admitted: false }> {
+  return {
+    admitted: false,
+    reasons,
+    messages,
+    entry: null,
+    calibrationStatus: null,
+    redistributable: false,
+    offlineProvenanceVerified: false,
+  };
+}
+
+function validateSourceSha256(
+  input: Record<string, unknown>,
+  options: DesignDnaCorpusAdmissionOptions,
+  pushFailure: AdmissionFailureRecorder
+): void {
+  const sha = input.sourceSha256;
+  if (!nonEmptyString(sha) || !SHA256_HEX_RE.test(sha)) {
+    pushFailure(
+      'MISSING_OR_INVALID_SOURCE_SHA256',
+      'Corpus entry must declare a 64-character hex sourceSha256 digest.'
+    );
+    return;
+  }
+
+  if (
+    options.actualSourceSha256 !== undefined &&
+    sha.toLowerCase() !== options.actualSourceSha256.toLowerCase()
+  ) {
+    pushFailure(
+      'SOURCE_SHA256_MISMATCH',
+      `Declared sourceSha256 (${sha}) does not match computed source digest (${options.actualSourceSha256}).`
+    );
+  }
+}
+
+function validateCorpusRights(
+  rights: unknown,
+  pushFailure: AdmissionFailureRecorder
+): Record<string, unknown> | null {
+  if (!isPlainRecord(rights)) {
+    pushFailure(
+      'MISSING_OR_UNVERIFIED_RIGHTS',
+      'Corpus entry must include an explicit rights and consent declaration.'
+    );
+    return null;
+  }
+
+  const licenseStatus = rights.licenseStatus;
+  if (
+    !nonEmptyString(licenseStatus) ||
+    !nonEmptyString(rights.licenseRef) ||
+    !nonEmptyString(rights.rightsHolder) ||
+    !nonEmptyString(rights.consentEvidence) ||
+    !nonEmptyString(rights.verifiedAt) ||
+    typeof rights.redistributable !== 'boolean' ||
+    typeof rights.allowSyntheticDerivedOutput !== 'boolean'
+  ) {
+    pushFailure(
+      'MISSING_OR_UNVERIFIED_RIGHTS',
+      'Corpus rights must declare licenseStatus, licenseRef, rightsHolder, consentEvidence, verifiedAt, redistributable, and allowSyntheticDerivedOutput.'
+    );
+  }
+
+  if (licenseStatus === 'unknown' || licenseStatus === 'restricted') {
+    pushFailure(
+      'RESTRICTED_OR_UNKNOWN_LICENSE',
+      `Corpus licenseStatus "${String(licenseStatus)}" is not admitted for Design DNA extraction.`
+    );
+  }
+
+  return rights;
+}
+
+function validateEraAdmission(
+  input: Record<string, unknown>,
+  options: DesignDnaCorpusAdmissionOptions,
+  pushFailure: AdmissionFailureRecorder
+): void {
+  if (!nonEmptyString(input.designEraId) || input.eraVerificationStatus !== 'verified') {
+    pushFailure(
+      'UNVERIFIED_ERA_TAG',
+      `Design era tag must be explicitly verified (got designEraId="${String(input.designEraId)}", eraVerificationStatus="${String(input.eraVerificationStatus)}").`
+    );
+    return;
+  }
+
+  if (input.corpusKind !== 'synthetic-fixture' && !nonEmptyString(input.eraTagEvidence)) {
+    pushFailure(
+      'UNVERIFIED_ERA_TAG',
+      'Non-synthetic corpus entry with verified era tag must include eraTagEvidence.'
+    );
+  }
+  if (options.targetEraId !== undefined && input.designEraId !== options.targetEraId) {
+    pushFailure(
+      'CROSS_ERA_CONTAMINATION_PREVENTED',
+      `Corpus entry belongs to era "${input.designEraId}", incompatible with target era "${options.targetEraId}".`
+    );
+  }
+  if (options.knownEraIds !== undefined && !options.knownEraIds.includes(input.designEraId)) {
+    pushFailure(
+      'UNKNOWN_DESIGN_ERA',
+      `Corpus entry era "${input.designEraId}" is not in the admitted knownEraIds registry.`
+    );
+  }
+}
+
+function isPrivateCorpusOrigin(
+  input: Record<string, unknown>,
+  rights: Record<string, unknown>
+): boolean {
+  return (
+    input.corpusKind === 'private-local-corpus' ||
+    input.originPathKind === 'gitignored-local-private' ||
+    rights.licenseStatus === 'private-local-only'
+  );
+}
+
+function validateSyntheticLeakageBoundary(
+  input: Record<string, unknown>,
+  rights: Record<string, unknown>,
+  targetUsage: DesignDnaCorpusTargetUsage,
+  pushFailure: AdmissionFailureRecorder
+): void {
+  const isPrivateOrigin = isPrivateCorpusOrigin(input, rights);
+
+  if (
+    isPrivateOrigin &&
+    (rights.redistributable === true ||
+      rights.allowSyntheticDerivedOutput === true ||
+      input.corpusKind === 'synthetic-fixture')
+  ) {
+    pushFailure(
+      'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
+      'Private local corpus source cannot declare redistributable=true, allowSyntheticDerivedOutput=true, or corpusKind="synthetic-fixture".'
+    );
+  }
+
+  if (
+    input.corpusKind === 'synthetic-fixture' &&
+    (rights.redistributable !== true ||
+      rights.licenseStatus !== 'synthetic-redistributable' ||
+      input.originPathKind !== 'tracked-synthetic-fixture')
+  ) {
+    pushFailure(
+      'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
+      'Synthetic fixture entry must have licenseStatus="synthetic-redistributable", redistributable=true, and originPathKind="tracked-synthetic-fixture".'
+    );
+  }
+
+  if (
+    targetUsage === 'synthetic-output' &&
+    (isPrivateOrigin || rights.redistributable !== true || rights.allowSyntheticDerivedOutput !== true)
+  ) {
+    pushFailure(
+      'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
+      'Non-redistributable or private-corpus entry cannot be admitted into synthetic outputs.'
+    );
+  } else if (
+    targetUsage === 'tracked-fixture' &&
+    (isPrivateOrigin ||
+      input.corpusKind !== 'synthetic-fixture' ||
+      input.originPathKind !== 'tracked-synthetic-fixture' ||
+      rights.redistributable !== true ||
+      rights.allowSyntheticDerivedOutput !== true)
+  ) {
+    pushFailure(
+      'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
+      'Only redistributable tracked synthetic fixtures can be admitted for tracked-fixture usage.'
+    );
+  }
+}
+
+function appendUncoveredSchemaIssues(
+  issues: ReadonlyArray<z.ZodIssue>,
+  reasons: ReadonlyArray<DesignDnaCorpusAdmissionRejectionReason>,
+  pushFailure: AdmissionFailureRecorder
+): void {
+  const relevantIssues =
+    reasons.length === 0
+      ? issues
+      : issues.filter((issue) => !COVERED_ADMISSION_SCHEMA_ROOTS.has(String(issue.path[0] ?? '')));
+
+  if (relevantIssues.length > 0) {
+    pushFailure(
+      'INVALID_CORPUS_ENTRY',
+      `Schema validation failed: ${relevantIssues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`
+    );
+  }
+}
+
+function collectBlockedPrivateHashes(
+  privateCorpusRegistry: ReadonlyArray<DesignDnaCorpusEntry>
+): Set<string> {
+  return new Set(
+    privateCorpusRegistry
+      .filter(
+        (entry) =>
+          entry.corpusKind === 'private-local-corpus' ||
+          entry.originPathKind === 'gitignored-local-private' ||
+          !entry.rights.redistributable ||
+          !entry.rights.allowSyntheticDerivedOutput
+      )
+      .map((entry) => entry.sourceSha256.toLowerCase())
+  );
+}
 
 /**
  * Fail-closed admission gate for Design DNA corpus entries (FW-3.1.1 / FW-3.1.2).
@@ -138,7 +362,7 @@ export function admitDesignDnaCorpusSource(
   const reasons: DesignDnaCorpusAdmissionRejectionReason[] = [];
   const messages: string[] = [];
 
-  const pushFailure = (reason: DesignDnaCorpusAdmissionRejectionReason, message: string) => {
+  const pushFailure: AdmissionFailureRecorder = (reason, message) => {
     if (!reasons.includes(reason)) {
       reasons.push(reason);
     }
@@ -147,15 +371,7 @@ export function admitDesignDnaCorpusSource(
 
   if (!isPlainRecord(input)) {
     pushFailure('INVALID_CORPUS_ENTRY', 'Corpus entry must be a plain object.');
-    return {
-      admitted: false,
-      reasons,
-      messages,
-      entry: null,
-      calibrationStatus: null,
-      redistributable: false,
-      offlineProvenanceVerified: false,
-    };
+    return rejectedAdmissionResult(reasons, messages);
   }
 
   if (input.schemaVersion !== SCHEMA_VERSION) {
@@ -165,52 +381,8 @@ export function admitDesignDnaCorpusSource(
     );
   }
 
-  const sha = input.sourceSha256;
-  if (!nonEmptyString(sha) || !SHA256_HEX_RE.test(sha)) {
-    pushFailure(
-      'MISSING_OR_INVALID_SOURCE_SHA256',
-      'Corpus entry must declare a 64-character hex sourceSha256 digest.'
-    );
-  } else if (
-    options.actualSourceSha256 !== undefined &&
-    sha.toLowerCase() !== options.actualSourceSha256.toLowerCase()
-  ) {
-    pushFailure(
-      'SOURCE_SHA256_MISMATCH',
-      `Declared sourceSha256 (${sha}) does not match computed source digest (${options.actualSourceSha256}).`
-    );
-  }
-
-  const rights = input.rights;
-  if (!isPlainRecord(rights)) {
-    pushFailure(
-      'MISSING_OR_UNVERIFIED_RIGHTS',
-      'Corpus entry must include an explicit rights and consent declaration.'
-    );
-  } else {
-    const licenseStatus = rights.licenseStatus;
-    if (
-      !nonEmptyString(licenseStatus) ||
-      !nonEmptyString(rights.licenseRef) ||
-      !nonEmptyString(rights.rightsHolder) ||
-      !nonEmptyString(rights.consentEvidence) ||
-      !nonEmptyString(rights.verifiedAt) ||
-      typeof rights.redistributable !== 'boolean' ||
-      typeof rights.allowSyntheticDerivedOutput !== 'boolean'
-    ) {
-      pushFailure(
-        'MISSING_OR_UNVERIFIED_RIGHTS',
-        'Corpus rights must declare licenseStatus, licenseRef, rightsHolder, consentEvidence, verifiedAt, redistributable, and allowSyntheticDerivedOutput.'
-      );
-    }
-
-    if (licenseStatus === 'unknown' || licenseStatus === 'restricted') {
-      pushFailure(
-        'RESTRICTED_OR_UNKNOWN_LICENSE',
-        `Corpus licenseStatus "${String(licenseStatus)}" is not admitted for Design DNA extraction.`
-      );
-    }
-  }
+  validateSourceSha256(input, options, pushFailure);
+  const rightsRecord = validateCorpusRights(input.rights, pushFailure);
 
   if (input.reviewLifecycleStatus === 'rejected') {
     pushFailure(
@@ -219,125 +391,24 @@ export function admitDesignDnaCorpusSource(
     );
   }
 
-  if (
-    !nonEmptyString(input.designEraId) ||
-    input.eraVerificationStatus !== 'verified'
-  ) {
-    pushFailure(
-      'UNVERIFIED_ERA_TAG',
-      `Design era tag must be explicitly verified (got designEraId="${String(input.designEraId)}", eraVerificationStatus="${String(input.eraVerificationStatus)}").`
+  validateEraAdmission(input, options, pushFailure);
+
+  if (rightsRecord !== null) {
+    validateSyntheticLeakageBoundary(
+      input,
+      rightsRecord,
+      options.targetUsage ?? 'local-analysis',
+      pushFailure
     );
-  } else {
-    if (input.corpusKind !== 'synthetic-fixture' && !nonEmptyString(input.eraTagEvidence)) {
-      pushFailure(
-        'UNVERIFIED_ERA_TAG',
-        'Non-synthetic corpus entry with verified era tag must include eraTagEvidence.'
-      );
-    }
-    if (options.targetEraId !== undefined && input.designEraId !== options.targetEraId) {
-      pushFailure(
-        'CROSS_ERA_CONTAMINATION_PREVENTED',
-        `Corpus entry belongs to era "${input.designEraId}", incompatible with target era "${options.targetEraId}".`
-      );
-    }
-    if (options.knownEraIds !== undefined && !options.knownEraIds.includes(input.designEraId)) {
-      pushFailure(
-        'UNKNOWN_DESIGN_ERA',
-        `Corpus entry era "${input.designEraId}" is not in the admitted knownEraIds registry.`
-      );
-    }
-  }
-
-  const targetUsage: DesignDnaCorpusTargetUsage = options.targetUsage ?? 'local-analysis';
-  if (isPlainRecord(rights)) {
-    const isPrivateOrigin =
-      input.corpusKind === 'private-local-corpus' ||
-      input.originPathKind === 'gitignored-local-private' ||
-      rights.licenseStatus === 'private-local-only';
-
-    if (
-      isPrivateOrigin &&
-      (rights.redistributable === true ||
-        rights.allowSyntheticDerivedOutput === true ||
-        input.corpusKind === 'synthetic-fixture')
-    ) {
-      pushFailure(
-        'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
-        'Private local corpus source cannot declare redistributable=true, allowSyntheticDerivedOutput=true, or corpusKind="synthetic-fixture".'
-      );
-    }
-
-    if (
-      input.corpusKind === 'synthetic-fixture' &&
-      (rights.redistributable !== true ||
-        rights.licenseStatus !== 'synthetic-redistributable' ||
-        input.originPathKind !== 'tracked-synthetic-fixture')
-    ) {
-      pushFailure(
-        'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
-        'Synthetic fixture entry must have licenseStatus="synthetic-redistributable", redistributable=true, and originPathKind="tracked-synthetic-fixture".'
-      );
-    }
-
-    if (targetUsage === 'synthetic-output') {
-      if (
-        isPrivateOrigin ||
-        rights.redistributable !== true ||
-        rights.allowSyntheticDerivedOutput !== true
-      ) {
-        pushFailure(
-          'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
-          'Non-redistributable or private-corpus entry cannot be admitted into synthetic outputs.'
-        );
-      }
-    } else if (targetUsage === 'tracked-fixture') {
-      if (
-        isPrivateOrigin ||
-        input.corpusKind !== 'synthetic-fixture' ||
-        input.originPathKind !== 'tracked-synthetic-fixture' ||
-        rights.redistributable !== true ||
-        rights.allowSyntheticDerivedOutput !== true
-      ) {
-        pushFailure(
-          'PRIVATE_CORPUS_SYNTHETIC_LEAKAGE',
-          'Only redistributable tracked synthetic fixtures can be admitted for tracked-fixture usage.'
-        );
-      }
-    }
   }
 
   const parsed = DesignDnaCorpusEntrySchema.safeParse(input);
   if (!parsed.success) {
-    if (reasons.length === 0) {
-      pushFailure(
-        'INVALID_CORPUS_ENTRY',
-        `Schema validation failed: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`
-      );
-    } else {
-      // Ensure structural errors in non-covered fields (e.g., entryId, chronologyOrder) still fail closed
-      const coveredRoots = new Set(['schemaVersion', 'sourceSha256', 'rights', 'reviewLifecycleStatus', 'designEraId', 'eraVerificationStatus']);
-      const extraIssues = parsed.error.issues.filter(
-        (issue) => !coveredRoots.has(String(issue.path[0] ?? ''))
-      );
-      if (extraIssues.length > 0) {
-        pushFailure(
-          'INVALID_CORPUS_ENTRY',
-          `Schema validation failed: ${extraIssues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`
-        );
-      }
-    }
+    appendUncoveredSchemaIssues(parsed.error.issues, reasons, pushFailure);
   }
 
   if (reasons.length > 0 || !parsed.success) {
-    return {
-      admitted: false,
-      reasons,
-      messages,
-      entry: null,
-      calibrationStatus: null,
-      redistributable: false,
-      offlineProvenanceVerified: false,
-    };
+    return rejectedAdmissionResult(reasons, messages);
   }
 
   const calibrationStatus =
@@ -451,35 +522,25 @@ export function assertNoPrivateCorpusLeakageToSyntheticOutput(
     admittedEntries.push(result.entry);
   }
 
-  if (options.privateCorpusRegistry) {
-    const blockedHashes = new Set(
-      options.privateCorpusRegistry
-        .filter(
-          (entry) =>
-            entry.corpusKind === 'private-local-corpus' ||
-            entry.originPathKind === 'gitignored-local-private' ||
-            !entry.rights.redistributable ||
-            !entry.rights.allowSyntheticDerivedOutput
-        )
-        .map((entry) => entry.sourceSha256.toLowerCase())
-    );
+  if (!options.privateCorpusRegistry) {
+    return;
+  }
 
-    for (const entry of admittedEntries) {
-      if (blockedHashes.has(entry.sourceSha256.toLowerCase())) {
-        throw new Error(
-          `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Synthetic source entry "${entry.entryId}" references sourceSha256 "${entry.sourceSha256}" belonging to a non-redistributable private corpus entry.`
-        );
-      }
+  const blockedHashes = collectBlockedPrivateHashes(options.privateCorpusRegistry);
+
+  for (const entry of admittedEntries) {
+    if (blockedHashes.has(entry.sourceSha256.toLowerCase())) {
+      throw new Error(
+        `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Synthetic source entry "${entry.entryId}" references sourceSha256 "${entry.sourceSha256}" belonging to a non-redistributable private corpus entry.`
+      );
     }
+  }
 
-    if (options.referencedSourceHashes) {
-      for (const hash of options.referencedSourceHashes) {
-        if (blockedHashes.has(hash.toLowerCase())) {
-          throw new Error(
-            `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Referenced sourceSha256 "${hash}" belongs to a non-redistributable private corpus entry.`
-          );
-        }
-      }
+  for (const hash of options.referencedSourceHashes ?? []) {
+    if (blockedHashes.has(hash.toLowerCase())) {
+      throw new Error(
+        `PRIVATE_CORPUS_SYNTHETIC_LEAKAGE_PREVENTED: Referenced sourceSha256 "${hash}" belongs to a non-redistributable private corpus entry.`
+      );
     }
   }
 }

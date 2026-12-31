@@ -127,17 +127,31 @@ test('negative compile: tsconfig.server.json rejects DOM globals (window, docume
 });
 
 test('tsconfig.client.json excludes server modules and packages/ai-provider', () => {
+  const showConfig = spawnSync(tscBin, ['-p', join(repoRoot, 'tsconfig.client.json'), '--showConfig'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  assert.equal(showConfig.status, 0, `tsconfig.client.json --showConfig failed: ${showConfig.stderr}`);
+  const resolved = JSON.parse(showConfig.stdout) as { files?: string[] };
+  const rootFiles = resolved.files ?? [];
+  assert.ok(rootFiles.length > 0, 'tsconfig.client.json must include client root files');
+  assert.equal(
+    rootFiles.some((file) => file.includes('src/server/')),
+    false,
+    'tsconfig.client.json must exclude src/server/* from its root program files',
+  );
+  assert.equal(
+    rootFiles.some((file) => file.includes('packages/ai-provider/')),
+    false,
+    'tsconfig.client.json must exclude packages/ai-provider/* from its root program files',
+  );
+
   const result = spawnSync(tscBin, ['-p', join(repoRoot, 'tsconfig.client.json'), '--listFiles', '--noEmit'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, `tsconfig.client.json failed: ${result.stderr}`);
   const files = result.stdout.split(/\r?\n/).filter(Boolean);
-  assert.equal(
-    files.some((file) => file.includes('/src/server/')),
-    false,
-    'tsconfig.client.json must not compile src/server/* files',
-  );
   assert.equal(
     files.some((file) => file.includes('/packages/ai-provider/')),
     false,

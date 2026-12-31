@@ -1,3 +1,6 @@
+import { ComposedIdmlVerificationError } from '../../packages/native-bridge/src/composed-idml-verification.ts';
+import { PdfProofExportError } from '../../packages/native-bridge/src/pdf-proof-service.ts';
+import { TargetResolutionError } from '../../packages/native-bridge/src/target-resolver.ts';
 import { createHash } from 'node:crypto';
 import { types as nodeTypes } from 'node:util';
 import type { Express, Request, RequestHandler, Response } from 'express';
@@ -19,6 +22,7 @@ export interface ExecutionAuthorityRouteDependencies {
   openAuthority(): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
+  runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
   wrapRoute?: (handler: RequestHandler) => RequestHandler;
   assertWritable?: () => void;
 }
@@ -58,7 +62,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
     app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      try {
+      const runHandler = async () => {
         const actorId = await deps.authenticate(req);
         if (!actorId || !id.safeParse(actorId).success) return sendFailure(res, 401, 'unauthorized');
         const rawBodyText = (req as Request & { rawBodyText?: string }).rawBodyText;
@@ -76,12 +80,19 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         const authority = deps.openAuthority();
         try {
           const result = await handle(authority, actorId, parsed.data as never);
-          res.json(result);
+          if (!res.headersSent && !res.destroyed) res.json(result);
         } finally {
           authority.close();
         }
+      };
+      try {
+        if (deps.runWriterOperation) {
+          await deps.runWriterOperation(runHandler);
+        } else {
+          await runHandler();
+        }
       } catch (error) {
-        if (res.headersSent) return;
+        if (res.headersSent || res.destroyed) return;
         if (isProjectWriterAuthorityError(error)) {
           return sendFailure(res, 503, error.message);
         }
@@ -98,6 +109,18 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         }
         if (error instanceof Error && /^EXECUTION_AUTHORITY_[A-Z_]+$/.test(error.message)) {
           return sendFailure(res, 409, 'authority_refused');
+        }
+        if (action === 'execute') {
+          if (error instanceof ComposedIdmlVerificationError) {
+            if (error.message.includes('NATIVE_LINK_REVIEW_REQUIRED')) return sendFailure(res, 409, 'NATIVE_LINKS');
+            return sendFailure(res, 409, error.code);
+          }
+          if (error instanceof PdfProofExportError) return sendFailure(res, 409,
+            error.code === 'PDF_TEXT_COVERAGE_FAILED' ? 'PDF_TEXT_COVERAGE_FAILED' : 'NATIVE_PDF_FAILED');
+          if (error instanceof TargetResolutionError) return sendFailure(res, 409, 'NATIVE_HOST_UNAVAILABLE');
+          if (error instanceof Error && /^NATIVE_ISSUE_[A-Z_]+$/.test(error.message)) {
+            return sendFailure(res, 409, 'NATIVE_ISSUE_CHANGED');
+          }
         }
         return sendFailure(res, 500, 'authority_error');
       }
