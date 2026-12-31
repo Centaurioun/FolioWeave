@@ -92,23 +92,16 @@ test('resolveSupportedNode22Binary resolves Node 22 under paths with spaces and 
   assert.equal(resolved.containsSpaces, true);
 });
 
-test('buildMcpLaunchSpec and writeSpaceSafeWrapperScript handle paths with spaces safely', async (t) => {
+test('buildMcpLaunchSpec and writeSpaceSafeWrapperScript handle paths with spaces without duplicating args', async (t) => {
   const root = await withTempDir(t, 'fw-m10-wrap-');
   const spacedNode = path.join(root, 'Application Support', 'node runtime', 'node');
-  const spacedEntry = path.join(root, 'My Repo', 'mcp-stdio.js');
-  await writeFile(
-    await (async () => {
-      await mkdir(path.dirname(spacedNode), { recursive: true });
-      await writeFile(spacedNode, `#!/bin/sh\nprintf 'ok:%s:%s\\n' "$0" "$*"\n`, { mode: 0o755 });
-      await chmod(spacedNode, 0o755);
-      await mkdir(path.dirname(spacedEntry), { recursive: true });
-      await writeFile(spacedEntry, '// entry\n', 'utf8');
-      return path.join(root, 'marker');
-    })(),
-    '1',
-  );
+  const spacedEntry = path.join(root, 'My Repo', 'mcp-stdio.mjs');
+  await mkdir(path.dirname(spacedNode), { recursive: true });
+  await symlink(process.execPath, spacedNode);
+  await mkdir(path.dirname(spacedEntry), { recursive: true });
+  await writeFile(spacedEntry, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n', 'utf8');
 
-  // Without wrapper file: uses /bin/sh positional exec
+  // Without wrapper file: uses /bin/sh positional exec with shift 2
   const shLaunch = buildMcpLaunchSpec(spacedNode, spacedEntry);
   assert.equal(shLaunch.command, '/bin/sh');
   assert.equal(shLaunch.wrappedForSpaces, true);
@@ -116,8 +109,8 @@ test('buildMcpLaunchSpec and writeSpaceSafeWrapperScript handle paths with space
   assert.equal(shLaunch.args[3], spacedNode);
   assert.equal(shLaunch.args[4], spacedEntry);
 
-  const shOut = execFileSync(shLaunch.command, [...shLaunch.args, '--check'], { encoding: 'utf8', shell: false });
-  assert.match(shOut, /--check/);
+  const shOut = execFileSync(shLaunch.command, [...shLaunch.args, '--check', 'two words'], { encoding: 'utf8', shell: false });
+  assert.deepEqual(JSON.parse(shOut), ['--check', 'two words']);
 
   // With wrapper file in private space-free directory
   const binDir = path.join(root, 'private-ws', 'bin');
@@ -130,8 +123,8 @@ test('buildMcpLaunchSpec and writeSpaceSafeWrapperScript handle paths with space
   const wrapperLaunch = buildMcpLaunchSpec(spacedNode, spacedEntry, { wrapperPath });
   assert.equal(wrapperLaunch.command, wrapperPath);
   assert.deepEqual(wrapperLaunch.args, []);
-  const wrapperOut = execFileSync(wrapperLaunch.command, ['--flag-with-arg'], { encoding: 'utf8', shell: false });
-  assert.match(wrapperOut, /--flag-with-arg/);
+  const wrapperOut = execFileSync(wrapperLaunch.command, ['--flag-with-arg', 'space value'], { encoding: 'utf8', shell: false });
+  assert.deepEqual(JSON.parse(wrapperOut), ['--flag-with-arg', 'space value']);
 });
 
 test('mergeJsonMcpConfig and mergeCodexTomlConfig preserve unrelated servers and create backups', async (t) => {
@@ -162,7 +155,7 @@ test('mergeJsonMcpConfig and mergeCodexTomlConfig preserve unrelated servers and
     '',
   ].join('\n'));
 
-  const launch = { command: '/bin/sh', args: ['-c', 'exec "$1" "$2" "$@"', 'folioweave-mcp', '/opt/node 22/node', '/repo/mcp-stdio.js'] };
+  const launch = { command: '/bin/sh', args: ['-c', 'n="$1"; e="$2"; shift 2; exec "$n" "$e" "$@"', 'folioweave-mcp', '/opt/node 22/node', '/repo/mcp-stdio.js'] };
   const env = { FOLIOWEAVE_DATA_DIR: '/tmp/ws', FOLIOWEAVE_LOCAL_MODE: 'auto', FOLIOWEAVE_AGENT_PROPOSALS: '1' };
 
   const jsonRes = await mergeJsonMcpConfig({ configPath: jsonPath, launch, env });
@@ -197,7 +190,7 @@ test('mergeJsonMcpConfig and mergeCodexTomlConfig preserve unrelated servers and
   );
 });
 
-test('buildClientEnv sets auto mode and rejects overlapping FOLIOWEAVE_INBOX_DIR', async (t) => {
+test('buildClientEnv sets auto/manual/read-only modes and rejects overlapping FOLIOWEAVE_INBOX_DIR', async (t) => {
   const root = await withTempDir(t, 'fw-m10-env-');
   const workspace = path.join(root, 'workspace');
   const insideInbox = path.join(workspace, 'inbox');
@@ -211,6 +204,18 @@ test('buildClientEnv sets auto mode and rejects overlapping FOLIOWEAVE_INBOX_DIR
   assert.equal(autoEnv.FOLIOWEAVE_LOCAL_MODE, 'auto');
   assert.equal(autoEnv.FOLIOWEAVE_AGENT_PROPOSALS, '1');
   assert.equal(autoEnv.FOLIOWEAVE_INBOX_DIR, outsideInbox);
+
+  const manualEnv = await buildClientEnv(workspace, 'manual', outsideInbox);
+  assert.equal(manualEnv.FOLIOWEAVE_LOCAL_MODE, 'manual');
+  assert.equal(manualEnv.FOLIOWEAVE_AGENT_PROPOSALS, '1');
+
+  const proposalsEnv = await buildClientEnv(workspace, 'proposals', outsideInbox);
+  assert.equal(proposalsEnv.FOLIOWEAVE_LOCAL_MODE, 'manual');
+  assert.equal(proposalsEnv.FOLIOWEAVE_AGENT_PROPOSALS, '1');
+
+  const readOnlyEnv = await buildClientEnv(workspace, 'read-only', outsideInbox);
+  assert.equal(readOnlyEnv.FOLIOWEAVE_LOCAL_MODE, undefined);
+  assert.equal(readOnlyEnv.FOLIOWEAVE_AGENT_PROPOSALS, '0');
 
   await assert.rejects(
     () => buildClientEnv(workspace, 'auto', insideInbox),
@@ -364,6 +369,16 @@ test('runSetup, runDoctorFix, and runUninstall work end-to-end in isolated clean
   const afterDoctor = fixRes.doctor as Awaited<ReturnType<typeof runDoctor>>;
   assert.equal(afterDoctor.workspace.permissionsOk, true);
   assert.equal((await lstat(dataDir)).mode & 0o777, 0o700);
+
+  // Explicit --mode manual sets FOLIOWEAVE_LOCAL_MODE='manual' and is reported accurately by doctor
+  const manualRes = await runSetup({ ...baseOpts, mode: 'manual' });
+  const manualDoctor = manualRes.doctor as Awaited<ReturnType<typeof runDoctor>>;
+  const manualClaudeJson = JSON.parse(await readFile(claudeCodeCfg, 'utf8'));
+  assert.equal(manualClaudeJson.mcpServers.folioweave.env.FOLIOWEAVE_LOCAL_MODE, 'manual');
+  assert.equal(manualClaudeJson.mcpServers.folioweave.env.FOLIOWEAVE_AGENT_PROPOSALS, '1');
+  const manualCodexSection = extractCodexFolioweaveSection(await readFile(codexCfg, 'utf8'));
+  assert.equal(manualCodexSection.env.FOLIOWEAVE_LOCAL_MODE, 'manual');
+  assert.equal(manualDoctor.mcpClients.every((c) => c.mode === 'manual'), true);
 
   // Uninstall removes MCP & FolioWeave skills while preserving workspace & unrelated skills
   const uninstallRes = await runUninstall({

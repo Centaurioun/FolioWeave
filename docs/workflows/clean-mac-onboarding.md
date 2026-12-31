@@ -24,7 +24,7 @@ bun run folioweave-setup -- doctor --fix
 - When multiple InDesign versions exist side by side, `doctor` reports all detected installations and selects the newest installation meeting the `>= 18.5.0` minimum.
 
 ### Space-in-Path Node 22 Handling
-- If Node `22.23.3` resides in a directory containing spaces (for example `~/Library/Application Support/.../node`), `folioweave-setup` writes an owner-only (`0700`) POSIX launcher script under `$FOLIOWEAVE_DATA_DIR/bin/folioweave-mcp` when the workspace path is space-free, or uses `/bin/sh -c 'exec "$1" "$2" "$@"'` positional execution when needed.
+- If Node `22.23.3` resides in a directory containing spaces (for example `~/Library/Application Support/.../node`), `folioweave-setup` writes an owner-only (`0700`) POSIX launcher script under `$FOLIOWEAVE_DATA_DIR/bin/folioweave-mcp` when the workspace path is space-free, or uses `/bin/sh -c 'n="$1"; e="$2"; shift 2; exec "$n" "$e" "$@"'` positional execution when needed.
 - Direct `setup:client` fragment output also handles spaces cleanly without word-splitting errors.
 
 ---

@@ -251,7 +251,7 @@ export function buildMcpLaunchSpec(nodePath, entryPath, options = {}) {
   if (/\s/.test(nodePath) || /\s/.test(entryPath)) {
     return {
       command: '/bin/sh',
-      args: ['-c', 'exec "$1" "$2" "$@"', label, nodePath, entryPath],
+      args: ['-c', 'n="$1"; e="$2"; shift 2; exec "$n" "$e" "$@"', label, nodePath, entryPath],
       wrappedForSpaces: true,
       mode: 'sh-exec',
       nodePath,
@@ -290,7 +290,7 @@ export async function buildClientEnv(workspace, mode, explicitInbox) {
     FOLIOWEAVE_AGENT_PROPOSALS: mode === 'read-only' ? '0' : '1',
   };
   if (mode === 'auto') env.FOLIOWEAVE_LOCAL_MODE = 'auto';
-  else if (mode === 'proposals') env.FOLIOWEAVE_LOCAL_MODE = 'manual';
+  else if (mode === 'proposals' || mode === 'manual') env.FOLIOWEAVE_LOCAL_MODE = 'manual';
 
   const rawInbox = explicitInbox ?? process.env.FOLIOWEAVE_INBOX_DIR;
   if (!rawInbox) return env;
