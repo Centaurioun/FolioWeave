@@ -33,8 +33,15 @@ export {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  openValidatedZipArchive,
+  parseZipCentralDirectory,
+  readValidatedZipArchive,
   zipArchiveReaderHooks,
+  type ParsedCentralDirectoryEntry,
+  type ParsedZipDirectory,
+  type ValidatedZipArchive,
   type ValidatedZipEntry,
+  type ZipReadOptions,
   type ZipSecurityLimits,
 } from './zip-reader.ts';
 export {
@@ -44,19 +51,32 @@ export {
   DEFAULT_MAX_XML_DEPTH,
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
+  decodeAndValidateXmlDocument,
   detectAndDecodeXmlBuffer,
+  getXmlSecurityGateMetrics,
+  isValidatedXmlDocument,
   isXmlOrRelsPath,
   parseSafeXml,
+  resetXmlSecurityGateMetrics,
   resolveXmlDepthLimit,
+  scanArchiveXmlDocuments,
   scanArchiveXmlEntries,
   validateXmlSecurity,
   type DecodedXmlBuffer,
   type SafeXmlEntityDecodingConfig,
+  type SafeXmlInput,
   type SafeXmlParser,
   type SafeXmlParserConfig,
   type SupportedXmlEncoding,
+  type ValidatedXmlDocument,
+  type XmlSecurityGateMetrics,
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
+export {
+  resolveCanonicalSpreadEntries,
+  type CanonicalSpreadEntry,
+  type CanonicalSpreadResolution,
+} from './spread-order.ts';
 export type { IdmlParseOptions, ValidatedArchiveSession } from './r08/session-cache.ts';
 export { withIdmlArchiveSessionScope } from './r08/session-cache.ts';
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
@@ -185,19 +205,19 @@ async function buildUncachedIdmlArchiveSession(
   const archive = await discoverIdmlArchive(buffer, limits);
   const xmlParser = createSafeXmlParser(IDML_XML_PARSER_OPTIONS);
   const { findings, addFinding } = createFindingRecorder();
-  const designMap = parseDesignMapAndLayers(archive.rawFiles, xmlParser, addFinding);
+  const designMap = parseDesignMapAndLayers(archive.validatedXmlDocs, xmlParser, addFinding);
   const resolvedSpreads = resolveSpreadsAndFrames({
     zipManifest: archive.zipManifest,
     declaredSpreadRefs: designMap.declaredSpreadRefs,
     declaredMasterRefs: designMap.declaredMasterRefs,
-    rawFiles: archive.rawFiles,
+    rawFiles: archive.validatedXmlDocs,
     xmlParser,
     layerVisibility: designMap.layerVisibility,
     addFinding,
   });
   const { stories, storyMap } = classifyIdmlStories({
     zipManifest: archive.zipManifest,
-    rawFiles: archive.rawFiles,
+    rawFiles: archive.validatedXmlDocs,
     storyReferences: resolvedSpreads.storyReferences,
     addFinding,
   });
@@ -208,7 +228,7 @@ async function buildUncachedIdmlArchiveSession(
     findings,
     addFinding,
   });
-  const resources = parseIdmlResources(archive.rawFiles, xmlParser);
+  const resources = parseIdmlResources(archive.validatedXmlDocs, xmlParser);
   const validatedReport = IdmlInspectionReportSchema.parse(
     buildInspectionReport({
       options,

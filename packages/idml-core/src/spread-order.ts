@@ -27,8 +27,7 @@ function isUndeclaredSpreadManifestEntry(
   entry: ZipManifestEntry,
   seenDeclaredPaths: ReadonlySet<string>,
 ): boolean {
-  const isSpreadCategory =
-    entry.category === 'spread' || entry.category === 'master-spread';
+  const isSpreadCategory = entry.category === 'spread' || entry.category === 'master-spread';
   return isSpreadCategory && !seenDeclaredPaths.has(entry.path);
 }
 

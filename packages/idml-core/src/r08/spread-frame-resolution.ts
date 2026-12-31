@@ -14,7 +14,7 @@ import {
   type Point2D,
   type TransformResolution,
 } from '../geometry.ts';
-import { DEFAULT_MAX_XML_DEPTH, type SafeXmlParser } from '../xml-security-gate.ts';
+import { DEFAULT_MAX_XML_DEPTH, type SafeXmlInput, type SafeXmlParser } from '../xml-security-gate.ts';
 import { resolveCanonicalSpreadEntries, type CanonicalSpreadEntry } from '../spread-order.ts';
 import {
   isVisibleAttribute,
@@ -466,9 +466,9 @@ function recordDocumentSpreadPageTransforms(
   }
 }
 
-function parseSpreadXmlOrThrow(xmlParser: SafeXmlParser, xmlText: string, entryPath: string): Record<string, any> {
+function parseSpreadXmlOrThrow(xmlParser: SafeXmlParser, xmlInput: SafeXmlInput, entryPath: string): Record<string, any> {
   try {
-    return xmlParser.parse(xmlText, entryPath);
+    return xmlParser.parse(xmlInput, entryPath);
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: "${entryPath}" ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -516,7 +516,7 @@ function reportUndeclaredSpreadEntries(
 
 function resolveSingleSpreadEntry(params: {
   entry: CanonicalSpreadEntry;
-  rawFiles: ReadonlyMap<string, string>;
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
   addFinding: AddFindingFn;
@@ -567,7 +567,7 @@ export function resolveSpreadsAndFrames(params: {
   zipManifest: readonly ZipManifestEntry[];
   declaredSpreadRefs: readonly string[];
   declaredMasterRefs: readonly string[];
-  rawFiles: ReadonlyMap<string, string>;
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
   addFinding: AddFindingFn;
