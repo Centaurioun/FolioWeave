@@ -19,6 +19,7 @@ import { allocateStories, AllocationSelection } from '../story-allocation.ts';
 import { StoryFlowReviewService } from '../story-flow-service.ts';
 import { templateRemainders } from '../template-remainders.ts';
 import { proposalHints, proposalReply, requestKey, type registerAgentProposals } from './agent-proposals.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
@@ -131,7 +132,7 @@ function collectManuscriptStyles(
   const emphasis = new Set<string>();
   for (const segment of article.segments) {
     styles.set(paragraphRef(segment), {
-      kind: 'paragraph', role: segment.role, untrustedLabel: (segment.styleName ?? '').slice(0, 96),
+      kind: 'paragraph', role: segment.role, untrustedLabel: sanitizeUntrustedLabel(segment.styleName, 96),
     });
   }
   for (const block of blocks) {
@@ -140,7 +141,7 @@ function collectManuscriptStyles(
       const { bold, italic, underline, characterStyle } = run.formatting;
       if (characterStyle) {
         styles.set(characterRef(characterStyle), {
-          kind: 'character', untrustedLabel: characterStyle.slice(0, 96),
+          kind: 'character', untrustedLabel: sanitizeUntrustedLabel(characterStyle, 96),
         });
       }
       const key = [bold && 'Bold', italic && 'Italic', underline && 'Underline'].filter(Boolean).join('');
@@ -163,9 +164,9 @@ function buildLayoutTargetPage(
     return {
       total: stories.length,
       items: stories.slice(offset, end).map(([reference, { story, pages }]) => ({
-        storyRef: reference, untrustedPages: pages.slice(0, 4), existingCharacters: story.characterCount,
+        storyRef: reference, untrustedPages: pages.slice(0, 4).map((p) => sanitizeUntrustedLabel(p, 64)), existingCharacters: story.characterCount,
         pageLabelCount: pages.length, paragraphs: story.paragraphCount,
-        untrustedParagraphStyles: story.appliedParagraphStyles.slice(0, 4).map((name) => name.slice(0, 64)),
+        untrustedParagraphStyles: story.appliedParagraphStyles.slice(0, 4).map((name) => sanitizeUntrustedLabel(name, 64)),
         frames: story.referencedByFrameIds.length,
         assigned: plan.articles.some(
           (item) => item.targetIssueFileId === report.fileId && item.targetStoryId === story.storyId,
@@ -193,7 +194,7 @@ function buildLayoutTargetPage(
     total: styles.length,
     items: styles.slice(offset, end).map((style) => ({
       reference: styleRef(report, style), kind: style.kind,
-      untrustedLabel: style.name.slice(0, 96), pointSize: style.pointSize,
+      untrustedLabel: sanitizeUntrustedLabel(style.name, 96), pointSize: style.pointSize,
     })),
   };
 }
