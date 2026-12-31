@@ -3,11 +3,13 @@ import {
   getAIProviderStatus,
   suggestArticleArchetypeWithGemini,
 } from '../packages/ai-provider/src/index.ts';
+import { evaluateLiveNativeBridgeStatus } from '../packages/native-bridge/src/live-bridge-status.ts';
+import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { AI_CONSENT_PURPOSE, AI_CONSENT_RETENTION, AI_CONSENT_SCOPE } from '../src/server/ai-consent.ts';
 import { registerAiRoutes } from '../src/server/ai-routes.ts';
 import { IdempotencyConflictError } from '../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
-import { canonicalJson, type ServerRouteContext } from './server-context.ts';
+import { canonicalJson, getCookie, type ServerRouteContext } from './server-context.ts';
 
 export function registerAiDisclosureRoute(ctx: ServerRouteContext): void {
   ctx.app.get('/api/ai/disclosure', (_req, res) =>
@@ -61,6 +63,14 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
 
   // 15. POST /api/render-jobs
   app.post('/api/render-jobs', wrapWriterRoute(async (req, res) => {
+    const liveStatus = await evaluateLiveNativeBridgeStatus(app, {
+      automaticLocal: Boolean(app.locals.automaticLocal),
+      localPairingEnabled: ctx.localPairing.enabled,
+      sessionAuthenticated: Boolean(ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))),
+      executionAuthorityProvisioned: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
+      approvalKeyConfigured: Boolean(ctx.approvalHmacKey),
+    });
+    const nativeMutationEnabled = liveStatus.nativeMutationEnabled;
     try {
       const { adapterId, projectId, issuePlanId, sourceFileId, idempotencyKey } = req.body ?? {};
       const adapter =
@@ -74,7 +84,18 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
           approvedOperations: [],
           outputDirectoryId: 'ephemeral-out',
         });
-        return res.json({ ...result, nativeMutationEnabled: false });
+        return res.json({
+          ...result,
+          nativeMutationEnabled,
+          ...(nativeMutationEnabled
+            ? {
+                coordinatedExecutionEndpoint: '/api/operations/execution-authority/execute',
+                warnings: [
+                  'Canlı Adobe InDesign köprüsü etkin; koordineli native üretim için /api/operations/execution-authority/* akışını kullanın.',
+                ],
+              }
+            : {}),
+        });
       }
 
       if (typeof projectId !== 'string' || typeof issuePlanId !== 'string' ||
