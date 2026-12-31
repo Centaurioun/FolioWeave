@@ -70,9 +70,13 @@ export function resolveDefaultExecutionAuthorityRoot(dataRoot: string): string {
 
 function assertRestoreMarkerSafe(restoreMarker: string): void {
   const metadata = lstatSync(restoreMarker);
-  const uidMismatch = typeof process.getuid === 'function' && metadata.uid !== process.getuid();
-  const safeFile = metadata.isFile() && !metadata.isSymbolicLink() && metadata.nlink === 1;
-  if (!safeFile || (metadata.mode & 0o077) !== 0 || uidMismatch) {
+  if (!metadata.isFile() || metadata.isSymbolicLink()) {
+    throw new Error('Restored application authorization marker is unsafe');
+  }
+  if (metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0) {
+    throw new Error('Restored application authorization marker is unsafe');
+  }
+  if (typeof process.getuid === 'function' && metadata.uid !== process.getuid()) {
     throw new Error('Restored application authorization marker is unsafe');
   }
 }
@@ -151,8 +155,9 @@ async function ensureAutoApprovalHmacKey(params: {
   readOnly: boolean;
 }): Promise<string | undefined> {
   const existing = await loadNativeApprovalKey({ envKey: params.envKey, dataRoot: params.dataRoot });
-  if (existing || params.readOnly || !params.automaticLocal) return existing;
-  if (hasExplicitApprovalKeyConfig(params.envKey)) return existing;
+  if (existing) return existing;
+  if (params.readOnly || !params.automaticLocal) return undefined;
+  if (hasExplicitApprovalKeyConfig(params.envKey)) return undefined;
   return createAutoApprovalKeyIfNeeded(params.dataRoot);
 }
 
@@ -164,17 +169,15 @@ function ensureAutoExecutionAuthorityRoot(params: {
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<void> {
-  if (params.readOnly || !params.automaticLocal || params.explicitAuthorityRoot) {
-    return Promise.resolve();
-  }
-  if (inspectAuthorityStorage(params.executionAuthorityRoot) !== 'absent') {
-    return Promise.resolve();
-  }
+  if (params.readOnly || params.explicitAuthorityRoot) return Promise.resolve();
+  if (!params.automaticLocal) return Promise.resolve();
+  if (inspectAuthorityStorage(params.executionAuthorityRoot) !== 'absent') return Promise.resolve();
   assertProjectRepositoryWritable(params.repository);
+  const fence = params.writerFenceToken ? { fenceToken: params.writerFenceToken } : {};
   const store = openExecutionAuthority({
     dataRoot: params.executionAuthorityRoot,
     initialize: true,
-    ...(params.writerFenceToken ? { fenceToken: params.writerFenceToken } : {}),
+    ...fence,
   });
   store.close();
   return mkdir(path.join(params.executionAuthorityRoot, 'recovery-receipts'), {
@@ -290,29 +293,39 @@ export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   return stores;
 }
 
+type CompositionResolveRequest = Parameters<
+  ConstructorParameters<typeof IssueCompositionService>[0]['repository']['resolve']
+>[0];
+
+function resolveCompositionArticleEntry(
+  repository: ProjectRepository,
+  projectId: string,
+  item: CompositionResolveRequest['articles'][number],
+) {
+  const sourceDocx = repository.getFile(item.docxFileId);
+  if (!sourceDocx || sourceDocx.projectId !== projectId) return undefined;
+  const article = repository.getArticle(item.articleId);
+  const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
+  if (!article || !sourceDocxBytes) return undefined;
+  return { article, sourceDocx, sourceDocxBytes };
+}
+
 function resolveCompositionBundle(
   repository: ProjectRepository,
-  request: Parameters<ConstructorParameters<typeof IssueCompositionService>[0]['repository']['resolve']>[0],
+  request: CompositionResolveRequest,
 ) {
   const project = repository.getProject(request.projectId);
-  const rawSourceIdml = repository.getFile(request.idmlSourceFileId);
-  const sourceIdml = rawSourceIdml?.projectId === request.projectId ? rawSourceIdml : undefined;
+  const sourceIdml = repository.getFile(request.idmlSourceFileId);
   const sourceIdmlBytes = repository.getFileBuffer(request.idmlSourceFileId);
   const plan = repository.getIssuePlan(request.planId);
-  if (!project || !sourceIdml || !sourceIdmlBytes || !plan) return undefined;
+  if (!project || !sourceIdml || sourceIdml.projectId !== request.projectId) return undefined;
+  if (!sourceIdmlBytes || !plan) return undefined;
   requireCurrentProfile(repository, plan);
-  const resolvedArticles: Array<{
-    article: NonNullable<ReturnType<ProjectRepository['getArticle']>>;
-    sourceDocx: NonNullable<ReturnType<ProjectRepository['getFile']>>;
-    sourceDocxBytes: Buffer;
-  }> = [];
+  const resolvedArticles = [];
   for (const item of request.articles) {
-    const rawSourceDocx = repository.getFile(item.docxFileId);
-    const sourceDocx = rawSourceDocx?.projectId === request.projectId ? rawSourceDocx : undefined;
-    const article = repository.getArticle(item.articleId);
-    const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
-    if (!sourceDocx || !article || !sourceDocxBytes) return undefined;
-    resolvedArticles.push({ article, sourceDocx, sourceDocxBytes });
+    const resolved = resolveCompositionArticleEntry(repository, request.projectId, item);
+    if (!resolved) return undefined;
+    resolvedArticles.push(resolved);
   }
   return { project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles, plan };
 }

@@ -98,10 +98,28 @@ async function buildAllowedRunDirs(root: string, runId: string): Promise<string[
 
 async function assertSafeCanonicalRunDir(candidate: string): Promise<string> {
   const info = await lstat(candidate);
-  if (!info.isDirectory() || info.isSymbolicLink() || (await realpath(candidate)) !== candidate) {
+  const notDirectory = !info.isDirectory() || info.isSymbolicLink();
+  if (notDirectory || (await realpath(candidate)) !== candidate) {
     throw new Error('INVALID_NATIVE_LOCATION');
   }
   return candidate;
+}
+
+async function trySafeRunDir(candidate: string): Promise<string | null> {
+  try {
+    return await assertSafeCanonicalRunDir(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function findFirstExistingRunDir(candidates: readonly string[]): Promise<string> {
+  for (const candidate of candidates) {
+    const resolved = await trySafeRunDir(candidate);
+    if (resolved) return resolved;
+  }
+  return assertSafeCanonicalRunDir(candidates[candidates.length - 1]!);
 }
 
 async function resolveNativeRunDir(params: {
@@ -111,20 +129,12 @@ async function resolveNativeRunDir(params: {
 }): Promise<string> {
   if (!/^r59-[a-f0-9]{64}$/.test(params.runId)) throw new Error('INVALID_NATIVE_RUN');
   const candidates = await buildAllowedRunDirs(params.root, params.runId);
-  if (params.preferredRunDir !== undefined) {
-    const matched = candidates.find((candidate) => candidate === params.preferredRunDir);
-    if (!matched) throw new Error('UNEXPECTED_NATIVE_LOCATION');
-    return assertSafeCanonicalRunDir(matched);
+  if (params.preferredRunDir === undefined) {
+    return findFirstExistingRunDir(candidates);
   }
-  for (const candidate of candidates) {
-    try {
-      return await assertSafeCanonicalRunDir(candidate);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
-    }
-  }
-  return assertSafeCanonicalRunDir(candidates[candidates.length - 1]!);
+  const matched = candidates.find((candidate) => candidate === params.preferredRunDir);
+  if (!matched) throw new Error('UNEXPECTED_NATIVE_LOCATION');
+  return assertSafeCanonicalRunDir(matched);
 }
 
 function hasAcceptedQualification(

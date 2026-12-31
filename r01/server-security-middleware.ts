@@ -31,25 +31,39 @@ export const READ_ONLY_API_ROUTES: ReadonlyArray<[string, RegExp]> = [
   ['GET', /^\/api\/ai\/disclosure$/],
 ];
 
+function assertValidServerPort(port: number | undefined): void {
+  if (port === undefined) return;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+}
+
+function resolveConfiguredDiscoveryOrigin(nativeDiscoveryEndpointOrigin: string | undefined): string | undefined {
+  if (nativeDiscoveryEndpointOrigin === undefined) return undefined;
+  const parsed = parseCanonicalLoopbackOrigin(nativeDiscoveryEndpointOrigin);
+  if (!parsed) throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  return parsed.origin;
+}
+
 function resolveDiscoveryOriginConfig(options: {
   port?: number;
   nativeDiscoveryEndpointOrigin?: string;
 }): { configuredLoopbackOrigin: string | undefined; discoveryEndpointOrigin: string } {
-  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
-    throw new Error('Server port must be an integer between 1 and 65535');
-  }
-  const parsedDiscovery = options.nativeDiscoveryEndpointOrigin !== undefined
-    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
-    : null;
-  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedDiscovery) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
+  assertValidServerPort(options.port);
+  const discoveryOrigin = resolveConfiguredDiscoveryOrigin(options.nativeDiscoveryEndpointOrigin);
   const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
-  const configuredLoopbackOrigin = parsedDiscovery?.origin ?? explicitPortOrigin;
+  const configuredLoopbackOrigin = discoveryOrigin ?? explicitPortOrigin;
   return {
     configuredLoopbackOrigin,
     discoveryEndpointOrigin: configuredLoopbackOrigin ?? 'http://127.0.0.1:3000',
   };
+}
+
+function resolveSocketOrigin(req: express.Request): string | undefined {
+  const socketPort = req.socket?.localPort;
+  if (typeof socketPort !== 'number' || !Number.isInteger(socketPort)) return undefined;
+  if (socketPort < 1 || socketPort > 65_535) return undefined;
+  return `http://${LOCAL_SERVER_HOST}:${socketPort}`;
 }
 
 export function createLoopbackOriginGuards(options: {
@@ -63,10 +77,7 @@ export function createLoopbackOriginGuards(options: {
     if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
       return discoveryEndpointOrigin;
     }
-    const socketPort = req.socket?.localPort;
-    return typeof socketPort === 'number' && Number.isInteger(socketPort) && socketPort >= 1 && socketPort <= 65_535
-      ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
-      : undefined;
+    return resolveSocketOrigin(req);
   };
 
   const guardWith = (
@@ -158,31 +169,60 @@ function attachAutoPairedSession(
   return true;
 }
 
+function isApiRequestPath(req: express.Request): boolean {
+  const normalizedPath = req.path.toLowerCase();
+  return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
+}
+
+function authorizeApiTokenOrHealth(
+  req: express.Request,
+  res: express.Response,
+  deps: { localApiToken: string; bootSecret: string | undefined; localPairing: LocalPairing },
+): boolean {
+  if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
+    res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+    return false;
+  }
+  const { authorized, validHeaderToken } = hasAuthorizedCapability(req, deps.localApiToken);
+  if (!authorized) {
+    res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+    return false;
+  }
+  if (validHeaderToken && !attachAutoPairedSession(req, res, deps.bootSecret, deps.localPairing)) {
+    res.status(503).json({ error: 'LOCAL_SESSION_UNAVAILABLE' });
+    return false;
+  }
+  return true;
+}
+
 export function createApiAuthMiddleware(params: {
   localApiToken: string;
   bootSecret: string | undefined;
   localPairing: LocalPairing;
   isStandardLoopbackApiRequest: (req: express.Request) => boolean;
 }): express.RequestHandler {
-  const { localApiToken, bootSecret, localPairing, isStandardLoopbackApiRequest } = params;
+  const { isStandardLoopbackApiRequest, ...tokenDeps } = params;
   return (req, res, next) => {
-    const normalizedPath = req.path.toLowerCase();
-    if (normalizedPath !== '/api' && !normalizedPath.startsWith('/api/')) return next();
+    if (!isApiRequestPath(req)) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
     }
     if (isBearerNativeCallbackRoute(req)) return next();
-    if (countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) > 1) {
-      return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
-    }
-    const { authorized, validHeaderToken } = hasAuthorizedCapability(req, localApiToken);
-    if (!authorized) return res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
-    if (validHeaderToken && !attachAutoPairedSession(req, res, bootSecret, localPairing)) {
-      return res.status(503).json({ error: 'LOCAL_SESSION_UNAVAILABLE' });
-    }
+    if (!authorizeApiTokenOrHealth(req, res, tokenDeps)) return;
     return next();
   };
+}
+
+function isWrappableRouteArgs(
+  method: string,
+  args: unknown[],
+  wrappedWriterHandlers: WeakSet<express.RequestHandler>,
+): boolean {
+  if (method === 'get' && args.length === 1) return false;
+  if (args.length < 2) return false;
+  const candidate = args[args.length - 1];
+  return typeof candidate === 'function' && !wrappedWriterHandlers.has(candidate as express.RequestHandler);
 }
 
 function wrapRouteRegistrationMethod(
@@ -193,15 +233,36 @@ function wrapRouteRegistrationMethod(
 ): void {
   const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
   (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-    if (method === 'get' && args.length === 1) return original(...args);
-    const lastIndex = args.length - 1;
-    const candidate = args[lastIndex];
-    if (args.length < 2 || typeof candidate !== 'function' || wrappedWriterHandlers.has(candidate as express.RequestHandler)) {
+    if (!isWrappableRouteArgs(method, args, wrappedWriterHandlers)) {
       return original(...args);
     }
+    const lastIndex = args.length - 1;
     const wrappedArgs = [...args];
-    wrappedArgs[lastIndex] = wrapWriterRoute(candidate as express.RequestHandler);
+    wrappedArgs[lastIndex] = wrapWriterRoute(args[lastIndex] as express.RequestHandler);
     return original(...wrappedArgs);
+  };
+}
+
+function createSingleWriterWrapper(
+  repository: ProjectRepository,
+  readOnly: boolean,
+  wrappedWriterHandlers: WeakSet<express.RequestHandler>,
+): (handler: express.RequestHandler) => express.RequestHandler {
+  return (handler: express.RequestHandler): express.RequestHandler => {
+    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
+    const wrapped: express.RequestHandler = (req, res, next) => {
+      void withProjectWriterOperation(repository, () => Promise.resolve(handler(req, res, next)))
+        .catch((error: unknown) => {
+          if (res.headersSent || res.destroyed) return;
+          if (isProjectWriterAuthorityError(error)) {
+            res.status(503).json({ error: error.message });
+            return;
+          }
+          next(error);
+        });
+    };
+    wrappedWriterHandlers.add(wrapped);
+    return wrapped;
   };
 }
 
@@ -211,31 +272,13 @@ export function installWriterRouteWrapper(
   readOnly: boolean,
 ): (handler: express.RequestHandler) => express.RequestHandler {
   const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
-  const wrapWriterRoute = (handler: express.RequestHandler): express.RequestHandler => {
-    if (readOnly || wrappedWriterHandlers.has(handler)) return handler;
-    const wrapped: express.RequestHandler = (req, res, next) => {
-      void withProjectWriterOperation(repository, async () => {
-        await handler(req, res, next);
-      }).catch((error: unknown) => {
-        if (res.headersSent || res.destroyed) return;
-        if (isProjectWriterAuthorityError(error)) {
-          res.status(503).json({ error: error.message });
-          return;
-        }
-        next(error);
-      });
-    };
-    wrappedWriterHandlers.add(wrapped);
-    return wrapped;
-  };
-
+  const wrapWriterRoute = createSingleWriterWrapper(repository, readOnly, wrappedWriterHandlers);
   if (!readOnly) {
     const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
     for (const method of routeMethods) {
       wrapRouteRegistrationMethod(app, method, wrappedWriterHandlers, wrapWriterRoute);
     }
   }
-
   return wrapWriterRoute;
 }
 
@@ -249,18 +292,20 @@ export function createReadOnlyApiGate(): express.RequestHandler {
   };
 }
 
+function hasPayloadTooLargeStatus(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413;
+}
+
 export function createApiErrorHandler(): express.ErrorRequestHandler {
   return (error, req, res, next) => {
-    if (req.path !== '/api' && !req.path.startsWith('/api/')) return next(error);
+    if (!isApiRequestPath(req)) return next(error);
     if (res.headersSent) return;
     res.setHeader('Cache-Control', 'no-store');
     if (isProjectWriterAuthorityError(error)) {
       return res.status(503).json({ error: error.message });
     }
-    const statusCode =
-      typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413
-        ? 413
-        : 400;
-    return res.status(statusCode).json({ error: statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID' });
+    const statusCode = hasPayloadTooLargeStatus(error) ? 413 : 400;
+    const code = statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID';
+    return res.status(statusCode).json({ error: code });
   };
 }
