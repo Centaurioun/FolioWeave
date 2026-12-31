@@ -110,28 +110,39 @@ const verifySyntheticNativeClaim: NonNullable<Parameters<typeof runNativePublish
 };
 
 type CliOptions = NonNullable<Parameters<typeof runNativePublishingCliImpl>[1]>;
+
+const defaultUnconfiguredSyntheticRunner: NonNullable<CliOptions['runner']> = async () => {
+  throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED');
+};
+
+function readCliFlagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+async function resolveCliJobLifecycleHooks(
+  args: string[],
+  existingHooks: CliOptions['jobLifecycleHooks'],
+): Promise<CliOptions['jobLifecycleHooks']> {
+  if (existingHooks) return existingHooks;
+  const dataRoot = readCliFlagValue(args, '--data-root');
+  const jobsDir = readCliFlagValue(args, '--jobs-dir')
+    ?? (dataRoot ? path.join(dataRoot, 'native-jobs-v1') : undefined);
+  if (!jobsDir) return undefined;
+  const jobs = new NativeJobStore(jobsDir);
+  await jobs.load();
+  return createDurableJobLifecycleHooks(jobs);
+}
+
 const runNativePublishingCli = async (args: string[], options: CliOptions) => {
-  const valueAfter = (flag: string) => {
-    const index = args.indexOf(flag);
-    return index >= 0 ? args[index + 1] : undefined;
-  };
-  let jobLifecycleHooks = options.jobLifecycleHooks;
-  if (!jobLifecycleHooks) {
-    const jobsDir = valueAfter('--jobs-dir') ?? (valueAfter('--data-root')
-      ? path.join(valueAfter('--data-root')!, 'native-jobs-v1')
-      : undefined);
-    if (jobsDir) {
-      const jobs = new NativeJobStore(jobsDir);
-      await jobs.load();
-      jobLifecycleHooks = createDurableJobLifecycleHooks(jobs);
-    }
-  }
+  const jobLifecycleHooks = await resolveCliJobLifecycleHooks(args, options.jobLifecycleHooks);
+  const lockFilePath = options.lockFilePath || activeTestLockFilePath;
   return runNativePublishingCliImpl(args, {
     ...options,
-    runner: options.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    runner: options.runner ?? defaultUnconfiguredSyntheticRunner,
     admissionClaimVerifier: verifySyntheticNativeClaim,
     ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
-    ...(activeTestLockFilePath && !options.lockFilePath ? { lockFilePath: activeTestLockFilePath } : {}),
+    ...(lockFilePath ? { lockFilePath } : {}),
   });
 };
 
