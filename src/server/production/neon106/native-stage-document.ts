@@ -120,10 +120,10 @@ async function assertNoSymlinkSegmentsInsideRunDir(
   canonicalRunDir: string,
   candidateAbsolutePath: string,
 ): Promise<void> {
-  const rel = path.relative(canonicalRunDir, candidateAbsolutePath);
-  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!isStrictDescendantPath(canonicalRunDir, candidateAbsolutePath)) {
     throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
   }
+  const rel = path.relative(canonicalRunDir, candidateAbsolutePath);
   let cursor = canonicalRunDir;
   for (const segment of rel.split(path.sep)) {
     if (!segment || segment === '.') continue;
@@ -177,6 +177,21 @@ async function tryVerifyProtectedFile(candidatePath: string | null | undefined):
   }
 }
 
+function collectArticleSourceBlobPaths(ctx: NativeStageContext, blobsDir: string): string[] {
+  return ctx.plan.articles.flatMap((item) => {
+    const article = ctx.repo.getArticle(item.articleId);
+    return article ? [path.join(blobsDir, `${article.sourceFileId}.blob`)] : [];
+  });
+}
+
+async function collectVerifiedProtectedPaths(
+  candidates: ReadonlyArray<string | null | undefined>,
+): Promise<string[]> {
+  const resolved = await Promise.all(candidates.map((candidate) => tryVerifyProtectedFile(candidate)));
+  const verified = resolved.filter((canonical): canonical is string => canonical !== null);
+  return [...new Set(verified)];
+}
+
 export async function collectProtectedSourceFiles(
   ctx: NativeStageContext,
   targetDoc: TargetDocumentHandle,
@@ -188,22 +203,13 @@ export async function collectProtectedSourceFiles(
     ctx.ledger.stages.native_proof_render?.derivativeInddPath,
     targetDoc.filePath,
     path.join(blobsDir, `${ctx.composition.idmlSourceFileId}.blob`),
+    ...collectArticleSourceBlobPaths(ctx, blobsDir),
   ];
-  for (const item of ctx.plan.articles) {
-    const article = ctx.repo.getArticle(item.articleId);
-    if (article) {
-      candidates.push(path.join(blobsDir, `${article.sourceFileId}.blob`));
-    }
-  }
-  const verified = new Set<string>();
-  for (const candidate of candidates) {
-    const canonical = await tryVerifyProtectedFile(candidate);
-    if (canonical) verified.add(canonical);
-  }
-  if (verified.size === 0) {
+  const verified = await collectVerifiedProtectedPaths(candidates);
+  if (verified.length === 0) {
     throw new IssueError('NATIVE_PROTECTED_SOURCES_REQUIRED');
   }
-  return [...verified];
+  return verified;
 }
 
 export async function resolveOrOpenComposeTargetDocument(
