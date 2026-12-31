@@ -11,6 +11,7 @@ const expectedReadOnlyTools = [
   'get_issue_content_ledger',
   'get_issue_progress',
   'get_manuscript_findings',
+  'get_native_bridge_status',
   'get_native_proof_summary',
   'get_native_run_status',
   'get_page_preview',
@@ -26,9 +27,13 @@ const expectedReadOnlyTools = [
   'inspect_layout_targets',
   'inspect_manuscript',
   'inspect_manuscript_styles',
+  'inspect_native_image_qc',
+  'inspect_native_stages',
+  'inspect_native_toc_and_folios',
   'inspect_production_readiness',
   'inspect_profile_matches',
   'inspect_template_remainders',
+  'inspect_three_way_revision',
   'inspect_word_objects',
   'list_image_replacement_options',
   'list_issue_outputs',
@@ -316,8 +321,8 @@ test('preflightMcpDataDir rejects group/world (0o077) permission bits on data di
     chmodSync(looseRoot, mode);
     assert.throws(
       () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseRoot } }),
-      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
-      `Expected DATA_DIR_INSECURE_PERMISSIONS for root mode ${mode.toString(8)}`,
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
+      `Expected DATA_DIR_NOT_PRIVATE for root mode ${mode.toString(8)}`,
     );
     assert.equal(lstatSync(looseRoot).mode & 0o777, mode, 'preflight must not chmod loose data root');
   }
@@ -328,7 +333,7 @@ test('preflightMcpDataDir rejects group/world (0o077) permission bits on data di
   chmodSync(looseBlobs, 0o750);
   assert.throws(
     () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseChildRoot } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
   assert.equal(lstatSync(looseBlobs).mode & 0o777, 0o750);
 
@@ -341,8 +346,8 @@ test('preflightMcpDataDir rejects group/world (0o077) permission bits on data di
     chmodSync(manifestPath, manifestMode);
     assert.throws(
       () => preflightMcpDataDir({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: looseManifestRoot } }),
-      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
-      `Expected DATA_DIR_INSECURE_PERMISSIONS for manifest mode ${manifestMode.toString(8)}`,
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
+      `Expected DATA_DIR_NOT_PRIVATE for manifest mode ${manifestMode.toString(8)}`,
     );
     assert.equal(lstatSync(manifestPath).mode & 0o777, manifestMode);
   }
@@ -374,6 +379,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
   });
   assert.equal(started.repository.isReadOnly, true);
   assert.equal(started.repository.accessMode, 'read-only');
+  assert.ok(started.lease);
   assert.equal(existsSync(started.lease.lockPath), true);
   const client = new Client({ name: 'preflight-inmemory-client', version: '1.0.0' });
   await client.connect(clientTransport);
@@ -405,6 +411,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
     message: 'Symlink blocked',
     envVar: 'FOLIOWEAVE_DATA_DIR',
     source: 'env',
+    recoveryHint: 'Use a real directory path without symbolic links for FOLIOWEAVE_DATA_DIR.',
   });
 
   const redactedError = formatPreflightError(new Error('sensitive /private/internal/path error'));
@@ -413,6 +420,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
     code: 'MCP_INIT_FAILED',
     message: 'MCP server initialization failed.',
     envVar: 'FOLIOWEAVE_DATA_DIR',
+    recoveryHint: 'Inspect the workspace manifest and runtime environment, then run `bun run folioweave-setup -- doctor`.',
   });
   assert.equal(redactedError.message.includes('sensitive'), false);
 
@@ -472,7 +480,7 @@ test('stdio subprocess fails closed with structured stderr and zero stdout befor
     { name: 'file instead of directory', dataDir: fileTarget, expectedCode: 'DATA_DIR_NOT_DIRECTORY' },
     { name: 'symlink escape', dataDir: symlinkEscape, expectedCode: 'DATA_DIR_SYMLINK' },
     { name: 'unwritable directory', dataDir: readOnlyDir, expectedCode: 'DATA_DIR_NOT_WRITABLE' },
-    { name: 'world-readable directory', dataDir: looseDir, expectedCode: 'DATA_DIR_INSECURE_PERMISSIONS' },
+    { name: 'world-readable directory', dataDir: looseDir, expectedCode: 'DATA_DIR_NOT_PRIVATE' },
     { name: 'corrupt workspace manifest', dataDir: corruptRoot, expectedCode: 'MCP_INIT_FAILED' },
   ];
 
@@ -537,7 +545,14 @@ test('stdio subprocess serves read-only MCP tools over stdio for a valid FOLIOWE
 
   await client.connect(transport);
   try {
-    const tools = (await client.listTools()).tools.map((tool) => tool.name).sort();
+    const discovered: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : {});
+      discovered.push(...page.tools.map((tool) => tool.name));
+      cursor = page.nextCursor;
+    } while (cursor && discovered.length < 512);
+    const tools = discovered.sort();
     assert.deepEqual(tools, expectedReadOnlyTools);
 
     const listResponse = await client.callTool({ name: 'list_projects', arguments: {} });
@@ -639,6 +654,7 @@ test('startStdioMcpServer acquires cooperative local data lease, fails closed on
     env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: validDir },
     transport: serverTransport,
   });
+  assert.ok(started.lease);
   assert.equal(existsSync(started.lease.lockPath), true);
   await assert.rejects(
     () => acquireLocalDataLease(validDir, { createRoot: false, adjustRootPermissions: false }),
@@ -782,7 +798,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
 
   await assert.rejects(
     () => startStdioMcpServer({ env: { ...OPT_IN_ENV, FOLIOWEAVE_DATA_DIR: loosePermDir } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_INSECURE_PERMISSIONS',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
   assert.equal(lstatSync(looseProjectsRoot).mode & 0o777, 0o755, 'MCP read-only startup must not chmod/repair directory permissions');
 });
