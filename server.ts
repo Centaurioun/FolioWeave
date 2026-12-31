@@ -134,14 +134,134 @@ function resolveValidatedLocalApiToken(explicitToken?: string): string {
   return token;
 }
 
-async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
-  const readOnly = options.readOnly === true;
-  assertRepositoryAccessMode(readOnly, repository);
-
+function resolveServerPaths(options: AppServerOptions) {
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
   const executionAuthorityRoot = path.resolve(
     options.executionAuthorityRoot ?? resolveDefaultExecutionAuthorityRoot(dataRoot),
   );
+  return { dataRoot, executionAuthorityRoot };
+}
+
+function createServerLocalPairing(automaticLocal: boolean, options: AppServerOptions) {
+  const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
+  const secret = bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET;
+  return {
+    bootSecret,
+    localPairing: new LocalPairing(secret, { now: options.now }),
+  };
+}
+
+function resolveAgentProposalsEnabled(params: {
+  readOnly: boolean;
+  pairingEnabled: boolean;
+  automaticLocal: boolean;
+}): boolean {
+  if (params.readOnly || !params.pairingEnabled) return false;
+  if (params.automaticLocal) return process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0';
+  return process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+}
+
+async function initializeNativeServices(params: {
+  options: AppServerOptions;
+  repository: ProjectRepository;
+  dataRoot: string;
+  readOnly: boolean;
+  artifactStore: LocalArtifactStore;
+  jobStore: NativeJobStore;
+}) {
+  const { options, repository, dataRoot, readOnly, artifactStore, jobStore } = params;
+  const materializationWorkspace = path.resolve(
+    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
+  );
+  const materializer = new NativeDerivativeMaterializer(
+    materializationWorkspace,
+    artifactStore,
+    jobStore,
+    artifactStore,
+  );
+  const lookupSnapshot = options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository);
+  const nativeChannel = new NativeHostChannelService({
+    artifacts: artifactStore,
+    jobs: jobStore,
+    lookupCurrent: async (projectId) => {
+      const snapshot = lookupSnapshot(projectId);
+      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+    },
+    materializationWorkspace,
+    now: options.now,
+  });
+  const discoveryEnabled =
+    options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1';
+  const nativeDiscovery = new NativeDiscoverySessionStore(
+    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
+    { now: options.now, enabled: discoveryEnabled, readOnly },
+  );
+  if (!readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(repository);
+  }
+  return { materializer, nativeChannel, nativeDiscovery };
+}
+
+function createExpressAppShell(params: {
+  repository: ProjectRepository;
+  readOnly: boolean;
+  automaticLocal: boolean;
+  localMode: LocalExecutionMode;
+  localApiToken: string;
+  bootSecret?: string;
+  localPairing: LocalPairing;
+  originGuards: ReturnType<typeof createLoopbackOriginGuards>;
+}) {
+  const { repository, readOnly, automaticLocal, localMode, localApiToken, bootSecret, localPairing, originGuards } = params;
+  const app = express();
+  app.set('case sensitive routing', true);
+  const readOnlyApiRouter = express.Router({ caseSensitive: true });
+  const readWriteApiRouter = express.Router({ caseSensitive: true });
+  app.locals.localApiToken = localApiToken;
+  app.locals.resolveExpectedOrigin = originGuards.resolveExpectedOrigin;
+  app.locals.readOnly = readOnly;
+  app.locals.automaticLocal = automaticLocal;
+  app.locals.localMode = localMode;
+  if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
+
+  const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly, [
+    readOnlyApiRouter,
+    readWriteApiRouter,
+  ]);
+  app.use(createApiAuthMiddleware({
+    localApiToken,
+    bootSecret,
+    localPairing,
+    isStandardLoopbackApiRequest: originGuards.isStandardLoopbackApiRequest,
+  }));
+  return { app, readOnlyApiRouter, readWriteApiRouter, wrapWriterRoute };
+}
+
+function mountServerRoutes(routeContext: ServerRouteContext): void {
+  const { app, readOnlyApiRouter, readWriteApiRouter, readOnly } = routeContext;
+  registerPreJsonNativeTransportRoutes(routeContext);
+  readWriteApiRouter.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
+  registerAiDisclosureRoute(routeContext);
+  registerPostJsonNativeTransportRoutes(routeContext);
+  registerWorkspaceRoutes(routeContext);
+  registerEditorialRoutes(routeContext);
+  registerExecutionAuthorityDomainRoutes(routeContext);
+  registerOperationsRoutes(routeContext);
+  registerRenderAndAiRoutes(routeContext);
+  app.use(readOnlyApiRouter);
+  app.use(readOnly ? createReadOnlyApiCatchAll() : readWriteApiRouter);
+  app.use(createApiErrorHandler());
+}
+
+async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
+  const readOnly = options.readOnly === true;
+  assertRepositoryAccessMode(readOnly, repository);
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+
+  const { dataRoot, executionAuthorityRoot } = resolveServerPaths(options);
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
     automaticLocal: options.automaticLocal,
@@ -150,9 +270,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
   const automaticLocal = modeResolution.automaticLocal;
 
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  assertWritable();
   await repository.ensureInitialized();
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  assertWritable();
 
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const approvalHmacKey = await initializeAutoModeAuthority({
@@ -165,7 +285,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     repository,
     writerFenceToken,
   });
-
   const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
     dataRoot,
     readOnly,
@@ -177,95 +296,43 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     approvalStore: options.approvalStore,
     claimJournal: options.claimJournal,
   });
-
-  const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
-  const localPairing = new LocalPairing(
-    bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
-    { now: options.now },
-  );
-  const materializationWorkspace = path.resolve(
-    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
-  );
-  const materializer = new NativeDerivativeMaterializer(
-    materializationWorkspace,
-    artifactStore,
-    jobStore,
-    artifactStore,
-  );
-  const nativeChannel = new NativeHostChannelService({
-    artifacts: artifactStore,
-    jobs: jobStore,
-    lookupCurrent: async (projectId) => {
-      const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
-      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
-    },
-    materializationWorkspace,
-    now: options.now,
-  });
-  const nativeDiscovery = new NativeDiscoverySessionStore(
-    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
-    {
-      now: options.now,
-      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-      readOnly,
-    },
-  );
-  if (!readOnly) {
-    await nativeDiscovery.load();
-    assertProjectRepositoryWritable(repository);
-  }
-
-  const issueCompositionService = createServerCompositionService({
+  const { bootSecret, localPairing } = createServerLocalPairing(automaticLocal, options);
+  const { materializer, nativeChannel, nativeDiscovery } = await initializeNativeServices({
+    options,
     repository,
+    dataRoot,
+    readOnly,
     artifactStore,
     jobStore,
-    now: options.now,
   });
+  const issueCompositionService = createServerCompositionService({ repository, artifactStore, jobStore, now: options.now });
   const localApiToken = resolveValidatedLocalApiToken(options.localApiToken);
   const originGuards = createLoopbackOriginGuards({
     port: options.port,
     nativeDiscoveryEndpointOrigin: options.nativeDiscoveryEndpointOrigin,
   });
-
-  const app = express();
-  app.set('case sensitive routing', true);
-  const readOnlyApiRouter = express.Router({ caseSensitive: true });
-  const readWriteApiRouter = express.Router({ caseSensitive: true });
-  app.locals.localApiToken = localApiToken;
-  app.locals.resolveExpectedOrigin = originGuards.resolveExpectedOrigin;
-  app.locals.readOnly = readOnly;
-  app.locals.automaticLocal = automaticLocal;
-  app.locals.localMode = modeResolution.mode;
-  if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
-
-  const assertWritable = () => {
-    if (!readOnly) assertProjectRepositoryWritable(repository);
-  };
-  const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly, [
-    readOnlyApiRouter,
-    readWriteApiRouter,
-  ]);
-
-  app.use(createApiAuthMiddleware({
+  const { app, readOnlyApiRouter, readWriteApiRouter, wrapWriterRoute } = createExpressAppShell({
+    repository,
+    readOnly,
+    automaticLocal,
+    localMode: modeResolution.mode,
     localApiToken,
     bootSecret,
     localPairing,
-    isStandardLoopbackApiRequest: originGuards.isStandardLoopbackApiRequest,
-  }));
-
+    originGuards,
+  });
   const { persistCommittedSourceArtifact, ensureSourceArtifactForFile } = createArtifactPersistenceHelpers({
     repository,
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled({
+    readOnly,
+    pairingEnabled: localPairing.enabled,
+    automaticLocal,
+  });
 
-  const routeContext: ServerRouteContext = {
+  mountServerRoutes({
     app,
     readOnlyApiRouter,
     readWriteApiRouter,
@@ -300,24 +367,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     isSupportedDownloadRequest: originGuards.isSupportedDownloadRequest,
     isDiscoveryRequest: originGuards.isDiscoveryRequest,
     isDiscoveryStatusReadRequest: originGuards.isDiscoveryStatusReadRequest,
-  };
-
-  registerPreJsonNativeTransportRoutes(routeContext);
-  readWriteApiRouter.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
-  registerAiDisclosureRoute(routeContext);
-  registerPostJsonNativeTransportRoutes(routeContext);
-  registerWorkspaceRoutes(routeContext);
-  registerEditorialRoutes(routeContext);
-  registerExecutionAuthorityDomainRoutes(routeContext);
-  registerOperationsRoutes(routeContext);
-  registerRenderAndAiRoutes(routeContext);
-  app.use(readOnlyApiRouter);
-  if (readOnly) {
-    app.use(createReadOnlyApiCatchAll());
-  } else {
-    app.use(readWriteApiRouter);
-  }
-  app.use(createApiErrorHandler());
+  });
   return app;
 }
 
