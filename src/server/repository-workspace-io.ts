@@ -69,8 +69,16 @@ export async function prepareWorkspaceDirectories(
 ): Promise<void> {
   const notInit = (message: string) => new WorkspaceNotInitializedError(message);
   if (readOnly) {
-    await requireExistingPrivateDirectory(dataRoot, 'project persistence root', notInit);
-    await requireExistingPrivateDirectory(blobsDir, 'project source storage directory', notInit);
+    await requireExistingPrivateDirectory({
+      directory: dataRoot,
+      label: 'project persistence root',
+      createNotInitializedError: notInit,
+    });
+    await requireExistingPrivateDirectory({
+      directory: blobsDir,
+      label: 'project source storage directory',
+      createNotInitializedError: notInit,
+    });
     return;
   }
   await ensurePrivateDirectoryWritable(dataRoot, 'project persistence root');

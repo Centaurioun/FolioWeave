@@ -1,17 +1,50 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { constants as fsConstants, openSync, closeSync, readFileSync, lstatSync, fstatSync, readdirSync } from 'node:fs';
+import {
+  constants as fsConstants,
+  openSync,
+  closeSync,
+  readFileSync,
+  fstatSync,
+  type Stats,
+} from 'node:fs';
 import { lstat, open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { type UploadedFileRecord } from '../../packages/contracts/src/index.ts';
-import { isSourceBlobRequired } from './project-store-contract.ts';
-import type {
-  ProjectRepositoryFaultStage,
-  SourceStorageAccountingUnreliableReason,
-} from './repository.ts';
+import type { ProjectRepositoryFaultStage } from './repository.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const READ_NOFOLLOW_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+const WRITE_EXCLUSIVE_FLAGS =
+  fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+
+const HEADER_MAGIC_RULES: ReadonlyArray<{
+  extensions: readonly string[];
+  magic: Buffer;
+  errorMessage: string;
+}> = [
+  {
+    extensions: ['.pdf'],
+    magic: Buffer.from('%PDF-', 'ascii'),
+    errorMessage: 'GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.',
+  },
+  {
+    extensions: ['.png'],
+    magic: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.',
+  },
+  {
+    extensions: ['.jpg', '.jpeg'],
+    magic: Buffer.from([0xff, 0xd8, 0xff]),
+    errorMessage: 'GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.',
+  },
+];
+
+export type BlobIntegrityDescriptor = Pick<UploadedFileRecord, 'fileId' | 'sizeBytes' | 'sha256'>;
+
+export interface VerifiedBlobReadSpec {
+  dataRoot: string;
+  file: BlobIntegrityDescriptor;
+}
 
 export class BoundedBlobLruCache {
   private entries = new Map<string, Buffer>();
@@ -32,21 +65,10 @@ export class BoundedBlobLruCache {
   }
 
   set(fileId: string, bytes: Buffer): boolean {
-    if (this.maxBytes <= 0 || bytes.byteLength > this.maxBytes) {
-      return false;
-    }
-    const existing = this.entries.get(fileId);
-    if (existing) {
-      this.totalBytes -= existing.byteLength;
-      this.entries.delete(fileId);
-    }
-    while (this.totalBytes + bytes.byteLength > this.maxBytes && this.entries.size > 0) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = this.entries.get(oldestKey);
-      this.entries.delete(oldestKey);
-      if (oldest) this.totalBytes -= oldest.byteLength;
-    }
+    if (this.maxBytes <= 0) return false;
+    if (bytes.byteLength > this.maxBytes) return false;
+    this.removeExisting(fileId);
+    this.evictUntilFits(bytes.byteLength);
     this.entries.set(fileId, bytes);
     this.totalBytes += bytes.byteLength;
     return true;
@@ -64,18 +86,86 @@ export class BoundedBlobLruCache {
       maxBytes: this.maxBytes,
     };
   }
+
+  private removeExisting(fileId: string): void {
+    const existing = this.entries.get(fileId);
+    if (!existing) return;
+    this.totalBytes -= existing.byteLength;
+    this.entries.delete(fileId);
+  }
+
+  private evictUntilFits(incomingBytes: number): void {
+    while (this.totalBytes + incomingBytes > this.maxBytes) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.removeExisting(oldestKey);
+    }
+  }
+}
+
+function hasMagicPrefix(header: Buffer, magic: Buffer): boolean {
+  if (header.length < magic.length) return false;
+  return header.subarray(0, magic.length).equals(magic);
 }
 
 export function validateHeaderMagic(lower: string, header: Buffer): void {
-  if (lower.endsWith('.pdf') && (header.length < 5 || header.subarray(0, 5).toString('ascii') !== '%PDF-')) {
-    throw new Error('GECERSIZ_PDF_BASLIGI: Dosya uzantısı .pdf olmasına rağmen %PDF- imzası taşımıyor.');
+  const rule = HEADER_MAGIC_RULES.find((entry) => entry.extensions.some((ext) => lower.endsWith(ext)));
+  if (!rule) return;
+  if (!hasMagicPrefix(header, rule.magic)) {
+    throw new Error(rule.errorMessage);
   }
-  if (lower.endsWith('.png') && (header.length < PNG_MAGIC.length || !header.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .png olmasına rağmen geçerli PNG imzası taşımıyor.');
+}
+
+function assertSafePrivateFileStat(st: Stats, errorMessage: string): void {
+  if (!st.isFile()) throw new Error(errorMessage);
+  if (st.nlink !== 1) throw new Error(errorMessage);
+  if ((st.mode & 0o077) !== 0) throw new Error(errorMessage);
+}
+
+function assertBlobIntegrity(
+  file: BlobIntegrityDescriptor,
+  actualSizeBytes: number,
+  actualSha256: string,
+): void {
+  if (actualSizeBytes !== file.sizeBytes) {
+    throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
   }
-  if ((lower.endsWith('.jpg') || lower.endsWith('.jpeg')) && (header.length < JPEG_MAGIC.length || !header.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC))) {
-    throw new Error('GECERSIZ_GORSEL_BASLIGI: Dosya uzantısı .jpg/.jpeg olmasına rağmen geçerli JPEG imzası taşımıyor.');
+  if (actualSha256 !== file.sha256) {
+    throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
   }
+}
+
+async function withSafePrivateReadHandle<T>(
+  filePath: string,
+  unsafeMessage: string,
+  action: (handle: FileHandle, st: Stats) => Promise<T>,
+): Promise<T> {
+  const handle = await open(filePath, READ_NOFOLLOW_FLAGS);
+  try {
+    const st = await handle.stat();
+    assertSafePrivateFileStat(st, unsafeMessage);
+    return await action(handle, st);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function streamReadHandleWithSha256(
+  handle: FileHandle,
+  chunk: Buffer,
+  onChunk?: (slice: Buffer, totalBytes: number) => Promise<void>,
+): Promise<{ sha256: string; sizeBytes: number }> {
+  const hash = crypto.createHash('sha256');
+  let sizeBytes = 0;
+  while (true) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) break;
+    const slice = chunk.subarray(0, bytesRead);
+    hash.update(slice);
+    sizeBytes += bytesRead;
+    if (onChunk) await onChunk(slice, sizeBytes);
+  }
+  return { sha256: hash.digest('hex'), sizeBytes };
 }
 
 export async function syncDirectory(directoryPath: string): Promise<void> {
@@ -98,111 +188,68 @@ export async function writeAllToHandle(handle: FileHandle, data: Buffer): Promis
 
 export async function verifyBlobOnDisk(
   blobPath: string,
-  file: Pick<UploadedFileRecord, 'fileId' | 'sizeBytes' | 'sha256'>,
+  file: BlobIntegrityDescriptor,
   chunk: Buffer,
 ): Promise<void> {
-  const handle = await open(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('Unsafe persisted source file');
-    }
-    const hash = crypto.createHash('sha256');
-    let totalBytes = 0;
-    while (true) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      hash.update(chunk.subarray(0, bytesRead));
-      totalBytes += bytesRead;
-    }
-    if (totalBytes !== file.sizeBytes || hash.digest('hex') !== file.sha256) {
-      throw new Error(`Persisted source integrity check failed: ${file.fileId}`);
-    }
-  } finally {
-    await handle.close();
-  }
+  const { sha256, sizeBytes } = await withSafePrivateReadHandle(
+    blobPath,
+    'Unsafe persisted source file',
+    (handle) => streamReadHandleWithSha256(handle, chunk),
+  );
+  assertBlobIntegrity(file, sizeBytes, sha256);
 }
 
-export function readVerifiedBlobSync(
-  dataRoot: string,
-  fileId: string,
-  expectedSizeBytes: number,
-  expectedSha256: string,
-): Buffer {
-  const blobPath = path.join(dataRoot, 'source-bytes', `${fileId}.blob`);
-  const blobFd = openSync(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+export function readVerifiedBlobSync(spec: VerifiedBlobReadSpec): Buffer {
+  const blobPath = path.join(spec.dataRoot, 'source-bytes', `${spec.file.fileId}.blob`);
+  const blobFd = openSync(blobPath, READ_NOFOLLOW_FLAGS);
   let bytes: Buffer;
   try {
-    const st = fstatSync(blobFd);
-    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('Unsafe persisted source file');
-    }
+    assertSafePrivateFileStat(fstatSync(blobFd), 'Unsafe persisted source file');
     bytes = readFileSync(blobFd);
   } finally {
     closeSync(blobFd);
   }
-  if (bytes.length !== expectedSizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== expectedSha256) {
-    throw new Error(`Persisted source integrity check failed: ${fileId}`);
-  }
+  const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  assertBlobIntegrity(spec.file, bytes.length, actualSha256);
   return bytes;
 }
 
-export async function readVerifiedBlobAsync(
-  dataRoot: string,
-  fileId: string,
-  expectedSizeBytes: number,
-  expectedSha256: string,
-): Promise<Buffer> {
-  const blobPath = path.join(dataRoot, 'source-bytes', `${fileId}.blob`);
-  const handle = await open(blobPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  let bytes: Buffer;
-  try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('Unsafe persisted source file');
-    }
-    bytes = await handle.readFile();
-  } finally {
-    await handle.close();
-  }
-  if (bytes.length !== expectedSizeBytes || crypto.createHash('sha256').update(bytes).digest('hex') !== expectedSha256) {
-    throw new Error(`Persisted source integrity check failed: ${fileId}`);
-  }
+export async function readVerifiedBlobAsync(spec: VerifiedBlobReadSpec): Promise<Buffer> {
+  const blobPath = path.join(spec.dataRoot, 'source-bytes', `${spec.file.fileId}.blob`);
+  const bytes = await withSafePrivateReadHandle(
+    blobPath,
+    'Unsafe persisted source file',
+    (handle) => handle.readFile(),
+  );
+  const actualSha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  assertBlobIntegrity(spec.file, bytes.length, actualSha256);
   return bytes;
 }
 
 export async function readPrivateUploadFileBuffer(sourceFilePath: string): Promise<Buffer> {
-  const handle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('Unsafe temporary upload source file');
-    }
-    return await handle.readFile();
-  } finally {
-    await handle.close();
-  }
+  return withSafePrivateReadHandle(
+    sourceFilePath,
+    'Unsafe temporary upload source file',
+    (handle) => handle.readFile(),
+  );
 }
 
 export async function hashPrivateUploadFile(
   sourceFilePath: string,
 ): Promise<{ sha256: string; sizeBytes: number }> {
-  const handle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  return withSafePrivateReadHandle(
+    sourceFilePath,
+    'Unsafe temporary upload source file',
+    (handle) => streamReadHandleWithSha256(handle, chunk),
+  );
+}
+
+async function writeTempManifestFile(temporaryPath: string, serializedManifest: Buffer): Promise<void> {
+  const handle = await open(temporaryPath, WRITE_EXCLUSIVE_FLAGS, 0o600);
   try {
-    const st = await handle.stat();
-    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
-      throw new Error('Unsafe temporary upload source file');
-    }
-    const hash = crypto.createHash('sha256');
-    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-    let sizeBytes = 0;
-    while (true) {
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      hash.update(chunk.subarray(0, bytesRead));
-      sizeBytes += bytesRead;
-    }
-    return { sha256: hash.digest('hex'), sizeBytes };
+    await handle.writeFile(serializedManifest);
+    await handle.sync();
   } finally {
     await handle.close();
   }
@@ -220,32 +267,46 @@ export async function writeWorkspaceManifestAtomically(params: {
   let renamed = false;
   try {
     await fault?.('manifest-write');
-    const handle = await open(
-      temporary,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    try {
-      await handle.writeFile(serializedManifest);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    await writeTempManifestFile(temporary, serializedManifest);
     await fault?.('manifest-rename');
     await rename(temporary, target);
     renamed = true;
-    const dirHandle = await open(dataRoot, fsConstants.O_RDONLY);
-    try {
-      await fault?.('manifest-directory-fsync');
-      await dirHandle.sync();
-    } finally {
-      await dirHandle.close();
-    }
+    await fault?.('manifest-directory-fsync');
+    await syncDirectory(dataRoot);
   } catch (error) {
     if (!renamed) {
       try { await unlink(temporary); } catch { /* best effort temp cleanup */ }
     } else {
       onRenamed();
+    }
+    throw error;
+  }
+}
+
+async function writeExclusivePrivateBlob(params: {
+  blobPath: string;
+  writeBody: (handle: FileHandle) => Promise<{ byteLength: number; sha256: string }>;
+  getFallbackBytes: () => number;
+  onCleanupUnreferenced: (blobPath: string, fallbackBytes: number) => Promise<void>;
+}): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+  const { blobPath, writeBody, getFallbackBytes, onCleanupUnreferenced } = params;
+  let handle: FileHandle | null = null;
+  let fileCreated = false;
+  try {
+    handle = await open(blobPath, WRITE_EXCLUSIVE_FLAGS, 0o600);
+    fileCreated = true;
+    const summary = await writeBody(handle);
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await syncDirectory(path.dirname(blobPath));
+    return { blobPath, ...summary };
+  } catch (error) {
+    if (handle !== null) {
+      try { await handle.close(); } catch { /* ignore close error */ }
+    }
+    if (fileCreated) {
+      await onCleanupUnreferenced(blobPath, getFallbackBytes());
     }
     throw error;
   }
@@ -257,35 +318,37 @@ export async function writeBlobFileFromBuffer(params: {
   onCleanupUnreferenced: (blobPath: string, fallbackBytes: number) => Promise<void>;
 }): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
   const { blobPath, buffer, onCleanupUnreferenced } = params;
-  const hash = crypto.createHash('sha256');
-  let handle: FileHandle | null = null;
-  let fileCreated = false;
-  try {
-    handle = await open(
-      blobPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    fileCreated = true;
-    for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
-      const slice = buffer.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength));
-      hash.update(slice);
-      await writeAllToHandle(handle, slice);
-    }
-    await handle.sync();
-    await handle.close();
-    handle = null;
-    await syncDirectory(path.dirname(blobPath));
-  } catch (error) {
-    if (handle !== null) {
-      try { await handle.close(); } catch { /* ignore close error */ }
-    }
-    if (fileCreated) {
-      await onCleanupUnreferenced(blobPath, buffer.byteLength);
-    }
-    throw error;
-  }
-  return { blobPath, byteLength: buffer.byteLength, sha256: hash.digest('hex') };
+  return writeExclusivePrivateBlob({
+    blobPath,
+    getFallbackBytes: () => buffer.byteLength,
+    onCleanupUnreferenced,
+    writeBody: async (handle) => {
+      const hash = crypto.createHash('sha256');
+      for (let offset = 0; offset < buffer.byteLength; offset += STREAM_CHUNK_BYTES) {
+        const slice = buffer.subarray(offset, Math.min(offset + STREAM_CHUNK_BYTES, buffer.byteLength));
+        hash.update(slice);
+        await writeAllToHandle(handle, slice);
+      }
+      return { byteLength: buffer.byteLength, sha256: hash.digest('hex') };
+    },
+  });
+}
+
+async function copyHandleWithSha256(
+  srcHandle: FileHandle,
+  outHandle: FileHandle,
+  onProgress: (bytes: number) => void,
+): Promise<{ byteLength: number; sha256: string }> {
+  const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const { sha256, sizeBytes } = await streamReadHandleWithSha256(
+    srcHandle,
+    chunk,
+    async (slice, totalBytes) => {
+      await writeAllToHandle(outHandle, slice);
+      onProgress(totalBytes);
+    },
+  );
+  return { byteLength: sizeBytes, sha256 };
 }
 
 export async function writeBlobFileFromPrivateSource(params: {
@@ -296,52 +359,32 @@ export async function writeBlobFileFromPrivateSource(params: {
   onCleanupUnreferenced: (blobPath: string, fallbackBytes: number) => Promise<void>;
 }): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
   const { blobPath, sourceFilePath, expectedBytes, assertQuota, onCleanupUnreferenced } = params;
-  const srcHandle = await open(sourceFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
-    const srcStat = await srcHandle.stat();
-    if (!srcStat.isFile() || srcStat.nlink !== 1 || (srcStat.mode & 0o077) !== 0) {
-      throw new Error('Unsafe temporary upload source file');
-    }
-    if (srcStat.size !== expectedBytes) {
-      assertQuota(srcStat.size);
-    }
-    const hash = crypto.createHash('sha256');
-    let sizeBytes = 0;
-    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
-    let outHandle: FileHandle | null = null;
-    let fileCreated = false;
-    try {
-      outHandle = await open(
+  return withSafePrivateReadHandle(
+    sourceFilePath,
+    'Unsafe temporary upload source file',
+    async (srcHandle, srcStat) => {
+      if (srcStat.size !== expectedBytes) {
+        assertQuota(srcStat.size);
+      }
+      let writtenBytes = 0;
+      return writeExclusivePrivateBlob({
         blobPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
-      fileCreated = true;
-      while (true) {
-        const { bytesRead } = await srcHandle.read(chunk, 0, chunk.length, null);
-        if (bytesRead === 0) break;
-        const slice = chunk.subarray(0, bytesRead);
-        hash.update(slice);
-        await writeAllToHandle(outHandle, slice);
-        sizeBytes += bytesRead;
-      }
-      await outHandle.sync();
-      await outHandle.close();
-      outHandle = null;
-      await syncDirectory(path.dirname(blobPath));
-    } catch (error) {
-      if (outHandle !== null) {
-        try { await outHandle.close(); } catch { /* ignore close error */ }
-      }
-      if (fileCreated) {
-        await onCleanupUnreferenced(blobPath, Math.max(sizeBytes, srcStat.size));
-      }
-      throw error;
-    }
-    return { blobPath, byteLength: sizeBytes, sha256: hash.digest('hex') };
-  } finally {
-    await srcHandle.close();
-  }
+        getFallbackBytes: () => Math.max(writtenBytes, srcStat.size),
+        onCleanupUnreferenced,
+        writeBody: (outHandle) =>
+          copyHandleWithSha256(srcHandle, outHandle, (bytes) => {
+            writtenBytes = bytes;
+          }),
+      });
+    },
+  );
+}
+
+function isMeasurableRegularFile(st: Stats): boolean {
+  if (!st.isFile()) return false;
+  if (st.isSymbolicLink()) return false;
+  if (!Number.isSafeInteger(st.size)) return false;
+  return st.size >= 0;
 }
 
 export async function unlinkOrMeasureUnreferencedBlob(
@@ -361,7 +404,7 @@ export async function unlinkOrMeasureUnreferencedBlob(
   let retainedBytes = fallbackBytes;
   try {
     const st = await lstat(blobPath);
-    if (st.isFile() && !st.isSymbolicLink() && Number.isSafeInteger(st.size) && st.size >= 0) {
+    if (isMeasurableRegularFile(st)) {
       retainedBytes = Math.max(st.size, fallbackBytes);
     }
   } catch {
@@ -370,153 +413,21 @@ export async function unlinkOrMeasureUnreferencedBlob(
   return { unlinked: false, retainedBytes };
 }
 
-export interface SourceStorageDirectoryScanResult {
-  readable: boolean;
-  activeBlobBytes: number;
-  retainedLegacyBlobBytes: number;
-  retainedLegacyBlobCount: number;
-  unreferencedBlobBytes: number;
-  unreferencedBlobCount: number;
-  accountingReliable: boolean;
-  accountingUnreliableReason: SourceStorageAccountingUnreliableReason | null;
+function assertPrivateDirectoryStat(metadata: Stats, label: string): void {
+  if (!metadata.isDirectory()) throw new Error(`Unsafe ${label}`);
+  if (metadata.isSymbolicLink()) throw new Error(`Unsafe ${label}`);
+  if ((metadata.mode & 0o077) !== 0) {
+    throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
+  }
 }
 
-export function scanSourceStorageDirectory(
-  blobsDir: string,
-  activeFileIds: ReadonlySet<string>,
-  files: ReadonlyMap<string, UploadedFileRecord>,
-): SourceStorageDirectoryScanResult {
-  let entries: string[];
-  try {
-    entries = readdirSync(blobsDir);
-  } catch {
-    return {
-      readable: false,
-      activeBlobBytes: 0,
-      retainedLegacyBlobBytes: 0,
-      retainedLegacyBlobCount: 0,
-      unreferencedBlobBytes: 0,
-      unreferencedBlobCount: 0,
-      accountingReliable: false,
-      accountingUnreliableReason: 'SOURCE_STORAGE_DIRECTORY_UNREADABLE',
-    };
-  }
-
-  let activeBytes = 0;
-  let retainedLegacyBytes = 0;
-  let retainedLegacyBlobCount = 0;
-  let unreferencedBytes = 0;
-  let unreferencedBlobCount = 0;
-  let unreliableReason: SourceStorageAccountingUnreliableReason | null = null;
-  const recordUnreliable = (reason: SourceStorageAccountingUnreliableReason) => {
-    if (unreliableReason === null) unreliableReason = reason;
-  };
-
-  const seenActiveIds = new Set<string>();
-  const seenInodes = new Set<string>();
-
-  for (const entryName of entries) {
-    const entryPath = path.join(blobsDir, entryName);
-    let st;
-    try {
-      st = lstatSync(entryPath);
-    } catch {
-      recordUnreliable('SOURCE_STORAGE_ENTRY_STAT_FAILED');
-      continue;
-    }
-
-    if (st.isSymbolicLink()) {
-      recordUnreliable('UNEXPECTED_SYMLINK_IN_SOURCE_STORAGE');
-      continue;
-    }
-    if (!st.isFile()) {
-      recordUnreliable('UNEXPECTED_NON_REGULAR_ENTRY_IN_SOURCE_STORAGE');
-      continue;
-    }
-    if (!entryName.endsWith('.blob')) {
-      recordUnreliable('UNEXPECTED_NON_BLOB_ENTRY_IN_SOURCE_STORAGE');
-      continue;
-    }
-    if (st.nlink !== 1) {
-      recordUnreliable('HARD_LINKED_SOURCE_BLOB_DETECTED');
-      continue;
-    }
-    if (!Number.isSafeInteger(st.size) || st.size < 0) {
-      recordUnreliable('INVALID_SOURCE_BLOB_SIZE_METADATA');
-      continue;
-    }
-    if (st.ino !== 0) {
-      const inodeKey = `${st.dev}:${st.ino}`;
-      if (seenInodes.has(inodeKey)) {
-        recordUnreliable('DUPLICATE_INODE_SOURCE_BLOB_DETECTED');
-        continue;
-      }
-      seenInodes.add(inodeKey);
-    }
-
-    const stem = entryName.slice(0, -'.blob'.length);
-    if (activeFileIds.has(stem)) {
-      const manifestRecord = files.get(stem);
-      if (!manifestRecord || st.size !== manifestRecord.sizeBytes) {
-        recordUnreliable('ACTIVE_BLOB_METADATA_INCONSISTENCY');
-      }
-      activeBytes += st.size;
-      seenActiveIds.add(stem);
-      continue;
-    }
-
-    const manifestRecord = files.get(stem);
-    if (manifestRecord !== undefined) {
-      if (!isSourceBlobRequired(manifestRecord.status)) {
-        retainedLegacyBytes += st.size;
-        retainedLegacyBlobCount += 1;
-        if (st.size !== manifestRecord.sizeBytes) {
-          recordUnreliable('RETAINED_LEGACY_BLOB_SIZE_MISMATCH');
-        }
-      } else {
-        unreferencedBytes += st.size;
-        unreferencedBlobCount += 1;
-        recordUnreliable('MANIFEST_ACTIVE_BLOB_STATE_MISMATCH');
-      }
-      continue;
-    }
-
-    unreferencedBytes += st.size;
-    unreferencedBlobCount += 1;
-  }
-
-  if (seenActiveIds.size !== activeFileIds.size) {
-    recordUnreliable('ACTIVE_BLOB_MISSING_ON_DISK');
-  }
-
-  const total = activeBytes + retainedLegacyBytes + unreferencedBytes;
-  if (
-    !Number.isSafeInteger(activeBytes) ||
-    !Number.isSafeInteger(retainedLegacyBytes) ||
-    !Number.isSafeInteger(unreferencedBytes) ||
-    !Number.isSafeInteger(total)
-  ) {
-    recordUnreliable('STORAGE_ACCOUNTING_OVERFLOW');
-  }
-
-  return {
-    readable: true,
-    activeBlobBytes: activeBytes,
-    retainedLegacyBlobBytes: retainedLegacyBytes,
-    retainedLegacyBlobCount,
-    unreferencedBlobBytes: unreferencedBytes,
-    unreferencedBlobCount,
-    accountingReliable: unreliableReason === null,
-    accountingUnreliableReason: unreliableReason,
-  };
-}
-
-export async function requireExistingPrivateDirectory(
-  directory: string,
-  label: string,
-  createNotInitializedError: (message: string) => Error,
-): Promise<void> {
-  let metadata;
+export async function requireExistingPrivateDirectory(params: {
+  directory: string;
+  label: string;
+  createNotInitializedError: (message: string) => Error;
+}): Promise<void> {
+  const { directory, label, createNotInitializedError } = params;
+  let metadata: Stats;
   try {
     metadata = await lstat(directory);
   } catch (error) {
@@ -527,10 +438,5 @@ export async function requireExistingPrivateDirectory(
     }
     throw error;
   }
-  if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
-    throw new Error(`Unsafe ${label}`);
-  }
-  if ((metadata.mode & 0o077) !== 0) {
-    throw new Error(`Unsafe ${label} permissions (read-only initialization will not repair permissions)`);
-  }
+  assertPrivateDirectoryStat(metadata, label);
 }

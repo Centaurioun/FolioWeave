@@ -37,12 +37,12 @@ import {
   BoundedBlobLruCache,
   readVerifiedBlobAsync,
   readVerifiedBlobSync,
-  scanSourceStorageDirectory,
   unlinkOrMeasureUnreferencedBlob,
   writeBlobFileFromBuffer,
   writeBlobFileFromPrivateSource,
   writeWorkspaceManifestAtomically,
 } from './repository-blob-io.ts';
+import { scanSourceStorageDirectory } from './repository-storage-scan.ts';
 import {
   createMissingManifestError,
   isMissingManifestError,
@@ -661,7 +661,7 @@ export class ProjectRepository {
     if (!file) return undefined;
     const cached = this.blobCache.get(fileId);
     if (cached) return cached;
-    const bytes = readVerifiedBlobSync(this.dataRoot, fileId, file.sizeBytes, file.sha256);
+    const bytes = readVerifiedBlobSync({ dataRoot: this.dataRoot, file });
     this.blobCache.set(fileId, bytes);
     return bytes;
   }
@@ -671,7 +671,7 @@ export class ProjectRepository {
     if (!file) return undefined;
     const cached = this.blobCache.get(fileId);
     if (cached) return Buffer.from(cached);
-    const bytes = await readVerifiedBlobAsync(this.dataRoot, fileId, file.sizeBytes, file.sha256);
+    const bytes = await readVerifiedBlobAsync({ dataRoot: this.dataRoot, file });
     if (this.blobCache.set(fileId, bytes)) {
       return Buffer.from(bytes);
     }
@@ -787,20 +787,34 @@ export class ProjectRepository {
     return buildProjectDesignDnaBundleView(this.getDesignStateReadView(), projectId, eraId);
   }
 
+  private async commitDesignDnaUpdate<T>(
+    projectId: string,
+    prepare: (view: DesignStateReadView) => {
+      nextState: PersistedProjectDesignDnaState;
+      nextProfile: DesignProfile;
+      result: T;
+    },
+  ): Promise<T> {
+    return this.serializeWrite(async () => {
+      const { nextState, nextProfile, result } = prepare(this.getDesignStateReadView());
+      this.assertWritable();
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      await this.persist();
+      return result;
+    });
+  }
+
   async extractDesignDna(
     projectId: string,
     options?: DesignDnaExtractionOptions,
   ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummary }> {
-    return this.serializeWrite(async () => {
-      const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateReadView(), projectId, options);
-      this.assertWritable();
-      this.designDnaStates.set(projectId, state);
-      this.designProfiles.set(projectId, designProfile);
-      await this.persist();
-
+    return this.commitDesignDnaUpdate(projectId, (view) => {
+      const { state, designProfile } = prepareDesignDnaExtraction(view, projectId, options);
       return {
-        designProfile,
-        designDna: buildProjectDesignDnaSummary(state),
+        nextState: state,
+        nextProfile: designProfile,
+        result: { designProfile, designDna: buildProjectDesignDnaSummary(state) },
       };
     });
   }
@@ -810,21 +824,12 @@ export class ProjectRepository {
     ruleId: string,
     input: DesignDnaReviewInput,
   ) {
-    return this.serializeWrite(async () => {
-      const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(
-        this.getDesignStateReadView(),
-        projectId,
-        ruleId,
-        input,
-      );
-      this.assertWritable();
-      this.designDnaStates.set(projectId, nextState);
-      this.designProfiles.set(projectId, nextProfile);
-      await this.persist();
-
+    return this.commitDesignDnaUpdate(projectId, (view) => {
+      const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(view, projectId, ruleId, input);
       return {
-        rule: updatedRule,
-        ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
+        nextState,
+        nextProfile,
+        result: { rule: updatedRule, ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId) },
       };
     });
   }
@@ -834,21 +839,20 @@ export class ProjectRepository {
     archetypeId: string,
     input: DesignDnaReviewInput,
   ) {
-    return this.serializeWrite(async () => {
+    return this.commitDesignDnaUpdate(projectId, (view) => {
       const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
-        this.getDesignStateReadView(),
+        view,
         projectId,
         archetypeId,
         input,
       );
-      this.assertWritable();
-      this.designDnaStates.set(projectId, nextState);
-      this.designProfiles.set(projectId, nextProfile);
-      await this.persist();
-
       return {
-        archetype: updatedArchetype,
-        ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
+        nextState,
+        nextProfile,
+        result: {
+          archetype: updatedArchetype,
+          ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
+        },
       };
     });
   }
@@ -992,21 +996,30 @@ export class ProjectRepository {
     }
   }
 
+  private async persistAcceptedBlob(
+    fileId: string,
+    expectedBytes: number,
+    writeBlob: (
+      blobPath: string,
+      onCleanupUnreferenced: (p: string, bytes: number) => Promise<void>,
+    ) => Promise<{ blobPath: string; byteLength: number; sha256: string }>,
+  ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
+    this.assertWritable();
+    this.assertWorkspaceQuota(expectedBytes);
+    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
+    const written = await writeBlob(blobPath, (p, bytes) => this.cleanupOrRetainUnreferencedBlob(p, bytes));
+    this.activeFileIds.add(fileId);
+    this.activeBlobBytes += written.byteLength;
+    return written;
+  }
+
   private async persistAcceptedBlobFromBuffer(
     fileId: string,
     buffer: Buffer,
   ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
-    this.assertWritable();
-    this.assertWorkspaceQuota(buffer.byteLength);
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const written = await writeBlobFileFromBuffer({
-      blobPath,
-      buffer,
-      onCleanupUnreferenced: (p, bytes) => this.cleanupOrRetainUnreferencedBlob(p, bytes),
-    });
-    this.activeFileIds.add(fileId);
-    this.activeBlobBytes += written.byteLength;
-    return written;
+    return this.persistAcceptedBlob(fileId, buffer.byteLength, (blobPath, onCleanupUnreferenced) =>
+      writeBlobFileFromBuffer({ blobPath, buffer, onCleanupUnreferenced }),
+    );
   }
 
   private async persistAcceptedBlobFromFile(
@@ -1014,19 +1027,15 @@ export class ProjectRepository {
     sourceFilePath: string,
     expectedBytes: number,
   ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
-    this.assertWritable();
-    this.assertWorkspaceQuota(expectedBytes);
-    const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const written = await writeBlobFileFromPrivateSource({
-      blobPath,
-      sourceFilePath,
-      expectedBytes,
-      assertQuota: (bytes) => this.assertWorkspaceQuota(bytes),
-      onCleanupUnreferenced: (p, bytes) => this.cleanupOrRetainUnreferencedBlob(p, bytes),
-    });
-    this.activeFileIds.add(fileId);
-    this.activeBlobBytes += written.byteLength;
-    return written;
+    return this.persistAcceptedBlob(fileId, expectedBytes, (blobPath, onCleanupUnreferenced) =>
+      writeBlobFileFromPrivateSource({
+        blobPath,
+        sourceFilePath,
+        expectedBytes,
+        assertQuota: (bytes) => this.assertWorkspaceQuota(bytes),
+        onCleanupUnreferenced,
+      }),
+    );
   }
 
   private async cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): Promise<void> {
