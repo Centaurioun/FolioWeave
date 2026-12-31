@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
@@ -334,13 +334,34 @@ test('M1 R14: renderAllProofPagesToPng, inspectProofFonts & reconcileTimedOutSte
     const pdfBytes = buildMinimalTwoPagePdf();
     const pdfPath = path.join(workDir, 'proof.pdf');
     const pngDir = path.join(workDir, 'pages');
+    const binDir = path.join(workDir, 'poppler-bin');
+    const samplePngPath = path.join(workDir, 'sample-proof.png');
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
     await writeFile(pdfPath, pdfBytes);
+    await writeFile(
+      samplePngPath,
+      Buffer.from('89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a730000000e49444154789c63f80f060c100a0053ba0bf598ac20670000000049454e44ae426082', 'hex'),
+    );
+
+    const writeShim = async (name: string, scriptBody: string) => {
+      const shimPath = path.join(binDir, name);
+      await writeFile(shimPath, `#!/bin/sh\n${scriptBody}\n`, 'utf8');
+      await chmod(shimPath, 0o755);
+    };
+    await writeShim('pdfinfo', 'printf "Pages:          2\\n"');
+    await writeShim('pdftotext', 'printf "Sayfa 1 Proof\\fSayfa 2 Proof"');
+    await writeShim('pdftoppm', `cat >/dev/null\nexec cat "${samplePngPath}"`);
+    await writeShim(
+      'pdffonts',
+      'cat >/dev/null\nprintf "name                                 type              encoding         emb sub uni object ID\\n"\nprintf "%s\\n" "------------------------------------ ----------------- ---------------- --- --- --- ---------"\nprintf "Helvetica                            Type 1            Standard         no  no  no       5  0\\n"',
+    );
 
     const rendered = await renderAllProofPagesToPng(pdfPath, {
       scale: 960,
       dpi: 72,
       outputDir: pngDir,
       pageLabels: ['i', '1'],
+      searchDirs: [binDir],
     });
     assert.equal(rendered.length, 2);
     assert.equal(rendered[0]!.metadata.pageNumber, 1);
@@ -350,7 +371,7 @@ test('M1 R14: renderAllProofPagesToPng, inspectProofFonts & reconcileTimedOutSte
     const writtenPng = await readFile(rendered[0]!.pngPath!);
     assert.equal(writtenPng.subarray(0, 4).toString('hex'), '89504e47');
 
-    const fontsReport = await inspectProofFonts(pdfBytes);
+    const fontsReport = await inspectProofFonts(pdfBytes, undefined, { searchDirs: [binDir] });
     assert.equal(fontsReport.state, 'measured');
     if (fontsReport.state === 'measured') {
       assert.equal(fontsReport.total, 1);

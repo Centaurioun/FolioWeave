@@ -202,11 +202,17 @@ export async function inspectExportedPdfFile(
   );
 }
 
-export async function renderProofPage(pdf: Buffer, page: number, total: number, scale: 960 | 1920) {
+export async function renderProofPage(
+  pdf: Buffer,
+  page: number,
+  total: number,
+  scale: 960 | 1920,
+  options?: { readonly searchDirs?: readonly string[] },
+) {
   if (!Number.isSafeInteger(page) || page < 1 || page > total || ![960, 1920].includes(scale)) {
     throw new Error('INVALID_PROOF_PAGE');
   }
-  const binary = await resolvePopplerBinary('pdftoppm');
+  const binary = await resolvePopplerBinary('pdftoppm', options?.searchDirs, options?.searchDirs === undefined);
   if (!binary) throw new Error('PROOF_RENDERER_UNAVAILABLE');
   return new Promise<Buffer>((resolve, reject) => {
     const child = execFile(
@@ -316,9 +322,13 @@ function isPdfInspectionInput(bytes: Buffer): boolean {
   return bytes.length <= 256 * 1024 * 1024 && bytes.toString('ascii', 0, 5) === '%PDF-';
 }
 
-export async function inspectProofFonts(bytes: Buffer, expectedPostScriptName?: string) {
+export async function inspectProofFonts(
+  bytes: Buffer,
+  expectedPostScriptName?: string,
+  options?: { readonly searchDirs?: readonly string[] },
+) {
   const unavailable = { state: 'unavailable' as const };
-  const binary = await resolvePopplerBinary('pdffonts');
+  const binary = await resolvePopplerBinary('pdffonts', options?.searchDirs, options?.searchDirs === undefined);
   if (!binary || !isPdfInspectionInput(bytes)) {
     return unavailable;
   }
@@ -364,6 +374,7 @@ export interface RenderAllProofPagesOptions {
   readonly outputDir?: string;
   readonly pageLabels?: readonly (string | null)[];
   readonly maxPages?: number;
+  readonly searchDirs?: readonly string[];
 }
 
 export interface RenderedProofPageArtifact {
@@ -380,7 +391,7 @@ async function renderSingleProofPageArtifact(
   dpi: number,
   options: RenderAllProofPagesOptions,
 ): Promise<RenderedProofPageArtifact> {
-  const png = await renderProofPage(pdfBytes, pageNumber, totalPdfPages, scale);
+  const png = await renderProofPage(pdfBytes, pageNumber, totalPdfPages, scale, { searchDirs: options.searchDirs });
   const { widthPx, heightPx } = readPngDimensions(png);
   const pngSha256 = createHash('sha256').update(png).digest('hex');
   const pngPath = options.outputDir ? await writeProofPngFile(options.outputDir, pageNumber, png) : undefined;
@@ -402,8 +413,8 @@ export async function renderAllProofPagesToPng(
 ): Promise<RenderedProofPageArtifact[]> {
   const pdfBytes = Buffer.isBuffer(pdfPathOrBytes) ? pdfPathOrBytes : await readFile(pdfPathOrBytes);
   const inspection = Buffer.isBuffer(pdfPathOrBytes)
-    ? await inspectPdfBytesCount(pdfBytes)
-    : await inspectExportedPdfFile(pdfPathOrBytes);
+    ? await inspectPdfBytesCount(pdfBytes, options.searchDirs)
+    : await inspectExportedPdfFile(pdfPathOrBytes, options.searchDirs !== undefined ? { searchDirs: options.searchDirs } : undefined);
   const totalPages = Math.min(inspection.pageCount, options.maxPages ?? 2000);
   const scale = options.scale ?? 1920;
   const dpi = options.dpi ?? (scale === 1920 ? 150 : 72);
@@ -414,8 +425,8 @@ export async function renderAllProofPagesToPng(
   return rendered;
 }
 
-async function inspectPdfBytesCount(pdfBytes: Buffer): Promise<{ pageCount: number }> {
-  const pdfinfoBin = await resolvePopplerBinary('pdfinfo');
+async function inspectPdfBytesCount(pdfBytes: Buffer, searchDirs?: readonly string[]): Promise<{ pageCount: number }> {
+  const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs, searchDirs === undefined);
   if (!pdfinfoBin) {
     throw new PdfProofExportError('PDF_EXTRACTOR_UNAVAILABLE', 'pdfinfo binary unavailable.');
   }

@@ -1254,9 +1254,12 @@
   function extractEffectivePpiPair(graphic) {
     try {
       var pair = graphic.effectivePpi;
-      if (pair && pair.length === 2 && isFiniteNum(pair[0]) && isFiniteNum(pair[1]) && pair[0] > 0 && pair[1] > 0) {
-        return [Math.round(pair[0] * 100) / 100, Math.round(pair[1] * 100) / 100];
-      }
+      if (!pair || pair.length !== 2) return null;
+      var x = pair[0];
+      var y = pair[1];
+      if (!isFiniteNum(x) || !isFiniteNum(y)) return null;
+      if (x <= 0 || y <= 0) return null;
+      return [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
     } catch (_ePpi) {}
     return null;
   }
@@ -1554,189 +1557,6 @@
     }
   }
 
-  function handleAdjustStoryFit(params) {
-    var docs = app.documents;
-    var targets = params && params.targets;
-    if (!targets || !isArray(targets) || targets.length < 1 || targets.length > 64 ||
-        getModalState() !== false || !docs || docs.length !== 1 || !isSafeInt(params.expectedNativeDocumentId)) {
-      throw new Error("adjust-fit-scope-invalid");
-    }
-    var allowUnsaved = params.allowUnsaved !== false;
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var docId = numericId(doc.id);
-    if (doc.saved === true && !params.expectedPath) throw new Error("adjust-fit-working-copy-required");
-
-    var maxTrackingReduction = isSafeInt(params.maxTrackingReduction) && params.maxTrackingReduction >= 0
-      ? Math.min(params.maxTrackingReduction, 15) : 10;
-    var maxLeadingReductionPt = typeof params.maxLeadingReductionPt === "number" && isFiniteNum(params.maxLeadingReductionPt) && params.maxLeadingReductionPt >= 0
-      ? Math.min(params.maxLeadingReductionPt, 1.5) : 0;
-    var maxFrameHeightIncreasePt = typeof params.maxFrameHeightIncreasePt === "number" && isFiniteNum(params.maxFrameHeightIncreasePt) && params.maxFrameHeightIncreasePt >= 0
-      ? Math.min(params.maxFrameHeightIncreasePt, 18) : 0;
-
-    var stories = readCollection(doc.stories, "story", { totalItems: 0 });
-    var undoStack = [];
-    var snapshots = [];
-    var adjustments = [];
-    var savedUnit = app.scriptPreferences.measurementUnit;
-
-    function revertAll() {
-      for (var r = undoStack.length - 1; r >= 0; r--) {
-        var u = undoStack[r];
-        if (u.kind === "tracking") u.target.texts[0].tracking = u.prev;
-        else if (u.kind === "leading") u.target.leading = u.prev;
-        else if (u.kind === "frameBounds") u.target.geometricBounds = u.prev;
-      }
-      doc.recompose();
-    }
-
-    try {
-      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
-      for (var i = 0; i < targets.length; i++) {
-        var t = targets[i], story = null;
-        for (var j = 0; j < stories.length; j++) {
-          if (numericId(stories[j].id) === String(t.storyId)) { story = stories[j]; break; }
-        }
-        if (!story || !story.textContainers || !story.textContainers.length) throw new Error("adjust-fit-story-missing");
-        var origText = String(story.contents);
-        snapshots.push({ story: story, originalText: origText });
-        if (story.overflows !== true) continue;
-
-        var attempts = 0;
-        var resolved = false;
-
-        // 1. Bounded uniform tracking
-        if (maxTrackingReduction > 0 && readUniformTracking(story) === 0) {
-          var prevTrk = 0;
-          for (var trk = -5; trk >= -maxTrackingReduction; trk -= 5) {
-            attempts++;
-            story.texts[0].tracking = trk;
-            undoStack.push({ kind: "tracking", target: story, prev: prevTrk });
-            prevTrk = trk;
-            doc.recompose();
-            if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
-            if (story.overflows === false) {
-              adjustments.push({
-                adjustmentId: "adj-" + i + "-trk",
-                articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
-                strategy: "tracking",
-                appliedValue: String(trk),
-                attempts: attempts,
-                oversetBefore: true,
-                oversetAfter: false,
-                rolledBack: false
-              });
-              resolved = true;
-              break;
-            }
-          }
-        }
-
-        // 2. Bounded leading reduction (only if still overset and permitted)
-        if (!resolved && maxLeadingReductionPt > 0 && story.paragraphs.length > 0) {
-          var stepLead = 0.5;
-          var steps = Math.floor(maxLeadingReductionPt / stepLead);
-          for (var ls = 1; ls <= steps; ls++) {
-            attempts++;
-            var changedAny = false;
-            for (var pi = 0; pi < story.paragraphs.length; pi++) {
-              var para = story.paragraphs.item(pi);
-              var curLead = safeNum(para.leading);
-              var curPt = safeNum(para.pointSize);
-              if (curLead !== null && curPt !== null && curLead - stepLead >= curPt) {
-                undoStack.push({ kind: "leading", target: para, prev: para.leading });
-                para.leading = curLead - stepLead;
-                changedAny = true;
-              }
-            }
-            if (!changedAny) break;
-            doc.recompose();
-            if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
-            if (story.overflows === false) {
-              adjustments.push({
-                adjustmentId: "adj-" + i + "-lead",
-                articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
-                strategy: "leading",
-                appliedValue: "-" + (ls * stepLead) + "pt",
-                attempts: attempts,
-                oversetBefore: true,
-                oversetAfter: false,
-                rolledBack: false
-              });
-              resolved = true;
-              break;
-            }
-          }
-        }
-
-        // 3. Bounded last-frame height extension within page bottom bound
-        if (!resolved && maxFrameHeightIncreasePt > 0) {
-          var lastFrame = story.textContainers[story.textContainers.length - 1];
-          var lastPage = null;
-          try { lastPage = lastFrame.parentPage; } catch (_eP) {}
-          var fb = roundBounds(lastFrame.geometricBounds);
-          var pb = lastPage ? roundBounds(lastPage.bounds) : null;
-          if (fb && pb && lastFrame.locked === false) {
-            var availBottom = pb[2] - fb[2];
-            var delta = Math.min(maxFrameHeightIncreasePt, Math.max(0, availBottom - 6));
-            if (delta >= 1) {
-              attempts++;
-              undoStack.push({ kind: "frameBounds", target: lastFrame, prev: lastFrame.geometricBounds });
-              lastFrame.geometricBounds = [fb[0], fb[1], fb[2] + delta, fb[3]];
-              doc.recompose();
-              if (String(story.contents) !== origText) throw new Error("adjust-fit-text-mutated");
-              if (story.overflows === false) {
-                adjustments.push({
-                  adjustmentId: "adj-" + i + "-frm",
-                  articlePosition: isSafeInt(t.position) ? t.position : (i + 1),
-                  strategy: "frame-continuation",
-                  appliedValue: "+" + Math.round(delta * 100) / 100 + "pt",
-                  attempts: attempts,
-                  oversetBefore: true,
-                  oversetAfter: false,
-                  rolledBack: false
-                });
-                resolved = true;
-              }
-            }
-          }
-        }
-
-        if (!resolved && story.overflows === true) {
-          throw new Error("adjust-fit-limit-reached:" + (t.position || (i + 1)));
-        }
-      }
-
-      for (var si = 0; si < snapshots.length; si++) {
-        if (String(snapshots[si].story.contents) !== snapshots[si].originalText) {
-          throw new Error("adjust-fit-text-mutated");
-        }
-      }
-      return {
-        ok: true,
-        operation: "adjust-story-fit",
-        capturedAt: isoNow(),
-        documentId: docId,
-        rolledBack: false,
-        adjustments: adjustments
-      };
-    } catch (err) {
-      revertAll();
-      return {
-        ok: true,
-        operation: "adjust-story-fit",
-        capturedAt: isoNow(),
-        documentId: docId,
-        rolledBack: true,
-        rollbackReason: err && err.message ? String(err.message) : String(err),
-        adjustments: []
-      };
-    } finally {
-      try {
-        app.scriptPreferences.measurementUnit = savedUnit;
-      } catch (_eUnitRestore) {}
-    }
-  }
-
     // Compare every external target after save, including inherited template links.
   function measureLinkRoots(checkedLinks, documentPath) {
       var roots = { inside: 0, outside: 0, unresolved: 0 };
@@ -1791,65 +1611,57 @@
     } catch (_unknownFontUse) {}
   }
 
-  function classifyDocumentFontStatus(fntStatus, installedStatus) {
-    if (fntStatus === installedStatus) return "installed";
-    try {
-      if (typeof FontStatus !== "undefined" && typeof FontStatus.SUBSTITUTED !== "undefined" && fntStatus === FontStatus.SUBSTITUTED) {
-        return "substituted";
-      }
-    } catch (_eSub) {}
-    if (fntStatus === 1718842210) return "substituted";
-    if (typeof fntStatus === "undefined" || fntStatus === null) return "unknown";
-    return "missing";
+  function upsertFontReconciliationEntry(state, fontObj, flags) {
+    var fullName = null, family = null, style = null, statusVal = null;
+    try { fullName = boundedTextSafe(fontObj.name || fontObj.postScriptName || fontObj.fontFamily, 256); } catch (_eN) {}
+    try { family = boundedTextSafe(fontObj.fontFamily, 160); } catch (_eF) {}
+    try { style = boundedTextSafe(fontObj.fontStyleName, 80); } catch (_eS) {}
+    try { statusVal = fontObj.status; } catch (_eSt) {}
+    if (!fullName) fullName = family || "unknown-font";
+    if (!family) family = fullName.split("\t")[0] || fullName;
+    var key = "$" + fullName;
+    var fntStatusVal = statusVal;
+    var docFontStatus = "missing";
+    if (fntStatusVal === state.installedStatus) docFontStatus = "installed";
+    else {
+      try {
+        if (typeof FontStatus !== "undefined" && typeof FontStatus.SUBSTITUTED !== "undefined" && fntStatusVal === FontStatus.SUBSTITUTED) docFontStatus = "substituted";
+      } catch (_eSub) {}
+      if (fntStatusVal === 1718842210) docFontStatus = "substituted";
+      else if (typeof fntStatusVal === "undefined" || fntStatusVal === null) docFontStatus = "unknown";
+    }
+    if (!Object.prototype.hasOwnProperty.call(state.byKey, key)) {
+      var entry = {
+        fontFamily: family,
+        fullName: fullName,
+        inDocumentFontList: false,
+        inCharacterRangeFonts: false,
+        documentStatus: docFontStatus,
+        reconciliationStatus: "unknown",
+        affectedStoryIds: [],
+        _storySeen: {}
+      };
+      if (style) entry.fontStyle = style;
+      state.byKey[key] = entry;
+      state.order.push(entry);
+    }
+    var rec = state.byKey[key];
+    if (flags.inDocList) {
+      rec.inDocumentFontList = true;
+      rec.documentStatus = docFontStatus;
+    }
+    if (flags.inCharRange) rec.inCharacterRangeFonts = true;
+    if (flags.storyId && !Object.prototype.hasOwnProperty.call(rec._storySeen, flags.storyId) && rec.affectedStoryIds.length < 256) {
+      rec._storySeen[flags.storyId] = true;
+      rec.affectedStoryIds.push(flags.storyId);
+    }
   }
 
   function reconcileDocumentAndCharacterRangeFonts(stories, fonts, installedStatus, budget) {
-    var byKey = {};
-    var order = [];
-
-    function upsertEntry(fontObj, inDocList, inCharRange, storyId) {
-      var fullName = null;
-      var family = null;
-      var style = null;
-      var statusVal = null;
-      try { fullName = boundedTextSafe(fontObj.name || fontObj.postScriptName || fontObj.fontFamily, 256); } catch (_eN) {}
-      try { family = boundedTextSafe(fontObj.fontFamily, 160); } catch (_eF) {}
-      try { style = boundedTextSafe(fontObj.fontStyleName, 80); } catch (_eS) {}
-      try { statusVal = fontObj.status; } catch (_eSt) {}
-      if (!fullName) fullName = family || "unknown-font";
-      if (!family) family = fullName.split("\t")[0] || fullName;
-      var key = "$" + fullName;
-      if (!Object.prototype.hasOwnProperty.call(byKey, key)) {
-        var entry = {
-          fontFamily: family,
-          fullName: fullName,
-          inDocumentFontList: false,
-          inCharacterRangeFonts: false,
-          documentStatus: classifyDocumentFontStatus(statusVal, installedStatus),
-          reconciliationStatus: "unknown",
-          affectedStoryIds: [],
-          _storySeen: {}
-        };
-        if (style) entry.fontStyle = style;
-        byKey[key] = entry;
-        order.push(entry);
-      }
-      var rec = byKey[key];
-      if (inDocList) {
-        rec.inDocumentFontList = true;
-        rec.documentStatus = classifyDocumentFontStatus(statusVal, installedStatus);
-      }
-      if (inCharRange) rec.inCharacterRangeFonts = true;
-      if (storyId && !Object.prototype.hasOwnProperty.call(rec._storySeen, storyId) && rec.affectedStoryIds.length < 256) {
-        rec._storySeen[storyId] = true;
-        rec.affectedStoryIds.push(storyId);
-      }
-    }
-
+    var state = { byKey: {}, order: [], installedStatus: installedStatus };
     for (var fi = 0; fi < fonts.length; fi++) {
-      upsertEntry(fonts[fi], true, false, null);
+      upsertFontReconciliationEntry(state, fonts[fi], { inDocList: true, inCharRange: false, storyId: null });
     }
-
     try {
       for (var si = 0; si < stories.length; si++) {
         var st = stories[si];
@@ -1859,26 +1671,19 @@
           var rf = null;
           try { rf = ranges[ri].appliedFont; } catch (_eRf) {}
           if (rf && typeof rf === "object") {
-            upsertEntry(rf, false, true, sid);
+            upsertFontReconciliationEntry(state, rf, { inDocList: false, inCharRange: true, storyId: sid });
           }
         }
       }
     } catch (_eRangeScan) {}
 
     var out = [];
-    for (var i = 0; i < order.length && i < 512; i++) {
-      var item = order[i];
-      if (!item.inDocumentFontList && item.inCharacterRangeFonts) {
-        item.reconciliationStatus = "character-range-mismatch";
-      } else if (item.inDocumentFontList && !item.inCharacterRangeFonts) {
-        item.reconciliationStatus = "document-list-only";
-      } else if (item.documentStatus === "missing" || item.documentStatus === "substituted") {
-        item.reconciliationStatus = "missing-from-system";
-      } else if (item.documentStatus === "installed") {
-        item.reconciliationStatus = "verified-installed";
-      } else {
-        item.reconciliationStatus = "unknown";
-      }
+    for (var i = 0; i < state.order.length && i < 512; i++) {
+      var item = state.order[i];
+      if (!item.inDocumentFontList && item.inCharacterRangeFonts) item.reconciliationStatus = "character-range-mismatch";
+      else if (item.inDocumentFontList && !item.inCharacterRangeFonts) item.reconciliationStatus = "document-list-only";
+      else if (item.documentStatus === "missing" || item.documentStatus === "substituted") item.reconciliationStatus = "missing-from-system";
+      else item.reconciliationStatus = item.documentStatus === "installed" ? "verified-installed" : "unknown";
       delete item._storySeen;
       out.push(item);
     }
@@ -1931,229 +1736,34 @@
     var budget = { totalItems: 0 };
     var spreads = readCollection(doc.spreads, "spread", budget);
     var pages = readCollection(doc.pages, "page", budget);
-    var frames = readCollection(doc.textFrames, "text-frame", budget);
-    var stories = readCollection(doc.stories, "story", budget);
-    var fonts = doc.fonts ? readCollection(doc.fonts, "font", budget) : [];
-
-    var spreadRecords = [];
-    var spreadIdByPageId = {};
+    var spreadRecords = [], spreadIdByPageId = {};
     for (var spi = 0; spi < spreads.length; spi++) {
-      var sp = spreads[spi];
-      var spId = numericId(sp && sp.id);
-      var spPages = readCollection(sp.pages, "spread-page", budget);
-      var spPageIds = [];
+      var sp = spreads[spi], spId = numericId(sp && sp.id);
+      var spPages = readCollection(sp.pages, "spread-page", budget), spPageIds = [];
       for (var sppi = 0; sppi < spPages.length; sppi++) {
         var pid = numericId(spPages[sppi] && spPages[sppi].id);
-        if (pid) {
-          spPageIds.push(pid);
-          if (spId !== null) {
-            spreadIdByPageId[pid] = spId;
-          }
-        }
+        if (pid) { spPageIds.push(pid); if (spId !== null) spreadIdByPageId[pid] = spId; }
       }
-      spreadRecords.push({
-        id: spId,
-        index: isSafeInt(sp.index) && sp.index >= 0 ? sp.index : spi,
-        pageIds: spPageIds
-      });
+      spreadRecords.push({ id: spId, index: isSafeInt(sp.index) && sp.index >= 0 ? sp.index : spi, pageIds: spPageIds });
     }
-
     var pageRecords = [];
     for (var pgi = 0; pgi < pages.length; pgi++) {
-      var pg = pages[pgi];
-      var pgId = numericId(pg && pg.id);
-      var pgSpreadId = null;
-      try {
-        pgSpreadId = refIdSafe(pg.parent);
-      } catch (_ePgPar) {}
+      var pg = pages[pgi], pgId = numericId(pg && pg.id), pgSpreadId = null;
+      try { pgSpreadId = refIdSafe(pg.parent); } catch (_ePgPar) {}
       if (pgSpreadId === null && pgId !== null && Object.prototype.hasOwnProperty.call(spreadIdByPageId, pgId)) {
         pgSpreadId = spreadIdByPageId[pgId];
       }
-      pageRecords.push({
-        id: pgId,
-        index: pgi,
-        name: boundedText(pg.name),
-        spreadId: pgSpreadId,
-        bounds: roundBounds(pg.bounds)
-      });
+      pageRecords.push({ id: pgId, index: pgi, name: boundedText(pg.name), spreadId: pgSpreadId, bounds: roundBounds(pg.bounds) });
     }
-
-    var frameByStory = {};
-    var oversetFrameIds = [];
-    var frameRecords = [];
-    for (var fi = 0; fi < frames.length; fi++) {
-      var frame = frames[fi];
-      var frameId = numericId(frame && frame.id);
-      if (frameId === null) throw new Error("text-frame-id-unavailable");
-      var frameStoryId = refId(frame.parentStory);
-      if (frameStoryId !== null) {
-        if (!Object.prototype.hasOwnProperty.call(frameByStory, frameStoryId)) {
-          frameByStory[frameStoryId] = [];
-        }
-        frameByStory[frameStoryId].push(frameId);
-      }
-      var framePage = null;
-      try {
-        framePage = frame.parentPage;
-      } catch (_eFp) {}
-      var framePageId = refIdSafe(framePage);
-      var resolvedSpreadId = null;
-      try {
-        if (framePage && !isNothing(framePage)) {
-          resolvedSpreadId = refIdSafe(framePage.parent);
-        }
-      } catch (_eFsp) {}
-      if (resolvedSpreadId === null && framePageId !== null && Object.prototype.hasOwnProperty.call(spreadIdByPageId, framePageId)) {
-        resolvedSpreadId = spreadIdByPageId[framePageId];
-      }
-      if (resolvedSpreadId === null) {
-        try {
-          resolvedSpreadId = refIdSafe(frame.parent);
-        } catch (_eFpar) {}
-      }
-      var frameOverset = typeof frame.overflows === "boolean" ? frame.overflows : null;
-      if (frameOverset === true) {
-        oversetFrameIds.push(frameId);
-      }
-      var frameChars = null;
-      try {
-        frameChars = frame.characters;
-      } catch (_eFc) {}
-      var frameContentsVal = null;
-      try {
-        frameContentsVal = frame.contents;
-      } catch (_eFcnt) {}
-
-      frameRecords.push({
-        id: frameId,
-        name: boundedText(frame.name),
-        storyId: frameStoryId,
-        pageId: framePageId,
-        spreadId: resolvedSpreadId,
-        bounds: roundBounds(frame.geometricBounds),
-        visible: typeof frame.visible === "boolean" ? frame.visible : null,
-        previousFrameId: refId(frame.previousTextFrame),
-        nextFrameId: refId(frame.nextTextFrame),
-        overset: frameOverset,
-        columnCount: safeColumnCount(frame),
-        characterCount: safeLength(frameChars),
-        lineCount: (function () {
-          try { return safeLength(frame.lines); } catch (_noLines) { return null; }
-        }()),
-        contentsPreview: boundedTextSafe(frameContentsVal, 120)
-      });
-    }
-
-    var storyRecords = [];
-    var oversetStoryIds = [];
-    var totalStoryChars = 0;
-    for (var si = 0; si < stories.length; si++) {
-      var story = stories[si];
-      var sId = numericId(story && story.id);
-      if (sId === null) throw new Error("story-id-unavailable");
-      var sFrameIds = Object.prototype.hasOwnProperty.call(frameByStory, sId) ? frameByStory[sId] : [];
-      var sContainerIds = [];
-      try {
-        sContainerIds = orderedContainerIdsFrom(story.textContainers);
-      } catch (_eTc) {
-        if (_eTc && _eTc.message === "story-text-containers-over-limit") throw _eTc;
-      }
-      var sOverset = typeof story.overflows === "boolean" ? story.overflows : null;
-      if (sOverset === true) {
-        oversetStoryIds.push(sId);
-      }
-      var paragraphs = readCollection(story.paragraphs, "paragraph", budget);
-      var paragraphRecords = [];
-      for (var pi = 0; pi < paragraphs.length; pi++) {
-        var para = paragraphs[pi];
-        var pStyle = null;
-        try {
-          pStyle = para.appliedParagraphStyle;
-        } catch (_ePs) {}
-        var pStyleName = null;
-        try {
-          pStyleName = pStyle && !isNothing(pStyle) ? boundedTextSafe(pStyle.name) : null;
-        } catch (_ePsn) {}
-
-        var pFont = null;
-        try {
-          pFont = para.appliedFont;
-        } catch (_ePf) {}
-        var pFontName = null;
-        try {
-          if (pFont && !isNothing(pFont)) {
-            if (typeof pFont === "string") {
-              pFontName = boundedTextSafe(pFont);
-            } else if (typeof pFont === "object") {
-              pFontName = boundedTextSafe(pFont.fontFamily || pFont.name);
-            }
-          }
-        } catch (_ePfn) {}
-
-        var pPointSize = null;
-        try {
-          pPointSize = safeNum(para.pointSize);
-        } catch (_ePts) {}
-
-        var pLeading = null;
-        try {
-          pLeading = safeNum(para.leading);
-        } catch (_eLead) {}
-
-        var pContents = null;
-        try {
-          pContents = para.contents;
-        } catch (_ePc) {}
-
-        paragraphRecords.push({
-          index: pi,
-          styleName: pStyleName,
-          fontName: pFontName,
-          pointSize: pPointSize,
-          leading: pLeading,
-          textLength: safeStrLen(pContents)
-        });
-      }
-
-      var sChars = null;
-      try {
-        sChars = story.characters;
-      } catch (_eSch) {}
-      var sName = null;
-      try {
-        sName = boundedTextSafe(story.name);
-      } catch (_eSnm) {}
-
-      var storyContentsOut = null;
-      if (includeStoryContents) {
-        var rawStoryText = "";
-        try {
-          rawStoryText = isNothing(story.contents) ? "" : String(story.contents);
-        } catch (_eSct) {
-          throw new Error("story-content-unreadable");
-        }
-        totalStoryChars += rawStoryText.length;
-        if (totalStoryChars > MAX_STORY_CHARS) {
-          throw new Error("story-contents-exceeds-size-limit");
-        }
-        storyContentsOut = rawStoryText;
-      }
-
-      storyRecords.push({
-        id: sId,
-        index: isSafeInt(story.index) && story.index >= 0 ? story.index : si,
-        name: sName,
-        context: sFrameIds.length > 0 ? "document-active" : "orphan-or-unplaced",
-        frameIds: sFrameIds,
-        containerFrameIds: sContainerIds,
-        overset: sOverset,
-        uniformTracking: readUniformTracking(story),
-        characterCount: safeLength(sChars),
-        paragraphCount: paragraphs.length,
-        paragraphs: paragraphRecords,
-        contents: storyContentsOut
-      });
-    }
+    var frameData = collectComposedTextFrames(doc, spreadIdByPageId, budget);
+    var storyData = collectComposedStories(doc, frameData.frameByStory, includeStoryContents, budget);
+    var frames = frameData.frames;
+    var stories = storyData.stories;
+    var frameRecords = frameData.frameRecords;
+    var oversetFrameIds = frameData.oversetFrameIds;
+    var storyRecords = storyData.storyRecords;
+    var oversetStoryIds = storyData.oversetStoryIds;
+    var fonts = doc.fonts ? readCollection(doc.fonts, "font", budget) : [];
 
     var fontRecords = [];
     var missingFonts = [];
@@ -2206,16 +1816,9 @@
       var measuredGraphics = [];
       for (var gi = 0; gi < graphics.length; gi++) {
         var graphic = graphics[gi];
-        var effective = null;
+        var effective = extractEffectivePpiPair(graphic);
         var graphicPage = null;
         var graphicBounds = null;
-        try {
-          var pair = graphic.effectivePpi;
-          if (pair && pair.length === 2 && typeof pair[0] === "number" && typeof pair[1] === "number" &&
-              isFinite(pair[0]) && isFinite(pair[1]) && pair[0] > 0 && pair[1] > 0) {
-            effective = [pair[0], pair[1]];
-          }
-        } catch (_nonRaster) {}
         try { graphicPage = refId(graphic.parent.parentPage); } catch (_unpagedGraphic) {}
         try { graphicBounds = roundBounds(graphic.geometricBounds); } catch (_noGraphicBounds) {}
         measuredGraphics.push({ pageId: graphicPage, effectivePpi: effective, bounds: graphicBounds });
@@ -2280,746 +1883,126 @@
     return result;
   }
 
-  function evaluateStoryActiveVisibleCheck(doc, targetStoryId) {
-    var story = null;
-    var numericStoryId = Number(targetStoryId);
-    try {
-      if (isSafeInt(numericStoryId)) story = doc.stories.itemByID(numericStoryId);
-    } catch (_eById) {}
-    if (!story || !story.isValid) {
-      for (var s = 0; s < doc.stories.length; s++) {
-        var candidate = doc.stories.item(s);
-        if (String(numericId(candidate && candidate.id)) === String(targetStoryId) || String(candidate.id) === String(targetStoryId)) {
-          story = candidate;
-          break;
-        }
+  function collectComposedTextFrames(doc, spreadIdByPageId, budget) {
+    var frames = readCollection(doc.textFrames, "text-frame", budget);
+    var frameByStory = {}, oversetFrameIds = [], frameRecords = [];
+    for (var fi = 0; fi < frames.length; fi++) {
+      var frame = frames[fi], frameId = numericId(frame && frame.id);
+      if (frameId === null) throw new Error("text-frame-id-unavailable");
+      var frameStoryId = refId(frame.parentStory);
+      if (frameStoryId !== null) {
+        if (!Object.prototype.hasOwnProperty.call(frameByStory, frameStoryId)) frameByStory[frameStoryId] = [];
+        frameByStory[frameStoryId].push(frameId);
       }
-    }
-    if (!story || !story.isValid) {
-      return {
-        story: null,
-        check: {
-          storyId: String(targetStoryId),
-          isActiveVisible: false,
-          storyContext: "unknown",
-          visibleFrameCount: 0,
-          frameIds: [],
-          checkStatus: "rejected-missing"
-        }
-      };
-    }
-    var containers = story.textContainers;
-    var len = containers ? containers.length : 0;
-    if (len === 0) {
-      return {
-        story: story,
-        check: {
-          storyId: numericId(story.id) || String(targetStoryId),
-          isActiveVisible: false,
-          storyContext: "orphan",
-          visibleFrameCount: 0,
-          frameIds: [],
-          checkStatus: "rejected-orphan"
-        }
-      };
-    }
-    var frameIds = [];
-    var docSpreadFrames = 0;
-    var visibleDocSpreadFrames = 0;
-    var masterOnlyFrames = 0;
-    for (var i = 0; i < len; i++) {
-      var tf = containers[i];
-      var fid = numericId(tf && tf.id);
-      if (fid) frameIds.push(fid);
-      var parentSpread = null;
-      var parentPage = null;
-      try { parentPage = tf.parentPage; } catch (_ePp) {}
-      try { parentSpread = parentPage ? parentPage.parent : tf.parent; } catch (_ePs) {}
-      var isMaster = false;
-      try {
-        if (parentSpread && parentSpread.constructor && parentSpread.constructor.name === "MasterSpread") isMaster = true;
-      } catch (_eMs) {}
-      if (isMaster || !parentPage || isNothing(parentPage)) {
-        masterOnlyFrames++;
-        continue;
+      var framePage = null;
+      try { framePage = frame.parentPage; } catch (_eFp) {}
+      var framePageId = refIdSafe(framePage), resolvedSpreadId = null;
+      try { if (framePage && !isNothing(framePage)) resolvedSpreadId = refIdSafe(framePage.parent); } catch (_eFsp) {}
+      if (resolvedSpreadId === null && framePageId !== null && Object.prototype.hasOwnProperty.call(spreadIdByPageId, framePageId)) {
+        resolvedSpreadId = spreadIdByPageId[framePageId];
       }
-      docSpreadFrames++;
-      var isVisible = tf.visible !== false;
-      try {
-        if (tf.itemLayer && tf.itemLayer.visible === false) isVisible = false;
-      } catch (_eLy) {}
-      if (isVisible) visibleDocSpreadFrames++;
-    }
-    var sid = numericId(story.id) || String(targetStoryId);
-    if (visibleDocSpreadFrames > 0) {
-      return {
-        story: story,
-        check: {
-          storyId: sid,
-          isActiveVisible: true,
-          storyContext: "document-active",
-          visibleFrameCount: visibleDocSpreadFrames,
-          frameIds: frameIds,
-          checkStatus: "verified-active"
-        }
-      };
-    }
-    if (docSpreadFrames === 0 && masterOnlyFrames > 0) {
-      return {
-        story: story,
-        check: {
-          storyId: sid,
-          isActiveVisible: false,
-          storyContext: "master-spread-only",
-          visibleFrameCount: 0,
-          frameIds: frameIds,
-          checkStatus: "rejected-master-only"
-        }
-      };
-    }
-    return {
-      story: story,
-      check: {
-        storyId: sid,
-        isActiveVisible: false,
-        storyContext: "hidden-only",
-        visibleFrameCount: 0,
-        frameIds: frameIds,
-        checkStatus: "rejected-hidden"
-      }
-    };
-  }
-
-  function resolveParagraphStyleByName(doc, styleName) {
-    if (!styleName || typeof styleName !== "string") return null;
-    var candidates = [styleName];
-    if (styleName.indexOf("ParagraphStyle/") === 0) {
-      candidates.push(styleName.slice("ParagraphStyle/".length));
-    }
-    for (var i = 0; i < candidates.length; i++) {
-      try {
-        var st = doc.paragraphStyles.itemByName(candidates[i]);
-        if (st && st.isValid) return st;
-      } catch (_ePs) {}
-    }
-    return null;
-  }
-
-  function resolveCharacterStyleByName(doc, styleName) {
-    if (!styleName || typeof styleName !== "string") return null;
-    var candidates = [styleName];
-    if (styleName.indexOf("CharacterStyle/") === 0) {
-      candidates.push(styleName.slice("CharacterStyle/".length));
-    }
-    for (var i = 0; i < candidates.length; i++) {
-      try {
-        var st = doc.characterStyles.itemByName(candidates[i]);
-        if (st && st.isValid) return st;
-      } catch (_eCs) {}
-    }
-    return null;
-  }
-
-  function handleExportIdmlFromIndd(params, heartbeatPath) {
-    if (!params || typeof params !== "object") throw new Error("missing-export-idml-params");
-    if (getModalState() !== false) throw new Error("host-in-modal-state");
-    var docs = app && app.documents;
-    if (!docs || docs.length !== 0) throw new Error("all-documents-must-be-closed");
-
-    var sourceInddPath = params.sourceInddPath;
-    var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
-    var destinationIdmlPath = params.destinationIdmlPath;
-    if (!sourceInddPath || !expectedOutputDir || !destinationIdmlPath) {
-      throw new Error("missing-export-idml-paths");
-    }
-    if (!isWithinFolder(destinationIdmlPath, expectedOutputDir) || !/\.idml$/i.test(destinationIdmlPath)) {
-      throw new Error("export-idml-destination-invalid");
-    }
-    if (params.allowedSourceDir && !isWithinFolder(sourceInddPath, params.allowedSourceDir)) {
-      throw new Error("export-idml-source-outside-allowed-dir");
-    }
-    var srcFile = new File(sourceInddPath);
-    if (!srcFile.exists) throw new Error("source-indd-not-found:" + sourceInddPath);
-    var outFile = new File(destinationIdmlPath);
-    if (outFile.exists) throw new Error("destination-idml-already-exists");
-
-    writeHeartbeat(heartbeatPath, "opening-indd-for-idml-export", { sourceInddPath: sourceInddPath });
-    var doc = null;
-    try {
-      doc = app.open(srcFile, false);
-      if (!doc || !doc.isValid || (doc.saved !== true && doc.converted !== true)) {
-        throw new Error("opened-indd-invalid-or-unsaved");
-      }
-      var id = numericId(doc.id);
-      var pageCount = doc.pages ? doc.pages.length : 0;
-      var spreadCount = doc.spreads ? doc.spreads.length : 0;
-      var storyCount = doc.stories ? doc.stories.length : 0;
-      var missingFonts = [];
-      var installedStatus = (typeof FontStatus !== "undefined" && FontStatus.INSTALLED) ? FontStatus.INSTALLED : 1718841198;
-      try {
-        for (var fi = 0; fi < doc.fonts.length; fi++) {
-          var fnt = doc.fonts.item(fi);
-          if (fnt.status !== installedStatus) {
-            var missingFontName = boundedText(fnt.name);
-            if (missingFontName) missingFonts.push(missingFontName);
-          }
-        }
-      } catch (_eFnt) {}
-      var linkCount = doc.links ? doc.links.length : 0;
-      var missingLinks = 0;
-      try {
-        for (var li = 0; li < doc.links.length; li++) {
-          if (doc.links.item(li).status === LinkStatus.LINK_MISSING) missingLinks++;
-        }
-      } catch (_eLnk) {}
-
-      writeHeartbeat(heartbeatPath, "exporting-idml-from-indd", { destinationIdmlPath: destinationIdmlPath });
-      var idmlFormat = (typeof ExportFormat !== "undefined" && ExportFormat.INDESIGN_MARKUP) ? ExportFormat.INDESIGN_MARKUP : 1768189292;
-      doc.exportFile(idmlFormat, outFile, false);
-      if (!outFile.exists) throw new Error("idml-export-file-not-created");
-
-      return {
-        ok: true,
-        operation: "export-idml-from-indd",
-        capturedAt: isoNow(),
-        documentId: id,
-        sourcePath: sourceInddPath,
-        exportedIdmlPath: fsPathOf(outFile) || destinationIdmlPath,
-        pageCount: pageCount,
-        spreadCount: spreadCount,
-        storyCount: storyCount,
-        missingFonts: missingFonts,
-        linkSummary: { total: linkCount, missing: missingLinks }
-      };
-    } finally {
-      if (doc && doc.isValid) {
-        try {
-          var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
-          doc.close(saveNo);
-        } catch (_eClose) {}
-      }
-    }
-  }
-
-  function extendStoryWithContinuationPage(doc, story, maxNewPages) {
-    var createdPages = 0;
-    var createdFrames = 0;
-    var units = app.scriptPreferences.measurementUnit;
-    try {
-      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
-      while (story.overflows === true && createdPages < maxNewPages) {
-        var containers = story.textContainers;
-        if (!containers || containers.length === 0) break;
-        var lastFrame = containers[containers.length - 1];
-        var lastPage = null;
-        try { lastPage = lastFrame.parentPage; } catch (_eLp) {}
-        if (!lastPage || isNothing(lastPage)) break;
-
-        var frameBounds = roundBounds(lastFrame.geometricBounds);
-        var lastPageBounds = roundBounds(lastPage.bounds);
-        if (!frameBounds || !lastPageBounds) break;
-        var relTop = frameBounds[0] - lastPageBounds[0];
-        var relLeft = frameBounds[1] - lastPageBounds[1];
-        var relBottom = frameBounds[2] - lastPageBounds[0];
-        var relRight = frameBounds[3] - lastPageBounds[1];
-
-        var newPage = doc.pages.add(LocationOptions.AFTER, lastPage);
-        createdPages++;
-        try {
-          if (lastPage.appliedMaster && !isNothing(lastPage.appliedMaster)) {
-            newPage.appliedMaster = lastPage.appliedMaster;
-          }
-        } catch (_eAm) {}
-        var newPageBounds = roundBounds(newPage.bounds);
-        if (!newPageBounds) break;
-        var newFrame = newPage.textFrames.add({
-          geometricBounds: [
-            newPageBounds[0] + relTop,
-            newPageBounds[1] + relLeft,
-            newPageBounds[0] + relBottom,
-            newPageBounds[1] + relRight
-          ]
-        });
-        createdFrames++;
-        try {
-          if (lastFrame.textFramePreferences && newFrame.textFramePreferences) {
-            newFrame.textFramePreferences.textColumnCount = lastFrame.textFramePreferences.textColumnCount;
-            newFrame.textFramePreferences.textColumnGutter = lastFrame.textFramePreferences.textColumnGutter;
-          }
-        } catch (_ePref) {}
-        lastFrame.nextTextFrame = newFrame;
-        doc.recompose();
-      }
-    } finally {
-      app.scriptPreferences.measurementUnit = units;
-    }
-    return { createdPages: createdPages, createdFrames: createdFrames };
-  }
-
-  function applyParagraphStyleMapping(doc, para, block, pMap) {
-    var mappedName = block.styleName || (block.styleRole && pMap ? pMap[block.styleRole] : null);
-    if (!mappedName) return;
-    var pStyle = resolveParagraphStyleByName(doc, mappedName);
-    if (pStyle) para.appliedParagraphStyle = pStyle;
-  }
-
-  function applyInlineRunStyles(doc, para, inlineRuns, cMap) {
-    if (!isArray(inlineRuns) || inlineRuns.length === 0) return;
-    var cursor = 0;
-    var totalChars = para.characters.length;
-    for (var ri = 0; ri < inlineRuns.length; ri++) {
-      var run = inlineRuns[ri];
-      var rText = typeof run.text === "string" ? run.text : "";
-      var rLen = rText.length;
-      if (rLen <= 0) continue;
-      var startIdx = cursor;
-      var endIdx = cursor + rLen - 1;
-      cursor += rLen;
-      if (startIdx >= totalChars || endIdx >= totalChars) break;
-      var charStyleName = run.styleName || (run.role && cMap ? cMap[run.role] : null);
-      if (charStyleName) {
-        var cStyle = resolveCharacterStyleByName(doc, charStyleName);
-        if (cStyle) {
-          try {
-            para.characters.itemByRange(startIdx, endIdx).appliedCharacterStyle = cStyle;
-          } catch (_eCsRange) {}
-        }
-      }
-    }
-  }
-
-  function handleComposeMultiArticle(params, heartbeatPath) {
-    if (!params || typeof params !== "object") throw new Error("missing-compose-multi-article-params");
-    if (getModalState() !== false) throw new Error("host-in-modal-state");
-    var docs = app && app.documents;
-    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
-
-    var allowUnsaved = params.allowUnsaved !== false;
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var articles = params.articles;
-    if (!isArray(articles) || articles.length === 0 || articles.length > 200) {
-      throw new Error("compose-multi-article-invalid-articles");
-    }
-
-    // Pass 1: Self="uc29" Active/Visible Story Check for ALL articles before mutating
-    var resolvedTargets = [];
-    var storyChecks = [];
-    for (var ai = 0; ai < articles.length; ai++) {
-      var art = articles[ai];
-      if (!art || !art.targetStoryId || !isArray(art.blocks) || art.blocks.length === 0) {
-        throw new Error("compose-article-entry-invalid:" + ai);
-      }
-      var evalRes = evaluateStoryActiveVisibleCheck(doc, art.targetStoryId);
-      storyChecks.push(evalRes.check);
-      if (!evalRes.story || evalRes.check.checkStatus !== "verified-active") {
-        throw new Error("target-story-not-active-visible:" + art.targetStoryId + ":" + evalRes.check.checkStatus);
-      }
-      resolvedTargets.push({ article: art, story: evalRes.story });
-    }
-
-    var allowContinuation = params.allowContinuationPages !== false;
-    var maxCont = isSafeInt(params.maxContinuationPages) && params.maxContinuationPages >= 0
-      ? Math.min(params.maxContinuationPages, 16)
-      : 8;
-
-    var createdPageCount = 0;
-    var createdFrameCount = 0;
-    var composedArticles = [];
-    var oversetStoryIds = [];
-
-    withLiteralText(doc, function () {
-      for (var ti = 0; ti < resolvedTargets.length; ti++) {
-        var entry = resolvedTargets[ti];
-        var art = entry.article;
-        var story = entry.story;
-        writeHeartbeat(heartbeatPath, "composing-article", { articleId: art.articleId, storyId: art.targetStoryId });
-        story.contents = "";
-
-        var pendingStyles = [];
-        var expectedParaIndex = 0;
-        for (var bi = 0; bi < art.blocks.length; bi++) {
-          var block = art.blocks[bi];
-          if (block.kind === "table" && isArray(block.rows) && block.rows.length > 0) {
-            if (bi > 0) story.insertionPoints.item(-1).contents = "\r";
-            var colCount = isArray(block.rows[0]) ? block.rows[0].length : 0;
-            if (colCount > 0) {
-              var tbl = story.insertionPoints.item(-1).tables.add({
-                bodyRowCount: block.rows.length,
-                columnCount: colCount
-              });
-              for (var rr = 0; rr < block.rows.length; rr++) {
-                var rowCells = block.rows[rr];
-                for (var cc = 0; cc < colCount; cc++) {
-                  tbl.rows.item(rr).cells.item(cc).contents = String((rowCells && rowCells[cc]) || "");
-                }
-              }
-              expectedParaIndex += 1;
-            }
-            continue;
-          }
-
-          var rawText = typeof block.text === "string" ? block.text.replace(/\r\n?|\n/g, "\u2028") : "";
-          story.insertionPoints.item(-1).contents = bi > 0 ? ("\r" + rawText) : rawText;
-          if (isArray(block.footnotes) && block.footnotes.length > 0) {
-            for (var fni = 0; fni < block.footnotes.length; fni++) {
-              var fnSpec = block.footnotes[fni];
-              var fn = story.insertionPoints.item(-1).footnotes.add();
-              fn.texts.item(0).contents = String((fnSpec && fnSpec.text) || "");
-            }
-          }
-          pendingStyles.push({ paraIndex: expectedParaIndex, block: block });
-          expectedParaIndex += 1;
-        }
-
-        // Apply paragraph & inline styles by exact paragraph index so empty spacer
-        // paragraphs (e.g. [prose, "", prose]) never clobber the preceding paragraph.
-        for (var psi = 0; psi < pendingStyles.length; psi++) {
-          var pending = pendingStyles[psi];
-          if (pending.paraIndex < story.paragraphs.length) {
-            var targetPara = story.paragraphs.item(pending.paraIndex);
-            applyParagraphStyleMapping(doc, targetPara, pending.block, art.paragraphStyleMap || null);
-            applyInlineRunStyles(doc, targetPara, pending.block.inlineRuns, art.characterStyleMap || null);
-          }
-        }
-
-        doc.recompose();
-        if (story.overflows === true && allowContinuation && maxCont > 0) {
-          var cont = extendStoryWithContinuationPage(doc, story, maxCont);
-          createdPageCount += cont.createdPages;
-          createdFrameCount += cont.createdFrames;
-        }
-        var sid = numericId(story.id);
-        var isOver = Boolean(story.overflows === true);
-        if (isOver && sid) oversetStoryIds.push(sid);
-        composedArticles.push({
-          articleId: String(art.articleId || ""),
-          storyId: sid,
-          placedBlockCount: art.blocks.length,
-          paragraphCount: story.paragraphs.length,
-          characterCount: story.characters.length,
-          overflows: isOver
-        });
-      }
-    });
-
-    return {
-      ok: true,
-      operation: "compose-multi-article",
-      capturedAt: isoNow(),
-      documentId: numericId(doc.id),
-      storyChecks: storyChecks,
-      composedArticles: composedArticles,
-      pageCount: doc.pages ? doc.pages.length : 0,
-      spreadCount: doc.spreads ? doc.spreads.length : 0,
-      createdPageCount: createdPageCount,
-      createdFrameCount: createdFrameCount,
-      oversetStoryIds: oversetStoryIds
-    };
-  }
-
-  function handleUpdateTocAndFolios(params, heartbeatPath) {
-    if (!params || typeof params !== "object") throw new Error("missing-toc-params");
-    if (getModalState() !== false) throw new Error("host-in-modal-state");
-    var docs = app && app.documents;
-    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
-
-    var allowUnsaved = params.allowUnsaved !== false;
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var maxIterations = isSafeInt(params.maxIterations) && params.maxIterations >= 1
-      ? Math.min(params.maxIterations, 5)
-      : 3;
-
-    var tocStyle = null;
-    if (params.tocStyleName && typeof params.tocStyleName === "string") {
-      try {
-        var candidateToc = doc.tocStyles.itemByName(params.tocStyleName);
-        if (candidateToc && candidateToc.isValid) tocStyle = candidateToc;
-      } catch (_eTocStyle) {}
-    }
-
-    var tocStory = null;
-    if (params.tocStoryId) {
-      tocStory = evaluateStoryActiveVisibleCheck(doc, params.tocStoryId).story;
-    }
-
-    var expectedEntries = isArray(params.expectedEntries) ? params.expectedEntries : [];
-    var prevSignature = null;
-    var converged = false;
-    var iterations = 0;
-    var pagesOut = [];
-    var tocEntries = [];
-    var mismatchedFolios = [];
-    var blankUnexpectedPages = [];
-
-    for (var iter = 1; iter <= maxIterations; iter++) {
-      iterations = iter;
-      writeHeartbeat(heartbeatPath, "updating-toc-and-folios", { iteration: iter });
-      if (tocStyle && typeof doc.createTOC === "function") {
-        try { doc.createTOC(tocStyle, true); } catch (_eCreateToc) {}
-      }
-      try {
-        if (doc.crossReferenceSources && doc.crossReferenceSources.length > 0) {
-          doc.crossReferenceSources.everyItem().update();
-        }
-      } catch (_eXref) {}
-      doc.recompose();
-
-      pagesOut = [];
-      blankUnexpectedPages = [];
-      var pageSigParts = [];
-      var pageLabelMap = {};
-      for (var pi = 0; pi < doc.pages.length; pi++) {
-        var pg = doc.pages.item(pi);
-        var pLabel = boundedText(pg.name) || String(pi + 1);
-        var itemCount = pg.allPageItems ? pg.allPageItems.length : 0;
-        pagesOut.push({
-          pageIndex: pi,
-          pageNumber: pi + 1,
-          pageLabel: pLabel,
-          itemCount: itemCount
-        });
-        pageSigParts.push(pLabel + ":" + itemCount);
-        pageLabelMap[pLabel] = pi + 1;
-        if (itemCount === 0) blankUnexpectedPages.push(pi + 1);
-      }
-
-      tocEntries = [];
-      if (tocStory && tocStory.isValid && tocStory.paragraphs) {
-        for (var tpi = 0; tpi < tocStory.paragraphs.length; tpi++) {
-          var line = String(tocStory.paragraphs.item(tpi).contents || "").replace(/[\r\n]+$/g, "");
-          if (line.length > 0) tocEntries.push(boundedTextSafe(line, 256));
-        }
-      }
-
-      mismatchedFolios = [];
-      for (var ei = 0; ei < expectedEntries.length; ei++) {
-        var exp = expectedEntries[ei];
-        if (!exp || typeof exp.label !== "string") continue;
-        var expPage = exp.expectedPage ? String(exp.expectedPage) : null;
-        var actualFound = null;
-        if (exp.pageIndex !== undefined && isSafeInt(exp.pageIndex) && pagesOut[exp.pageIndex]) {
-          actualFound = pagesOut[exp.pageIndex].pageLabel;
-        } else if (tocEntries.length > 0) {
-          for (var tei = 0; tei < tocEntries.length; tei++) {
-            var tocLine = tocEntries[tei];
-            if (tocLine === exp.label || tocLine.indexOf(exp.label + "\t") === 0 || tocLine.indexOf(exp.label + " ") === 0) {
-              var tabIdx = tocLine.lastIndexOf("\t");
-              var tail = tabIdx >= 0 ? tocLine.slice(tabIdx + 1) : tocLine.slice(exp.label.length);
-              var trimmedTail = tail.replace(/^\s+|\s+$/g, "");
-              if (trimmedTail.length > 0) actualFound = trimmedTail;
-              break;
-            }
-          }
-        } else if (expPage && Object.prototype.hasOwnProperty.call(pageLabelMap, expPage)) {
-          actualFound = expPage;
-        }
-        if (expPage && actualFound !== expPage) {
-          mismatchedFolios.push({
-            label: boundedTextSafe(exp.label, 160) || "entry",
-            expectedPage: boundedTextSafe(expPage, 64) || "",
-            actualPage: actualFound
-          });
-        }
-      }
-
-      var currSignature = pageSigParts.join("|") + "::" + tocEntries.join("|");
-      if (iter > 1 && currSignature === prevSignature && mismatchedFolios.length === 0) {
-        converged = true;
-        break;
-      }
-      if (iter === 1 && !tocStyle && mismatchedFolios.length === 0 && maxIterations === 1) {
-        converged = true;
-        break;
-      }
-      prevSignature = currSignature;
-    }
-
-    return {
-      ok: true,
-      operation: "update-toc-and-folios",
-      capturedAt: isoNow(),
-      documentId: numericId(doc.id),
-      converged: converged,
-      iterations: iterations,
-      maxIterations: maxIterations,
-      tocEntriesCount: tocEntries.length > 0 ? tocEntries.length : expectedEntries.length,
-      tocEntries: tocEntries,
-      pages: pagesOut,
-      mismatchedFolios: mismatchedFolios,
-      blankUnexpectedPages: blankUnexpectedPages
-    };
-  }
-
-  function handleApplySelectiveStoryRevision(params, heartbeatPath) {
-    if (!params || typeof params !== "object") throw new Error("missing-selective-revision-params");
-    if (getModalState() !== false) throw new Error("host-in-modal-state");
-    var docs = app && app.documents;
-    if (!docs || docs.length !== 1) throw new Error("document-count-must-equal-one");
-
-    var allowUnsaved = params.allowUnsaved !== false;
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var targetStoryId = params.targetStoryId;
-    if (!targetStoryId) throw new Error("missing-target-story-id");
-
-    var evalRes = evaluateStoryActiveVisibleCheck(doc, targetStoryId);
-    if (!evalRes.story || evalRes.check.checkStatus !== "verified-active") {
-      throw new Error("target-story-not-active-visible:" + targetStoryId);
-    }
-    var story = evalRes.story;
-    var edits = params.edits;
-    if (!isArray(edits) || edits.length === 0) throw new Error("missing-selective-revision-edits");
-    if (!isSafeInt(params.expectedParagraphCount) || story.paragraphs.length !== params.expectedParagraphCount) {
-      throw new Error("selective-revision-paragraph-count-mismatch");
-    }
-
-    var pCount = story.paragraphs.length;
-    var editByIndex = {};
-    var updatedIndices = [];
-    for (var i = 0; i < edits.length; i++) {
-      var ed = edits[i];
-      if (!ed || !isSafeInt(ed.paragraphIndex) || ed.paragraphIndex < 0 || ed.paragraphIndex >= pCount) {
-        throw new Error("selective-revision-index-out-of-range");
-      }
-      var pKey = "p" + ed.paragraphIndex;
-      if (Object.prototype.hasOwnProperty.call(editByIndex, pKey)) {
-        throw new Error("selective-revision-duplicate-index");
-      }
-      var currPara = story.paragraphs.item(ed.paragraphIndex);
-      var currText = String(currPara.contents || "").replace(/\r$/, "");
-      if (typeof ed.expectedCurrentText !== "string" || currText !== ed.expectedCurrentText) {
-        throw new Error("selective-revision-source-mismatch:" + ed.paragraphIndex);
-      }
-      if (typeof ed.replacementText !== "string") {
-        throw new Error("selective-revision-invalid-replacement");
-      }
-      editByIndex[pKey] = ed;
-      updatedIndices.push(ed.paragraphIndex);
-    }
-
-    // Snapshot untouched paragraphs to verify zero drift after selective mutation
-    var untouchedSnapshot = [];
-    for (var pi = 0; pi < pCount; pi++) {
-      if (Object.prototype.hasOwnProperty.call(editByIndex, "p" + pi)) continue;
-      var uPara = story.paragraphs.item(pi);
-      var uStyleName = null;
-      try { uStyleName = uPara.appliedParagraphStyle ? String(uPara.appliedParagraphStyle.name) : null; } catch (_eUs) {}
-      untouchedSnapshot.push({
-        index: pi,
-        text: String(uPara.contents || "").replace(/\r$/, ""),
-        styleName: uStyleName
+      if (resolvedSpreadId === null) { try { resolvedSpreadId = refIdSafe(frame.parent); } catch (_eFpar) {} }
+      var frameOverset = typeof frame.overflows === "boolean" ? frame.overflows : null;
+      if (frameOverset === true) oversetFrameIds.push(frameId);
+      var frameChars = null, frameContentsVal = null, frameLineCount = null;
+      try { frameChars = frame.characters; } catch (_eFc) {}
+      try { frameContentsVal = frame.contents; } catch (_eFcnt) {}
+      try { frameLineCount = safeLength(frame.lines); } catch (_noLines) {}
+      frameRecords.push({
+        id: frameId, name: boundedText(frame.name), storyId: frameStoryId, pageId: framePageId, spreadId: resolvedSpreadId,
+        bounds: roundBounds(frame.geometricBounds), visible: typeof frame.visible === "boolean" ? frame.visible : null,
+        previousFrameId: refId(frame.previousTextFrame), nextFrameId: refId(frame.nextTextFrame),
+        overset: frameOverset, columnCount: safeColumnCount(frame), characterCount: safeLength(frameChars),
+        lineCount: frameLineCount, contentsPreview: boundedTextSafe(frameContentsVal, 120)
       });
     }
-
-    writeHeartbeat(heartbeatPath, "applying-selective-story-revision", {
-      targetStoryId: targetStoryId,
-      editCount: updatedIndices.length
-    });
-
-    withLiteralText(doc, function () {
-      for (var ei = 0; ei < edits.length; ei++) {
-        var item = edits[ei];
-        var para = story.paragraphs.item(item.paragraphIndex);
-        var origRaw = String(para.contents || "");
-        var hasTrailingCr = origRaw.length > 0 && origRaw.charAt(origRaw.length - 1) === "\r";
-        var nextText = item.replacementText.replace(/\r\n?|\n/g, "\u2028");
-        para.contents = hasTrailingCr ? (nextText + "\r") : nextText;
-        if (item.styleName) {
-          var pStyle = resolveParagraphStyleByName(doc, item.styleName);
-          if (pStyle) para.appliedParagraphStyle = pStyle;
-        }
-      }
-    });
-
-    doc.recompose();
-    if (story.paragraphs.length !== pCount) {
-      throw new Error("selective-revision-paragraph-structure-changed");
-    }
-    for (var ui = 0; ui < untouchedSnapshot.length; ui++) {
-      var snap = untouchedSnapshot[ui];
-      var checkPara = story.paragraphs.item(snap.index);
-      var afterText = String(checkPara.contents || "").replace(/\r$/, "");
-      var afterStyle = null;
-      try { afterStyle = checkPara.appliedParagraphStyle ? String(checkPara.appliedParagraphStyle.name) : null; } catch (_eAs) {}
-      if (afterText !== snap.text || afterStyle !== snap.styleName) {
-        throw new Error("selective-revision-corrupted-untouched-paragraph:" + snap.index);
-      }
-    }
-
-    updatedIndices.sort(function (a, b) { return a - b; });
-    return {
-      ok: true,
-      operation: "apply-selective-story-revision",
-      capturedAt: isoNow(),
-      documentId: numericId(doc.id),
-      targetStoryId: numericId(story.id),
-      updatedParagraphIndices: updatedIndices,
-      preservedParagraphCount: untouchedSnapshot.length,
-      paragraphCountAfter: story.paragraphs.length,
-      overflows: Boolean(story.overflows === true)
-    };
+    return { frames: frames, frameByStory: frameByStory, oversetFrameIds: oversetFrameIds, frameRecords: frameRecords };
   }
 
-  function handleOpenTargetDocument(params) {
-    if (!params || typeof params !== "object") throw new Error("missing-open-params");
-    if (getModalState() !== false) throw new Error("host-in-modal-state");
-    var allowUnsaved = Boolean(params.allowUnsaved === true);
-    var filePath = params.filePath;
-    var allowedFolder = params.allowedFolder || params.expectedOutputDir;
-    if (allowedFolder && !isWithinFolder(filePath, allowedFolder)) {
-      throw new Error("open-refused-outside-allowed-folder");
+  function collectComposedStories(doc, frameByStory, includeStoryContents, budget) {
+    var stories = readCollection(doc.stories, "story", budget);
+    var storyRecords = [], oversetStoryIds = [], totalStoryChars = 0;
+    for (var si = 0; si < stories.length; si++) {
+      var story = stories[si], sId = numericId(story && story.id);
+      if (sId === null) throw new Error("story-id-unavailable");
+      var sFrameIds = Object.prototype.hasOwnProperty.call(frameByStory, sId) ? frameByStory[sId] : [];
+      var sContainerIds = [];
+      try { sContainerIds = orderedContainerIdsFrom(story.textContainers); } catch (_eTc) {
+        if (_eTc && _eTc.message === "story-text-containers-over-limit") throw _eTc;
+      }
+      var sOverset = typeof story.overflows === "boolean" ? story.overflows : null;
+      if (sOverset === true) oversetStoryIds.push(sId);
+      var paragraphs = readCollection(story.paragraphs, "paragraph", budget), paragraphRecords = [];
+      for (var pi = 0; pi < paragraphs.length; pi++) {
+        var para = paragraphs[pi], pStyle = null, pStyleName = null, pFont = null, pFontName = null, pPt = null, pLead = null, pCnt = null;
+        try { pStyle = para.appliedParagraphStyle; } catch (_ePs) {}
+        try { pStyleName = pStyle && !isNothing(pStyle) ? boundedTextSafe(pStyle.name) : null; } catch (_ePsn) {}
+        try { pFont = para.appliedFont; } catch (_ePf) {}
+        try {
+          if (pFont && !isNothing(pFont)) {
+            pFontName = typeof pFont === "string" ? boundedTextSafe(pFont) : boundedTextSafe(pFont.fontFamily || pFont.name);
+          }
+        } catch (_ePfn) {}
+        try { pPt = safeNum(para.pointSize); } catch (_ePts) {}
+        try { pLead = safeNum(para.leading); } catch (_eLead) {}
+        try { pCnt = para.contents; } catch (_ePc) {}
+        paragraphRecords.push({ index: pi, styleName: pStyleName, fontName: pFontName, pointSize: pPt, leading: pLead, textLength: safeStrLen(pCnt) });
+      }
+      var sChars = null, sName = null, storyContentsOut = null;
+      try { sChars = story.characters; } catch (_eSch) {}
+      try { sName = boundedTextSafe(story.name); } catch (_eSnm) {}
+      if (includeStoryContents) {
+        var rawStoryText = "";
+        try { rawStoryText = isNothing(story.contents) ? "" : String(story.contents); } catch (_eSct) { throw new Error("story-content-unreadable"); }
+        totalStoryChars += rawStoryText.length;
+        if (totalStoryChars > MAX_STORY_CHARS) throw new Error("story-contents-exceeds-size-limit");
+        storyContentsOut = rawStoryText;
+      }
+      storyRecords.push({
+        id: sId, index: isSafeInt(story.index) && story.index >= 0 ? story.index : si, name: sName,
+        context: sFrameIds.length > 0 ? "document-active" : "orphan-or-unplaced", frameIds: sFrameIds,
+        containerFrameIds: sContainerIds, overset: sOverset, uniformTracking: readUniformTracking(story),
+        characterCount: safeLength(sChars), paragraphCount: paragraphs.length, paragraphs: paragraphRecords, contents: storyContentsOut
+      });
     }
-    var f = new File(filePath);
-    if (!f.exists) {
-      throw new Error("file-to-open-not-found:" + filePath);
-    }
-    var doc = app.open(f);
-    if (!allowUnsaved && doc.saved !== true) {
-      try {
-        var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
-        doc.close(saveNo);
-      } catch (_eClose) {}
-      throw new Error("opened-document-not-saved");
-    }
-    var paths = resolveDocumentFilePaths(doc);
-    return {
-      ok: true,
-      operation: "open-target-document",
-      capturedAt: isoNow(),
-      documentId: numericId(doc.id),
-      name: boundedText(doc.name),
-      filePath: paths.fullName || paths.filePath,
-      saved: Boolean(doc.saved === true),
-      modified: Boolean(doc.modified === true),
-      pageCount: doc.pages ? doc.pages.length : 0,
-      spreadCount: doc.spreads ? doc.spreads.length : 0,
-      storyCount: doc.stories ? doc.stories.length : 0
-    };
+    return { stories: stories, storyRecords: storyRecords, oversetStoryIds: oversetStoryIds };
   }
 
-  function handleCloseTargetDocument(params) {
-    if (!params || typeof params !== "object") throw new Error("missing-close-params");
-    var docs = app && app.documents;
-    if (!docs || docs.length === 0) {
-      return {
-        ok: true,
-        operation: "close-target-document",
-        capturedAt: isoNow(),
-        closedDocumentId: null,
-        remainingDocumentCount: 0
-      };
+  function dispatchR14Operation(op, params, heartbeatPath) {
+    if (typeof __FW_R14_PATH !== "string") {
+      throw new Error("unsupported-operation:" + op);
     }
-    var allowUnsaved = Boolean(params.allowUnsaved === true);
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var id = numericId(doc && doc.id);
-    var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
-    doc.close(saveNo);
-    return {
-      ok: true,
-      operation: "close-target-document",
-      capturedAt: isoNow(),
-      closedDocumentId: id,
-      remainingDocumentCount: app.documents.length
+    var r14File = new File(__FW_R14_PATH);
+    if (!r14File.exists) {
+      throw new Error("unsupported-operation:" + op);
+    }
+    $.global.__fwRuntime = {
+      isSafeInt: isSafeInt,
+      isFiniteNum: isFiniteNum,
+      isArray: isArray,
+      isNothing: isNothing,
+      numericId: numericId,
+      boundedText: boundedText,
+      boundedTextSafe: boundedTextSafe,
+      roundBounds: roundBounds,
+      isoNow: isoNow,
+      writeHeartbeat: writeHeartbeat,
+      getModalState: getModalState,
+      findExactTargetDocument: findExactTargetDocument,
+      resolveDocumentFilePaths: resolveDocumentFilePaths,
+      fsPathOf: fsPathOf,
+      isWithinFolder: isWithinFolder,
+      readCollection: readCollection,
+      readUniformTracking: readUniformTracking,
+      safeNum: safeNum,
+      withLiteralText: withLiteralText
     };
+    $.evalFile(r14File);
+    var res = $.global.__fwRuntime.dispatchR14(op, params, heartbeatPath);
+    if (res === null) {
+      throw new Error("unsupported-operation:" + op);
+    }
+    return res;
   }
 
   function main() {
@@ -3044,19 +2027,12 @@
         if (op === "issue-images") return handleIssueImages(params, heartbeatPath);
         if (op === "paragraph-flow") return handleParagraphFlow(params);
         if (op === "fit-overset-tracking") return handleBoundedTracking(params);
-        if (op === "adjust-story-fit") return handleAdjustStoryFit(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
         if (op === "close-synthetic-fixture") return handleCloseSyntheticFixture(params);
         if (op === "place-docx-target-story") return handlePlaceDocxTargetStory(params, heartbeatPath);
         if (op === "save-indd-derivative") return handleSaveInddDerivative(params, heartbeatPath);
         if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
-        if (op === "open-target-document") return handleOpenTargetDocument(params);
-        if (op === "close-target-document") return handleCloseTargetDocument(params);
-        if (op === "export-idml-from-indd") return handleExportIdmlFromIndd(params, heartbeatPath);
-        if (op === "compose-multi-article") return handleComposeMultiArticle(params, heartbeatPath);
-        if (op === "update-toc-and-folios") return handleUpdateTocAndFolios(params, heartbeatPath);
-        if (op === "apply-selective-story-revision") return handleApplySelectiveStoryRevision(params, heartbeatPath);
-        throw new Error("unsupported-operation:" + op);
+        return dispatchR14Operation(op, params, heartbeatPath);
       });
 
       writeUtf8File(__FW_RESULT_PATH, jsonStringify(result));

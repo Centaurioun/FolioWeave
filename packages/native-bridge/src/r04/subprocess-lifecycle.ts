@@ -92,6 +92,9 @@ export async function stageRunnerIpcArtifacts(
     `var __FW_PARAMS_PATH = ${escapeExtendScriptString(paramsPath)};`,
     `var __FW_RESULT_PATH = ${escapeExtendScriptString(resultPath)};`,
     `var __FW_HEARTBEAT_PATH = ${escapeExtendScriptString(heartbeatPath)};`,
+    ...(preflight.verifiedR14Jsx
+      ? [`var __FW_R14_PATH = ${escapeExtendScriptString(preflight.verifiedR14Jsx.canonicalPath)};`]
+      : []),
     `$.evalFile(new File(${escapeExtendScriptString(preflight.verifiedJsx.canonicalPath)}));`,
     '',
   ].join('\n');
