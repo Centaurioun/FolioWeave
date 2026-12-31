@@ -5,6 +5,56 @@ export interface LocalPairingIdentity {
   expiresAt: string;
 }
 
+export type LocalExecutionMode = 'auto' | 'manual';
+
+export interface LocalExecutionModeInput {
+  mode?: LocalExecutionMode;
+  automaticLocal?: boolean;
+  pairingSecret?: string;
+  readOnly?: boolean;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+}
+
+export interface ResolvedLocalExecutionMode {
+  mode: LocalExecutionMode;
+  automaticLocal: boolean;
+  reason:
+    | 'read-only'
+    | 'explicit-manual-env'
+    | 'explicit-pairing-secret'
+    | 'explicit-option-manual'
+    | 'explicit-option-auto'
+    | 'default-auto';
+}
+
+export function resolveLocalExecutionMode(input: LocalExecutionModeInput = {}): ResolvedLocalExecutionMode {
+  if (input.readOnly === true) {
+    return { mode: 'manual', automaticLocal: false, reason: 'read-only' };
+  }
+  const env = input.env ?? process.env;
+  const rawEnvMode = env.FOLIOWEAVE_LOCAL_MODE;
+  const normalizedEnvMode = typeof rawEnvMode === 'string' ? rawEnvMode.trim().toLowerCase() : '';
+  if (normalizedEnvMode !== '' && normalizedEnvMode !== 'auto' && normalizedEnvMode !== 'manual') {
+    throw new Error('INVALID_FOLIOWEAVE_LOCAL_MODE');
+  }
+  if (normalizedEnvMode === 'manual') {
+    return { mode: 'manual', automaticLocal: false, reason: 'explicit-manual-env' };
+  }
+  if (input.automaticLocal === false || input.mode === 'manual') {
+    return { mode: 'manual', automaticLocal: false, reason: 'explicit-option-manual' };
+  }
+  if (input.automaticLocal === true || input.mode === 'auto') {
+    return { mode: 'auto', automaticLocal: true, reason: 'explicit-option-auto' };
+  }
+  const envPairingSecret = typeof env.FOLIOWEAVE_LOCAL_PAIRING_SECRET === 'string'
+    ? env.FOLIOWEAVE_LOCAL_PAIRING_SECRET.trim()
+    : '';
+  if (input.pairingSecret !== undefined || envPairingSecret.length > 0) {
+    return { mode: 'manual', automaticLocal: false, reason: 'explicit-pairing-secret' };
+  }
+  return { mode: 'auto', automaticLocal: true, reason: 'default-auto' };
+}
+
 export interface LocalPairingOptions {
   now?: () => number;
   sessionTtlMs?: number;
