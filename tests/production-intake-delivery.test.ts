@@ -441,3 +441,30 @@ test('reference intake keeps competing editions, reserved hashes and copies sepa
   await writeFile(join(root,'0.indd'),'edit');
   await assert.rejects(query('review_inbox_references',args),/INBOX_CHANGED/);
 });
+
+test('Word holds expose bounded occurrence counts and positions without manuscript fragments', async t => {
+  const root = await temp();
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const JSZip = (await import('jszip')).default;
+  const {buildSyntheticDocxBuffer} = await import('../packages/fixtures/src/index.ts');
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const paragraph = '<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>Gizli kaynak</w:t></w:r></w:p>';
+  zip.file('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+    + paragraph.repeat(7) + '</w:body></w:document>');
+  await writeFile(join(root,'hold.docx'),await zip.generateAsync({type:'nodebuffer'}));
+  const query = await connectInbox(t,root,root+'-workspace');
+  const {snapshot, items} = await query('preview_inbox',{});
+  const summary = await query('review_inbox_manuscripts',{snapshot});
+  assert.equal(summary.items[0].preview.structureCount,1);
+  assert.equal(summary.items[0].preview.structure,undefined);
+  const args = {snapshot,reference:items[0].reference};
+  const detail = await query('inspect_inbox_manuscript',args);
+  assert.doesNotMatch(JSON.stringify(detail),/Gizli kaynak/);
+  assert.deepEqual(detail.templatePreview.structure,{total:1,nextOffset:null,items:[
+    {kind:'superscript',part:'body',count:7,firstSourcePositions:[1,2,3,4,5]},
+  ]});
+  const end = await query('inspect_inbox_manuscript',{...args,findingOffset:1});
+  assert.deepEqual(end.templatePreview.structure.items,[]);
+  assert.equal(end.templatePreview.state,'held');
+  assert.equal(end.templatePreview.approved,false);
+});

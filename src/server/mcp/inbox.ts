@@ -306,22 +306,23 @@ function findInspectableDocxRow(rows: InboxRow[], reference: string): InboxRow |
   return rows.find((row) => row.id === reference && row.kind === 'docx');
 }
 
-async function inspectWordRow(inbox: InboxRoot, row: InboxRow) {
+async function inspectWordRow(inbox: InboxRoot, row: InboxRow, findingOffset = 0) {
   const { bytes, sha256 } = await readRow(inbox, row);
   const article = await parseDocxBuffer(bytes, {
     articleId: 'preview-' + row.id, sourceFileId: row.id, fileName: 'manuscript.docx',
   });
-  return inspectInboxManuscript(row.id, sha256, article, bytes);
+  return inspectInboxManuscript(row.id, sha256, article, bytes, findingOffset);
 }
 
 async function summarizeWordRow(inbox: InboxRoot, row: InboxRow) {
   if (!isWithinDocxSizeLimit(row.info.size)) return {reference: row.id, status: 'size-refused'};
   try {
     const report = await inspectWordRow(inbox,row);
+    const { structure, ...preview } = report.templatePreview;
     return {
       reference: row.id, sha256: report.sourceSha256, status: report.status,
       blocks: report.sourceBlocks, groups: groupWordFindings(report).map(g => g.group),
-      preview: report.templatePreview,
+      preview: structure ? { ...preview, structureCount: structure.total } : preview,
     };
   } catch {
     // Preserve this source in the inventory even if a neighbouring document parses.
@@ -342,7 +343,7 @@ async function reviewWordPage(inbox: InboxRoot, snapshot: string, offset: number
 
 async function handleInspectInboxManuscript(
   runtime: InboxRuntime,
-  input: { reference: string; snapshot: string },
+  input: { reference: string; snapshot: string; findingOffset?: number },
 ) {
   return runExclusiveInboxTask(
     runtime,
@@ -353,7 +354,7 @@ async function handleInspectInboxManuscript(
       const row = findInspectableDocxRow(current.rows, input.reference);
       if (!row) return result('MANUSCRIPT_NOT_FOUND', true);
       if (!isWithinDocxSizeLimit(row.info.size)) return result('DOCX_SIZE_REFUSED', true);
-      const report = await inspectWordRow(runtime.inbox, row);
+      const report = await inspectWordRow(runtime.inbox, row, input.findingOffset);
       if ((await scanInbox(runtime.inbox)).snapshot !== current.snapshot) return result('INBOX_CHANGED',true);
       return result({ ...report, reviewGroups: groupWordFindings(report) });
     },
@@ -373,9 +374,9 @@ function registerInspectManuscriptTool(server: McpServer, runtime: InboxRuntime)
     {
       title: 'Inspect a Word file before import',
       description:
-        'Use a reference and snapshot from preview_inbox. Returns diagnostics and a templatePreview with the first hold reason. Preview never overrides source status or authorizes placement. Does not create a project, import a document, grant approval or launch Adobe.',
+        'Use a reference and snapshot from preview_inbox. Returns diagnostics and a templatePreview with the first hold reason. For editorial_structure follow templatePreview.structure.nextOffset as findingOffset with the same snapshot and reference. Each row counts occurrences by kind and part with up to five source positions. Preview never overrides source status or authorizes placement. Does not create a project, import a document, grant approval or launch Adobe.',
       annotations: HINTS,
-      inputSchema: z.object({ reference: SHA_SCHEMA, snapshot: SHA_SCHEMA }).strict(),
+      inputSchema: z.object({ reference: SHA_SCHEMA, snapshot: SHA_SCHEMA, findingOffset: z.number().int().min(0).max(2000).optional() }).strict(),
     },
     (input) => handleInspectInboxManuscript(runtime, input),
   );

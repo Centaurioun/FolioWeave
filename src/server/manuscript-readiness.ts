@@ -392,11 +392,24 @@ const reviewAction: Record<TransferReviewRequired['reason'] | 'editorial_structu
   editorial_structure: 'Dipnot, tablo ve diğer editoryal öğeler için bulguları inceleyin.',
 };
 
-export async function inspectInboxManuscript(fileId: string, sha: string, article: StructuredArticle, bytes: Buffer) {
+export async function inspectInboxManuscript(fileId: string, sha: string, article: StructuredArticle, bytes: Buffer, findingOffset = 0) {
   const { report, compiled } = await assessSource(fileId, sha, article, bytes);
   const preview = async () => {
     if (!compiled || report.status === 'unavailable') return { state: 'unavailable' };
-    if (compiled.coverage.requiresReview) return { state: 'held', reason: 'editorial_structure', nextAction: reviewAction.editorial_structure };
+    if (compiled.coverage.requiresReview) {
+      const { findings } = compiled.coverage;
+      const end = findingOffset + 8;
+      return {
+        state: 'held', reason: 'editorial_structure', nextAction: reviewAction.editorial_structure,
+        structure: {
+          total: findings.length,
+          nextOffset: end < findings.length ? end : null,
+          items: findings.slice(findingOffset, end).map(({ kind, part, count, positions }) => ({
+            kind, part, count, firstSourcePositions: positions.slice(0, 5),
+          })),
+        },
+      };
+    }
     try {
       const transfer = await reviewWordTransfer(article, bytes, compiled.compilation,
         compiled.lossReportDigest, null, true);
