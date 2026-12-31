@@ -9,6 +9,7 @@ import type { WrappedLine } from './contracts.ts';
  */
 
 const COMBINING_MARK_RE = /^\p{M}$/u;
+const BREAKABLE_WHITESPACE = new Set([' ', '\t', '\u2002', '\u2003', '\u2009']);
 
 type GraphemeSegmenter = {
   segment: (input: string) => Iterable<{ segment: string }>;
@@ -41,6 +42,15 @@ function getGraphemeSegmenter(): GraphemeSegmenter | null {
   return cachedGraphemeSegmenter;
 }
 
+function countGraphemesFallback(text: string): number {
+  let count = 0;
+  for (const cp of text) {
+    if (count > 0 && COMBINING_MARK_RE.test(cp)) continue;
+    count += 1;
+  }
+  return count;
+}
+
 /**
  * Browser-safe Unicode grapheme-cluster counter.
  * Reuses the lazy Intl.Segmenter('tr-TR', { granularity: 'grapheme' }) singleton
@@ -53,22 +63,25 @@ export function countGraphemeClusters(text: string): number {
   if (text.length === 0) return 0;
 
   const segmenter = getGraphemeSegmenter();
-  if (segmenter) {
-    let count = 0;
-    for (const _part of segmenter.segment(text)) {
-      count += 1;
-    }
-    return count;
-  }
+  if (!segmenter) return countGraphemesFallback(text);
 
   let count = 0;
-  for (const cp of text) {
-    if (count > 0 && COMBINING_MARK_RE.test(cp)) {
-      continue;
-    }
+  for (const _part of segmenter.segment(text)) {
     count += 1;
   }
   return count;
+}
+
+function segmentGraphemesFallback(text: string): string[] {
+  const clusters: string[] = [];
+  for (const cp of text) {
+    if (clusters.length > 0 && COMBINING_MARK_RE.test(cp)) {
+      clusters[clusters.length - 1] += cp;
+    } else {
+      clusters.push(cp);
+    }
+  }
+  return clusters;
 }
 
 /**
@@ -82,23 +95,13 @@ export function segmentGraphemeClusters(text: string): string[] {
   if (text.length === 0) return [];
 
   const segmenter = getGraphemeSegmenter();
-  if (segmenter) {
-    const result: string[] = [];
-    for (const part of segmenter.segment(text)) {
-      result.push(part.segment);
-    }
-    return result;
-  }
+  if (!segmenter) return segmentGraphemesFallback(text);
 
-  const clusters: string[] = [];
-  for (const cp of text) {
-    if (clusters.length > 0 && COMBINING_MARK_RE.test(cp)) {
-      clusters[clusters.length - 1] += cp;
-    } else {
-      clusters.push(cp);
-    }
+  const result: string[] = [];
+  for (const part of segmenter.segment(text)) {
+    result.push(part.segment);
   }
-  return clusters;
+  return result;
 }
 
 /**
@@ -122,6 +125,30 @@ export function splitOversizedToken(token: string, maxCharsPerLine: number): Wra
   return lines;
 }
 
+interface TokenizerState {
+  tokens: string[];
+  current: string;
+  inWhitespace: boolean;
+}
+
+function flushCurrentToken(state: TokenizerState): void {
+  if (state.current.length === 0) return;
+  state.tokens.push(state.current);
+  state.current = '';
+}
+
+function consumeLineCharacter(state: TokenizerState, ch: string): void {
+  const isWs = BREAKABLE_WHITESPACE.has(ch);
+  if (isWs !== state.inWhitespace) {
+    flushCurrentToken(state);
+    state.inWhitespace = isWs;
+  }
+  state.current += ch;
+  if (!isWs && (ch === '-' || ch === '\u00AD')) {
+    flushCurrentToken(state);
+  }
+}
+
 /**
  * Tokenize a single paragraph line (without explicit newline breaks) while
  * preserving ALL whitespace and punctuation verbatim.
@@ -132,39 +159,12 @@ export function splitOversizedToken(token: string, maxCharsPerLine: number): Wra
  */
 function tokenizeLineExact(lineText: string): string[] {
   if (lineText.length === 0) return [];
-  const tokens: string[] = [];
-  let current = '';
-  let inWhitespace = false;
-
-  const isBreakableWhitespace = (ch: string) =>
-    ch === ' ' || ch === '\t' || ch === '\u2002' || ch === '\u2003' || ch === '\u2009';
-
+  const state: TokenizerState = { tokens: [], current: '', inWhitespace: false };
   for (const ch of lineText) {
-    const isWs = isBreakableWhitespace(ch);
-    if (isWs) {
-      if (!inWhitespace && current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      current += ch;
-      inWhitespace = true;
-    } else {
-      if (inWhitespace && current.length > 0) {
-        tokens.push(current);
-        current = '';
-      }
-      inWhitespace = false;
-      current += ch;
-      if (ch === '-' || ch === '\u00AD') {
-        tokens.push(current);
-        current = '';
-      }
-    }
+    consumeLineCharacter(state, ch);
   }
-  if (current.length > 0) {
-    tokens.push(current);
-  }
-  return tokens;
+  flushCurrentToken(state);
+  return state.tokens;
 }
 
 function splitHardLinesPreservingDelimiters(text: string): string[] {
@@ -214,6 +214,32 @@ function startLineWithToken(
   return { text: last.text, width: last.visualWidth };
 }
 
+function wrapHardLine(rawHardLine: string, limit: number, output: WrappedLine[]): void {
+  const { body, terminator } = splitHardLineBodyAndTerminator(rawHardLine);
+  if (body.length === 0) {
+    output.push({ text: terminator, visualWidth: 0 });
+    return;
+  }
+
+  let currentText = '';
+  let currentWidth = 0;
+  for (const token of tokenizeLineExact(body)) {
+    const tokenWidth = countGraphemeClusters(token);
+    if (currentWidth > 0 && currentWidth + tokenWidth <= limit) {
+      currentText += token;
+      currentWidth += tokenWidth;
+      continue;
+    }
+    if (currentWidth > 0) {
+      output.push({ text: currentText, visualWidth: currentWidth });
+    }
+    const started = startLineWithToken(token, tokenWidth, limit, output);
+    currentText = started.text;
+    currentWidth = started.width;
+  }
+  output.push({ text: currentText + terminator, visualWidth: currentWidth });
+}
+
 /**
  * Deterministic Turkish-aware line wrapper preserving EXACT source characters
  * and codepoints. Invariant: `lines.map((l) => l.text).join('') === text`.
@@ -228,40 +254,9 @@ export function wrapTextPreservingExactCharacters(
     return [{ text: '', visualWidth: 0 }];
   }
 
-  const hardLines = splitHardLinesPreservingDelimiters(text);
   const output: WrappedLine[] = [];
-
-  for (const rawHardLine of hardLines) {
-    const { body, terminator } = splitHardLineBodyAndTerminator(rawHardLine);
-
-    if (body.length === 0) {
-      output.push({ text: terminator, visualWidth: 0 });
-      continue;
-    }
-
-    const tokens = tokenizeLineExact(body);
-    let currentText = '';
-    let currentWidth = 0;
-
-    for (const token of tokens) {
-      const tokenWidth = countGraphemeClusters(token);
-      if (currentWidth === 0) {
-        const started = startLineWithToken(token, tokenWidth, limit, output);
-        currentText = started.text;
-        currentWidth = started.width;
-      } else if (currentWidth + tokenWidth <= limit) {
-        currentText += token;
-        currentWidth += tokenWidth;
-      } else {
-        output.push({ text: currentText, visualWidth: currentWidth });
-        const started = startLineWithToken(token, tokenWidth, limit, output);
-        currentText = started.text;
-        currentWidth = started.width;
-      }
-    }
-
-    output.push({ text: currentText + terminator, visualWidth: currentWidth });
+  for (const rawHardLine of splitHardLinesPreservingDelimiters(text)) {
+    wrapHardLine(rawHardLine, limit, output);
   }
-
   return output;
 }
