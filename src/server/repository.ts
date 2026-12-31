@@ -965,14 +965,8 @@ export class ProjectRepository {
     };
   }
 
-  private persist(): void {
-    this.assertWritable();
-    if (!this.initialized) return;
-    if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
-      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
-    }
-    const workspace: PersistedWorkspace = {
+  private buildWorkspaceManifest(): PersistedWorkspace {
+    return {
       schemaVersion: 1,
       projects: [...this.projects.values()],
       files: [...this.files.values()],
@@ -984,6 +978,16 @@ export class ProjectRepository {
       ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
       designDnaStates: [...this.designDnaStates.entries()],
     };
+  }
+
+  private persist(): void {
+    this.assertWritable();
+    if (!this.initialized) return;
+    if (this.persistenceUncertain) {
+      this.restoreCommittedWorkspace();
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
       this.restoreCommittedWorkspace();
