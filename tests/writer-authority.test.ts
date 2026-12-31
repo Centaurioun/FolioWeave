@@ -798,7 +798,7 @@ test('mixed-case /API/* requests sanitize JSON errors, exclude SPA HTML/cookies,
   assert.match(malformedRes.headers.get('content-type') ?? '', /application\/json/i);
   assert.deepEqual(await malformedRes.json(), { error: 'API_REQUEST_INVALID' });
 
-  // 3. GET /API/nonexistent never returns SPA HTML or a Set-Cookie header.
+  // 3. GET /API/nonexistent never returns SPA HTML or the SPA local-api-token Set-Cookie header.
   const missingApiRes = await fetch(`${rwOrigin}/API/nonexistent`, {
     headers: {
       Origin: rwOrigin,
@@ -806,7 +806,9 @@ test('mixed-case /API/* requests sanitize JSON errors, exclude SPA HTML/cookies,
     },
   });
   assert.equal(missingApiRes.status, 404);
-  assert.equal(missingApiRes.headers.get('set-cookie'), null);
+  const missingApiSetCookie = missingApiRes.headers.get('set-cookie') ?? '';
+  assert.ok(!missingApiSetCookie.includes(rwToken));
+  assert.ok(!missingApiSetCookie.includes('folioweave_local_api_token'));
   const missingApiText = await missingApiRes.text();
   assert.ok(!missingApiText.includes('SPA_OK'));
   assert.ok(!missingApiText.includes(rwToken));

@@ -1,3 +1,5 @@
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { profileDraft, profileSummary } from './publication-template.ts';
 import { prepareReferenceEra } from './reference-era.ts';
 import { continuationDraft } from './continuation-draft.ts';
@@ -24,21 +26,31 @@ import {
   type ProposalAction,
   type ProposalReceipt,
 } from '../../packages/contracts/src/agent-proposals.ts';
-import { enqueueProposal, loadProposal, claimProposal, finishProposal, lifetime, pendingProposals } from './agent-proposal-store.ts';
-import { applyProposal, buildIssueDraft, proposalBaseline, type ArchiveSource } from './agent-proposal-actions.ts';
+import { proposalStatus, enqueueProposal, loadProposal, claimProposal, finishProposal, lifetime, pendingProposals } from './agent-proposal-store.ts';
+import {
+  applyAutomaticProposal,
+  applyProposal,
+  buildIssueDraft,
+  proposalBaseline,
+  type ArchiveSource,
+} from './agent-proposal-actions.ts';
 import type { ProjectRepository } from './repository.ts';
 
 type ProposalActor = (req: Request) => string | undefined;
 type PendingEntry = Awaited<ReturnType<typeof pendingProposals>>[number];
 type StoredProposal = Awaited<ReturnType<typeof loadProposal>>;
 
-interface ProposalRouteContext {
+export interface ProposalRouteContext {
   repo: ProjectRepository;
   root: string;
   inbox: string | undefined;
   archive: ArchiveSource;
   composition: IssueCompositionService;
   actor: ProposalActor;
+}
+
+export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
+  return { ...input };
 }
 
 const ISSUE_INTENT_SCHEMA = IssueDraft.extend({ requestKey: z.string().uuid() });
@@ -534,8 +546,165 @@ export function registerProposalRoutes(
   archive: ArchiveSource,
   composition: IssueCompositionService,
   actor: ProposalActor,
+  appLocals?: Record<string, unknown>,
 ) {
   const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  const locals = appLocals ?? ('locals' in app ? (app as { locals?: Record<string, unknown> }).locals : undefined);
+  if (locals?.automaticLocal) {
+    app.get('/api/editor-proposals/:id/status', async (req, res) => {
+      if (!actor(req)) return res.sendStatus(401);
+      try {
+        const { state } = await proposalStatus(root, req.params.id);
+        return res.json({ state });
+      } catch {
+        return res.sendStatus(404);
+      }
+    });
+    const defaultRetireCutoff =
+      process.env.FOLIOWEAVE_RETIRE_PRIOR_PROPOSALS === '1' ? Date.now() : undefined;
+    locals.drainLocalQueue = () =>
+      drainLocalDraftQueue(ctx, {
+        resumeImport: process.env.FOLIOWEAVE_RESUME_IMPORT,
+        retirePendingBeforeMs: defaultRetireCutoff,
+      });
+    locals.startLocalQueue = () => {
+      locals.stopLocalQueue = startLocalDraftQueue(ctx, {
+        resumeImport: process.env.FOLIOWEAVE_RESUME_IMPORT,
+        retirePendingBeforeMs: defaultRetireCutoff,
+      });
+    };
+  }
   registerIntentRoutes(app, ctx);
   registerListingAndDecisionRoutes(app, ctx);
+}
+
+export interface LocalDraftQueueOptions {
+  resumeImport?: string;
+  retirePendingBeforeMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface LocalDraftDrainSummary {
+  processed: number;
+  applied: number;
+  stale: number;
+  uncertain: number;
+  skipped: number;
+}
+
+const activeDrainByRoot = new Map<string, Promise<LocalDraftDrainSummary>>();
+
+/**
+ * Drains pending automatic draft proposals once under the single-writer lease.
+ * Legitimate pending proposals created before server startup are applied as long
+ * as they remain within lifetime and match current repository state, unless
+ * explicit prior-session retirement (`retirePendingBeforeMs`) marks them stale.
+ */
+export function drainLocalDraftQueue(
+  ctx: ProposalRouteContext,
+  options: LocalDraftQueueOptions & { shouldStop?: () => boolean } = {},
+): Promise<LocalDraftDrainSummary> {
+  const previous = activeDrainByRoot.get(ctx.root) ?? Promise.resolve<LocalDraftDrainSummary>({
+    processed: 0,
+    applied: 0,
+    stale: 0,
+    uncertain: 0,
+    skipped: 0,
+  });
+  const next = previous.catch(() => undefined).then(() => runDrainLocalDraftQueue(ctx, options));
+  activeDrainByRoot.set(ctx.root, next);
+  return next.finally(() => {
+    if (activeDrainByRoot.get(ctx.root) === next) {
+      activeDrainByRoot.delete(ctx.root);
+    }
+  });
+}
+
+async function runDrainLocalDraftQueue(
+  ctx: ProposalRouteContext,
+  options: LocalDraftQueueOptions & { shouldStop?: () => boolean } = {},
+): Promise<LocalDraftDrainSummary> {
+  const summary: LocalDraftDrainSummary = {
+    processed: 0,
+    applied: 0,
+    stale: 0,
+    uncertain: 0,
+    skipped: 0,
+  };
+  const entries = await pendingProposals(ctx.root);
+  for (const { requestId, proposal } of entries) {
+    if (options.shouldStop?.()) break;
+    const isExplicitResume =
+      options.resumeImport === requestId && proposal.action.kind === 'import_files';
+    const retireStale =
+      options.retirePendingBeforeMs !== undefined &&
+      proposal.created < options.retirePendingBeforeMs &&
+      !isExplicitResume;
+    const outcome = await applyAutomaticProposal({
+      repo: ctx.repo,
+      root: ctx.root,
+      inbox: ctx.inbox,
+      archive: ctx.archive,
+      composition: ctx.composition,
+      requestId,
+      retireStale,
+    });
+    summary.processed += 1;
+    if (outcome.state === 'applied') summary.applied += 1;
+    else if (outcome.state === 'stale') summary.stale += 1;
+    else if (outcome.state === 'uncertain') summary.uncertain += 1;
+    else summary.skipped += 1;
+  }
+  return summary;
+}
+
+/**
+ * Starts the background local draft queue poller for `auto` mode.
+ * Only the repository writer process may run this queue.
+ */
+export function startLocalDraftQueue(
+  ctx: ProposalRouteContext,
+  optionsOrResumeImport?: string | LocalDraftQueueOptions,
+): () => void {
+  const options: LocalDraftQueueOptions =
+    typeof optionsOrResumeImport === 'string'
+      ? { resumeImport: optionsOrResumeImport }
+      : (optionsOrResumeImport ?? {});
+  const directory = path.join(ctx.root, 'agent-proposals-v1');
+  const pollIntervalMs = options.pollIntervalMs ?? 750;
+  let stopped = false;
+  let busy = false;
+  let observed: bigint | undefined;
+
+  async function drain() {
+    if (busy || stopped) return;
+    busy = true;
+    try {
+      const modified = await stat(directory, { bigint: true }).then(
+        (s) => s.mtimeNs,
+        (error) => {
+          if (error.code !== 'ENOENT') throw error;
+          return undefined;
+        },
+      );
+      if (modified === observed) return;
+      const result = await drainLocalDraftQueue(ctx, {
+        ...options,
+        shouldStop: () => stopped,
+      });
+      observed = result.processed === 0 ? modified : undefined;
+    } catch {
+      if (!stopped) console.warn('Local draft queue unavailable. Check the proposal ledger.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  const timer = setInterval(drain, pollIntervalMs);
+  timer.unref();
+  void drain();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
