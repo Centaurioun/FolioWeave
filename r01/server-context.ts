@@ -19,6 +19,7 @@ import type { IssueCompositionService } from '../src/server/issue-composition-se
 import type { PreviewIssuePlanOptimizationOptions } from '../src/server/issue-plan-optimizer-preview.ts';
 import type { AIConsentGrants } from '../src/server/ai-consent.ts';
 import type { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
+import type { FencedStorageFacade } from '../src/server/fenced-storage-facade.ts';
 
 export const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
 export const LOCAL_SERVER_HOST = '127.0.0.1' as const;
@@ -178,6 +179,7 @@ export interface ServerRouteContext {
   executionAuthorityRoot: string;
   approvalHmacKey: string | undefined;
   writerFenceToken: import("../src/server/writer-authority.ts").WriterFenceToken | undefined;
+  fencedStorage: FencedStorageFacade;
   readOnly: boolean;
   agentProposalsEnabled: boolean;
   discoveryEndpointOrigin: string;

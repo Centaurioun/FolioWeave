@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
+import { fencedLinkNewFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -32,7 +33,7 @@ export async function materializeExecutionInput(
   bytes: Buffer,
   sha256: string,
   extension: 'docx' | 'idml',
-  options?: { fenceToken?: WriterFenceToken },
+  options?: { fenceToken?: WriterFenceToken; onBeforeLink?: () => void | Promise<void> },
 ): Promise<string> {
   assertWriterFenceToken(options?.fenceToken);
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
@@ -43,18 +44,17 @@ export async function materializeExecutionInput(
   await privateDirectory(directory);
   const target = join(directory, sha256 + '.' + extension);
   const temporary = join(directory, '.input-' + randomUUID());
-  const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    try {
-      await file.writeFile(bytes);
-      await file.chmod(0o400);
-      await file.sync();
-    } finally { await file.close(); }
-    assertWriterFenceToken(options?.fenceToken);
-    await link(temporary, target).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'EEXIST') throw e; });
-  } finally { await unlink(temporary); }
-  const dir = await open(directory, constants.O_RDONLY);
-  try { await dir.sync(); } finally { await dir.close(); }
+  await fencedLinkNewFile({
+    targetPath: target,
+    tempPath: temporary,
+    content: bytes,
+    directoryPath: directory,
+    fenceToken: options?.fenceToken,
+    mode: 0o600,
+    chmodBeforeLink: 0o400,
+    ignoreEexist: true,
+    onBeforeLink: options?.onBeforeLink,
+  });
   await verifyFile(target, sha256, bytes.length);
   return target;
 }

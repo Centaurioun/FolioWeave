@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { unlinkSync, writeFileSync } from 'node:fs';
-import { access, mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import express from 'express';
+import type { AgentProposal } from '../packages/contracts/src/agent-proposals.ts';
+import type { NativePublishingEngineReceipt } from '../packages/native-bridge/src/native-publishing-engine.ts';
 import { createAppServer } from '../server.ts';
 import { LocalApprovalStore, type ApprovalScope } from '../src/server/approval-store.ts';
 import { ApprovalClaimJournal } from '../src/server/approval-claim-journal.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
+import { createFencedStorageFacade } from '../src/server/fenced-storage-facade.ts';
 import { closeServerAndDrainWriter } from '../src/server/graceful-shutdown.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
@@ -558,3 +561,221 @@ test('openExecutionAuthority rolls back SQLite transaction before COMMIT when .f
     db.close();
   }
 });
+
+function makeProposalDraft(requestKey: string): AgentProposal {
+  return {
+    version: 1,
+    created: Date.now(),
+    requestKey,
+    before: 'a'.repeat(64),
+    action: {
+      kind: 'create_project',
+      name: 'Facade Test Project',
+      publicationTitle: 'Facade Issue',
+    },
+  };
+}
+
+async function makeDeliveryFixture(root: string): Promise<{ runDir: string; receipt: NativePublishingEngineReceipt }> {
+  const runId = `r59-${'c'.repeat(64)}`;
+  const runDir = path.join(root, '.local', 'artifacts', 'publishing', runId);
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
+  const inddPath = path.join(runDir, `derivative-${runId}.indd`);
+  const pdfPath = path.join(runDir, `proof-${runId}.pdf`);
+  const composed = 'd'.repeat(64);
+  const receipt = {
+    runId,
+    jobId: randomUUID(),
+    runDir,
+    derivativeIndd: { path: inddPath, sha256: '1'.repeat(64), sizeBytes: 12, saved: true, reopenVerified: true },
+    pdfProof: { path: pdfPath, sha256: '2'.repeat(64), sizeBytes: 12 },
+    placement: { overflows: false, textMatchVerified: true },
+    composedIdmlQualification: {
+      liveQualificationAccepted: true,
+      qualificationEvidenceMode: 'live-poppler-verified',
+      pdfPageCount: 2,
+      composedIdmlSha256Before: composed,
+      composedIdmlSha256After: composed,
+      issueContinuity: {
+        pages: 2,
+        links: { roots: { inside: 0, outside: 0, unresolved: 0 } },
+        fitChanges: [],
+        images: [],
+        articles: [{
+          position: 1,
+          frameCount: 1,
+          firstComposedPageIndex: 0,
+          lastComposedPageIndex: 1,
+          emptyFrameCount: 0,
+          unmeasuredFrameCount: 0,
+          singleLineFramePageIndices: [],
+        }],
+        graphicReview: null,
+      },
+    },
+  } as unknown as NativePublishingEngineReceipt;
+  return { runDir, receipt };
+}
+
+async function createLeasedFacadeFixture(t: test.TestContext, prefix: string) {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), prefix)));
+  const authorityRoot = path.join(root, 'execution-authority-v1');
+  await mkdir(authorityRoot, { recursive: true, mode: 0o700 });
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  t.after(async () => {
+    lease.releaseSync();
+    await rm(root, { recursive: true, force: true });
+  });
+  const facade = createFencedStorageFacade({
+    repository,
+    dataRoot: root,
+    executionAuthorityRoot: authorityRoot,
+  });
+  return { root, authorityRoot, lease, repository, facade };
+}
+
+test('FencedStorageFacade fails closed with PROJECT_WRITER_AUTHORITY_REQUIRED in readOnly mode', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-facade-ro-')));
+  const authorityRoot = path.join(root, 'execution-authority-v1');
+  await mkdir(authorityRoot, { recursive: true, mode: 0o700 });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const facade = createFencedStorageFacade({
+    repository: repo,
+    dataRoot: root,
+    executionAuthorityRoot: authorityRoot,
+    readOnly: true,
+  });
+  assert.equal(facade.readOnly, true);
+
+  const bytes = Buffer.from('readonly-payload');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const { receipt } = await makeDeliveryFixture(authorityRoot);
+  const materializer = facade.createDerivativeMaterializer({
+    workspace: path.join(root, 'mat'),
+    artifacts: { get: async () => null, read: async () => bytes },
+    jobs: { get: async () => null },
+    registry: { recordMaterialization: async () => undefined },
+  });
+  const discovery = facade.createDiscoverySessionStore({ enabled: true });
+
+  await assert.rejects(facade.atomicReplaceFile({ targetPath: path.join(root, 'a'), tempPath: path.join(root, '.a'), content: bytes }), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.linkNewFile({ targetPath: path.join(root, 'b'), tempPath: path.join(root, '.b'), content: bytes }), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.withFencedLockFile({ lockPath: path.join(root, 'c.lock') }, async () => 'x'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(materializer.materialize(`art_${randomUUID()}`), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(discovery.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.materializeExecutionInput(bytes, sha, 'docx'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.proposals.enqueue(makeProposalDraft(randomUUID())), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.proposals.claim('a'.repeat(64), 'op', 'accept'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.proposals.finish({ requestId: 'a'.repeat(64), state: 'declined' }), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.runStorage.writeRecipe(root, path.join(root, 'r.json'), bytes), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.runStorage.writeStageLedger(root, path.join(root, 's.json'), bytes), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(facade.recordNativeDelivery('k'.repeat(64), receipt), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+});
+
+test('FencedStorageFacade aborts all six auxiliary writers without partial files when lock is replaced', async (t) => {
+  const f = await createLeasedFacadeFixture(t, 'folioweave-facade-stale-');
+  const payload = Buffer.from('execution-input-bytes');
+  const payloadSha = createHash('sha256').update(payload).digest('hex');
+  const { runDir, receipt } = await makeDeliveryFixture(f.authorityRoot);
+
+  // 1. recordNativeDelivery aborts before link when lock is replaced
+  await assert.rejects(
+    f.facade.recordNativeDelivery('k'.repeat(64), receipt, { onBeforeLink: () => replaceLockFile(f.root).then(() => undefined) }),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+  assert.deepEqual(await readdir(runDir), [], 'delivery dir must contain no receipt or temp files after fenced abort');
+
+  // 2. materializeExecutionInput fails closed on invalidated lease
+  await assert.rejects(
+    f.facade.materializeExecutionInput(payload, payloadSha, 'docx'),
+    /PROJECT_WRITER_AUTHORITY_INVALIDATED/,
+  );
+
+  // 3. proposals enqueue/claim/finish fail closed
+  await assert.rejects(f.facade.proposals.enqueue(makeProposalDraft(randomUUID())), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  await assert.rejects(f.facade.proposals.claim('a'.repeat(64), 'op', 'accept'), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  await assert.rejects(f.facade.proposals.finish({ requestId: 'a'.repeat(64), state: 'declined' }), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+
+  // 4. runStorage writeRecipe and writeStageLedger fail closed
+  const recipeDir = path.join(f.root, 'production-recipes-v1');
+  await mkdir(recipeDir, { recursive: true, mode: 0o700 });
+  await assert.rejects(f.facade.runStorage.writeRecipe(recipeDir, path.join(recipeDir, 'r.json'), payload), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  await assert.rejects(f.facade.runStorage.writeStageLedger(recipeDir, path.join(recipeDir, 's.json'), payload), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  assert.deepEqual(await readdir(recipeDir), [], 'recipe dir must remain clean after fenced abort');
+
+  // 5. NativeDiscoverySessionStore and NativeDerivativeMaterializer fail closed
+  const discovery = f.facade.createDiscoverySessionStore({ enabled: true });
+  await assert.rejects(discovery.load(), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+  const idmlBytes = Buffer.from('synthetic-idml-placeholder');
+  const materializer = f.facade.createDerivativeMaterializer({
+    workspace: path.join(f.root, 'native-materializations'),
+    artifacts: { get: async () => null, read: async () => idmlBytes },
+    jobs: { get: async () => null },
+    registry: { recordMaterialization: async () => undefined },
+  });
+  await assert.rejects(materializer.materialize(`art_${randomUUID()}`), /PROJECT_WRITER_AUTHORITY_INVALIDATED/);
+});
+
+test('graceful shutdown waits for in-flight FencedStorageFacade auxiliary write before releasing .folioweave-active.lock', async (t) => {
+  const f = await createLeasedFacadeFixture(t, 'folioweave-facade-drain-');
+  const { runDir, receipt } = await makeDeliveryFixture(f.authorityRoot);
+
+  let writeEntered!: () => void;
+  let resumeWrite!: () => void;
+  const entered = new Promise<void>((resolve) => { writeEntered = resolve; });
+  const gate = new Promise<void>((resolve) => { resumeWrite = resolve; });
+
+  const deliveryWrite = f.facade.recordNativeDelivery('k'.repeat(64), receipt, {
+    onBeforeLink: async () => {
+      writeEntered();
+      await gate;
+    },
+  });
+
+  await entered;
+  let drained = false;
+  const releasePromise = f.lease.release().then(() => { drained = true; });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  assert.equal(drained, false, 'lease release must wait for in-flight facade auxiliary write');
+  await assert.rejects(acquireProjectWriterLease(f.root, { adjustRootPermissions: false }), /active or has a stale lease/);
+
+  resumeWrite();
+  await deliveryWrite;
+  await releasePromise;
+  assert.equal(drained, true);
+  await access(path.join(runDir, 'editor-delivery-v1.json'));
+
+  const nextLease = await acquireProjectWriterLease(f.root, { adjustRootPermissions: false });
+  nextLease.releaseSync();
+});
+
+test('NativeDiscoverySessionStore status() and list() stay read-only on expired sessions without touching disk', async (t) => {
+  const f = await createLeasedFacadeFixture(t, 'folioweave-discovery-ro-');
+  let now = Date.now();
+  const journalPath = path.join(f.root, 'native-discovery-v1', 'journal.json');
+  const store = f.facade.createDiscoverySessionStore({ enabled: true, now: () => now });
+  await store.load();
+  const ticket = await store.activate('21.6.0', 'uxp-9.3.0-local');
+  const beforeDisk = await readFile(journalPath, 'utf8');
+
+  // Release the writer lease and expire the session; GET read methods must still succeed without writing.
+  await f.lease.release();
+  now += 65_000;
+
+  const status = await store.status(ticket.sessionId);
+  assert.equal(status?.state, 'expired');
+  const expiredList = await store.list();
+  assert.equal(expiredList.length, 1);
+  assert.equal(expiredList[0]?.state, 'expired');
+
+  now += 65_000;
+  assert.equal((await store.list()).length, 0);
+  assert.equal(await readFile(journalPath, 'utf8'), beforeDisk, 'read-only status/list must not mutate journal on disk');
+});
+

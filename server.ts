@@ -27,9 +27,8 @@ import {
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import type { NativeJobStore } from './src/server/native-job-store.ts';
-import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
+import { createFencedStorageFacade } from './src/server/fenced-storage-facade.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
-import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
 import {
@@ -185,12 +184,19 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const materializationWorkspace = path.resolve(
     options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
   );
-  const materializer = new NativeDerivativeMaterializer(
-    materializationWorkspace,
-    artifactStore,
-    jobStore,
-    artifactStore,
-  );
+  const fencedStorage = createFencedStorageFacade({
+    repository,
+    dataRoot,
+    executionAuthorityRoot,
+    fenceToken: writerFenceToken,
+    readOnly,
+  });
+  const materializer = fencedStorage.createDerivativeMaterializer({
+    workspace: materializationWorkspace,
+    artifacts: artifactStore,
+    jobs: jobStore,
+    registry: artifactStore,
+  });
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
     jobs: jobStore,
@@ -201,13 +207,10 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     materializationWorkspace,
     now: options.now,
   });
-  const nativeDiscovery = new NativeDiscoverySessionStore(
-    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
-    {
-      now: options.now,
-      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-    },
-  );
+  const nativeDiscovery = fencedStorage.createDiscoverySessionStore({
+    now: options.now,
+    enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+  });
   if (!readOnly) {
     await nativeDiscovery.load();
     assertProjectRepositoryWritable(repository);
@@ -278,6 +281,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     executionAuthorityRoot,
     approvalHmacKey,
     writerFenceToken,
+    fencedStorage,
     readOnly,
     agentProposalsEnabled,
     discoveryEndpointOrigin: originGuards.discoveryEndpointOrigin,

@@ -24,6 +24,7 @@ import {
   loadProposal,
   proposalStatus,
 } from './agent-proposal-store.ts';
+import type { FencedProposalWriter } from './fenced-storage-facade.ts';
 import { withProjectWriterOperation } from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
@@ -536,6 +537,7 @@ export interface AutomaticProposalExecutionInput {
   actorId?: string;
   decision?: string;
   retireStale?: boolean;
+  proposalWriter?: FencedProposalWriter;
 }
 
 /**
@@ -546,6 +548,14 @@ export interface AutomaticProposalExecutionInput {
 export async function applyAutomaticProposal(
   input: AutomaticProposalExecutionInput,
 ): Promise<ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' }> {
+  const claim = (requestId: string, actorId: string, decision: string) =>
+    input.proposalWriter
+      ? input.proposalWriter.claim(requestId, actorId, decision)
+      : claimProposal(input.root, requestId, actorId, decision);
+  const finish = (receipt: ProposalReceipt) =>
+    input.proposalWriter
+      ? input.proposalWriter.finish(receipt)
+      : finishProposal(input.root, receipt);
   return withProjectWriterOperation(input.repo, async () => {
     const currentStatus = await proposalStatus(input.root, input.requestId);
     if (currentStatus.state !== 'pending') {
@@ -553,11 +563,11 @@ export async function applyAutomaticProposal(
     }
     const loaded = await loadProposal(input.root, input.requestId);
     if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
-      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' });
+      return finish({ requestId: input.requestId, state: 'stale' });
     }
     const actorId = input.actorId ?? 'local-automation';
     const decision = input.decision ?? 'apply-local-draft';
-    const claimed = await claimProposal(input.root, input.requestId, actorId, decision);
+    const claimed = await claim(input.requestId, actorId, decision);
     let receipt: ProposalReceipt;
     try {
       receipt = await applyProposal(
@@ -572,6 +582,6 @@ export async function applyAutomaticProposal(
     } catch {
       receipt = { requestId: input.requestId, state: 'uncertain' };
     }
-    return finishProposal(input.root, receipt);
+    return finish(receipt);
   });
 }

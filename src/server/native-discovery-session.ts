@@ -1,9 +1,9 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { lstat, mkdir, open, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
-import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { fencedAtomicReplaceFile, withFencedLockFile } from './fenced-persistence.ts';
+import { assertWriterFenceToken, isProjectWriterAuthorityError, type WriterFenceToken } from './writer-authority.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
 import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, UxpRuntimeVersionSchema, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 
@@ -97,42 +97,6 @@ function parseValidatedDiscoveryJournal(bytes: Buffer): Journal {
   return parsed;
 }
 
-async function acquireActivationLockHandle(lockPath: string): Promise<string> {
-  const dir = path.dirname(lockPath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const dirStat = await lstat(dir);
-  if (!isOwnedPrivateEntry(dirStat, 'dir')) throw new Error('discovery-activation-lock-unavailable');
-  const nonce = randomBytes(16).toString('hex');
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-  } catch {
-    throw new Error('discovery-activation-lock-unavailable');
-  }
-  try {
-    await handle.writeFile(JSON.stringify({ pid: process.pid, nonce }));
-    await handle.sync();
-  } catch {
-    await handle.close().catch(() => undefined);
-    await unlink(lockPath).catch(() => undefined);
-    throw new Error('discovery-activation-lock-unavailable');
-  }
-  await handle.close();
-  return nonce;
-}
-
-async function releaseOwnedActivationLock(lockPath: string, nonce: string): Promise<void> {
-  const read = await open(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  let current: { pid?: number; nonce?: string };
-  try {
-    current = JSON.parse(await read.readFile('utf8')) as { pid?: number; nonce?: string };
-  } finally {
-    await read.close();
-  }
-  if (current.pid !== process.pid || current.nonce !== nonce) throw new Error('lock-owner-changed');
-  await unlink(lockPath);
-}
-
 function buildTicketFromRecord(record: DurableRecord, credential: string): HostDiscoveryTicket {
   return HostDiscoveryTicketSchema.parse({
     protocolVersion: record.protocolVersion,
@@ -160,11 +124,15 @@ export class NativeDiscoverySessionStore {
     private readonly options: {
       now?: () => number;
       enabled?: boolean;
-      fault?: (point: string) => void;
+      fault?: (point: string) => void | Promise<void>;
       fenceToken?: WriterFenceToken;
+      runWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
     } = {},
   ) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
+  }
+  private runWrite<T>(operation: () => Promise<T>): Promise<T> {
+    return this.options.runWrite ? this.options.runWrite(operation) : operation();
   }
   get enabled(): boolean { return this.options.enabled === true && this.ready && !this.blocked; }
   async activationReady(): Promise<boolean> {
@@ -173,7 +141,7 @@ export class NativeDiscoverySessionStore {
     catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
   }
   async load(): Promise<void> {
-    await this.lock(async () => {
+    await this.runWrite(() => this.lock(async () => {
       if (this.ready) return;
       assertWriterFenceToken(this.options.fenceToken);
       try {
@@ -184,11 +152,12 @@ export class NativeDiscoverySessionStore {
         this.journal = parsed;
         this.ready = true;
         if (JSON.stringify(parsed) !== await this.readOriginalOrEmpty()) await this.persist();
-      } catch {
+      } catch (error) {
+        if (isProjectWriterAuthorityError(error)) throw error;
         this.blocked = true;
         this.ready = true;
       }
-    });
+    }));
   }
   private async readInitialJournal(): Promise<Journal> {
     try {
@@ -200,31 +169,41 @@ export class NativeDiscoverySessionStore {
     }
   }
   async activate(expectedHostVersion: string, expectedUxpVersion: string): Promise<HostDiscoveryTicket> {
-    assertWriterFenceToken(this.options.fenceToken);
-    return this.lock(async () => this.withActivationFileLock(async () => {
-      if (!this.enabled) throw new Error('discovery-disabled-or-journal-unavailable');
-      await this.reloadJournalForActivation();
-      if (this.pruneExpired()) await this.persistOrBlock();
-      if (this.hasUnresolvedRecords()) throw new Error('discovery-session-unresolved');
-      if (!this.allowRate('activation')) throw new Error('discovery-activation-rate-limited');
-      if (this.journal.records.length >= MAX_RECORDS) throw new Error('discovery-capacity-reached');
-      const ticket = createHostDiscoveryTicket(expectedHostVersion, expectedUxpVersion, this.now());
-      this.journal.records.push({
-        protocolVersion: ticket.protocolVersion, sessionId: ticket.sessionId, requestId: ticket.requestId,
-        credentialDigest: hostDiscoveryCredentialDigest(ticket.credential), issuedAt: ticket.issuedAt, expiresAt: ticket.expiresAt,
-        expectedHostVersion: ticket.expectedHostVersion, expectedUxpVersion: ticket.expectedUxpVersion, state: 'active',
-      });
-      try { await this.persist(); } catch { this.journal.records.pop(); this.blocked = true; throw new Error('discovery-journal-write-failed'); }
-      return ticket;
-    }));
+    return this.runWrite(async () => {
+      assertWriterFenceToken(this.options.fenceToken);
+      return this.lock(async () => this.withActivationFileLock(async () => {
+        if (!this.enabled) throw new Error('discovery-disabled-or-journal-unavailable');
+        await this.reloadJournalForActivation();
+        if (this.pruneExpired()) await this.persistOrBlock();
+        if (this.hasUnresolvedRecords()) throw new Error('discovery-session-unresolved');
+        if (!this.allowRate('activation')) throw new Error('discovery-activation-rate-limited');
+        if (this.journal.records.length >= MAX_RECORDS) throw new Error('discovery-capacity-reached');
+        const ticket = createHostDiscoveryTicket(expectedHostVersion, expectedUxpVersion, this.now());
+        this.journal.records.push({
+          protocolVersion: ticket.protocolVersion, sessionId: ticket.sessionId, requestId: ticket.requestId,
+          credentialDigest: hostDiscoveryCredentialDigest(ticket.credential), issuedAt: ticket.issuedAt, expiresAt: ticket.expiresAt,
+          expectedHostVersion: ticket.expectedHostVersion, expectedUxpVersion: ticket.expectedUxpVersion, state: 'active',
+        });
+        try { await this.persist(); } catch (error) {
+          this.journal.records.pop();
+          if (isProjectWriterAuthorityError(error)) throw error;
+          this.blocked = true;
+          throw new Error('discovery-journal-write-failed');
+        }
+        return ticket;
+      }));
+    });
   }
   async accept(credential: unknown, raw: Buffer, rateKey = 'loopback'): Promise<DiscoveryAccept> {
-    assertWriterFenceToken(this.options.fenceToken);
-    try {
-      return await this.lock(async () => this.acceptLocked(credential, raw, rateKey));
-    } catch {
-      return refused('discovery-capacity-reached');
-    }
+    return this.runWrite(async () => {
+      assertWriterFenceToken(this.options.fenceToken);
+      try {
+        return await this.lock(async () => this.acceptLocked(credential, raw, rateKey));
+      } catch (error) {
+        if (isProjectWriterAuthorityError(error)) throw error;
+        return refused('discovery-capacity-reached');
+      }
+    });
   }
   private findMatchingActiveRecord(credential: unknown): DurableRecord | null {
     if (typeof credential !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(credential)) return null;
@@ -256,9 +235,14 @@ export class NativeDiscoverySessionStore {
     return { status: 'accepted-untrusted', sessionId: record.sessionId, classification: 'uxp-transport-discovery-untrusted-v1', nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
   }
   async rejectInput(credential: unknown, uncertain = false, rateKey = 'loopback'): Promise<void> {
-    assertWriterFenceToken(this.options.fenceToken);
-    try { await this.lock(() => this.rejectInputLocked(credential, uncertain, rateKey)); }
-    catch { /* bounded queue refusal is safe; persistence failures poison the store above */ }
+    await this.runWrite(async () => {
+      assertWriterFenceToken(this.options.fenceToken);
+      try { await this.lock(() => this.rejectInputLocked(credential, uncertain, rateKey)); }
+      catch (error) {
+        if (isProjectWriterAuthorityError(error)) throw error;
+        /* bounded queue refusal is safe; persistence failures poison the store above */
+      }
+    });
   }
   private async rejectInputLocked(credential: unknown, uncertain: boolean, rateKey: string): Promise<void> {
     if (!this.enabled || !this.allowRate(rateKey)) return;
@@ -270,14 +254,16 @@ export class NativeDiscoverySessionStore {
     await this.tryPersistRecordOrMarkUncertain(record);
   }
   async revoke(sessionId: string): Promise<boolean> {
-    assertWriterFenceToken(this.options.fenceToken);
-    return this.lock(async () => {
-      if (!this.enabled) return false;
-      await this.reloadJournalForActivation();
-      const record = this.journal.records.find((item) => item.sessionId === sessionId && item.state === 'active');
-      if (!record) return false;
-      record.state = 'revoked';
-      return this.tryPersistRecordOrMarkUncertain(record);
+    return this.runWrite(async () => {
+      assertWriterFenceToken(this.options.fenceToken);
+      return this.lock(async () => {
+        if (!this.enabled) return false;
+        await this.reloadJournalForActivation();
+        const record = this.journal.records.find((item) => item.sessionId === sessionId && item.state === 'active');
+        if (!record) return false;
+        record.state = 'revoked';
+        return this.tryPersistRecordOrMarkUncertain(record);
+      });
     });
   }
   async status(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
@@ -285,21 +271,30 @@ export class NativeDiscoverySessionStore {
       await this.reloadJournalForActivation();
       const record = this.journal.records.find((item) => item.sessionId === sessionId);
       if (!record) return null;
-      if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
-        record.state = 'expired';
-        await this.tryPersistRecordOrMarkUncertain(record);
-      }
-      return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
+      return { sessionId: record.sessionId, state: this.effectiveRecordState(record), expiresAt: record.expiresAt };
     });
   }
-  /** Safe owner-console recovery view. Never exposes ticket credentials, digests, report data, or version claims. */
+  /** Safe owner-console recovery view. Read-only: never writes to disk or mutates the journal. */
   async list(): Promise<Array<{ sessionId: string; state: DiscoveryState; expiresAt: string }>> {
     return this.lock(async () => {
       if (!this.ready || this.blocked) throw new Error('discovery-session-store-unavailable');
       await this.reloadJournalForActivation();
-      if (this.pruneExpired()) await this.persistOrBlock();
-      return this.journal.records.map(({ sessionId, state, expiresAt }) => ({ sessionId, state, expiresAt }));
+      const cutoff = this.now() - 60_000;
+      const visible: Array<{ sessionId: string; state: DiscoveryState; expiresAt: string }> = [];
+      for (const record of this.journal.records) {
+        const state = this.effectiveRecordState(record);
+        if (state === 'reconciliation-required' || Date.parse(record.expiresAt) > cutoff) {
+          visible.push({ sessionId: record.sessionId, state, expiresAt: record.expiresAt });
+        }
+      }
+      return visible;
     });
+  }
+  private effectiveRecordState(record: DurableRecord): DiscoveryState {
+    if (this.now() < Date.parse(record.expiresAt)) return record.state;
+    if (record.state === 'active') return 'expired';
+    if (record.state === 'request-dispatched') return 'reconciliation-required';
+    return record.state;
   }
   private hasUnresolvedRecords(): boolean {
     return this.journal.records.some((r) => r.state === 'active' || r.state === 'request-dispatched' || r.state === 'reconciliation-required');
@@ -343,8 +338,8 @@ export class NativeDiscoverySessionStore {
       content: JSON.stringify(this.journal),
       directoryPath: dir,
       fenceToken: this.options.fenceToken,
-      onBeforeRename: () => { this.options.fault?.('before-journal-rename'); },
-      onAfterRename: () => { this.options.fault?.('after-journal-rename'); },
+      onBeforeRename: async () => { await this.options.fault?.('before-journal-rename'); },
+      onAfterRename: async () => { await this.options.fault?.('after-journal-rename'); },
     });
   }
   private async reloadJournalForActivation(): Promise<void> {
@@ -358,13 +353,22 @@ export class NativeDiscoverySessionStore {
     }
   }
   private async withActivationFileLock<T>(fn: () => Promise<T>): Promise<T> {
-    const lockPath = `${this.journalPath}.activation-lock`;
-    const nonce = await acquireActivationLockHandle(lockPath);
     try {
-      return await fn();
-    } finally {
-      try { await releaseOwnedActivationLock(lockPath, nonce); }
-      catch { this.blocked = true; throw new Error('discovery-activation-lock-unavailable'); }
+      return await withFencedLockFile(
+        {
+          lockPath: `${this.journalPath}.activation-lock`,
+          fenceToken: this.options.fenceToken,
+          unavailableErrorMessage: 'discovery-activation-lock-unavailable',
+          ownerChangedErrorMessage: 'lock-owner-changed',
+        },
+        fn,
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === 'lock-owner-changed') {
+        this.blocked = true;
+        throw new Error('discovery-activation-lock-unavailable');
+      }
+      throw error;
     }
   }
   private async readOriginalOrEmpty(): Promise<string> {

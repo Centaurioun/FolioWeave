@@ -1,5 +1,6 @@
-import { constants } from 'node:fs';
-import { chmod, lstat, open, rename, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { constants, type Stats } from 'node:fs';
+import { chmod, link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
@@ -182,6 +183,142 @@ export function fencedSqliteTransaction<T>(options: FencedSqliteTransactionOptio
     throw error;
   }
   return result;
+}
+
+export interface FencedLinkNewFileOptions {
+  targetPath: string;
+  tempPath: string;
+  content: Buffer | string;
+  directoryPath?: string;
+  fenceToken?: WriterFenceToken;
+  mode?: number;
+  chmodBeforeLink?: number;
+  ignoreEexist?: boolean;
+  ignoreUnsupportedDirSync?: boolean;
+  onBeforeLink?: () => void | Promise<void>;
+}
+
+/**
+ * Writes `tempPath` (0o600, O_EXCL | O_NOFOLLOW), optionally chmods, fsyncs,
+ * re-verifies the active WriterFenceToken right before `link`, unlinks `tempPath`,
+ * and syncs the parent directory. Never overwrites an existing target.
+ */
+export async function fencedLinkNewFile(options: FencedLinkNewFileOptions): Promise<void> {
+  assertWriterFenceToken(options.fenceToken);
+  const mode = options.mode ?? 0o600;
+  const directoryPath = options.directoryPath ?? path.dirname(options.targetPath);
+  const handle = await open(
+    options.tempPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    mode,
+  );
+  try {
+    try {
+      await handle.writeFile(options.content);
+      if (options.chmodBeforeLink !== undefined) {
+        await handle.chmod(options.chmodBeforeLink);
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await options.onBeforeLink?.();
+    assertWriterFenceToken(options.fenceToken);
+    await link(options.tempPath, options.targetPath).catch((error: NodeJS.ErrnoException) => {
+      if (!(options.ignoreEexist && error.code === 'EEXIST')) throw error;
+    });
+  } finally {
+    await unlink(options.tempPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+  await syncDirectory(directoryPath, options.ignoreUnsupportedDirSync === true);
+}
+
+export interface FencedLockFileOptions {
+  lockPath: string;
+  fenceToken?: WriterFenceToken;
+  unavailableErrorMessage?: string;
+  ownerChangedErrorMessage?: string;
+  onBeforeUnlink?: () => void | Promise<void>;
+}
+
+function isOwnedPrivateDirectory(stat: Stats): boolean {
+  const uidMatches = typeof process.getuid !== 'function' || stat.uid === process.getuid();
+  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && uidMatches;
+}
+
+async function acquireFencedLockHandle(options: FencedLockFileOptions): Promise<string> {
+  assertWriterFenceToken(options.fenceToken);
+  const unavailable = options.unavailableErrorMessage ?? 'fenced-lock-unavailable';
+  const dir = path.dirname(options.lockPath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const dirStat = await lstat(dir);
+  if (!isOwnedPrivateDirectory(dirStat)) throw new Error(unavailable);
+  const nonce = randomBytes(16).toString('hex');
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(
+      options.lockPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+  } catch {
+    throw new Error(unavailable);
+  }
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, nonce }));
+    await handle.sync();
+  } catch {
+    await handle.close().catch(() => undefined);
+    await unlink(options.lockPath).catch(() => undefined);
+    throw new Error(unavailable);
+  }
+  await handle.close();
+  return nonce;
+}
+
+async function releaseFencedLockHandle(options: FencedLockFileOptions, nonce: string): Promise<void> {
+  const read = await open(options.lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let current: { pid?: number; nonce?: string };
+  try {
+    current = JSON.parse(await read.readFile('utf8')) as { pid?: number; nonce?: string };
+  } finally {
+    await read.close();
+  }
+  if (current.pid !== process.pid || current.nonce !== nonce) {
+    throw new Error(options.ownerChangedErrorMessage ?? 'lock-owner-changed');
+  }
+  await options.onBeforeUnlink?.();
+  assertWriterFenceToken(options.fenceToken);
+  await unlink(options.lockPath);
+}
+
+/**
+ * Acquires a private exclusive lock file under WriterFenceToken verification,
+ * runs `fn`, verifies lock ownership and active fence token, and unlinks the lock.
+ */
+export async function withFencedLockFile<T>(
+  options: FencedLockFileOptions,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const nonce = await acquireFencedLockHandle(options);
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  try {
+    return await fn();
+  } catch (error) {
+    primaryError = error;
+    hasPrimaryError = true;
+    throw error;
+  } finally {
+    try {
+      await releaseFencedLockHandle(options, nonce);
+    } catch (releaseError) {
+      if (!hasPrimaryError) throw releaseError;
+      void primaryError;
+    }
+  }
 }
 
 async function syncDirectory(directoryPath: string, ignoreUnsupported: boolean): Promise<void> {

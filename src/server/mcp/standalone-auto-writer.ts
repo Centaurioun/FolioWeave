@@ -8,6 +8,7 @@ import {
 } from '../../../r01/server-startup-helpers.ts';
 import { applyAutomaticProposal } from '../agent-proposal-actions.ts';
 import { localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
+import { createFencedStorageFacade } from '../fenced-storage-facade.ts';
 import { ProjectRepository } from '../repository.ts';
 import {
   assertProjectRepositoryWritable,
@@ -64,6 +65,12 @@ export async function executeStandaloneAutoDraft(
     await repository.ensureInitialized();
     const writerFenceToken = getLeaseWriterFenceToken(leaseAttempt.lease);
     const executionAuthorityRoot = resolveDefaultExecutionAuthorityRoot(root);
+    const fencedStorage = createFencedStorageFacade({
+      repository,
+      dataRoot: root,
+      executionAuthorityRoot,
+      fenceToken: writerFenceToken,
+    });
     await initializeAutoModeAuthority({
       dataRoot: root,
       executionAuthorityRoot,
@@ -96,6 +103,7 @@ export async function executeStandaloneAutoDraft(
       archive: persistCommittedSourceArtifact,
       composition,
       requestId,
+      proposalWriter: fencedStorage.proposals,
     });
     return await proposalStatus(root, requestId);
   } finally {

@@ -27,6 +27,7 @@ import {
   type ProposalReceipt,
 } from '../../packages/contracts/src/agent-proposals.ts';
 import { proposalStatus, enqueueProposal, loadProposal, claimProposal, finishProposal, lifetime, pendingProposals } from './agent-proposal-store.ts';
+import type { FencedProposalWriter } from './fenced-storage-facade.ts';
 import {
   applyAutomaticProposal,
   applyProposal,
@@ -47,6 +48,26 @@ export interface ProposalRouteContext {
   archive: ArchiveSource;
   composition: IssueCompositionService;
   actor: ProposalActor;
+  proposalWriter?: FencedProposalWriter;
+}
+
+function enqueueProposalInContext(ctx: ProposalRouteContext, value: Parameters<typeof enqueueProposal>[1]) {
+  return ctx.proposalWriter ? ctx.proposalWriter.enqueue(value) : enqueueProposal(ctx.root, value);
+}
+
+function claimProposalInContext(
+  ctx: ProposalRouteContext,
+  requestId: string,
+  actorId: string,
+  decision: string,
+) {
+  return ctx.proposalWriter
+    ? ctx.proposalWriter.claim(requestId, actorId, decision)
+    : claimProposal(ctx.root, requestId, actorId, decision);
+}
+
+function finishProposalInContext(ctx: ProposalRouteContext, receipt: ProposalReceipt) {
+  return ctx.proposalWriter ? ctx.proposalWriter.finish(receipt) : finishProposal(ctx.root, receipt);
 }
 
 export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
@@ -165,7 +186,7 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     if (hasExistingIssuePlan(ctx.repo, action.projectId, plan)) {
       return res.status(409).json({ error: 'ISSUE_EXISTS' });
     }
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposalInContext(ctx, { version: 1, requestKey, created: Date.now(), before, action });
     if (CLOSED_STATES.has(result.state)) return res.status(409).json({ error: 'REVIEW_CLOSED' });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_CHANGED' });
     const unchanged = await isPendingBaselineUnchanged(ctx, req, {
@@ -192,7 +213,7 @@ async function enqueueAndVerifyPendingDigest(
   },
 ): Promise<string | null> {
   const before = proposalBaseline(ctx.repo, input.action);
-  const result = await enqueueProposal(ctx.root, {
+  const result = await enqueueProposalInContext(ctx, {
     version: 1,
     requestKey: input.requestKey,
     before,
@@ -266,7 +287,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     const { digest, review } = prepareImagePlan(ctx.repo, draft);
     const action = { ...draft, digest, kind: 'plan_images' as const };
     const before = proposalBaseline(ctx.repo, action);
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposalInContext(ctx, { version: 1, requestKey, created: Date.now(), before, action });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     const proposal = await loadProposal(ctx.root, result.requestId);
     if (!isImageProposalStable(ctx, req, { actorId: auth.actorId, before, digest, proposal, action })) {
@@ -482,12 +503,12 @@ async function processProposalDecision(
   }
   const claimAction =
     choice === 'accept' && typography ? 'accept-template-typography-' + typography : choice;
-  const proposal = await claimProposal(ctx.root, requestId, input.actorId, claimAction);
+  const proposal = await claimProposalInContext(ctx, requestId, input.actorId, claimAction);
   const receipt: ProposalReceipt =
     choice === 'accept'
       ? await executeAcceptedDecision(ctx, req, { actorId: input.actorId, requestId, proposal })
       : { requestId, state: 'declined' };
-  return res.json(await finishProposal(ctx.root, receipt));
+  return res.json(await finishProposalInContext(ctx, receipt));
 }
 
 function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContext): void {
@@ -546,8 +567,17 @@ export function registerProposalRoutes(
   archive: ArchiveSource,
   composition: IssueCompositionService,
   actor: ProposalActor,
+  proposalWriter?: FencedProposalWriter,
 ) {
-  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  const ctx: ProposalRouteContext = {
+    repo,
+    root,
+    inbox,
+    archive,
+    composition,
+    actor,
+    ...(proposalWriter ? { proposalWriter } : {}),
+  };
   if (app.locals.automaticLocal) {
     app.get('/api/editor-proposals/:id/status', async (req, res) => {
       if (!actor(req)) return res.sendStatus(401);
@@ -646,6 +676,7 @@ async function runDrainLocalDraftQueue(
       composition: ctx.composition,
       requestId,
       retireStale,
+      ...(ctx.proposalWriter ? { proposalWriter: ctx.proposalWriter } : {}),
     });
     summary.processed += 1;
     if (outcome.state === 'applied') summary.applied += 1;

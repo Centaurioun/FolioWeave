@@ -18,11 +18,9 @@ import {
   type VerifyNativePublishingApproval,
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import { editorialDelivery } from '../../src/server/editorial-delivery.ts';
-import { recordNativeDelivery } from '../../src/server/native-issue-delivery.ts';
 import { compileArticleForComposition } from '../../src/server/compiled-manuscript-composition.ts';
 import { ExecutionCoordinator } from '../../src/server/execution-coordinator.ts';
 import { createCoordinatedNativeWorker } from '../../src/server/coordinated-native-worker.ts';
-import { materializeExecutionInput } from '../../src/server/execution-input-materializer.ts';
 import { createExecutionDispatchFence } from '../../src/server/execution-dispatch-fence.ts';
 import type { ServerRouteContext } from '../server-context.ts';
 import {
@@ -378,7 +376,7 @@ export async function executeAuthorityRun(
 
   const worker = createCoordinatedNativeWorker<ExecutionProjection>({
     trustedDataRoot: executionAuthorityRoot,
-    onDelivery: (receipt) => recordNativeDelivery(executionAuthorityRoot, approvalHmacKey, receipt),
+    onDelivery: (receipt) => ctx.fencedStorage.recordNativeDelivery(approvalHmacKey, receipt),
     verifyApproval,
     resolveRequest: async (execution) => {
       const descriptor = execution.scope.descriptor;
@@ -395,8 +393,8 @@ export async function executeAuthorityRun(
 
       const workspaceRoot = realpathSync(executionAuthorityRoot);
       const [docxPath, composedIdmlPath] = await Promise.all([
-        materializeExecutionInput(workspaceRoot, docx, resolved.native.nativeSourceDocxSha256, 'docx'),
-        materializeExecutionInput(workspaceRoot, composed, resolved.native.nativeComposedIdmlSha256, 'idml'),
+        ctx.fencedStorage.materializeExecutionInput(docx, resolved.native.nativeSourceDocxSha256, 'docx', { workspaceRoot }),
+        ctx.fencedStorage.materializeExecutionInput(composed, resolved.native.nativeComposedIdmlSha256, 'idml', { workspaceRoot }),
       ]);
       const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
       const { approval, admissionClaim } = buildApprovalAndClaim({

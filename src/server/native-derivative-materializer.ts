@@ -22,6 +22,7 @@ export interface NativeDerivativeMaterializerOptions {
   /** Deterministic fault points used by focused filesystem-safety tests. */
   fault?: (point: 'before-temp-write' | 'after-temp-write' | 'before-temp-chmod' | 'after-temp-chmod' | 'before-temp-sync' | 'after-temp-sync', tempPath: string) => void | Promise<void>;
   fenceToken?: WriterFenceToken;
+  runWrite?: <T>(operation: () => Promise<T>) => Promise<T>;
 }
 
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -88,6 +89,11 @@ export class NativeDerivativeMaterializer {
   }
 
   async materialize(artifactId: string): Promise<MaterializedDerivative> {
+    const run = this.options.runWrite ?? (<T>(fn: () => Promise<T>) => fn());
+    return run(() => this.materializeFenced(artifactId));
+  }
+
+  private async materializeFenced(artifactId: string): Promise<MaterializedDerivative> {
     assertWriterFenceToken(this.options.fenceToken);
     const { derivative, source, job, bytes } = await this.loadAndValidateLineage(artifactId);
     const root = await this.ensurePrivateWorkspaceRoot();

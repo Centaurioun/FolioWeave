@@ -280,6 +280,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       persistCommittedSourceArtifact,
       issueCompositionService,
       (req) => localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId,
+      ctx.fencedStorage.proposals,
     );
   }
 
