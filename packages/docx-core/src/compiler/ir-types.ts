@@ -29,6 +29,20 @@ export const DocxFidelityRunFormattingSchema = z.object({
 
 export type DocxFidelityRunFormatting = z.infer<typeof DocxFidelityRunFormattingSchema>;
 
+export const DocxFidelityRunFormattingHintsSchema = z.object({
+  smallCaps: z.boolean().optional(),
+  allCaps: z.boolean().optional(),
+  vertAlign: z.enum(['superscript', 'subscript', 'baseline']).optional(),
+  color: z.string().optional(),
+  highlight: z.string().optional(),
+  fontHint: z.string().optional(),
+  fontSizeHalfPoints: z.number().int().positive().optional(),
+  rtl: z.boolean().optional(),
+  complexScript: z.boolean().optional(),
+});
+
+export type DocxFidelityRunFormattingHints = z.infer<typeof DocxFidelityRunFormattingHintsSchema>;
+
 export const DocxFidelityRunSchema = z.object({
   id: z.string(),
   sourceOrder: z.number().int().nonnegative(),
@@ -38,6 +52,7 @@ export const DocxFidelityRunSchema = z.object({
   startCodePoint: z.number().int().nonnegative(),
   endCodePoint: z.number().int().nonnegative(),
   formatting: DocxFidelityRunFormattingSchema,
+  formattingHints: DocxFidelityRunFormattingHintsSchema.optional(),
   revision: z.enum(['accepted-insertion', 'deletion']).nullable().optional(),
 });
 
@@ -133,6 +148,25 @@ export type DocxFidelityMediaOccurrence = z.infer<typeof DocxFidelityMediaOccurr
 export const MergeStateSchema = z.enum(['none', 'restart', 'continue']);
 export type MergeState = z.infer<typeof MergeStateSchema>;
 
+const indexValue = z.number().int().nonnegative();
+const cellNote = z.object({
+  kind:z.enum(['footnote','endnote']), noteId:z.string(), anchorUtf16:indexValue,
+  contentOrder:indexValue, paragraphIndex:indexValue, sourcePath:z.string(), tableCoordinates:z.array(indexValue),
+});
+const cellParagraph = z.object({
+  sourceOrder:indexValue, contentOrder:indexValue, sourcePath:z.string(), text:z.string(),
+  isEmpty:z.boolean(), noteReferences:z.array(cellNote),
+});
+const cellMap = z.object({
+  cellPath:z.string(),tablePath:z.string(),nestingDepth:indexValue,rowIndex:indexValue,cellIndex:indexValue,
+  gridStart:indexValue,gridEnd:indexValue,gridSpan:z.number().int().positive(),rowSpan:indexValue,
+  horizontalMerge:MergeStateSchema,verticalMerge:MergeStateSchema,mergeOriginCellPath:z.string().nullable(),
+  isEmpty:z.boolean(),text:z.string(),sourceOrderPath:z.array(indexValue),
+  contentOrder:z.array(z.object({kind:z.enum(['paragraph','table']),sourceOrder:indexValue,sourcePath:z.string()})),
+  paragraphs:z.array(cellParagraph),nestedTablePaths:z.array(z.string()),noteReferences:z.array(cellNote),
+  mappingStatus:z.enum(['mapped','ambiguous']),ambiguousReasons:z.array(z.string()),
+});
+
 export const PreparedDocxTableCellSchema: z.ZodType<PreparedDocxTableCell> = z.lazy(() =>
   z.object({
     sourceOrder: z.number().int().nonnegative(),
@@ -148,6 +182,8 @@ export const PreparedDocxTableCellSchema: z.ZodType<PreparedDocxTableCell> = z.l
       }),
     ),
     nestedTables: z.array(PreparedDocxTableSchema),
+    cellPath:z.string().optional(), rowSpan:indexValue.optional(), mergeOriginCellPath:z.string().nullable().optional(),
+    isEmpty:z.boolean().optional(), paragraphs:z.array(cellParagraph).optional(), noteReferences:z.array(cellNote).optional(),
   }),
 );
 
@@ -155,6 +191,8 @@ export const PreparedDocxTableSchema: z.ZodType<PreparedDocxTable> = z.lazy(() =
   z.object({
     classification: z.enum(['preparation-ready', 'review-required', 'unsupported']),
     nativePlacement: z.literal('blocked-goal-a'),
+    gridColumnCount:indexValue.optional(),cellSourceMap:z.array(cellMap).optional(),
+    headerRowIndices: z.array(indexValue).optional(),
     rows: z.array(
       z.object({
         sourceOrder: z.number().int().nonnegative(),
@@ -297,6 +335,9 @@ export const DocxMediaAssetSchema = z.object({
   sourceTargets: z.array(z.string()),
   occurrences: z.array(DocxFidelityMediaOccurrenceSchema),
   captions: z.array(DocxMediaCaptionCandidateSchema),
+  altText: z.string().nullable().optional(),
+  objectTitle: z.string().nullable().optional(),
+  objectName: z.string().nullable().optional(),
   rights: z.object({
     status: z.enum(['unknown', 'cleared', 'restricted']),
     rightsHolder: z.string().nullable(),

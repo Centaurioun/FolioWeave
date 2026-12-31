@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { CanonicalProofKindSchema } from '../../contracts/src/index.ts';
+import {
+  PrintVisualPreflightReportSchema,
+  type PreflightCheckStatus,
+  type PrintVisualPreflightReport,
+} from './print-visual-preflight.ts';
+
+export * from './print-visual-preflight.ts';
 
 const IdSchema = z.string().min(1).max(128);
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -135,477 +142,6 @@ export function verifyHumanEditorialReviewRecord(
 }
 
 // ============================================================================
-// FW-5.4.1 & FW-5.4.2 — Honest Print / PDF-UA / CMYK / Font EULA (fsType) Preflight
-// ============================================================================
-
-export const PreflightCheckStatusSchema = z.enum(['PASS', 'FAIL', 'NOT_TESTED']);
-export type PreflightCheckStatus = z.infer<typeof PreflightCheckStatusSchema>;
-
-/** OpenType OS/2 fsType bit 1: Restricted License embedding. */
-export const OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT = 0x0002;
-
-export const FontEmbeddingAuditInputSchema = z
-  .object({
-    fontName: z.string().min(1).max(256),
-    postScriptName: z.string().min(1).max(256).optional(),
-    embedded: z.boolean().nullable().optional(),
-    subset: z.boolean().nullable().optional(),
-    /** OpenType OS/2 fsType bitmask (0..65535). Null/undefined when font binary is unavailable. */
-    fsType: z.number().int().min(0).max(0xffff).nullable().optional(),
-    eulaVerified: z.boolean().nullable().optional(),
-  })
-  .strict();
-export type FontEmbeddingAuditInput = z.infer<typeof FontEmbeddingAuditInputSchema>;
-
-export const BleedMeasurementSchema = z
-  .object({
-    top: z.number().finite().nonnegative(),
-    right: z.number().finite().nonnegative(),
-    bottom: z.number().finite().nonnegative(),
-    left: z.number().finite().nonnegative(),
-  })
-  .strict();
-
-export const PrintVisualPreflightInputSchema = z
-  .object({
-    assertedPrintReady: z.boolean().default(false),
-    nativePdfBinaryAvailable: z.boolean().default(false),
-    nativeFontBinariesAvailable: z.boolean().default(false),
-    bleedMm: BleedMeasurementSchema.nullable().optional(),
-    requiredBleedMm: z.number().finite().positive().default(3),
-    colorSpace: z.enum(['CMYK', 'RGB', 'DeviceN', 'Gray', 'unknown']).optional(),
-    iccProfileVerified: z.boolean().nullable().optional(),
-    outputIntentProfile: z.string().min(1).max(256).nullable().optional(),
-    pdfUaTagged: z.boolean().nullable().optional(),
-    altTextComplete: z.boolean().nullable().optional(),
-    missingAltTextCount: z.number().int().nonnegative().nullable().optional(),
-    fonts: z.array(FontEmbeddingAuditInputSchema).optional(),
-    effectiveImageDpiMin: z.number().finite().positive().nullable().optional(),
-    requiredImageDpiMin: z.number().finite().positive().default(300),
-  })
-  .strict();
-export type PrintVisualPreflightInput = z.input<typeof PrintVisualPreflightInputSchema>;
-
-export const CANONICAL_PREFLIGHT_CHECK_IDS = Object.freeze([
-  'bleed',
-  'color-cmyk-icc',
-  'pdf-ua-tags',
-  'pdf-ua-alt-text',
-  'font-embedding-and-eula-fstype',
-  'effective-image-resolution',
-] as const);
-
-export const PreflightCheckResultSchema = z
-  .object({
-    checkId: z.enum(CANONICAL_PREFLIGHT_CHECK_IDS),
-    status: PreflightCheckStatusSchema,
-    blocking: z.boolean(),
-    reason: z.string().min(1).max(1000),
-    measured: z.record(z.string(), z.unknown()).optional(),
-  })
-  .strict();
-export type PreflightCheckResult = z.infer<typeof PreflightCheckResultSchema>;
-
-function matchesExactIdSet(actual: readonly string[], expected: readonly string[]): boolean {
-  if (actual.length !== expected.length) {
-    return false;
-  }
-  const actualSet = new Set(actual);
-  if (actualSet.size !== actual.length) {
-    return false;
-  }
-  return expected.every((id) => actualSet.has(id));
-}
-
-export const PrintVisualPreflightReportSchema = z
-  .object({
-    schemaVersion: z.literal('1.0.0'),
-    overallStatus: PreflightCheckStatusSchema,
-    assertedPrintReady: z.boolean(),
-    printReady: z.boolean(),
-    nativePdfBinaryAvailable: z.boolean(),
-    nativeFontBinariesAvailable: z.boolean(),
-    checks: z.array(PreflightCheckResultSchema).min(1),
-    blockingFailures: z.array(z.string()),
-    notTestedChecks: z.array(z.string()),
-  })
-  .strict()
-  .superRefine((report, ctx) => {
-    const seenCheckIds = new Set<string>();
-    const failIds: string[] = [];
-    const notTestedIds: string[] = [];
-
-    for (let i = 0; i < report.checks.length; i++) {
-      const check = report.checks[i];
-      if (seenCheckIds.has(check.checkId)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['checks', i, 'checkId'],
-          message: `Duplicate preflight checkId: ${check.checkId}.`,
-        });
-      }
-      seenCheckIds.add(check.checkId);
-
-      if (check.status === 'FAIL') {
-        failIds.push(check.checkId);
-      } else if (check.status === 'NOT_TESTED') {
-        notTestedIds.push(check.checkId);
-      } else if (check.blocking) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['checks', i, 'blocking'],
-          message: `Passing preflight check "${check.checkId}" cannot be marked blocking.`,
-        });
-      }
-    }
-
-    if (!matchesExactIdSet(report.blockingFailures, failIds)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['blockingFailures'],
-        message: 'blockingFailures must match all FAIL check IDs without duplicates.',
-      });
-    }
-
-    if (!matchesExactIdSet(report.notTestedChecks, notTestedIds)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['notTestedChecks'],
-        message: 'notTestedChecks must match all NOT_TESTED check IDs without duplicates.',
-      });
-    }
-
-    if (report.overallStatus === 'NOT_TESTED' && failIds.length > 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['overallStatus'],
-        message: 'overallStatus="NOT_TESTED" cannot be asserted when FAIL checks exist.',
-      });
-    }
-
-    if (report.overallStatus === 'PASS' || report.printReady) {
-      if (report.overallStatus !== 'PASS') {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['printReady'],
-          message: 'printReady=true requires overallStatus="PASS".',
-        });
-      }
-      if (!report.nativePdfBinaryAvailable) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['nativePdfBinaryAvailable'],
-          message: 'Preflight PASS and printReady=true require nativePdfBinaryAvailable=true.',
-        });
-      }
-      if (!report.nativeFontBinariesAvailable) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['nativeFontBinariesAvailable'],
-          message: 'Preflight PASS and printReady=true require nativeFontBinariesAvailable=true.',
-        });
-      }
-      if (report.blockingFailures.length > 0) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['blockingFailures'],
-          message: 'Preflight PASS and printReady=true cannot have blockingFailures.',
-        });
-      }
-      if (report.notTestedChecks.length > 0) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['notTestedChecks'],
-          message: 'Preflight PASS and printReady=true cannot have notTestedChecks.',
-        });
-      }
-      if (report.checks.some((check) => check.status !== 'PASS' || check.blocking)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['checks'],
-          message: 'Preflight PASS and printReady=true require every check to have status="PASS" and blocking=false.',
-        });
-      }
-      for (const requiredCheckId of CANONICAL_PREFLIGHT_CHECK_IDS) {
-        if (!seenCheckIds.has(requiredCheckId)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['checks'],
-            message: `Preflight PASS and printReady=true require canonical check "${requiredCheckId}".`,
-          });
-        }
-      }
-    }
-  });
-export type PrintVisualPreflightReport = z.infer<typeof PrintVisualPreflightReportSchema>;
-
-export function evaluatePrintVisualPreflight(rawInput: PrintVisualPreflightInput): PrintVisualPreflightReport {
-  const input = PrintVisualPreflightInputSchema.parse(rawInput);
-  const checks: PreflightCheckResult[] = [];
-
-  // 1. Bleed
-  if (input.bleedMm == null) {
-    checks.push({
-      checkId: 'bleed',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'Missing bleed measurement while artifact is asserted as print-ready.'
-        : 'Bleed box measurement not available (native PDF binary unavailable or unmeasured).',
-    });
-  } else {
-    const { top, right, bottom, left } = input.bleedMm;
-    const minBleed = Math.min(top, right, bottom, left);
-    const ok = minBleed >= input.requiredBleedMm;
-    if (!ok) {
-      checks.push({
-        checkId: 'bleed',
-        status: 'FAIL',
-        blocking: true,
-        reason: `Insufficient bleed: min=${minBleed}mm is below required ${input.requiredBleedMm}mm.`,
-        measured: { top, right, bottom, left, requiredBleedMm: input.requiredBleedMm },
-      });
-    } else if (input.nativePdfBinaryAvailable) {
-      checks.push({
-        checkId: 'bleed',
-        status: 'PASS',
-        blocking: false,
-        reason: `All bleed sides meet minimum ${input.requiredBleedMm}mm (min=${minBleed}mm).`,
-        measured: { top, right, bottom, left, requiredBleedMm: input.requiredBleedMm },
-      });
-    } else {
-      checks.push({
-        checkId: 'bleed',
-        status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-        blocking: input.assertedPrintReady,
-        reason: input.assertedPrintReady
-          ? 'Native PDF binary unavailable; bleed measurement cannot be verified for print readiness.'
-          : 'Native PDF binary unavailable; bleed box measurement was not verified.',
-        measured: {
-          top,
-          right,
-          bottom,
-          left,
-          requiredBleedMm: input.requiredBleedMm,
-          nativePdfBinaryAvailable: false,
-        },
-      });
-    }
-  }
-
-  // 2. CMYK / ICC profile
-  if (!input.nativePdfBinaryAvailable && input.colorSpace === undefined && input.iccProfileVerified == null && !input.outputIntentProfile) {
-    checks.push({
-      checkId: 'color-cmyk-icc',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'Cannot assert print-ready without verified CMYK color space and ICC output intent profile.'
-        : 'Native PDF binary unavailable; CMYK/ICC profile inspection was not performed.',
-    });
-  } else {
-    const hasCmyk = input.colorSpace === 'CMYK';
-    const hasVerifiedIcc = input.iccProfileVerified === true && Boolean(input.outputIntentProfile);
-    if (hasCmyk && hasVerifiedIcc && input.nativePdfBinaryAvailable) {
-      checks.push({
-        checkId: 'color-cmyk-icc',
-        status: 'PASS',
-        blocking: false,
-        reason: `Verified CMYK color space with ICC profile "${input.outputIntentProfile}".`,
-        measured: { colorSpace: input.colorSpace, outputIntentProfile: input.outputIntentProfile, iccProfileVerified: true },
-      });
-    } else if (!input.assertedPrintReady && !input.nativePdfBinaryAvailable && input.colorSpace !== 'RGB' && input.iccProfileVerified !== false) {
-      checks.push({
-        checkId: 'color-cmyk-icc',
-        status: 'NOT_TESTED',
-        blocking: false,
-        reason: 'Native PDF binary unavailable; CMYK/ICC profile cannot be verified.',
-        measured: { colorSpace: input.colorSpace ?? 'unknown', iccProfileVerified: input.iccProfileVerified ?? null },
-      });
-    } else {
-      checks.push({
-        checkId: 'color-cmyk-icc',
-        status: 'FAIL',
-        blocking: true,
-        reason: 'Color space is not verified CMYK or ICC output intent profile is missing/unverified.',
-        measured: {
-          colorSpace: input.colorSpace ?? 'unknown',
-          iccProfileVerified: input.iccProfileVerified ?? null,
-          outputIntentProfile: input.outputIntentProfile ?? null,
-          nativePdfBinaryAvailable: input.nativePdfBinaryAvailable,
-        },
-      });
-    }
-  }
-
-  // 3. PDF/UA structure tags
-  if (input.pdfUaTagged === false) {
-    checks.push({
-      checkId: 'pdf-ua-tags',
-      status: 'FAIL',
-      blocking: true,
-      reason: 'PDF/UA structure tagging metadata is missing (pdfUaTagged=false).',
-      measured: { pdfUaTagged: false },
-    });
-  } else if (input.pdfUaTagged === true && input.nativePdfBinaryAvailable) {
-    checks.push({
-      checkId: 'pdf-ua-tags',
-      status: 'PASS',
-      blocking: false,
-      reason: 'PDF/UA structure tag metadata verified.',
-      measured: { pdfUaTagged: true },
-    });
-  } else {
-    checks.push({
-      checkId: 'pdf-ua-tags',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'PDF/UA structure tag metadata cannot be verified as present.'
-        : 'Native PDF binary unavailable; PDF/UA structure tags were not inspected.',
-    });
-  }
-
-  // 4. PDF/UA alt-text metadata
-  const missingAlt = input.missingAltTextCount ?? 0;
-  if (input.altTextComplete === false || missingAlt > 0) {
-    checks.push({
-      checkId: 'pdf-ua-alt-text',
-      status: 'FAIL',
-      blocking: true,
-      reason: missingAlt > 0
-        ? `PDF/UA alt-text incomplete: ${missingAlt} figure(s) missing alternative text.`
-        : 'PDF/UA alt-text metadata is marked incomplete.',
-      measured: { altTextComplete: input.altTextComplete ?? false, missingAltTextCount: missingAlt },
-    });
-  } else if (input.altTextComplete === true && input.nativePdfBinaryAvailable) {
-    checks.push({
-      checkId: 'pdf-ua-alt-text',
-      status: 'PASS',
-      blocking: false,
-      reason: 'PDF/UA figure alt-text metadata verified complete.',
-      measured: { altTextComplete: true, missingAltTextCount: 0 },
-    });
-  } else {
-    checks.push({
-      checkId: 'pdf-ua-alt-text',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'PDF/UA alt-text metadata is unverified for print/accessibility readiness.'
-        : 'Native PDF binary unavailable; PDF/UA alt-text metadata was not inspected.',
-    });
-  }
-
-  // 5. Font embedding & EULA / OpenType OS/2 fsType
-  const fonts = input.fonts ?? [];
-  const fontFailures: string[] = [];
-  let fontUnmeasured = false;
-
-  for (const font of fonts) {
-    if (font.embedded === false) {
-      fontFailures.push(`${font.fontName}: not embedded`);
-    }
-    if (typeof font.fsType === 'number' && (font.fsType & OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT) !== 0) {
-      fontFailures.push(`${font.fontName}: restricted fsType license bit (0x${font.fsType.toString(16)})`);
-    }
-    if (font.eulaVerified === false) {
-      fontFailures.push(`${font.fontName}: EULA not verified for distribution/print`);
-    }
-    if (font.embedded == null || font.fsType == null || font.eulaVerified == null) {
-      fontUnmeasured = true;
-    }
-  }
-
-  if (fontFailures.length > 0) {
-    checks.push({
-      checkId: 'font-embedding-and-eula-fstype',
-      status: 'FAIL',
-      blocking: true,
-      reason: `Font embedding/license check failed: ${fontFailures.join('; ')}.`,
-      measured: { fontCount: fonts.length, failures: fontFailures },
-    });
-  } else if (!input.nativeFontBinariesAvailable || fonts.length === 0 || fontUnmeasured) {
-    checks.push({
-      checkId: 'font-embedding-and-eula-fstype',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'Font binaries, embedding flags, fsType bitmasks, or EULA verification are incomplete.'
-        : 'Native font binaries unavailable or fsType/EULA metadata absent; font check NOT_TESTED.',
-      measured: { fontCount: fonts.length, nativeFontBinariesAvailable: input.nativeFontBinariesAvailable },
-    });
-  } else {
-    checks.push({
-      checkId: 'font-embedding-and-eula-fstype',
-      status: 'PASS',
-      blocking: false,
-      reason: `All ${fonts.length} font(s) embedded with permissible fsType and verified EULA.`,
-      measured: { fontCount: fonts.length },
-    });
-  }
-
-  // 6. Effective image resolution
-  if (input.effectiveImageDpiMin == null) {
-    checks.push({
-      checkId: 'effective-image-resolution',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'Effective image DPI is unmeasured while asserted print-ready.'
-        : 'Native PDF binary unavailable; effective image DPI was not measured.',
-    });
-  } else if (input.effectiveImageDpiMin < input.requiredImageDpiMin) {
-    checks.push({
-      checkId: 'effective-image-resolution',
-      status: 'FAIL',
-      blocking: true,
-      reason: `Effective image resolution ${input.effectiveImageDpiMin} DPI is below minimum ${input.requiredImageDpiMin} DPI.`,
-      measured: { effectiveImageDpiMin: input.effectiveImageDpiMin, requiredImageDpiMin: input.requiredImageDpiMin },
-    });
-  } else if (input.nativePdfBinaryAvailable) {
-    checks.push({
-      checkId: 'effective-image-resolution',
-      status: 'PASS',
-      blocking: false,
-      reason: `Effective image resolution ${input.effectiveImageDpiMin} DPI meets minimum ${input.requiredImageDpiMin} DPI.`,
-      measured: { effectiveImageDpiMin: input.effectiveImageDpiMin, requiredImageDpiMin: input.requiredImageDpiMin },
-    });
-  } else {
-    checks.push({
-      checkId: 'effective-image-resolution',
-      status: input.assertedPrintReady ? 'FAIL' : 'NOT_TESTED',
-      blocking: input.assertedPrintReady,
-      reason: input.assertedPrintReady
-        ? 'Native PDF binary unavailable; effective image DPI cannot be verified for print readiness.'
-        : 'Native PDF binary unavailable; effective image DPI was not verified.',
-      measured: {
-        effectiveImageDpiMin: input.effectiveImageDpiMin,
-        requiredImageDpiMin: input.requiredImageDpiMin,
-        nativePdfBinaryAvailable: false,
-      },
-    });
-  }
-
-  const blockingFailures = checks.filter((c) => c.status === 'FAIL').map((c) => c.checkId);
-  const notTestedChecks = checks.filter((c) => c.status === 'NOT_TESTED').map((c) => c.checkId);
-  const overallStatus: PreflightCheckStatus =
-    blockingFailures.length > 0 ? 'FAIL' : notTestedChecks.length > 0 ? 'NOT_TESTED' : 'PASS';
-
-  return PrintVisualPreflightReportSchema.parse({
-    schemaVersion: '1.0.0',
-    overallStatus,
-    assertedPrintReady: input.assertedPrintReady,
-    printReady: overallStatus === 'PASS' && blockingFailures.length === 0,
-    nativePdfBinaryAvailable: input.nativePdfBinaryAvailable,
-    nativeFontBinariesAvailable: input.nativeFontBinariesAvailable,
-    checks,
-    blockingFailures,
-    notTestedChecks,
-  });
-}
-
-// ============================================================================
 // FW-5.3.1 — Offline Verification Proof Bundle (FW-03-006)
 // ============================================================================
 
@@ -649,13 +185,15 @@ const OfflineProofBundleCoreSchema = z
   })
   .strict();
 
-function refineOfflineProofBundle(
-  bundle: z.infer<typeof OfflineProofBundleCoreSchema>,
+type OfflineProofBundleCore = z.infer<typeof OfflineProofBundleCoreSchema>;
+
+function checkUniqueManifestPaths(
+  artifacts: OfflineProofBundleCore['artifacts'],
   ctx: z.RefinementCtx,
 ): void {
   const seenPaths = new Set<string>();
-  for (let i = 0; i < bundle.artifacts.length; i++) {
-    const entry = bundle.artifacts[i];
+  for (let i = 0; i < artifacts.length; i++) {
+    const entry = artifacts[i];
     if (seenPaths.has(entry.path)) {
       ctx.addIssue({
         code: 'custom',
@@ -665,7 +203,12 @@ function refineOfflineProofBundle(
     }
     seenPaths.add(entry.path);
   }
+}
 
+function checkHonestProofClassification(
+  bundle: OfflineProofBundleCore,
+  ctx: z.RefinementCtx,
+): void {
   // Honest proof classification: never allow forged native claims on structural/source-pdf/mock outputs.
   if (bundle.proofKind === 'native-app-verified' && bundle.rendererKind !== 'native-indesign') {
     ctx.addIssue({
@@ -688,60 +231,86 @@ function refineOfflineProofBundle(
       message: `source-proof-pdf requires rendererKind="source-pdf", got "${bundle.rendererKind}".`,
     });
   }
-  if (bundle.nativeLayoutVerified) {
-    if (bundle.proofKind !== 'native-app-verified' || bundle.rendererKind !== 'native-indesign') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['nativeLayoutVerified'],
-        message: 'nativeLayoutVerified=true is only permitted for native-indesign native-app-verified bundles.',
-      });
-    }
-    if (bundle.preflight.overallStatus !== 'PASS') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['preflight', 'overallStatus'],
-        message: `nativeLayoutVerified=true requires preflight PASS, got ${bundle.preflight.overallStatus}.`,
-      });
-    }
-    if (bundle.humanReview?.decision !== 'approved') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['humanReview'],
-        message: 'nativeLayoutVerified=true requires an approved human editorial review record.',
-      });
-    }
+}
+
+function checkNativeLayoutVerificationRequirements(
+  bundle: OfflineProofBundleCore,
+  ctx: z.RefinementCtx,
+): void {
+  if (!bundle.nativeLayoutVerified) return;
+
+  if (bundle.proofKind !== 'native-app-verified' || bundle.rendererKind !== 'native-indesign') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['nativeLayoutVerified'],
+      message: 'nativeLayoutVerified=true is only permitted for native-indesign native-app-verified bundles.',
+    });
   }
-  if (bundle.humanReview !== null) {
-    if (bundle.humanReview.projectId !== bundle.projectId) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['humanReview', 'projectId'],
-        message: 'Human editorial review projectId must match bundle projectId.',
-      });
-    }
-    if (bundle.humanReview.proofKind !== bundle.proofKind) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['humanReview', 'proofKind'],
-        message: `Human editorial review proofKind "${bundle.humanReview.proofKind}" must match bundle proofKind "${bundle.proofKind}".`,
-      });
-    }
-    const expectedReviewRole: OfflineArtifactRole =
-      bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
-    const matched = bundle.artifacts.some(
-      (artifact) =>
-        artifact.role === expectedReviewRole &&
-        artifact.sha256 === bundle.humanReview!.artifactSha256,
-    );
-    if (!matched) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['humanReview', 'artifactSha256'],
-        message: `Human editorial review artifactSha256 must match a declared "${expectedReviewRole}" artifact in the bundle manifest.`,
-      });
-    }
+  if (bundle.preflight.overallStatus !== 'PASS') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['preflight', 'overallStatus'],
+      message: `nativeLayoutVerified=true requires preflight PASS, got ${bundle.preflight.overallStatus}.`,
+    });
+  }
+  if (bundle.humanReview?.decision !== 'approved') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['humanReview'],
+      message: 'nativeLayoutVerified=true requires an approved human editorial review record.',
+    });
   }
 }
+
+function checkHumanReviewBinding(
+  bundle: OfflineProofBundleCore,
+  ctx: z.RefinementCtx,
+): void {
+  if (bundle.humanReview === null) return;
+
+  if (bundle.humanReview.projectId !== bundle.projectId) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['humanReview', 'projectId'],
+      message: 'Human editorial review projectId must match bundle projectId.',
+    });
+  }
+  if (bundle.humanReview.proofKind !== bundle.proofKind) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['humanReview', 'proofKind'],
+      message: `Human editorial review proofKind "${bundle.humanReview.proofKind}" must match bundle proofKind "${bundle.proofKind}".`,
+    });
+  }
+  const expectedReviewRole: OfflineArtifactRole =
+    bundle.proofKind === 'source-proof-pdf' ? 'source' : 'derivative';
+  const matched = bundle.artifacts.some(
+    (artifact) =>
+      artifact.role === expectedReviewRole &&
+      artifact.sha256 === bundle.humanReview!.artifactSha256,
+  );
+  if (!matched) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['humanReview', 'artifactSha256'],
+      message: `Human editorial review artifactSha256 must match a declared "${expectedReviewRole}" artifact in the bundle manifest.`,
+    });
+  }
+}
+
+function refineOfflineProofBundle(
+  bundle: OfflineProofBundleCore,
+  ctx: z.RefinementCtx,
+): void {
+  checkUniqueManifestPaths(bundle.artifacts, ctx);
+  checkHonestProofClassification(bundle, ctx);
+  checkNativeLayoutVerificationRequirements(bundle, ctx);
+  checkHumanReviewBinding(bundle, ctx);
+}
+
+const ValidatedOfflineProofBundleCoreSchema = OfflineProofBundleCoreSchema.superRefine(
+  refineOfflineProofBundle,
+);
 
 export const OfflineProofBundleSchema = OfflineProofBundleCoreSchema.extend({
   bundleDigestSha256: Sha256Schema,
@@ -782,7 +351,7 @@ export function buildOfflineProofBundle(input: BuildOfflineProofBundleInput): Of
       sha256: sha256Hex(item.bytes),
     }));
 
-  const core = OfflineProofBundleCoreSchema.superRefine(refineOfflineProofBundle).parse({
+  const core = ValidatedOfflineProofBundleCoreSchema.parse({
     schemaVersion: OFFLINE_PROOF_BUNDLE_SCHEMA_VERSION,
     bundleId: input.bundleId,
     createdAt: input.createdAt ?? new Date().toISOString(),
@@ -824,6 +393,43 @@ export interface OfflineProofBundleTrustContext {
   ) => boolean;
 }
 
+function collectArtifactManifestBlockers(
+  declaredArtifacts: readonly OfflineArtifactManifestEntry[],
+  artifactMap: ReadonlyMap<string, Buffer>,
+  blockers: string[],
+): Map<string, string> {
+  const declaredPaths = new Set<string>();
+  const actualShaByPath = new Map<string, string>();
+  for (const entry of declaredArtifacts) {
+    declaredPaths.add(entry.path);
+    const actual = artifactMap.get(entry.path);
+    if (!actual) {
+      blockers.push(`Missing declared artifact: ${entry.path}`);
+      continue;
+    }
+    if (actual.byteLength !== entry.sizeBytes) {
+      blockers.push(
+        `Artifact size mismatch for ${entry.path}: expected ${entry.sizeBytes}, got ${actual.byteLength}.`,
+      );
+    }
+    const actualSha = sha256Hex(actual);
+    actualShaByPath.set(entry.path, actualSha);
+    if (actualSha !== entry.sha256) {
+      blockers.push(
+        `Artifact SHA-256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}.`,
+      );
+    }
+  }
+
+  for (const actualPath of artifactMap.keys()) {
+    if (!declaredPaths.has(actualPath)) {
+      blockers.push(`Unexpected extra artifact not declared in manifest: ${actualPath}`);
+    }
+  }
+
+  return actualShaByPath;
+}
+
 export function verifyOfflineProofBundle(
   bundleInput: unknown,
   actualArtifacts: ReadonlyMap<string, Buffer> | Readonly<Record<string, Buffer>>,
@@ -855,35 +461,7 @@ export function verifyOfflineProofBundle(
     actualArtifacts instanceof Map
       ? actualArtifacts
       : new Map<string, Buffer>(Object.entries(actualArtifacts));
-
-  const declaredPaths = new Set<string>();
-  const actualShaByPath = new Map<string, string>();
-  for (const entry of bundle.artifacts) {
-    declaredPaths.add(entry.path);
-    const actual = artifactMap.get(entry.path);
-    if (!actual) {
-      blockers.push(`Missing declared artifact: ${entry.path}`);
-      continue;
-    }
-    if (actual.byteLength !== entry.sizeBytes) {
-      blockers.push(
-        `Artifact size mismatch for ${entry.path}: expected ${entry.sizeBytes}, got ${actual.byteLength}.`,
-      );
-    }
-    const actualSha = sha256Hex(actual);
-    actualShaByPath.set(entry.path, actualSha);
-    if (actualSha !== entry.sha256) {
-      blockers.push(
-        `Artifact SHA-256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}.`,
-      );
-    }
-  }
-
-  for (const actualPath of artifactMap.keys()) {
-    if (!declaredPaths.has(actualPath)) {
-      blockers.push(`Unexpected extra artifact not declared in manifest: ${actualPath}`);
-    }
-  }
+  const actualShaByPath = collectArtifactManifestBlockers(bundle.artifacts, artifactMap, blockers);
 
   let humanReviewApproved = false;
   if (bundle.humanReview !== null) {
