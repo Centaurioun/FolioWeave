@@ -1,4 +1,4 @@
-import type { BoundsPt } from './overflow-layout.ts';
+import type { BoundsPt } from './r11/contracts.ts';
 
 /**
  * Pure, browser-safe (zero node:* imports) 2D uniform spatial grid for
