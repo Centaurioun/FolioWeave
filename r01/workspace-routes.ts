@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
 import { sanitizeFilename } from '../src/server/repository.ts';
 import { registerProposalRoutes } from '../src/server/agent-proposal-routes.ts';
+import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
 import {
   acceptsGzip,
@@ -88,7 +89,10 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       storageMode: 'local-durable-projects-sources-and-artifacts',
       deploymentScope: 'loopback-single-user-dev-only',
       localPairingEnabled: localPairing.enabled,
+      localMode: app.locals.automaticLocal ? 'auto' : 'manual',
       automaticLocal: Boolean(app.locals.automaticLocal),
+      executionAuthorityProvisioned: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
+      approvalKeyConfigured: Boolean(ctx.approvalHmacKey),
       ...(agentProposalsEnabled ? { agentProposalsEnabled } : {}),
       nativeMutationEnabled: false,
       jobRecoveryDiagnostics: jobStore.getRecoveryDiagnostics(),
