@@ -18,8 +18,15 @@ export interface SavedPlanScheduleProjectionOptions {
 }
 
 export class SavedPlanProjectionError extends Error {
+  readonly code:
+    | 'SAVED_PLAN_EMPTY'
+    | 'SAVED_PLAN_DUPLICATE_ARTICLE'
+    | 'SAVED_PLAN_NON_CONTIGUOUS_POSITION'
+    | 'SAVED_PLAN_INVALID_PAGE_RANGE'
+    | 'SAVED_PLAN_SECTION_MISMATCH';
+
   constructor(
-    readonly code:
+    code:
       | 'SAVED_PLAN_EMPTY'
       | 'SAVED_PLAN_DUPLICATE_ARTICLE'
       | 'SAVED_PLAN_NON_CONTIGUOUS_POSITION'
@@ -29,6 +36,7 @@ export class SavedPlanProjectionError extends Error {
   ) {
     super(message);
     this.name = 'SavedPlanProjectionError';
+    this.code = code;
   }
 }
 
