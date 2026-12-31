@@ -1728,6 +1728,26 @@
     return first;
   }
 
+  function getComposedInventoryOffset(params) {
+    var offset = params.inventoryOffset;
+    if (typeof offset === "undefined") return offset;
+    if (!isSafeInt(offset) || offset < 0 || offset % 8 !== 0) throw new Error("invalid-composed-inspection-offset");
+    return offset;
+  }
+
+  function finalizeComposedInventory(result, offset, capture) {
+    if (typeof offset !== "undefined" || jsonStringify(result).length > MAX_OUTPUT_CHARS) {
+      result = typeof capture !== "undefined" && typeof offset === "undefined"
+        ? publishComposedInventory(result, capture)
+        : pageComposedInspection(result, typeof offset === "undefined" ? 0 : offset);
+    }
+    if (jsonStringify(result).length > MAX_OUTPUT_CHARS) {
+      throw new Error("composed-inspection-page-exceeds-size-limit");
+    }
+
+    return result;
+  }
+
   function handleInspectComposedDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-inspect-composed-params");
     if (getModalState() !== false) throw new Error("host-in-modal-state");
@@ -1770,10 +1790,7 @@
       recomposed = true;
     }
     var includeStoryContents = params.includeStoryContents !== false;
-    var offset = params.inventoryOffset;
-    if (typeof offset !== "undefined" && (!isSafeInt(offset) || offset < 0 || offset % 8 !== 0)) {
-      throw new Error("invalid-composed-inspection-offset");
-    }
+    var offset = getComposedInventoryOffset(params);
     var paths = resolveDocumentFilePaths(doc);
     var budget = { totalItems: 0 };
     var spreads = readCollection(doc.spreads, "spread", budget);
@@ -1917,16 +1934,7 @@
       }
     };
 
-    if (typeof offset !== "undefined" || jsonStringify(result).length > MAX_OUTPUT_CHARS) {
-      result = typeof params.inventoryCapture !== "undefined" && typeof offset === "undefined"
-        ? publishComposedInventory(result, params.inventoryCapture)
-        : pageComposedInspection(result, typeof offset === "undefined" ? 0 : offset);
-    }
-    if (jsonStringify(result).length > MAX_OUTPUT_CHARS) {
-      throw new Error("composed-inspection-page-exceeds-size-limit");
-    }
-
-    return result;
+    return finalizeComposedInventory(result, offset, params.inventoryCapture);
   }
 
   function collectComposedTextFrames(doc, spreadIdByPageId, budget) {

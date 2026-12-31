@@ -25,20 +25,26 @@ function addAnchor(nodes: OrderedXmlNode[], token: string) {
   label.push({ KeyValuePair: [], ':@': { '@_Key': anchorKey, '@_Value': token } });
 }
 
+function stampFrame(node: OrderedXmlNode, targets: ReadonlyMap<string, string>, stamped: Set<string>) {
+  if (!Array.isArray(node.TextFrame)) return;
+  const frameId = node[':@']?.['@_Self'];
+  if (!frameId) return;
+  const token = targets.get(frameId);
+  if (!token) return;
+  if (stamped.has(frameId)) throw new Error('DUPLICATE_NATIVE_ANCHOR_FRAME');
+  addAnchor(node.TextFrame as OrderedXmlNode[], token);
+  stamped.add(frameId);
+}
+
 function stampFrames(
   nodes: OrderedXmlNode[],
   targets: ReadonlyMap<string, string>,
   stamped: Set<string>,
 ): void {
   for (const node of nodes) {
-    const frameId = node[':@']?.['@_Self'];
-    if (frameId && Array.isArray(node.TextFrame) && targets.has(frameId)) {
-      if (stamped.has(frameId)) throw new Error('DUPLICATE_NATIVE_ANCHOR_FRAME');
-      addAnchor(node.TextFrame as OrderedXmlNode[], targets.get(frameId)!);
-      stamped.add(frameId);
-    }
-    for (const [name, child] of Object.entries(node)) {
-      if (name !== ':@' && Array.isArray(child)) stampFrames(child, targets, stamped);
+    stampFrame(node, targets, stamped);
+    for (const child of Object.values(node).filter(Array.isArray)) {
+      stampFrames(child, targets, stamped);
     }
   }
 }
