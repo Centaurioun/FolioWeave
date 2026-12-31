@@ -126,6 +126,128 @@ function buildLegacySectionDisplayMappings(
   return { mappings, reason: '' };
 }
 
+function buildLockedArticleConstraints(plan: VersionedIssuePlan): LockedArticleConstraint[] {
+  return plan.articles
+    .filter((item) => item.locked)
+    .map((item) => {
+      const primaryArchetypeId = item.archetypeCandidates.find(
+        (candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID,
+      );
+      return {
+        articleId: item.articleId,
+        lockedPosition: item.position,
+        lockedSectionLabel: item.sectionLabel,
+        ...(primaryArchetypeId ? { lockedArchetypeId: primaryArchetypeId } : {}),
+        ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
+        ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
+      };
+    });
+}
+
+function shouldBypassDnaProviderForPreApprovalPlan(
+  plan: VersionedIssuePlan,
+  dnaContext: ReturnType<typeof createProjectDesignDnaPlanningContext>,
+): boolean {
+  if (!dnaContext.bundle) return false;
+  const hasApprovedEraArchetypes = dnaContext.bundle.archetypes.some(
+    (archetype) =>
+      archetype.status === 'approved' &&
+      archetype.provenance.reviewLifecycleStatus === 'approved',
+  );
+  if (hasApprovedEraArchetypes) return false;
+  return plan.articles.some((item) =>
+    item.archetypeCandidates.some((candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID),
+  );
+}
+
+function assertPlanEraCompatibility(
+  plan: VersionedIssuePlan,
+  dnaContext: ReturnType<typeof createProjectDesignDnaPlanningContext>,
+): void {
+  if (!dnaContext.bundle || !dnaContext.targetDesignEraId) return;
+  for (const item of plan.articles) {
+    dnaContext.designDnaProvider.assertEraCompatibility(
+      dnaContext.targetDesignEraId,
+      item.archetypeCandidates,
+    );
+  }
+}
+
+function recomputePlanWithSectionConstraints(
+  plan: VersionedIssuePlan,
+  baseInput: Parameters<typeof planWholeIssue>[0],
+): { result?: ReturnType<typeof planWholeIssue>; reason: string } {
+  if (!plan.sectionConstraints?.length) {
+    const unsectioned = planWholeIssue(baseInput);
+    const legacy = buildLegacySectionDisplayMappings(plan, unsectioned);
+    if (!legacy.mappings) return { reason: legacy.reason };
+    return { result: planWholeIssue({ ...baseInput, sectionConstraints: legacy.mappings }), reason: '' };
+  }
+
+  const sectionIdByArticleId = new Map(
+    plan.articles
+      .map((item) => [item.articleId, item.sectionId])
+      .filter((entry): entry is [string, string] => Boolean(entry[1])),
+  );
+  const hasOrphanSection = plan.sectionConstraints.some(
+    (constraint) => !plan.articles.some((item) => item.sectionId === constraint.sectionId),
+  );
+  if (hasOrphanSection) {
+    return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
+  }
+  return {
+    result: planWholeIssue({
+      ...baseInput,
+      sectionConstraints: plan.sectionConstraints,
+      sectionIdByArticleId,
+    }),
+    reason: '',
+  };
+}
+
+function buildRecomputeWholeIssueInput(
+  snapshot: WorkspaceSnapshot,
+  plan: VersionedIssuePlan,
+  planArticles: WorkspaceSnapshot['articles'],
+  reports: Map<string, IdmlInspectionReport>,
+  dnaContext: ReturnType<typeof createProjectDesignDnaPlanningContext>,
+): Parameters<typeof planWholeIssue>[0] {
+  const bypassDnaProvider = shouldBypassDnaProviderForPreApprovalPlan(plan, dnaContext);
+  return {
+    planId: plan.planId,
+    projectId: plan.projectId,
+    publicationId: plan.publicationId,
+    issueTitle: plan.issueTitle,
+    issueNumber: plan.issueNumber,
+    targetPageBudget: plan.targetPageBudget,
+    articles: planArticles,
+    version: plan.version,
+    expectedVersion: plan.version,
+    existingPlanVersion: plan.version,
+    updatedAt: plan.updatedAt,
+    isSampleData: plan.isSampleData,
+    ...(bypassDnaProvider ? {} : { designDnaProvider: dnaContext.designDnaProvider }),
+    targetDesignEraId: dnaContext.targetDesignEraId,
+    fallbackArchetypes: snapshot.archetypes,
+    knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
+    knownArchetypeIds: new Set<string>([
+      ...snapshot.archetypes.map((archetype) => archetype.archetypeId),
+      ...(dnaContext.bundle?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
+    ]),
+    inspectedIdmlByFileId: reports,
+    lockedArticles: buildLockedArticleConstraints(plan),
+    requireAllKnownArticles: false,
+  };
+}
+
+function formatRecomputeWholeIssueError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes('CROSS_ERA_CONTAMINATION_PREVENTED')) {
+    return message;
+  }
+  return 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.';
+}
+
 export class StoryFlowReviewService {
   constructor(private readonly repository: ProjectRepository) {}
 
@@ -428,102 +550,19 @@ export class StoryFlowReviewService {
       };
     }
 
-    const hasApprovedEraArchetypes = Boolean(
-      dnaContext.bundle?.archetypes.some(
-        (archetype) =>
-          archetype.status === 'approved' &&
-          archetype.provenance.reviewLifecycleStatus === 'approved',
-      ),
+    const baseInput = buildRecomputeWholeIssueInput(
+      snapshot,
+      plan,
+      verifiedArticles.planArticles,
+      collectedReports.reports,
+      dnaContext,
     );
-    const hasSavedPreApprovalArchetype =
-      Boolean(dnaContext.bundle) &&
-      !hasApprovedEraArchetypes &&
-      plan.articles.some((item) =>
-        item.archetypeCandidates.some((candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID),
-      );
-    const lockedArticles: LockedArticleConstraint[] = plan.articles
-      .filter((item) => item.locked)
-      .map((item) => {
-        const primaryArchetypeId = item.archetypeCandidates.find(
-          (candidate) => candidate !== UNASSIGNED_ARCHETYPE_ID,
-        );
-        return {
-          articleId: item.articleId,
-          lockedPosition: item.position,
-          lockedSectionLabel: item.sectionLabel,
-          ...(primaryArchetypeId ? { lockedArchetypeId: primaryArchetypeId } : {}),
-          ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-          ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-        };
-      });
-    const baseInput = {
-      planId: plan.planId,
-      projectId: plan.projectId,
-      publicationId: plan.publicationId,
-      issueTitle: plan.issueTitle,
-      issueNumber: plan.issueNumber,
-      targetPageBudget: plan.targetPageBudget,
-      articles: verifiedArticles.planArticles,
-      version: plan.version,
-      expectedVersion: plan.version,
-      existingPlanVersion: plan.version,
-      updatedAt: plan.updatedAt,
-      isSampleData: plan.isSampleData,
-      ...(hasSavedPreApprovalArchetype ? {} : { designDnaProvider: dnaContext.designDnaProvider }),
-      targetDesignEraId: dnaContext.targetDesignEraId,
-      fallbackArchetypes: snapshot.archetypes,
-      knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
-      knownArchetypeIds: new Set<string>([
-        ...snapshot.archetypes.map((archetype) => archetype.archetypeId),
-        ...(dnaContext.bundle?.archetypes.map((archetype) => archetype.archetypeId) ?? []),
-      ]),
-      inspectedIdmlByFileId: collectedReports.reports,
-      lockedArticles,
-      requireAllKnownArticles: false,
-    };
 
     try {
-      if (dnaContext.bundle && dnaContext.targetDesignEraId) {
-        for (const item of plan.articles) {
-          dnaContext.designDnaProvider.assertEraCompatibility(
-            dnaContext.targetDesignEraId,
-            item.archetypeCandidates,
-          );
-        }
-      }
-      const hasPersistedConstraints = Boolean(plan.sectionConstraints?.length);
-      if (!hasPersistedConstraints) {
-        const unsectioned = planWholeIssue(baseInput);
-        const legacy = buildLegacySectionDisplayMappings(plan, unsectioned);
-        if (!legacy.mappings) return { reason: legacy.reason };
-        return { result: planWholeIssue({ ...baseInput, sectionConstraints: legacy.mappings }), reason: '' };
-      }
-
-      const sectionIdByArticleId = new Map(
-        plan.articles
-          .map((item) => [item.articleId, item.sectionId])
-          .filter((entry): entry is [string, string] => Boolean(entry[1])),
-      );
-      const hasOrphanSection = plan.sectionConstraints!.some(
-        (constraint) => !plan.articles.some((item) => item.sectionId === constraint.sectionId),
-      );
-      if (hasOrphanSection) {
-        return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
-      }
-      return {
-        result: planWholeIssue({
-          ...baseInput,
-          sectionConstraints: plan.sectionConstraints!,
-          sectionIdByArticleId,
-        }),
-        reason: '',
-      };
+      assertPlanEraCompatibility(plan, dnaContext);
+      return recomputePlanWithSectionConstraints(plan, baseInput);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes('CROSS_ERA_CONTAMINATION_PREVENTED')) {
-        return { reason: message };
-      }
-      return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
+      return { reason: formatRecomputeWholeIssueError(error) };
     }
   }
 }
