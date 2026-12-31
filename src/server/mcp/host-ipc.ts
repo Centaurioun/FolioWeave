@@ -48,15 +48,20 @@ function workspaceIdForRoot(canonicalDataRoot: string): string {
   return `ws-${hash}`;
 }
 
+function isOwnedByCurrentUser(uid: number): boolean {
+  return process.getuid === undefined || uid === process.getuid();
+}
+
 function removeStaleHostSocketIfOwned(socketPath: string): void {
+  let stat;
   try {
-    const stat = lstatSync(socketPath);
-    const owned = process.getuid === undefined || stat.uid === process.getuid();
-    if (stat.isSocket() && owned) {
-      unlinkSync(socketPath);
-    }
+    stat = lstatSync(socketPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSocket() && isOwnedByCurrentUser(stat.uid)) {
+    unlinkSync(socketPath);
   }
 }
 
@@ -67,6 +72,126 @@ function writePrivateSessionFile(sessionFilePath: string, descriptor: HostMcpSes
   renameSync(tempPath, sessionFilePath);
 }
 
+function issueHostSessionGrant(params: {
+  authority: ReturnType<typeof createReadSessionAuthority>;
+  sessions: Map<string, ReadIpcSession>;
+  binding: ReadBinding;
+  projectIds: string[];
+  ttlMs: number;
+  prefix: string;
+  actorId: string;
+  scopes: readonly (typeof ALL_PROPOSAL_SCOPES)[number][];
+}): { sessionId: string; secret: string } {
+  const sessionId = `${params.prefix}-${randomBytes(12).toString('hex')}`;
+  const secret = randomBytes(32).toString('base64url');
+  const readCredential = params.authority.issue({
+    binding: params.binding,
+    actorId: params.actorId,
+    capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
+    projectIds: params.projectIds,
+    jobIds: [],
+    scopes: [...params.scopes],
+  }, params.ttlMs);
+  params.sessions.set(sessionId, { secret, readCredential });
+  return { sessionId, secret };
+}
+
+export function resolveAgentProposalsEnabled(params: {
+  readOnly: boolean;
+  localPairingEnabled: boolean;
+  automaticLocal: boolean;
+  env?: NodeJS.ProcessEnv;
+}): boolean {
+  if (params.readOnly || !params.localPairingEnabled) return false;
+  const flag = (params.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS;
+  return params.automaticLocal ? flag !== '0' : flag === '1';
+}
+
+export function startHostMcpIpcForServer(params: {
+  dataRoot: string;
+  repository: ProjectRepository;
+  agentProposalsEnabled: unknown;
+}): Promise<HostMcpIpcHandle> {
+  return startHostMcpIpc({
+    dataRoot: params.dataRoot,
+    repository: params.repository,
+    agentProposalsEnabled: Boolean(params.agentProposalsEnabled),
+    inboxDir: process.env.FOLIOWEAVE_INBOX_DIR,
+    socketPath: process.env.FOLIOWEAVE_MCP_SOCKET_PATH || undefined,
+  });
+}
+
+export async function closeHostMcpIpcSafely(handle: HostMcpIpcHandle | undefined): Promise<void> {
+  if (!handle) return;
+  try {
+    await handle.close();
+  } catch {
+    // Best-effort cleanup on startup abort or shutdown.
+  }
+}
+
+export function combineShutdownHooks(
+  first?: () => Promise<void>,
+  second?: () => Promise<void>,
+): () => Promise<void> {
+  return async () => {
+    await Promise.all([
+      Promise.resolve(first?.()).catch(() => undefined),
+      Promise.resolve(second?.()).catch(() => undefined),
+    ]);
+  };
+}
+
+function createHostBinding(canonicalDataRoot: string, runtimeVersion?: string): ReadBinding {
+  return {
+    workspaceId: workspaceIdForRoot(canonicalDataRoot),
+    serviceId: 'folioweave-host-mcp',
+    runtimeVersion: runtimeVersion ?? '1.0.0',
+    schemaVersion: READ_SCHEMA_VERSION,
+    authorityGeneration: randomBytes(12).toString('hex'),
+  };
+}
+
+function createHostIpcHandle(params: {
+  socketPath: string;
+  sessionFilePath: string;
+  binding: ReadBinding;
+  descriptor: HostMcpSessionDescriptor;
+  authority: ReturnType<typeof createReadSessionAuthority>;
+  sessions: Map<string, ReadIpcSession>;
+  listener: { close(): Promise<void> };
+}): HostMcpIpcHandle {
+  let closed = false;
+  return {
+    socketPath: params.socketPath,
+    sessionFilePath: params.sessionFilePath,
+    binding: params.binding,
+    descriptor: params.descriptor,
+    authority: params.authority,
+    revokeSession(sessionId: string) {
+      const entry = params.sessions.get(sessionId);
+      if (entry) {
+        params.authority.revoke(entry.readCredential);
+        params.sessions.delete(sessionId);
+      }
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      try { unlinkSync(params.sessionFilePath); } catch { /* ignore if already removed */ }
+      try { await params.listener.close(); } finally { params.sessions.clear(); params.authority.close(); }
+    },
+  };
+}
+
+function createProposalsGate(flag: boolean | (() => boolean)): () => boolean {
+  return typeof flag === 'function' ? flag : () => flag;
+}
+
+function listCurrentProjectIds(repository: ProjectRepository): string[] {
+  return repository.isInitialized ? repository.listProjects().map(p => p.projectId) : [];
+}
+
 /** Start the host-owned authenticated Unix IPC listener inside server.ts (or tests).
  * All ProjectRepository reads and all agent-proposals-v1 / production-recipes-v1
  * writes stay inside this host process behind session capabilities. */
@@ -74,19 +199,9 @@ export async function startHostMcpIpc(options: StartHostMcpIpcOptions): Promise<
   const canonicalDataRoot = realpathSync(options.dataRoot);
   const socketPath = options.socketPath ?? path.join(canonicalDataRoot, MCP_SOCKET_FILE_NAME);
   const sessionFilePath = path.join(canonicalDataRoot, MCP_SESSION_FILE_NAME);
+  const isProposalsEnabled = createProposalsGate(options.agentProposalsEnabled);
 
-  const isProposalsEnabled = typeof options.agentProposalsEnabled === 'function'
-    ? options.agentProposalsEnabled
-    : () => options.agentProposalsEnabled as boolean;
-
-  const binding: ReadBinding = {
-    workspaceId: workspaceIdForRoot(canonicalDataRoot),
-    serviceId: 'folioweave-host-mcp',
-    runtimeVersion: options.runtimeVersion ?? '1.0.0',
-    schemaVersion: READ_SCHEMA_VERSION,
-    authorityGeneration: randomBytes(12).toString('hex'),
-  };
-
+  const binding = createHostBinding(canonicalDataRoot, options.runtimeVersion);
   const ttlMs = options.ttlMs ?? DEFAULT_HOST_SESSION_TTL_MS;
   const authority = createReadSessionAuthority({
     binding,
@@ -95,68 +210,34 @@ export async function startHostMcpIpc(options: StartHostMcpIpcOptions): Promise<
   });
 
   const sessions = new Map<string, ReadIpcSession>();
-  const projectIds = options.repository.isInitialized
-    ? options.repository.listProjects().map(p => p.projectId)
-    : [];
-
-  const readOnlyId = `ro-${randomBytes(12).toString('hex')}`;
-  const readOnlySecret = randomBytes(32).toString('base64url');
-  const readOnlyCredential = authority.issue({
-    binding,
-    actorId: 'local-mcp-readonly',
-    capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
-    projectIds,
-    jobIds: [],
-    scopes: [...ALL_READ_SCOPES],
-  }, ttlMs);
-  sessions.set(readOnlyId, { secret: readOnlySecret, readCredential: readOnlyCredential });
-
-  let proposalsGrant: { sessionId: string; secret: string } | undefined;
-  if (isProposalsEnabled()) {
-    const proposalsId = `prop-${randomBytes(12).toString('hex')}`;
-    const proposalsSecret = randomBytes(32).toString('base64url');
-    const proposalsCredential = authority.issue({
-      binding,
-      actorId: 'local-mcp-proposals',
-      capabilities: ['system_status', 'list_projects', 'get_project_overview', 'get_job_status'],
-      projectIds,
-      jobIds: [],
-      scopes: [...ALL_PROPOSAL_SCOPES],
-    }, ttlMs);
-    sessions.set(proposalsId, { secret: proposalsSecret, readCredential: proposalsCredential });
-    proposalsGrant = { sessionId: proposalsId, secret: proposalsSecret };
-  }
+  const projectIds = listCurrentProjectIds(options.repository);
+  const readOnly = issueHostSessionGrant({
+    authority, sessions, binding, projectIds, ttlMs,
+    prefix: 'ro', actorId: 'local-mcp-readonly', scopes: ALL_READ_SCOPES,
+  });
+  const proposals = isProposalsEnabled()
+    ? issueHostSessionGrant({
+        authority, sessions, binding, projectIds, ttlMs,
+        prefix: 'prop', actorId: 'local-mcp-proposals', scopes: ALL_PROPOSAL_SCOPES,
+      })
+    : undefined;
 
   removeStaleHostSocketIfOwned(socketPath);
-
   const source = createRepositoryReadSnapshotSource({ repository: options.repository, binding });
   const listener = await listenReadIpc({
-    socketPath,
-    binding,
-    authority,
-    source,
+    socketPath, binding, authority, source,
     resolveSession: id => sessions.get(id) ?? null,
     createSession: ({ authority: sessionAuthority, credential, binding: sessionBinding, transport }) =>
       createContainedMcpHostSession({
-        authority: sessionAuthority,
-        credential,
-        binding: sessionBinding,
-        repository: options.repository,
-        dataRoot: canonicalDataRoot,
-        agentProposalsEnabled: isProposalsEnabled,
-        inboxDir: options.inboxDir,
-        transport,
+        authority: sessionAuthority, credential, binding: sessionBinding,
+        repository: options.repository, dataRoot: canonicalDataRoot,
+        agentProposalsEnabled: isProposalsEnabled, inboxDir: options.inboxDir, transport,
       }),
   });
 
   const descriptor = HostMcpSessionDescriptorSchema.parse({
-    version: 1,
-    socketPath,
-    binding,
-    readOnly: { sessionId: readOnlyId, secret: readOnlySecret },
-    ...(proposalsGrant ? { proposals: proposalsGrant } : {}),
+    version: 1, socketPath, binding, readOnly, ...(proposals ? { proposals } : {}),
   });
-
   try {
     writePrivateSessionFile(sessionFilePath, descriptor);
   } catch (error) {
@@ -165,30 +246,5 @@ export async function startHostMcpIpc(options: StartHostMcpIpcOptions): Promise<
     throw error;
   }
 
-  let closed = false;
-  return {
-    socketPath,
-    sessionFilePath,
-    binding,
-    descriptor,
-    authority,
-    revokeSession(sessionId: string) {
-      const entry = sessions.get(sessionId);
-      if (entry) {
-        authority.revoke(entry.readCredential);
-        sessions.delete(sessionId);
-      }
-    },
-    async close() {
-      if (closed) return;
-      closed = true;
-      try { unlinkSync(sessionFilePath); } catch { /* ignore if already removed */ }
-      try {
-        await listener.close();
-      } finally {
-        sessions.clear();
-        authority.close();
-      }
-    },
-  };
+  return createHostIpcHandle({ socketPath, sessionFilePath, binding, descriptor, authority, sessions, listener });
 }

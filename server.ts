@@ -8,7 +8,13 @@ import {
 } from './packages/renderer-contracts/src/index.ts';
 import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/src/index.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
-import { startHostMcpIpc, type HostMcpIpcHandle } from './src/server/mcp/host-ipc.ts';
+import {
+  closeHostMcpIpcSafely,
+  combineShutdownHooks,
+  resolveAgentProposalsEnabled,
+  startHostMcpIpcForServer,
+  type HostMcpIpcHandle,
+} from './src/server/mcp/host-ipc.ts';
 import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
 import type { LocalApprovalStore } from './src/server/approval-store.ts';
@@ -252,12 +258,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled({
+    readOnly,
+    localPairingEnabled: localPairing.enabled,
+    automaticLocal,
+  });
   app.locals.agentProposalsEnabled = agentProposalsEnabled;
 
   const routeContext: ServerRouteContext = {
@@ -398,9 +403,8 @@ function registerServerShutdown(params: {
   lease: ProjectWriterLease;
   cleanupTokenFile: () => void;
   removeAnnouncement?: () => Promise<void>;
-  closeMcpIpc?: () => Promise<void>;
 }): void {
-  const { app, listener, spa, lease, cleanupTokenFile, removeAnnouncement, closeMcpIpc } = params;
+  const { app, listener, spa, lease, cleanupTokenFile, removeAnnouncement } = params;
   let shutdownStarted = false;
   const shutdown = (signal: NodeJS.Signals) => {
     if (shutdownStarted) return;
@@ -409,10 +413,8 @@ function registerServerShutdown(params: {
     const keepAlive = setInterval(() => {
       console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
     }, 30_000);
-    void Promise.all([
-      Promise.resolve(closeMcpIpc?.()).catch(() => undefined),
-      Promise.resolve(removeAnnouncement?.()).catch(() => undefined),
-    ])
+    void Promise.resolve(removeAnnouncement?.())
+      .catch(() => undefined)
       .then(() => closeServerAndDrainWriter(listener, spa, lease))
       .then(({ spaError }) => {
         clearInterval(keepAlive);
@@ -474,38 +476,20 @@ async function startServer() {
       app.locals.localApiToken as string,
       getLeaseWriterFenceToken(lease),
     );
-    mcpIpc = await startHostMcpIpc({
-      dataRoot,
-      repository,
-      agentProposalsEnabled: Boolean(app.locals.agentProposalsEnabled),
-      inboxDir: process.env.FOLIOWEAVE_INBOX_DIR,
-      socketPath: process.env.FOLIOWEAVE_MCP_SOCKET_PATH || undefined,
-    });
+    mcpIpc = await startHostMcpIpcForServer({ dataRoot, repository, agentProposalsEnabled: app.locals.agentProposalsEnabled });
     const spa = await createConfiguredSpaFrontend(app);
     const lockIdentity = getProjectWriterLockIdentity(lease);
     const removeAnnouncement = app.locals.startLocalQueue
-      ? await announceDraftWriter(dataRoot, {
-          lockPath: lockIdentity.lockPath,
-          lockDev: lockIdentity.lockDev,
-          lockIno: lockIdentity.lockIno,
-          port,
-        })
+      ? await announceDraftWriter(dataRoot, { ...lockIdentity, port })
       : undefined;
     const listener = listenLocalOnly(app, port, () => {
       app.locals.startLocalQueue?.();
       console.log(`FolioWeave Studio server running on http://127.0.0.1:${port}`);
     });
-    registerServerShutdown({
-      app,
-      listener,
-      spa,
-      lease,
-      cleanupTokenFile,
-      removeAnnouncement,
-      closeMcpIpc: () => mcpIpc?.close() ?? Promise.resolve(),
-    });
+    const closeAll = combineShutdownHooks(() => closeHostMcpIpcSafely(mcpIpc), removeAnnouncement);
+    registerServerShutdown({ app, listener, spa, lease, cleanupTokenFile, removeAnnouncement: closeAll });
   } catch (error) {
-    await mcpIpc?.close().catch(() => {});
+    await closeHostMcpIpcSafely(mcpIpc);
     cleanupTokenFile();
     lease.releaseSync();
     throw error;

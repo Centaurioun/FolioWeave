@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { ProjectRepository } from '../repository.ts';
-import { createHostMcpBoundaryTransport, createReadBoundaryTransport } from './read-boundary.ts';
+import { createHostMcpBoundaryTransport } from './host-boundary.ts';
+import { createReadBoundaryTransport } from './read-boundary.ts';
 import { createReadOnlyMcpServer } from './read-adapter.ts';
 import { createReadQueryService, type ReadSourceWorkGroup } from './read-service.ts';
 import {
