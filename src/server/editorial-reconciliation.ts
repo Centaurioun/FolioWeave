@@ -5,10 +5,14 @@ import type { placeOrInspectImages } from '../../packages/native-bridge/src/issu
 import type { NativeComposedInspectionReport } from '../../packages/native-bridge/src/r12/native-verification-contracts.ts';
 import type { adjustStoryFit, updateTocAndFolios } from '../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact, ValidatedCompiledArticle } from './compiled-manuscript-composition.ts';
-import type {
-  ThreeWayMergeResult,
-  ThreeWayRetouchedParagraph,
-  ThreeWaySourceBlock,
+import {
+  computeThreeWayEditorialMerge,
+  type ThreeWayConflictPolicy,
+  type ThreeWayMergeResult,
+  type ThreeWayResolutionDecision,
+  type ThreeWayRetouchedParagraph,
+  type ThreeWaySourceBlock,
+  type ThreeWayStructuralPolicy,
 } from './production/revision-alignment.ts';
 
 type CompiledBlock = ValidatedCompiledArticle['compilation']['ir']['blocks'][number];
@@ -363,29 +367,58 @@ export function reconcileEditorialContent(
 // 3-Way Revision Extraction & Post-Revision Reconciliation Helpers (P38 / V12)
 // ---------------------------------------------------------------------------
 
+const BENIGN_UNSUPPORTED_CONSTRUCT_RE =
+  /^(?:rendered-page-break-hint|unhandled-word-element:w:(?:bookmarkStart|bookmarkEnd|proofErr))$/;
+
+interface CollapsedFormatSpan {
+  readonly sig: string;
+  readonly start: number;
+  end: number;
+}
+
 function isEmptySpacer(block: CompiledBlock): boolean {
   return block.kind === 'paragraph' && block.text === '' && block.runs.length === 0 && block.media.length === 0;
+}
+
+function collapsedFormatSpans(runs: readonly ParagraphRun[]): CollapsedFormatSpan[] {
+  const spans: CollapsedFormatSpan[] = [];
+  let cursor = 0;
+  for (const run of runs) {
+    if (!run.text.length && runs.length > 1) continue;
+    const sig = digest([run.formatting, run.formattingHints ?? null]);
+    const length = Array.from(run.text).length;
+    const prev = spans.at(-1);
+    if (prev && prev.sig === sig) {
+      prev.end += length;
+    } else {
+      spans.push({ sig, start: cursor, end: cursor + length });
+    }
+    cursor += length;
+  }
+  return spans;
 }
 
 function isIrBlockPlainEditable(block: CompiledBlock): boolean {
   if (block.kind !== 'paragraph') return false;
   if (hasSpacerDisqualifyingCollections(block)) return false;
-  return !DISALLOWED_CONTROL_CHARS.test(block.text);
+  if (DISALLOWED_CONTROL_CHARS.test(block.text)) return false;
+  return collapsedFormatSpans(block.runs).length <= 1;
 }
 
-function collapsedRunFormattings(runs: readonly ParagraphRun[]): string[] {
-  const signatures: string[] = [];
-  for (const run of runs) {
-    if (!run.text.length && runs.length > 1) continue;
-    const sig = digest(run.formatting);
-    if (signatures.at(-1) !== sig) signatures.push(sig);
-  }
-  return signatures;
+function formattingRelevantConstructs(block: CompiledBlock): string[] {
+  return block.unsupportedConstructs.filter((code) => !BENIGN_UNSUPPORTED_CONSTRUCT_RE.test(code));
 }
 
 function blockFormattingSignature(block: CompiledBlock): string {
-  if (block.kind !== 'paragraph') return digest([block.kind, block.classification]);
-  return digest([block.styleName, collapsedRunFormattings(block.runs), block.classification]);
+  const constructs = formattingRelevantConstructs(block);
+  if (block.kind !== 'paragraph') return digest([block.kind, block.classification, constructs]);
+  const spans = collapsedFormatSpans(block.runs);
+  const runSignature =
+    spans.length > 1 ? spans.map((s) => [s.sig, s.start, s.end]) : spans.map((s) => s.sig);
+  const effectiveClass = constructs.length === 0 && block.classification === 'review-required'
+    ? 'supported-text'
+    : block.classification;
+  return digest([block.styleName, runSignature, constructs, effectiveClass]);
 }
 
 function indexContractBlockIds(compiled: CompiledArticleArtifact): Map<number, string> {
@@ -479,15 +512,17 @@ const STYLE_PRESERVATION_KEYS = [
   'tracking',
 ] as const;
 
+const FIT_MUTABLE_STYLE_KEYS = new Set<string>(['tracking', 'leading']);
+
 function hasUntouchedStyleDrift(
   before: ThreeWayRetouchedParagraph,
   after: ThreeWayRetouchedParagraph,
   allowBoundedFitAdjustments: boolean,
 ): boolean {
-  return STYLE_PRESERVATION_KEYS.some((k) => {
-    if (allowBoundedFitAdjustments && (k === 'tracking' || k === 'leading')) return false;
-    return (before[k] ?? null) !== (after[k] ?? null);
-  });
+  const keys = allowBoundedFitAdjustments
+    ? STYLE_PRESERVATION_KEYS.filter((k) => !FIT_MUTABLE_STYLE_KEYS.has(k))
+    : STYLE_PRESERVATION_KEYS;
+  return keys.some((k) => (before[k] ?? null) !== (after[k] ?? null));
 }
 
 function checkReconciledParagraph(params: {
@@ -720,12 +755,15 @@ function evaluateOversetSummary(params: {
   baselineReport: NativeComposedInspectionReport;
   afterReport: NativeComposedInspectionReport;
   targetStoryIds: ReadonlySet<string>;
+  tocStoryId?: string;
   fitResult?: FitResult;
 }): NativeThreeWayRemeasurementSummary['overset'] {
   const before = params.baselineReport.preflightSummary.oversetStoryIds;
   const after = params.afterReport.preflightSummary.oversetStoryIds;
   const priorSet = new Set(before);
-  const newOversetStoryIds = after.filter((id) => params.targetStoryIds.has(id) && !priorSet.has(id));
+  const watchedIds = new Set(params.targetStoryIds);
+  if (params.tocStoryId) watchedIds.add(params.tocStoryId);
+  const newOversetStoryIds = after.filter((id) => watchedIds.has(id) && !priorSet.has(id));
   return {
     oversetStoriesBefore: before,
     oversetStoriesAfter: after,
@@ -739,6 +777,7 @@ export function evaluateThreeWayRemeasurement(params: {
   readonly baselineReport: NativeComposedInspectionReport;
   readonly afterReport: NativeComposedInspectionReport;
   readonly targetStoryIds: ReadonlySet<string>;
+  readonly tocStoryId?: string;
   readonly inspectedImageFrames?: readonly InspectedImageFrame[];
   readonly minimumImagePpi?: number;
   readonly fitResult?: FitResult;
@@ -808,4 +847,98 @@ export function assertThreeWayRemeasurementClean(params: {
   assertOversetAndImagesClean(summary, params.failOnOversetRegression, params.failOnMissingLinksRegression);
   if (params.failOnGeometryDrift) assertGeometryClean(summary, fitAdjustedStoryIds);
   assertTocClean(summary.toc, params.failOnBlankUnexpectedPages);
+}
+
+export interface NativeThreeWayStoryInput {
+  readonly articleId: string;
+  readonly targetStoryId: string;
+  readonly original: CompiledArticleArtifact | readonly ThreeWaySourceBlock[];
+  readonly revised: CompiledArticleArtifact | readonly ThreeWaySourceBlock[];
+  readonly baseline?: readonly ThreeWayRetouchedParagraph[];
+  readonly expectedParagraphStyleIds?: Readonly<Record<string, string | null | undefined>>;
+  readonly expectedStyleNames?: Readonly<Record<string, string | null | undefined>>;
+  readonly resolutions?: Readonly<Record<string, ThreeWayResolutionDecision>>;
+  readonly preserveLayoutStyleOnWordEdit?: boolean;
+}
+
+export interface PlannedNativeStoryMerge {
+  readonly articleId: string;
+  readonly targetStoryId: string;
+  readonly baselineParagraphs: ThreeWayRetouchedParagraph[];
+  readonly merge: ThreeWayMergeResult;
+}
+
+function resolveSourceBlockArray(
+  source: CompiledArticleArtifact | readonly ThreeWaySourceBlock[],
+): readonly ThreeWaySourceBlock[] {
+  return Array.isArray(source) ? source : buildThreeWaySourceBlocks(source as CompiledArticleArtifact);
+}
+
+function isStoryBlockedForRevision(
+  merge: ThreeWayMergeResult,
+  conflictPolicy: ThreeWayConflictPolicy,
+  structuralPolicy: ThreeWayStructuralPolicy,
+): boolean {
+  if (conflictPolicy === 'hold-all-on-conflict' && merge.heldConflicts.length > 0) return true;
+  if (structuralPolicy === 'hold-all-on-structural' && merge.structuralChanges.length > 0) return true;
+  return merge.blocks.some((b) => b.classification === 'word-only-edit' && b.requiresHumanResolution);
+}
+
+function hasVisibleStoryFrame(
+  report: NativeComposedInspectionReport,
+  story: NativeComposedInspectionReport['stories'][number],
+): boolean {
+  if (report.textFrames.length === 0) return true;
+  const matching = report.textFrames.filter((f) => f.storyId === story.id || story.containerFrameIds.includes(f.id));
+  return matching.some((f) => f.visible !== false);
+}
+
+function requireActiveNativeStory(report: NativeComposedInspectionReport, targetStoryId: string) {
+  const story = report.stories.find((s) => s.id === targetStoryId);
+  if (!story || story.context !== 'document-active') {
+    throw new Error(`NATIVE_TARGET_STORY_NOT_ACTIVE:${targetStoryId}`);
+  }
+  if (!story.containerFrameIds.length || !hasVisibleStoryFrame(report, story)) {
+    throw new Error(`NATIVE_TARGET_STORY_NOT_ACTIVE:${targetStoryId}`);
+  }
+  return story;
+}
+
+export function planNativeThreeWayRevision(params: {
+  readonly report: NativeComposedInspectionReport;
+  readonly stories: readonly NativeThreeWayStoryInput[];
+  readonly conflictPolicy?: ThreeWayConflictPolicy;
+  readonly structuralPolicy?: ThreeWayStructuralPolicy;
+}): {
+  readonly storyPlans: PlannedNativeStoryMerge[];
+  readonly blocked: boolean;
+  readonly totalSelectiveEdits: number;
+} {
+  const conflictPolicy = params.conflictPolicy ?? 'hold-all-on-conflict';
+  const structuralPolicy = params.structuralPolicy ?? 'hold-all-on-structural';
+  const storyPlans: PlannedNativeStoryMerge[] = [];
+  let blocked = false;
+  let totalSelectiveEdits = 0;
+
+  for (const spec of params.stories) {
+    const story = requireActiveNativeStory(params.report, spec.targetStoryId);
+    const baselineParagraphs = extractRetouchedParagraphsFromNativeStory(story);
+    const merge = computeThreeWayEditorialMerge({
+      original: resolveSourceBlockArray(spec.original),
+      revised: resolveSourceBlockArray(spec.revised),
+      retouched: baselineParagraphs,
+      baseline: spec.baseline,
+      expectedParagraphStyleIds: spec.expectedParagraphStyleIds,
+      expectedStyleNames: spec.expectedStyleNames,
+      resolutions: spec.resolutions,
+      conflictPolicy,
+      structuralPolicy,
+      includeExcerpts: true,
+      preserveLayoutStyleOnWordEdit: spec.preserveLayoutStyleOnWordEdit ?? true,
+    });
+    if (isStoryBlockedForRevision(merge, conflictPolicy, structuralPolicy)) blocked = true;
+    totalSelectiveEdits += merge.selectiveEdits.length;
+    storyPlans.push({ articleId: spec.articleId, targetStoryId: spec.targetStoryId, baselineParagraphs, merge });
+  }
+  return { storyPlans, blocked, totalSelectiveEdits };
 }

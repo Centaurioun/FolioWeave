@@ -9,7 +9,10 @@ import {
   type AppleEventScriptRunner,
 } from '../../../packages/native-bridge/src/appleevent-runner.ts';
 import { safeCleanupDerivativeFiles, safeCloseTargetDocument } from '../../../packages/native-bridge/src/cleanup.ts';
-import type { InddDerivativeReceipt } from '../../../packages/native-bridge/src/indd-derivative-service.ts';
+import {
+  produceEditableInddDerivative,
+  type InddDerivativeReceipt,
+} from '../../../packages/native-bridge/src/indd-derivative-service.ts';
 import { placeOrInspectImages, type NativeImages } from '../../../packages/native-bridge/src/issue-images.ts';
 import {
   NativeComposedInspectionReportSchema,
@@ -18,7 +21,6 @@ import {
 import {
   adjustStoryFit,
   applySelectiveStoryRevision,
-  saveAndVerifyReopenInddDerivative,
   updateTocAndFolios,
 } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { analyzeStoryFlows } from '../../../packages/story-flow/src/graph.ts';
@@ -26,11 +28,13 @@ import { fingerprint } from '../agent-proposal-store.ts';
 import { compileArticleForComposition, type CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import {
   assertThreeWayRemeasurementClean,
-  buildThreeWaySourceBlocks,
   evaluateThreeWayRemeasurement,
   extractRetouchedParagraphsFromNativeStory,
+  planNativeThreeWayRevision,
   reconcileThreeWayStoryRevision,
   type NativeThreeWayRemeasurementSummary,
+  type NativeThreeWayStoryInput,
+  type PlannedNativeStoryMerge,
   type ThreeWayRevisionReconciliationReport,
 } from '../editorial-reconciliation.ts';
 import { revisionStructure } from '../neon106/word-transfer-xml.ts';
@@ -52,15 +56,16 @@ import {
 } from './neon106/retouched-layout-helpers.ts';
 import {
   alignStory,
-  computeThreeWayEditorialMerge,
   needsAlignment,
   type ThreeWayConflictPolicy,
-  type ThreeWayMergeResult,
-  type ThreeWayResolutionDecision,
-  type ThreeWayRetouchedParagraph,
-  type ThreeWaySourceBlock,
   type ThreeWayStructuralPolicy,
 } from './revision-alignment.ts';
+
+export {
+  planNativeThreeWayRevision,
+  type NativeThreeWayStoryInput,
+  type PlannedNativeStoryMerge,
+};
 
 export const RetouchSelection = LayoutSelection.extend({ approvedDigest: ProposalHash.optional() });
 
@@ -366,25 +371,6 @@ export async function retouchedLayout(
 // Native 3-Way Selective Story Revision, Re-Measurement & Rollback (P38 / V12)
 // ---------------------------------------------------------------------------
 
-export interface NativeThreeWayStoryInput {
-  readonly articleId: string;
-  readonly targetStoryId: string;
-  readonly original: CompiledArticleArtifact | readonly ThreeWaySourceBlock[];
-  readonly revised: CompiledArticleArtifact | readonly ThreeWaySourceBlock[];
-  readonly baseline?: readonly ThreeWayRetouchedParagraph[];
-  readonly expectedParagraphStyleIds?: Readonly<Record<string, string | null | undefined>>;
-  readonly expectedStyleNames?: Readonly<Record<string, string | null | undefined>>;
-  readonly resolutions?: Readonly<Record<string, ThreeWayResolutionDecision>>;
-  readonly preserveLayoutStyleOnWordEdit?: boolean;
-}
-
-export interface PlannedNativeStoryMerge {
-  readonly articleId: string;
-  readonly targetStoryId: string;
-  readonly baselineParagraphs: ThreeWayRetouchedParagraph[];
-  readonly merge: ThreeWayMergeResult;
-}
-
 export interface NativeThreeWayEditorCandidate {
   readonly storyPlans: readonly PlannedNativeStoryMerge[];
   readonly reconciliations: readonly ThreeWayRevisionReconciliationReport[];
@@ -446,70 +432,6 @@ export interface NativeThreeWayRevisionReceipt {
   readonly fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
   readonly tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
   readonly derivativeReceipt?: InddDerivativeReceipt;
-}
-
-function resolveSourceBlockArray(
-  source: CompiledArticleArtifact | readonly ThreeWaySourceBlock[],
-): readonly ThreeWaySourceBlock[] {
-  return Array.isArray(source) ? source : buildThreeWaySourceBlocks(source as CompiledArticleArtifact);
-}
-
-function isStoryBlockedForRevision(
-  merge: ThreeWayMergeResult,
-  conflictPolicy: ThreeWayConflictPolicy,
-  structuralPolicy: ThreeWayStructuralPolicy,
-): boolean {
-  if (conflictPolicy === 'hold-all-on-conflict' && merge.heldConflicts.length > 0) return true;
-  if (structuralPolicy === 'hold-all-on-structural' && merge.structuralChanges.length > 0) return true;
-  return merge.blocks.some((b) => b.classification === 'word-only-edit' && b.requiresHumanResolution);
-}
-
-function requireActiveNativeStory(report: NativeComposedInspectionReport, targetStoryId: string) {
-  const story = report.stories.find((s) => s.id === targetStoryId);
-  if (!story) throw new Error(`NATIVE_TARGET_STORY_NOT_ACTIVE:${targetStoryId}`);
-  if (story.context !== 'document-active' || story.containerFrameIds.length === 0) {
-    throw new Error(`NATIVE_TARGET_STORY_NOT_ACTIVE:${targetStoryId}`);
-  }
-  return story;
-}
-
-export function planNativeThreeWayRevision(params: {
-  readonly report: NativeComposedInspectionReport;
-  readonly stories: readonly NativeThreeWayStoryInput[];
-  readonly conflictPolicy?: ThreeWayConflictPolicy;
-  readonly structuralPolicy?: ThreeWayStructuralPolicy;
-}): {
-  readonly storyPlans: PlannedNativeStoryMerge[];
-  readonly blocked: boolean;
-  readonly totalSelectiveEdits: number;
-} {
-  const conflictPolicy = params.conflictPolicy ?? 'hold-all-on-conflict';
-  const structuralPolicy = params.structuralPolicy ?? 'hold-all-on-structural';
-  const storyPlans: PlannedNativeStoryMerge[] = [];
-  let blocked = false;
-  let totalSelectiveEdits = 0;
-
-  for (const spec of params.stories) {
-    const story = requireActiveNativeStory(params.report, spec.targetStoryId);
-    const baselineParagraphs = extractRetouchedParagraphsFromNativeStory(story);
-    const merge = computeThreeWayEditorialMerge({
-      original: resolveSourceBlockArray(spec.original),
-      revised: resolveSourceBlockArray(spec.revised),
-      retouched: baselineParagraphs,
-      baseline: spec.baseline,
-      expectedParagraphStyleIds: spec.expectedParagraphStyleIds,
-      expectedStyleNames: spec.expectedStyleNames,
-      resolutions: spec.resolutions,
-      conflictPolicy,
-      structuralPolicy,
-      includeExcerpts: true,
-      preserveLayoutStyleOnWordEdit: spec.preserveLayoutStyleOnWordEdit ?? true,
-    });
-    if (isStoryBlockedForRevision(merge, conflictPolicy, structuralPolicy)) blocked = true;
-    totalSelectiveEdits += merge.selectiveEdits.length;
-    storyPlans.push({ articleId: spec.articleId, targetStoryId: spec.targetStoryId, baselineParagraphs, merge });
-  }
-  return { storyPlans, blocked, totalSelectiveEdits };
 }
 
 async function inspectNativeDocument(params: {
@@ -743,25 +665,47 @@ async function resolveProtectedInddFiles(
   return { protectedFiles, priorTarget };
 }
 
+type RevisionExecutionState = {
+  afterReport?: NativeComposedInspectionReport;
+  fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
+  tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
+  reMeasurement?: NativeThreeWayRemeasurementSummary;
+  reconciliations: ThreeWayRevisionReconciliationReport[];
+};
+
 async function prepareWorkingInddSession(input: ApplyNativeThreeWayRevisionInput, timeoutMs: number) {
   const sourceBefore = await verifyAndHashRegularFile(input.sourceInddPath);
   const resolvedDest = path.resolve(input.destinationInddPath);
   if (resolvedDest === sourceBefore.canonicalPath) throw new Error('M6_IN_PLACE_OVERWRITE_FORBIDDEN');
   const { protectedFiles, priorTarget } = await resolveProtectedInddFiles(input, sourceBefore, resolvedDest);
+  const protectedPaths = protectedFiles.map((f) => f.filePath);
   const workingPath = path.join(input.runDir, `m6-working-${sourceBefore.sha256.slice(0, 12)}.indd`);
   await copyFile(sourceBefore.canonicalPath, workingPath);
-  const workingStat = await verifyAndHashRegularFile(workingPath);
-  if (workingStat.sha256 !== sourceBefore.sha256) throw new Error('M6_WORKING_COPY_HASH_MISMATCH');
-  const nativeDocumentId = await openWorkingIndd({ runDir: input.runDir, workingPath: workingStat.canonicalPath, runner: input.runner, timeoutMs });
-  const baselineReport = await inspectNativeDocument({
-    runDir: input.runDir,
-    runner: input.runner,
-    nativeDocumentId,
-    filePath: workingStat.canonicalPath,
-    stepName: 'm6-inspect-baseline',
-    timeoutMs,
-  });
-  return { sourceBefore, resolvedDest, protectedFiles, priorTarget, workingPath: workingStat.canonicalPath, nativeDocumentId, baselineReport };
+  let workingCanonical = workingPath;
+  let nativeDocumentId: number | undefined;
+  try {
+    const workingStat = await verifyAndHashRegularFile(workingPath);
+    workingCanonical = workingStat.canonicalPath;
+    if (workingStat.sha256 !== sourceBefore.sha256) throw new Error('M6_WORKING_COPY_HASH_MISMATCH');
+    nativeDocumentId = await openWorkingIndd({ runDir: input.runDir, workingPath: workingCanonical, runner: input.runner, timeoutMs });
+    const baselineReport = await inspectNativeDocument({
+      runDir: input.runDir,
+      runner: input.runner,
+      nativeDocumentId,
+      filePath: workingCanonical,
+      stepName: 'm6-inspect-baseline',
+      timeoutMs,
+    });
+    return { sourceBefore, resolvedDest, protectedFiles, priorTarget, workingPath: workingCanonical, nativeDocumentId, baselineReport };
+  } catch (error) {
+    if (nativeDocumentId !== undefined) {
+      await cleanupWorkingSession({ runDir: input.runDir, runner: input.runner, nativeDocumentId, workingPath: workingCanonical, filesToClean: [workingCanonical], protectedPaths, timeoutMs });
+    } else {
+      await safeCleanupDerivativeFiles(input.runDir, [workingCanonical], protectedPaths).catch(() => undefined);
+    }
+    await assertProtectedFilesUnchanged(protectedFiles);
+    throw error;
+  }
 }
 
 async function verifyCandidateWithEditor(
@@ -771,9 +715,7 @@ async function verifyCandidateWithEditor(
   if (input.editorDecision === 'reject') throw new Error('M6_EDITOR_REJECTED:editor-decision-reject');
   if (!input.confirmRevision) return;
   const decision = await input.confirmRevision(candidate);
-  if (!decision.approved) {
-    throw new Error(`M6_EDITOR_REJECTED:${decision.reason ?? 'editor-rejected-remeasurement'}`);
-  }
+  if (!decision.approved) throw new Error(`M6_EDITOR_REJECTED:${decision.reason ?? 'editor-rejected-remeasurement'}`);
 }
 
 async function finalizeNativeDerivative(params: {
@@ -781,22 +723,18 @@ async function finalizeNativeDerivative(params: {
   session: Awaited<ReturnType<typeof prepareWorkingInddSession>>;
   storyPlans: PlannedNativeStoryMerge[];
   timeoutMs: number;
-  state: {
-    afterReport?: NativeComposedInspectionReport;
-    fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
-    tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
-    reMeasurement?: NativeThreeWayRemeasurementSummary;
-    reconciliations: ThreeWayRevisionReconciliationReport[];
-  };
+  state: RevisionExecutionState;
 }): Promise<NativeThreeWayRevisionReceipt> {
   const { input, session, storyPlans, timeoutMs, state } = params;
-  const derivativeReceipt = await saveAndVerifyReopenInddDerivative({
+  const derivativeReceipt = await produceEditableInddDerivative({
     runDir: input.runDir,
     targetDocument: { nativeDocumentId: session.nativeDocumentId, filePath: session.workingPath },
     allowUnsavedTarget: false,
     destinationInddPath: session.resolvedDest,
+    allowedFolder: input.runDir,
     sourceFilesToProtect: session.protectedFiles.map((f) => f.filePath),
     runner: input.runner,
+    verifyReopen: input.verifyReopen ?? true,
     timeoutMs,
   });
   await cleanupWorkingSession({
@@ -831,13 +769,7 @@ async function executeAndSaveNativeRevision(params: {
   session: Awaited<ReturnType<typeof prepareWorkingInddSession>>;
   storyPlans: PlannedNativeStoryMerge[];
   timeoutMs: number;
-  state: {
-    afterReport?: NativeComposedInspectionReport;
-    fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
-    tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
-    reMeasurement?: NativeThreeWayRemeasurementSummary;
-    reconciliations: ThreeWayRevisionReconciliationReport[];
-  };
+  state: RevisionExecutionState;
 }): Promise<NativeThreeWayRevisionReceipt> {
   const { input, session, storyPlans, timeoutMs, state } = params;
   const { oversetTargets, appliedByStory } = await applySelectiveEditsAndCollectOverset({
@@ -861,6 +793,7 @@ async function executeAndSaveNativeRevision(params: {
     baselineReport: session.baselineReport,
     afterReport: remeasured.afterReport,
     targetStoryIds: new Set(storyPlans.map((sp) => sp.targetStoryId)),
+    tocStoryId: input.updateToc ? input.tocStoryId : undefined,
     inspectedImageFrames: remeasured.inspectedImageFrames,
     minimumImagePpi: input.minimumImagePpi,
     fitResult: remeasured.fitResult,
@@ -927,13 +860,7 @@ async function rollbackNativeRevision(params: {
   storyPlans: PlannedNativeStoryMerge[];
   timeoutMs: number;
   error: unknown;
-  state: {
-    afterReport?: NativeComposedInspectionReport;
-    fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
-    tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
-    reMeasurement?: NativeThreeWayRemeasurementSummary;
-    reconciliations: ThreeWayRevisionReconciliationReport[];
-  };
+  state: RevisionExecutionState;
 }): Promise<NativeThreeWayRevisionReceipt> {
   const { input, session, storyPlans, timeoutMs, error, state } = params;
   await cleanupWorkingSession({
@@ -964,27 +891,43 @@ async function rollbackNativeRevision(params: {
   };
 }
 
+async function planSessionOrCleanup(
+  input: ApplyNativeThreeWayRevisionInput,
+  session: Awaited<ReturnType<typeof prepareWorkingInddSession>>,
+  timeoutMs: number,
+) {
+  try {
+    return planNativeThreeWayRevision({
+      report: session.baselineReport,
+      stories: input.stories,
+      conflictPolicy: input.conflictPolicy,
+      structuralPolicy: input.structuralPolicy,
+    });
+  } catch (error) {
+    await cleanupWorkingSession({
+      runDir: input.runDir,
+      runner: input.runner,
+      nativeDocumentId: session.nativeDocumentId,
+      workingPath: session.workingPath,
+      filesToClean: [session.workingPath],
+      protectedPaths: session.protectedFiles.map((f) => f.filePath),
+      timeoutMs,
+    });
+    await assertProtectedFilesUnchanged(session.protectedFiles);
+    throw error;
+  }
+}
+
 export async function applyNativeThreeWayStoryRevision(
   input: ApplyNativeThreeWayRevisionInput,
 ): Promise<NativeThreeWayRevisionReceipt> {
   const timeoutMs = input.timeoutMs ?? 45_000;
   const session = await prepareWorkingInddSession(input, timeoutMs);
-  const planned = planNativeThreeWayRevision({
-    report: session.baselineReport,
-    stories: input.stories,
-    conflictPolicy: input.conflictPolicy,
-    structuralPolicy: input.structuralPolicy,
-  });
+  const planned = await planSessionOrCleanup(input, session, timeoutMs);
   if (planned.blocked || planned.totalSelectiveEdits === 0) {
     return finishEarlyNativeRevision({ input, session, planned, timeoutMs });
   }
-  const state: {
-    afterReport?: NativeComposedInspectionReport;
-    fitResult?: Awaited<ReturnType<typeof adjustStoryFit>>;
-    tocResult?: Awaited<ReturnType<typeof updateTocAndFolios>>;
-    reMeasurement?: NativeThreeWayRemeasurementSummary;
-    reconciliations: ThreeWayRevisionReconciliationReport[];
-  } = { reconciliations: [] };
+  const state: RevisionExecutionState = { reconciliations: [] };
   try {
     return await executeAndSaveNativeRevision({ input, session, storyPlans: planned.storyPlans, timeoutMs, state });
   } catch (error) {

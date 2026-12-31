@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -28,18 +28,22 @@ import {
   type ThreeWaySourceBlock,
 } from '../src/server/production/revision-alignment.ts';
 
-async function compileSyntheticDocx(paragraphs: readonly string[], articleId = 'art-1') {
+async function compileRawDocxBody(bodyXml: string, articleId = 'art-1') {
   const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
-  const body = paragraphs
-    .map((text) => `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`)
-    .join('');
   zip.file(
     'word/document.xml',
-    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`,
+    `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyXml}</w:body></w:document>`,
   );
   const bytes = await zip.generateAsync({ type: 'nodebuffer' });
   const article = await parseDocxBuffer(bytes, { fileName: `${articleId}.docx`, articleId, sourceFileId: `${articleId}-file` });
   return compileArticleForComposition({ article, sourceDocxBytes: bytes });
+}
+
+async function compileSyntheticDocx(paragraphs: readonly string[], articleId = 'art-1') {
+  const body = paragraphs
+    .map((text) => `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`)
+    .join('');
+  return compileRawDocxBody(body, articleId);
 }
 
 interface HostSimulationOptions {
@@ -52,6 +56,8 @@ interface HostSimulationOptions {
   }>;
   readonly uniformTracking?: number | null;
   readonly causeOversetOnRevision?: boolean;
+  readonly causeTocOverset?: boolean;
+  readonly failBaselineInspection?: boolean;
   readonly failFitWithRollback?: boolean;
   readonly tocConverges?: boolean;
   readonly tocMismatchedFolios?: ReadonlyArray<{ readonly label: string; readonly expectedPage: string; readonly actualPage: string | null }>;
@@ -61,6 +67,7 @@ interface HostSimulationOptions {
   readonly mutateUntouchedFrameBoundsAfterRevision?: boolean;
   readonly mutateUntouchedParagraphTextAfterRevision?: boolean;
   readonly includeOrphanStory?: boolean;
+  readonly includeHiddenStory?: boolean;
   readonly stagedImages?: NativeImages;
 }
 
@@ -77,6 +84,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
   let missingLinks = 0;
   let currentPpi = opts.imagePpiAfterRevision ?? 300;
   let tocCalls = 0;
+  let tocOverset = false;
   let savedDestinations: string[] = [];
 
   const buildReport = (docId: number, filePath: string): NativeComposedInspectionReport => {
@@ -125,7 +133,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
     if (opts.includeOrphanStory) {
       stories.push({
         id: 'uc29',
-        index: 2,
+        index: stories.length,
         name: 'Orphan',
         context: 'orphan-or-unplaced',
         frameIds: [],
@@ -138,6 +146,73 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
         contents: 'Orphan',
       });
     }
+    const textFrames: NativeComposedInspectionReport['textFrames'] = [
+      {
+        id: 'frame-1',
+        name: 'MainFrame',
+        storyId: 'story-main',
+        pageId: 'p1',
+        spreadId: 'sp1',
+        bounds: frameBounds,
+        visible: true,
+        previousFrameId: null,
+        nextFrameId: null,
+        overset: targetOverset,
+        lineCount: totalLines,
+        columnCount: 2,
+        characterCount: totalChars,
+        contentsPreview: contents.slice(0, 40),
+      },
+      {
+        id: 'frame-2',
+        name: 'SidebarFrame',
+        storyId: 'story-sidebar',
+        pageId: 'p2',
+        spreadId: 'sp1',
+        bounds: untouchedBounds,
+        visible: true,
+        previousFrameId: null,
+        nextFrameId: null,
+        overset: false,
+        lineCount: 2,
+        columnCount: 1,
+        characterCount: 16,
+        contentsPreview: 'Sabit kenar notu',
+      },
+    ];
+    if (opts.includeHiddenStory) {
+      stories.push({
+        id: 'story-hidden',
+        index: stories.length,
+        name: 'Gizli',
+        context: 'document-active',
+        frameIds: ['frame-hidden'],
+        containerFrameIds: ['frame-hidden'],
+        overset: false,
+        uniformTracking: 0,
+        characterCount: 5,
+        paragraphCount: 1,
+        paragraphs: [{ index: 0, styleName: 'Body', fontName: 'Minion Pro', pointSize: 10, leading: 12, textLength: 6 }],
+        contents: 'Gizli',
+      });
+      textFrames.push({
+        id: 'frame-hidden',
+        name: 'HiddenFrame',
+        storyId: 'story-hidden',
+        pageId: 'p2',
+        spreadId: 'sp1',
+        bounds: [10, 10, 100, 100],
+        visible: false,
+        previousFrameId: null,
+        nextFrameId: null,
+        overset: false,
+        lineCount: 1,
+        columnCount: 1,
+        characterCount: 5,
+        contentsPreview: 'Gizli',
+      });
+    }
+    const oversetStoryIds = [...(targetOverset ? ['story-main'] : []), ...(tocOverset ? ['story-toc'] : [])];
     return {
       ok: true,
       operation: 'inspect-composed-document',
@@ -153,7 +228,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
         pageCount: 4,
         spreadCount: 2,
         storyCount: stories.length,
-        textFrameCount: 2,
+        textFrameCount: textFrames.length,
         horizontalUnits: 'POINTS',
         verticalUnits: 'POINTS',
       },
@@ -165,40 +240,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
         { id: 'p1', index: 0, name: '1', spreadId: 'sp1', bounds: [0, 0, 792, 612] },
         { id: 'p2', index: 1, name: '2', spreadId: 'sp1', bounds: [0, 612, 792, 1224] },
       ],
-      textFrames: [
-        {
-          id: 'frame-1',
-          name: 'MainFrame',
-          storyId: 'story-main',
-          pageId: 'p1',
-          spreadId: 'sp1',
-          bounds: frameBounds,
-          visible: true,
-          previousFrameId: null,
-          nextFrameId: null,
-          overset: targetOverset,
-          lineCount: totalLines,
-          columnCount: 2,
-          characterCount: totalChars,
-          contentsPreview: contents.slice(0, 40),
-        },
-        {
-          id: 'frame-2',
-          name: 'SidebarFrame',
-          storyId: 'story-sidebar',
-          pageId: 'p2',
-          spreadId: 'sp1',
-          bounds: untouchedBounds,
-          visible: true,
-          previousFrameId: null,
-          nextFrameId: null,
-          overset: false,
-          lineCount: 2,
-          columnCount: 1,
-          characterCount: 16,
-          contentsPreview: 'Sabit kenar notu',
-        },
-      ],
+      textFrames,
       stories,
       fonts: [{ name: 'Minion Pro', fontFamily: 'Minion Pro', postScriptName: 'MinionPro-Regular', status: 'installed', rawStatus: 'INSTALLED' }],
       graphicMeasurements: opts.stagedImages
@@ -210,8 +252,8 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
         : [{ pageId: 'p1', bounds: [100, 100, 300, 300], effectivePpi: [currentPpi, currentPpi] }],
       linkSummary: { total: 1, normal: missingLinks > 0 ? 0 : 1, embedded: 0, missing: missingLinks, modified: 0, unknown: 0 },
       preflightSummary: {
-        hasOverset: targetOverset,
-        oversetStoryIds: targetOverset ? ['story-main'] : [],
+        hasOverset: oversetStoryIds.length > 0,
+        oversetStoryIds,
         oversetFrameIds: targetOverset ? ['frame-1'] : [],
         hasMissingFonts: false,
         missingFonts: [],
@@ -234,6 +276,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
       openDocs = [];
       parsedResult = { ok: true, operation: op, closedDocumentId: closedId ? String(closedId) : null, remainingDocumentCount: 0 };
     } else if (op === 'inspect-composed-document') {
+      if (opts.failBaselineInspection) throw new Error('SYNTHETIC_INSPECT_FAILURE');
       const active = openDocs[0];
       assert.ok(active, 'expected open working document');
       parsedResult = buildReport(active.id, active.filePath) as unknown as Record<string, unknown>;
@@ -324,6 +367,7 @@ function createStatefulNativeHostRunner(opts: HostSimulationOptions) {
     } else if (op === 'update-toc-and-folios') {
       const active = openDocs[0]!;
       tocCalls += 1;
+      if (opts.causeTocOverset) tocOverset = true;
       const converged = opts.tocConverges ?? true;
       const mismatchedFolios = opts.tocMismatchedFolios ?? [];
       parsedResult = {
@@ -895,6 +939,210 @@ test('M6 P38/V12: apply-non-conflicting-only applies safe edits while leaving du
     assert.match(savedText, /Yeni güvenli cümle/);
     assert.match(savedText, /Tasarımcı tarafı değişti/);
     assert.match(savedText, /Rötuşlu son cümle/);
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
+  }
+});
+
+test('M6 review fix #1: formatting boundary shifts, mixed-inline-format runs, formattingHints, and property constructs require review', async () => {
+  // Case 1a: Shifted inline formatting boundary with identical text & collapsed style sequence
+  const shiftOrig = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:r><w:t xml:space="preserve">Birinci </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>kelime</w:t></w:r></w:p>'),
+  );
+  const shiftRev = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:r><w:t>Bir</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">inci kelime</w:t></w:r></w:p>'),
+  );
+  assert.equal(shiftOrig[0]!.plainEditable, false);
+  assert.equal(shiftRev[0]!.plainEditable, false);
+  const shiftMerge = computeThreeWayEditorialMerge({
+    original: shiftOrig,
+    revised: shiftRev,
+    retouched: [{ paragraphIndex: 0, text: 'Birinci kelime' }],
+  });
+  assert.equal(shiftMerge.blocks[0]!.wordTextChanged, false);
+  assert.equal(shiftMerge.blocks[0]!.wordFormatChanged, true);
+  assert.equal(shiftMerge.blocks[0]!.classification, 'word-only-edit');
+  assert.equal(shiftMerge.blocks[0]!.requiresHumanResolution, true);
+  assert.equal(shiftMerge.canApplySelectiveRevision, false);
+
+  // Case 1b: Mixed-inline-format paragraph text edit is NOT plainEditable (never flattened by apply-selective-story-revision)
+  const mixedOrig = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:r><w:t xml:space="preserve">Normal </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>kalın</w:t></w:r></w:p>'),
+  );
+  const mixedRev = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:r><w:t xml:space="preserve">Yeni </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>kalın</w:t></w:r></w:p>'),
+  );
+  const mixedMerge = computeThreeWayEditorialMerge({
+    original: mixedOrig,
+    revised: mixedRev,
+    retouched: [{ paragraphIndex: 0, text: 'Normal kalın' }],
+  });
+  assert.equal(mixedMerge.blocks[0]!.classification, 'word-only-edit');
+  assert.equal(mixedMerge.blocks[0]!.eligibleForSelectiveUpdate, false);
+  assert.equal(mixedMerge.blocks[0]!.requiresHumanResolution, true);
+  assert.equal(mixedMerge.canApplySelectiveRevision, false);
+
+  // Case 1c: formattingHints & paragraph-property / run-property constructs trigger wordFormatChanged; benign _GoBack bookmark stays clean
+  const hintOrig = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:pPr><w:ind w:left="240"/></w:pPr><w:r><w:rPr><w:smallCaps/></w:rPr><w:t>Sabit</w:t></w:r></w:p>'),
+  );
+  const hintChanged = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:pPr><w:ind w:left="240"/></w:pPr><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Sabit</w:t></w:r></w:p>'),
+  );
+  const propChanged = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:pPr><w:ind w:left="240"/><w:keepNext/></w:pPr><w:r><w:rPr><w:smallCaps/></w:rPr><w:t>Sabit</w:t></w:r></w:p>'),
+  );
+  const benignOrig = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:r><w:t>Sabit</w:t></w:r></w:p>'),
+  );
+  const benignRev = buildThreeWaySourceBlocks(
+    await compileRawDocxBody('<w:p><w:bookmarkStart w:id="1" w:name="_GoBack"/><w:bookmarkEnd w:id="1"/><w:r><w:t>Güncel</w:t></w:r></w:p>'),
+  );
+
+  assert.equal(
+    computeThreeWayEditorialMerge({ original: hintOrig, revised: hintChanged, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged,
+    true,
+  );
+  assert.equal(
+    computeThreeWayEditorialMerge({ original: hintOrig, revised: propChanged, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged,
+    true,
+  );
+  assert.equal(
+    computeThreeWayEditorialMerge({ original: benignOrig, revised: benignRev, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged,
+    false,
+  );
+});
+
+test('M6 review fix #2 & #3: early failure (uc29, hidden-only frame, inspect error) cleans up working doc & temp file; verifyReopen wired', async () => {
+  const runDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-m6-cleanup-')));
+  try {
+    const srcIndd = path.join(runDir, 'retouched.indd');
+    const dstIndd = path.join(runDir, 'out.indd');
+    const srcBytes = Buffer.from('CLEANUP-SOURCE');
+    await writeFile(srcIndd, srcBytes);
+    const srcSha = createHash('sha256').update(srcBytes).digest('hex');
+
+    const original: ThreeWaySourceBlock[] = [
+      { sourceBlockId: 'b0', orderIndex: 0, kind: 'paragraph', text: 'Başlık' },
+    ];
+    const sameRevised: ThreeWaySourceBlock[] = [
+      { sourceBlockId: 'b0', orderIndex: 0, kind: 'paragraph', text: 'Başlık' },
+    ];
+    const editedRevised: ThreeWaySourceBlock[] = [
+      { sourceBlockId: 'b0', orderIndex: 0, kind: 'paragraph', text: 'Yeni Başlık' },
+    ];
+
+    // 1. Orphan uc29 through applyNativeThreeWayStoryRevision -> throws, closes doc, deletes m6-working-*
+    const orphanHost = createStatefulNativeHostRunner({
+      baselineParagraphs: [{ text: 'Başlık', styleName: 'Baslik', fontName: 'Minion Pro', pointSize: 18, leading: 22 }],
+      includeOrphanStory: true,
+    });
+    await assert.rejects(
+      applyNativeThreeWayStoryRevision({
+        runDir,
+        sourceInddPath: srcIndd,
+        destinationInddPath: dstIndd,
+        runner: orphanHost.runner,
+        stories: [{ articleId: 'art-uc29', targetStoryId: 'uc29', original, revised: editedRevised }],
+      }),
+      /NATIVE_TARGET_STORY_NOT_ACTIVE:uc29/,
+    );
+    assert.equal(orphanHost.getOpenDocCount(), 0);
+    assert.ok(orphanHost.log.some((e) => e.operation === 'close-target-document'));
+    assert.equal((await readdir(runDir)).filter((n) => n.startsWith('m6-working-')).length, 0);
+
+    // 2. Hidden-only frame story even with totalSelectiveEdits === 0 -> throws, closes doc, deletes temp file
+    const hiddenHost = createStatefulNativeHostRunner({
+      baselineParagraphs: [{ text: 'Başlık', styleName: 'Baslik', fontName: 'Minion Pro', pointSize: 18, leading: 22 }],
+      includeHiddenStory: true,
+    });
+    await assert.rejects(
+      applyNativeThreeWayStoryRevision({
+        runDir,
+        sourceInddPath: srcIndd,
+        destinationInddPath: dstIndd,
+        runner: hiddenHost.runner,
+        stories: [{ articleId: 'art-hidden', targetStoryId: 'story-hidden', original, revised: sameRevised }],
+      }),
+      /NATIVE_TARGET_STORY_NOT_ACTIVE:story-hidden/,
+    );
+    assert.equal(hiddenHost.getOpenDocCount(), 0);
+    assert.equal((await readdir(runDir)).filter((n) => n.startsWith('m6-working-')).length, 0);
+
+    // 3. inspectNativeDocument failure inside prepareWorkingInddSession -> closes doc, deletes temp file
+    const inspectFailHost = createStatefulNativeHostRunner({
+      baselineParagraphs: [{ text: 'Başlık', styleName: 'Baslik', fontName: 'Minion Pro', pointSize: 18, leading: 22 }],
+      failBaselineInspection: true,
+    });
+    await assert.rejects(
+      applyNativeThreeWayStoryRevision({
+        runDir,
+        sourceInddPath: srcIndd,
+        destinationInddPath: dstIndd,
+        runner: inspectFailHost.runner,
+        stories: [{ articleId: 'art-1', targetStoryId: 'story-main', original, revised: editedRevised }],
+      }),
+      /SYNTHETIC_INSPECT_FAILURE/,
+    );
+    assert.equal(inspectFailHost.getOpenDocCount(), 0);
+    assert.equal((await readdir(runDir)).filter((n) => n.startsWith('m6-working-')).length, 0);
+
+    // 4. verifyReopen: false skips reopen-indd-derivative while still producing & closing cleanly
+    const noReopenHost = createStatefulNativeHostRunner({
+      baselineParagraphs: [{ text: 'Başlık', styleName: 'Baslik', fontName: 'Minion Pro', pointSize: 18, leading: 22 }],
+    });
+    const receipt = await applyNativeThreeWayStoryRevision({
+      runDir,
+      sourceInddPath: srcIndd,
+      destinationInddPath: dstIndd,
+      runner: noReopenHost.runner,
+      stories: [{ articleId: 'art-1', targetStoryId: 'story-main', original, revised: editedRevised }],
+      verifyReopen: false,
+    });
+    assert.equal(receipt.status, 'applied');
+    assert.equal(receipt.derivativeReceipt?.reopenVerified, false);
+    assert.equal(noReopenHost.log.some((e) => e.stepName === 'reopen-indd-derivative'), false);
+    assert.equal(noReopenHost.getOpenDocCount(), 0);
+    assert.equal(createHash('sha256').update(await readFile(srcIndd)).digest('hex'), srcSha);
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
+  }
+});
+
+test('M6 review fix #4: tocStoryId overset regression outside storyPlans triggers clean rollback', async () => {
+  const runDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-m6-toc-overset-')));
+  try {
+    const srcIndd = path.join(runDir, 'retouched.indd');
+    const dstIndd = path.join(runDir, 'toc-overset-fail.indd');
+    await writeFile(srcIndd, Buffer.from('TOC-SOURCE'));
+
+    const original: ThreeWaySourceBlock[] = [
+      { sourceBlockId: 'b0', orderIndex: 0, kind: 'paragraph', text: 'Eski başlık' },
+    ];
+    const revised: ThreeWaySourceBlock[] = [
+      { sourceBlockId: 'b0', orderIndex: 0, kind: 'paragraph', text: 'Çok uzun yeni başlık' },
+    ];
+    const host = createStatefulNativeHostRunner({
+      baselineParagraphs: [
+        { text: 'Eski başlık', styleName: 'Baslik', fontName: 'Minion Pro', pointSize: 18, leading: 22 },
+      ],
+      causeTocOverset: true,
+    });
+    const receipt = await applyNativeThreeWayStoryRevision({
+      runDir,
+      sourceInddPath: srcIndd,
+      destinationInddPath: dstIndd,
+      runner: host.runner,
+      stories: [{ articleId: 'art-1', targetStoryId: 'story-main', original, revised }],
+      updateToc: true,
+      tocStoryId: 'story-toc',
+    });
+
+    assert.equal(receipt.status, 'rolled-back');
+    assert.equal(receipt.rolledBack, true);
+    assert.match(receipt.rollbackReason ?? '', /M6_OVERSET_REGRESSION:story-toc/);
+    assert.equal(host.getOpenDocCount(), 0);
+    await assert.rejects(lstat(dstIndd));
   } finally {
     await rm(runDir, { recursive: true, force: true });
   }

@@ -652,6 +652,14 @@ function buildDualConflictMergeEntry(params: {
   };
 }
 
+const BENIGN_WORD_CONSTRUCT_RE =
+  /^(?:rendered-page-break-hint|unhandled-word-element:w:(?:bookmarkStart|bookmarkEnd|proofErr))$/;
+
+function formattingConstructKey(block: ThreeWaySourceBlock): string {
+  const relevant = (block.unsupportedConstructs ?? []).filter((c) => !BENIGN_WORD_CONSTRUCT_RE.test(c));
+  return JSON.stringify(relevant);
+}
+
 function buildPairedBaseFields(params: {
   orig: ThreeWaySourceBlock;
   rev: ThreeWaySourceBlock;
@@ -663,6 +671,7 @@ function buildPairedBaseFields(params: {
   const wordTextChanged = asIdmlText(orig.text) !== asIdmlText(rev.text);
   const sameSig = (orig.formattingSignature ?? '') === (rev.formattingSignature ?? '');
   const sameStyle = (orig.styleName ?? null) === (rev.styleName ?? null);
+  const sameConstructs = formattingConstructKey(orig) === formattingConstructKey(rev);
   return {
     sourceBlockId: orig.sourceBlockId,
     revisedSourceBlockId: rev.sourceBlockId,
@@ -670,7 +679,7 @@ function buildPairedBaseFields(params: {
     revisedIndex: rev.orderIndex,
     retouchedParagraphIndex: retouched?.paragraphIndex ?? null,
     wordTextChanged,
-    wordFormatChanged: !sameSig || !sameStyle,
+    wordFormatChanged: !sameSig || !sameStyle || !sameConstructs,
     layoutTextChanged: retouched === null || retouched.text !== asIdmlText(orig.text),
     layoutStyleChanged,
     safeInsertionEligible: false,
