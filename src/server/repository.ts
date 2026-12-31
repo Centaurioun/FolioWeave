@@ -122,6 +122,12 @@ interface IncomingFileMetadata {
   uploadedAt: string;
   isSampleData: boolean;
 }
+function mergeMapEntries<K, V>(target: Map<K, V>, source: ReadonlyMap<K, V>): void {
+  source.forEach((value, key) => {
+    target.set(key, value);
+  });
+}
+
 /**
  * Local durable project repository (`projects-v1`).
  *
@@ -250,17 +256,17 @@ export class ProjectRepository {
       this.maxManifestBytes,
       validateBlobsDirBeforeReading,
     );
-    for (const [id, project] of validated.projectsById) this.projects.set(id, project);
-    for (const [id, file] of validated.filesById) this.files.set(id, file);
-    for (const [id, bytes] of loadedBuffers) this.fileBuffers.set(id, bytes);
-    for (const [id, value] of validated.idmlReportsById) this.idmlReports.set(id, value);
-    for (const [id, value] of validated.articlesById) this.articles.set(id, value);
-    for (const [id, value] of validated.issuePlansById) this.issuePlans.set(id, value);
-    for (const [id, value] of validated.designProfilesByProjectId) this.designProfiles.set(id, value);
-    for (const [id, value] of validated.issueCompositionsById) this.issueCompositions.set(id, value);
-    for (const [id, value] of validated.aiProposalAuditLogById) this.aiProposalAuditLog.set(id, value);
+    mergeMapEntries(this.projects, validated.projectsById);
+    mergeMapEntries(this.files, validated.filesById);
+    mergeMapEntries(this.fileBuffers, loadedBuffers);
+    mergeMapEntries(this.idmlReports, validated.idmlReportsById);
+    mergeMapEntries(this.articles, validated.articlesById);
+    mergeMapEntries(this.issuePlans, validated.issuePlansById);
+    mergeMapEntries(this.designProfiles, validated.designProfilesByProjectId);
+    mergeMapEntries(this.issueCompositions, validated.issueCompositionsById);
+    mergeMapEntries(this.aiProposalAuditLog, validated.aiProposalAuditLogById);
     this.issuePlanTransitions = [...validated.issuePlanTransitions];
-    for (const [id, value] of validated.designDnaStatesByProjectId) this.designDnaStates.set(id, value);
+    mergeMapEntries(this.designDnaStates, validated.designDnaStatesByProjectId);
     return validated.workspace;
   }
 

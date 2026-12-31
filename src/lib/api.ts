@@ -298,21 +298,32 @@ export interface IssuePlanOptimizePreviewResponse {
   candidatePlans: AlternativeIssuePlanProposal[];
 }
 
+function firstString(values: readonly unknown[], fallback: string): string {
+  const match = values.find((value): value is string => typeof value === 'string');
+  return match ?? fallback;
+}
+
+function firstNonEmptyString(values: readonly unknown[], fallback: string): string {
+  const match = values.find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0
+  );
+  return match ?? fallback;
+}
+
+function createApiRequestError(data: Record<string, unknown>, status: number): ApiRequestError {
+  const code = firstString([data.code, data.error], `HTTP_${status}`);
+  const message = firstNonEmptyString(
+    [data.message, data.error],
+    `İstek başarısız oldu (HTTP ${status})`
+  );
+  const outcome = typeof data.outcome === 'string' ? data.outcome : undefined;
+  return new ApiRequestError(message, status, code, outcome);
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const code = typeof data.code === 'string'
-      ? data.code
-      : typeof data.error === 'string'
-      ? data.error
-      : `HTTP_${res.status}`;
-    const message = typeof data.message === 'string' && data.message.trim().length > 0
-      ? data.message
-      : typeof data.error === 'string' && data.error.trim().length > 0
-      ? data.error
-      : `İstek başarısız oldu (HTTP ${res.status})`;
-    const outcome = typeof data.outcome === 'string' ? data.outcome : undefined;
-    throw new ApiRequestError(message, res.status, code, outcome);
+    throw createApiRequestError(data as Record<string, unknown>, res.status);
   }
   return data as T;
 }
