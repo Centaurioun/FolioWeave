@@ -2,7 +2,7 @@ import type { Readable, Writable } from 'node:stream';
 import { TextDecoder } from 'node:util';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { JSONRPCMessageSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { boundedReadJson, READ_BOUNDARY } from './read-boundary.ts';
+import { boundedReadJson, READ_BOUNDARY } from './read-boundary-helpers.ts';
 
 export interface ReadBoundaryStdioOptions {
   readonly frameBytes?: number;
@@ -10,8 +10,8 @@ export interface ReadBoundaryStdioOptions {
   readonly maxDepth?: number;
 }
 
-/** Newline-delimited UTF-8 transport for the read-only host. Pair with
- * createReadBoundaryTransport to enforce the request and response policy. */
+/** Newline-delimited UTF-8 transport for the read-only or stdio-service host.
+ * Pair with createReadBoundaryTransport to enforce request and response policy. */
 export function createReadBoundaryStdio(
   input: Readable,
   output: Writable,
@@ -20,8 +20,11 @@ export function createReadBoundaryStdio(
   const frameBytes = options.frameBytes ?? READ_BOUNDARY.frameBytes;
   const jsonLimits = { items: options.maxItems, depth: options.maxDepth };
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  let started = false, closed = false;
-  let parts: Buffer[] = [], size = 0;
+  let started = false;
+  let closed = false;
+  let parts: Buffer[] = [];
+  let size = 0;
+
   function finish() {
     if (closed) return;
     closed = true;
@@ -29,7 +32,8 @@ export function createReadBoundaryStdio(
     input.off('end', end);
     input.off('error', fail);
     output.off('error', fail);
-    parts = []; size = 0;
+    parts = [];
+    size = 0;
     transport.onclose?.();
   }
   function fail() {
@@ -37,7 +41,10 @@ export function createReadBoundaryStdio(
     transport.onerror?.(new Error('Invalid read transport'));
     finish();
   }
-  function end() { if (size) fail(); else finish(); }
+  function end() {
+    if (size) fail();
+    else finish();
+  }
   function data(chunk: Buffer | string) {
     if (closed) return;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -52,12 +59,15 @@ export function createReadBoundaryStdio(
         if (newline < 0) return;
         const message: unknown = JSON.parse(decoder.decode(Buffer.concat(parts, size)));
         JSONRPCMessageSchema.parse(message);
-        parts = []; size = 0;
+        parts = [];
+        size = 0;
         transport.onmessage?.(message as JSONRPCMessage);
         if (closed) return;
         offset = newline + 1;
       }
-    } catch { fail(); }
+    } catch {
+      fail();
+    }
   }
   const transport: Transport = {
     async start() {
@@ -69,12 +79,17 @@ export function createReadBoundaryStdio(
       output.on('error', fail);
     },
     async send(message) {
-      if (!started || closed || !boundedReadJson(message, frameBytes, true, jsonLimits)) throw new Error('Invalid read transport');
+      if (!started || closed || !boundedReadJson(message, frameBytes, true, jsonLimits)) {
+        throw new Error('Invalid read transport');
+      }
       const line = Buffer.from(JSON.stringify(message) + '\n');
-      await new Promise<void>((resolve, reject) => output.write(line, error =>
-        error ? reject(new Error('Invalid read transport')) : resolve()));
+      await new Promise<void>((resolve, reject) =>
+        output.write(line, (error) => (error ? reject(new Error('Invalid read transport')) : resolve())),
+      );
     },
-    async close() { finish(); },
+    async close() {
+      finish();
+    },
   };
   return transport;
 }

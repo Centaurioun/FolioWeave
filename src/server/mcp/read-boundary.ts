@@ -1,500 +1,414 @@
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { JSONRPCMessageSchema, InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { z } from 'zod';
-import { ReadId, ReadResultSchema } from './read-contract.ts';
+import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
+import {
+  boundedReadJson,
+  buildBoundaryResponse,
+  errorReply,
+  isSupportedBoundaryMethod,
+  matchDisallowedStdioToolCall,
+  normalizeBoundaryConfig,
+  paginateToolEntries,
+  READ_BOUNDARY,
+  validBoundaryId,
+  validBoundaryRequest,
+  type BoundaryId,
+  type BoundedJsonLimits,
+  type NormalizedBoundaryConfig,
+  type ReadBoundaryOptions,
+} from './read-boundary-helpers.ts';
 
-export const READ_BOUNDARY = {
-  frameBytes: 40_960, inputBytes: 2_048, outputBytes: 32_768,
-  errorBytes: 512, depth: 16, items: 2_048, pending: 16, idBytes: 128,
-} as const;
+export { boundedReadJson, paginateToolEntries, READ_BOUNDARY };
+export type { BoundedJsonLimits, ReadBoundaryOptions };
 
-export interface ReadBoundaryOptions {
-  readonly mode?: 'read-only-strict' | 'stdio-service';
-  readonly allowedTools?: ReadonlySet<string>;
-  readonly serverName?: string;
-  readonly serverVersion?: string;
-  readonly frameBytes?: number;
-  readonly inputBytes?: number;
-  readonly outputBytes?: number;
-  readonly maxItems?: number;
-  readonly maxDepth?: number;
-  readonly requestTimeoutMs?: number;
-}
-
-export interface BoundedJsonLimits {
-  readonly items?: number;
-  readonly depth?: number;
-}
-
-interface BoundaryConfig {
-  readonly mode: 'read-only-strict' | 'stdio-service';
-  readonly allowedTools?: ReadonlySet<string>;
-  readonly expectedServerName: string;
-  readonly expectedServerVersion: string;
-  readonly frameBytes: number;
-  readonly inputBytes: number;
-  readonly outputBytes: number;
-  readonly requestTimeoutMs: number;
-  readonly jsonLimits: BoundedJsonLimits;
-}
-
-type Id = string | number;
 const invalid = () => new Error('Invalid read boundary message');
 
-// Check structure before JSON.stringify or SDK schema traversal. Accessors and
-// non-JSON values are never evaluated. Final encoding accounts for escaping.
-export function boundedReadJson(
+interface BoundaryState {
+  readonly active: Map<BoundaryId, JSONRPCMessage>;
+  readonly canceled: Set<BoundaryId>;
+  readonly retired: Set<BoundaryId>;
+  readonly privateIds: Set<BoundaryId>;
+  readonly listOffsets: Map<BoundaryId, number>;
+  readonly timers: Map<BoundaryId, ReturnType<typeof setTimeout>>;
+  readonly writes: Set<() => void>;
+  zeroInternal: BoundaryId | undefined;
+  negotiated: boolean;
+  initialized: boolean;
+  rejecting: number;
+  closed: boolean;
+  started: boolean;
+}
+
+function createBoundaryState(): BoundaryState {
+  return {
+    active: new Map(),
+    canceled: new Set(),
+    retired: new Set(),
+    privateIds: new Set(),
+    listOffsets: new Map(),
+    timers: new Map(),
+    writes: new Set(),
+    zeroInternal: undefined,
+    negotiated: false,
+    initialized: false,
+    rejecting: 0,
+    closed: false,
+    started: false,
+  };
+}
+
+function releasePendingId(state: BoundaryState, id: BoundaryId): void {
+  const timer = state.timers.get(id);
+  if (timer) clearTimeout(timer);
+  state.timers.delete(id);
+  state.active.delete(id);
+  state.listOffsets.delete(id);
+}
+
+function allocateZeroInternalId(state: BoundaryState): BoundaryId {
+  let candidate = -1;
+  while (state.active.has(candidate) || state.retired.has(candidate) || state.privateIds.has(candidate)) {
+    candidate -= 1;
+  }
+  state.zeroInternal = candidate;
+  state.privateIds.add(candidate);
+  return candidate;
+}
+
+function hasPendingInitialize(state: BoundaryState): boolean {
+  for (const pending of state.active.values()) {
+    if ('method' in pending && pending.method === 'initialize') return true;
+  }
+  return false;
+}
+
+function isBadLifecyclePhase(state: BoundaryState, message: JSONRPCMessage & { method: string }): boolean {
+  if (message.method === 'initialize') return state.negotiated || hasPendingInitialize(state);
+  if (message.method === 'notifications/initialized') return !state.negotiated || state.initialized;
+  if (message.method === 'tools/call') return !state.initialized;
+  if (message.method === 'tools/list') return !state.initialized;
+  return false;
+}
+
+function readWireDescriptorId(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(value, 'id');
+  return descriptor && 'value' in descriptor ? descriptor.value : undefined;
+}
+
+function parseInboundEnvelope(
   value: unknown,
-  maxBytes: number,
-  allowOptionalUndefined = false,
-  limits: BoundedJsonLimits = {},
-): boolean {
-  const maxItems = limits.items ?? READ_BOUNDARY.items;
-  const maxDepth = limits.depth ?? READ_BOUNDARY.depth;
-  let items = 0, bytes = 0;
-  const seen = new Set<object>();
-  function visit(v: unknown, depth: number): boolean {
-    if (++items > maxItems || depth > maxDepth) return false;
-    if (v === null || typeof v === 'boolean') return true;
-    if (typeof v === 'number') return Number.isFinite(v);
-    if (typeof v === 'string') {
-      if (v.length > maxBytes) return false;
-      bytes += Buffer.byteLength(v);
-      return bytes <= maxBytes;
-    }
-    if (typeof v !== 'object' || seen.has(v)) return false;
-    const proto = Object.getPrototypeOf(v);
-    if (Array.isArray(v) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return false;
-    seen.add(v);
-    const keys = Object.keys(v);
-    if (keys.length > maxItems || (Array.isArray(v) && v.length !== keys.length)) return false;
-    for (const key of keys) {
-      bytes += Buffer.byteLength(key);
-      if (bytes > maxBytes) return false;
-      const descriptor = Object.getOwnPropertyDescriptor(v, key);
-      if (!descriptor || !('value' in descriptor)) return false;
-      if (allowOptionalUndefined && !Array.isArray(v) && descriptor.value === undefined) continue;
-      if (!visit(descriptor.value, depth + 1)) return false;
-    }
-    seen.delete(v);
-    return true;
-  }
-  try {
-    return visit(value, 0) && Buffer.byteLength(JSON.stringify(value)) <= maxBytes;
-  } catch { return false; }
+  config: NormalizedBoundaryConfig,
+): (JSONRPCMessage & { method: string }) | null {
+  if (!boundedReadJson(value, config.frameBytes, false, config.jsonLimits)) return null;
+  if (!JSONRPCMessageSchema.safeParse(value).success) return null;
+  const message = value as JSONRPCMessage;
+  if (!('method' in message)) return null;
+  if ('id' in message && !validBoundaryId(message.id)) return null;
+  return message;
 }
 
-function validId(id: unknown): id is Id {
-  return typeof id === 'number' ? Number.isSafeInteger(id) :
-    typeof id === 'string' && Buffer.byteLength(id) <= READ_BOUNDARY.idBytes;
-}
-const empty = z.object({}).strict();
-const tools = new Map<string, z.ZodTypeAny>([
-  ['system_status', empty], ['list_projects', empty],
-  ['get_project_overview', z.object({ projectId: ReadId }).strict()],
-  ['get_job_status', z.object({ jobId: ReadId }).strict()],
-]);
-const call = z.object({ name: z.string(), arguments: z.unknown().optional() }).strict();
-const list = z.object({}).strict();
-const pagedList = z.object({ cursor: z.string().max(128).optional() }).strict();
-const methods = new Set(['initialize', 'ping', 'tools/list', 'tools/call',
-  'notifications/initialized', 'notifications/cancelled']);
-
-function validRequest(
-  message: JSONRPCMessage,
-  mode: 'read-only-strict' | 'stdio-service',
-  allowedTools?: ReadonlySet<string>,
-): boolean {
-  if (!('method' in message)) return false;
-  const params = message.params;
-  switch (message.method) {
-    case 'initialize': return 'id' in message && InitializeRequestSchema.safeParse(message).success;
-    case 'ping': return 'id' in message && list.safeParse(params ?? {}).success;
-    case 'tools/list': return 'id' in message && (mode === 'stdio-service' ? pagedList : list).safeParse(params ?? {}).success;
-    case 'tools/call': {
-      if (!('id' in message)) return false;
-      const parsed = call.safeParse(params);
-      if (!parsed.success) return false;
-      if (mode === 'stdio-service') {
-        const args = parsed.data.arguments;
-        return Boolean(allowedTools?.has(parsed.data.name)) &&
-          (args === undefined || (typeof args === 'object' && args !== null && !Array.isArray(args)));
-      }
-      const schema = tools.get(parsed.data.name);
-      return !!schema && schema.safeParse(parsed.data.arguments === undefined ? {} : parsed.data.arguments).success;
-    }
-    case 'notifications/initialized': return !('id' in message) && list.safeParse(params ?? {}).success;
-    case 'notifications/cancelled': {
-      if ('id' in message) return false;
-      const parsed = z.object({ requestId: z.union([z.string(), z.number()]), reason: z.string().max(128).optional() }).strict().safeParse(params);
-      return parsed.success && parsed.data.requestId !== '' && validId(parsed.data.requestId);
-    }
-    default: return false;
-  }
+function isValidWireEnvelopeKeys(message: JSONRPCMessage): boolean {
+  return Object.keys(message).every((key) => ['jsonrpc', 'id', 'method', 'params'].includes(key));
 }
 
-function errorReply(id: Id, code: number): JSONRPCMessage {
-  return { jsonrpc: '2.0', id, error: { code, message: code === -32601 ? 'Method not found' :
-    code === -32602 ? 'Invalid params' : 'Internal error' } };
+function isValidSdkEnvelope(value: JSONRPCMessage & { id: BoundaryId }): boolean {
+  const envelope = 'error' in value
+    ? { jsonrpc: '2.0', id: value.id, error: value.error }
+    : 'result' in value
+      ? { jsonrpc: '2.0', id: value.id, result: value.result }
+      : null;
+  return JSONRPCMessageSchema.safeParse(envelope).success;
 }
 
-function matchDisallowedStdioToolCall(
-  value: unknown,
-  message: JSONRPCMessage,
-  config: BoundaryConfig,
-): Id | null {
-  if (config.mode !== 'stdio-service') return null;
-  if (!('id' in message) || !('method' in message) || message.method !== 'tools/call') return null;
-  if (!boundedReadJson(value, config.inputBytes, false, config.jsonLimits)) return null;
-  const parsed = call.safeParse(message.params);
-  if (!parsed.success) return null;
-  if (config.allowedTools?.has(parsed.data.name)) return null;
-  return message.id;
-}
+type InboundMethodMsg = JSONRPCMessage & { method: string; params?: Record<string, unknown> };
 
-function sanitizeStdioToolCallResponse(id: Id, result: Record<string, unknown> | undefined): JSONRPCMessage {
-  const content = result?.content;
-  if (!Array.isArray(content)) return errorReply(id, -32603);
-  const blocks: Array<{ type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }> = [];
-  for (const item of content) {
-    if (!item || typeof item !== 'object') return errorReply(id, -32603);
-    const block = item as { type?: unknown; text?: unknown; mimeType?: unknown; data?: unknown };
-    if (block.type === 'text' && typeof block.text === 'string') {
-      blocks.push({ type: 'text', text: block.text });
-    } else if (block.type === 'image' && typeof block.mimeType === 'string' && typeof block.data === 'string') {
-      blocks.push({ type: 'image', mimeType: block.mimeType, data: block.data });
-    } else {
-      return errorReply(id, -32603);
-    }
-  }
-  return {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      content: blocks,
-      ...(result?.isError === true ? { isError: true } : {}),
-    },
-  };
-}
-
-function sanitizeStrictToolCallResponse(
-  id: Id,
-  request: JSONRPCMessage,
-  result: Record<string, unknown> | undefined,
+function resolveCursorListMessage(
+  state: BoundaryState,
+  message: InboundMethodMsg & { id: BoundaryId },
+  config: NormalizedBoundaryConfig,
 ): JSONRPCMessage {
-  const structured = result?.structuredContent as { result?: unknown } | undefined;
-  const parsed = ReadResultSchema.safeParse(structured?.result);
-  const reqParams = 'params' in request ? request.params as { name?: string; arguments?: Record<string, unknown> } | undefined : undefined;
-  const content = result?.content as Array<{ type?: string; text?: string }> | undefined;
-  const projection = parsed.success ? parsed.data : undefined;
-  const matches = projection && (projection.status === 'ERROR' || (projection.kind === reqParams?.name &&
-    (projection.kind !== 'get_project_overview' || projection.data.projectId === reqParams?.arguments?.projectId) &&
-    (projection.kind !== 'get_job_status' || projection.data.jobId === reqParams?.arguments?.jobId)));
-  if (!matches || !Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' ||
-    content[0].text !== JSON.stringify(projection) || !!result?.isError !== (projection?.status === 'ERROR')) {
-    return errorReply(id, -32603);
-  }
-  // Only the parsed domain projection crosses the boundary. Never
-  // forward SDK envelope, content or structuredContent extensions.
-  return {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      content: [{ type: 'text', text: JSON.stringify(projection) }],
-      structuredContent: { result: projection },
-      ...(projection?.status === 'ERROR' ? { isError: true } : {}),
-    },
-  };
-}
-
-function sanitizeStdioToolsListResponse(
-  id: Id,
-  entries: unknown,
-  allowedTools: ReadonlySet<string>,
-): JSONRPCMessage {
-  if (!Array.isArray(entries)) return errorReply(id, -32603);
-  const seen = new Set<string>();
-  const sanitized: Record<string, unknown>[] = [];
-  for (const rawTool of entries) {
-    if (!rawTool || typeof rawTool !== 'object') return errorReply(id, -32603);
-    const tool = rawTool as Record<string, unknown>;
-    if (typeof tool.name !== 'string' || !allowedTools.has(tool.name) || seen.has(tool.name)) return errorReply(id, -32603);
-    if (typeof tool.description !== 'string' || !tool.inputSchema || typeof tool.inputSchema !== 'object') return errorReply(id, -32603);
-    seen.add(tool.name);
-    sanitized.push({
-      name: tool.name,
-      ...(typeof tool.title === 'string' ? { title: tool.title } : {}),
-      description: tool.description,
-      inputSchema: tool.inputSchema,
-      ...(tool.outputSchema && typeof tool.outputSchema === 'object' ? { outputSchema: tool.outputSchema } : {}),
-      ...(tool.annotations && typeof tool.annotations === 'object' ? { annotations: tool.annotations } : {}),
-    });
-  }
-  return { jsonrpc: '2.0', id, result: { tools: sanitized } };
-}
-
-function sanitizeStrictToolsListResponse(id: Id, entries: unknown): JSONRPCMessage {
-  if (!Array.isArray(entries) || entries.length !== tools.size ||
-    !entries.every(tool => tool && typeof tool.name === 'string' && tools.has(tool.name) &&
-      typeof tool.title === 'string' && typeof tool.description === 'string' && tool.inputSchema && tool.outputSchema) ||
-    new Set(entries.map(tool => tool.name)).size !== tools.size) {
-    return errorReply(id, -32603);
-  }
-  return {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      tools: entries.map(tool => ({
-        name: tool.name, title: tool.title, description: tool.description,
-        inputSchema: tool.inputSchema, outputSchema: tool.outputSchema,
-      })),
-    },
-  };
-}
-
-function sanitizeInitializeResponse(
-  id: Id,
-  result: Record<string, unknown>,
-  config: BoundaryConfig,
-): JSONRPCMessage {
-  const info = result.serverInfo as { name?: unknown; version?: unknown } | undefined;
-  const caps = result.capabilities as { tools?: { listChanged?: unknown } } | undefined;
-  if (typeof result.protocolVersion !== 'string' || info?.name !== config.expectedServerName ||
-    info.version !== config.expectedServerVersion || caps?.tools?.listChanged !== true) {
-    return errorReply(id, -32603);
-  }
-  return {
-    jsonrpc: '2.0',
-    id,
-    result: {
-      protocolVersion: result.protocolVersion,
-      serverInfo: { name: info.name, version: info.version },
-      capabilities: { tools: { listChanged: true } },
-    },
-  };
-}
-
-function buildBoundaryResponse(
-  id: Id,
-  request: JSONRPCMessage,
-  value: JSONRPCMessage,
-  config: BoundaryConfig,
-): JSONRPCMessage {
-  if ('error' in value) {
-    const code = [-32601, -32602].includes(value.error.code) ? value.error.code : -32603;
-    return errorReply(id, code);
-  }
-  if (!('result' in value) || !('method' in request)) return errorReply(id, -32603);
-  const result = value.result as Record<string, unknown>;
-  switch (request.method) {
-    case 'tools/call':
-      return config.mode === 'stdio-service'
-        ? sanitizeStdioToolCallResponse(id, result)
-        : sanitizeStrictToolCallResponse(id, request, result);
-    case 'ping':
-      return { jsonrpc: '2.0', id, result: {} };
-    case 'initialize':
-      return sanitizeInitializeResponse(id, result, config);
-    case 'tools/list':
-      if (config.mode !== 'stdio-service') return sanitizeStrictToolsListResponse(id, result.tools);
-      return config.allowedTools ? sanitizeStdioToolsListResponse(id, result.tools, config.allowedTools) : errorReply(id, -32603);
-    default:
-      return errorReply(id, -32603);
-  }
-}
-
-function resolveBoundaryConfig(options: ReadBoundaryOptions): BoundaryConfig {
-  return {
-    mode: options.mode ?? 'read-only-strict',
-    allowedTools: options.allowedTools,
-    expectedServerName: options.serverName ?? 'folioweave-read-only',
-    expectedServerVersion: options.serverVersion ?? '1.0.0',
-    frameBytes: options.frameBytes ?? READ_BOUNDARY.frameBytes,
-    inputBytes: options.inputBytes ?? READ_BOUNDARY.inputBytes,
-    outputBytes: options.outputBytes ?? READ_BOUNDARY.outputBytes,
-    requestTimeoutMs: options.requestTimeoutMs ?? 5_000,
-    jsonLimits: { items: options.maxItems, depth: options.maxDepth },
-  };
+  if (message.method !== 'tools/list' || config.mode !== 'stdio-service') return message;
+  const cursor = (message.params as { cursor?: string } | undefined)?.cursor;
+  if (cursor !== undefined) state.listOffsets.set(message.id, Number.parseInt(cursor, 10));
+  return { jsonrpc: '2.0', id: message.id, method: 'tools/list', params: {} };
 }
 
 /** Wrap the host transport before the SDK sees requests. Only bounded,
  * correlated responses can leave it. A malformed uncorrelatable frame closes
  * the connection. The query service remains responsible for authorization. */
 export function createReadBoundaryTransport(raw: Transport, options: ReadBoundaryOptions = {}): Transport {
-  const config = resolveBoundaryConfig(options);
-  const active = new Map<Id, JSONRPCMessage>(), canceled = new Set<Id>();
-  // A completed wire ID or a private SDK ID must never identify a later
-  // request: a delayed duplicate SDK response could otherwise match it.
-  const retired = new Set<Id>(), privateIds = new Set<Id>();
-  // The SDK treats cancellation ID 0 as absent. Translate that one wire ID
-  // to a nonzero private ID while it is active, and restore it on responses.
-  let zeroInternal: Id | undefined;
-  let negotiated = false, initialized = false;
-  const timers = new Map<Id, ReturnType<typeof setTimeout>>();
-  const writes = new Set<() => void>();
-  let rejecting = 0;
-  function release(id: Id) {
-    const timer = timers.get(id);
-    if (timer) clearTimeout(timer);
-    timers.delete(id);
-    active.delete(id);
-  }
-  let closed = false, started = false;
+  const config = normalizeBoundaryConfig(options);
+  const state = createBoundaryState();
+
   function finish() {
-    if (closed) return;
-    closed = true;
-    for (const timer of timers.values()) clearTimeout(timer);
-    for (const cancel of writes) cancel();
-    writes.clear();
-    timers.clear(); active.clear(); canceled.clear(); retired.clear(); privateIds.clear(); zeroInternal = undefined;
+    if (state.closed) return;
+    state.closed = true;
+    for (const timer of state.timers.values()) clearTimeout(timer);
+    for (const cancel of state.writes) cancel();
+    state.writes.clear();
+    state.timers.clear();
+    state.active.clear();
+    state.canceled.clear();
+    state.retired.clear();
+    state.privateIds.clear();
+    state.listOffsets.clear();
+    state.zeroInternal = undefined;
     void raw.close().catch(() => {});
     transport.onclose?.();
   }
-  function fail() { if (closed) return; transport.onerror?.(invalid()); finish(); }
+
+  function fail() {
+    if (state.closed) return;
+    transport.onerror?.(invalid());
+    finish();
+  }
+
   function sendRaw(message: JSONRPCMessage): Promise<void> {
-    if (closed || writes.size >= READ_BOUNDARY.pending) {
+    if (state.closed || state.writes.size >= READ_BOUNDARY.pending) {
       fail();
       return Promise.reject(invalid());
     }
     return new Promise<void>((resolve, reject) => {
-      const cleanup = () => { clearTimeout(timer); writes.delete(cancel); };
-      const cancel = () => { cleanup(); reject(invalid()); };
-      const timer = setTimeout(fail, 5_000);
-      writes.add(cancel);
+      const cleanup = () => {
+        clearTimeout(timer);
+        state.writes.delete(cancel);
+      };
+      const cancel = () => {
+        cleanup();
+        reject(invalid());
+      };
+      const timer = setTimeout(fail, config.requestTimeoutMs);
+      state.writes.add(cancel);
       try {
-        void raw.send(message).then(() => { cleanup(); resolve(); }, () => { cancel(); fail(); });
-      } catch { cancel(); fail(); }
+        void raw.send(message).then(
+          () => { cleanup(); resolve(); },
+          () => { cancel(); fail(); },
+        );
+      } catch {
+        cancel();
+        fail();
+      }
     });
   }
-  function reject(id: Id, code: number) {
-    if (rejecting >= READ_BOUNDARY.pending) { fail(); return; }
-    rejecting++;
-    void sendRaw(errorReply(id, code)).catch(fail).finally(() => { rejecting--; });
-  }
-  function rejectDisallowedTool(id: Id) {
-    if (rejecting >= READ_BOUNDARY.pending) { fail(); return; }
-    rejecting++;
-    retired.add(id);
-    void sendRaw({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'TOOL_NOT_ALLOWED' }] } })
-      .catch(fail).finally(() => { rejecting--; });
-  }
-  function registerActiveRequest(message: JSONRPCMessage & { id: Id }): boolean {
-    if (active.size >= READ_BOUNDARY.pending || retired.size + active.size >= READ_BOUNDARY.pending * 16) {
-      reject(message.id, -32603);
-      return false;
+
+  function sendGuardedReply(reply: JSONRPCMessage) {
+    if (state.rejecting >= READ_BOUNDARY.pending) {
+      fail();
+      return;
     }
-    active.set(message.id, message);
-    timers.set(message.id, setTimeout(fail, config.requestTimeoutMs));
+    state.rejecting += 1;
+    void sendRaw(reply).catch(fail).finally(() => {
+      state.rejecting -= 1;
+    });
+  }
+
+  function sendDeniedToolError(id: BoundaryId, errorCode: string) {
+    sendGuardedReply({
+      jsonrpc: '2.0',
+      id,
+      result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: errorCode }) }] },
+    });
+  }
+
+  function handleCancelledNotification(message: InboundMethodMsg) {
+    const id = (message.params as { requestId: BoundaryId }).requestId;
+    if (!state.active.has(id)) return;
+    releasePendingId(state, id);
+    state.retired.add(id);
+    if (state.canceled.size >= READ_BOUNDARY.pending * 16) {
+      fail();
+      return;
+    }
+    state.canceled.add(id);
+    if (id !== 0 || state.zeroInternal === undefined) {
+      transport.onmessage?.(message);
+      return;
+    }
+    const internal = state.zeroInternal;
+    state.zeroInternal = undefined;
+    transport.onmessage?.({ ...message, params: { ...message.params, requestId: internal } } as JSONRPCMessage);
+  }
+
+  function dispatchWithId(message: JSONRPCMessage & { method: string; id: BoundaryId }) {
+    const maxTracked = READ_BOUNDARY.pending * 16;
+    if (state.active.size >= READ_BOUNDARY.pending || state.retired.size + state.active.size >= maxTracked) {
+      sendGuardedReply(errorReply(message.id, -32603));
+      return;
+    }
+    state.active.set(message.id, message);
+    state.timers.set(message.id, setTimeout(fail, config.requestTimeoutMs));
+    const outbound = resolveCursorListMessage(state, message, config);
     if (message.id === 0) {
-      let candidate = -1;
-      while (active.has(candidate) || retired.has(candidate) || privateIds.has(candidate)) candidate--;
-      zeroInternal = candidate;
-      privateIds.add(candidate);
-      transport.onmessage?.({ ...message, id: candidate });
+      transport.onmessage?.({ ...outbound, id: allocateZeroInternalId(state) });
+      return;
+    }
+    transport.onmessage?.(outbound);
+  }
+
+  function dispatchAcceptedMessage(message: JSONRPCMessage & { method: string }) {
+    if ('id' in message && message.id !== undefined) {
+      dispatchWithId(message as JSONRPCMessage & { method: string; id: BoundaryId });
+      return;
+    }
+    if (message.method === 'notifications/initialized') {
+      state.initialized = true;
+      transport.onmessage?.(message);
+      return;
+    }
+    if (message.method === 'notifications/cancelled') {
+      handleCancelledNotification(message);
+      return;
+    }
+    transport.onmessage?.(message);
+  }
+
+  function checkInboundIdConflict(message: JSONRPCMessage & { method: string }): boolean {
+    if (!('id' in message) || message.id === undefined) return true;
+    if (state.privateIds.has(message.id)) {
+      sendGuardedReply(errorReply(message.id, -32602));
+      return false;
+    }
+    if (state.active.has(message.id) || state.retired.has(message.id)) {
+      fail();
       return false;
     }
     return true;
   }
-  function handleCancelNotification(message: JSONRPCMessage & { params?: unknown }): boolean {
-    const id = (message.params as { requestId: Id }).requestId;
-    if (!active.has(id)) return false;
-    release(id);
-    retired.add(id);
-    if (canceled.size >= READ_BOUNDARY.pending * 16) { fail(); return false; }
-    canceled.add(id);
-    if (id === 0 && zeroInternal !== undefined) {
-      const internal = zeroInternal;
-      zeroInternal = undefined;
-      transport.onmessage?.({ ...message, params: { ...(message.params as Record<string, unknown>), requestId: internal } });
-      return false;
+
+  function rejectInvalidInbound(message: JSONRPCMessage & { method: string }, envelopeOk: boolean) {
+    if (!('id' in message) || message.id === undefined) {
+      fail();
+      return;
     }
-    return true;
+    const code = envelopeOk && !isSupportedBoundaryMethod(message.method) ? -32601 : -32602;
+    sendGuardedReply(errorReply(message.id, code));
   }
+
+  function handleIncomingValue(value: unknown) {
+    if (state.closed) return;
+    const message = parseInboundEnvelope(value, config);
+    if (!message) { fail(); return; }
+    if (!checkInboundIdConflict(message)) return;
+    const deniedToolId = matchDisallowedStdioToolCall(value, message, config);
+    if (deniedToolId !== null) {
+      state.retired.add(deniedToolId);
+      sendDeniedToolError(deniedToolId, 'TOOL_NOT_ALLOWED');
+      return;
+    }
+    const envelopeOk = isValidWireEnvelopeKeys(message);
+    const inputOk = boundedReadJson(value, config.inputBytes, false, config.jsonLimits);
+    const valid = envelopeOk && !isBadLifecyclePhase(state, message) && inputOk && validBoundaryRequest(message, config);
+    if (valid) dispatchAcceptedMessage(message);
+    else rejectInvalidInbound(message, envelopeOk);
+  }
+
+  async function sendUnboundedFallbackError(wireId: unknown): Promise<void> {
+    if (validBoundaryId(wireId) && state.canceled.has(wireId)) return;
+    if (!validBoundaryId(wireId) || !state.active.has(wireId)) {
+      fail();
+      throw invalid();
+    }
+    releasePendingId(state, wireId);
+    state.retired.add(wireId);
+    if (wireId === 0) state.zeroInternal = undefined;
+    try {
+      await sendRaw(errorReply(wireId, -32603));
+    } catch {
+      fail();
+      throw invalid();
+    }
+  }
+
+  function resolveOutboundValue(rawValue: JSONRPCMessage): { ok: true; value: JSONRPCMessage } | { ok: false; skip: boolean; wireId: unknown } {
+    const wireId = readWireDescriptorId(rawValue);
+    if (wireId !== undefined && state.privateIds.has(wireId as BoundaryId) && wireId !== state.zeroInternal) {
+      return { ok: false, skip: true, wireId };
+    }
+    const isZeroReply = state.zeroInternal !== undefined && wireId === state.zeroInternal;
+    const remapped = isZeroReply ? { ...rawValue, id: 0 } : rawValue;
+    if (!boundedReadJson(remapped, config.outputBytes, true, config.jsonLimits)) {
+      return { ok: false, skip: false, wireId: isZeroReply ? 0 : wireId };
+    }
+    return { ok: true, value: remapped };
+  }
+
+  async function sendCheckedResponse(response: JSONRPCMessage) {
+    const outLimit = 'error' in response ? READ_BOUNDARY.errorBytes : config.outputBytes;
+    if (!boundedReadJson(response, outLimit, true, config.jsonLimits)) {
+      fail();
+      throw invalid();
+    }
+    try { await sendRaw(response); } catch { fail(); throw invalid(); }
+  }
+
+  async function sendValidatedResponse(id: BoundaryId, request: JSONRPCMessage, value: JSONRPCMessage & { id: BoundaryId }, cursorOffset: number | undefined) {
+    if (!isValidSdkEnvelope(value)) {
+      try { await sendRaw(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+      return;
+    }
+    const response = buildBoundaryResponse({ id, request, value, config, cursorOffset });
+    if ('method' in request && request.method === 'initialize' && !('error' in response)) {
+      state.negotiated = true;
+    }
+    await sendCheckedResponse(response);
+  }
+
+  function claimOutboundRequest(value: JSONRPCMessage): { id: BoundaryId; request: JSONRPCMessage; cursorOffset: number | undefined } | null {
+    if (!('id' in value) || 'method' in value || !validBoundaryId(value.id)) {
+      fail();
+      throw invalid();
+    }
+    const id = value.id;
+    if (state.canceled.has(id)) return null;
+    const request = state.active.get(id);
+    if (!request) {
+      fail();
+      throw invalid();
+    }
+    const cursorOffset = state.listOffsets.get(id);
+    releasePendingId(state, id);
+    state.retired.add(id);
+    if (id === 0) state.zeroInternal = undefined;
+    return { id, request, cursorOffset };
+  }
+
   const transport: Transport = {
     async start() {
-      if (started || closed) throw invalid();
-      started = true;
+      if (state.started || state.closed) throw invalid();
+      state.started = true;
       raw.onclose = finish;
       raw.onerror = fail;
-      raw.onmessage = value => {
-        if (closed) return;
-        if (!boundedReadJson(value, config.frameBytes, false, config.jsonLimits)) { fail(); return; }
-        const parsed = JSONRPCMessageSchema.safeParse(value);
-        if (!parsed.success) { fail(); return; }
-        const message = value as JSONRPCMessage;
-        if (!('method' in message) || ('id' in message && !validId(message.id))) { fail(); return; }
-        if ('id' in message && privateIds.has(message.id)) { reject(message.id, -32602); return; }
-        if ('id' in message && (active.has(message.id) || retired.has(message.id))) { fail(); return; }
-        const keys = Object.keys(message);
-        const envelope = keys.every(key => ['jsonrpc', 'id', 'method', 'params'].includes(key));
-        const needsInit = message.method === 'tools/call' || message.method === 'tools/list';
-        const badPhase = (message.method === 'initialize' && (negotiated || [...active.values()].some(m => 'method' in m && m.method === 'initialize'))) ||
-          (message.method === 'notifications/initialized' && (!negotiated || initialized));
-        const disallowedId = envelope && !badPhase && initialized ? matchDisallowedStdioToolCall(value, message, config) : null;
-        if (disallowedId !== null) { rejectDisallowedTool(disallowedId); return; }
-        if (!envelope || badPhase || (needsInit && !initialized) || !boundedReadJson(value, config.inputBytes, false, config.jsonLimits) || !validRequest(message, config.mode, config.allowedTools)) {
-          if ('id' in message) reject(message.id, envelope && !methods.has(message.method) ? -32601 : -32602);
-          else fail();
-          return;
-        }
-        if ('id' in message) {
-          if (!registerActiveRequest(message)) return;
-        } else if (message.method === 'notifications/initialized') {
-          initialized = true;
-        } else if (message.method === 'notifications/cancelled') {
-          if (!handleCancelNotification(message)) return;
-        }
-        transport.onmessage?.(message);
-      };
+      raw.onmessage = handleIncomingValue;
       try { await raw.start(); } catch { fail(); throw invalid(); }
     },
-    async send(value) {
-      if (closed || !started) throw invalid();
-      const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
-      if (descriptor && 'value' in descriptor && privateIds.has(descriptor.value) && descriptor.value !== zeroInternal) return;
-      if (zeroInternal !== undefined && descriptor && 'value' in descriptor && descriptor.value === zeroInternal) {
-        // Preserve the original size checks without invoking untrusted accessors.
-        if (boundedReadJson(value, config.outputBytes, true, config.jsonLimits)) value = { ...value, id: 0 };
-        else {
-          if (canceled.has(0)) return;
-          if (!active.has(0)) { fail(); throw invalid(); }
-          release(0); retired.add(0); zeroInternal = undefined;
-          try { await sendRaw(errorReply(0, -32603)); } catch { fail(); throw invalid(); }
-          return;
-        }
-      }
-      if (!boundedReadJson(value, config.outputBytes, true, config.jsonLimits)) {
-        const descriptor = value && typeof value === 'object' ? Object.getOwnPropertyDescriptor(value, 'id') : undefined;
-        const id = descriptor && 'value' in descriptor ? descriptor.value : undefined;
-        if (validId(id) && canceled.has(id)) return;
-        if (!validId(id) || !active.has(id)) { fail(); throw invalid(); }
-        release(id); retired.add(id);
-        try { await sendRaw(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
+    async send(rawValue) {
+      if (state.closed || !state.started) throw invalid();
+      const resolved = resolveOutboundValue(rawValue);
+      if (!resolved.ok) {
+        if (!resolved.skip) await sendUnboundedFallbackError(resolved.wireId);
         return;
       }
-      if (!('id' in value) || 'method' in value || !validId(value.id)) { fail(); throw invalid(); }
-      const id = value.id;
-      if (canceled.has(id)) return;
-      const request = active.get(id);
-      if (!request) { fail(); throw invalid(); }
-      release(id);
-      retired.add(id);
-      if (id === 0) zeroInternal = undefined;
-      const envelope = 'error' in value ? { jsonrpc: '2.0', id, error: value.error } :
-        'result' in value ? { jsonrpc: '2.0', id, result: value.result } : null;
-      if (!JSONRPCMessageSchema.safeParse(envelope).success) {
-        try { await sendRaw(errorReply(id, -32603)); } catch { fail(); throw invalid(); }
-        return;
-      }
-      const response = buildBoundaryResponse(id, request, value, config);
-      if ('method' in request && request.method === 'initialize' && !('error' in response)) negotiated = true;
-      if (!boundedReadJson(response, 'error' in response ? READ_BOUNDARY.errorBytes : config.outputBytes, true, config.jsonLimits)) {
-        fail(); throw invalid();
-      }
-      try { await sendRaw(response); } catch { fail(); throw invalid(); }
+      const claimed = claimOutboundRequest(resolved.value);
+      if (!claimed) return;
+      await sendValidatedResponse(claimed.id, claimed.request, resolved.value as JSONRPCMessage & { id: BoundaryId }, claimed.cursorOffset);
     },
-    async close() { finish(); },
+    async close() {
+      finish();
+    },
   };
   return transport;
+}
+
+export function createHostMcpBoundaryTransport(
+  raw: Transport,
+  options: Omit<ReadBoundaryOptions, 'mode' | 'paginateToolsList'> & { allowedTools: ReadonlySet<string> },
+): Transport {
+  return createReadBoundaryTransport(raw, {
+    ...options,
+    mode: 'stdio-service',
+    paginateToolsList: true,
+    outputBytes: Math.max(options.outputBytes ?? READ_BOUNDARY.outputBytes, READ_BOUNDARY.outputBytes),
+    toolsListPageBytes: READ_BOUNDARY.outputBytes,
+  });
 }

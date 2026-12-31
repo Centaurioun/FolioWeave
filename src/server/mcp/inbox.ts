@@ -18,6 +18,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { parseDocxBuffer } from '../../../packages/docx-core/src/index.ts';
 import { inspectInboxManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 const HINTS = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const SHA_SCHEMA = z.string().regex(/^[a-f0-9]{64}$/);
@@ -170,7 +171,7 @@ function formatPreviewItem(row: InboxRow) {
     folderRef: row.folderRef,
     kind: row.kind,
     sizeBytes: Number(row.info.size),
-    untrustedLabel: row.name.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(row.name, 100),
     canInspectWord: row.kind === 'docx' && isWithinDocxSizeLimit(row.info.size),
   };
 }
@@ -409,7 +410,7 @@ async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
   if (input.snapshot !== snapshot) return result('INBOX_CHANGED', true);
   const articles = selected(rows, input.manuscripts, ['docx']).map((row, i) => ({
     position: i + 1,
-    stem: path.parse(row.name).name,
+    stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
     folderRef: row.folderRef,
   }));
   const images: Parameters<typeof suggestArticleImages>[1][number][] = [];
@@ -420,7 +421,7 @@ async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
     const { sha256 } = await readRow(inbox, row);
     images.push({
       id: row.id,
-      stem: path.parse(row.name).name,
+      stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
       folderRef: row.folderRef,
       sha256,
       assigned: false,

@@ -15,6 +15,7 @@ import { AutomaticStyles, ImageBatch, OrderedLayout, imageBatch, orderedLayout, 
 import { Window, windowOf, issue, IssueError } from '../production/issue.ts';
 import { proposalHints, proposalReply, requestKey, type registerAgentProposals } from './agent-proposals.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
@@ -186,7 +187,7 @@ async function handleListImageReplacementOptions(
       return {
         frameRef: row.frameRef,
         page: row.page,
-        untrustedName: row.untrustedName,
+        untrustedName: sanitizeUntrustedLabel(row.untrustedName, 120),
         emptyFrame: !!row.frame.emptyGraphicRectangle,
         sharedPage: row.positions.length > 1,
         estimatedPpi: fit?.estimatedPpi ?? null,

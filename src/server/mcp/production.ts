@@ -1,6 +1,17 @@
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { join } from 'node:path';
+import {
+  createMacOSHostInventorySource,
+  inspectLocalInDesignHost,
+} from '../../../packages/native-bridge/src/pilot-preflight.ts';
 import { nativeProofDependencies } from '../../../packages/native-bridge/src/pdf-proof-service.ts';
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
+import { loadNativeApprovalKey } from '../native-approval-key.ts';
+import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import {
+  registerNativeStageExecutionTools,
+  registerNativeStageInspectionTools,
+} from './neon106/native-stage-tools.ts';
 import { FolioInput, printedFolios } from '../production/printed-folios.ts';
 import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
@@ -61,18 +72,36 @@ const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
   page: z.number().int().positive().max(10000),
 });
 
+async function resolveDoctorLeaseState(settings: Settings): Promise<{
+  proposalLease: string;
+  leaseActive: boolean;
+}> {
+  if (!settings.proposals) {
+    return { proposalLease: 'not-requested', leaseActive: true };
+  }
+  const lease = await verifyProposalSessionLease(settings.root);
+  return {
+    proposalLease: lease.ok ? 'active' : lease.code,
+    leaseActive: lease.ok,
+  };
+}
+
+function resolveDoctorNextStep(hasRepo: boolean, settings: Settings, leaseActive: boolean): string {
+  if (!hasRepo) return 'open-local-workspace';
+  if (settings.proposals && !leaseActive) return 'start-paired-host-for-proposal-lease';
+  return settings.inbox ? 'next_issue_step' : 'configure-inbox';
+}
+
 async function handleProductionDoctor(read: RepoReader, settings: Settings) {
   const repo = await read().catch(() => null);
-  const lease = settings.proposals ? await verifyProposalSessionLease(settings.root) : null;
-  const proposalLease = !settings.proposals ? 'not-requested' : lease?.ok ? 'active' : (lease?.code ?? 'PROPOSAL_LEASE_REQUIRED');
+  const { proposalLease, leaseActive } = await resolveDoctorLeaseState(settings);
   const authorityStorage = inspectAuthorityStorage(join(settings.root, 'execution-authority-v1'));
-  const next = !repo
-    ? 'open-local-workspace'
-    : settings.proposals && !lease?.ok
-      ? 'start-paired-host-for-proposal-lease'
-      : !settings.inbox
-        ? 'configure-inbox'
-        : 'next_issue_step';
+  const automaticLocal =
+    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(process.env);
+  const approvalKeyConfigured = Boolean(await loadNativeApprovalKey({ dataRoot: settings.root }));
+  const hostInventory = await inspectLocalInDesignHost(createMacOSHostInventorySource()).catch(() => null);
+  const authorizationVerified = authorityStorage === 'present' && approvalKeyConfigured;
+  const next = resolveDoctorNextStep(Boolean(repo), settings, leaseActive);
   return bounded({
     node: process.versions.node,
     supportedNode: isSupportedNodeVersion(process.versions.node),
@@ -83,15 +112,24 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings) {
     proposals: settings.proposals,
     proposalLeaseRequired: settings.proposals,
     proposalLease,
-    nativeDispatch: 'paired-editor-only',
+    localMode: automaticLocal ? 'auto' : 'manual',
+    automaticLocal,
+    nativeDispatch: automaticLocal ? 'automatic-local-coordinated' : 'paired-editor-only',
     nativePrerequisites: {
       defaultAuthorityStorage: authorityStorage,
+      approvalKeyConfigured,
       storageCheck: 'metadata-only',
       proofTools: await nativeProofDependencies(),
-      authorizationVerified: false,
+      authorizationVerified,
     },
     proofAccess: 'temporary-editor-grant',
-    inDesignAvailability: 'not-probed',
+    inDesignAvailability:
+      process.platform !== 'darwin'
+        ? 'unsupported-os'
+        : hostInventory?.installation ?? 'not-probed',
+    selectedInDesignApp: hostInventory?.selectedAppName ?? null,
+    inDesignBundleVersion: hostInventory?.bundleVersion ?? null,
+    inDesignInstallations: hostInventory?.installations ?? [],
     next,
   });
 }
@@ -674,4 +712,6 @@ export function registerProduction(
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
+  registerNativeStageInspectionTools(server, read, settings);
+  if (submit) registerNativeStageExecutionTools(server, read, settings, verifyLease ?? submit.verifyLease);
 }

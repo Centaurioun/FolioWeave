@@ -252,6 +252,15 @@ const ALL_19_WRITE_TOOL_CALLS: ReadonlyArray<{ readonly name: string; readonly a
       references: [SHA_B],
     },
   },
+  // neon106/native-stage-tools.ts (1)
+  {
+    name: 'advance_native_stage',
+    args: {
+      projectId: 'proj-1',
+      runRef: SHA_A,
+      expectedDigest: SHA_B,
+    },
+  },
 ];
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
@@ -394,7 +403,7 @@ test('stdio-service boundary transport closes on oversized or malformed frames w
   }
 });
 
-test('all 19 write-annotated tools fail closed when host session lease is absent, expired, forged, or revoked', async (t) => {
+test('all 20 write-annotated tools fail closed when host session lease is absent, expired, forged, or revoked', async (t) => {
   const root = makeTempDir(t, 'fw-lease-19-');
   const inboxDir = makeTempDir(t, 'fw-inbox-19-');
   const repo = await createLeasedTestProjectRepository(root);
@@ -417,7 +426,7 @@ test('all 19 write-annotated tools fail closed when host session lease is absent
     await started.server.close();
   });
 
-  // Confirm all 19 write-annotated tools match our matrix exactly
+  // Confirm all 20 write-annotated tools match our matrix exactly
   const catalog = (await client.listTools()).tools;
   const writeToolNames = catalog
     .filter((tool) => tool.annotations?.readOnlyHint === false)
@@ -426,9 +435,9 @@ test('all 19 write-annotated tools fail closed when host session lease is absent
   assert.deepEqual(
     writeToolNames,
     ALL_19_WRITE_TOOL_CALLS.map((entry) => entry.name).sort(),
-    'Expected exact 19 write-annotated tools',
+    'Expected exact 20 write-annotated tools',
   );
-  assert.equal(writeToolNames.length, 19);
+  assert.equal(writeToolNames.length, 20);
 
   const assertNoDiskWrites = () => {
     const proposalDir = path.join(root, 'agent-proposals-v1');

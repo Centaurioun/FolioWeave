@@ -70,6 +70,7 @@ const PanelReportSchema = z.object({
 }).strict();
 
 type PanelReport = z.infer<typeof PanelReportSchema>;
+type A4InspectionRequest = z.infer<typeof A4NativeInspectionRequestSchema>;
 type FieldStatus = 'measured' | 'unknown' | 'unsupported' | 'not-measured';
 
 export type NativeInspectorReportNormalization =
@@ -93,86 +94,164 @@ function unavailable(status: Exclude<FieldStatus, 'measured'> = 'unknown') {
 
 function geometry(bounds: readonly number[] | null): { x: number; y: number; width: number; height: number } | null {
   if (!bounds || bounds.length !== 4 || bounds.some((value) => !Number.isFinite(value))) return null;
-  const [top, left, bottom, right] = bounds;
-  if (top === undefined || left === undefined || bottom === undefined || right === undefined || right <= left || bottom <= top) return null;
+  const [top, left, bottom, right] = bounds as [number, number, number, number];
+  if (right <= left || bottom <= top) return null;
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
-function legacyTargetMatches(report: PanelReport, request: NativeInspectionExtensionRequest, expectedPath: string): boolean {
-  const target = report.target;
-  const expected = request;
-  return target.projectId === expected.projectId &&
-    target.sourceArtifactId === expected.sourceArtifactId && target.sourceSha256 === expected.sourceSha256 &&
-    target.derivativeArtifactId === expected.derivativeArtifactId && target.derivativeSha256 === expected.derivativeSha256 &&
-    target.issuePlanId === expected.expectedIssuePlanId && target.issuePlanVersion === expected.expectedIssuePlanVersion &&
-    target.requestId === expected.requestId && target.expectedPath === expectedPath &&
-    target.expectedNativeDocumentId === expected.nativeDocumentId &&
-    report.document.id === expected.nativeDocumentId && report.document.fullName === expectedPath &&
-    report.document.filePath === expectedPath && report.document.saved === true && report.document.modified === false;
+function targetMatchesRequest(
+  target: PanelReport['target'],
+  expected: NativeInspectionExtensionRequest,
+  expectedPath: string,
+): boolean {
+  const artifactsMatch =
+    target.projectId === expected.projectId &&
+    target.sourceArtifactId === expected.sourceArtifactId &&
+    target.sourceSha256 === expected.sourceSha256 &&
+    target.derivativeArtifactId === expected.derivativeArtifactId &&
+    target.derivativeSha256 === expected.derivativeSha256;
+  if (!artifactsMatch) return false;
+  const planMatches = target.issuePlanId === expected.expectedIssuePlanId && target.issuePlanVersion === expected.expectedIssuePlanVersion;
+  return planMatches && target.requestId === expected.requestId && target.expectedPath === expectedPath && target.expectedNativeDocumentId === expected.nativeDocumentId;
 }
 
-function buildExtension(report: PanelReport, request: NativeInspectionExtensionRequest, expectedPath: string): unknown | undefined {
-  if (!request.nativeDocumentId || report.host.name === null || !legacyTargetMatches(report, request, expectedPath) || report.spreads.length !== 1 || report.spreads[0] === undefined || report.pages.length === 0) return undefined;
-  if (report.document.pageCount !== report.pages.length || report.document.spreadCount !== report.spreads.length || report.document.storyCount !== report.stories.length) return undefined;
+function legacyTargetMatches(report: PanelReport, request: NativeInspectionExtensionRequest, expectedPath: string): boolean {
+  if (!targetMatchesRequest(report.target, request, expectedPath)) return false;
+  const doc = report.document;
+  return doc.id === request.nativeDocumentId && doc.fullName === expectedPath && doc.filePath === expectedPath && doc.saved && !doc.modified;
+}
 
-  const spread = report.spreads[0];
+function indexFramesByStory(report: PanelReport, storyIds: ReadonlySet<string>): Map<string, string[]> | null {
+  const frameIdsByStory = new Map<string, string[]>();
+  for (const frame of report.textFrames) {
+    if (frame.storyId === null) continue;
+    if (!storyIds.has(frame.storyId)) return null;
+    frameIdsByStory.set(frame.storyId, [...(frameIdsByStory.get(frame.storyId) ?? []), frame.id]);
+  }
+  return frameIdsByStory;
+}
+
+function isStoryFrameListConsistent(
+  story: PanelReport['stories'][number],
+  frameIds: ReadonlySet<string>,
+  frameIdsByStory: ReadonlyMap<string, string[]>,
+): boolean {
+  const observed = frameIdsByStory.get(story.id) ?? [];
+  if (new Set(story.frameIds).size !== story.frameIds.length || story.frameIds.some((id) => !frameIds.has(id))) return false;
+  return observed.length === story.frameIds.length && observed.every((id) => story.frameIds.includes(id));
+}
+
+function hasConsistentPagesAndFrames(report: PanelReport): boolean {
+  const spread = report.spreads[0]!;
   const pageIds = new Set(report.pages.map((page) => page.id));
-  if (new Set(spread.pageIds).size !== spread.pageIds.length || spread.pageIds.length !== report.pages.length || spread.pageIds.some((id) => !pageIds.has(id))) return undefined;
+  const uniqueSpreadPages = new Set(spread.pageIds).size === spread.pageIds.length && spread.pageIds.length === report.pages.length;
+  if (!uniqueSpreadPages || spread.pageIds.some((id) => !pageIds.has(id))) return false;
   const spreadIndex = new Map(spread.pageIds.map((id, index) => [id, index]));
-  if (report.pages.some((page) => spreadIndex.get(page.id) !== page.index)) return undefined;
+  if (report.pages.some((page) => spreadIndex.get(page.id) !== page.index)) return false;
 
   const frameIds = new Set(report.textFrames.map((frame) => frame.id));
   const storyIds = new Set(report.stories.map((story) => story.id));
-  if (frameIds.size !== report.textFrames.length || storyIds.size !== report.stories.length) return undefined;
-  const frameIdsByStory = new Map<string, string[]>();
-  for (const frame of report.textFrames) {
-    if (frame.storyId !== null) {
-      if (!storyIds.has(frame.storyId)) return undefined;
-      frameIdsByStory.set(frame.storyId, [...(frameIdsByStory.get(frame.storyId) ?? []), frame.id]);
-    }
-  }
-  for (const story of report.stories) {
-    const observedFrameIds = frameIdsByStory.get(story.id) ?? [];
-    if (new Set(story.frameIds).size !== story.frameIds.length || story.frameIds.some((id) => !frameIds.has(id)) ||
-        observedFrameIds.length !== story.frameIds.length || observedFrameIds.some((id) => !story.frameIds.includes(id))) return undefined;
-  }
+  if (frameIds.size !== report.textFrames.length || storyIds.size !== report.stories.length) return false;
+  const frameIdsByStory = indexFramesByStory(report, storyIds);
+  if (!frameIdsByStory) return false;
+  return report.stories.every((story) => isStoryFrameListConsistent(story, frameIds, frameIdsByStory));
+}
 
-  const styles = report.styles.map((style) => ({
-    id: style.id,
-    kind: style.kind,
-    name: unavailable('not-measured'),
-    basedOn: unavailable(),
-  }));
+function isStoryStyleSetValid(
+  story: PanelReport['stories'][number],
+  styleKindsById: ReadonlyMap<string, PanelReport['styles'][number]['kind']>,
+): boolean {
+  const uniquePara = new Set(story.paragraphStyleIds).size === story.paragraphStyleIds.length;
+  const uniqueChar = new Set(story.characterStyleIds).size === story.characterStyleIds.length;
+  if (!uniquePara || !uniqueChar) return false;
+  return story.paragraphStyleIds.every((id) => styleKindsById.get(id) === 'paragraph') &&
+    story.characterStyleIds.every((id) => styleKindsById.get(id) === 'character');
+}
+
+function hasValidStyleReferences(report: PanelReport): boolean {
   const styleKindsById = new Map<string, PanelReport['styles'][number]['kind']>();
   for (const style of report.styles) {
-    if (styleKindsById.has(style.id)) return undefined;
+    if (styleKindsById.has(style.id)) return false;
     styleKindsById.set(style.id, style.kind);
   }
-  const storyStyleReferencesValid = (story: PanelReport['stories'][number]): boolean =>
-    new Set(story.paragraphStyleIds).size === story.paragraphStyleIds.length &&
-    new Set(story.characterStyleIds).size === story.characterStyleIds.length &&
-    story.paragraphStyleIds.every((id) => styleKindsById.get(id) === 'paragraph') &&
-    story.characterStyleIds.every((id) => styleKindsById.get(id) === 'character');
-  if (report.textFrames.some((frame) => frame.objectStyleId !== null && styleKindsById.get(frame.objectStyleId) !== 'object') ||
-      report.stories.some((story) => !storyStyleReferencesValid(story))) return undefined;
-  const storyStyles = (story: PanelReport['stories'][number]) => {
-    return measured([...new Set([...story.paragraphStyleIds, ...story.characterStyleIds])].sort());
-  };
+  const frameStylesOk = report.textFrames.every(
+    (frame) => frame.objectStyleId === null || styleKindsById.get(frame.objectStyleId) === 'object',
+  );
+  return frameStylesOk && report.stories.every((story) => isStoryStyleSetValid(story, styleKindsById));
+}
 
-  const spreads = [{
-    id: spread.id,
-    type: 'document-spread' as const,
-    pageCount: spread.pageIds.length,
-    bounds: unavailable(),
-    pageIds: spread.pageIds,
-  }];
+function buildFieldAvailabilityEntries(ctx: {
+  coordinates: Record<'units' | 'origin' | 'referenceFrame' | 'xAxisDirection' | 'yAxisDirection' | 'transform', { status: FieldStatus }>;
+  spreads: ReadonlyArray<{ id: string; bounds: { status: FieldStatus } }>;
+  pages: ReadonlyArray<{ id: string; bounds: { status: FieldStatus }; name: { status: FieldStatus }; appliedMasterId: { status: FieldStatus }; appliedMasterName: { status: FieldStatus } }>;
+  objects: ReadonlyArray<Record<'pageIds' | 'rawBounds' | 'transform' | 'visible' | 'hidden' | 'masterContext' | 'groupIds', { status: FieldStatus }> & { id: string }>;
+  frames: ReadonlyArray<Record<'pageIds' | 'storyId' | 'styleIds' | 'previousFrameId' | 'nextFrameId', { status: FieldStatus }> & { id: string }>;
+  stories: ReadonlyArray<Record<'name' | 'overset' | 'frameIds' | 'styleIds', { status: FieldStatus }> & { id: string }>;
+  styles: ReadonlyArray<Record<'name' | 'basedOn', { status: FieldStatus }> & { id: string }>;
+}): Array<Record<string, unknown>> {
+  const fieldAvailability: Array<Record<string, unknown>> = [];
+  const addField = (fieldId: string, status: FieldStatus, recordId?: string) => {
+    const row: Record<string, unknown> = { fieldId, status };
+    if (recordId !== undefined) row.recordId = recordId;
+    if (status !== 'measured') row.reason = 'Field was not measured by the bounded UXP panel report.';
+    fieldAvailability.push(row);
+  };
+  for (const key of ['units', 'origin', 'referenceFrame', 'xAxisDirection', 'yAxisDirection', 'transform'] as const) addField(`coordinates.${key}`, ctx.coordinates[key].status);
+  for (const row of ctx.spreads) addField('spread.bounds', row.bounds.status, row.id);
+  for (const row of ctx.pages) {
+    for (const key of ['bounds', 'name', 'appliedMasterId', 'appliedMasterName'] as const) addField(`page.${key}`, row[key].status, row.id);
+  }
+  for (const row of ctx.objects) for (const key of ['pageIds', 'rawBounds', 'transform', 'visible', 'hidden', 'masterContext', 'groupIds'] as const) addField(`object.${key}`, row[key].status, row.id);
+  for (const row of ctx.frames) for (const key of ['pageIds', 'storyId', 'styleIds', 'previousFrameId', 'nextFrameId'] as const) addField(`frame.${key}`, row[key].status, row.id);
+  for (const row of ctx.stories) {
+    for (const key of ['name', 'overset', 'frameIds', 'styleIds'] as const) addField(`story.${key}`, row[key].status, row.id);
+    addField('story.context', 'unknown', row.id);
+  }
+  for (const row of ctx.styles) for (const key of ['name', 'basedOn'] as const) addField(`style.${key}`, row[key].status, row.id);
+  return fieldAvailability;
+}
+
+function buildCapabilityCoverage(requestedCapabilities: readonly string[]) {
+  const requestedExtensionCapabilities = requestedCapabilities.filter(
+    (c) => !CORE_CAPABILITIES.includes(c as (typeof CORE_CAPABILITIES)[number]),
+  );
+  return (['inspect-fonts', 'inspect-links', 'inspect-master-overrides'] as const).map((capability) => {
+    const requested = requestedExtensionCapabilities.includes(capability);
+    return {
+      capability,
+      status: requested ? ('unsupported' as const) : ('not-measured' as const),
+      observedCount: 0,
+      totalCount: null,
+      reason: requested
+        ? 'The inspector report does not provide a safely attributable record for this capability.'
+        : 'This capability was not requested.',
+    };
+  });
+}
+
+function hasValidExtensionTopology(report: PanelReport, request: NativeInspectionExtensionRequest, expectedPath: string): boolean {
+  const hasHostAndTarget = Boolean(request.nativeDocumentId) && report.host.name !== null && legacyTargetMatches(report, request, expectedPath);
+  const hasSingleSpread = report.spreads.length === 1 && Boolean(report.spreads[0]) && report.pages.length > 0;
+  if (!hasHostAndTarget || !hasSingleSpread) return false;
+  const countsMatch =
+    report.document.pageCount === report.pages.length &&
+    report.document.spreadCount === report.spreads.length &&
+    report.document.storyCount === report.stories.length;
+  return countsMatch && hasConsistentPagesAndFrames(report) && hasValidStyleReferences(report);
+}
+
+function buildExtension(report: PanelReport, request: NativeInspectionExtensionRequest, expectedPath: string): unknown | undefined {
+  if (!hasValidExtensionTopology(report, request, expectedPath)) return undefined;
+
+  const spread = report.spreads[0]!;
+  const styles = report.styles.map((style) => ({
+    id: style.id, kind: style.kind, name: unavailable('not-measured'), basedOn: unavailable(),
+  }));
+  const spreads = [{ id: spread.id, type: 'document-spread' as const, pageCount: spread.pageIds.length, bounds: unavailable(), pageIds: spread.pageIds }];
   const pages = report.pages.map((page) => {
     const bounds = geometry(page.bounds);
     return {
-      id: page.id,
-      spreadId: spread.id,
-      index: page.index,
-      type: 'document-page' as const,
+      id: page.id, spreadId: spread.id, index: page.index, type: 'document-page' as const,
       bounds: bounds === null ? unavailable() : measured(bounds),
       name: unavailable('not-measured'),
       appliedMasterId: page.appliedMasterId === null ? unavailable() : measured(page.appliedMasterId),
@@ -182,95 +261,39 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
   const objects = report.textFrames.map((frame) => {
     const bounds = geometry(frame.bounds);
     return {
-      id: frame.id,
-      spreadId: spread.id,
-      pageIds: unavailable(),
-      kind: 'text-frame' as const,
+      id: frame.id, spreadId: spread.id, pageIds: unavailable(), kind: 'text-frame' as const,
       rawBounds: bounds === null ? unavailable() : measured(bounds),
-      transform: unavailable(),
-      geometryInterpretation: 'unknown' as const,
+      transform: unavailable(), geometryInterpretation: 'unknown' as const,
       visible: frame.visible === null ? unavailable() : measured(frame.visible),
-      hidden: unavailable(),
-      masterContext: unavailable(),
-      groupIds: unavailable(),
+      hidden: unavailable(), masterContext: unavailable(), groupIds: unavailable(),
     };
   });
-  const frames = report.textFrames.map((frame) => {
-    return {
-      id: frame.id,
-      objectId: frame.id,
-      spreadId: spread.id,
-      pageIds: unavailable(),
-      storyId: frame.storyId === null ? unavailable() : measured(frame.storyId),
-      styleIds: frame.objectStyleId === null ? unavailable() : measured([frame.objectStyleId]),
-      previousFrameId: measured(frame.previousFrameId),
-      nextFrameId: measured(frame.nextFrameId),
-    };
-  });
+  const frames = report.textFrames.map((frame) => ({
+    id: frame.id, objectId: frame.id, spreadId: spread.id, pageIds: unavailable(),
+    storyId: frame.storyId === null ? unavailable() : measured(frame.storyId),
+    styleIds: frame.objectStyleId === null ? unavailable() : measured([frame.objectStyleId]),
+    previousFrameId: measured(frame.previousFrameId), nextFrameId: measured(frame.nextFrameId),
+  }));
   const stories = report.stories.map((story) => ({
-    id: story.id,
-    context: 'unknown' as const,
-    name: unavailable(),
+    id: story.id, context: 'unknown' as const, name: unavailable(),
     overset: story.overset === null ? unavailable() : measured(story.overset),
     frameIds: measured(story.frameIds),
-    styleIds: storyStyles(story),
+    styleIds: measured([...new Set([...story.paragraphStyleIds, ...story.characterStyleIds])].sort()),
   }));
   const collection = (count: number) => ({ observedCount: count, totalCount: count, completeness: 'complete' as const });
   const coordinates = {
     units: unavailable(), origin: unavailable(), referenceFrame: unavailable(),
     xAxisDirection: unavailable(), yAxisDirection: unavailable(), transform: unavailable(),
   };
-  const fieldAvailability: Array<Record<string, unknown>> = [];
-  const addField = (fieldId: string, status: FieldStatus, recordId?: string) => {
-    const row: Record<string, unknown> = { fieldId, status };
-    if (recordId !== undefined) row.recordId = recordId;
-    if (status !== 'measured') row.reason = 'Field was not measured by the bounded UXP panel report.';
-    fieldAvailability.push(row);
-  };
-  for (const key of ['units', 'origin', 'referenceFrame', 'xAxisDirection', 'yAxisDirection', 'transform'] as const) addField(`coordinates.${key}`, coordinates[key].status);
-  for (const row of spreads) addField('spread.bounds', row.bounds.status, row.id);
-  for (const row of pages) {
-    addField('page.bounds', row.bounds.status, row.id);
-    addField('page.name', row.name.status, row.id);
-    addField('page.appliedMasterId', row.appliedMasterId.status, row.id);
-    addField('page.appliedMasterName', row.appliedMasterName.status, row.id);
-  }
-  for (const row of objects) for (const key of ['pageIds', 'rawBounds', 'transform', 'visible', 'hidden', 'masterContext', 'groupIds'] as const) addField(`object.${key}`, row[key].status, row.id);
-  for (const row of frames) for (const key of ['pageIds', 'storyId', 'styleIds', 'previousFrameId', 'nextFrameId'] as const) addField(`frame.${key}`, row[key].status, row.id);
-  for (const row of stories) {
-    for (const key of ['name', 'overset', 'frameIds', 'styleIds'] as const) addField(`story.${key}`, row[key].status, row.id);
-    addField('story.context', 'unknown', row.id);
-  }
-  for (const row of styles) for (const key of ['name', 'basedOn'] as const) addField(`style.${key}`, row[key].status, row.id);
-
-  const requestedExtensionCapabilities = request.capabilities.filter((capability) => !CORE_CAPABILITIES.includes(capability as (typeof CORE_CAPABILITIES)[number]));
-  const capabilityCoverage = (['inspect-fonts', 'inspect-links', 'inspect-master-overrides'] as const).map((capability) => {
-    const requested = requestedExtensionCapabilities.includes(capability);
-    return {
-      capability,
-      status: requested ? 'unsupported' as const : 'not-measured' as const,
-      observedCount: 0,
-      totalCount: null,
-      reason: requested
-        ? 'The inspector report does not provide a safely attributable record for this capability.'
-        : 'This capability was not requested.',
-    };
-  });
+  const fieldAvailability = buildFieldAvailabilityEntries({ coordinates, spreads, pages, objects, frames, stories, styles });
+  const capabilityCoverage = buildCapabilityCoverage(request.capabilities);
   const baseTarget = {
-    schemaVersion: request.schemaVersion,
-    projectId: request.projectId,
-    sourceArtifactId: request.sourceArtifactId,
-    sourceSha256: request.sourceSha256,
-    derivativeArtifactId: request.derivativeArtifactId,
-    derivativeSha256: request.derivativeSha256,
-    expectedIssuePlanId: request.expectedIssuePlanId,
-    expectedIssuePlanVersion: request.expectedIssuePlanVersion,
-    requestId: request.requestId,
-    opaqueTargetId: request.opaqueTargetId,
-    nativeDocumentId: request.nativeDocumentId,
+    schemaVersion: request.schemaVersion, projectId: request.projectId,
+    sourceArtifactId: request.sourceArtifactId, sourceSha256: request.sourceSha256,
+    derivativeArtifactId: request.derivativeArtifactId, derivativeSha256: request.derivativeSha256,
+    expectedIssuePlanId: request.expectedIssuePlanId, expectedIssuePlanVersion: request.expectedIssuePlanVersion,
+    requestId: request.requestId, opaqueTargetId: request.opaqueTargetId, nativeDocumentId: request.nativeDocumentId,
   };
-  const baseRequest = { ...baseTarget, mode: 'inspect' as const, capabilities: [...CORE_CAPABILITIES] };
-  const version = report.host.version === null ? unavailable('unknown') : measured(report.host.version);
   return {
     schemaVersion: SCHEMA_VERSION,
     provenance: 'host-reported-untrusted',
@@ -278,11 +301,11 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
     baseInspection: {
       schemaVersion: SCHEMA_VERSION,
       target: baseTarget,
-      request: baseRequest,
+      request: { ...baseTarget, mode: 'inspect' as const, capabilities: [...CORE_CAPABILITIES] },
       provenance: {
         kind: 'host-observed',
         host: measured(report.host.name!),
-        version,
+        version: report.host.version === null ? unavailable('unknown') : measured(report.host.version),
         capabilities: ['inspect-read-only', ...CORE_CAPABILITIES],
       },
       coordinates,
@@ -292,13 +315,7 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
         spreads: collection(spreads.length), pages: collection(pages.length), objects: collection(objects.length),
         frames: collection(frames.length), stories: collection(stories.length), styles: collection(styles.length),
       },
-      spreads,
-      pages,
-      objects,
-      frames,
-      stories,
-      styles,
-      fieldAvailability,
+      spreads, pages, objects, frames, stories, styles, fieldAvailability,
       capturedAt: report.capturedAt,
       cursor: null,
     },
@@ -308,6 +325,60 @@ function buildExtension(report: PanelReport, request: NativeInspectionExtensionR
     links: [],
     masterOverrides: [],
   };
+}
+
+function validateNormalizeEnvelopeParams(
+  serializedRequest: string,
+  observedDurationMs: number | undefined,
+  maxBytes: number | undefined,
+): { ok: true; request: A4InspectionRequest; byteLimit: number } | { ok: false; result: NativeInspectorReportNormalization } {
+  const requestInput = parseJson(serializedRequest, MAX_REQUEST_BYTES);
+  const parsedRequest = requestInput.ok ? A4NativeInspectionRequestSchema.safeParse(requestInput.value) : null;
+  if (!parsedRequest?.success || parsedRequest.data.nativeDocumentId === undefined) {
+    return { ok: false, result: { ok: false, reason: 'invalid-request' } };
+  }
+  const request = parsedRequest.data;
+  const validDuration = typeof observedDurationMs === 'number' && Number.isFinite(observedDurationMs) && observedDurationMs >= 0;
+  if (!validDuration) return { ok: false, result: { ok: false, reason: 'invalid-request' } };
+  if (observedDurationMs >= request.limits.deadlineMs) return { ok: false, result: { ok: false, reason: 'deadline-exceeded' } };
+  const byteLimit = maxBytes ?? request.limits.maxPayloadBytes;
+  if (!Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > request.limits.maxPayloadBytes) {
+    return { ok: false, result: { ok: false, reason: 'invalid-request' } };
+  }
+  return { ok: true, request, byteLimit };
+}
+
+function countNormalizedRecords(base: NativeInspectionExtension['baseInspection'], ext: NativeInspectionExtension): number {
+  return [
+    base.spreads.length, base.pages.length, base.objects.length, base.frames.length, base.stories.length, base.styles.length,
+    base.unresolvedReferences.length, base.fieldAvailability.length, ext.capabilityCoverage.length,
+    ext.fieldAvailability.length, ext.fonts.length, ext.links.length, ext.masterOverrides.length,
+  ].reduce((total, count) => total + count, 0);
+}
+
+function validateSerializedPanelReport(
+  serializedReport: string,
+  request: A4InspectionRequest,
+  byteLimit: number,
+  expectedPath: string,
+): { ok: true; report: PanelReport } | { ok: false; result: NativeInspectorReportNormalization } {
+  const rawInput = parseJson(serializedReport, byteLimit);
+  if (!rawInput.ok) {
+    return { ok: false, result: { ok: false, reason: rawInput.reason === 'too-large' ? 'payload-limit-exceeded' : 'invalid-response' } };
+  }
+  const parsedReport = PanelReportSchema.safeParse(rawInput.value);
+  if (!parsedReport.success) return { ok: false, result: { ok: false, reason: 'invalid-response' } };
+
+  const validPath = typeof expectedPath === 'string' && expectedPath.length > 0 && expectedPath.length <= 2048;
+  if (!validPath || !legacyTargetMatches(parsedReport.data, request, expectedPath)) {
+    return { ok: false, result: { ok: false, reason: 'request-identity-mismatch' } };
+  }
+  const report = parsedReport.data;
+  const rawCount = report.spreads.length + report.pages.length + report.textFrames.length + report.stories.length + report.styles.length + report.links.length;
+  if (rawCount > Math.min(MAX_RAW_RECORDS, request.limits.maxRecords)) {
+    return { ok: false, result: { ok: false, reason: 'record-limit-exceeded' } };
+  }
+  return { ok: true, report };
 }
 
 /**
@@ -324,38 +395,18 @@ export function normalizeNativeInspectorReport(
   observedDurationMs: number | undefined,
   maxBytes?: number,
 ): NativeInspectorReportNormalization {
-  const requestInput = parseJson(serializedRequest, MAX_REQUEST_BYTES);
-  if (!requestInput.ok) return { ok: false, reason: 'invalid-request' };
-  const parsedRequest = A4NativeInspectionRequestSchema.safeParse(requestInput.value);
-  if (!parsedRequest.success || parsedRequest.data.nativeDocumentId === undefined) return { ok: false, reason: 'invalid-request' };
-  const request = parsedRequest.data;
-  if (typeof observedDurationMs !== 'number' || !Number.isFinite(observedDurationMs) || observedDurationMs < 0) {
-    return { ok: false, reason: 'invalid-request' };
-  }
-  if (observedDurationMs >= request.limits.deadlineMs) return { ok: false, reason: 'deadline-exceeded' };
-  const byteLimit = maxBytes ?? request.limits.maxPayloadBytes;
-  if (!Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > request.limits.maxPayloadBytes) return { ok: false, reason: 'invalid-request' };
-  const rawInput = parseJson(serializedReport, byteLimit);
-  if (!rawInput.ok) return { ok: false, reason: rawInput.reason === 'too-large' ? 'payload-limit-exceeded' : 'invalid-response' };
-  const parsedReport = PanelReportSchema.safeParse(rawInput.value);
-  if (!parsedReport.success) return { ok: false, reason: 'invalid-response' };
-  if (typeof expectedPath !== 'string' || expectedPath.length === 0 || expectedPath.length > 2048 || !legacyTargetMatches(parsedReport.data, request, expectedPath)) {
-    return { ok: false, reason: 'request-identity-mismatch' };
-  }
-  const rawRecordCount = parsedReport.data.spreads.length + parsedReport.data.pages.length + parsedReport.data.textFrames.length +
-    parsedReport.data.stories.length + parsedReport.data.styles.length + parsedReport.data.links.length;
-  if (rawRecordCount > Math.min(MAX_RAW_RECORDS, request.limits.maxRecords)) return { ok: false, reason: 'record-limit-exceeded' };
-  const extension = buildExtension(parsedReport.data, request, expectedPath);
+  const checked = validateNormalizeEnvelopeParams(serializedRequest, observedDurationMs, maxBytes);
+  if (!checked.ok) return checked.result;
+  const { request, byteLimit } = checked;
+
+  const validatedReport = validateSerializedPanelReport(serializedReport, request, byteLimit, expectedPath);
+  if (!validatedReport.ok) return validatedReport.result;
+
+  const extension = buildExtension(validatedReport.report, request, expectedPath);
   if (extension === undefined) return { ok: false, reason: 'invalid-response' };
   const parsedExtension = safeParseNativeInspectionExtension(extension, request.limits.maxPayloadBytes);
   if (!parsedExtension.success) return { ok: false, reason: 'invalid-response' };
-  const base = parsedExtension.data.baseInspection;
-  const recordCount = [
-    base.spreads.length, base.pages.length, base.objects.length, base.frames.length, base.stories.length, base.styles.length,
-    base.unresolvedReferences.length, base.fieldAvailability.length, parsedExtension.data.capabilityCoverage.length,
-    parsedExtension.data.fieldAvailability.length, parsedExtension.data.fonts.length, parsedExtension.data.links.length,
-    parsedExtension.data.masterOverrides.length,
-  ].reduce((total, count) => total + count, 0);
+  const recordCount = countNormalizedRecords(parsedExtension.data.baseInspection, parsedExtension.data);
   if (recordCount > request.limits.maxRecords) return { ok: false, reason: 'record-limit-exceeded' };
   return { ok: true, envelope: parsedExtension.data, recordCount };
 }
