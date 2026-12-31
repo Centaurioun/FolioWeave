@@ -5,7 +5,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: './tests/e2e',
-  testMatch: '**/*.spec.ts',
+  testMatch: process.env.E2E_EMPTY_PILOT === '1' ? '**/empty-pilot.pw.ts' : '**/*.spec.ts',
   fullyParallel: false,
   workers: 1,
   retries: 0,

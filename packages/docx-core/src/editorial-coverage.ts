@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
-import { getAttr, getChildren, getTagName, type OrderedXmlNode } from './ooxml-traversal.ts';
+import {
+  extractSpecialInlineToken,
+  getAttr,
+  getChildren,
+  getTagName,
+  type OrderedXmlNode,
+} from './ooxml-traversal.ts';
 import type { DocxFidelityBlock } from './compiler/ir-types.ts';
 
 const FEATURES = {
@@ -69,7 +75,20 @@ const FEATURES = {
 
 const CAPTURABLE_KINDS = new Set(['text_box', 'equation', 'comment', 'content_control']);
 const CAPTURE_TEXT_TAGS = new Set(['w:t', 'm:t', 'w:delText']);
-const NON_TEXT_CONTAINER_TAGS = new Set(['w:pPr', 'w:rPr', 'w:sectPr']);
+const NON_TEXT_CONTAINER_TAGS = new Set([
+  'w:pPr',
+  'w:rPr',
+  'w:sectPr',
+  'w:del',
+  'w:moveFrom',
+  'w:delText',
+  'w:instrText',
+  'w:delInstrText',
+  'w:drawing',
+  'w:pict',
+  'w:txbxContent',
+  'mc:AlternateContent',
+]);
 const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
   'w:tab': '\t',
   'w:br': '\n',
@@ -276,6 +295,11 @@ function handleInlineControlTag(
   }
   if (Object.hasOwn(INLINE_LITERAL_CHARS, tag)) {
     target.text?.push(INLINE_LITERAL_CHARS[tag]);
+    return;
+  }
+  if (tag === 'w:sym' || tag === 'w:ptab') {
+    const token = extractSpecialInlineToken(node);
+    if (token?.text) target.text?.push(token.text);
   }
 }
 
@@ -396,11 +420,12 @@ function scanDocumentBody(
   blocks: readonly DocxFidelityBlock[]
 ): number {
   const body = resolveDocumentBodyNode(state, xml);
+  const bodyBlocks = blocks.filter((block) => block.sourcePart === MAIN_DOCUMENT_PATH);
   let position = 0;
   for (const child of getChildren(body)) {
-    position = scanBodyChild(state, child, blocks, position);
+    position = scanBodyChild(state, child, bodyBlocks, position);
   }
-  if (position !== blocks.length) flagFinding(state, 'source_block_count', 'body');
+  if (position !== bodyBlocks.length) flagFinding(state, 'source_block_count', 'body');
   return position;
 }
 
