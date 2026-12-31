@@ -648,9 +648,23 @@
     if (!rt.isArray(art.blocks) || art.blocks.length === 0) throw new Error("compose-article-entry-invalid:" + ai);
   }
 
+  function resolveNativeStoryAnchor(doc, token) {
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) throw new Error("invalid-native-story-anchor");
+    var frames = doc.textFrames, match = null;
+    for (var fi = 0; fi < frames.length; fi++) {
+      var frame = frames.item(fi);
+      if (!frame.isValid || frame.extractLabel("FolioWeave.NativeStoryAnchor.v1") !== token) continue;
+      if (match !== null) throw new Error("ambiguous-native-story-anchor");
+      match = rt.numericId(frame.parentStory.id);
+    }
+    if (match === null) throw new Error("missing-native-story-anchor");
+    return match;
+  }
+
   function validateArticleTargetEntry(doc, art, ai) {
     assertArticleEntryShape(art, ai);
-    var evalRes = evaluateStoryActiveVisibleCheck(doc, art.targetStoryId);
+    var targetId = art.targetStoryAnchor ? resolveNativeStoryAnchor(doc, art.targetStoryAnchor) : art.targetStoryId;
+    var evalRes = evaluateStoryActiveVisibleCheck(doc, targetId);
     if (!evalRes.story || evalRes.check.checkStatus !== "verified-active") {
       throw new Error("target-story-not-active-visible:" + art.targetStoryId + ":" + evalRes.check.checkStatus);
     }
@@ -660,10 +674,13 @@
   function resolveComposeTargets(doc, articles) {
     if (!rt.isArray(articles) || articles.length === 0) throw new Error("compose-multi-article-invalid-articles");
     if (articles.length > 200) throw new Error("compose-multi-article-invalid-articles");
-    var resolvedTargets = [], storyChecks = [];
+    var resolvedTargets = [], storyChecks = [], seenStories = {};
     for (var ai = 0; ai < articles.length; ai++) {
       var art = articles[ai];
       var evalRes = validateArticleTargetEntry(doc, art, ai);
+      var storyKey = "story-" + rt.numericId(evalRes.story.id);
+      if (Object.prototype.hasOwnProperty.call(seenStories, storyKey)) throw new Error("duplicate-native-compose-story");
+      seenStories[storyKey] = true;
       storyChecks.push(evalRes.check);
       resolvedTargets.push({ article: art, story: evalRes.story });
     }

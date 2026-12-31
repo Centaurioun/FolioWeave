@@ -2009,6 +2009,17 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});
+
 test('creates a new Design Era inline, switches eras with zero network calls, reviews non-active era items, and filters recommendations to approved same-era archetypes', async ({ page }) => {
   const projectName = `[Multi-Era Design DNA E2E] ${Date.now()}`;
   await page.goto('/');
@@ -2097,5 +2108,3 @@ test('creates a new Design Era inline, switches eras with zero network calls, re
   const audit = await new AxeBuilder({ page }).include('main').analyze();
   expect(audit.violations).toEqual([]);
 });
-
-
