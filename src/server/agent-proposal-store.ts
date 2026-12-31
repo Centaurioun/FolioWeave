@@ -295,3 +295,26 @@ export async function interruptedRequests(root: string, projectId: string, curso
   }
   return { items, nextCursor: ids.length === 48 || items.length === 12 ? last : null };
 }
+
+// Discovery only. A marker cannot authorize an operation or create a receipt.
+export async function localDraftWriterRunning(root: string) {
+  try {
+    const directory = path.join(await realpath(root),'agent-proposals-v1');
+    const info = await lstat(directory);
+    if (!info.isDirectory() || !isOwnerPrivateMode(info)) return false;
+    const marker = await readRecord(path.join(directory,'automatic-writer.json'));
+    if (!Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+    process.kill(marker.pid,0);
+    return true;
+  } catch { return false; }
+}
+
+export async function announceDraftWriter(root: string) {
+  const directory = await privateDir(root);
+  const name = 'automatic-writer.json';
+  const file = path.join(directory,name);
+  // The exclusive workspace lease has already been acquired.
+  await unlink(file).catch(error=>{if (!isErrorCode(error,'ENOENT')) throw error;});
+  await publish(directory,name,{pid:process.pid});
+  return () => unlink(file);
+}
