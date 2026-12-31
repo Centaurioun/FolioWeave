@@ -21,6 +21,8 @@ export interface DiscoveredIdmlArchive {
 export interface ParsedDesignMapResult {
   readonly idmlVersion: string | null;
   readonly layerVisibility: Map<string, boolean>;
+  readonly declaredSpreadRefs: readonly string[];
+  readonly declaredMasterRefs: readonly string[];
 }
 
 export interface ParsedIdmlResources {
@@ -155,7 +157,7 @@ export function parseDesignMapAndLayers(
     if (xmlDoc) parseExternalLayerFile(ref, xmlDoc, xmlParser, layerVisibility);
   }
 
-  return { idmlVersion, layerVisibility };
+  return { idmlVersion, layerVisibility, declaredSpreadRefs, declaredMasterRefs };
 }
 
 function readXmlPropertyText(prop: any, allowNumber = false): string | null {

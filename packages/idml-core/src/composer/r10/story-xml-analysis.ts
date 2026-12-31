@@ -1,4 +1,4 @@
-import type { ValidatedXmlDocument } from '../../xml-security-gate.ts';
+import type { SafeXmlInput } from '../../xml-security-gate.ts';
 import type { OrderedStoryAnalysis, OrderedXmlNode } from './types.ts';
 import {
   decodeXmlEntities,
@@ -357,7 +357,7 @@ function toOrderedStoryAnalysis(
 }
 
 export function analyzeStoryXml(
-  sourceXml: string | ValidatedXmlDocument,
+  sourceXml: SafeXmlInput,
   entryPath = 'Story.xml',
 ): OrderedStoryAnalysis | null {
   const ast = storyXmlParser.parse<OrderedXmlNode[]>(sourceXml, entryPath);

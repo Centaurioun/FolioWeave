@@ -33,8 +33,15 @@ export {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  openValidatedZipArchive,
+  parseZipCentralDirectory,
+  readValidatedZipArchive,
   zipArchiveReaderHooks,
+  type ParsedCentralDirectoryEntry,
+  type ParsedZipDirectory,
+  type ValidatedZipArchive,
   type ValidatedZipEntry,
+  type ZipReadOptions,
   type ZipSecurityLimits,
 } from './zip-reader.ts';
 export {
@@ -65,6 +72,11 @@ export {
   type XmlSecurityGateMetrics,
   type XmlSecurityValidationOptions,
 } from './xml-security-gate.ts';
+export {
+  resolveCanonicalSpreadEntries,
+  type CanonicalSpreadEntry,
+  type CanonicalSpreadResolution,
+} from './spread-order.ts';
 export type { IdmlParseOptions, ValidatedArchiveSession } from './r08/session-cache.ts';
 export { withIdmlArchiveSessionScope } from './r08/session-cache.ts';
 export { buildIdmlSpreadPreview } from './structural-preview.ts';
@@ -204,10 +216,10 @@ export async function inspectIdmlArchiveSession(
     await discoverIdmlArchive(buffer, limits);
 
   const { findings, addFinding } = createFindingRecorder();
-  const { idmlVersion, layerVisibility } = parseDesignMapAndLayers(
+  const { idmlVersion, layerVisibility, declaredSpreadRefs, declaredMasterRefs } = parseDesignMapAndLayers(
     validatedXmlDocs,
     idmlXmlParser,
-    addFinding
+    addFinding,
   );
 
   const {
@@ -220,6 +232,8 @@ export async function inspectIdmlArchiveSession(
     nestedGroupFramesCount,
   } = resolveSpreadsAndFrames({
     zipManifest,
+    declaredSpreadRefs,
+    declaredMasterRefs,
     validatedXmlDocs,
     xmlParser: idmlXmlParser,
     layerVisibility,
