@@ -2009,6 +2009,17 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});
+
 test('guides candidate review through 3-step drawer, enforces heuristic acknowledgment & drift gates, preserves unlocked IDML bindings on staging, and saves via versioned PATCH', async ({ page }) => {
   const projectName = `[Candidate Review Drawer E2E] ${Date.now()}`;
   await createSectionConstraintProject(page, projectName);
@@ -2151,5 +2162,3 @@ test('guides candidate review through 3-step drawer, enforces heuristic acknowle
   await expect(stagedBanner).toHaveCount(0);
   await expect(page.getByRole('status').filter({ hasText: 'Sayı planı doğrulandı' })).toBeVisible();
 });
-
-
