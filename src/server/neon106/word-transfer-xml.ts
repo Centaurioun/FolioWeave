@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
+import { parseDocxDocumentBody } from '../../../packages/docx-core/src/document-body.ts';
 import { parseSafeDocxXml } from '../../../packages/docx-core/src/safe-xml-parser.ts';
 import { getChildren, getTagName, type OrderedXmlNode } from '../../../packages/docx-core/src/ooxml-traversal.ts';
 import { TransferReviewRequired } from '../word-template-transfer.ts';
@@ -295,7 +296,7 @@ function inspectParagraphElement(paragraphNode: OrderedXmlNode, state: TransferI
   return text;
 }
 
-async function openTransferXml(bytes: Buffer) {
+async function openTransferXml(bytes: Buffer, ignoreBodyCursor = false) {
   const { entries } = await loadAndValidateZipArchive(bytes, {
     archiveLabel: 'DOCX',
     maxCompressedBytes: 25 * 1024 * 1024,
@@ -304,9 +305,10 @@ async function openTransferXml(bytes: Buffer) {
     maxEntries: 1000,
     maxCompressionRatio: 120,
   });
-  const xml = scanArchiveXmlEntries(entries).get('word/document.xml');
+  const parts = scanArchiveXmlEntries(entries);
+  const xml = parts.get('word/document.xml');
   if (!xml) refuseTransfer();
-  const roots = parseSafeDocxXml<OrderedXmlNode[]>(xml, 'word/document.xml')
+  const roots = (ignoreBodyCursor ? parseDocxDocumentBody(parts) : parseSafeDocxXml<OrderedXmlNode[]>(xml, 'word/document.xml'))
     .filter((n) => getTagName(n) === 'w:document');
   if (roots.length !== 1) refuseTransfer();
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
@@ -377,7 +379,7 @@ function verifyCursorReferenceCount(state: TransferInspectionState, xmlParts: Re
 }
 
 export async function inspectTransferXml(bytes: Buffer) {
-  const {body, entries} = await openTransferXml(bytes);
+  const {body, entries} = await openTransferXml(bytes, true);
   const state: TransferInspectionState = {
     allowed: new Set<string>(),
     properties: new Set<string>(),

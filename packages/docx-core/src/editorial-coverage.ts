@@ -1,3 +1,4 @@
+import { parseDocxDocumentBody } from './document-body.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
@@ -337,9 +338,7 @@ function resolveDocumentBodyNode(
   state: CoverageState,
   xml: ReadonlyMap<string, string>
 ): OrderedXmlNode {
-  const document = xml.get(MAIN_DOCUMENT_PATH);
-  if (!document) throw new Error('WORD_DOCUMENT_MISSING');
-  const roots = parseSafeDocxXml<OrderedXmlNode[]>(document, MAIN_DOCUMENT_PATH).filter(
+  const roots = parseDocxDocumentBody(xml).filter(
     (n) => getTagName(n) === 'w:document'
   );
   if (roots.length !== 1) throw new Error('WORD_DOCUMENT_AMBIGUOUS');
