@@ -129,3 +129,60 @@ export async function verifyStoppedRecoveryLockOnDisk(binding: {
     throw new HostLockStateError('RECOVERY_LOCK_MISMATCH_OR_LIVE_OWNER: recovery dispatch requires a matching stopped-owner host lock.');
   }
 }
+
+export interface RunnerRecoveryLockBinding {
+  readonly jobId: string;
+  readonly hostLockId: string;
+  readonly lockPath: string;
+}
+
+export async function verifyRunnerPreDispatchGate(params: {
+  readonly durableLock?: DurableHostLockHandle;
+  readonly recoveryBinding?: RunnerRecoveryLockBinding;
+  readonly expectedLockFilePath: string;
+  readonly staleTimeoutMs: number;
+  readonly operation: unknown;
+}): Promise<void> {
+  if (params.recoveryBinding) {
+    const operation = typeof params.operation === 'string' ? params.operation : '';
+    if (!ALLOWED_RECOVERY_OPERATIONS.has(operation)) {
+      throw new HostLockStateError(
+        `RECOVERY_OPERATION_FORBIDDEN: operation "${operation || 'unknown'}" is not permitted on a recovery runner.`,
+      );
+    }
+    await verifyStoppedRecoveryLockOnDisk(params.recoveryBinding);
+    return;
+  }
+  assertActiveDurableLock(params.durableLock, params.expectedLockFilePath, params.staleTimeoutMs);
+  await params.durableLock.verifyOnDiskOwnership();
+}
+
+export async function fenceRunnerLockForDispatch(params: {
+  readonly durableLock?: DurableHostLockHandle;
+  readonly recoveryBinding?: RunnerRecoveryLockBinding;
+  readonly expectedLockFilePath: string;
+  readonly staleTimeoutMs: number;
+  readonly stepName: string;
+  readonly appName: string;
+  readonly emitLocked: () => Promise<void>;
+}): Promise<boolean> {
+  if (params.durableLock) {
+    assertActiveDurableLock(params.durableLock, params.expectedLockFilePath, params.staleTimeoutMs);
+    const shouldTransition =
+      params.durableLock.state === 'reserved' || params.durableLock.state === 'response-received';
+    if (shouldTransition) {
+      await params.durableLock.transitionState('dispatched', {
+        stepName: params.stepName,
+        appName: params.appName,
+      });
+    } else {
+      await params.durableLock.verifyOnDiskOwnership();
+    }
+    await params.emitLocked();
+    return shouldTransition;
+  }
+  if (params.recoveryBinding) {
+    await verifyStoppedRecoveryLockOnDisk(params.recoveryBinding);
+  }
+  return false;
+}

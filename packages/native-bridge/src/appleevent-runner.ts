@@ -2,11 +2,11 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ALLOWED_RECOVERY_OPERATIONS,
   assertActiveDurableLock,
   DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS,
+  fenceRunnerLockForDispatch,
   resolveExpectedRunnerLockPath,
-  verifyStoppedRecoveryLockOnDisk,
+  verifyRunnerPreDispatchGate,
 } from './appleevent-lock-gate.ts';
 import {
   COORDINATED_HOST_LOCK_PATH,
@@ -140,130 +140,192 @@ export function createRecoveryOsascriptAppleEventRunner(
   });
 }
 
-function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunnerOptions): AppleEventScriptRunner {
-  const rawAppName = options.appName ?? DEFAULT_INDESIGN_APP_NAME;
-  const rawHostRuntimeJsxPath = options.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH;
-  const rawExecutablePath = options.executablePath ?? DEFAULT_OSASCRIPT_PATH;
-  const rawAllowedBinaries = options.allowedBinaries ?? DEFAULT_ALLOWED_RUNNER_BINARIES;
-  const rawAllowedScriptRoot = options.allowedScriptRoot;
-  const maxStdoutBytes = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES;
-  const maxStderrBytes = options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
-  const spawnFn = options.spawn ?? nodeSpawn;
-  const queue = options.queue ?? defaultHostQueue;
-  const expectedLockFilePath = options.expectedLockFilePath ?? COORDINATED_HOST_LOCK_PATH;
-  const staleTimeoutMs = options.staleTimeoutMs ?? DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS;
+const REFUSABLE_RUNNER_ERROR_CODES = new Set<RunnerSandboxErrorCode>([
+  'RUNNER_INVALID_INPUT',
+  'RUNNER_INVALID_PATH',
+  'RUNNER_INVALID_BINARY',
+  'RUNNER_INVALID_TIMEOUT',
+]);
 
-  return async (input: AppleEventDispatchInput): Promise<AppleEventDispatchOutput> => {
-    return queue.enqueue(async () => {
-      const emit: RunnerLifecycleEmitter = async (state, fields = {}) => {
-        await options.onLifecycle?.({
-          state,
-          stepName: typeof input?.stepName === 'string' ? input.stepName : 'unknown',
-          occurredAt: new Date().toISOString(),
-          ...fields,
-        });
-      };
+function shouldEmitRefusedLifecycle(dispatchState: SubprocessDispatchState, outerError: unknown): boolean {
+  if (dispatchState.dispatched || dispatchState.unknownOutcomeEmitted) return false;
+  return !(outerError instanceof RunnerSandboxError) || REFUSABLE_RUNNER_ERROR_CODES.has(outerError.code);
+}
 
-      const signals = [options.signal, input?.signal].filter((s): s is AbortSignal => s !== undefined);
-      const combinedSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-      if (combinedSignal?.aborted) {
-        await emit('refused', { reason: 'aborted-pre-dispatch' });
-        throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before dispatch.');
-      }
+async function emitRefusedIfPreDispatch(
+  dispatchState: SubprocessDispatchState,
+  outerError: unknown,
+  emit: RunnerLifecycleEmitter,
+): Promise<void> {
+  if (!shouldEmitRefusedLifecycle(dispatchState, outerError)) return;
+  const reason = outerError instanceof Error ? outerError.message : String(outerError);
+  await emit('refused', { reason }).catch(() => undefined);
+}
 
-      const dispatchState: SubprocessDispatchState = {
-        dispatched: false,
-        unknownOutcomeEmitted: false,
-      };
+function reassertActiveDurableLockIfPresent(
+  durableLock: DurableHostLockHandle | undefined,
+  expectedLockFilePath: string,
+  staleTimeoutMs: number,
+): void {
+  if (durableLock) {
+    assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
+  }
+}
 
-      try {
-        const durableLock = options.durableLock;
-        const recoveryBinding = options.recoveryBinding;
-        if (recoveryBinding) {
-          const operation = typeof input?.params?.operation === 'string' ? input.params.operation : '';
-          if (!ALLOWED_RECOVERY_OPERATIONS.has(operation)) {
-            throw new HostLockStateError(
-              `RECOVERY_OPERATION_FORBIDDEN: operation "${operation || 'unknown'}" is not permitted on a recovery runner.`,
-            );
-          }
-          await verifyStoppedRecoveryLockOnDisk(recoveryBinding);
-        } else {
-          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
-          await durableLock.verifyOnDiskOwnership();
-        }
+interface ResolvedInternalRunnerConfig {
+  readonly rawAppName: string;
+  readonly rawHostRuntimeJsxPath: string;
+  readonly rawExecutablePath: string;
+  readonly rawAllowedBinaries: readonly string[];
+  readonly rawAllowedScriptRoot?: string;
+  readonly maxStdoutBytes: number;
+  readonly maxStderrBytes: number;
+  readonly spawnFn: NonNullable<CreateOsascriptRunnerOptions['spawn']>;
+  readonly queue: SingleFlightQueue;
+  readonly expectedLockFilePath: string;
+  readonly staleTimeoutMs: number;
+  readonly skipDefaultBinaryDiskCheck: boolean;
+  readonly options: InternalOsascriptRunnerOptions;
+}
 
-        const skipDefaultBinaryDiskCheck =
-          options.executablePath === undefined && options.spawn !== undefined && process.platform !== 'darwin';
+function resolveRunnerPreflightDefaults(options: InternalOsascriptRunnerOptions) {
+  return {
+    rawAppName: options.appName ?? DEFAULT_INDESIGN_APP_NAME,
+    rawHostRuntimeJsxPath: options.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH,
+    rawExecutablePath: options.executablePath ?? DEFAULT_OSASCRIPT_PATH,
+    rawAllowedBinaries: options.allowedBinaries ?? DEFAULT_ALLOWED_RUNNER_BINARIES,
+    rawAllowedScriptRoot: options.allowedScriptRoot,
+    maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+    maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+  };
+}
 
-        const preflight = await validateRunnerPreflight(
-          {
-            rawAppName,
-            rawHostRuntimeJsxPath,
-            rawExecutablePath,
-            rawAllowedBinaries,
-            rawAllowedScriptRoot,
-            maxStdoutBytes,
-            maxStderrBytes,
-            skipDefaultBinaryDiskCheck,
-            durableLock,
-          },
-          input,
-          combinedSignal,
-        );
+function resolveInternalRunnerConfig(options: InternalOsascriptRunnerOptions): ResolvedInternalRunnerConfig {
+  const skipDefaultBinaryDiskCheck =
+    options.executablePath === undefined && options.spawn !== undefined && process.platform !== 'darwin';
+  return {
+    ...resolveRunnerPreflightDefaults(options),
+    spawnFn: options.spawn ?? nodeSpawn,
+    queue: options.queue ?? defaultHostQueue,
+    expectedLockFilePath: options.expectedLockFilePath ?? COORDINATED_HOST_LOCK_PATH,
+    staleTimeoutMs: options.staleTimeoutMs ?? DEFAULT_RUNNER_LOCK_STALE_TIMEOUT_MS,
+    skipDefaultBinaryDiskCheck,
+    options,
+  };
+}
 
-        if (durableLock) {
-          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
-        }
+function combineAbortSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
 
-        await emit('preflight-validated');
-
-        const staged = await stageRunnerIpcArtifacts(preflight);
-
-        let transitionedToDispatched = false;
-        if (durableLock) {
-          assertActiveDurableLock(durableLock, expectedLockFilePath, staleTimeoutMs);
-          if (durableLock.state === 'reserved' || durableLock.state === 'response-received') {
-            await durableLock.transitionState('dispatched', { stepName: preflight.stepName, appName: preflight.appName });
-            transitionedToDispatched = true;
-          } else {
-            await durableLock.verifyOnDiskOwnership();
-          }
-          await emit('locked');
-        } else if (recoveryBinding) {
-          await verifyStoppedRecoveryLockOnDisk(recoveryBinding);
-        }
-
-        return await runBoundedOsascriptSubprocess({
-          preflight,
-          staged,
-          input,
-          maxStdoutBytes,
-          maxStderrBytes,
-          spawnFn,
-          beforeSpawn: options.beforeSpawn,
-          durableLock,
-          transitionedToDispatched,
-          combinedSignal,
-          emit,
-          dispatchState,
-          decodeResponse: decodeRunnerIpcResponse,
-        });
-      } catch (outerError) {
-        if (
-          !dispatchState.dispatched &&
-          !dispatchState.unknownOutcomeEmitted &&
-          (!(outerError instanceof RunnerSandboxError) || outerError.code === 'RUNNER_INVALID_INPUT' ||
-            outerError.code === 'RUNNER_INVALID_PATH' || outerError.code === 'RUNNER_INVALID_BINARY' ||
-            outerError.code === 'RUNNER_INVALID_TIMEOUT')
-        ) {
-          await emit('refused', {
-            reason: outerError instanceof Error ? outerError.message : String(outerError),
-          }).catch(() => undefined);
-        }
-        throw outerError;
-      }
+function createLifecycleEmitter(
+  options: InternalOsascriptRunnerOptions,
+  input: AppleEventDispatchInput,
+): RunnerLifecycleEmitter {
+  return async (state, fields = {}) => {
+    await options.onLifecycle?.({
+      state,
+      stepName: typeof input?.stepName === 'string' ? input.stepName : 'unknown',
+      occurredAt: new Date().toISOString(),
+      ...fields,
     });
   };
+}
+
+async function runLockedDispatchSteps(
+  config: ResolvedInternalRunnerConfig,
+  input: AppleEventDispatchInput,
+  combinedSignal: AbortSignal | undefined,
+  emit: RunnerLifecycleEmitter,
+  dispatchState: SubprocessDispatchState,
+): Promise<AppleEventDispatchOutput> {
+  const { options, expectedLockFilePath, staleTimeoutMs } = config;
+  const { durableLock, recoveryBinding } = options;
+
+  await verifyRunnerPreDispatchGate({
+    durableLock,
+    recoveryBinding,
+    expectedLockFilePath,
+    staleTimeoutMs,
+    operation: input?.params?.operation,
+  });
+
+  const preflight = await validateRunnerPreflight(
+    {
+      rawAppName: config.rawAppName,
+      rawHostRuntimeJsxPath: config.rawHostRuntimeJsxPath,
+      rawExecutablePath: config.rawExecutablePath,
+      rawAllowedBinaries: config.rawAllowedBinaries,
+      rawAllowedScriptRoot: config.rawAllowedScriptRoot,
+      maxStdoutBytes: config.maxStdoutBytes,
+      maxStderrBytes: config.maxStderrBytes,
+      skipDefaultBinaryDiskCheck: config.skipDefaultBinaryDiskCheck,
+      durableLock,
+    },
+    input,
+    combinedSignal,
+  );
+
+  reassertActiveDurableLockIfPresent(durableLock, expectedLockFilePath, staleTimeoutMs);
+  await emit('preflight-validated');
+
+  const staged = await stageRunnerIpcArtifacts(preflight);
+  const transitionedToDispatched = await fenceRunnerLockForDispatch({
+    durableLock,
+    recoveryBinding,
+    expectedLockFilePath,
+    staleTimeoutMs,
+    stepName: preflight.stepName,
+    appName: preflight.appName,
+    emitLocked: () => emit('locked'),
+  });
+
+  return runBoundedOsascriptSubprocess({
+    preflight,
+    staged,
+    input,
+    maxStdoutBytes: config.maxStdoutBytes,
+    maxStderrBytes: config.maxStderrBytes,
+    spawnFn: config.spawnFn,
+    beforeSpawn: options.beforeSpawn,
+    durableLock,
+    transitionedToDispatched,
+    combinedSignal,
+    emit,
+    dispatchState,
+    decodeResponse: decodeRunnerIpcResponse,
+  });
+}
+
+async function executeQueuedOsascriptDispatch(
+  config: ResolvedInternalRunnerConfig,
+  input: AppleEventDispatchInput,
+): Promise<AppleEventDispatchOutput> {
+  const emit = createLifecycleEmitter(config.options, input);
+  const combinedSignal = combineAbortSignals(config.options.signal, input?.signal);
+  if (combinedSignal?.aborted) {
+    await emit('refused', { reason: 'aborted-pre-dispatch' });
+    throw new RunnerSandboxError('RUNNER_ABORTED_PRE_DISPATCH', 'Runner request aborted before dispatch.');
+  }
+
+  const dispatchState: SubprocessDispatchState = {
+    dispatched: false,
+    unknownOutcomeEmitted: false,
+  };
+
+  try {
+    return await runLockedDispatchSteps(config, input, combinedSignal, emit, dispatchState);
+  } catch (outerError) {
+    await emitRefusedIfPreDispatch(dispatchState, outerError, emit);
+    throw outerError;
+  }
+}
+
+function createOsascriptAppleEventRunnerInternal(options: InternalOsascriptRunnerOptions): AppleEventScriptRunner {
+  const config = resolveInternalRunnerConfig(options);
+  return async (input: AppleEventDispatchInput): Promise<AppleEventDispatchOutput> =>
+    config.queue.enqueue(() => executeQueuedOsascriptDispatch(config, input));
 }
 
 export async function executeGoalATask02NativeExperiment(

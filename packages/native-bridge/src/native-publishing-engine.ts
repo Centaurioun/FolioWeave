@@ -125,9 +125,74 @@ interface InternalPipelineHooks {
   readonly verifyApproval?: VerifyNativePublishingApproval;
 }
 
+type PreparedLockedInvocation = Awaited<ReturnType<typeof prepareNativePublishingInvocation>> & {
+  readonly request: NativePublishingRequest;
+};
+type ActiveHostLock = Parameters<Parameters<typeof withDurableHostLock>[1]>[0];
+
+async function runPublishingBranchWithCleanup(params: {
+  readonly prepared: PreparedLockedInvocation;
+  readonly lock: ActiveHostLock;
+  readonly runner: ReturnType<PreparedLockedInvocation['createRunner']>;
+  readonly recordPostDispatchBarrier: ReturnType<typeof createPostDispatchBarrierRecorder>;
+  readonly nativeDocId: number;
+  readonly workingInddPath: string | null;
+  readonly effectiveStoryId: string;
+  readonly effectiveContext: ReturnType<typeof resolveEffectiveSemanticContext>;
+  readonly hostInfo: Awaited<ReturnType<typeof runHostPreflightAndCommitDispatch>>['hostInfo'];
+  readonly state: ReturnType<typeof createPublishingStageState>;
+}): Promise<{ postCloseCount: number; closeMs: number }> {
+  const { prepared, lock, runner, recordPostDispatchBarrier, nativeDocId, workingInddPath, state } = params;
+  let pipelineThrew = false;
+  let closeResult = { postCloseCount: 0, closeMs: 0 };
+
+  try {
+    await runSelectedPublishingBranch({
+      prepared,
+      lock,
+      runner,
+      nativeDocId,
+      workingInddPath,
+      effectiveStoryId: params.effectiveStoryId,
+      effectiveContext: params.effectiveContext,
+      hostInfo: params.hostInfo,
+      state,
+    });
+  } catch (pipelineErr) {
+    pipelineThrew = true;
+    await recordPostDispatchBarrier({
+      primaryError: pipelineErr,
+      reason: String(pipelineErr),
+      stage: 'publishing-pipeline',
+      recordMetadata: {
+        workingInddPath: prepared.composedIdmlStatBefore ? prepared.plannedWorkingIdmlPath : prepared.plannedWorkingInddPath,
+        destinationInddPath: state.derivativeReceipt?.derivativeInddPath ?? prepared.plannedDerivativeInddPath,
+        destinationPdfPath: state.pdfReceipt?.pdfPath ?? prepared.plannedProofPdfPath,
+        details: { error: String(pipelineErr) },
+      },
+    });
+    throw pipelineErr;
+  } finally {
+    closeResult = await runSafeCloseCleanupStage({
+      lock,
+      runner,
+      recordPostDispatchBarrier,
+      runDir: prepared.runDir,
+      nativeDocId,
+      workingInddPath,
+      plannedWorkingIdmlPath: prepared.plannedWorkingIdmlPath,
+      composedIdmlMode: Boolean(prepared.composedIdmlStatBefore),
+      state,
+      pipelineThrew,
+    });
+  }
+
+  return closeResult;
+}
+
 async function runLockedNativePublishing(
-  prepared: Awaited<ReturnType<typeof prepareNativePublishingInvocation>> & { readonly request: NativePublishingRequest },
-  lock: Parameters<Parameters<typeof withDurableHostLock>[1]>[0],
+  prepared: PreparedLockedInvocation,
+  lock: ActiveHostLock,
   commitDispatchIntent?: CommitNativeDispatchIntent,
 ): Promise<NativePublishingEngineReceipt> {
   const { request } = prepared;
@@ -175,49 +240,18 @@ async function runLockedNativePublishing(
   await lock.heartbeat({ step: prepared.composedIdmlStatBefore ? 'inspecting-composed-pre-save' : 'placing-docx' });
 
   const state = createPublishingStageState();
-  let pipelineThrew = false;
-  let closeResult = { postCloseCount: 0, closeMs: 0 };
-
-  try {
-    await runSelectedPublishingBranch({
-      prepared,
-      lock,
-      runner,
-      nativeDocId,
-      workingInddPath,
-      effectiveStoryId,
-      effectiveContext,
-      hostInfo,
-      state,
-    });
-  } catch (pipelineErr) {
-    pipelineThrew = true;
-    await recordPostDispatchBarrier({
-      primaryError: pipelineErr,
-      reason: String(pipelineErr),
-      stage: 'publishing-pipeline',
-      recordMetadata: {
-        workingInddPath: prepared.composedIdmlStatBefore ? prepared.plannedWorkingIdmlPath : prepared.plannedWorkingInddPath,
-        destinationInddPath: state.derivativeReceipt?.derivativeInddPath ?? prepared.plannedDerivativeInddPath,
-        destinationPdfPath: state.pdfReceipt?.pdfPath ?? prepared.plannedProofPdfPath,
-        details: { error: String(pipelineErr) },
-      },
-    });
-    throw pipelineErr;
-  } finally {
-    closeResult = await runSafeCloseCleanupStage({
-      lock,
-      runner,
-      recordPostDispatchBarrier,
-      runDir: prepared.runDir,
-      nativeDocId,
-      workingInddPath,
-      plannedWorkingIdmlPath: prepared.plannedWorkingIdmlPath,
-      composedIdmlMode: Boolean(prepared.composedIdmlStatBefore),
-      state,
-      pipelineThrew,
-    });
-  }
+  const closeResult = await runPublishingBranchWithCleanup({
+    prepared,
+    lock,
+    runner,
+    recordPostDispatchBarrier,
+    nativeDocId,
+    workingInddPath,
+    effectiveStoryId,
+    effectiveContext,
+    hostInfo,
+    state,
+  });
 
   const { docxStatAfter, composedStatAfter } = await verifyPostCloseSourceImmutabilityAndCleanup({
     request,

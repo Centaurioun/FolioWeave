@@ -1454,8 +1454,6 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1555,8 +1553,6 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
     assert.equal(lockOnDisk.jobId, jobId);
     assert.equal(lockOnDisk.state, 'reconciliation-required');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1569,8 +1565,6 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
     const lockDir = path.join(tempDir, 'locks');
     await mkdir(lockDir, { mode: 0o700 });
     const lockFilePath = path.join(lockDir, 'machine.lock');
-    const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     try {
@@ -1690,8 +1684,6 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
       assert.equal(lockOnDisk.jobId, jobId);
       assert.equal(lockOnDisk.state, 'reconciliation-required');
     } finally {
-      if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-      else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
       host.cleanup();
       await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1704,8 +1696,6 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1804,8 +1794,6 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
     assert.equal(lockOnDisk.jobId, jobId);
     assert.equal(lockOnDisk.state, 'reconciliation-required');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1817,8 +1805,6 @@ test('Post-dispatch E2E Case 1: error after response-received retains lock in re
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1927,8 +1913,6 @@ test('Post-dispatch E2E Case 1: error after response-received retains lock in re
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1940,8 +1924,6 @@ test('Post-dispatch E2E Case 2: thrown post-close verifyAndHashRegularFile estab
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2073,8 +2055,6 @@ test('Post-dispatch E2E Case 2: thrown post-close verifyAndHashRegularFile estab
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2086,8 +2066,6 @@ test('Post-dispatch E2E Case 3: UNKNOWN_RECOVERY_BARRIER persistence failure pre
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2246,8 +2224,6 @@ test('Post-dispatch E2E Case 3: UNKNOWN_RECOVERY_BARRIER persistence failure pre
     }), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2259,8 +2235,6 @@ test('Post-dispatch E2E Case 4: onUnknownOutcome callback failure preserves prim
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2389,8 +2363,6 @@ test('Post-dispatch E2E Case 4: onUnknownOutcome callback failure preserves prim
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2402,8 +2374,6 @@ test('Post-dispatch E2E Case 5: durable lock escalation failure preserves primar
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2540,8 +2510,6 @@ test('Post-dispatch E2E Case 5: durable lock escalation failure preserves primar
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
     await chmod(lockDir, 0o700).catch(() => undefined);
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2553,8 +2521,6 @@ test('Post-dispatch E2E success path: verified response plus completed cleanup r
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2640,8 +2606,6 @@ test('Post-dispatch E2E success path: verified response plus completed cleanup r
     });
     await nextLock.release('test-cleanup');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
