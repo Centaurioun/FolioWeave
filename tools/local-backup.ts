@@ -44,30 +44,45 @@ interface ReprovisionCliOptions {
   approvalStorePath?: string;
 }
 
+const REPROVISION_VALUE_FLAGS: Record<string, 'authorityRoot' | 'approvalStorePath'> = {
+  '--authority-root': 'authorityRoot',
+  '--approval-store': 'approvalStorePath',
+};
+
+function applyReprovisionValueFlag(
+  parsed: ReprovisionCliOptions,
+  flag: string,
+  value: string | undefined,
+): boolean {
+  const optionKey = REPROVISION_VALUE_FLAGS[flag];
+  if (!optionKey || !value) return false;
+  if (parsed[optionKey] !== undefined) return false;
+  parsed[optionKey] = value;
+  return true;
+}
+
+function applyReprovisionFlag(
+  parsed: ReprovisionCliOptions,
+  args: readonly string[],
+  index: number,
+): number | null {
+  const arg = args[index];
+  if (!arg) return null;
+  if (arg === '--init-missing' && !parsed.initializeIfMissing) {
+    parsed.initializeIfMissing = true;
+    return index + 1;
+  }
+  if (!applyReprovisionValueFlag(parsed, arg, args[index + 1])) return null;
+  return index + 2;
+}
+
 function parseReprovisionCliArgs(args: readonly string[]): ReprovisionCliOptions | null {
   const parsed: ReprovisionCliOptions = { initializeIfMissing: false };
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === '--init-missing') {
-      if (parsed.initializeIfMissing) return null;
-      parsed.initializeIfMissing = true;
-      continue;
-    }
-    if (arg === '--authority-root') {
-      const value = args[index + 1];
-      if (!value || parsed.authorityRoot !== undefined) return null;
-      parsed.authorityRoot = value;
-      index += 1;
-      continue;
-    }
-    if (arg === '--approval-store') {
-      const value = args[index + 1];
-      if (!value || parsed.approvalStorePath !== undefined) return null;
-      parsed.approvalStorePath = value;
-      index += 1;
-      continue;
-    }
-    return null;
+  let index = 0;
+  while (index < args.length) {
+    const nextIndex = applyReprovisionFlag(parsed, args, index);
+    if (nextIndex === null) return null;
+    index = nextIndex;
   }
   return parsed;
 }

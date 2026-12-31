@@ -108,19 +108,20 @@ function isValidIsoTimestamp(value: unknown): boolean {
   return !Number.isNaN(Date.parse(value));
 }
 
+function isMatchingOptionalString(
+  value: Record<string, unknown>,
+  key: string,
+  pattern: RegExp,
+): boolean {
+  if (!Object.hasOwn(value, key)) return true;
+  const field = value[key];
+  return typeof field === 'string' && pattern.test(field);
+}
+
 function hasValidOptionalMarkerFields(value: Record<string, unknown>): boolean {
   if (Object.hasOwn(value, 'restoredAt') && !isValidIsoTimestamp(value.restoredAt)) return false;
-  if (Object.hasOwn(value, 'priorApprovalKeySha256')) {
-    if (typeof value.priorApprovalKeySha256 !== 'string' || !RESTORE_MARKER_SHA256_PATTERN.test(value.priorApprovalKeySha256)) {
-      return false;
-    }
-  }
-  if (Object.hasOwn(value, 'priorAuthorityGeneration')) {
-    if (typeof value.priorAuthorityGeneration !== 'string' || !RESTORE_MARKER_STRICT_UUID_PATTERN.test(value.priorAuthorityGeneration)) {
-      return false;
-    }
-  }
-  return true;
+  if (!isMatchingOptionalString(value, 'priorApprovalKeySha256', RESTORE_MARKER_SHA256_PATTERN)) return false;
+  return isMatchingOptionalString(value, 'priorAuthorityGeneration', RESTORE_MARKER_STRICT_UUID_PATTERN);
 }
 
 function isRestoreMarkerShapeValid(value: Record<string, unknown>): boolean {
