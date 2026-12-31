@@ -473,6 +473,8 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     block.kind === 'table' ? (block.rows ?? []).flat() : [block.text ?? '']));
   const expectedFootnoteParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
     (block.footnotes ?? []).map(note => note.text)));
+  const expectedTextBoxParagraphGroups = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
+    (block.textBoxes ?? []).map(box => box.paragraphs)));
   if (!expectedTextParagraphs.some(text => text.trim())) {
     throw new IssueError('NATIVE_PROOF_SOURCE_TEXT_MISSING');
   }
@@ -516,6 +518,7 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
     expectedTextParagraphs,
+    ...(expectedTextBoxParagraphGroups.length ? { expectedTextBoxParagraphGroups } : {}),
     ...(expectedFootnoteParagraphs.length ? {
       expectedFootnoteParagraphs,
       inlineFootnoteAnchors: articles.flatMap(({ blocks }) => blocks.flatMap(block =>

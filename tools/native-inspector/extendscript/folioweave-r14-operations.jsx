@@ -605,8 +605,10 @@
     var anchors = [];
     var notes = block.footnotes || [], boxes = block.textBoxes || [];
     for (var i = 0; i < notes.length; i++) anchors.push({ kind: "note", value: notes[i] });
-    for (var j = 0; j < boxes.length; j++) anchors.push({ kind: "box", value: boxes[j] });
-    return anchors.sort(function (a, b) { return a.value.anchorUtf16 - b.value.anchorUtf16; });
+    for (var j = 0; j < boxes.length; j++) anchors.push({ kind: "box", value: boxes[j], sourceOrder: j });
+    return anchors.sort(function (a, b) {
+      return a.value.anchorUtf16 - b.value.anchorUtf16 || (a.sourceOrder || 0) - (b.sourceOrder || 0);
+    });
   }
 
   function textBoxBody(box) {
@@ -615,14 +617,33 @@
     return paragraphs.join("\r");
   }
 
-  function placeInlineTextBox(story, start, text, box) {
+  function applyTextBoxPosition(frame, placement) {
+    var settings = frame.anchoredObjectSettings;
+    frame.textWrapPreferences.textWrapMode = TextWrapModes.NONE;
+    if (!placement) {
+      settings.anchoredPosition = AnchorPosition.INLINE_POSITION;
+      return;
+    }
+    settings.anchoredPosition = AnchorPosition.ANCHORED;
+    settings.anchorPoint = AnchorPoint.TOP_LEFT_ANCHOR;
+    settings.horizontalReferencePoint = AnchoredRelativeTo.COLUMN_EDGE;
+    settings.horizontalAlignment = HorizontalAlignment.LEFT_ALIGN;
+    settings.verticalReferencePoint = VerticallyRelativeTo.TOP_OF_LEADING;
+    settings.verticalAlignment = VerticalAlignment.TOP_ALIGN;
+    settings.anchorXoffset = (-placement.xPt) + " pt";
+    settings.anchorYoffset = placement.yPt + " pt";
+    settings.pinPosition = false;
+    settings.spineRelative = false;
+  }
+
+  function placeAnchoredTextBox(story, start, text, box) {
     var offset = noteAnchorOffset(text, box);
     verifyNoteAnchorPrefix(story, start, offset, nativeParagraphText(text.slice(0, box.anchorUtf16)));
     var frame = story.insertionPoints.item(start + offset).textFrames.add({
       geometricBounds: ["0 pt", "0 pt", box.heightPt + " pt", box.widthPt + " pt"],
       label: INLINE_TEXT_BOX_LABEL
     });
-    frame.anchoredObjectSettings.anchoredPosition = AnchorPosition.INLINE_POSITION;
+    applyTextBoxPosition(frame, box.placement);
     frame.contents = textBoxBody(box);
     if (frame.parent.index !== start + offset || frame.parentStory.contents !== textBoxBody(box)) {
       throw new Error("native-text-box-readback-mismatch");
@@ -635,7 +656,7 @@
     story.insertionPoints.item(-1).contents = (addLeadingBreak ? "\r" : "") + nativeParagraphText(text);
     var anchors = orderedParagraphAnchors(block);
     for (var i = anchors.length - 1; i >= 0; i--) {
-      if (anchors[i].kind === "box") placeInlineTextBox(story, start, text, anchors[i].value);
+      if (anchors[i].kind === "box") placeAnchoredTextBox(story, start, text, anchors[i].value);
       else placeAnchoredFootnote(story, start, text, anchors[i].value);
     }
   }
@@ -750,6 +771,15 @@
     }
   }
 
+  function assertTextBoxPlacement(placement, index) {
+    if (typeof placement === "undefined") return;
+    if (!placement || placement.kind !== "column-leading-offset" ||
+        !rt.isFiniteNum(placement.xPt) || !rt.isFiniteNum(placement.yPt) ||
+        Math.max(Math.abs(placement.xPt), Math.abs(placement.yPt)) > 2000) {
+      throw new Error("native-text-box-position-invalid:" + index);
+    }
+  }
+
   function assertInlineBoxShape(box, index) {
     if (!box || !rt.isFiniteNum(box.widthPt) || !rt.isFiniteNum(box.heightPt) ||
         Math.min(box.widthPt, box.heightPt) <= 0 || Math.max(box.widthPt, box.heightPt) > 2000 ||
@@ -772,12 +802,12 @@
     for (var i = 0; i < block.textBoxes.length; i++) {
       var box = block.textBoxes[i];
       assertInlineBoxShape(box, index);
+      assertTextBoxPlacement(box.placement, index);
       var offset = box.anchorUtf16, code = block.text.charCodeAt(offset);
       if (!rt.isSafeInt(offset) || offset < 0 || offset > block.text.length || anchors[offset] ||
           (code >= 0xDC00 && code <= 0xDFFF) || block.text.slice(offset - 1, offset + 1) === "\r\n") {
         throw new Error("native-text-box-anchor-invalid:" + index);
       }
-      anchors[offset] = true;
     }
   }
 
@@ -1243,11 +1273,29 @@
     return boxes;
   }
 
+  function verifyTextBoxPosition(frame, placement, anchor) {
+    var settings = frame.anchoredObjectSettings;
+    if (frame.textWrapPreferences.textWrapMode !== TextWrapModes.NONE) throw new Error("native-text-box-wrap-mismatch:" + anchor);
+    if (!placement) {
+      if (settings.anchoredPosition !== AnchorPosition.INLINE_POSITION) throw new Error("native-text-box-inline-mismatch:" + anchor);
+      return;
+    }
+    if (settings.anchoredPosition !== AnchorPosition.ANCHORED ||
+        settings.anchorPoint !== AnchorPoint.TOP_LEFT_ANCHOR ||
+        settings.horizontalReferencePoint !== AnchoredRelativeTo.COLUMN_EDGE ||
+        settings.horizontalAlignment !== HorizontalAlignment.LEFT_ALIGN ||
+        settings.verticalReferencePoint !== VerticallyRelativeTo.TOP_OF_LEADING ||
+        settings.verticalAlignment !== VerticalAlignment.TOP_ALIGN ||
+        settings.pinPosition || settings.spineRelative) throw new Error("native-text-box-reference-mismatch:" + anchor);
+    if (Math.abs(settings.anchorXoffset + placement.xPt) > 0.05 ||
+        Math.abs(settings.anchorYoffset - placement.yPt) > 0.05) throw new Error("native-text-box-offset-mismatch:" + anchor);
+  }
+
   function verifyReopenedInlineTextBox(frame, box, anchor) {
-    if (!frame || frame.anchoredObjectSettings.anchoredPosition !== AnchorPosition.INLINE_POSITION ||
-        frame.parentStory.contents !== textBoxBody(box) || frame.overflows !== false) {
+    if (!frame || frame.parentStory.contents !== textBoxBody(box) || frame.overflows !== false) {
       throw new Error("native-reopened-text-box-mismatch:" + anchor);
     }
+    verifyTextBoxPosition(frame, box.placement, anchor);
     var bounds = frame.geometricBounds;
     if (Math.abs(bounds[3] - bounds[1] - box.widthPt) > 0.05 ||
         Math.abs(bounds[2] - bounds[0] - box.heightPt) > 0.05) {

@@ -14,6 +14,14 @@ import { hasAuthenticatedPopplerBrand, inspectExportedPdfFile } from './pdf-insp
 import { buildNativePdfProofReceipt, extractAndGuardPreflightSummary } from './pdf-provenance.ts';
 import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from './pdf-text-coverage.ts';
 
+function verifySupplementalPdfText(pagesText: readonly string[], request: NativePdfProofRequest) {
+  const streams = [...(request.expectedTextBoxParagraphGroups ?? [])];
+  if (request.expectedFootnoteParagraphs?.length) streams.push(request.expectedFootnoteParagraphs);
+  for (const expectedTextParagraphs of streams) {
+    verifyOrderedPdfTextCoverage({ pagesText, expectedTextParagraphs, rejectUnexpectedText: false });
+  }
+}
+
 interface EvaluatedPdfInspection {
   readonly pdfInspection: PdfInspectionSummary;
   readonly extractorTrust: PdfExtractorTrust;
@@ -117,13 +125,7 @@ async function inspectAndEvaluateExportedPdf(
       expectedTextParagraphs: request.expectedTextParagraphs,
       rejectUnexpectedText: request.rejectUnexpectedText,
     });
-    if (request.expectedFootnoteParagraphs?.length) {
-      verifyOrderedPdfTextCoverage({
-        pagesText: inspected.pagesText,
-        expectedTextParagraphs: request.expectedFootnoteParagraphs,
-        rejectUnexpectedText: false,
-      });
-    }
+    verifySupplementalPdfText(inspected.pagesText, request);
     orderedCoveragePassed = true;
     if (extractorTrust === 'full-capability-poppler') {
       pdfTextStatus = 'PDF_TEXT_VERIFIED';
