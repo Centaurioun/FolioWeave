@@ -189,6 +189,64 @@ async function assertPrivateApprovalKeyFilePresent(dataRoot: string): Promise<Bi
   return stat;
 }
 
+async function maybeInitializeApprovalKey(
+  dataRoot: string,
+  keyPath: string,
+  initializeIfMissing: boolean,
+): Promise<boolean> {
+  if (!initializeIfMissing || (await exists(keyPath))) return false;
+  try {
+    await initializeNativeApprovalKey(dataRoot);
+    return true;
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key initialization failed', { cause: error });
+  }
+}
+
+async function loadApprovalKeyOrThrow(
+  dataRoot: string,
+  keyFile: string,
+  verificationErrorMessage: string,
+  missingErrorMessage: string,
+): Promise<string> {
+  let loaded: string | undefined;
+  try {
+    loaded = await loadNativeApprovalKey({ dataRoot, keyFile });
+  } catch (error) {
+    throw new Error(verificationErrorMessage, { cause: error });
+  }
+  if (!loaded) {
+    throw new Error(missingErrorMessage);
+  }
+  return loaded;
+}
+
+async function verifyExternalApprovalKeyMatch(
+  dataRoot: string,
+  envKeyFile: string | undefined,
+  loaded: string,
+): Promise<void> {
+  if (!envKeyFile) return;
+  const externalLoaded = await loadApprovalKeyOrThrow(
+    dataRoot,
+    envKeyFile,
+    'PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file verification failed',
+    'PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file conflicts with data root key',
+  );
+  if (!stringsEqualConstantTime(loaded, externalLoaded)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file conflicts with data root key');
+  }
+}
+
+function assertApprovalKeyRotated(loaded: string, normalizedPreviousHash: string | undefined): void {
+  if (!normalizedPreviousHash) return;
+  const loadedDigest = createHash('sha256').update(loaded, 'utf8').digest();
+  const previousDigest = Buffer.from(normalizedPreviousHash, 'hex');
+  if (loadedDigest.length === previousDigest.length && timingSafeEqual(loadedDigest, previousDigest)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key matches previousKeySha256 and was not rotated');
+  }
+}
+
 async function ensureAndVerifyApprovalKey(
   dataRoot: string,
   marker: PinnedRestoreMarker,
@@ -205,15 +263,7 @@ async function ensureAndVerifyApprovalKey(
   }
 
   const keyPath = join(dataRoot, 'native-approval-hmac.key');
-  let newlyInitialized = false;
-  if (!(await exists(keyPath)) && initializeIfMissing) {
-    try {
-      await initializeNativeApprovalKey(dataRoot);
-      newlyInitialized = true;
-    } catch (error) {
-      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key initialization failed', { cause: error });
-    }
-  }
+  const newlyInitialized = await maybeInitializeApprovalKey(dataRoot, keyPath, initializeIfMissing);
 
   const keyStat = await assertPrivateApprovalKeyFilePresent(dataRoot);
   if (!newlyInitialized && keyStat.mtimeNs <= marker.mtimeNs) {
@@ -222,37 +272,14 @@ async function ensureAndVerifyApprovalKey(
     );
   }
 
-  let loaded: string | undefined;
-  try {
-    loaded = await loadNativeApprovalKey({ dataRoot, keyFile: keyPath });
-  } catch (error) {
-    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key verification failed', { cause: error });
-  }
-  if (!loaded) {
-    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key material is missing');
-  }
-
-  if (envKeyFile) {
-    let externalLoaded: string | undefined;
-    try {
-      externalLoaded = await loadNativeApprovalKey({ dataRoot, keyFile: envKeyFile });
-    } catch (error) {
-      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file verification failed', {
-        cause: error,
-      });
-    }
-    if (!externalLoaded || !stringsEqualConstantTime(loaded, externalLoaded)) {
-      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file conflicts with data root key');
-    }
-  }
-
-  if (normalizedPreviousHash) {
-    const loadedDigest = createHash('sha256').update(loaded, 'utf8').digest();
-    const previousDigest = Buffer.from(normalizedPreviousHash, 'hex');
-    if (loadedDigest.length === previousDigest.length && timingSafeEqual(loadedDigest, previousDigest)) {
-      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key matches previousKeySha256 and was not rotated');
-    }
-  }
+  const loaded = await loadApprovalKeyOrThrow(
+    dataRoot,
+    keyPath,
+    'PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key verification failed',
+    'PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key material is missing',
+  );
+  await verifyExternalApprovalKeyMatch(dataRoot, envKeyFile, loaded);
+  assertApprovalKeyRotated(loaded, normalizedPreviousHash);
 }
 
 function isEmptyApprovalRecordsPayload(parsed: unknown): boolean {
@@ -281,29 +308,34 @@ async function assertApprovalStoreFileEmpty(approvalPath: string): Promise<void>
   }
 }
 
+function resolveEnvApprovalStorePath(): string | undefined {
+  const envApprovalStorePath = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+  if (!envApprovalStorePath) return undefined;
+  if (envApprovalStorePath.includes('\0')) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: configured FOLIOWEAVE_APPROVAL_STORE_PATH is invalid');
+  }
+  return resolve(envApprovalStorePath);
+}
+
 async function collectApprovalStorePaths(
   dataRoot: string,
   approvalStoreId: string,
   approvalStorePath?: string,
 ): Promise<string[]> {
+  const restoredPaths = (await readdir(dataRoot))
+    .filter((name) => RESTORED_APPROVAL_STORE_PATTERN.test(name))
+    .map((name) => join(dataRoot, name));
   const paths = new Set<string>([
     join(dataRoot, 'approval-records-v1.json'),
     join(dataRoot, `approval-records-restored-${approvalStoreId}.json`),
+    ...restoredPaths,
   ]);
-  for (const name of await readdir(dataRoot)) {
-    if (RESTORED_APPROVAL_STORE_PATTERN.test(name)) {
-      paths.add(join(dataRoot, name));
-    }
-  }
   if (approvalStorePath !== undefined) {
     paths.add(requireAbsolute(approvalStorePath, 'approval store path'));
   }
-  const envApprovalStorePath = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+  const envApprovalStorePath = resolveEnvApprovalStorePath();
   if (envApprovalStorePath) {
-    if (envApprovalStorePath.includes('\0')) {
-      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: configured FOLIOWEAVE_APPROVAL_STORE_PATH is invalid');
-    }
-    paths.add(resolve(envApprovalStorePath));
+    paths.add(envApprovalStorePath);
   }
   return [...paths];
 }
