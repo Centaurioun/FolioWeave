@@ -1,30 +1,77 @@
 import {
-  SCHEMA_VERSION,
-  EditorialContentRole,
-  ProvenanceRichLayoutArchetype,
-  ProvenanceRichLayoutArchetypeSchema,
   ArchetypeSlot,
+  collapseStyleName,
+  EditorialContentRole,
   LayoutProvenance,
   normalizeStyleName,
-  collapseStyleName,
+  ProvenanceRichLayoutArchetype,
+  ProvenanceRichLayoutArchetypeSchema,
+  SCHEMA_VERSION,
 } from '../../../contracts/src/index.ts';
-import { ExtractedPublicationFeatures, ExtractedSpreadFeatures } from '../extractor/types.ts';
 import { DETERMINISTIC_EXTRACTION_TIMESTAMP } from '../canonical.ts';
+import {
+  ExtractedPageGeometry,
+  ExtractedPublicationFeatures,
+  ExtractedSpreadFeatures,
+} from '../extractor/types.ts';
 
-export function deriveLayoutArchetypes(
-  features: ExtractedPublicationFeatures,
-  eraId = 'era-default',
-  options: { extractedAt?: string } = {}
-): ProvenanceRichLayoutArchetype[] {
-  return features.spreads
-    .map((spread, index) =>
-      deriveArchetypeFromSpread(spread, features.issueId, features.fileName, features.sha256, eraId, index, options)
-    )
-    .filter((item): item is ProvenanceRichLayoutArchetype => item !== null);
+export type ArchetypeEditorialSlotKey =
+  | 'title'
+  | 'kicker'
+  | 'byline'
+  | 'body'
+  | 'spot'
+  | 'caption'
+  | 'credit'
+  | 'folio'
+  | 'fixed'
+  | 'ad';
+
+export interface RoleSlotObservationSummary {
+  role: ArchetypeEditorialSlotKey;
+  observationCount: number;
+  slotIds: string[];
 }
 
-const positive = (value: number | null): number | undefined => (value !== null && value > 0 ? value : undefined);
-const ratio = (value: number | null): number | undefined =>
+export interface SignatureBylineDuplicationReport {
+  detected: boolean;
+  bylineSlotIds: string[];
+  signatureSlotIds: string[];
+  requiresEditorDecision: boolean;
+  rationale: string;
+}
+
+const DETECTED_ROLE_TO_SLOT_ROLE: Readonly<Record<string, ArchetypeSlot['role']>> = {
+  subtitle: 'subtitle',
+  byline: 'byline',
+  body: 'body-flow',
+  pullquote: 'pullquote',
+  footnote: 'footnote-zone',
+  caption: 'caption',
+  table: 'table-zone',
+};
+
+const ARCHETYPE_SLOT_TO_EDITORIAL_KEY: Readonly<Record<ArchetypeSlot['role'], ArchetypeEditorialSlotKey>> = {
+  headline: 'title',
+  subtitle: 'spot',
+  byline: 'byline',
+  'lead-paragraph': 'kicker',
+  'body-flow': 'body',
+  pullquote: 'spot',
+  'author-bio': 'byline',
+  'footnote-zone': 'body',
+  'hero-image': 'caption',
+  'secondary-image': 'caption',
+  'author-portrait': 'byline',
+  thumbnail: 'caption',
+  caption: 'caption',
+  'table-zone': 'body',
+};
+
+const positiveOrUndefined = (value: number | null): number | undefined =>
+  value !== null && value > 0 ? value : undefined;
+
+const clampedRatioOrUndefined = (value: number | null): number | undefined =>
   value === null ? undefined : Math.max(0, Math.min(1, value));
 
 function hasInterviewStyle(styleName: string): boolean {
@@ -67,11 +114,10 @@ function deriveContentRole(
   spread: ExtractedSpreadFeatures,
   isSpread: boolean,
   hasInterviewSignal: boolean,
-  capacity: number
+  capacity: number,
 ): EditorialContentRole {
-  if (spread.occupancy.imageOccupancyRatio !== null && spread.occupancy.imageOccupancyRatio >= 0.45) {
-    return 'photo-essay';
-  }
+  const imageRatio = spread.occupancy.imageOccupancyRatio;
+  if (imageRatio !== null && imageRatio >= 0.45) return 'photo-essay';
   if (hasInterviewSignal) return 'interview';
   if (!isSpread) return 'column';
   if (capacity > 1500 || spread.threads.some((t) => t.estimatedWordCapacity > 1500)) {
@@ -80,68 +126,20 @@ function deriveContentRole(
   return 'essay';
 }
 
-function buildHeadlineSlot(
-  spread: ExtractedSpreadFeatures,
-  detectedRoleSet: Set<string>,
-  primaryPageId: string
-): ArchetypeSlot | null {
-  if (spread.titleZone.availability === 'observed' && spread.titleZone.normalizedBounds) {
-    return {
-      slotId: `slot-title-${spread.spreadId}`,
-      role: 'headline',
-      isRequired: true,
-      relativeBounds: spread.titleZone.normalizedBounds,
-      coordinateSpace: 'page',
-      columnSpan: spread.grid.columnCount ?? undefined,
-      targetFrameId: spread.titleZone.titleFrameId ?? undefined,
-      pageId: spread.titleZone.pageId ?? undefined,
-    };
-  }
-  if (detectedRoleSet.has('headline')) {
-    return {
-      slotId: `slot-headline-${spread.spreadId}`,
-      role: 'headline',
-      isRequired: true,
-      relativeBounds: null,
-      columnSpan: spread.grid.columnCount ?? undefined,
-      pageId: primaryPageId,
-    };
-  }
-  return null;
+function collectSpreadFrameIds(spread: ExtractedSpreadFeatures): string[] {
+  const frameIds = [
+    spread.titleZone.titleFrameId,
+    ...spread.threads.flatMap((t) => t.frameIdsOrdered),
+    ...spread.occupancy.frames.map((f) => f.frameId),
+  ].filter((id): id is string => Boolean(id));
+  return [...new Set(frameIds)].sort();
 }
 
-function buildOptionalRoleSlots(
-  spreadId: string,
-  primaryPageId: string,
-  detectedRoleSet: Set<string>,
-  supportsFootnotes: boolean,
-  supportsTables: boolean
-): ArchetypeSlot[] {
-  const optionalRoleSlots: Array<{ present: boolean; role: ArchetypeSlot['role']; prefix: string }> = [
-    { present: detectedRoleSet.has('subtitle'), role: 'subtitle', prefix: 'slot-subtitle' },
-    { present: detectedRoleSet.has('byline'), role: 'byline', prefix: 'slot-byline' },
-    { present: detectedRoleSet.has('pullquote'), role: 'pullquote', prefix: 'slot-pullquote' },
-    { present: detectedRoleSet.has('caption'), role: 'caption', prefix: 'slot-caption' },
-    { present: supportsFootnotes, role: 'footnote-zone', prefix: 'slot-footnote' },
-    { present: supportsTables, role: 'table-zone', prefix: 'slot-table' },
-  ];
-  return optionalRoleSlots
-    .filter((entry) => entry.present)
-    .map((entry) => ({
-      slotId: `${entry.prefix}-${spreadId}`,
-      role: entry.role,
-      isRequired: false,
-      relativeBounds: null,
-      pageId: primaryPageId,
-    }));
-}
-
-function buildImageSlot(
+function toNormalizedImageSlot(
   image: ExtractedSpreadFeatures['occupancy']['frames'][number],
-  boundedPages: ExtractedSpreadFeatures['pages']
+  page: ExtractedPageGeometry,
 ): ArchetypeSlot | null {
-  const page = boundedPages.find((item) => item.pageId === image.pageId);
-  if (!page?.pageBounds) return null;
+  if (!page.pageBounds) return null;
   const { top, left, bottom, right } = page.pageBounds;
   const h = bottom - top;
   const w = right - left;
@@ -169,102 +167,214 @@ function buildImageSlot(
   };
 }
 
-function buildImageSlots(spread: ExtractedSpreadFeatures): ArchetypeSlot[] {
-  const boundedPages = spread.pages.filter((page) => page.pageBounds !== null);
+function buildImageSlots(
+  spread: ExtractedSpreadFeatures,
+  boundedPages: readonly ExtractedPageGeometry[],
+): ArchetypeSlot[] {
   if (boundedPages.length !== spread.pages.length) return [];
-  return spread.occupancy.frames
-    .map((image) => buildImageSlot(image, boundedPages))
-    .filter((slot): slot is ArchetypeSlot => slot !== null);
+  const slots: ArchetypeSlot[] = [];
+  for (const image of spread.occupancy.frames) {
+    const page = boundedPages.find((item) => item.pageId === image.pageId);
+    if (!page) continue;
+    const slot = toNormalizedImageSlot(image, page);
+    if (slot) slots.push(slot);
+  }
+  return slots;
 }
 
-function buildArchetypeSlots(
+function buildHeadlineSlot(
   spread: ExtractedSpreadFeatures,
-  detectedRoleSet: Set<string>,
+  detectedRoleSet: ReadonlySet<string>,
   primaryPageId: string,
+): ArchetypeSlot | null {
+  if (spread.titleZone.availability === 'observed' && spread.titleZone.normalizedBounds) {
+    return {
+      slotId: `slot-title-${spread.spreadId}`,
+      role: 'headline',
+      isRequired: true,
+      relativeBounds: spread.titleZone.normalizedBounds,
+      coordinateSpace: 'page',
+      columnSpan: spread.grid.columnCount ?? undefined,
+      targetFrameId: spread.titleZone.titleFrameId ?? undefined,
+      pageId: spread.titleZone.pageId ?? undefined,
+    };
+  }
+  if (detectedRoleSet.has('headline')) {
+    return {
+      slotId: `slot-headline-${spread.spreadId}`,
+      role: 'headline',
+      isRequired: true,
+      relativeBounds: null,
+      columnSpan: spread.grid.columnCount ?? undefined,
+      pageId: primaryPageId,
+    };
+  }
+  return null;
+}
+
+function resolveDetectedTextSlotRole(role: string, styleName: string): ArchetypeSlot['role'] | undefined {
+  const normStyle = collapseStyleName(styleName);
+  if (/ustimza|marjimza|marginbyline|kenarimza/.test(normStyle)) return 'byline';
+  if (/sonimza|endsignature|authorbio|yazarnotu|yazarimza|signature/.test(normStyle)) return 'author-bio';
+  if (/kicker|ustbaslik/.test(normStyle)) return 'lead-paragraph';
+  return DETECTED_ROLE_TO_SLOT_ROLE[role];
+}
+
+function buildFallbackRoleSlots(
+  spread: ExtractedSpreadFeatures,
+  seenRoles: ReadonlySet<ArchetypeSlot['role']>,
+  primaryPageId: string,
+  primaryStoryFrame: string | undefined,
   supportsFootnotes: boolean,
-  supportsTables: boolean
+  supportsTables: boolean,
 ): ArchetypeSlot[] {
-  const slots: ArchetypeSlot[] = [];
-  const headlineSlot = buildHeadlineSlot(spread, detectedRoleSet, primaryPageId);
-  if (headlineSlot) slots.push(headlineSlot);
-  if (spread.threads.length > 0 || detectedRoleSet.has('body')) {
-    slots.push({
+  const fallbacks: ArchetypeSlot[] = [];
+  if (spread.threads.length > 0 && !seenRoles.has('body-flow')) {
+    fallbacks.push({
       slotId: `slot-body-${spread.spreadId}`,
       role: 'body-flow',
       isRequired: true,
       relativeBounds: null,
       columnSpan: spread.grid.columnCount ?? undefined,
-      targetFrameId: spread.threads[0]?.frameIdsOrdered[0] ?? undefined,
+      ...(primaryStoryFrame ? { targetFrameId: primaryStoryFrame } : {}),
       pageId: primaryPageId,
     });
   }
+  if (supportsFootnotes && !seenRoles.has('footnote-zone')) {
+    fallbacks.push({
+      slotId: `slot-footnote-${spread.spreadId}`,
+      role: 'footnote-zone',
+      isRequired: false,
+      relativeBounds: null,
+      pageId: primaryPageId,
+    });
+  }
+  if (supportsTables && !seenRoles.has('table-zone')) {
+    fallbacks.push({
+      slotId: `slot-table-${spread.spreadId}`,
+      role: 'table-zone',
+      isRequired: false,
+      relativeBounds: null,
+      pageId: primaryPageId,
+    });
+  }
+  return fallbacks;
+}
+
+function buildObservedTextRoleSlots(
+  spread: ExtractedSpreadFeatures,
+  primaryPageId: string,
+  supportsFootnotes: boolean,
+  supportsTables: boolean,
+): ArchetypeSlot[] {
+  const slots: ArchetypeSlot[] = [];
+  const seenRoles = new Set<ArchetypeSlot['role']>();
+  const primaryStoryFrame = spread.threads[0]?.frameIdsOrdered[0];
+
+  for (const detected of spread.typography.detectedRoles) {
+    const slotRole = resolveDetectedTextSlotRole(detected.role, detected.styleName);
+    if (!slotRole || seenRoles.has(slotRole)) continue;
+    seenRoles.add(slotRole);
+    slots.push({
+      slotId: `slot-${slotRole}-${spread.spreadId}`,
+      role: slotRole,
+      isRequired: slotRole === 'body-flow',
+      relativeBounds: null,
+      ...(slotRole === 'body-flow' ? { columnSpan: spread.grid.columnCount ?? undefined } : {}),
+      ...(primaryStoryFrame ? { targetFrameId: primaryStoryFrame } : {}),
+      pageId: primaryPageId,
+    });
+  }
+
   slots.push(
-    ...buildOptionalRoleSlots(spread.spreadId, primaryPageId, detectedRoleSet, supportsFootnotes, supportsTables),
-    ...buildImageSlots(spread)
+    ...buildFallbackRoleSlots(
+      spread,
+      seenRoles,
+      primaryPageId,
+      primaryStoryFrame,
+      supportsFootnotes,
+      supportsTables,
+    ),
   );
   return slots;
 }
 
-function buildMeasurementAvailability(
+function buildSpreadSlots(
   spread: ExtractedSpreadFeatures,
-  primary: ExtractedSpreadFeatures['pages'][number],
-  wordCapacityEstimate: number | null
-): ProvenanceRichLayoutArchetype['measurementAvailability'] {
-  const typographyFieldsPresent = [
-    spread.typography.primaryBodyFontFamily !== null,
-    spread.typography.primaryBodyPointSizePt !== null,
-    spread.typography.primaryBodyLeadingPt !== null,
-  ].filter(Boolean).length;
+  detectedRoleSet: ReadonlySet<string>,
+  primaryPageId: string,
+  supportsFootnotes: boolean,
+  supportsTables: boolean,
+): ArchetypeSlot[] {
+  const slots: ArchetypeSlot[] = [];
+  const headlineSlot = buildHeadlineSlot(spread, detectedRoleSet, primaryPageId);
+  if (headlineSlot) slots.push(headlineSlot);
+  const boundedPages = spread.pages.filter((page) => page.pageBounds !== null);
+  slots.push(...buildImageSlots(spread, boundedPages));
+  slots.push(...buildObservedTextRoleSlots(spread, primaryPageId, supportsFootnotes, supportsTables));
+  return slots;
+}
 
+function buildTypographyProfile(
+  spread: ExtractedSpreadFeatures,
+): {
+  typography: ProvenanceRichLayoutArchetype['typography'];
+  availability: NonNullable<ProvenanceRichLayoutArchetype['measurementAvailability']>['typography'];
+} {
+  const {
+    primaryBodyFontFamily,
+    primaryBodyPointSizePt,
+    primaryBodyLeadingPt,
+    primaryHeadingFontFamily,
+    primaryHeadingPointSizePt,
+  } = spread.typography;
+  const fieldsPresent = [
+    primaryBodyFontFamily !== null,
+    primaryBodyPointSizePt !== null,
+    primaryBodyLeadingPt !== null,
+  ].filter(Boolean).length;
   return {
-    pageDimensions: primary.widthPt !== null && primary.heightPt !== null ? 'measured' : 'unknown',
-    margins: primary.marginsPt === null ? 'unknown' : 'measured',
-    grid: spread.grid.columnCount === null ? 'unknown' : 'measured',
-    imageOccupancy: spread.occupancy.imageOccupancyRatio === null ? 'unknown' : 'measured',
-    whitespace: spread.whitespace.totalWhitespaceRatio === null ? 'unknown' : 'measured',
-    typography: typographyFieldsPresent === 3 ? 'measured' : typographyFieldsPresent > 0 ? 'partial' : 'unknown',
-    wordCapacity: wordCapacityEstimate === null ? 'unknown' : 'estimated',
+    typography: {
+      bodyFontFamily: primaryBodyFontFamily ?? undefined,
+      bodyPointSizePt: positiveOrUndefined(primaryBodyPointSizePt),
+      bodyLeadingPt: positiveOrUndefined(primaryBodyLeadingPt),
+      headingFontFamily: primaryHeadingFontFamily ?? undefined,
+      headingPointSizePt: positiveOrUndefined(primaryHeadingPointSizePt),
+      appliedParagraphStyles: spread.typography.appliedParagraphStyles,
+      appliedCharacterStyles: spread.typography.appliedCharacterStyles,
+    },
+    availability: fieldsPresent === 3 ? 'measured' : fieldsPresent > 0 ? 'partial' : 'unknown',
   };
 }
 
-function buildGridAndTypography(
+function buildArchetypeProperties(
   spread: ExtractedSpreadFeatures,
-  primary: ExtractedSpreadFeatures['pages'][number]
-): Pick<ProvenanceRichLayoutArchetype, 'grid' | 'typography'> {
+  primary: ExtractedPageGeometry,
+  wordCapacityEstimate: number | null,
+  supportsTables: boolean,
+  supportsFootnotes: boolean,
+) {
+  const typo = buildTypographyProfile(spread);
+  const whitespaceRatio = clampedRatioOrUndefined(spread.whitespace.totalWhitespaceRatio);
+  const imageOccupancyRatio = clampedRatioOrUndefined(spread.occupancy.imageOccupancyRatio);
+  const columnCount = spread.grid.columnCount;
+
   return {
     grid: {
-      columnCount: spread.grid.columnCount ?? undefined,
-      columnWidthPt: positive(spread.grid.columnWidthPt),
+      columnCount: columnCount !== null ? Math.max(1, Math.min(6, columnCount)) : undefined,
+      columnWidthPt: positiveOrUndefined(spread.grid.columnWidthPt),
       gutterWidthPt: spread.grid.gutterWidthPt ?? undefined,
       baselineGridPt: spread.grid.baselineGridPt,
       marginsPt: primary.marginsPt ?? undefined,
     },
-    typography: {
-      bodyFontFamily: spread.typography.primaryBodyFontFamily ?? undefined,
-      bodyPointSizePt: positive(spread.typography.primaryBodyPointSizePt),
-      bodyLeadingPt: positive(spread.typography.primaryBodyLeadingPt),
-      headingFontFamily: spread.typography.primaryHeadingFontFamily ?? undefined,
-      headingPointSizePt: positive(spread.typography.primaryHeadingPointSizePt),
-      appliedParagraphStyles: spread.typography.appliedParagraphStyles,
-      appliedCharacterStyles: spread.typography.appliedCharacterStyles,
-    },
-  };
-}
-
-function buildMetricsAndConstraints(
-  spread: ExtractedSpreadFeatures,
-  wordCapacityEstimate: number | null,
-  supportsTables: boolean,
-  supportsFootnotes: boolean
-): Pick<ProvenanceRichLayoutArchetype, 'metrics' | 'hardConstraints' | 'softConstraints'> {
-  const targetWhitespaceRatio = ratio(spread.whitespace.totalWhitespaceRatio);
-  return {
     metrics: {
-      whitespaceRatio: targetWhitespaceRatio,
-      imageOccupancyRatio: ratio(spread.occupancy.imageOccupancyRatio),
-      characterCapacityEstimate: wordCapacityEstimate === null ? undefined : Math.round(wordCapacityEstimate * 6),
+      whitespaceRatio,
+      imageOccupancyRatio,
+      characterCapacityEstimate:
+        wordCapacityEstimate === null ? undefined : Math.round(wordCapacityEstimate * 6),
       wordCapacityEstimate: wordCapacityEstimate ?? undefined,
     },
+    typography: typo.typography,
     hardConstraints: {
       minWords: wordCapacityEstimate === null ? undefined : Math.floor(wordCapacityEstimate * 0.5),
       maxWords: wordCapacityEstimate === null ? undefined : Math.ceil(wordCapacityEstimate * 1.5),
@@ -275,10 +385,39 @@ function buildMetricsAndConstraints(
     },
     softConstraints: {
       optimalWords: wordCapacityEstimate ?? undefined,
-      targetWhitespaceRatio,
-      preferredImageOrientation: 'any',
+      targetWhitespaceRatio: whitespaceRatio,
+      preferredImageOrientation: 'any' as const,
     },
+    measurementAvailability: {
+      pageDimensions: primary.widthPt !== null && primary.heightPt !== null ? 'measured' : 'unknown',
+      margins: primary.marginsPt === null ? 'unknown' : 'measured',
+      grid: columnCount === null ? 'unknown' : 'measured',
+      imageOccupancy: spread.occupancy.imageOccupancyRatio === null ? 'unknown' : 'measured',
+      whitespace: spread.whitespace.totalWhitespaceRatio === null ? 'unknown' : 'measured',
+      typography: typo.availability,
+      wordCapacity: wordCapacityEstimate === null ? 'unknown' : 'estimated',
+    } as const,
   };
+}
+
+export function deriveLayoutArchetypes(
+  features: ExtractedPublicationFeatures,
+  eraId = 'era-default',
+  options: { extractedAt?: string } = {},
+): ProvenanceRichLayoutArchetype[] {
+  return features.spreads
+    .map((spread, index) =>
+      deriveArchetypeFromSpread(
+        spread,
+        features.issueId,
+        features.fileName,
+        features.sha256,
+        eraId,
+        index,
+        options,
+      ),
+    )
+    .filter((item): item is ProvenanceRichLayoutArchetype => item !== null);
 }
 
 export function deriveArchetypeFromSpread(
@@ -288,31 +427,17 @@ export function deriveArchetypeFromSpread(
   sha256: string,
   eraId: string,
   _spreadIndex: number,
-  options: { extractedAt?: string } = {}
+  options: { extractedAt?: string } = {},
 ): ProvenanceRichLayoutArchetype | null {
   if (spread.pages.length === 0 || spread.pages.length > 2) return null;
-  const primary = spread.pages[0];
+  const primary = spread.pages[0]!;
   const isSpread = spread.pages.length >= 2;
-  const frameIds = [
-    spread.titleZone.titleFrameId,
-    ...spread.threads.flatMap((t) => t.frameIdsOrdered),
-    ...spread.occupancy.frames.map((f) => f.frameId),
-  ].filter((id): id is string => Boolean(id));
-  const uniqueFrameIds = [...new Set(frameIds)].sort();
+  const uniqueFrameIds = collectSpreadFrameIds(spread);
   if (!primary.pageBounds || uniqueFrameIds.length === 0) return null;
 
   const { detectedRoleSet, hasInterviewSignal, supportsTables, supportsFootnotes, capacity, wordCapacityEstimate } =
     collectSpreadSignals(spread);
   const contentRole = deriveContentRole(spread, isSpread, hasInterviewSignal, capacity);
-  const slots = buildArchetypeSlots(spread, detectedRoleSet, primary.pageId, supportsFootnotes, supportsTables);
-  const { grid, typography } = buildGridAndTypography(spread, primary);
-  const { metrics, hardConstraints, softConstraints } = buildMetricsAndConstraints(
-    spread,
-    wordCapacityEstimate,
-    supportsTables,
-    supportsFootnotes
-  );
-
   const provenance: LayoutProvenance = {
     issueId,
     issueFileName: fileName,
@@ -325,6 +450,13 @@ export function deriveArchetypeFromSpread(
     reviewLifecycleStatus: 'inferred',
   };
 
+  const properties = buildArchetypeProperties(
+    spread,
+    primary,
+    wordCapacityEstimate,
+    supportsTables,
+    supportsFootnotes,
+  );
   const archetype: ProvenanceRichLayoutArchetype = {
     schemaVersion: SCHEMA_VERSION,
     archetypeId: `arch-${issueId}-${spread.spreadId}`.toLowerCase().replace(/[^a-z0-9_-]/g, '_'),
@@ -335,16 +467,55 @@ export function deriveArchetypeFromSpread(
     contentRole,
     provenance,
     secondaryEvidence: [],
-    grid,
-    metrics,
-    typography,
-    slots,
-    hardConstraints,
-    softConstraints,
+    slots: buildSpreadSlots(spread, detectedRoleSet, primary.pageId, supportsFootnotes, supportsTables),
     adjustableGeometry: true,
     supportCount: 1,
-    measurementAvailability: buildMeasurementAvailability(spread, primary, wordCapacityEstimate),
     status: 'inferred-candidate',
+    ...properties,
   };
   return ProvenanceRichLayoutArchetypeSchema.parse(archetype);
+}
+
+export function summarizeArchetypeRoleSlots(
+  archetypes: readonly ProvenanceRichLayoutArchetype[],
+): RoleSlotObservationSummary[] {
+  const grouped = new Map<ArchetypeEditorialSlotKey, { count: number; slotIds: Set<string> }>();
+  for (const archetype of archetypes) {
+    const multiplier = Math.max(1, archetype.supportCount ?? 1);
+    for (const slot of archetype.slots) {
+      const key = ARCHETYPE_SLOT_TO_EDITORIAL_KEY[slot.role] ?? 'body';
+      const current = grouped.get(key) ?? { count: 0, slotIds: new Set<string>() };
+      current.count += multiplier;
+      current.slotIds.add(slot.slotId);
+      grouped.set(key, current);
+    }
+  }
+  return [...grouped.entries()]
+    .map(([role, entry]) => ({
+      role,
+      observationCount: entry.count,
+      slotIds: [...entry.slotIds].sort((a, b) => a.localeCompare(b)),
+    }))
+    .sort((a, b) => b.observationCount - a.observationCount || a.role.localeCompare(b.role));
+}
+
+export function detectSignatureVsMarginBylineDuplication(
+  archetype: ProvenanceRichLayoutArchetype,
+): SignatureBylineDuplicationReport {
+  const bylineSlotIds = archetype.slots
+    .filter((slot) => slot.role === 'byline')
+    .map((slot) => slot.slotId);
+  const signatureSlotIds = archetype.slots
+    .filter((slot) => slot.role === 'author-bio')
+    .map((slot) => slot.slotId);
+  const detected = bylineSlotIds.length > 0 && signatureSlotIds.length > 0;
+  return {
+    detected,
+    bylineSlotIds,
+    signatureSlotIds,
+    requiresEditorDecision: detected,
+    rationale: detected
+      ? 'Arketipte hem üst/kenar yazar künyesi (byline) hem de yazı sonu imza (author-bio) yuvası bulundu; hiçbiri sessizce silinmeden editör onayına sunulmalıdır.'
+      : 'Çift yazar künyesi/imza yuvası saptanmadı.',
+  };
 }

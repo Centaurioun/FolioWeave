@@ -122,32 +122,44 @@ interface ExperimentIdentifiers {
   readonly opaqueTargetId: string;
 }
 
-async function ensureSafeExperimentDirectory(workspaceRoot: string, outputDir: string): Promise<string> {
-  const resolvedRoot = await realpath(path.resolve(workspaceRoot));
-  const task02Root = path.join(resolvedRoot, '.local', 'artifacts', 'goal-a', 'task-02');
-  const ancestors = [
-    path.join(resolvedRoot, '.local'),
-    path.join(resolvedRoot, '.local', 'artifacts'),
-    path.join(resolvedRoot, '.local', 'artifacts', 'goal-a'),
-    task02Root,
-  ];
-  for (const dir of ancestors) {
+function escapesRelativeRoot(rel: string): boolean {
+  if (!rel || rel === '.' || rel === '..') return true;
+  return rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
+async function ensurePrivateDirectoryChain(directories: readonly string[]): Promise<void> {
+  for (const dir of directories) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const st = await lstat(dir);
     if (!st.isDirectory() || st.isSymbolicLink()) {
       throw new Error(`Experiment directory ancestry contains a symlink or non-directory: ${dir}`);
     }
   }
-  const resolvedOut = path.resolve(outputDir);
-  const rel = path.relative(task02Root, resolvedOut);
-  if (!rel || rel === '.' || rel.startsWith(`..${path.sep}`) || rel === '..' || path.isAbsolute(rel)) {
-    throw new Error(`Experiment outputDir must be inside ${task02Root} (got ${resolvedOut})`);
-  }
+}
+
+async function assertPrivateOutputDirectory(resolvedOut: string): Promise<void> {
   await mkdir(resolvedOut, { mode: 0o700 });
   const outStat = await lstat(resolvedOut);
-  if (!outStat.isDirectory() || outStat.isSymbolicLink() || (outStat.mode & 0o077) !== 0) {
+  const isPrivateDir = outStat.isDirectory() && !outStat.isSymbolicLink() && (outStat.mode & 0o077) === 0;
+  if (!isPrivateDir) {
     throw new Error(`Experiment outputDir must be a fresh private directory with mode 0700: ${resolvedOut}`);
   }
+}
+
+async function ensureSafeExperimentDirectory(workspaceRoot: string, outputDir: string): Promise<string> {
+  const resolvedRoot = await realpath(path.resolve(workspaceRoot));
+  const task02Root = path.join(resolvedRoot, '.local', 'artifacts', 'goal-a', 'task-02');
+  await ensurePrivateDirectoryChain([
+    path.join(resolvedRoot, '.local'),
+    path.join(resolvedRoot, '.local', 'artifacts'),
+    path.join(resolvedRoot, '.local', 'artifacts', 'goal-a'),
+    task02Root,
+  ]);
+  const resolvedOut = path.resolve(outputDir);
+  if (escapesRelativeRoot(path.relative(task02Root, resolvedOut))) {
+    throw new Error(`Experiment outputDir must be inside ${task02Root} (got ${resolvedOut})`);
+  }
+  await assertPrivateOutputDirectory(resolvedOut);
   return await realpath(resolvedOut);
 }
 
@@ -335,7 +347,7 @@ async function resolveAndCloseSyntheticFixture(params: {
   return closeDispatch;
 }
 
-async function validateAndPersistExperimentEvidence(params: {
+interface EvidencePersistenceInput {
   readonly runId: string;
   readonly outputDir: string;
   readonly hostInfo: HostPreflightInfo;
@@ -348,68 +360,65 @@ async function validateAndPersistExperimentEvidence(params: {
   readonly inspectDispatch: AppleEventDispatchOutput;
   readonly closeDispatch: AppleEventDispatchOutput;
   readonly inspectionRequest: ReturnType<typeof A4NativeInspectionRequestSchema.parse>;
-}): Promise<GoalATask02ExperimentResult> {
-  const {
-    runId,
-    outputDir,
-    hostInfo,
-    receipt,
-    sourceGeneratorBefore,
-    derivativeBefore,
-    derivativeAfter,
-    preflightDispatch,
-    createDispatch,
-    inspectDispatch,
-    closeDispatch,
-    inspectionRequest,
-  } = params;
+}
 
-  const rawPanelReport = inspectDispatch.parsedResult.panelReport as Record<string, any>;
-  const serializedPanelReport = JSON.stringify(rawPanelReport, null, 2);
-  const serializedInspectionRequest = JSON.stringify(inspectionRequest, null, 2);
-
+function normalizeAndVerifyInspectionReport(
+  serializedPanelReport: string,
+  serializedInspectionRequest: string,
+  params: EvidencePersistenceInput,
+): { envelope: NativeInspectionExtension; recordCount: number } {
   const normalized = normalizeNativeInspectorReport(
     serializedPanelReport,
     serializedInspectionRequest,
-    derivativeBefore.canonicalPath,
-    inspectDispatch.durationMs,
+    params.derivativeBefore.canonicalPath,
+    params.inspectDispatch.durationMs,
   );
   if (!normalized.ok) {
     throw new Error(`normalizeNativeInspectorReport rejected native report: ${normalized.reason}`);
   }
-
   const a4Validation = safeParseA4NativeInspectionResponse(
     normalized.envelope,
-    inspectionRequest,
-    inspectDispatch.durationMs,
+    params.inspectionRequest,
+    params.inspectDispatch.durationMs,
   );
   if (!a4Validation.ok) {
     throw new Error(`safeParseA4NativeInspectionResponse rejected normalized envelope: ${a4Validation.reason}`);
   }
-
   const strictParse = safeParseNativeInspectionExtension(normalized.envelope);
   if (!strictParse.success) {
     throw new Error(`safeParseNativeInspectionExtension failed: ${strictParse.error.message}`);
   }
+  return { envelope: normalized.envelope, recordCount: normalized.recordCount };
+}
 
-  const rawPanelReportPath = path.join(outputDir, 'raw-panel-report.json');
-  const normalizedEnvelopePath = path.join(outputDir, 'normalized-envelope.json');
-  const inspectionRequestPath = path.join(outputDir, 'inspection-request.json');
-  const evidenceReportPath = path.join(outputDir, 'evidence-report.json');
-
-  await writePrivateFileExclusive(rawPanelReportPath, `${serializedPanelReport}\n`);
-  await writePrivateFileExclusive(normalizedEnvelopePath, `${JSON.stringify(normalized.envelope, null, 2)}\n`);
-  await writePrivateFileExclusive(inspectionRequestPath, `${serializedInspectionRequest}\n`);
-
-  const resultSummary: GoalATask02ExperimentResult = {
+function buildExperimentResultSummary(
+  params: EvidencePersistenceInput,
+  paths: {
+    rawPanelReportPath: string;
+    normalizedEnvelopePath: string;
+    inspectionRequestPath: string;
+    evidenceReportPath: string;
+  },
+  report: {
+    rawPanelReport: Record<string, any>;
+    envelope: NativeInspectionExtension;
+    recordCount: number;
+  },
+): GoalATask02ExperimentResult {
+  const {
+    runId, outputDir, hostInfo, receipt, sourceGeneratorBefore,
+    derivativeBefore, derivativeAfter, preflightDispatch, createDispatch,
+    inspectDispatch, closeDispatch,
+  } = params;
+  return {
     ok: true,
     runId,
     outputDir,
-    evidenceReportPath,
+    evidenceReportPath: paths.evidenceReportPath,
     savedInddPath: derivativeBefore.canonicalPath,
-    rawPanelReportPath,
-    normalizedEnvelopePath,
-    inspectionRequestPath,
+    rawPanelReportPath: paths.rawPanelReportPath,
+    normalizedEnvelopePath: paths.normalizedEnvelopePath,
+    inspectionRequestPath: paths.inspectionRequestPath,
     host: {
       name: hostInfo.name,
       version: hostInfo.version,
@@ -449,15 +458,136 @@ async function validateAndPersistExperimentEvidence(params: {
       a4ResponseValidatorPassed: true,
       strictExtensionSchemaPassed: true,
       preAndPostInspectionHashMatched: true,
-      recordCount: normalized.recordCount,
+      recordCount: report.recordCount,
     },
-    rawPanelReport,
+    rawPanelReport: report.rawPanelReport,
     nativeDiagnostics: (inspectDispatch.parsedResult.nativeDiagnostics ?? {}) as Record<string, any>,
-    normalizedEnvelope: normalized.envelope,
+    normalizedEnvelope: report.envelope,
   };
+}
 
-  await writePrivateFileExclusive(evidenceReportPath, `${JSON.stringify(resultSummary, null, 2)}\n`);
+async function validateAndPersistExperimentEvidence(
+  params: EvidencePersistenceInput,
+): Promise<GoalATask02ExperimentResult> {
+  const rawPanelReport = params.inspectDispatch.parsedResult.panelReport as Record<string, any>;
+  const serializedPanelReport = JSON.stringify(rawPanelReport, null, 2);
+  const serializedInspectionRequest = JSON.stringify(params.inspectionRequest, null, 2);
+  const verified = normalizeAndVerifyInspectionReport(serializedPanelReport, serializedInspectionRequest, params);
+
+  const paths = {
+    rawPanelReportPath: path.join(params.outputDir, 'raw-panel-report.json'),
+    normalizedEnvelopePath: path.join(params.outputDir, 'normalized-envelope.json'),
+    inspectionRequestPath: path.join(params.outputDir, 'inspection-request.json'),
+    evidenceReportPath: path.join(params.outputDir, 'evidence-report.json'),
+  };
+  await writePrivateFileExclusive(paths.rawPanelReportPath, `${serializedPanelReport}\n`);
+  await writePrivateFileExclusive(paths.normalizedEnvelopePath, `${JSON.stringify(verified.envelope, null, 2)}\n`);
+  await writePrivateFileExclusive(paths.inspectionRequestPath, `${serializedInspectionRequest}\n`);
+
+  const resultSummary = buildExperimentResultSummary(params, paths, {
+    rawPanelReport,
+    envelope: verified.envelope,
+    recordCount: verified.recordCount,
+  });
+  await writePrivateFileExclusive(paths.evidenceReportPath, `${JSON.stringify(resultSummary, null, 2)}\n`);
   return resultSummary;
+}
+
+function buildExperimentIdentifiers(runId: string): ExperimentIdentifiers {
+  return {
+    projectId: `proj-goal-a-task-02-${runId}`,
+    sourceArtifactId: `art-source-generator-${runId}`,
+    derivativeArtifactId: `art-derivative-indd-${runId}`,
+    issuePlanId: `plan-goal-a-task-02-${runId}`,
+    issuePlanVersion: 1,
+    requestId: `req-inspect-${runId}`,
+    opaqueTargetId: `target-opaque-${runId}`,
+  };
+}
+
+function buildInspectionRequestAndTarget(params: {
+  readonly ids: ExperimentIdentifiers;
+  readonly sourceGeneratorBefore: FileDigestAndStat;
+  readonly derivativeBefore: FileDigestAndStat;
+  readonly documentId: string;
+}) {
+  const { ids, sourceGeneratorBefore, derivativeBefore, documentId } = params;
+  const inspectionRequest = A4NativeInspectionRequestSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    projectId: ids.projectId,
+    sourceArtifactId: ids.sourceArtifactId,
+    sourceSha256: sourceGeneratorBefore.sha256,
+    derivativeArtifactId: ids.derivativeArtifactId,
+    derivativeSha256: derivativeBefore.sha256,
+    expectedIssuePlanId: ids.issuePlanId,
+    expectedIssuePlanVersion: ids.issuePlanVersion,
+    requestId: ids.requestId,
+    opaqueTargetId: ids.opaqueTargetId,
+    nativeDocumentId: documentId,
+    mode: 'inspect',
+    capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'],
+    limits: { maxRecords: 250, maxPayloadBytes: 262144, deadlineMs: 5000 },
+  });
+  const panelTarget = {
+    projectId: ids.projectId,
+    sourceArtifactId: ids.sourceArtifactId,
+    sourceSha256: sourceGeneratorBefore.sha256,
+    derivativeArtifactId: ids.derivativeArtifactId,
+    derivativeSha256: derivativeBefore.sha256,
+    issuePlanId: ids.issuePlanId,
+    issuePlanVersion: ids.issuePlanVersion,
+    requestId: ids.requestId,
+    expectedPath: derivativeBefore.canonicalPath,
+    expectedNativeDocumentId: documentId,
+  };
+  return { inspectionRequest, panelTarget };
+}
+
+async function inspectSyntheticTargetOrCleanup(params: {
+  readonly runner: AppleEventScriptRunner;
+  readonly outputDir: string;
+  readonly panelTarget: Record<string, unknown>;
+  readonly expectedPath: string;
+  readonly documentId: string;
+}): Promise<AppleEventDispatchOutput> {
+  const { runner, outputDir, panelTarget, expectedPath, documentId } = params;
+  const inspectDispatch = await runner({
+    runDir: outputDir,
+    stepName: '03-inspect-target',
+    params: { operation: 'inspect-target-document', target: panelTarget },
+    timeoutMs: 10_000,
+  });
+  if (!inspectDispatch.parsedResult.ok) {
+    await runner({
+      runDir: outputDir,
+      stepName: '04-close-fixture-on-error',
+      params: {
+        operation: 'close-synthetic-fixture',
+        expectedOutputDir: outputDir,
+        expectedPath,
+        expectedNativeDocumentId: documentId,
+      },
+      timeoutMs: 10_000,
+    }).catch(() => undefined);
+    throw new Error(`Native target inspection failed: ${String(inspectDispatch.parsedResult.error ?? 'unknown')}`);
+  }
+  return inspectDispatch;
+}
+
+function assertImmutableArtifactsAfterInspection(
+  sourceBefore: FileDigestAndStat,
+  sourceAfter: FileDigestAndStat,
+  derivativeBefore: FileDigestAndStat,
+  derivativeAfter: FileDigestAndStat,
+): void {
+  const derivativeSame =
+    derivativeBefore.sha256 === derivativeAfter.sha256 &&
+    derivativeBefore.sizeBytes === derivativeAfter.sizeBytes &&
+    derivativeBefore.inode === derivativeAfter.inode &&
+    derivativeBefore.device === derivativeAfter.device;
+  if (!derivativeSame || sourceBefore.sha256 !== sourceAfter.sha256) {
+    throw new Error('Post-inspection artifact hash or inode changed during read-only inspection.');
+  }
 }
 
 export async function runGoalATask02NativeExperiment(
@@ -477,103 +607,32 @@ export async function runGoalATask02NativeExperiment(
   const { dispatch: preflightDispatch, hostInfo } = await runHostPreflightStep(runner, outputDir);
 
   // 2. Create and save disposable synthetic INDD fixture
-  const { dispatch: createDispatch, savedInddPath, receipt } = await createSyntheticFixtureStep(
-    runner,
-    outputDir,
-    runId,
-  );
+  const { dispatch: createDispatch, savedInddPath, receipt } = await createSyntheticFixtureStep(runner, outputDir, runId);
 
   // 3. Independent external pre-inspection hash & file verification
   const derivativeBefore = await verifyAndHashRegularFile(savedInddPath);
 
   // 4. Construct FolioWeave A4 Native Inspection Request & Target Binding
-  const ids: ExperimentIdentifiers = {
-    projectId: `proj-goal-a-task-02-${runId}`,
-    sourceArtifactId: `art-source-generator-${runId}`,
-    derivativeArtifactId: `art-derivative-indd-${runId}`,
-    issuePlanId: `plan-goal-a-task-02-${runId}`,
-    issuePlanVersion: 1,
-    requestId: `req-inspect-${runId}`,
-    opaqueTargetId: `target-opaque-${runId}`,
-  };
-
-  const inspectionRequest = A4NativeInspectionRequestSchema.parse({
-    schemaVersion: SCHEMA_VERSION,
-    projectId: ids.projectId,
-    sourceArtifactId: ids.sourceArtifactId,
-    sourceSha256: sourceGeneratorBefore.sha256,
-    derivativeArtifactId: ids.derivativeArtifactId,
-    derivativeSha256: derivativeBefore.sha256,
-    expectedIssuePlanId: ids.issuePlanId,
-    expectedIssuePlanVersion: ids.issuePlanVersion,
-    requestId: ids.requestId,
-    opaqueTargetId: ids.opaqueTargetId,
-    nativeDocumentId: receipt.documentId,
-    mode: 'inspect',
-    capabilities: ['inspect-geometry', 'inspect-stories', 'inspect-styles'],
-    limits: {
-      maxRecords: 250,
-      maxPayloadBytes: 262144,
-      deadlineMs: 5000,
-    },
+  const ids = buildExperimentIdentifiers(runId);
+  const { inspectionRequest, panelTarget } = buildInspectionRequestAndTarget({
+    ids,
+    sourceGeneratorBefore,
+    derivativeBefore,
+    documentId: receipt.documentId,
   });
 
-  const panelTarget = {
-    projectId: ids.projectId,
-    sourceArtifactId: ids.sourceArtifactId,
-    sourceSha256: sourceGeneratorBefore.sha256,
-    derivativeArtifactId: ids.derivativeArtifactId,
-    derivativeSha256: derivativeBefore.sha256,
-    issuePlanId: ids.issuePlanId,
-    issuePlanVersion: ids.issuePlanVersion,
-    requestId: ids.requestId,
+  const inspectDispatch = await inspectSyntheticTargetOrCleanup({
+    runner,
+    outputDir,
+    panelTarget,
     expectedPath: derivativeBefore.canonicalPath,
-    expectedNativeDocumentId: receipt.documentId,
-  };
-
-  let inspectDispatch: AppleEventDispatchOutput;
-  try {
-    inspectDispatch = await runner({
-      runDir: outputDir,
-      stepName: '03-inspect-target',
-      params: {
-        operation: 'inspect-target-document',
-        target: panelTarget,
-      },
-      timeoutMs: 10_000,
-    });
-  } finally {
-    // Always attempt safe cleanup close of the synthetic fixture if it is still open
-  }
-
-  if (!inspectDispatch.parsedResult.ok) {
-    // Attempt cleanup before throwing
-    await runner({
-      runDir: outputDir,
-      stepName: '04-close-fixture-on-error',
-      params: {
-        operation: 'close-synthetic-fixture',
-        expectedOutputDir: outputDir,
-        expectedPath: derivativeBefore.canonicalPath,
-        expectedNativeDocumentId: receipt.documentId,
-      },
-      timeoutMs: 10_000,
-    }).catch(() => undefined);
-    throw new Error(`Native target inspection failed: ${String(inspectDispatch.parsedResult.error ?? 'unknown')}`);
-  }
+    documentId: receipt.documentId,
+  });
 
   // 5. Independent external post-inspection hash & immutability verification
   const derivativeAfter = await verifyAndHashRegularFile(savedInddPath);
   const sourceGeneratorAfter = await verifyAndHashRegularFile(hostRuntimeJsxPath);
-  const preAndPostInspectionHashMatched =
-    derivativeBefore.sha256 === derivativeAfter.sha256 &&
-    derivativeBefore.sizeBytes === derivativeAfter.sizeBytes &&
-    derivativeBefore.inode === derivativeAfter.inode &&
-    derivativeBefore.device === derivativeAfter.device &&
-    sourceGeneratorBefore.sha256 === sourceGeneratorAfter.sha256;
-  if (!preAndPostInspectionHashMatched) {
-    throw new Error('Post-inspection artifact hash or inode changed during read-only inspection.');
-  }
+  assertImmutableArtifactsAfterInspection(sourceGeneratorBefore, sourceGeneratorAfter, derivativeBefore, derivativeAfter);
 
   // 6-7. Validate with Trusted Target Resolver and close synthetic fixture
   const closeDispatch = await resolveAndCloseSyntheticFixture({

@@ -1,61 +1,100 @@
-import { IdmlTextFrameRecord, IdmlStyleRecord } from '../../../contracts/src/index.ts';
-import { ExtractedGridStructure, ExtractedPageGeometry } from './types.ts';
+import { IdmlStyleRecord, IdmlTextFrameRecord } from '../../../contracts/src/index.ts';
 import { resolveFramePage, usableFrameBounds } from './geometry-evidence.ts';
+import { ExtractedGridStructure, ExtractedPageGeometry } from './types.ts';
 
-export function extractGridStructure(textFrames: IdmlTextFrameRecord[], styles: IdmlStyleRecord[], pages: ExtractedPageGeometry[]): ExtractedGridStructure {
-  const resolvedFrames = textFrames
-    .filter((f) => f.isVisible && resolveFramePage(f, pages))
-    .map((frame) => {
-      const bounds = usableFrameBounds(frame);
-      if (!bounds) return null;
-      const width = bounds.right - bounds.left;
-      const height = bounds.bottom - bounds.top;
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
-      return {
-        frame,
-        width,
-        area: width * height,
-      };
-    })
-    .filter((entry): entry is { frame: IdmlTextFrameRecord; width: number; area: number } => entry !== null);
+interface MeasuredColumnFrame {
+  columnCount: number;
+  areaPt2: number;
+  perColumnWidthPt: number;
+}
 
-  const areaByColumns = new Map<number, { totalArea: number; count: number }>();
-  for (const entry of resolvedFrames) {
-    const cols = entry.frame.columnCount;
-    if (typeof cols !== 'number' || !Number.isInteger(cols) || cols <= 0) continue;
-    const prev = areaByColumns.get(cols) ?? { totalArea: 0, count: 0 };
-    areaByColumns.set(cols, { totalArea: prev.totalArea + entry.area, count: prev.count + 1 });
+function collectMeasuredColumnFrames(
+  textFrames: IdmlTextFrameRecord[],
+  pages: ExtractedPageGeometry[],
+): MeasuredColumnFrame[] {
+  const measured: MeasuredColumnFrame[] = [];
+  for (const frame of textFrames) {
+    if (!frame.isVisible || !resolveFramePage(frame, pages)) continue;
+    const bounds = usableFrameBounds(frame);
+    if (!bounds) continue;
+    const columnCount = frame.columnCount;
+    if (typeof columnCount !== 'number' || !Number.isInteger(columnCount) || columnCount <= 0) continue;
+    const widthPt = bounds.right - bounds.left;
+    const heightPt = bounds.bottom - bounds.top;
+    if (!Number.isFinite(widthPt) || !Number.isFinite(heightPt) || widthPt <= 0 || heightPt <= 0) continue;
+    measured.push({
+      columnCount,
+      areaPt2: widthPt * heightPt,
+      perColumnWidthPt: widthPt / columnCount,
+    });
   }
+  return measured;
+}
 
-  let columnCount: number | null = null;
-  if (areaByColumns.size > 0) {
-    const ranked = [...areaByColumns.entries()].sort(
-      ([colsA, statA], [colsB, statB]) =>
-        statB.totalArea - statA.totalArea || statB.count - statA.count || colsA - colsB
-    );
-    columnCount = ranked[0][0];
+function selectDominantColumnCount(frames: readonly MeasuredColumnFrame[]): number | null {
+  if (frames.length === 0) return null;
+  const statsByColumnCount = new Map<number, { totalArea: number; count: number }>();
+  for (const frame of frames) {
+    const prev = statsByColumnCount.get(frame.columnCount) ?? { totalArea: 0, count: 0 };
+    statsByColumnCount.set(frame.columnCount, {
+      totalArea: prev.totalArea + frame.areaPt2,
+      count: prev.count + 1,
+    });
   }
+  const ranked = [...statsByColumnCount.entries()].sort(
+    ([colsA, statA], [colsB, statB]) =>
+      statB.totalArea - statA.totalArea || statB.count - statA.count || colsA - colsB,
+  );
+  return ranked[0]?.[0] ?? null;
+}
 
-  const perColumnWidths =
-    columnCount !== null
-      ? resolvedFrames
-          .filter((entry) => entry.frame.columnCount === columnCount)
-          .map((entry) => entry.width / columnCount)
-          .filter((n) => Number.isFinite(n) && n > 0)
-      : [];
+function computeColumnWidthStats(
+  frames: readonly MeasuredColumnFrame[],
+  dominantCount: number,
+): { columnWidthPt: number | null; widthVariancePt: number } {
+  const matching = frames.filter((f) => f.columnCount === dominantCount);
+  if (matching.length === 0) return { columnWidthPt: null, widthVariancePt: 0 };
+  let widthSum = 0;
+  let minWidth = Infinity;
+  let maxWidth = -Infinity;
+  for (const frame of matching) {
+    widthSum += frame.perColumnWidthPt;
+    if (frame.perColumnWidthPt < minWidth) minWidth = frame.perColumnWidthPt;
+    if (frame.perColumnWidthPt > maxWidth) maxWidth = frame.perColumnWidthPt;
+  }
+  const columnWidthPt = Number((widthSum / matching.length).toFixed(2));
+  const widthVariancePt = Number.isFinite(minWidth) && Number.isFinite(maxWidth) ? maxWidth - minWidth : 0;
+  return { columnWidthPt, widthVariancePt };
+}
 
-  const columnWidthPt =
-    perColumnWidths.length > 0
-      ? Number((perColumnWidths.reduce((a, b) => a + b, 0) / perColumnWidths.length).toFixed(2))
-      : null;
+export function extractGridStructure(
+  textFrames: IdmlTextFrameRecord[],
+  styles: IdmlStyleRecord[],
+  pages: ExtractedPageGeometry[],
+): ExtractedGridStructure {
   void styles;
-  const baselineGridPt = null;
+  const measured = collectMeasuredColumnFrames(textFrames, pages);
+  const columnCount = selectDominantColumnCount(measured);
+  if (columnCount === null) {
+    return {
+      columnCount: null,
+      columnWidthPt: null,
+      gutterWidthPt: null,
+      baselineGridPt: null,
+      baselineGridConformance: null,
+      isAsymmetric: null,
+    };
+  }
+  const distinctCounts = new Set(measured.map((f) => f.columnCount));
+  const { columnWidthPt, widthVariancePt } = computeColumnWidthStats(measured, columnCount);
+  const isAsymmetric = distinctCounts.size > 1 || widthVariancePt > 2.0;
+
   return {
     columnCount,
     columnWidthPt,
     gutterWidthPt: null,
-    baselineGridPt,
+    baselineGridPt: null,
     baselineGridConformance: null,
-    isAsymmetric: null,
+    isAsymmetric,
   };
 }
