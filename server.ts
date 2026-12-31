@@ -154,6 +154,76 @@ const READ_ONLY_API_ROUTES: ReadonlyArray<[string, RegExp]> = [
   ['GET', /^\/api\/native-channel\/sessions\/[^/]+$/], ['GET', /^\/api\/ai\/disclosure$/],
 ];
 
+const BROWSER_NAVIGABLE_DOWNLOAD_PATTERNS: readonly RegExp[] = [
+  /^\/api\/files\/[^/]+\/download$/i,
+  /^\/api\/artifacts\/[^/]+\/download$/i,
+  /^\/api\/issue-plans\/[^/]+\/export$/i,
+];
+
+function isBearerNativeCallbackRoute(req: express.Request): boolean {
+  const pathLower = req.path.toLowerCase();
+  if (pathLower === '/api/native-channel/report') return req.method === 'POST';
+  if (pathLower === '/api/native-discovery/report') {
+    return req.method === 'POST' || req.method === 'OPTIONS';
+  }
+  return false;
+}
+
+function isBrowserNavigableDownloadRoute(req: express.Request): boolean {
+  if (req.method !== 'GET') return false;
+  return BROWSER_NAVIGABLE_DOWNLOAD_PATTERNS.some((pattern) => pattern.test(req.path));
+}
+
+function validateRepositoryAccess(readOnly: boolean, repository: ProjectRepository): void {
+  if (readOnly) {
+    if (!repository.isReadOnly) throw new Error('PROJECT_READ_ONLY_REPOSITORY_REQUIRED');
+    return;
+  }
+  if (!isProjectRepositoryBound(repository)) {
+    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
+  }
+}
+
+function assertValidServerPort(port: number | undefined): void {
+  if (port === undefined) return;
+  const inRange = port >= 1 && port <= 65_535;
+  if (!Number.isInteger(port) || !inRange) {
+    throw new Error('Server port must be an integer between 1 and 65535');
+  }
+}
+
+function resolveServerLoopbackConfig(options: AppServerOptions): {
+  localApiToken: string;
+  configuredLoopbackOrigin: string | undefined;
+  discoveryEndpointOrigin: string;
+} {
+  assertValidServerPort(options.port);
+  const localApiToken = options.localApiToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
+  const parsedOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
+    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
+    : null;
+  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedOrigin) {
+    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  }
+  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
+  const configuredLoopbackOrigin = parsedOrigin?.origin ?? explicitPortOrigin;
+  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
+  return { localApiToken, configuredLoopbackOrigin, discoveryEndpointOrigin };
+}
+
+function resolveAgentProposalsEnabled(config: {
+  readOnly: boolean;
+  pairingEnabled: boolean;
+  automaticLocal: boolean;
+}): boolean {
+  if (config.readOnly || !config.pairingEnabled) return false;
+  if (config.automaticLocal) return process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0';
+  return process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+}
+
 export async function createAppServer(options: AppServerOptions = {}) {
   const repository = options.projectRepository ?? projectRepository;
   if (options.readOnly === true) return createAppServerWithRepository(options, repository);
@@ -165,14 +235,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   // Several auxiliary-store load/recovery paths can create or repair files. Fail
   // before any startup I/O unless this is the explicit project read-only mode or
   // this exact repository was bound by a live server lease.
-  if (readOnly ? !repository.isReadOnly : !isProjectRepositoryBound(repository)) {
-    throw new Error(readOnly
-      ? 'PROJECT_READ_ONLY_REPOSITORY_REQUIRED'
-      : 'PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
-  if (!readOnly && !isProjectRepositoryBound(repository)) {
-    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED: createAppServer requires a leased repository');
-  }
+  validateRepositoryAccess(readOnly, repository);
   const storyFlowReviewService = new StoryFlowReviewService(repository);
   const aiConsentGrants = new AIConsentGrants(options.now);
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
@@ -315,22 +378,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     now: options.now ? () => new Date(options.now!()) : undefined,
   });
 
-  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 1 || options.port > 65_535)) {
-    throw new Error('Server port must be an integer between 1 and 65535');
-  }
-  const localApiToken = options.localApiToken ?? generateLocalApiToken();
-  if (!isWellFormedLocalApiToken(localApiToken)) {
-    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
-  }
-  const parsedConfiguredLoopbackOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
-    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
-    : null;
-  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedConfiguredLoopbackOrigin) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
-  const configuredLoopbackOrigin = parsedConfiguredLoopbackOrigin?.origin ?? explicitPortOrigin;
-  const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
+  const { localApiToken, configuredLoopbackOrigin, discoveryEndpointOrigin } = resolveServerLoopbackConfig(options);
   const resolveExpectedOrigin = (req: express.Request): string | undefined => {
     if (configuredLoopbackOrigin) return configuredLoopbackOrigin;
     if (req.path.startsWith('/api/native-discovery/') || req.path === '/api/local-identity/status') {
@@ -341,15 +389,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
       ? `http://${LOCAL_SERVER_HOST}:${socketPort}`
       : undefined;
   };
-  const isBearerNativeCallbackRoute = (req: express.Request): boolean =>
-    (req.path.toLowerCase() === '/api/native-channel/report' && req.method === 'POST') ||
-    (req.path.toLowerCase() === '/api/native-discovery/report' && (req.method === 'POST' || req.method === 'OPTIONS'));
-  const isBrowserNavigableDownloadRoute = (req: express.Request): boolean =>
-    req.method === 'GET' && (
-      /^\/api\/files\/[^/]+\/download$/i.test(req.path) ||
-      /^\/api\/artifacts\/[^/]+\/download$/i.test(req.path) ||
-      /^\/api\/issue-plans\/[^/]+\/export$/i.test(req.path)
-    );
   const isStandardLoopbackApiRequest = (req: express.Request): boolean => {
     const expectedOrigin = resolveExpectedOrigin(req);
     return isSafeLocalLoopbackRequest(req, {
@@ -533,7 +572,11 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   };
 
   const executionAuthorityRoot = path.resolve(options.executionAuthorityRoot ?? path.join(dataRoot, 'execution-authority-v1'));
-  const agentProposalsEnabled = !readOnly && localPairing.enabled && (automaticLocal ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0' : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled({
+    readOnly,
+    pairingEnabled: localPairing.enabled,
+    automaticLocal,
+  });
   app.locals.proposalLeaseManager = await issueHostProposalLeaseIfEnabled({ enabled: agentProposalsEnabled, dataRoot, now: options.now });
 
   const routeContext: ServerRouteContext = {
