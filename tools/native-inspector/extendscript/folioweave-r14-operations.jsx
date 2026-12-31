@@ -555,28 +555,50 @@
     }
   }
 
-  function populateTableRow(tbl, rr, rowData, colCount) {
-    for (var cc = 0; cc < colCount; cc++) {
-      tbl.rows.item(rr).cells.item(cc).contents = String((rowData && rowData[cc]) || "");
+  function populateTableRow(tbl, rowIndex, rowData) {
+    for (var column = 0; column < rowData.length; column++) {
+      var cell = tbl.rows.item(rowIndex).cells.item(column);
+      var expected = rowData[column].replace(/\r\n?|\n/g, "\r");
+      cell.contents = expected;
+      if (cell.contents !== expected) throw new Error("native-table-cell-readback-mismatch:" + rowIndex + ":" + column);
     }
   }
 
   function insertTableIntoStory(story, rows, addLeadingBreak) {
     if (addLeadingBreak) story.insertionPoints.item(-1).contents = "\r";
-    var colCount = rt.isArray(rows[0]) ? rows[0].length : 0;
-    if (colCount <= 0) return false;
-    var tbl = story.insertionPoints.item(-1).tables.add({ bodyRowCount: rows.length, columnCount: colCount });
-    for (var rr = 0; rr < rows.length; rr++) populateTableRow(tbl, rr, rows[rr], colCount);
-    return true;
+    var tbl = story.insertionPoints.item(-1).tables.add({ bodyRowCount: rows.length, columnCount: rows[0].length });
+    for (var row = 0; row < rows.length; row++) populateTableRow(tbl, row, rows[row]);
+  }
+
+  function nativeParagraphText(text) {
+    return text.replace(/\r\n?|\n/g, "\u2028");
+  }
+
+  function noteAnchorOffset(text, note) {
+    return nativeParagraphText(text.slice(0, note.anchorUtf16)).length;
   }
 
   function appendParagraphBlock(story, block, addLeadingBreak) {
-    var rawText = typeof block.text === "string" ? block.text.replace(/\r\n?|\n/g, "\u2028") : "";
-    story.insertionPoints.item(-1).contents = addLeadingBreak ? ("\r" + rawText) : rawText;
+    var text = typeof block.text === "string" ? block.text : "";
+    var start = story.insertionPoints.item(-1).index + (addLeadingBreak ? 1 : 0);
+    story.insertionPoints.item(-1).contents = (addLeadingBreak ? "\r" : "") + nativeParagraphText(text);
     if (!rt.isArray(block.footnotes)) return;
-    for (var fni = 0; fni < block.footnotes.length; fni++) {
-      var fn = block.footnotes[fni];
-      story.insertionPoints.item(-1).footnotes.add().texts.item(0).contents = String((fn && fn.text) || "");
+    var ordered = block.footnotes.slice().sort(function (a, b) { return b.anchorUtf16 - a.anchorUtf16; });
+    for (var i = 0; i < ordered.length; i++) {
+      var note = ordered[i];
+      var offset = noteAnchorOffset(text, note);
+      var expectedPrefix = nativeParagraphText(text.slice(0, note.anchorUtf16));
+      if (offset > 0) {
+        var prefix = story.characters.itemByRange(start, start + offset - 1).contents;
+        if ((rt.isArray(prefix) ? prefix.join("") : prefix) !== expectedPrefix) {
+          throw new Error("native-footnote-anchor-readback-mismatch");
+        }
+      }
+      var item = story.insertionPoints.item(start + offset).footnotes.add();
+      var noteText = note.text.replace(/\r\n?|\n/g, "\r");
+      var range = item.texts.item(0);
+      range.contents = noteText;
+      if (range.contents !== noteText) throw new Error("native-footnote-text-readback-mismatch");
     }
   }
 
@@ -603,7 +625,8 @@
     for (var bi = 0; bi < blocks.length; bi++) {
       var block = blocks[bi];
       if (isTableBlockReady(block)) {
-        if (insertTableIntoStory(story, block.rows, bi > 0)) expectedParaIndex += 1;
+        insertTableIntoStory(story, block.rows, bi > 0);
+        expectedParaIndex += 1;
         continue;
       }
       appendParagraphBlock(story, block, bi > 0);
@@ -619,14 +642,29 @@
     return extendStoryWithContinuationPage(opts.doc, story, opts.maxCont);
   }
 
+  function expectedPlainArticleText(blocks) {
+    var expected = [];
+    for (var i = 0; i < blocks.length; i++) {
+      var block = blocks[i];
+      if (block.kind === "table" || (block.footnotes && block.footnotes.length)) return null;
+      expected.push(typeof block.text === "string" ? nativeParagraphText(block.text) : "");
+    }
+    return expected.join("\r");
+  }
+
   function composeSingleArticleEntry(opts) {
     var doc = opts.doc, art = opts.entry.article, story = opts.entry.story;
     rt.writeHeartbeat(opts.heartbeatPath, "composing-article", { articleId: art.articleId, storyId: art.targetStoryId });
-    story.contents = "";
-    var pendingStyles = insertComposeBlocks(story, art.blocks);
-    applyPendingParagraphStyles(doc, story, pendingStyles, art);
+    var expectedText = expectedPlainArticleText(art.blocks);
+    var preserve = opts.preserveMatchingStoryFormatting && expectedText !== null && story.contents === expectedText;
+    if (!preserve) {
+      story.contents = "";
+      var pendingStyles = insertComposeBlocks(story, art.blocks);
+      applyPendingParagraphStyles(doc, story, pendingStyles, art);
+    }
     doc.recompose();
     var cont = resolveArticleContinuation(opts, story);
+    if (expectedText !== null && story.contents !== expectedText) throw new Error("native-compose-text-readback-mismatch");
     var sid = rt.numericId(story.id), isOver = Boolean(story.overflows === true);
     return {
       createdPages: cont.createdPages,
@@ -643,9 +681,44 @@
     };
   }
 
+  function assertTableBlockShape(block, index) {
+    if (!isTableBlockReady(block) || !rt.isArray(block.rows[0]) || !block.rows[0].length) {
+      throw new Error("native-table-shape-invalid:" + index);
+    }
+    var width = block.rows[0].length;
+    for (var r = 0; r < block.rows.length; r++) {
+      var row = block.rows[r];
+      if (!rt.isArray(row) || row.length !== width) throw new Error("native-table-shape-invalid:" + index);
+      for (var c = 0; c < width; c++) {
+        if (typeof row[c] !== "string") throw new Error("native-table-cell-invalid:" + index + ":" + r + ":" + c);
+      }
+    }
+  }
+
+  function assertFootnoteAnchors(block, index) {
+    if (typeof block.footnotes === "undefined") return;
+    if (!rt.isArray(block.footnotes) || typeof block.text !== "string") throw new Error("native-footnote-shape-invalid:" + index);
+    var seen = {};
+    for (var j = 0; j < block.footnotes.length; j++) {
+      var note = block.footnotes[j], offset = note && note.anchorUtf16;
+      var split = block.text.charCodeAt(offset);
+      if (!note || typeof note.text !== "string" || !rt.isSafeInt(offset) || offset < 0 ||
+          offset > block.text.length || (split >= 0xDC00 && split <= 0xDFFF) ||
+          block.text.slice(offset - 1, offset + 1) === "\r\n" || seen[offset]) {
+        throw new Error("native-footnote-anchor-invalid:" + index + ":" + j);
+      }
+      seen[offset] = true;
+    }
+  }
+
   function assertArticleEntryShape(art, ai) {
     if (!art || !art.targetStoryId) throw new Error("compose-article-entry-invalid:" + ai);
     if (!rt.isArray(art.blocks) || art.blocks.length === 0) throw new Error("compose-article-entry-invalid:" + ai);
+    for (var bi = 0; bi < art.blocks.length; bi++) {
+      if (!art.blocks[bi] || typeof art.blocks[bi] !== "object") throw new Error("compose-block-invalid:" + bi);
+      if (art.blocks[bi].kind === "table") assertTableBlockShape(art.blocks[bi], bi);
+      else assertFootnoteAnchors(art.blocks[bi], bi);
+    }
   }
 
   function resolveNativeStoryAnchor(doc, token) {
@@ -700,6 +773,7 @@
         var res = composeSingleArticleEntry({
           doc: doc,
           entry: targets.resolvedTargets[ti],
+          preserveMatchingStoryFormatting: params.preserveMatchingStoryFormatting === true,
           allowContinuation: allowContinuation,
           maxCont: maxCont,
           heartbeatPath: heartbeatPath

@@ -399,7 +399,7 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
   const oldParagraphs = ['First paragraph old', 'Second paragraph kept', 'Third paragraph old'];
   const newParagraphs = ['First paragraph revised', 'Second paragraph kept', 'Third paragraph revised'];
   const ctx = await composeRunViaMcpAndCli(t, await buildMinimalDocx(oldParagraphs));
-  const popplerSearchDirs = await createPopplerFixture(ctx.root);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root, newParagraphs);
 
   const rwRepo = await createLeasedTestProjectRepository(ctx.root);
   await rwRepo.ensureInitialized();
@@ -461,4 +461,22 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
     const out = runCliCommand(ctx.root, [cmd, 'findings', JSON.stringify({ projectId: ctx.projectId, fileId: ctx.word.fileId, sourceSha256: ctx.word.sha256 })]);
     assert.equal(out.ok, true);
   }
+});
+
+test('production proof rejects an exported PDF when manuscript paragraphs are missing', async (t) => {
+  const ctx = await composeRunViaMcpAndCli(t);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root, ['Unrelated printable text']);
+  const options = { popplerSearchDirs, runner: createMockNativeRunner() };
+  const selection = { projectId: ctx.projectId, runRef: ctx.runRef };
+  for (let index = 0; index < 4; index += 1) {
+    const result = await advanceNativeStage(ctx.root, ctx.repo, selection, options);
+    assert.equal(result.record.status, 'completed');
+  }
+
+  await assert.rejects(
+    () => advanceNativeStage(ctx.root, ctx.repo, selection, options),
+    { code: 'PDF_TEXT_COVERAGE_FAILED' },
+  );
+  const state = await readNativeStageLedger(ctx.root, selection);
+  assert.equal(state?.stages.native_proof_render?.status, 'reconciliation-required');
 });

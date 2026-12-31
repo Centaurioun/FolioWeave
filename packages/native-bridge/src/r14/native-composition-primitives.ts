@@ -121,13 +121,17 @@ export interface ComposeMultiArticleBlockInput {
     readonly styleName?: string;
   }>;
   readonly rows?: ReadonlyArray<readonly string[]>;
-  readonly footnotes?: ReadonlyArray<{ readonly text: string }>;
+  readonly footnotes?: ReadonlyArray<{
+    readonly text: string;
+    readonly anchorUtf16: number;
+  }>;
 }
 
 export interface ComposeMultiArticleInput {
   readonly runDir: string;
   readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath?: string | null };
   readonly allowUnsaved?: boolean;
+  readonly preserveMatchingStoryFormatting?: boolean;
   readonly allowContinuationPages?: boolean;
   readonly maxContinuationPages?: number;
   readonly articles: ReadonlyArray<{
@@ -184,6 +188,7 @@ export async function composeMultiArticle(input: ComposeMultiArticleInput): Prom
       ...(input.targetDocument.filePath !== undefined ? { expectedPath: input.targetDocument.filePath } : {}),
       allowUnsaved: input.allowUnsaved ?? true,
       allowContinuationPages: input.allowContinuationPages ?? true,
+      ...(input.preserveMatchingStoryFormatting ? { preserveMatchingStoryFormatting: true } : {}),
       maxContinuationPages: input.maxContinuationPages ?? 8,
       articles: input.articles,
     },

@@ -8,6 +8,8 @@ import {
   type SemanticDocumentContext,
 } from '../../../../packages/contracts/src/index.ts';
 import { createOsascriptAppleEventRunner, type AppleEventScriptRunner } from '../../../../packages/native-bridge/src/appleevent-runner.ts';
+import { placeOrInspectImages, stageImages } from '../../../../packages/native-bridge/src/issue-images.ts';
+import { nativeImageSelection } from '../../native-image-selection.ts';
 import { evaluateLiveNativeBridgeStatus } from '../../../../packages/native-bridge/src/live-bridge-status.ts';
 import {
   adjustStoryFit,
@@ -256,6 +258,18 @@ async function compileComposeArticlePayloads(ctx: NativeStageContext) {
   return Promise.all(sorted.map((item) => compileSingleArticlePayload(ctx.repo, item)));
 }
 
+async function resolveAutomaticPlannedImages(ctx: NativeStageContext, layoutPath: string | null) {
+  const rows = ctx.plan.plannedImages ?? [];
+  if (rows.length === 0) return null;
+  if (!isExplicitAutoLocalMode(ctx.options.env ?? process.env)) {
+    throw new IssueError('NATIVE_IMAGE_PLACEMENT_REQUIRES_AUTO_LOCAL');
+  }
+  if (ctx.options.nativeDocumentId !== undefined || !layoutPath || !layoutPath.startsWith(ctx.runDir + path.sep)) {
+    throw new IssueError('NATIVE_IMAGE_DERIVATIVE_REQUIRED');
+  }
+  return nativeImageSelection(ctx.repo, ctx.plan, ctx.composition.idmlSourceFileId, await readFile(layoutPath), rows);
+}
+
 async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const storyChecks = buildStoryChecksFromReport(ctx.repo, ctx.plan, ctx.composition.idmlSourceFileId);
   if (storyChecks.some((c) => c.checkStatus !== 'verified-active')) {
@@ -263,11 +277,20 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
   }
   const articles = await compileComposeArticlePayloads(ctx);
   const targetDocument = await resolveOrOpenComposeTargetDocument(ctx, articles.map(a => a.targetStoryId));
+  const images = await resolveAutomaticPlannedImages(ctx, targetDocument.filePath);
+  if (images) {
+    await stageImages(ctx.runDir, images);
+    await placeOrInspectImages(ctx.runner, ctx.runDir, {
+      nativeDocumentId: targetDocument.nativeDocumentId,
+      filePath: null,
+    }, images);
+  }
   const receipt = await composeMultiArticle({
     runDir: ctx.runDir,
     targetDocument,
     allowContinuationPages: true,
     maxContinuationPages: 8,
+    preserveMatchingStoryFormatting: true,
     articles: articles.map(article => ({
       ...article, targetStoryAnchor: targetDocument.storyAnchors?.get(article.targetStoryId),
     })),
@@ -395,6 +418,11 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
   if (!Number.isSafeInteger(docId) || docId <= 0) {
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
+  const articles = await compileComposeArticlePayloads(ctx);
+  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.map(({ text }) => text));
+  if (!expectedTextParagraphs.some(text => text.trim())) {
+    throw new IssueError('NATIVE_PROOF_SOURCE_TEXT_MISSING');
+  }
   const inddPath = path.join(ctx.runDir, `derivative-${ctx.selection.runRef.slice(0, 12)}.indd`);
   const pdfPath = path.join(ctx.runDir, `proof-${ctx.selection.runRef.slice(0, 12)}.pdf`);
   const indd = await saveAndVerifyReopenInddDerivative({
@@ -406,6 +434,13 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     runner: ctx.runner,
   });
   const activeDocId = indd.reopenedNativeDocumentId ?? docId;
+  const images = await resolveAutomaticPlannedImages(ctx, ctx.ledger.stages.native_compose?.workingDocumentPath ?? null);
+  if (images) {
+    await placeOrInspectImages(ctx.runner, ctx.runDir, {
+      nativeDocumentId: activeDocId,
+      filePath: indd.derivativeInddPath,
+    }, images);
+  }
   const pdf = await exportNativePdfProof({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: activeDocId, filePath: indd.derivativeInddPath },
@@ -414,6 +449,10 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     jobId: ctx.composition.jobId,
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
+    expectedTextParagraphs,
+    // The article sequence is authoritative here. Folios, captions and other page
+    // furniture may also appear in the proof.
+    rejectUnexpectedText: false,
     ...(ctx.options.popplerSearchDirs ? { popplerSearchDirs: ctx.options.popplerSearchDirs } : {}),
     runner: ctx.runner,
   });
