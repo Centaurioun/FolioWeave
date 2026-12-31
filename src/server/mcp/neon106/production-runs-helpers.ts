@@ -5,7 +5,7 @@ import { buildIssueDraft } from '../../agent-proposal-actions.ts';
 import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
 import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
-import { advanceNativeStage, nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
+import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { bounded } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
@@ -371,29 +371,21 @@ async function advanceNativeControlledStep(
     end,
   });
   if (!canSubmit) return { kind: 'finish', view };
-  try {
-    const advanced = await advanceNativeStage(params.root, await params.read(), params.selection, {
-      expectedDigest,
+  return {
+    kind: 'finish',
+    view: {
+      ...view,
       stage,
-    });
-    proposed.add(stage);
-    const next = await nextRunStep(params.root, await params.read(), params.selection);
-    if (params.maxProposals <= proposed.size || advanced.record.status === 'failed' || advanced.record.status === 'rolled-back') {
-      return { kind: 'finish', view: { stage, nativeRecord: advanced.record, nextStage: advanced.nextStage } };
-    }
-    return { kind: 'continue', step: next };
-  } catch (error) {
-    const code = error instanceof IssueError ? error.message : 'NATIVE_STAGE_UNAVAILABLE';
-    return {
-      kind: 'finish',
-      view: {
-        ...view,
-        stage,
-        reason: code === 'NATIVE_HOST_UNAVAILABLE' ? 'native-host-unavailable' : code,
-        next: 'get_native_bridge_status',
-      },
-    };
-  }
+      expectedDigest,
+      reason: 'native-execution-approval-required',
+      next: 'advance_native_stage',
+      approvalRequired: true,
+      publicationApproved: false,
+      printReady: false,
+      message:
+        'Native Adobe InDesign stage execution cannot run automatically without an admitted ExecutionAuthorityStore grant. Create and approve an execution admission, then call advance_native_stage with executionRunId, admissionId, and actorId.',
+    },
+  };
 }
 
 async function advanceAwaitingEditorStep(

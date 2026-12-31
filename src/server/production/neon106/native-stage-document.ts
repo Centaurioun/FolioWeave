@@ -1,7 +1,7 @@
 import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -18,6 +18,7 @@ import {
 import { LocalArtifactStore } from '../../artifact-store.ts';
 import { IssueError } from '../issue.ts';
 import type { RetouchEditRecord } from './retouched-layout-helpers.ts';
+import { collectProtectedSourceFiles } from './native-stage-authority.ts';
 import type { NativeStageContext } from './native-stage-executor.ts';
 import type { NativeImageQcRecordSchema } from './native-run-stages.ts';
 
@@ -110,19 +111,55 @@ async function openTargetDocumentInNativeHost(params: {
   };
 }
 
+function isStrictlyInsideDir(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  if (!rel || rel.startsWith('..')) return false;
+  return !path.isAbsolute(rel);
+}
+
+async function resolveContainedRunDocumentPath(
+  runDir: string,
+  candidatePath: string,
+): Promise<string> {
+  if (!candidatePath || candidatePath.includes('\0') || !path.isAbsolute(candidatePath)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  const canonicalRunDir = await realpath(runDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  if (!isStrictlyInsideDir(canonicalRunDir, resolvedCandidate)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  const info = await lstat(resolvedCandidate).catch(() => null);
+  if (!info || info.isSymbolicLink() || !info.isFile()) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  const canonicalCandidate = await realpath(resolvedCandidate);
+  if (canonicalCandidate !== resolvedCandidate) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  if (!isStrictlyInsideDir(canonicalRunDir, canonicalCandidate)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  return canonicalCandidate;
+}
+
 export async function resolveOrOpenComposeTargetDocument(
   ctx: NativeStageContext,
   storyIds: readonly string[],
 ): Promise<TargetDocumentHandle> {
   if (ctx.options.nativeDocumentId !== undefined) {
-    const filePath = ctx.options.nativeDocumentPath;
+    const filePath =
+      ctx.options.nativeDocumentPath !== undefined
+        ? ctx.options.nativeDocumentPath
+        : (ctx.ledger.stages.native_compose?.workingDocumentPath ?? null);
     if (filePath) {
-      const checked = await verifyAndHashRegularFile(filePath);
+      const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, filePath);
+      const checked = await verifyAndHashRegularFile(containedPath);
       return { nativeDocumentId: String(ctx.options.nativeDocumentId), filePath: checked.canonicalPath };
     }
     return {
       nativeDocumentId: String(ctx.options.nativeDocumentId),
-      filePath: filePath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null,
+      filePath: null,
     };
   }
   if (!ctx.composition.derivativeArtifactId) {
@@ -157,13 +194,15 @@ export async function resolveTargetDocumentForStage(
       : (prevProof?.derivativeInddPath ?? prevCompose?.workingDocumentPath ?? null);
   if (docId !== undefined && docId !== null && String(docId).trim().length > 0) {
     if (docPath) {
-      const checked = await verifyAndHashRegularFile(docPath);
+      const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
+      const checked = await verifyAndHashRegularFile(containedPath);
       return { nativeDocumentId: String(docId), filePath: checked.canonicalPath };
     }
     return { nativeDocumentId: String(docId), filePath: null };
   }
   if (docPath) {
-    const checked = await verifyAndHashRegularFile(docPath);
+    const containedPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
+    const checked = await verifyAndHashRegularFile(containedPath);
     return openTargetDocumentInNativeHost({
       runDir: ctx.runDir,
       runner: ctx.runner,
@@ -411,12 +450,21 @@ export async function executeAllSelectiveRevisions(
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
   const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
+  const sourceFilesToProtect = await collectProtectedSourceFiles({
+    root: ctx.root,
+    repo: ctx.repo,
+    plan: ctx.plan,
+    composition: ctx.composition,
+    ledger: ctx.ledger,
+    targetDocumentPath: targetDoc.filePath,
+    destinationInddPath: revisedInddPath,
+  });
   const revisedIndd = await saveAndVerifyReopenInddDerivative({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
     allowUnsavedTarget: targetDoc.filePath === null,
     destinationInddPath: revisedInddPath,
-    sourceFilesToProtect: [],
+    sourceFilesToProtect,
     runner: ctx.runner,
   });
 

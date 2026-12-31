@@ -23,7 +23,14 @@ import { isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 
+const AuthorityIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/);
+
 const ADVANCE_NATIVE_STAGE_SCHEMA = RunSelection.extend({
+  executionRunId: AuthorityIdSchema,
+  admissionId: AuthorityIdSchema,
+  actorId: AuthorityIdSchema,
+  claimId: AuthorityIdSchema.optional(),
+  approvalSignature: ProposalHash.optional(),
   expectedDigest: ProposalHash.optional(),
   stage: z.enum(NATIVE_RUN_STEPS).optional(),
   allowLaunch: z.boolean().default(false),
@@ -175,6 +182,11 @@ export function registerNativeStageExecutionTools(
     async (input) => {
       try {
         const {
+          executionRunId,
+          admissionId,
+          actorId,
+          claimId,
+          approvalSignature,
           expectedDigest,
           stage,
           allowLaunch,
@@ -186,6 +198,11 @@ export function registerNativeStageExecutionTools(
           ...selection
         } = input;
         const result = await advanceNativeStage(settings.root, await read(), selection, {
+          executionRunId,
+          admissionId,
+          actorId,
+          claimId,
+          approvalSignature,
           expectedDigest,
           stage,
           allowLaunch,

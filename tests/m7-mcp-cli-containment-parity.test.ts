@@ -32,6 +32,10 @@ import {
 import { NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS } from '../src/server/production/neon106/run-storage.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
+import {
+  provisionNativeStageGrant,
+  withSerializedNativeHostTestLock,
+} from './helpers/m7-native-authority-fixture.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 async function setupSeededWorkspace(t: test.TestContext, prefix: string) {
@@ -370,25 +374,53 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(nextView.readyForNativeStage, true);
   assert.equal(nextView.nativeLayoutVerified, false);
 
-  const hostUnavailable = await mcpClient.callTool({
-    name: 'advance_native_stage',
-    arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
-  });
-  assert.equal(hostUnavailable.isError, true);
-  assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
-
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
-  const popplerSearchDirs = await createPopplerFixture(root);
-  const mockRunner = createMockNativeRunner();
-  for (const expectedStage of ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const) {
-    const advanced = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner });
-    assert.equal(advanced.stage, expectedStage);
-    assert.equal(advanced.record.status, 'completed');
-  }
-  await assert.rejects(() => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
-  const explicitSkip = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner, stage: 'three_way_revision' });
-  assert.equal(explicitSkip.record.status, 'skipped');
+  const run2Selection = { projectId: project.projectId, runRef: runRef2 };
+
+  await withSerializedNativeHostTestLock(async () => {
+    const missingAuthorityReply = await mcpClient.callTool({
+      name: 'advance_native_stage',
+      arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
+    });
+    assert.equal(missingAuthorityReply.isError, true);
+
+    const hostCheckGrant = await provisionNativeStageGrant({
+      root,
+      repo,
+      selection: run2Selection,
+      stage: 'native_compose',
+    });
+    const hostUnavailable = await mcpClient.callTool({
+      name: 'advance_native_stage',
+      arguments: {
+        projectId: project.projectId,
+        runRef: runRef2,
+        executionRunId: hostCheckGrant.executionRunId,
+        admissionId: hostCheckGrant.admissionId,
+        actorId: hostCheckGrant.actorId,
+        approvalSignature: hostCheckGrant.approvalSignature,
+        expectedDigest: nextView.expectedDigest,
+      },
+    });
+    assert.equal(hostUnavailable.isError, true);
+    assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
+
+    const popplerSearchDirs = await createPopplerFixture(root);
+    const mockRunner = createMockNativeRunner();
+    for (const expectedStage of ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const) {
+      const grant = await provisionNativeStageGrant({ root, repo, selection: run2Selection, stage: expectedStage });
+      const advanced = await advanceNativeStage(root, repo, run2Selection, { ...grant, popplerSearchDirs, runner: mockRunner });
+      assert.equal(advanced.stage, expectedStage);
+      assert.equal(advanced.record.status, 'completed');
+      assert.equal(advanced.record.executionRunId, grant.executionRunId);
+      assert.equal(advanced.record.jobId, grant.nativeJobId);
+    }
+    await assert.rejects(() => advanceNativeStage(root, repo, run2Selection, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
+    const skipGrant = await provisionNativeStageGrant({ root, repo, selection: run2Selection, stage: 'three_way_revision' });
+    const explicitSkip = await advanceNativeStage(root, repo, run2Selection, { ...skipGrant, popplerSearchDirs, runner: mockRunner, stage: 'three_way_revision' });
+    assert.equal(explicitSkip.record.status, 'skipped');
+  });
 
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(stagesInspection.nextNativeStage, null);
