@@ -34,6 +34,62 @@ export interface DocxLedgerProjectionResult {
   omittedEmptyParagraphCount: number;
 }
 
+export interface SpacerCandidateBlock {
+  kind: string;
+  text: string;
+  runs?: readonly unknown[];
+  revisions?: readonly unknown[];
+  media?: readonly unknown[];
+  noteReferences?: readonly unknown[];
+  hyperlinks?: readonly unknown[];
+  fieldReferences?: readonly unknown[];
+  classification: string;
+  unsupportedConstructs: readonly string[];
+}
+
+const METADATA_ONLY_CONSTRUCT_PREFIXES = [
+  'paragraph-property:',
+  'run-property:',
+  'run-formatting-explicit-off-toggle:',
+] as const;
+
+const METADATA_ONLY_EXACT_CONSTRUCTS = new Set([
+  'rendered-page-break-hint',
+  'unhandled-word-element:w:proofErr',
+  'unhandled-word-element:w:bookmarkStart',
+  'unhandled-word-element:w:bookmarkEnd',
+  'unhandled-word-element:w:pPr',
+  'unhandled-word-element:w:rPr',
+]);
+
+/**
+ * Returns `true` when an unsupported-construct marker on an empty paragraph
+ * represents formatting/cursor/pagination metadata rather than dropped content.
+ */
+export function isMetadataOnlySpacerConstruct(construct: string): boolean {
+  if (METADATA_ONLY_EXACT_CONSTRUCTS.has(construct)) return true;
+  return METADATA_ONLY_CONSTRUCT_PREFIXES.some((prefix) => construct.startsWith(prefix));
+}
+
+/**
+ * Returns `true` when a compiled/IR paragraph carries no authored text, runs,
+ * revisions, media, notes, links, or fields, and any recorded constructs are
+ * strictly paragraph/run/cursor metadata (preserving spacer placement review).
+ */
+export function isMetadataOnlySpacerBlock(block: SpacerCandidateBlock): boolean {
+  if (block.kind !== 'paragraph' || block.classification === 'unsupported') return false;
+  const hasPayload = [
+    block.text.length,
+    block.runs?.length ?? 0,
+    block.revisions?.length ?? 0,
+    block.media?.length ?? 0,
+    block.noteReferences?.length ?? 0,
+    block.hyperlinks?.length ?? 0,
+    block.fieldReferences?.length ?? 0,
+  ].some((count) => count > 0);
+  return !hasPayload && block.unsupportedConstructs.every(isMetadataOnlySpacerConstruct);
+}
+
 /**
  * Shared empty-paragraph filter predicate used by both `parseDocxBuffer`
  * and `DocxContentLedger` projection so ingest and overflow agree on which
@@ -85,6 +141,75 @@ export function formatDocxSourceBlockId(projectedIndex: number): string {
   return `block-${projectedIndex + 1}`;
 }
 
+const EXACT_ROLE_MAP: ReadonlyMap<string, { role: EditorialFlowBlockRole; headingLevel: number | null }> = new Map([
+  ['title', { role: 'headline', headingLevel: 1 }],
+  ['baslik', { role: 'headline', headingLevel: 1 }],
+  ['headline', { role: 'headline', headingLevel: 1 }],
+  ['subtitle', { role: 'subtitle', headingLevel: 2 }],
+  ['deck', { role: 'subtitle', headingLevel: 2 }],
+  ['dek', { role: 'subtitle', headingLevel: 2 }],
+]);
+
+const COLLAPSED_ROLE_MAP: ReadonlyMap<string, { role: EditorialFlowBlockRole; headingLevel: number | null }> = new Map([
+  ['anabaslik', { role: 'headline', headingLevel: 1 }],
+  ['altbaslik', { role: 'subtitle', headingLevel: 2 }],
+  ['arabaslik', { role: 'heading', headingLevel: 2 }],
+]);
+
+const KEYWORD_ROLE_MATCHERS: ReadonlyArray<{
+  role: EditorialFlowBlockRole;
+  normalized?: readonly string[];
+  collapsed?: readonly string[];
+}> = [
+  { role: 'byline', normalized: ['byline', 'author', 'yazar', 'imza'] },
+  { role: 'pullQuote', normalized: ['quote', 'alinti'], collapsed: ['pullquote'] },
+  { role: 'caption', normalized: ['caption', 'figure'], collapsed: ['resimalti', 'altyazi', 'fotografalti'] },
+  { role: 'lead', normalized: ['lead', 'spot'] },
+];
+
+function matchHeadingLevel(normalized: string): number | null {
+  const match =
+    normalized.match(/heading\s*([1-6])/) ||
+    normalized.match(/^h([1-6])$/) ||
+    normalized.match(/^baslik\s*([1-6])$/);
+  return match ? Number(match[1]) : null;
+}
+
+function inferRoleFromStyleName(
+  normalized: string,
+  collapsed: string,
+  nonEmptyParagraphIndex: number,
+): { role: EditorialFlowBlockRole; headingLevel: number | null } | null {
+  const exact = EXACT_ROLE_MAP.get(normalized) ?? COLLAPSED_ROLE_MAP.get(collapsed);
+  if (exact) return exact;
+  for (const matcher of KEYWORD_ROLE_MATCHERS) {
+    const matchedNorm = matcher.normalized?.some((k) => normalized.includes(k)) ?? false;
+    const matchedColl = matcher.collapsed?.some((k) => collapsed.includes(k)) ?? false;
+    if (matchedNorm || matchedColl) return { role: matcher.role, headingLevel: null };
+  }
+  const level = matchHeadingLevel(normalized);
+  if (level === null) return null;
+  return level === 1 && nonEmptyParagraphIndex === 0
+    ? { role: 'headline', headingLevel: 1 }
+    : { role: 'heading', headingLevel: level };
+}
+
+function inferRoleFromLeadingPosition(
+  trimmed: string,
+  nonEmptyParagraphIndex: number,
+): { role: EditorialFlowBlockRole; headingLevel: number | null } | null {
+  if (!trimmed) return null;
+  if (nonEmptyParagraphIndex === 0 && trimmed.length <= 160) {
+    return { role: 'headline', headingLevel: 1 };
+  }
+  if (nonEmptyParagraphIndex !== 1 || trimmed.length > 90) return null;
+  const bylinePrefix = /^(söyleşi|röportaj|yazı|metin|fotoğraf|hazırlayan|by)\s*[:—-]/i.test(trimmed);
+  if (bylinePrefix || trimmed.split(/\s+/).length <= 6) {
+    return { role: 'byline', headingLevel: null };
+  }
+  return null;
+}
+
 /**
  * Deterministic, locale-independent role and heading inference shared by
  * `parseDocxBuffer` and `composeOverflowSafeV1`.
@@ -94,63 +219,16 @@ export function inferDocxParagraphRoleAndHeading(
   text: string,
   nonEmptyParagraphIndex: number
 ): { role: EditorialFlowBlockRole; headingLevel: number | null } {
-  const s = normalizeStyleName(styleVal);
-  const collapsed = collapseStyleName(styleVal);
-  const trimmedForHeuristic = text.trim();
-  if (s === 'title' || s === 'baslik' || collapsed === 'anabaslik' || s === 'headline') {
-    return { role: 'headline', headingLevel: 1 };
-  }
-  if (s === 'subtitle' || collapsed === 'altbaslik' || s === 'deck' || s === 'dek') {
-    return { role: 'subtitle', headingLevel: 2 };
-  }
-  if (collapsed === 'arabaslik') {
-    return { role: 'heading', headingLevel: 2 };
-  }
-  if (s.includes('byline') || s.includes('author') || s.includes('yazar') || s.includes('imza')) {
-    return { role: 'byline', headingLevel: null };
-  }
-  if (s.includes('quote') || s.includes('alinti') || collapsed.includes('pullquote')) {
-    return { role: 'pullQuote', headingLevel: null };
-  }
-  if (
-    s.includes('caption') ||
-    collapsed.includes('resimalti') ||
-    collapsed.includes('altyazi') ||
-    collapsed.includes('fotografalti') ||
-    s.includes('figure')
-  ) {
-    return { role: 'caption', headingLevel: null };
-  }
-  if (s.includes('lead') || s.includes('spot')) {
-    return { role: 'lead', headingLevel: null };
-  }
-  const headingMatch = s.match(/heading\s*([1-6])/) || s.match(/^h([1-6])$/);
-  if (headingMatch) {
-    const level = Number(headingMatch[1]);
-    if (level === 1 && nonEmptyParagraphIndex === 0) {
-      return { role: 'headline', headingLevel: 1 };
-    }
-    return { role: 'heading', headingLevel: level };
-  }
-
-  if (
-    nonEmptyParagraphIndex === 0 &&
-    trimmedForHeuristic.length > 0 &&
-    trimmedForHeuristic.length <= 160
-  ) {
-    return { role: 'headline', headingLevel: 1 };
-  }
-  if (
-    nonEmptyParagraphIndex === 1 &&
-    trimmedForHeuristic.length > 0 &&
-    trimmedForHeuristic.length <= 90 &&
-    (/^(söyleşi|röportaj|yazı|metin|fotoğraf|hazırlayan|by)\s*[:—-]/i.test(trimmedForHeuristic) ||
-      trimmedForHeuristic.split(/\s+/).length <= 6)
-  ) {
-    return { role: 'byline', headingLevel: null };
-  }
-
-  return { role: 'body', headingLevel: null };
+  const fromStyle = inferRoleFromStyleName(
+    normalizeStyleName(styleVal),
+    collapseStyleName(styleVal),
+    nonEmptyParagraphIndex,
+  );
+  if (fromStyle) return fromStyle;
+  return inferRoleFromLeadingPosition(text.trim(), nonEmptyParagraphIndex) ?? {
+    role: 'body',
+    headingLevel: null,
+  };
 }
 
 /**

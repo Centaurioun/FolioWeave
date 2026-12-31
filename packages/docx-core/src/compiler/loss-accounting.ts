@@ -1,8 +1,12 @@
-import type { DocxContentLedger, ContentLedgerBlock } from '../content-ledger.ts';
+import type { DocxContentLedger } from '../content-ledger.ts';
 import type { DocxNotePlacementPreparation } from '../note-preparation.ts';
 import type { DocxMediaLibrary } from '../media-preparation.ts';
+import { isUnsupportedConstructFlag } from '../ooxml-traversal.ts';
 import type {
   DocxFidelityBlock,
+  DocxFidelityFieldReference,
+  DocxFidelityParagraphBlock,
+  DocxFidelityTableBlock,
   DocxLossAccountingReport,
   DocxLossFinding,
   DocxLossSummary,
@@ -13,6 +17,48 @@ export interface LossAccountingInput {
   blocks: DocxFidelityBlock[];
   notes: DocxNotePlacementPreparation;
   mediaLibrary: DocxMediaLibrary;
+}
+
+const BENIGN_NOTE_CONSTRUCT_EXACT = new Set([
+  'unhandled-word-element:w:footnoteRef',
+  'unhandled-word-element:w:endnoteRef',
+  'unhandled-word-element:w:proofErr',
+  'rendered-page-break-hint',
+  'hyperlink',
+  'hyperlink-not-representable-in-native-placement',
+  'hyperlink-relationship-ambiguous',
+  'hyperlink-relationship-type-mismatch',
+  'hyperlink-target-unresolved',
+  'simple-field-instruction',
+  'tracked-insertion',
+  'tracked-deletion',
+  'embedded-image-reference',
+  'symbol-font-dependent-character',
+  'positional-tab-layout',
+  'unlinked-note',
+]);
+
+function isBenignNoteConstruct(construct: string): boolean {
+  if (BENIGN_NOTE_CONSTRUCT_EXACT.has(construct)) return true;
+  if (isUnsupportedConstructFlag(construct)) return false;
+  return (
+    construct.startsWith('paragraph-property:') ||
+    construct.startsWith('run-property:') ||
+    construct.startsWith('character-style:') ||
+    construct.startsWith('character-style-not-representable-in-native-placement:') ||
+    construct.startsWith('run-formatting-explicit-off-toggle:') ||
+    construct.startsWith('layout-break:')
+  );
+}
+
+function isNoteContentHardUnsupported(
+  ledger: DocxContentLedger,
+  kind: 'footnote' | 'endnote',
+  noteId: string,
+): boolean {
+  const note = ledger.notes.find((n) => n.kind === kind && n.id === noteId);
+  if (!note) return true;
+  return !note.unsupportedConstructs.every(isBenignNoteConstruct);
 }
 
 function deduplicateFindings(findings: DocxLossFinding[]): DocxLossFinding[] {
@@ -28,22 +74,19 @@ function deduplicateFindings(findings: DocxLossFinding[]): DocxLossFinding[] {
   return output;
 }
 
-export function generateDocxLossReport(input: LossAccountingInput): DocxLossAccountingReport {
-  const { ledger, blocks, notes, mediaLibrary } = input;
-  const findings: DocxLossFinding[] = [];
-
-  // 1. Findings from ledger-level unsupported constructs
+function appendLedgerFindings(
+  ledger: DocxContentLedger,
+  blocks: readonly DocxFidelityBlock[],
+  findings: DocxLossFinding[],
+): void {
   for (const item of ledger.unsupportedConstructs) {
     let disposition = item.disposition;
     if (item.construct.startsWith('merged-or-spanned-table-cell:')) {
-      const tableBlock = blocks.find(
-        (b) => b.kind === 'table' && item.sourcePath.startsWith(b.sourcePath),
-      );
+      const tableBlock = blocks.find((b) => b.kind === 'table' && item.sourcePath.startsWith(b.sourcePath));
       if (tableBlock && tableBlock.kind === 'table' && tableBlock.classification !== 'unsupported') {
         disposition = 'review-required';
       }
     }
-
     findings.push({
       sourcePath: item.sourcePath,
       blockId: null,
@@ -53,173 +96,99 @@ export function generateDocxLossReport(input: LossAccountingInput): DocxLossAcco
       evidenceText: item.evidenceText ?? null,
     });
   }
+}
 
-  // 2. Findings from blocks (paragraphs, tables, unsupported blocks)
-  let supportedBlocks = 0;
-  let reviewRequiredBlocks = 0;
-  let unsupportedBlocks = 0;
+function fieldFindingDisposition(field: DocxFidelityFieldReference): DocxLossFinding['disposition'] {
+  return field.classification === 'unsupported' ? 'unsupported' : 'review-required';
+}
 
-  let totalCharacters = 0;
-  let preservedCharacters = 0;
-  let reviewRequiredCharacters = 0;
-  let unsupportedCharacters = 0;
-  let totalCodePoints = 0;
+function fieldFindingReason(field: DocxFidelityFieldReference): string {
+  if (field.classification === 'unsupported') return field.reason ?? 'Desteklenmeyen alan kodu (field instruction)';
+  if (field.classification === 'review-required') return field.reason ?? 'İnceleme gerektiren alan kodu (ör. yer imi başvurusu)';
+  return 'Field text is preserved, but its target and field semantics are not representable by the native placement contract.';
+}
 
-  let tableCount = 0;
-  let fieldReferenceCount = 0;
-
-  for (const block of blocks) {
-    const charLen = block.text.length;
-    const codePointLen = Array.from(block.text).length;
-    totalCharacters += charLen;
-    totalCodePoints += codePointLen;
-
-    if (block.kind === 'paragraph') {
-      fieldReferenceCount += block.fieldReferences.length;
-
-      // Preserve detailed inline fidelity in the IR while explicitly recording
-      // constructs that the native placement block cannot carry.
-      for (const run of block.runs) {
-        if (run.formatting.characterStyle !== null) {
-          findings.push({
-            sourcePath: block.sourcePath,
-            blockId: block.id,
-            construct: `character-style:${run.formatting.characterStyle}`,
-            disposition: 'review-required',
-            reason: 'Character style is preserved in the fidelity IR but is not representable by the native placement contract.',
-            evidenceText: run.text || null,
-          });
-        }
-      }
-
-      for (const hyperlink of block.hyperlinks) {
-        findings.push({
-          sourcePath: hyperlink.sourcePath,
-          blockId: block.id,
-          construct: 'hyperlink',
-          disposition: 'review-required',
-          reason: 'Hyperlink target and range are preserved in the fidelity IR but are not representable by the native placement contract.',
-          evidenceText: hyperlink.displayText || null,
-        });
-      }
-
-      // Check paragraph classification
-      if (block.classification === 'unsupported') {
-        unsupportedBlocks += 1;
-        unsupportedCharacters += charLen;
-        for (const construct of block.unsupportedConstructs) {
-          findings.push({
-            sourcePath: block.sourcePath,
-            blockId: block.id,
-            construct,
-            disposition: 'unsupported',
-            reason: `Paragrafta desteklenmeyen yapı tespit edildi: ${construct}`,
-            evidenceText: block.text || null,
-          });
-        }
-      } else if (block.classification === 'review-required') {
-        reviewRequiredBlocks += 1;
-        reviewRequiredCharacters += charLen;
-        for (const construct of block.unsupportedConstructs) {
-          findings.push({
-            sourcePath: block.sourcePath,
-            blockId: block.id,
-            construct,
-            disposition: 'review-required',
-            reason: `Paragrafta inceleme gerektiren yapı tespit edildi: ${construct}`,
-            evidenceText: block.text || null,
-          });
-        }
-      } else {
-        supportedBlocks += 1;
-        preservedCharacters += charLen;
-      }
-
-      // Check field references within paragraph
-      for (const field of block.fieldReferences) {
-        if (field.classification === 'unsupported') {
-          findings.push({
-            sourcePath: field.sourcePath,
-            blockId: block.id,
-            construct: `field:${field.kind}`,
-            disposition: 'unsupported',
-            reason: field.reason ?? 'Desteklenmeyen alan kodu (field instruction)',
-            evidenceText: field.displayText || null,
-          });
-        } else if (field.classification === 'review-required') {
-          findings.push({
-            sourcePath: field.sourcePath,
-            blockId: block.id,
-            construct: `field:${field.kind}`,
-            disposition: 'review-required',
-            reason: field.reason ?? 'İnceleme gerektiren alan kodu (ör. yer imi başvurusu)',
-            evidenceText: field.displayText || null,
-          });
-        } else {
-          // Supported field text can be placed as plain text, but the native
-          // block cannot preserve its target or field semantics.
-          findings.push({
-            sourcePath: field.sourcePath,
-            blockId: block.id,
-            construct: `field:${field.kind}`,
-            disposition: 'review-required',
-            reason: 'Field text is preserved, but its target and field semantics are not representable by the native placement contract.',
-            evidenceText: field.displayText || null,
-          });
-        }
-      }
-    } else if (block.kind === 'table') {
-      tableCount += 1;
-      if (block.classification === 'unsupported') {
-        unsupportedBlocks += 1;
-        unsupportedCharacters += charLen;
-      } else {
-        // Tables are marked 'preparation-ready' or 'review-required' structurally,
-        // but require review for native placement.
-        reviewRequiredBlocks += 1;
-        reviewRequiredCharacters += charLen;
-      }
-
-      for (const construct of block.unsupportedConstructs) {
-        const isUnsupported =
-          block.classification === 'unsupported' ||
-          construct.startsWith('table-xml-') ||
-          construct.startsWith('invalid-') ||
-          construct.startsWith('duplicate-') ||
-          construct.includes('mismatch') ||
-          construct.includes('exceeded') ||
-          construct.includes('unsafe');
-
-        findings.push({
-          sourcePath: block.sourcePath,
-          blockId: block.id,
-          construct,
-          disposition: isUnsupported ? 'unsupported' : 'review-required',
-          reason: `Tablo yapısında ${isUnsupported ? 'desteklenmeyen' : 'inceleme gerektiren'} yapı: ${construct}`,
-          evidenceText: block.text || null,
-        });
-      }
-    } else if (block.kind === 'unsupported') {
-      unsupportedBlocks += 1;
-      unsupportedCharacters += charLen;
+function appendParagraphFindings(block: DocxFidelityParagraphBlock, findings: DocxLossFinding[]): void {
+  for (const run of block.runs) {
+    if (run.formatting.characterStyle === null) continue;
+    findings.push({
+      sourcePath: block.sourcePath,
+      blockId: block.id,
+      construct: `character-style:${run.formatting.characterStyle}`,
+      disposition: 'review-required',
+      reason: 'Character style is preserved in the fidelity IR but is not representable by the native placement contract.',
+      evidenceText: run.text || null,
+    });
+  }
+  for (const hyperlink of block.hyperlinks) {
+    findings.push({
+      sourcePath: hyperlink.sourcePath,
+      blockId: block.id,
+      construct: 'hyperlink',
+      disposition: 'review-required',
+      reason: 'Hyperlink target and range are preserved in the fidelity IR but are not representable by the native placement contract.',
+      evidenceText: hyperlink.displayText || null,
+    });
+  }
+  if (block.classification !== 'supported-text') {
+    const disposition = block.classification === 'unsupported' ? 'unsupported' : 'review-required';
+    const label = disposition === 'unsupported' ? 'desteklenmeyen' : 'inceleme gerektiren';
+    for (const construct of block.unsupportedConstructs) {
       findings.push({
         sourcePath: block.sourcePath,
         blockId: block.id,
-        construct: block.construct,
-        disposition: 'unsupported',
-        reason: `Desteklenmeyen gövde bloğu: ${block.construct}`,
-        evidenceText: block.evidenceText ?? block.text ?? null,
+        construct,
+        disposition,
+        reason: `Paragrafta ${label} yapı tespit edildi: ${construct}`,
+        evidenceText: block.text || null,
       });
     }
   }
+  for (const field of block.fieldReferences) {
+    findings.push({
+      sourcePath: field.sourcePath,
+      blockId: block.id,
+      construct: `field:${field.kind}`,
+      disposition: fieldFindingDisposition(field),
+      reason: fieldFindingReason(field),
+      evidenceText: field.displayText || null,
+    });
+  }
+}
 
-  // 3. Findings from notes
+const TABLE_UNSUPPORTED_PREFIXES = ['table-xml-', 'invalid-', 'duplicate-'] as const;
+const TABLE_UNSUPPORTED_SUBSTRINGS = ['mismatch', 'exceeded', 'unsafe'] as const;
+
+function isHardUnsupportedTableConstruct(tableClass: DocxFidelityTableBlock['classification'], construct: string): boolean {
+  if (tableClass === 'unsupported') return true;
+  if (TABLE_UNSUPPORTED_PREFIXES.some((prefix) => construct.startsWith(prefix))) return true;
+  return TABLE_UNSUPPORTED_SUBSTRINGS.some((sub) => construct.includes(sub));
+}
+
+function appendTableFindings(block: DocxFidelityTableBlock, findings: DocxLossFinding[]): void {
+  for (const construct of block.unsupportedConstructs) {
+    const isUnsupported = isHardUnsupportedTableConstruct(block.classification, construct);
+    findings.push({
+      sourcePath: block.sourcePath,
+      blockId: block.id,
+      construct,
+      disposition: isUnsupported ? 'unsupported' : 'review-required',
+      reason: `Tablo yapısında ${isUnsupported ? 'desteklenmeyen' : 'inceleme gerektiren'} yapı: ${construct}`,
+      evidenceText: block.text || null,
+    });
+  }
+}
+
+function appendNoteFindings(
+  ledger: DocxContentLedger,
+  notes: DocxNotePlacementPreparation,
+  findings: DocxLossFinding[],
+): void {
   for (const issue of notes.issues) {
     const isUnsupported =
       issue.code === 'invalid-note-anchor' ||
-      issue.code === 'unsupported-note-content' ||
-      issue.code === 'nested-note-reference';
-
+      issue.code === 'nested-note-reference' ||
+      (issue.code === 'unsupported-note-content' && isNoteContentHardUnsupported(ledger, issue.kind, issue.noteId));
     findings.push({
       sourcePath: issue.sourcePath,
       blockId: null,
@@ -229,64 +198,115 @@ export function generateDocxLossReport(input: LossAccountingInput): DocxLossAcco
       evidenceText: null,
     });
   }
+}
 
-  // 4. Findings from media library
+const MEDIA_HARD_UNSUPPORTED = new Set([
+  'asset-metadata-conflict',
+  'asset-byte-length-invalid',
+  'image-content-type-unsupported',
+  'relationship-unresolved',
+]);
+
+function appendMediaFindings(mediaLibrary: DocxMediaLibrary, findings: DocxLossFinding[]): void {
   for (const asset of mediaLibrary.assets) {
-    if (asset.preparationStatus === 'blocked') {
-      for (const reason of asset.blockedReasons) {
-        const isUnsupported =
-          reason === 'asset-metadata-conflict' ||
-          reason === 'asset-byte-length-invalid' ||
-          reason === 'image-content-type-unsupported' ||
-          reason === 'relationship-unresolved';
-
-        const occurrence = asset.occurrences[0];
-        findings.push({
-          sourcePath: occurrence ? occurrence.sourcePath : `word/media/${asset.id}`,
-          blockId: occurrence ? occurrence.sourceBlockId : null,
-          construct: `media:${reason}`,
-          disposition: isUnsupported ? 'unsupported' : 'review-required',
-          reason: `Görsel varlığı engellendi: ${reason} (Varlık: ${asset.id})`,
-          evidenceText: asset.captions[0]?.text ?? null,
-        });
-      }
+    if (asset.preparationStatus !== 'blocked') continue;
+    for (const reason of asset.blockedReasons) {
+      const occurrence = asset.occurrences[0];
+      findings.push({
+        sourcePath: occurrence ? occurrence.sourcePath : `word/media/${asset.id}`,
+        blockId: occurrence ? occurrence.sourceBlockId : null,
+        construct: `media:${reason}`,
+        disposition: MEDIA_HARD_UNSUPPORTED.has(reason) ? 'unsupported' : 'review-required',
+        reason: `Görsel varlığı engellendi: ${reason} (Varlık: ${asset.id})`,
+        evidenceText: asset.captions[0]?.text ?? null,
+      });
     }
   }
+}
 
-  // 5. Compute overall disposition (fail-closed)
+function accumulateBlockStats(blocks: readonly DocxFidelityBlock[], findings: DocxLossFinding[]) {
+  const stats = {
+    supportedBlocks: 0, reviewRequiredBlocks: 0, unsupportedBlocks: 0,
+    totalCharacters: 0, preservedCharacters: 0, reviewRequiredCharacters: 0,
+    unsupportedCharacters: 0, totalCodePoints: 0, tableCount: 0, fieldReferenceCount: 0,
+  };
+  for (const block of blocks) {
+    const charLen = block.text.length;
+    stats.totalCharacters += charLen;
+    stats.totalCodePoints += Array.from(block.text).length;
+    if (block.kind === 'paragraph') {
+      stats.fieldReferenceCount += block.fieldReferences.length;
+      appendParagraphFindings(block, findings);
+      if (block.classification === 'unsupported') {
+        stats.unsupportedBlocks += 1;
+        stats.unsupportedCharacters += charLen;
+      } else if (block.classification === 'review-required') {
+        stats.reviewRequiredBlocks += 1;
+        stats.reviewRequiredCharacters += charLen;
+      } else {
+        stats.supportedBlocks += 1;
+        stats.preservedCharacters += charLen;
+      }
+      continue;
+    }
+    if (block.kind === 'table') {
+      stats.tableCount += 1;
+      appendTableFindings(block, findings);
+      if (block.classification === 'unsupported') {
+        stats.unsupportedBlocks += 1;
+        stats.unsupportedCharacters += charLen;
+      } else {
+        stats.reviewRequiredBlocks += 1;
+        stats.reviewRequiredCharacters += charLen;
+      }
+      continue;
+    }
+    stats.unsupportedBlocks += 1;
+    stats.unsupportedCharacters += charLen;
+    findings.push({
+      sourcePath: block.sourcePath,
+      blockId: block.id,
+      construct: block.construct,
+      disposition: 'unsupported',
+      reason: `Desteklenmeyen gövde bloğu: ${block.construct}`,
+      evidenceText: block.evidenceText ?? block.text ?? null,
+    });
+  }
+  return stats;
+}
+
+export function generateDocxLossReport(input: LossAccountingInput): DocxLossAccountingReport {
+  const { ledger, blocks, notes, mediaLibrary } = input;
+  const findings: DocxLossFinding[] = [];
+  appendLedgerFindings(ledger, blocks, findings);
+  const stats = accumulateBlockStats(blocks, findings);
+  appendNoteFindings(ledger, notes, findings);
+  appendMediaFindings(mediaLibrary, findings);
+
   const uniqueFindings = deduplicateFindings(findings);
-  const hasUnsupported =
-    unsupportedBlocks > 0 ||
-    uniqueFindings.some((f) => f.disposition === 'unsupported');
-
-  const hasReviewRequired =
-    reviewRequiredBlocks > 0 ||
-    uniqueFindings.some((f) => f.disposition === 'review-required');
-
+  const hasUnsupported = stats.unsupportedBlocks > 0 || uniqueFindings.some((f) => f.disposition === 'unsupported');
+  const hasReviewRequired = stats.reviewRequiredBlocks > 0 || uniqueFindings.some((f) => f.disposition === 'review-required');
   const overallDisposition: 'supported' | 'review-required' | 'unsupported' = hasUnsupported
     ? 'unsupported'
     : hasReviewRequired
-    ? 'review-required'
-    : 'supported';
-
-  const footnoteCount = notes.definitions.filter((d) => d.kind === 'footnote').length;
-  const endnoteCount = notes.definitions.filter((d) => d.kind === 'endnote').length;
+      ? 'review-required'
+      : 'supported';
 
   const summary: DocxLossSummary = {
     totalSourceBlocks: blocks.length,
-    supportedBlocks,
-    reviewRequiredBlocks,
-    unsupportedBlocks,
-    totalCharacters,
-    preservedCharacters,
-    reviewRequiredCharacters,
-    unsupportedCharacters,
-    totalCodePoints,
-    tableCount,
-    footnoteCount,
-    endnoteCount,
+    supportedBlocks: stats.supportedBlocks,
+    reviewRequiredBlocks: stats.reviewRequiredBlocks,
+    unsupportedBlocks: stats.unsupportedBlocks,
+    totalCharacters: stats.totalCharacters,
+    preservedCharacters: stats.preservedCharacters,
+    reviewRequiredCharacters: stats.reviewRequiredCharacters,
+    unsupportedCharacters: stats.unsupportedCharacters,
+    totalCodePoints: stats.totalCodePoints,
+    tableCount: stats.tableCount,
+    footnoteCount: notes.definitions.filter((d) => d.kind === 'footnote').length,
+    endnoteCount: notes.definitions.filter((d) => d.kind === 'endnote').length,
     mediaAssetCount: mediaLibrary.assets.length,
-    fieldReferenceCount,
+    fieldReferenceCount: stats.fieldReferenceCount,
   };
 
   return {
