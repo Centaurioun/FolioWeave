@@ -23,8 +23,13 @@ export {
 
 export {
   inspectExportedPdfFile,
+  inspectProofFonts,
   nativeProofDependencies,
+  renderAllProofPagesToPng,
   renderProofPage,
+  summarizePdfFonts,
+  type RenderedProofPageArtifact,
+  type RenderAllProofPagesOptions,
 } from './r05/pdf-inspector.ts';
 
 export {
