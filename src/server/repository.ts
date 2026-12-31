@@ -219,21 +219,34 @@ export class ProjectRepository {
     return withProjectWriterOperation(this, () => this.ensureInitializedInternal());
   }
 
+  private resolveEffectiveReadOnlyMode(): boolean {
+    if (this.isReadOnly) return true;
+    if (isProjectRepositoryBound(this)) return false;
+    // An unbound instance may read an existing workspace without repairs or writes.
+    // Creating a workspace or seeding its initial data requires the server lease.
+    if (!existsSync(path.join(this.dataRoot, 'workspace-v1.json'))) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
+    return true;
+  }
+
+  private clearPendingInitialization(): void {
+    this.initializing = false;
+    if (!this.initialized) this.initializationPromise = null;
+  }
+
+  private startWorkspaceInitialization(readOnly: boolean): Promise<void> {
+    if (this.initialized) return Promise.resolve();
+    if (this.initializationPromise) return this.initializationPromise;
+    this.initializing = true;
+    this.initializationPromise = this.initializeWorkspace(readOnly).finally(() => this.clearPendingInitialization());
+    return this.initializationPromise;
+  }
+
   private async ensureInitializedInternal(): Promise<void> {
     if (this.initialized) return;
     if (this.initializationPromise) return this.initializationPromise;
-    // An unbound instance may read an existing workspace without repairs or writes.
-    // Creating a workspace or seeding its initial data requires the server lease.
-    const unbound = !this.isReadOnly && !isProjectRepositoryBound(this);
-    if (unbound && !existsSync(path.join(this.dataRoot, 'workspace-v1.json'))) {
-      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
-    }
-    this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace(this.isReadOnly || unbound).finally(() => {
-      this.initializing = false;
-      if (!this.initialized) this.initializationPromise = null;
-    });
-    return this.initializationPromise;
+    return this.startWorkspaceInitialization(this.resolveEffectiveReadOnlyMode());
   }
 
   /**
@@ -241,14 +254,7 @@ export class ProjectRepository {
    * Never creates directories, modifies permissions, seeds demo data, or persists files.
    */
   async loadReadOnly(): Promise<void> {
-    if (this.initialized) return;
-    if (this.initializationPromise) return this.initializationPromise;
-    this.initializing = true;
-    this.initializationPromise = this.initializeWorkspace(true).finally(() => {
-      this.initializing = false;
-      if (!this.initialized) this.initializationPromise = null;
-    });
-    return this.initializationPromise;
+    return this.startWorkspaceInitialization(true);
   }
 
   private loadPersistedWorkspace(
