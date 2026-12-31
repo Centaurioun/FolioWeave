@@ -135,6 +135,67 @@ function resolveValidatedLocalApiToken(explicitToken?: string): string {
   return token;
 }
 
+function resolveLocalPairing(options: AppServerOptions, bootSecret: string | undefined): LocalPairing {
+  if (options.localPairing) return options.localPairing;
+  const secret = bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET;
+  return new LocalPairing(secret, { now: options.now });
+}
+
+function resolveAgentProposalsEnabled(
+  readOnly: boolean,
+  localPairingEnabled: boolean,
+  automaticLocal: boolean,
+): boolean {
+  if (readOnly || !localPairingEnabled) return false;
+  return automaticLocal
+    ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
+    : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+}
+
+async function initializeNativeTransportServices(params: {
+  options: AppServerOptions;
+  dataRoot: string;
+  readOnly: boolean;
+  repository: ProjectRepository;
+  artifactStore: LocalArtifactStore;
+  jobStore: NativeJobStore;
+}) {
+  const { options, dataRoot, readOnly, repository, artifactStore, jobStore } = params;
+  const materializationWorkspace = path.resolve(
+    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
+  );
+  const materializer = new NativeDerivativeMaterializer(
+    materializationWorkspace,
+    artifactStore,
+    jobStore,
+    artifactStore,
+  );
+  const lookupSnapshot = options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository);
+  const nativeChannel = new NativeHostChannelService({
+    artifacts: artifactStore,
+    jobs: jobStore,
+    lookupCurrent: async (projectId) => {
+      const snapshot = lookupSnapshot(projectId);
+      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
+    },
+    materializationWorkspace,
+    now: options.now,
+  });
+  const nativeDiscovery = new NativeDiscoverySessionStore(
+    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
+    {
+      now: options.now,
+      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      readOnly,
+    },
+  );
+  if (!readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(repository);
+  }
+  return { materializer, nativeChannel, nativeDiscovery };
+}
+
 async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
   const readOnly = options.readOnly === true;
   assertRepositoryAccessMode(readOnly, repository);
@@ -151,9 +212,12 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   });
   const automaticLocal = modeResolution.automaticLocal;
 
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  const assertWritable = () => {
+    if (!readOnly) assertProjectRepositoryWritable(repository);
+  };
+  assertWritable();
   await repository.ensureInitialized();
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  assertWritable();
 
   const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
   const approvalHmacKey = await initializeAutoModeAuthority({
@@ -179,41 +243,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     claimJournal: options.claimJournal,
   });
   const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
-  const localPairing = options.localPairing ?? new LocalPairing(
-    bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
-    { now: options.now },
-  );
-  const materializationWorkspace = path.resolve(
-    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
-  );
-  const materializer = new NativeDerivativeMaterializer(
-    materializationWorkspace,
+  const localPairing = resolveLocalPairing(options, bootSecret);
+  const { materializer, nativeChannel, nativeDiscovery } = await initializeNativeTransportServices({
+    options,
+    dataRoot,
+    readOnly,
+    repository,
     artifactStore,
     jobStore,
-    artifactStore,
-  );
-  const nativeChannel = new NativeHostChannelService({
-    artifacts: artifactStore,
-    jobs: jobStore,
-    lookupCurrent: async (projectId) => {
-      const snapshot = (options.readinessSnapshotLookup ?? repository.getWorkspaceSnapshot.bind(repository))(projectId);
-      return snapshot ? { project: snapshot.project, files: snapshot.files, plans: snapshot.issuePlans } : null;
-    },
-    materializationWorkspace,
-    now: options.now,
   });
-  const nativeDiscovery = new NativeDiscoverySessionStore(
-    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
-    {
-      now: options.now,
-      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-      readOnly,
-    },
-  );
-  if (!readOnly) {
-    await nativeDiscovery.load();
-    assertProjectRepositoryWritable(repository);
-  }
 
   const issueCompositionService = createServerCompositionService({
     repository,
@@ -236,9 +274,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   app.locals.localMode = modeResolution.mode;
   if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
 
-  const assertWritable = () => {
-    if (!readOnly) assertProjectRepositoryWritable(repository);
-  };
   const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly);
 
   app.use(createApiAuthMiddleware({
@@ -254,12 +289,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     artifactStore,
     assertWritable,
   });
-  const agentProposalsEnabled =
-    !readOnly &&
-    localPairing.enabled &&
-    (automaticLocal
-      ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
-      : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  const agentProposalsEnabled = resolveAgentProposalsEnabled(readOnly, localPairing.enabled, automaticLocal);
 
   const routeContext: ServerRouteContext = {
     app,
