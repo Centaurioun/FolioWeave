@@ -5,9 +5,9 @@ const pairingSecret = 'e2e-only-synthetic-local-pairing-secret-123456';
 
 async function pair(page: Page) {
   await page.goto('/local-pairing');
-  await page.getByLabel('Local pairing secret').fill(pairingSecret);
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill(pairingSecret);
   const response = page.waitForResponse((item) => item.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   expect((await response).status()).toBe(200);
 }
 

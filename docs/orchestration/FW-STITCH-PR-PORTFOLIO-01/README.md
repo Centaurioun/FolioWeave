@@ -371,3 +371,9 @@ The #307 eager-root defect is confirmed by a deterministic delayed child-chunk t
 ### Current execution checkpoint — Exchange 0187
 
 Canonical main is `397477fb45d19d9ba9e3ad31748bd007796e516e`. #339 and #340 are integrated and post-merge verified. #324's foundation is an ancestor of #340 and remains part of its Composer lineage. #341 and the #327/#320/#330 projection family remain in qualification; no native InDesign execution occurred. The current complete all-state census is 340 PRs (152 open, 162 merged, 26 closed-unmerged, 30 open drafts); see the portfolio ledger for the timestamp and discovery heuristics.
+
+## FW-STITCH-R109 execution follow-up — 2026-12-27
+
+#322 now includes signed plan-identity and keyed render-time isolation corrections and is back in draft at `bd43c1b85b303e12ca7ce16e43bb7f67ed71dcdb`; exact-head hosted CI is pending. The focused Composer suite is 21/21, lint/hygiene and client/server build pass, and full tests are 1654/1655 with the previously reproduced macOS canonical temp-root authority test failure. No independent component-render review was available; the key-output test limitation and controller assessment request are in the qualification register.
+
+#147's v1 compatibility defect is confirmed from the exact head: it changes the disposition and payload-root contract while retaining application backup schema version 1. The selected exclusion/reprovision architecture remains design-only; no real restore or authority provisioning was run. #281's journal sync and separate coordinated-recovery authority domain were rechecked against current main; neither implies native InDesign or production recovery authority. #279/#280 are closed as superseded with their historical CI receipts preserved. Current all-state census: 343 total, 145 open, 169 merged, 29 closed-unmerged, 28 open drafts. Campaign remains active; `CAMPAIGN_COMPLETE=false`, `ENTER_AUTHORIZE=false`.

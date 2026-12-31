@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests/e2e',
-  testMatch: '**/*.spec.ts',
+  testMatch: process.env.E2E_EMPTY_PILOT === '1' ? '**/empty-pilot.pw.ts' : '**/*.spec.ts',
   fullyParallel: false,
   workers: process.env.CI ? 2 : undefined,
   retries: 0,
