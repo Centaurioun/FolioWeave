@@ -159,7 +159,10 @@ test('FW-BACKUP-FINDING-REPROVISION-004 keeps restore marker until fresh authori
     planVersion: 1,
     capabilities: ['mutate'],
   }, 'prior-operator', new Date(Date.now() + 60_000).toISOString());
-  const priorDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), { enabled: true });
+  const priorDiscovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
+    enabled: true,
+    fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
+  });
   await priorDiscovery.load();
   await priorDiscovery.activate('21.6.0.57', '8.0.0');
 

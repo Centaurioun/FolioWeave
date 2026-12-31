@@ -185,11 +185,15 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   const materializationWorkspace = path.resolve(
     options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
   );
+  const auxiliaryFencePolicy = readOnly
+    ? ({ mode: 'explicit-unfenced', reason: 'read-only-server' } as const)
+    : ({ mode: 'fenced', token: writerFenceToken! } as const);
   const materializer = new NativeDerivativeMaterializer(
     materializationWorkspace,
     artifactStore,
     jobStore,
     artifactStore,
+    { fencePolicy: auxiliaryFencePolicy },
   );
   const nativeChannel = new NativeHostChannelService({
     artifacts: artifactStore,
@@ -206,6 +210,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     {
       now: options.now,
       enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      fencePolicy: auxiliaryFencePolicy,
     },
   );
   if (!readOnly) {
@@ -476,6 +481,7 @@ async function startServer() {
           lockDev: lockIdentity.lockDev,
           lockIno: lockIdentity.lockIno,
           port,
+          fencePolicy: { mode: 'fenced', token: getLeaseWriterFenceToken(lease) },
         })
       : undefined;
     const listener = listenLocalOnly(app, port, () => {

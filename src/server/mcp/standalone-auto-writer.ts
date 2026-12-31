@@ -96,6 +96,7 @@ export async function executeStandaloneAutoDraft(
       archive: persistCommittedSourceArtifact,
       composition,
       requestId,
+      fencePolicy: { mode: 'fenced', token: writerFenceToken },
     });
     return await proposalStatus(root, requestId);
   } finally {

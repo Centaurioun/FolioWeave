@@ -47,7 +47,11 @@ export function registerAgentProposals(
     const repo = await read();
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-    let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+    let receipt = await enqueueProposal(
+      root,
+      { version: 1, created: Date.now(), requestKey: key, before, action },
+      { mode: 'explicit-unfenced', reason: 'external-mcp-caller' },
+    );
     const writerRunning = receipt.state === 'pending' && await localDraftWriterRunning(root);
     const standaloneAuto = receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
     if (writerRunning) {

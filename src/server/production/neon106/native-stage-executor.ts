@@ -23,7 +23,7 @@ import { compileArticleForComposition } from '../../compiled-manuscript-composit
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import { getLeaseWriterFenceToken, tryAcquireProjectWriterLease, type WriterFencePolicy } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
@@ -644,8 +644,9 @@ async function runStageWithRunningAndReconciliationGuards(params: {
   runDir: string;
   runner: AppleEventScriptRunner;
   options: NativeStageExecutionOptions;
+  fencePolicy: WriterFencePolicy;
 }): Promise<NativeStageRecord> {
-  const { root, ledger, nextStage, currentDigest } = params;
+  const { root, ledger, nextStage, currentDigest, fencePolicy } = params;
   const runningAt = new Date().toISOString();
   const runningLedger = await writeNativeStageLedger(root, {
     ...ledger,
@@ -654,7 +655,7 @@ async function runStageWithRunningAndReconciliationGuards(params: {
       ...ledger.stages,
       [nextStage]: { stage: nextStage, status: 'running', updatedAt: runningAt, digest: currentDigest },
     },
-  });
+  }, fencePolicy);
   try {
     return await STAGE_HANDLERS[nextStage]({
       root,
@@ -686,7 +687,7 @@ async function runStageWithRunningAndReconciliationGuards(params: {
           reason,
         },
       },
-    });
+    }, fencePolicy);
     throw error;
   }
 }
@@ -700,6 +701,7 @@ export async function advanceNativeStage(
   const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
   try {
+    const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease.lease) };
     const plan = await resolvePlanForNativeRun(root, repo, selection);
     const composition = resolveCompositionForRun(repo, plan);
     const ledger = await loadOrInitLedger({ root, selection, plan, composition });
@@ -726,12 +728,13 @@ export async function advanceNativeStage(
       runDir,
       runner,
       options,
+      fencePolicy,
     });
     const saved = await writeNativeStageLedger(root, {
       ...ledger,
       updatedAt: new Date().toISOString(),
       stages: { ...ledger.stages, [nextStage]: record },
-    });
+    }, fencePolicy);
     return {
       ledger: saved,
       stage: nextStage,

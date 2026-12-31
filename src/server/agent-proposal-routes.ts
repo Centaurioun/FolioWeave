@@ -35,6 +35,7 @@ import {
   type ArchiveSource,
 } from './agent-proposal-actions.ts';
 import type { ProjectRepository } from './repository.ts';
+import type { WriterFencePolicy } from './writer-authority.ts';
 
 type ProposalActor = (req: Request) => string | undefined;
 type PendingEntry = Awaited<ReturnType<typeof pendingProposals>>[number];
@@ -47,6 +48,7 @@ export interface ProposalRouteContext {
   archive: ArchiveSource;
   composition: IssueCompositionService;
   actor: ProposalActor;
+  fencePolicy: WriterFencePolicy;
 }
 
 export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
@@ -165,7 +167,7 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     if (hasExistingIssuePlan(ctx.repo, action.projectId, plan)) {
       return res.status(409).json({ error: 'ISSUE_EXISTS' });
     }
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action }, ctx.fencePolicy);
     if (CLOSED_STATES.has(result.state)) return res.status(409).json({ error: 'REVIEW_CLOSED' });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_CHANGED' });
     const unchanged = await isPendingBaselineUnchanged(ctx, req, {
@@ -198,7 +200,7 @@ async function enqueueAndVerifyPendingDigest(
     before,
     action: input.action,
     created: Date.now(),
-  });
+  }, ctx.fencePolicy);
   if (result.state !== 'pending') return null;
   const unchanged = await isPendingBaselineUnchanged(ctx, req, {
     identity: input.actorId,
@@ -266,7 +268,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     const { digest, review } = prepareImagePlan(ctx.repo, draft);
     const action = { ...draft, digest, kind: 'plan_images' as const };
     const before = proposalBaseline(ctx.repo, action);
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action }, ctx.fencePolicy);
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     const proposal = await loadProposal(ctx.root, result.requestId);
     if (!isImageProposalStable(ctx, req, { actorId: auth.actorId, before, digest, proposal, action })) {
@@ -482,12 +484,12 @@ async function processProposalDecision(
   }
   const claimAction =
     choice === 'accept' && typography ? 'accept-template-typography-' + typography : choice;
-  const proposal = await claimProposal(ctx.root, requestId, input.actorId, claimAction);
+  const proposal = await claimProposal(ctx.root, requestId, input.actorId, claimAction, ctx.fencePolicy);
   const receipt: ProposalReceipt =
     choice === 'accept'
       ? await executeAcceptedDecision(ctx, req, { actorId: input.actorId, requestId, proposal })
       : { requestId, state: 'declined' };
-  return res.json(await finishProposal(ctx.root, receipt));
+  return res.json(await finishProposal(ctx.root, receipt, ctx.fencePolicy));
 }
 
 function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContext): void {
@@ -546,8 +548,9 @@ export function registerProposalRoutes(
   archive: ArchiveSource,
   composition: IssueCompositionService,
   actor: ProposalActor,
+  fencePolicy: WriterFencePolicy,
 ) {
-  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor, fencePolicy };
   if (app.locals.automaticLocal) {
     app.get('/api/editor-proposals/:id/status', async (req, res) => {
       if (!actor(req)) return res.sendStatus(401);
@@ -645,6 +648,7 @@ async function runDrainLocalDraftQueue(
       archive: ctx.archive,
       composition: ctx.composition,
       requestId,
+      fencePolicy: ctx.fencePolicy,
       retireStale,
     });
     summary.processed += 1;

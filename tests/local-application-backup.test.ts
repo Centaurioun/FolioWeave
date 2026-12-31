@@ -128,7 +128,10 @@ test('application backup includes durable content and restores uncertain jobs on
   const approvals = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
   await approvals.load();
   await approvals.create({ projectId: project.projectId, documentId: 'synthetic-document', sourceSha256: hash('b'), documentFingerprint: hash('c'), operationDigest: hash('d'), planId: 'plan', planVersion: 1, capabilities: ['mutate'] }, 'synthetic-owner', new Date(Date.now() + 60_000).toISOString());
-  const discovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), { enabled: true });
+  const discovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
+    enabled: true,
+    fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
+  });
   await discovery.load();
   const ticket = await discovery.activate('21.6.0.57', '8.0.0');
   const materializations = path.join(dataRoot, 'native-materializations');
