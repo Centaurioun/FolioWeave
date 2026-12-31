@@ -12,7 +12,9 @@ const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_OBJECTS = 20_000;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 
+type ArtifactMetadata = ReturnType<typeof NativeArtifactMetadataSchema.parse>;
 type ObservationState = 'stable' | 'unstable' | 'consistency-not-established';
+type StepResult<T> = { ok: true; value: T } | { ok: false; observation: LocalArtifactObservation };
 
 export interface LocalArtifactObservation {
   state: ObservationState;
@@ -54,6 +56,26 @@ function stableNames(names: string[]): string {
   return names.slice().sort().join('\0');
 }
 
+function isPrivateDirectoryStat(stat: Stats): boolean {
+  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0;
+}
+
+function isPrivateRegularStat(stat: Stats): boolean {
+  return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && (stat.mode & 0o077) === 0;
+}
+
+function empty(state: ObservationState, reason: string): LocalArtifactObservation {
+  return { state, orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [], unsafeEntries: [], reason };
+}
+
+function fail<T>(state: ObservationState, reason: string): StepResult<T> {
+  return { ok: false, observation: empty(state, reason) };
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+}
+
 async function listNames(
   fs: ArtifactObservationFileSystem,
   directoryPath: string,
@@ -68,6 +90,280 @@ async function listNames(
   return { names, exceeded: false };
 }
 
+async function inspectRootDirectory(
+  rootDir: string,
+  fs: ArtifactObservationFileSystem,
+): Promise<StepResult<{ root: string; rootBefore: Stats; rootNamesBefore: string[]; unsafeEntries: string[] }>> {
+  if (!path.isAbsolute(rootDir)) return fail('consistency-not-established', 'artifact-root-must-be-absolute');
+  const root = path.resolve(rootDir);
+  let rootBefore: Stats;
+  try {
+    rootBefore = await fs.lstat(root);
+  } catch (error) {
+    return fail('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-root-missing' : 'artifact-root-unreadable');
+  }
+  if (!isPrivateDirectoryStat(rootBefore)) return fail('consistency-not-established', 'artifact-root-unsafe');
+  try {
+    const listing = await listNames(fs, root, MAX_OBJECTS);
+    if (listing.exceeded) return fail('consistency-not-established', 'artifact-root-entry-limit-exceeded');
+    const unsafeEntries = listing.names.filter((name) => name !== MANIFEST && name !== 'objects');
+    return { ok: true, value: { root, rootBefore, rootNamesBefore: listing.names, unsafeEntries } };
+  } catch {
+    return fail('consistency-not-established', 'artifact-root-unreadable');
+  }
+}
+
+async function readManifestFile(
+  root: string,
+  fs: ArtifactObservationFileSystem,
+): Promise<StepResult<{ manifestBefore: Stats; manifestBytes: Buffer }>> {
+  const manifestPath = path.join(root, MANIFEST);
+  try {
+    const manifestBefore = await fs.lstat(manifestPath);
+    if (!isPrivateRegularStat(manifestBefore) || manifestBefore.size > MAX_MANIFEST_BYTES) {
+      return fail('consistency-not-established', 'artifact-manifest-unsafe');
+    }
+    const handle = await fs.openRead(manifestPath);
+    try {
+      const opened = await handle.stat();
+      if (!isPrivateRegularStat(opened) || !sameIdentity(manifestBefore, opened)) {
+        return fail('unstable', 'artifact-manifest-replaced-during-open');
+      }
+      const manifestBytes = await handle.readFile();
+      if (manifestBytes.length > MAX_MANIFEST_BYTES) {
+        return fail('consistency-not-established', 'artifact-manifest-too-large');
+      }
+      return { ok: true, value: { manifestBefore, manifestBytes } };
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    return fail('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-manifest-missing' : 'artifact-manifest-unreadable');
+  }
+}
+
+function parseObservationManifest(manifestBytes: Buffer): StepResult<ArtifactMetadata[]> {
+  let metadata: ArtifactMetadata[];
+  try {
+    const manifest = LocalArtifactManifestSchema.parse(JSON.parse(manifestBytes.toString('utf8')));
+    metadata = manifest.artifacts.map((item) => NativeArtifactMetadataSchema.parse(item));
+  } catch {
+    return fail('consistency-not-established', 'artifact-manifest-invalid');
+  }
+  const hasInvalidId = metadata.length > MAX_OBJECTS ||
+    metadata.some((item) => !SAFE_ID.test(item.artifactId)) ||
+    new Set(metadata.map((item) => item.artifactId)).size !== metadata.length;
+  if (hasInvalidId) return fail('consistency-not-established', 'artifact-manifest-identities-invalid');
+  if (metadata.some((item) => !KINDS.includes(item.kind as typeof KINDS[number]))) {
+    return fail('consistency-not-established', 'artifact-manifest-kind-unsupported');
+  }
+  if (metadata.reduce((total, item) => total + item.sizeBytes, 0) > MAX_TOTAL_BYTES) {
+    return fail('consistency-not-established', 'artifact-observation-size-limit-exceeded');
+  }
+  return { ok: true, value: metadata };
+}
+
+async function inspectObjectsRoot(
+  root: string,
+  fs: ArtifactObservationFileSystem,
+  unsafeEntries: string[],
+): Promise<StepResult<{ objectsRootBefore: Stats; objectsNamesBefore: string[] }>> {
+  const objectsDir = path.join(root, 'objects');
+  try {
+    const objectsRootBefore = await fs.lstat(objectsDir);
+    if (!isPrivateDirectoryStat(objectsRootBefore)) return fail('consistency-not-established', 'artifact-objects-root-unsafe');
+    const listing = await listNames(fs, objectsDir, MAX_OBJECTS);
+    if (listing.exceeded) return fail('consistency-not-established', 'artifact-objects-entry-limit-exceeded');
+    for (const name of listing.names) {
+      if (!KINDS.includes(name as typeof KINDS[number])) unsafeEntries.push(`objects/${name}`);
+    }
+    return { ok: true, value: { objectsRootBefore, objectsNamesBefore: listing.names } };
+  } catch (error) {
+    return fail('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-objects-root-missing' : 'artifact-objects-root-unreadable');
+  }
+}
+
+interface KindScanState {
+  fs: ArtifactObservationFileSystem;
+  known: ReadonlyMap<string, ArtifactMetadata>;
+  listed: Map<string, string[]>;
+  directories: Map<string, { before: Stats; names: string[] }>;
+  unsafeEntries: string[];
+  entryCount: number;
+  observedBytes: number;
+}
+
+async function readAndVerifyObjectContent(params: {
+  fs: ArtifactObservationFileSystem;
+  objectPath: string;
+  before: Stats;
+  expected: ArtifactMetadata | undefined;
+}): Promise<boolean> {
+  const { fs, objectPath, before, expected } = params;
+  const handle = await fs.openRead(objectPath);
+  try {
+    const opened = await handle.stat();
+    if (!isPrivateRegularStat(opened) || !sameIdentity(before, opened)) return false;
+    const bytes = await handle.readFile();
+    const after = await handle.stat();
+    if (!sameIdentity(opened, after) || bytes.length !== after.size) return false;
+    if (!expected) return true;
+    return bytes.length === expected.sizeBytes && hash(bytes) === expected.sha256;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function inspectSingleObjectEntry(params: {
+  state: KindScanState;
+  kind: typeof KINDS[number];
+  directory: string;
+  name: string;
+}): Promise<LocalArtifactObservation | null> {
+  const { state, kind, directory, name } = params;
+  const relative = `objects/${kind}/${name}`;
+  const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(name);
+  if (!match) {
+    state.unsafeEntries.push(relative);
+    return null;
+  }
+  const key = `${kind}/${name}`;
+  const ids = state.listed.get(key) ?? [];
+  ids.push(match[1]);
+  state.listed.set(key, ids);
+
+  const objectPath = path.join(directory, name);
+  try {
+    const before = await state.fs.lstat(objectPath);
+    if (!isPrivateRegularStat(before)) {
+      state.unsafeEntries.push(relative);
+      return null;
+    }
+    state.observedBytes += before.size;
+    if (state.observedBytes > MAX_TOTAL_BYTES) {
+      return empty('consistency-not-established', 'artifact-observation-size-limit-exceeded');
+    }
+    const ok = await readAndVerifyObjectContent({
+      fs: state.fs,
+      objectPath,
+      before,
+      expected: state.known.get(key),
+    });
+    if (!ok) state.unsafeEntries.push(relative);
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') state.unsafeEntries.push(relative);
+  }
+  return null;
+}
+
+async function inspectSingleKindDirectory(
+  state: KindScanState,
+  root: string,
+  kind: typeof KINDS[number],
+): Promise<LocalArtifactObservation | null> {
+  const directory = path.join(root, 'objects', kind);
+  let directoryStat: Stats;
+  let names: string[];
+  try {
+    directoryStat = await state.fs.lstat(directory);
+    if (!isPrivateDirectoryStat(directoryStat)) {
+      state.unsafeEntries.push(`objects/${kind}`);
+      return null;
+    }
+    const listing = await listNames(state.fs, directory, MAX_OBJECTS - state.entryCount);
+    if (listing.exceeded) return empty('consistency-not-established', 'artifact-observation-entry-limit-exceeded');
+    names = listing.names;
+  } catch (error) {
+    return empty('consistency-not-established', errorCode(error) === 'ENOENT' ? `artifact-kind-directory-missing:${kind}` : `artifact-kind-directory-unreadable:${kind}`);
+  }
+  state.entryCount += names.length;
+  state.directories.set(kind, { before: directoryStat, names });
+  for (const name of names) {
+    const earlyFail = await inspectSingleObjectEntry({ state, kind, directory, name });
+    if (earlyFail) return earlyFail;
+  }
+  return null;
+}
+
+async function verifyDirectoryUnchanged(params: {
+  fs: ArtifactObservationFileSystem;
+  dirPath: string;
+  beforeStat: Stats;
+  beforeNames: string[];
+}): Promise<boolean> {
+  const afterStat = await params.fs.lstat(params.dirPath);
+  if (!sameIdentity(params.beforeStat, afterStat)) return false;
+  const listingAfter = await listNames(params.fs, params.dirPath, MAX_OBJECTS);
+  return !listingAfter.exceeded && stableNames(params.beforeNames) === stableNames(listingAfter.names);
+}
+
+async function checkObservationStability(params: {
+  fs: ArtifactObservationFileSystem;
+  root: string;
+  rootBefore: Stats;
+  rootNamesBefore: string[];
+  objectsRootBefore: Stats;
+  objectsNamesBefore: string[];
+  manifestBefore: Stats;
+  directories: ReadonlyMap<string, { before: Stats; names: string[] }>;
+}): Promise<boolean> {
+  const { fs, root, rootBefore, rootNamesBefore, objectsRootBefore, objectsNamesBefore, manifestBefore, directories } = params;
+  try {
+    const rootOk = await verifyDirectoryUnchanged({ fs, dirPath: root, beforeStat: rootBefore, beforeNames: rootNamesBefore });
+    if (!rootOk) return false;
+    const objectsOk = await verifyDirectoryUnchanged({
+      fs,
+      dirPath: path.join(root, 'objects'),
+      beforeStat: objectsRootBefore,
+      beforeNames: objectsNamesBefore,
+    });
+    if (!objectsOk) return false;
+    if (!sameIdentity(manifestBefore, await fs.lstat(path.join(root, MANIFEST)))) return false;
+    for (const kind of KINDS) {
+      const recorded = directories.get(kind);
+      if (!recorded) continue;
+      const kindOk = await verifyDirectoryUnchanged({
+        fs,
+        dirPath: path.join(root, 'objects', kind),
+        beforeStat: recorded.before,
+        beforeNames: recorded.names,
+      });
+      if (!kindOk) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function summarizeObservationFindings(params: {
+  metadata: readonly ArtifactMetadata[];
+  known: ReadonlyMap<string, ArtifactMetadata>;
+  listed: ReadonlyMap<string, string[]>;
+  unsafeEntries: readonly string[];
+  stableCheckPassed: boolean;
+}): LocalArtifactObservation {
+  const { metadata, known, listed, unsafeEntries, stableCheckPassed } = params;
+  const orphanFileIds: string[] = [];
+  for (const [key, ids] of listed) {
+    if (!known.has(key)) orphanFileIds.push(...ids);
+  }
+  const missingArtifactIds = metadata
+    .filter((item) => !listed.has(`${item.kind}/${item.artifactId}.blob`))
+    .map((item) => item.artifactId);
+  const corruptArtifactIds = metadata
+    .filter((item) => unsafeEntries.includes(`objects/${item.kind}/${item.artifactId}.blob`))
+    .map((item) => item.artifactId);
+
+  return {
+    state: !stableCheckPassed ? 'unstable' : unsafeEntries.length ? 'consistency-not-established' : 'stable',
+    orphanFileIds: [...new Set(orphanFileIds)].sort(),
+    missingArtifactIds: [...new Set(missingArtifactIds)].sort(),
+    corruptArtifactIds: [...new Set(corruptArtifactIds)].sort(),
+    unsafeEntries: [...new Set(unsafeEntries)].sort(),
+  };
+}
+
 /**
  * Observe one artifact root without acquiring a writer lease or creating, repairing,
  * quarantining, truncating, deleting, or changing permissions on any filesystem entry.
@@ -78,200 +374,54 @@ export async function observeLocalArtifactRoot(
   rootDir: string,
   fs: ArtifactObservationFileSystem = defaultFileSystem,
 ): Promise<LocalArtifactObservation> {
-  if (!path.isAbsolute(rootDir)) return empty('consistency-not-established', 'artifact-root-must-be-absolute');
-  const root = path.resolve(rootDir);
-  let rootBefore: Stats;
-  try {
-    rootBefore = await fs.lstat(root);
-  } catch (error) {
-    return empty('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-root-missing' : 'artifact-root-unreadable');
-  }
-  if (!rootBefore.isDirectory() || rootBefore.isSymbolicLink() || (rootBefore.mode & 0o077) !== 0) {
-    return empty('consistency-not-established', 'artifact-root-unsafe');
-  }
-  let rootNamesBefore: string[];
-  try {
-    const listing = await listNames(fs, root, MAX_OBJECTS);
-    if (listing.exceeded) return empty('consistency-not-established', 'artifact-root-entry-limit-exceeded');
-    rootNamesBefore = listing.names;
-  } catch {
-    return empty('consistency-not-established', 'artifact-root-unreadable');
-  }
+  const rootInfo = await inspectRootDirectory(rootDir, fs);
+  if (!rootInfo.ok) return rootInfo.observation;
+  const { root, rootBefore, rootNamesBefore, unsafeEntries } = rootInfo.value;
 
-  const unsafeEntries: string[] = rootNamesBefore
-    .filter((name) => name !== MANIFEST && name !== 'objects')
-    .map((name) => name);
-  let manifestBefore: Stats;
-  let manifestHandle: ReadOnlyArtifactHandle;
-  let manifestBytes: Buffer;
-  try {
-    manifestBefore = await fs.lstat(path.join(root, MANIFEST));
-    if (!manifestBefore.isFile() || manifestBefore.isSymbolicLink() || manifestBefore.nlink !== 1 ||
-        (manifestBefore.mode & 0o077) !== 0 || manifestBefore.size > MAX_MANIFEST_BYTES) {
-      return empty('consistency-not-established', 'artifact-manifest-unsafe');
-    }
-    manifestHandle = await fs.openRead(path.join(root, MANIFEST));
-    try {
-      const opened = await manifestHandle.stat();
-      if (!opened.isFile() || opened.isSymbolicLink() || opened.nlink !== 1 || !sameIdentity(manifestBefore, opened)) {
-        return empty('unstable', 'artifact-manifest-replaced-during-open');
-      }
-      manifestBytes = await manifestHandle.readFile();
-      if (manifestBytes.length > MAX_MANIFEST_BYTES) return empty('consistency-not-established', 'artifact-manifest-too-large');
-    } finally {
-      await manifestHandle.close();
-    }
-  } catch (error) {
-    return empty('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-manifest-missing' : 'artifact-manifest-unreadable');
-  }
+  const manifestRead = await readManifestFile(root, fs);
+  if (!manifestRead.ok) return manifestRead.observation;
+  const { manifestBefore, manifestBytes } = manifestRead.value;
 
-  let metadata: ReturnType<typeof NativeArtifactMetadataSchema.parse>[];
-  try {
-    const manifest = LocalArtifactManifestSchema.parse(JSON.parse(manifestBytes.toString('utf8')));
-    metadata = manifest.artifacts.map((item) => NativeArtifactMetadataSchema.parse(item));
-    if (metadata.length > MAX_OBJECTS || metadata.some((item) => !SAFE_ID.test(item.artifactId)) ||
-        new Set(metadata.map((item) => item.artifactId)).size !== metadata.length) {
-      return empty('consistency-not-established', 'artifact-manifest-identities-invalid');
-    }
-    if (metadata.some((item) => !KINDS.includes(item.kind as typeof KINDS[number]))) {
-      return empty('consistency-not-established', 'artifact-manifest-kind-unsupported');
-    }
-  } catch {
-    return empty('consistency-not-established', 'artifact-manifest-invalid');
-  }
-  if (metadata.reduce((total, item) => total + item.sizeBytes, 0) > MAX_TOTAL_BYTES) {
-    return empty('consistency-not-established', 'artifact-observation-size-limit-exceeded');
-  }
+  const parsedManifest = parseObservationManifest(manifestBytes);
+  if (!parsedManifest.ok) return parsedManifest.observation;
+  const metadata = parsedManifest.value;
+
+  const objectsRootInfo = await inspectObjectsRoot(root, fs, unsafeEntries);
+  if (!objectsRootInfo.ok) return objectsRootInfo.observation;
+  const { objectsRootBefore, objectsNamesBefore } = objectsRootInfo.value;
 
   const known = new Map(metadata.map((item) => [`${item.kind}/${item.artifactId}.blob`, item]));
-  const listed = new Map<string, string[]>();
-  const directories = new Map<string, { before: Stats; names: string[] }>();
-  let entryCount = 0;
-  let observedBytes = 0;
-  let objectsRootBefore: Stats;
-  let objectsNamesBefore: string[];
-  try {
-    objectsRootBefore = await fs.lstat(path.join(root, 'objects'));
-    if (!objectsRootBefore.isDirectory() || objectsRootBefore.isSymbolicLink() || (objectsRootBefore.mode & 0o077) !== 0) {
-      return empty('consistency-not-established', 'artifact-objects-root-unsafe');
-    }
-    const listing = await listNames(fs, path.join(root, 'objects'), MAX_OBJECTS);
-    if (listing.exceeded) {
-      return empty('consistency-not-established', 'artifact-objects-entry-limit-exceeded');
-    }
-    objectsNamesBefore = listing.names;
-    for (const name of objectsNamesBefore) {
-      if (!KINDS.includes(name as typeof KINDS[number])) unsafeEntries.push(`objects/${name}`);
-    }
-  } catch (error) {
-    return empty('consistency-not-established', errorCode(error) === 'ENOENT' ? 'artifact-objects-root-missing' : 'artifact-objects-root-unreadable');
-  }
-  for (const kind of KINDS) {
-    const directory = path.join(root, 'objects', kind);
-    try {
-      const directoryStat = await fs.lstat(directory);
-      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || (directoryStat.mode & 0o077) !== 0) {
-        unsafeEntries.push(`objects/${kind}`);
-        continue;
-      }
-      const listing = await listNames(fs, directory, MAX_OBJECTS - entryCount);
-      if (listing.exceeded) return empty('consistency-not-established', 'artifact-observation-entry-limit-exceeded');
-      const names = listing.names;
-      entryCount += names.length;
-      directories.set(kind, { before: directoryStat, names });
-      for (const name of names) {
-        const relative = `objects/${kind}/${name}`;
-        const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(name);
-        if (!match) {
-          unsafeEntries.push(relative);
-          continue;
-        }
-        const key = `${kind}/${name}`;
-        const ids = listed.get(key) ?? [];
-        ids.push(match[1]);
-        listed.set(key, ids);
-        const objectPath = path.join(directory, name);
-        try {
-          const before = await fs.lstat(objectPath);
-          if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
-            unsafeEntries.push(relative);
-            continue;
-          }
-          observedBytes += before.size;
-          if (observedBytes > MAX_TOTAL_BYTES) return empty('consistency-not-established', 'artifact-observation-size-limit-exceeded');
-          const handle = await fs.openRead(objectPath);
-          try {
-            const opened = await handle.stat();
-            if (!opened.isFile() || opened.isSymbolicLink() || opened.nlink !== 1 || !sameIdentity(before, opened)) {
-              unsafeEntries.push(relative);
-              continue;
-            }
-            const bytes = await handle.readFile();
-            const after = await handle.stat();
-            if (!sameIdentity(opened, after) || bytes.length !== after.size) unsafeEntries.push(relative);
-            const item = known.get(key);
-            if (item && (bytes.length !== item.sizeBytes || hash(bytes) !== item.sha256)) unsafeEntries.push(relative);
-          } finally {
-            await handle.close();
-          }
-        } catch (error) {
-          if (errorCode(error) !== 'ENOENT') unsafeEntries.push(relative);
-        }
-      }
-    } catch (error) {
-      return empty('consistency-not-established', errorCode(error) === 'ENOENT' ? `artifact-kind-directory-missing:${kind}` : `artifact-kind-directory-unreadable:${kind}`);
-    }
-  }
-
-  const orphanFileIds: string[] = [];
-  for (const [key, ids] of listed) if (!known.has(key)) orphanFileIds.push(...ids);
-  const missingArtifactIds = metadata.filter((item) => {
-    const key = `${item.kind}/${item.artifactId}.blob`;
-    return !listed.has(key);
-  }).map((item) => item.artifactId);
-  const corruptArtifactIds = metadata.filter((item) => {
-    const relative = `objects/${item.kind}/${item.artifactId}.blob`;
-    return unsafeEntries.includes(relative);
-  }).map((item) => item.artifactId);
-
-  let unstable = false;
-  try {
-    const rootAfter = await fs.lstat(root);
-    if (!sameIdentity(rootBefore, rootAfter)) unstable = true;
-    const rootListingAfter = await listNames(fs, root, MAX_OBJECTS);
-    if (rootListingAfter.exceeded || stableNames(rootNamesBefore) !== stableNames(rootListingAfter.names)) unstable = true;
-    const objectsRootAfter = await fs.lstat(path.join(root, 'objects'));
-    if (!sameIdentity(objectsRootBefore, objectsRootAfter)) unstable = true;
-    const objectsListingAfter = await listNames(fs, path.join(root, 'objects'), MAX_OBJECTS);
-    if (objectsListingAfter.exceeded || stableNames(objectsNamesBefore) !== stableNames(objectsListingAfter.names)) unstable = true;
-    const manifestAfter = await fs.lstat(path.join(root, MANIFEST));
-    if (!sameIdentity(manifestBefore, manifestAfter)) unstable = true;
-    for (const kind of KINDS) {
-      const recorded = directories.get(kind);
-      if (!recorded) continue;
-      const directory = path.join(root, 'objects', kind);
-      const after = await fs.lstat(directory);
-      const listingAfter = await listNames(fs, directory, MAX_OBJECTS);
-      if (listingAfter.exceeded || !sameIdentity(recorded.before, after) || stableNames(recorded.names) !== stableNames(listingAfter.names)) unstable = true;
-    }
-  } catch {
-    unstable = true;
-  }
-
-  const result: LocalArtifactObservation = {
-    state: unstable ? 'unstable' : unsafeEntries.length ? 'consistency-not-established' : 'stable',
-    orphanFileIds: [...new Set(orphanFileIds)].sort(),
-    missingArtifactIds: [...new Set(missingArtifactIds)].sort(),
-    corruptArtifactIds: [...new Set(corruptArtifactIds)].sort(),
-    unsafeEntries: [...new Set(unsafeEntries)].sort(),
+  const state: KindScanState = {
+    fs,
+    known,
+    listed: new Map<string, string[]>(),
+    directories: new Map<string, { before: Stats; names: string[] }>(),
+    unsafeEntries,
+    entryCount: 0,
+    observedBytes: 0,
   };
-  return result;
-}
 
-function empty(state: ObservationState, reason: string): LocalArtifactObservation {
-  return { state, orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [], unsafeEntries: [], reason };
-}
+  for (const kind of KINDS) {
+    const failure = await inspectSingleKindDirectory(state, root, kind);
+    if (failure) return failure;
+  }
 
-function errorCode(error: unknown): string | undefined {
-  return error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+  const stableCheckPassed = await checkObservationStability({
+    fs,
+    root,
+    rootBefore,
+    rootNamesBefore,
+    objectsRootBefore,
+    objectsNamesBefore,
+    manifestBefore,
+    directories: state.directories,
+  });
+
+  return summarizeObservationFindings({
+    metadata,
+    known,
+    listed: state.listed,
+    unsafeEntries: state.unsafeEntries,
+    stableCheckPassed,
+  });
 }
