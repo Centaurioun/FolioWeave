@@ -2168,4 +2168,13 @@ test('overflow-safe UI exposes curated presets, preflight eligibility badges, pl
   expect(axeAudit.violations).toEqual([]);
 });
 
-
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});
