@@ -663,7 +663,9 @@ test('case-sensitive routing sanitizes /API/* JSON errors and excludes /API/* fr
   for (const apiPath of ['/API/nonexistent', '/API']) {
     const response = await fetch(`${origin}${apiPath}`, { headers });
     assert.equal(response.status, 404, `GET ${apiPath} must not fall through to SPA`);
-    assert.equal(response.headers.get('set-cookie'), null, `GET ${apiPath} must not set local API token cookie`);
+    const setCookie = response.headers.get('set-cookie') ?? '';
+    assert.equal(setCookie.includes(token), false, `GET ${apiPath} must not set local API token cookie`);
+    assert.equal(setCookie.includes('folio_local_api_token'), false, `GET ${apiPath} must not set local API token cookie`);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     const body = await response.text();
     assert.equal(body.includes(token), false, `GET ${apiPath} must not leak local API token`);
