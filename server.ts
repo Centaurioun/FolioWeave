@@ -192,24 +192,33 @@ function assertValidServerPort(port: number | undefined): void {
   }
 }
 
+function resolveValidatedLocalApiToken(providedToken: string | undefined): string {
+  const localApiToken = providedToken ?? generateLocalApiToken();
+  if (!isWellFormedLocalApiToken(localApiToken)) {
+    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
+  }
+  return localApiToken;
+}
+
+function resolveConfiguredLoopbackOrigin(options: AppServerOptions): string | undefined {
+  if (options.nativeDiscoveryEndpointOrigin === undefined) {
+    return options.port === undefined ? undefined : `http://${LOCAL_SERVER_HOST}:${options.port}`;
+  }
+  const parsedOrigin = parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin);
+  if (!parsedOrigin) {
+    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
+  }
+  return parsedOrigin.origin;
+}
+
 function resolveServerLoopbackConfig(options: AppServerOptions): {
   localApiToken: string;
   configuredLoopbackOrigin: string | undefined;
   discoveryEndpointOrigin: string;
 } {
   assertValidServerPort(options.port);
-  const localApiToken = options.localApiToken ?? generateLocalApiToken();
-  if (!isWellFormedLocalApiToken(localApiToken)) {
-    throw new Error('localApiToken must be a high-entropy URL-safe capability token');
-  }
-  const parsedOrigin = options.nativeDiscoveryEndpointOrigin !== undefined
-    ? parseCanonicalLoopbackOrigin(options.nativeDiscoveryEndpointOrigin)
-    : null;
-  if (options.nativeDiscoveryEndpointOrigin !== undefined && !parsedOrigin) {
-    throw new Error('native discovery endpoint must be an explicit numeric-loopback origin');
-  }
-  const explicitPortOrigin = options.port !== undefined ? `http://${LOCAL_SERVER_HOST}:${options.port}` : undefined;
-  const configuredLoopbackOrigin = parsedOrigin?.origin ?? explicitPortOrigin;
+  const localApiToken = resolveValidatedLocalApiToken(options.localApiToken);
+  const configuredLoopbackOrigin = resolveConfiguredLoopbackOrigin(options);
   const discoveryEndpointOrigin = configuredLoopbackOrigin ?? 'http://127.0.0.1:3000';
   return { localApiToken, configuredLoopbackOrigin, discoveryEndpointOrigin };
 }
