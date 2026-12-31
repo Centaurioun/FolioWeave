@@ -199,6 +199,10 @@ function validateLinkInventory(report: NativeComposedInspectionReport) {
   if (!links || links.total !== expectedTotal) {
     return failInspection('INCOMPLETE_NATIVE_LINK_INVENTORY');
   }
+  const roots = links.roots;
+  if (roots && roots.inside + roots.outside + roots.unresolved !== links.total - links.embedded) {
+    return failInspection('INCOMPLETE_NATIVE_LINK_ROOTS');
+  }
   const reviewCounts = [links.missing, links.modified, links.unknown];
   if (reviewCounts.some((count) => Boolean(count))) {
     return failInspection('NATIVE_LINK_REVIEW_REQUIRED:' + reviewCounts.join('/'));
