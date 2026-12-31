@@ -368,6 +368,8 @@ test('C:FW-0.4.2>FW-1.1.1 & FW-1.3.2: validateStoryTarget guards, LocalApprovalS
   // Broad permissions and unsupported version fail closed on load
   const badStorePath = join(root, 'approvals-v2.json');
   await writeFile(badStorePath, JSON.stringify({ schemaVersion: 2, records: [] }), { encoding: 'utf8', mode: 0o644 });
+  // Creation mode is filtered by umask. Set the deliberately unsafe fixture explicitly.
+  await chmod(badStorePath, 0o644);
   await assert.rejects(new LocalApprovalStore(badStorePath).load(), /APPROVAL_STORE_PERMISSIONS_TOO_BROAD/);
   await chmod(badStorePath, 0o600);
   await assert.rejects(new LocalApprovalStore(badStorePath).load(), /APPROVAL_STORE_UNSUPPORTED_SCHEMA/);

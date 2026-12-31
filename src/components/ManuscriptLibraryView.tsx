@@ -1,3 +1,6 @@
+import { WordObjectReview } from './WordObjectReview.tsx';
+import { ManuscriptRevisionPanel } from './ManuscriptRevisionPanel.tsx';
+import { IssueFolderImport, type ImportFolder } from './IssueFolderImport.tsx';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -6,11 +9,14 @@ import {
   Search,
   Sparkles,
 } from 'lucide-react';
+import { ManuscriptReadinessPanel } from './ManuscriptReadinessPanel.tsx';
 import { FileUploadButton } from './FileUploadButton.tsx';
 import type { AIArticleProposal } from '../../packages/contracts/src/common.ts';
 import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
 
 interface ManuscriptLibraryViewProps {
+  projectId?: string | null;
+  onImportFolder?: ImportFolder;
   articles: StructuredArticle[];
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
@@ -24,6 +30,8 @@ interface ManuscriptLibraryViewProps {
 }
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
+  projectId,
+  onImportFolder,
   articles,
   selectedArticleId,
   onSelectArticle,
@@ -95,6 +103,20 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
           </button>
         </div>
       </div>
+
+      {projectId && onImportFolder && (
+        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy} />
+      )}
+
+      {projectId && currentArticle && (
+        <ManuscriptReadinessPanel
+          key={JSON.stringify([projectId, articles.map(a => [a.sourceFileId, a.sourceSha256])])}
+          projectId={projectId} articles={articles} current={currentArticle}
+        />
+      )}
+
+      {projectId && currentArticle && <WordObjectReview key={projectId + currentArticle.sourceFileId}
+        projectId={projectId} article={currentArticle} />}
 
       {/* Main Split Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -202,6 +224,13 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                   </span>
                 </div>
               </div>
+
+              {projectId && articles.length > 1 && (
+                <ManuscriptRevisionPanel
+                  key={JSON.stringify([projectId, currentArticle.articleId, articles.map(a => a.sourceSha256)])}
+                  projectId={projectId} original={currentArticle} articles={articles}
+                />
+              )}
 
               {/* AI Proposal Box if requested */}
               {currentProposal && (

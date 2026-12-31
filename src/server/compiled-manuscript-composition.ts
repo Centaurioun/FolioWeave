@@ -1,3 +1,5 @@
+import { editorialCoverage } from '../../packages/docx-core/src/editorial-coverage.ts';
+import { reviewWordTransfer, type WordTransfer } from './word-template-transfer.ts';
 import crypto from 'node:crypto';
 import { SCHEMA_VERSION } from '../../packages/contracts/src/common.ts';
 import {
@@ -16,12 +18,15 @@ import type { StructuredArticle } from '../../packages/contracts/src/docx.ts';
 import {
   compileDocxFidelity,
   hasParagraphContent,
+  isMetadataOnlySpacerBlock,
   prepareCharacterRunMapping,
+  reconcileDocxCompilation,
   type DocxFidelityBlock,
   type DocxFidelityCompilationResult,
   type DocxFidelityParagraphBlock,
   type DocxFidelityRun,
   type DocxLossAccountingReport,
+  type ManuscriptReconciliationReport,
 } from '../../packages/docx-core/src/index.ts';
 import type {
   ComposeIdmlCharacterRun,
@@ -47,10 +52,12 @@ export function computeDocxLossReportDigest(lossReport: DocxLossAccountingReport
 }
 
 export interface CompiledArticleArtifact {
+  coverage: Awaited<ReturnType<typeof editorialCoverage>>;
   compilation: DocxFidelityCompilationResult;
   contract: CompiledManuscriptCompositionContract;
   lossReport: DocxLossAccountingReport;
   lossReportDigest: string;
+  reconciliation: ManuscriptReconciliationReport;
 }
 
 export interface ValidatedCompiledArticle extends CompiledArticleArtifact {
@@ -64,7 +71,9 @@ function runFormattingSignature(run: DocxFidelityRun): string {
   return `${run.formatting.bold ? 1 : 0}:${run.formatting.italic ? 1 : 0}:${run.formatting.underline ? 1 : 0}:${run.formatting.characterStyle ?? ''}`;
 }
 
-function resolveEmphasisKey(formatting: DocxFidelityRun['formatting']): keyof Omit<CompositionEmphasisStyleMappings, 'characterStyles'> | null {
+function resolveEmphasisKey(
+  formatting: DocxFidelityRun['formatting'],
+): keyof Omit<CompositionEmphasisStyleMappings, 'characterStyles'> | null {
   const { bold, italic, underline } = formatting;
   if (bold && italic && underline) return 'boldItalicUnderline';
   if (bold && italic) return 'boldItalic';
@@ -80,6 +89,9 @@ export function hasCompiledBlockContent(block: DocxFidelityBlock): boolean {
   if (block.kind !== 'paragraph') {
     return true;
   }
+  if (isMetadataOnlySpacerBlock(block)) {
+    return false;
+  }
   return (
     hasParagraphContent({
       text: block.text,
@@ -91,6 +103,68 @@ export function hasCompiledBlockContent(block: DocxFidelityBlock): boolean {
     block.hyperlinks.length > 0 ||
     block.fieldReferences.length > 0
   );
+}
+
+function buildContractBlocks(
+  article: StructuredArticle,
+  compilation: DocxFidelityCompilationResult,
+  projectedIrBlocks: readonly DocxFidelityBlock[],
+): CompiledManuscriptBlock[] {
+  const bodySegments = article.segments.filter((s) => s.role !== 'footnote' && s.role !== 'endnote');
+  const noteSegments = article.segments.filter(
+    (s): s is StructuredArticle['segments'][number] & { role: 'footnote' | 'endnote' } =>
+      s.role === 'footnote' || s.role === 'endnote',
+  );
+  const noteDefsByKey = new Map(
+    compilation.ir.notes.definitions.map((d) => [`${d.kind}:${d.id}`, d] as const),
+  );
+  let bodySegmentCursor = 0;
+
+  const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
+    const isBodyDoc = block.sourcePart === 'word/document.xml';
+    const segment = isBodyDoc ? bodySegments[bodySegmentCursor++] : undefined;
+    const fallbackRole = !isBodyDoc
+      ? 'unsupported'
+      : block.kind === 'table'
+        ? 'table'
+        : block.kind === 'unsupported'
+          ? 'unsupported'
+          : 'body';
+    const role = segment?.role ?? fallbackRole;
+    const sourceBlockId = segment?.sourceBlockId ?? block.id;
+    return {
+      sourceBlockId,
+      orderIndex: index,
+      kind: block.kind,
+      role,
+      text: block.text,
+      codePointCount: Array.from(block.text).length,
+      classification: block.classification,
+      runs:
+        block.kind === 'paragraph'
+          ? block.runs.map(({ formattingHints: _hints, ...contractRun }) => contractRun)
+          : [],
+      unsupportedConstructs: [...block.unsupportedConstructs],
+    };
+  });
+
+  for (const noteSeg of noteSegments) {
+    const noteId = noteSeg.footnoteId ?? noteSeg.endnoteId ?? '';
+    const noteDef = noteId ? noteDefsByKey.get(`${noteSeg.role}:${noteId}`) : undefined;
+    const text = noteDef?.text ?? noteSeg.text;
+    blocks.push({
+      sourceBlockId: noteSeg.sourceBlockId,
+      orderIndex: blocks.length,
+      kind: noteSeg.preservationStatus === 'unsupported' ? 'unsupported' : 'paragraph',
+      role: noteSeg.role,
+      text,
+      codePointCount: Array.from(text).length,
+      classification: noteSeg.preservationStatus === 'unsupported' ? 'unsupported' : 'review-required',
+      runs: [],
+      unsupportedConstructs: [...noteSeg.unsupportedFormattingFlags],
+    });
+  }
+  return blocks;
 }
 
 /**
@@ -116,22 +190,14 @@ export async function compileArticleForComposition(input: {
   const lossReportDigest = computeDocxLossReportDigest(lossReport);
 
   const projectedIrBlocks = compilation.ir.blocks.filter(hasCompiledBlockContent);
-  const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
-    const segment = article.segments[index];
-    const role = segment?.role ?? (block.kind === 'table' ? 'table' : block.kind === 'unsupported' ? 'unsupported' : 'body');
-    const sourceBlockId = segment?.sourceBlockId ?? block.id;
-    return {
-      sourceBlockId,
-      orderIndex: index,
-      kind: block.kind,
-      role,
-      text: block.text,
-      codePointCount: Array.from(block.text).length,
-      classification: block.classification,
-      runs: block.kind === 'paragraph' ? block.runs : [],
-      unsupportedConstructs: [...block.unsupportedConstructs],
-    };
-  });
+  if (!projectedIrBlocks.length) {
+    if (compilation.ir.fingerprints.sourceBytesSha256 !== article.sourceSha256) {
+      throw new CompositionRefusalError('SOURCE_BYTES_CHANGED');
+    }
+    const empty = compilation.ir.blocks.every((b) => b.kind === 'paragraph' && b.text === '' && !b.runs.length);
+    throw new CompositionRefusalError(empty ? 'EMPTY_MANUSCRIPT' : 'WORD_EDITORIAL_REVIEW_REQUIRED');
+  }
+  const blocks = buildContractBlocks(article, compilation, projectedIrBlocks);
 
   const contract = CompiledManuscriptCompositionContractSchema.parse({
     schemaVersion: SCHEMA_VERSION,
@@ -153,7 +219,399 @@ export async function compileArticleForComposition(input: {
     capabilities: resolvedCapabilities,
   });
 
-  return { compilation, contract, lossReport, lossReportDigest };
+  const coverage = await editorialCoverage(sourceDocxBytes, compilation.ir.blocks);
+  if (coverage.sourceSha256 !== article.sourceSha256 || coverage.sourceSha256 !== compilation.ir.fingerprints.sourceBytesSha256) {
+    throw new CompositionRefusalError('SOURCE_BYTES_CHANGED');
+  }
+  const reconciliation = reconcileDocxCompilation({
+    sourceSha256: article.sourceSha256,
+    article,
+    compilation,
+    coverage,
+  });
+  return { compilation, contract, lossReport, lossReportDigest, coverage, reconciliation };
+}
+
+type RoleStyleMappingEntry = IssueCompositionRequest['articles'][number]['roleStyleMappings'][number];
+type ParagraphDefaultEmphasisKey = 'boldItalic' | 'bold' | 'italic';
+
+function resolveParagraphDefaultEmphasisKey(
+  paragraphFormatting: StructuredArticle['segments'][number]['paragraphFormatting'],
+): ParagraphDefaultEmphasisKey | null {
+  const pBold = Boolean(paragraphFormatting?.hasParagraphDefaultBold);
+  const pItalic = Boolean(paragraphFormatting?.hasParagraphDefaultItalic);
+  if (pBold && pItalic) return 'boldItalic';
+  if (pBold) return 'bold';
+  if (pItalic) return 'italic';
+  return null;
+}
+
+function assertStagedCapabilitiesUnimplemented(capabilities: CompositionCapabilityFlags): void {
+  if (capabilities.tables) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
+  if (capabilities.notes) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
+  if (capabilities.media) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:media');
+  if (capabilities.hyperlinks) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:hyperlinks');
+}
+
+function assertAttachedContractParity(params: {
+  attached: CompiledManuscriptCompositionContract;
+  requested: IssueCompositionRequest['articles'][number];
+  resolvedCapabilities: CompositionCapabilityFlags;
+  contract: CompiledManuscriptCompositionContract;
+  ir: DocxFidelityCompilationResult['ir'];
+  lossReportDigest: string;
+}): void {
+  const { attached, requested, resolvedCapabilities, contract, ir, lossReportDigest } = params;
+  const pairs: ReadonlyArray<[unknown, unknown]> = [
+    [attached.articleId, requested.articleId],
+    [attached.docxFileId, requested.docxFileId],
+    [attached.docxSha256.toLowerCase(), requested.docxSha256.toLowerCase()],
+    [attached.irMetadata.lossReportDigest.toLowerCase(), lossReportDigest],
+    [attached.irMetadata.representationSha256, ir.fingerprints.representationSha256],
+    [attached.irMetadata.sourceBytesSha256, ir.fingerprints.sourceBytesSha256],
+    [attached.irMetadata.sourceTextSha256, ir.fingerprints.sourceTextSha256],
+    [JSON.stringify(attached.capabilities), JSON.stringify(resolvedCapabilities)],
+    [JSON.stringify(attached.blocks), JSON.stringify(contract.blocks)],
+  ];
+  if (pairs.some(([left, right]) => left !== right)) {
+    throw new CompositionRefusalError(`COMPOSITION_COMPILED_CONTRACT_MISMATCH:${requested.articleId}`);
+  }
+}
+
+function hasIrNotes(ir: DocxFidelityCompilationResult['ir']): boolean {
+  return (
+    ir.accounting.footnoteCount > 0 ||
+    ir.accounting.endnoteCount > 0 ||
+    ir.notes.references.length > 0 ||
+    ir.notes.definitions.length > 0 ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.length > 0)
+  );
+}
+
+function hasIrMedia(ir: DocxFidelityCompilationResult['ir']): boolean {
+  return (
+    ir.accounting.mediaAssetCount > 0 ||
+    ir.mediaLibrary.assets.length > 0 ||
+    ir.blocks.some((b) => b.kind === 'paragraph' && b.media.length > 0)
+  );
+}
+
+function hasIrHyperlinks(ir: DocxFidelityCompilationResult['ir']): boolean {
+  return ir.blocks.some(
+    (b) => b.kind === 'paragraph' && (b.hyperlinks.length > 0 || b.fieldReferences.some((f) => f.kind === 'hyperlink')),
+  );
+}
+
+function hasIrRevisions(ir: DocxFidelityCompilationResult['ir']): boolean {
+  return ir.blocks.some(
+    (b) => b.kind === 'paragraph' && (b.revisions.length > 0 || b.runs.some((r) => r.revision != null)),
+  );
+}
+
+function hasIrUnsupportedContent(
+  ir: DocxFidelityCompilationResult['ir'],
+  lossReport: DocxLossAccountingReport,
+): boolean {
+  if (ir.accounting.unsupportedBlocks > 0 || lossReport.overallDisposition === 'unsupported') return true;
+  return ir.blocks.some((b) => b.kind !== 'paragraph' || b.classification === 'unsupported' || b.fieldReferences.length > 0);
+}
+
+function assertIrCapabilitiesAndFidelity(
+  ir: DocxFidelityCompilationResult['ir'],
+  lossReport: DocxLossAccountingReport,
+  articleId: string,
+): void {
+  const guards: ReadonlyArray<[boolean, string]> = [
+    [ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table'), `COMPOSITION_CAPABILITY_DISABLED:tables:${articleId}`],
+    [hasIrNotes(ir), `COMPOSITION_CAPABILITY_DISABLED:notes:${articleId}`],
+    [hasIrMedia(ir), `COMPOSITION_CAPABILITY_DISABLED:media:${articleId}`],
+    [hasIrHyperlinks(ir), `COMPOSITION_CAPABILITY_DISABLED:hyperlinks:${articleId}`],
+    [hasIrRevisions(ir), `COMPOSITION_TRACKED_REVISIONS_UNSUPPORTED:${articleId}`],
+    [hasIrUnsupportedContent(ir, lossReport), `COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`],
+  ];
+  const failed = guards.find(([blocked]) => blocked);
+  if (failed) throw new CompositionRefusalError(failed[1]);
+}
+
+function assertLossFindingsAllowed(
+  lossReport: DocxLossAccountingReport,
+  articleId: string,
+  hasReviewedTransfer: boolean,
+): void {
+  for (const finding of lossReport.findings) {
+    if (finding.disposition === 'unsupported') {
+      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`);
+    }
+    if (finding.disposition !== 'review-required' || hasReviewedTransfer) continue;
+    const isCharStyle =
+      finding.construct.startsWith('character-style:') ||
+      finding.construct.startsWith('character-style-not-representable-in-native-placement:');
+    if (!isCharStyle) throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${articleId}`);
+  }
+}
+
+interface ResolveRunContext {
+  articleId: string;
+  segment: StructuredArticle['segments'][number];
+  roleMapping: RoleStyleMappingEntry;
+  emphasisStyleMappings?: CompositionEmphasisStyleMappings;
+  hasPartialInlineFormatting: boolean;
+  resolveRoleFallback: (roleMapping: RoleStyleMappingEntry, emphasisKey: string, role: string) => string | undefined;
+}
+
+function resolveNamedCharacterStyleRun(run: DocxFidelityRun, ctx: ResolveRunContext): ComposeIdmlCharacterRun {
+  const { articleId, segment, emphasisStyleMappings } = ctx;
+  const charStyle = run.formatting.characterStyle!;
+  const mapped = emphasisStyleMappings?.characterStyles?.[charStyle];
+  if (!mapped) throw new CompositionRefusalError(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${articleId}:${segment.role}`);
+  const emphasisKey = resolveEmphasisKey(run.formatting);
+  if (emphasisKey !== null) {
+    const emphasisMapped = emphasisStyleMappings?.[emphasisKey];
+    if (!emphasisMapped || emphasisMapped !== mapped) {
+      throw new CompositionRefusalError(`COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${articleId}:${segment.role}`);
+    }
+  }
+  return { text: run.text, characterStyleId: mapped };
+}
+
+function resolveRequestedEmphasisStyle(
+  key: string,
+  ctx: Pick<ResolveRunContext, 'articleId' | 'segment' | 'roleMapping' | 'emphasisStyleMappings' | 'resolveRoleFallback'>,
+  allowRoleFallback: boolean,
+): string {
+  const mapped = ctx.emphasisStyleMappings?.[key as keyof Omit<CompositionEmphasisStyleMappings, 'characterStyles'>] ??
+    (allowRoleFallback ? ctx.resolveRoleFallback(ctx.roleMapping, key, ctx.segment.role) : undefined);
+  if (!mapped) {
+    throw new CompositionRefusalError(`COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${ctx.articleId}:${ctx.segment.role}`);
+  }
+  return mapped;
+}
+
+function resolveCompiledRun(run: DocxFidelityRun, ctx: ResolveRunContext): ComposeIdmlCharacterRun {
+  if (run.formatting.characterStyle !== null) return resolveNamedCharacterStyleRun(run, ctx);
+  const emphasisKey = resolveEmphasisKey(run.formatting);
+  if (emphasisKey !== null) {
+    return {
+      text: run.text,
+      characterStyleId: resolveRequestedEmphasisStyle(emphasisKey, ctx, !ctx.hasPartialInlineFormatting),
+    };
+  }
+  const defaultKey = !ctx.hasPartialInlineFormatting
+    ? resolveParagraphDefaultEmphasisKey(ctx.segment.paragraphFormatting)
+    : null;
+  if (defaultKey !== null) {
+    return {
+      text: run.text,
+      characterStyleId: resolveRequestedEmphasisStyle(defaultKey, ctx, true),
+    };
+  }
+  return { text: run.text };
+}
+
+function restoreBlankSpacerParagraphs(
+  irBlocks: readonly DocxFidelityBlock[],
+  paragraphs: readonly ComposeIdmlParagraph[],
+  transfer: WordTransfer,
+): ComposeIdmlParagraph[] {
+  const restored: ComposeIdmlParagraph[] = [];
+  let next = 0;
+  for (const block of irBlocks) {
+    if (block.text.length) {
+      const output = paragraphs[next++];
+      if (!output || output.text !== block.text) throw new CompositionRefusalError('WORD_TRANSFER_TEXT_CHANGED');
+      restored.push(output);
+    } else {
+      if (!transfer.spacerStyleId) throw new CompositionRefusalError('WORD_SPACER_STYLE_REQUIRED');
+      restored.push({ text: '', paragraphStyleId: transfer.spacerStyleId });
+    }
+  }
+  if (next !== paragraphs.length) throw new CompositionRefusalError('WORD_TRANSFER_COUNT_CHANGED');
+  return restored;
+}
+
+function verifyBlockRunContiguity(irBlock: DocxFidelityParagraphBlock): void {
+  if (irBlock.runs.length === 0 && irBlock.text.length !== 0) return;
+  prepareCharacterRunMapping({
+    id: irBlock.id,
+    text: irBlock.text,
+    runs: irBlock.runs.map((run) => ({
+      id: run.id,
+      sourceOrder: run.sourceOrder,
+      text: run.text,
+      startUtf16: run.startUtf16,
+      endUtf16: run.endUtf16,
+      startCodePoint: run.startCodePoint,
+      endCodePoint: run.endCodePoint,
+      formatting: { ...run.formatting },
+      hyperlinkTarget: null,
+      revision: null,
+    })),
+  });
+}
+
+function resolveEmptyParagraphStyle(params: {
+  segment: StructuredArticle['segments'][number];
+  roleMapping: RoleStyleMappingEntry;
+  emphasisStyleMappings?: CompositionEmphasisStyleMappings;
+  resolveRoleFallback: ResolveRunContext['resolveRoleFallback'];
+}): string | undefined {
+  const { segment, roleMapping, emphasisStyleMappings, resolveRoleFallback } = params;
+  const key = resolveParagraphDefaultEmphasisKey(segment.paragraphFormatting);
+  if (key === null) return undefined;
+  return emphasisStyleMappings?.[key] ?? resolveRoleFallback(roleMapping, key, segment.role);
+}
+
+function buildResolvedParagraph(params: {
+  irBlock: DocxFidelityParagraphBlock;
+  segment: StructuredArticle['segments'][number];
+  roleMapping: RoleStyleMappingEntry;
+  paragraphStyleId: string;
+  requested: IssueCompositionRequest['articles'][number];
+  resolvedCapabilities: CompositionCapabilityFlags;
+  emphasisStyleMappings?: CompositionEmphasisStyleMappings;
+  resolveRoleFallback: ResolveRunContext['resolveRoleFallback'];
+}): ComposeIdmlParagraph {
+  const { irBlock, segment, roleMapping, paragraphStyleId, requested, resolvedCapabilities, emphasisStyleMappings, resolveRoleFallback } = params;
+  verifyBlockRunContiguity(irBlock);
+  const hasPartialInlineFormatting = new Set(irBlock.runs.map(runFormattingSignature)).size > 1;
+  if (hasPartialInlineFormatting && !resolvedCapabilities.inlineRuns) {
+    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:inlineRuns:${requested.articleId}`);
+  }
+  const resolvedRuns = irBlock.runs.map((run) =>
+    resolveCompiledRun(run, {
+      articleId: requested.articleId, segment, roleMapping, emphasisStyleMappings,
+      hasPartialInlineFormatting, resolveRoleFallback,
+    }),
+  );
+  if (resolvedRuns.length > 0) {
+    const uniqueRunStyles = new Set(resolvedRuns.map((run) => run.characterStyleId ?? ''));
+    const uniformStyle = uniqueRunStyles.size === 1 ? resolvedRuns[0]!.characterStyleId : undefined;
+    return {
+      text: irBlock.text,
+      paragraphStyleId,
+      ...(uniformStyle ? { characterStyleId: uniformStyle } : {}),
+      characterRuns: resolvedRuns,
+    };
+  }
+  const emptyCharStyle = resolveEmptyParagraphStyle({ segment, roleMapping, emphasisStyleMappings, resolveRoleFallback });
+  return {
+    text: irBlock.text,
+    paragraphStyleId,
+    ...(emptyCharStyle ? { characterStyleId: emptyCharStyle } : {}),
+  };
+}
+
+function assertRequestedBlockMatchesSegment(params: {
+  index: number;
+  articleId: string;
+  irBlock: DocxFidelityParagraphBlock;
+  segment: StructuredArticle['segments'][number];
+  reqBlock: IssueCompositionRequest['articles'][number]['blocks'][number];
+}): void {
+  const { index, articleId, irBlock, segment, reqBlock } = params;
+  const matches =
+    reqBlock.orderIndex === index &&
+    reqBlock.sourceBlockId === segment.sourceBlockId &&
+    reqBlock.role === segment.role &&
+    reqBlock.preservationStatus === segment.preservationStatus &&
+    irBlock.text === segment.text;
+  if (!matches) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${articleId}`);
+}
+
+function resolveAllCompiledParagraphs(params: {
+  projectedIrBlocks: readonly DocxFidelityBlock[];
+  article: StructuredArticle;
+  requested: IssueCompositionRequest['articles'][number];
+  resolvedCapabilities: CompositionCapabilityFlags;
+  emphasisStyleMappings?: CompositionEmphasisStyleMappings;
+}): ComposeIdmlParagraph[] {
+  const { projectedIrBlocks, article, requested, resolvedCapabilities, emphasisStyleMappings } = params;
+  if (projectedIrBlocks.length !== article.segments.length || projectedIrBlocks.length !== requested.blocks.length) {
+    throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
+  }
+
+  const fallbackEmphasisByRoleMapping = new Map<object, string>();
+  const resolveRoleFallback = (roleMapping: RoleStyleMappingEntry, emphasisKey: string, role: string): string | undefined => {
+    if (!roleMapping.characterStyleId) return undefined;
+    const prev = fallbackEmphasisByRoleMapping.get(roleMapping);
+    if (prev !== undefined && prev !== emphasisKey) {
+      throw new CompositionRefusalError(`COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${requested.articleId}:${role}`);
+    }
+    fallbackEmphasisByRoleMapping.set(roleMapping, emphasisKey);
+    return roleMapping.characterStyleId;
+  };
+
+  return projectedIrBlocks.map((rawBlock, index) => {
+    const irBlock = rawBlock as DocxFidelityParagraphBlock;
+    const segment = article.segments[index]!;
+    assertRequestedBlockMatchesSegment({
+      index,
+      articleId: requested.articleId,
+      irBlock,
+      segment,
+      reqBlock: requested.blocks[index]!,
+    });
+    const roleMapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
+    const paragraphStyleId = roleMapping?.paragraphStyleId;
+    if (!roleMapping || !paragraphStyleId) {
+      throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
+    }
+    return buildResolvedParagraph({
+      irBlock, segment, roleMapping, paragraphStyleId, requested, resolvedCapabilities, emphasisStyleMappings, resolveRoleFallback,
+    });
+  });
+}
+
+function verifyRequestedDigestAndContract(params: {
+  compiled: CompiledArticleArtifact;
+  requested: IssueCompositionRequest['articles'][number];
+  resolvedCapabilities: CompositionCapabilityFlags;
+}): void {
+  const { compiled, requested, resolvedCapabilities } = params;
+  const { compilation, contract, lossReportDigest } = compiled;
+  if (!requested.lossReportDigest) {
+    throw new CompositionRefusalError(`COMPOSITION_LOSS_REPORT_DIGEST_REQUIRED:${requested.articleId}`);
+  }
+  if (requested.lossReportDigest.toLowerCase() !== lossReportDigest) {
+    throw new CompositionRefusalError(`COMPOSITION_LOSS_REPORT_DIGEST_MISMATCH:${requested.articleId}`);
+  }
+  if (requested.compiledManuscript) {
+    assertAttachedContractParity({
+      attached: requested.compiledManuscript,
+      requested,
+      resolvedCapabilities,
+      contract,
+      ir: compilation.ir,
+      lossReportDigest,
+    });
+  }
+}
+
+async function verifyPreResolutionGuards(params: {
+  compiled: CompiledArticleArtifact;
+  article: StructuredArticle;
+  sourceDocxBytes: Buffer;
+  requested: IssueCompositionRequest['articles'][number];
+  resolvedCapabilities: CompositionCapabilityFlags;
+  reviewedTransfer?: WordTransfer;
+}): Promise<WordTransfer | undefined> {
+  const { compiled, article, sourceDocxBytes, requested, resolvedCapabilities, reviewedTransfer } = params;
+  const { compilation, lossReport, lossReportDigest, coverage } = compiled;
+  verifyRequestedDigestAndContract({ compiled, requested, resolvedCapabilities });
+  assertIrCapabilitiesAndFidelity(compilation.ir, lossReport, requested.articleId);
+  if (coverage.requiresReview) throw new CompositionRefusalError('WORD_EDITORIAL_REVIEW_REQUIRED:' + requested.articleId);
+  if (!reviewedTransfer) {
+    assertLossFindingsAllowed(lossReport, requested.articleId, false);
+    return undefined;
+  }
+  const transfer = await reviewWordTransfer(
+    article, sourceDocxBytes, compilation, lossReportDigest, reviewedTransfer.spacerStyleId,
+  );
+  if (transfer.reviewDigest !== reviewedTransfer.reviewDigest) {
+    throw new CompositionRefusalError('WORD_TEMPLATE_DECISION_CHANGED');
+  }
+  assertLossFindingsAllowed(lossReport, requested.articleId, true);
+  return transfer;
 }
 
 /**
@@ -161,6 +619,7 @@ export async function compileArticleForComposition(input: {
  * and resolve ordered per-run IDML paragraphs for a requested composition article.
  */
 export async function validateAndResolveCompiledArticle(input: {
+  reviewedTransfer?: WordTransfer;
   article: StructuredArticle;
   sourceDocxBytes: Buffer;
   requested: IssueCompositionRequest['articles'][number];
@@ -170,282 +629,42 @@ export async function validateAndResolveCompiledArticle(input: {
   const resolvedCapabilities = CompositionCapabilityFlagsSchema.parse(
     input.capabilities ?? DEFAULT_COMPOSITION_CAPABILITY_FLAGS,
   );
-
-  // Staged capabilities for tables, notes, media, and hyperlinks remain fail-closed
-  // until their respective downstream IDML handlers are separately built and verified.
-  if (resolvedCapabilities.tables) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:tables');
-  if (resolvedCapabilities.notes) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:notes');
-  if (resolvedCapabilities.media) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:media');
-  if (resolvedCapabilities.hyperlinks) throw new CompositionRefusalError('COMPOSITION_CAPABILITY_NOT_IMPLEMENTED:hyperlinks');
+  assertStagedCapabilitiesUnimplemented(resolvedCapabilities);
 
   const emphasisStyleMappings = requested.emphasisStyleMappings ?? requested.compiledManuscript?.emphasisStyleMappings;
   const compiled = await compileArticleForComposition({
-    article,
-    sourceDocxBytes,
-    capabilities: resolvedCapabilities,
-    emphasisStyleMappings,
+    article, sourceDocxBytes, capabilities: resolvedCapabilities, emphasisStyleMappings,
   });
-  const { compilation, contract, lossReport, lossReportDigest } = compiled;
-  const { ir } = compilation;
+  const transfer = await verifyPreResolutionGuards({
+    compiled, article, sourceDocxBytes, requested, resolvedCapabilities, reviewedTransfer: input.reviewedTransfer,
+  });
 
-  // 1. Pre-composition loss-accounting sign-off digest verification
-  if (!requested.lossReportDigest) {
-    throw new CompositionRefusalError(`COMPOSITION_LOSS_REPORT_DIGEST_REQUIRED:${requested.articleId}`);
-  }
-  if (requested.lossReportDigest.toLowerCase() !== lossReportDigest) {
-    throw new CompositionRefusalError(`COMPOSITION_LOSS_REPORT_DIGEST_MISMATCH:${requested.articleId}`);
-  }
+  const { ir } = compiled.compilation;
+  const projectedIrBlocks = transfer ? ir.blocks.filter((b) => b.text.length > 0) : ir.blocks.filter(hasCompiledBlockContent);
+  const rawParagraphs = resolveAllCompiledParagraphs({
+    projectedIrBlocks, article, requested, resolvedCapabilities, emphasisStyleMappings,
+  });
+  const finalParagraphs = transfer?.blankPositions.length
+    ? restoreBlankSpacerParagraphs(ir.blocks, rawParagraphs, transfer)
+    : rawParagraphs;
 
-  // 2. If caller attached a CompiledManuscriptCompositionContract, verify exact parity
-  if (requested.compiledManuscript) {
-    const attached = requested.compiledManuscript;
-    if (
-      attached.articleId !== requested.articleId ||
-      attached.docxFileId !== requested.docxFileId ||
-      attached.docxSha256.toLowerCase() !== requested.docxSha256.toLowerCase() ||
-      attached.irMetadata.lossReportDigest.toLowerCase() !== lossReportDigest ||
-      attached.irMetadata.representationSha256 !== ir.fingerprints.representationSha256 ||
-      attached.irMetadata.sourceBytesSha256 !== ir.fingerprints.sourceBytesSha256 ||
-      attached.irMetadata.sourceTextSha256 !== ir.fingerprints.sourceTextSha256 ||
-      JSON.stringify(attached.capabilities) !== JSON.stringify(resolvedCapabilities) ||
-      JSON.stringify(attached.blocks) !== JSON.stringify(contract.blocks)
-    ) {
-      throw new CompositionRefusalError(`COMPOSITION_COMPILED_CONTRACT_MISMATCH:${requested.articleId}`);
-    }
-  }
-
-  // 3. Enforce fail-closed disabled capabilities and unsupported constructs
-  if (ir.accounting.tableBlocks > 0 || ir.blocks.some((b) => b.kind === 'table')) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:tables:${requested.articleId}`);
-  }
-  if (
-    ir.accounting.footnoteCount > 0 ||
-    ir.accounting.endnoteCount > 0 ||
-    ir.notes.references.length > 0 ||
-    ir.notes.definitions.length > 0 ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.noteReferences.length > 0)
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:notes:${requested.articleId}`);
-  }
-  if (
-    ir.accounting.mediaAssetCount > 0 ||
-    ir.mediaLibrary.assets.length > 0 ||
-    ir.blocks.some((b) => b.kind === 'paragraph' && b.media.length > 0)
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:media:${requested.articleId}`);
-  }
-  if (
-    ir.blocks.some(
-      (b) =>
-        b.kind === 'paragraph' &&
-        (b.hyperlinks.length > 0 || b.fieldReferences.some((f) => f.kind === 'hyperlink')),
-    )
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:hyperlinks:${requested.articleId}`);
-  }
-  if (
-    ir.blocks.some(
-      (b) =>
-        b.kind === 'paragraph' &&
-        (b.revisions.length > 0 || b.runs.some((r) => r.revision !== null && r.revision !== undefined)),
-    )
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_TRACKED_REVISIONS_UNSUPPORTED:${requested.articleId}`);
-  }
-  if (
-    ir.accounting.unsupportedBlocks > 0 ||
-    lossReport.overallDisposition === 'unsupported' ||
-    ir.blocks.some((b) => b.kind !== 'paragraph' || b.classification === 'unsupported' || b.fieldReferences.length > 0)
-  ) {
-    throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-  }
-  for (const finding of lossReport.findings) {
-    if (finding.disposition === 'unsupported') {
-      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-    }
-    if (finding.disposition === 'review-required') {
-      if (
-        finding.construct.startsWith('character-style:') ||
-        finding.construct.startsWith('character-style-not-representable-in-native-placement:')
-      ) {
-        continue;
-      }
-      throw new CompositionRefusalError(`COMPOSITION_DOCX_FIDELITY_UNSUPPORTED:${requested.articleId}`);
-    }
-  }
-
-  // 4. Verify exact block alignment and zero silent prose rewrites
-  const projectedIrBlocks = ir.blocks.filter(hasCompiledBlockContent);
-  if (projectedIrBlocks.length !== article.segments.length || projectedIrBlocks.length !== requested.blocks.length) {
-    throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
-  }
-
-  const paragraphs: ComposeIdmlParagraph[] = [];
-  const fallbackEmphasisByRoleMapping = new Map<object, string>();
-
-  const resolveRoleFallbackCharacterStyle = (
-    roleMapping: NonNullable<ReturnType<typeof resolveIssueCompositionStyleMapping<IssueCompositionRequest['articles'][number]['roleStyleMappings'][number]>>>,
-    emphasisKey: string,
-    role: string,
-  ): string | undefined => {
-    if (!roleMapping.characterStyleId) {
-      return undefined;
-    }
-    const previousEmphasis = fallbackEmphasisByRoleMapping.get(roleMapping);
-    if (previousEmphasis !== undefined && previousEmphasis !== emphasisKey) {
-      throw new CompositionRefusalError(
-        `COMPOSITION_CHARACTER_STYLE_MAPPING_AMBIGUOUS:${requested.articleId}:${role}`,
-      );
-    }
-    fallbackEmphasisByRoleMapping.set(roleMapping, emphasisKey);
-    return roleMapping.characterStyleId;
-  };
-
-  for (let index = 0; index < projectedIrBlocks.length; index++) {
-    const irBlock = projectedIrBlocks[index] as DocxFidelityParagraphBlock;
-    const segment = article.segments[index]!;
-    const reqBlock = requested.blocks[index]!;
-
-    if (
-      reqBlock.orderIndex !== index ||
-      reqBlock.sourceBlockId !== segment.sourceBlockId ||
-      reqBlock.role !== segment.role ||
-      reqBlock.preservationStatus !== segment.preservationStatus ||
-      irBlock.text !== segment.text
-    ) {
-      throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
-    }
-
-    const roleMapping = resolveIssueCompositionStyleMapping(requested.roleStyleMappings, segment);
-    if (!roleMapping?.paragraphStyleId) {
-      throw new Error(`COMPOSITION_STYLE_MAPPING_MISSING:${requested.articleId}:${segment.role}`);
-    }
-
-    // Belt-and-suspenders contiguous UTF-16 & code-point run coverage check
-    if (irBlock.runs.length > 0 || irBlock.text.length === 0) {
-      prepareCharacterRunMapping({
-        id: irBlock.id,
-        text: irBlock.text,
-        runs: irBlock.runs.map((run) => ({
-          id: run.id,
-          sourceOrder: run.sourceOrder,
-          text: run.text,
-          startUtf16: run.startUtf16,
-          endUtf16: run.endUtf16,
-          startCodePoint: run.startCodePoint,
-          endCodePoint: run.endCodePoint,
-          formatting: { ...run.formatting },
-          hyperlinkTarget: null,
-          revision: null,
-        })),
-      });
-    }
-
-    const distinctSignatures = new Set(irBlock.runs.map(runFormattingSignature));
-    const hasPartialInlineFormatting = distinctSignatures.size > 1;
-    if (hasPartialInlineFormatting && !resolvedCapabilities.inlineRuns) {
-      throw new CompositionRefusalError(`COMPOSITION_CAPABILITY_DISABLED:inlineRuns:${requested.articleId}`);
-    }
-
-    const resolvedRuns: ComposeIdmlCharacterRun[] = irBlock.runs.map((run) => {
-      if (run.formatting.characterStyle !== null) {
-        const mapped = emphasisStyleMappings?.characterStyles?.[run.formatting.characterStyle];
-        if (!mapped) {
-          throw new CompositionRefusalError(
-            `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-          );
-        }
-        const emphasisKey = resolveEmphasisKey(run.formatting);
-        if (emphasisKey !== null) {
-          const emphasisMapped = emphasisStyleMappings?.[emphasisKey];
-          if (!emphasisMapped || emphasisMapped !== mapped) {
-            throw new CompositionRefusalError(
-              `COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-            );
-          }
-        }
-        return { text: run.text, characterStyleId: mapped };
-      }
-
-      const emphasisKey = resolveEmphasisKey(run.formatting);
-      if (emphasisKey !== null) {
-        const mapped = emphasisStyleMappings?.[emphasisKey];
-        if (mapped) {
-          return { text: run.text, characterStyleId: mapped };
-        }
-        if (!hasPartialInlineFormatting) {
-          const fallback = resolveRoleFallbackCharacterStyle(roleMapping, emphasisKey, segment.role);
-          if (fallback) {
-            return { text: run.text, characterStyleId: fallback };
-          }
-        }
-        throw new CompositionRefusalError(
-          `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-        );
-      }
-
-      // Plain run: check paragraph-level default bold/italic if uniform
-      if (
-        !hasPartialInlineFormatting &&
-        (segment.paragraphFormatting?.hasParagraphDefaultBold ||
-          segment.paragraphFormatting?.hasParagraphDefaultItalic)
-      ) {
-        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
-        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
-        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        const mapped =
-          emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
-        if (!mapped) {
-          throw new CompositionRefusalError(
-            `COMPOSITION_CHARACTER_STYLE_MAPPING_REQUIRED:${requested.articleId}:${segment.role}`,
-          );
-        }
-        return { text: run.text, characterStyleId: mapped };
-      }
-
-      // Plain runs inherit the paragraph style cleanly; never apply roleMapping.characterStyleId
-      // to an unemphasized block just because a sibling block in the same (role, sourceStyleName)
-      // group carries direct whole-paragraph emphasis.
-      return { text: run.text };
-    });
-
-    if (resolvedRuns.length > 0) {
-      const uniqueRunStyles = new Set(resolvedRuns.map((run) => run.characterStyleId ?? ''));
-      const uniformStyle = uniqueRunStyles.size === 1 ? resolvedRuns[0]!.characterStyleId : undefined;
-      paragraphs.push({
-        text: irBlock.text,
-        paragraphStyleId: roleMapping.paragraphStyleId,
-        ...(uniformStyle ? { characterStyleId: uniformStyle } : {}),
-        characterRuns: resolvedRuns,
-      });
-    } else {
-      // Empty paragraph with no runs: only attach characterStyleId if paragraph defaults carry emphasis
-      let emptyParagraphCharStyle: string | undefined;
-      if (
-        segment.paragraphFormatting?.hasParagraphDefaultBold ||
-        segment.paragraphFormatting?.hasParagraphDefaultItalic
-      ) {
-        const pBold = Boolean(segment.paragraphFormatting?.hasParagraphDefaultBold);
-        const pItalic = Boolean(segment.paragraphFormatting?.hasParagraphDefaultItalic);
-        const pKey = pBold && pItalic ? 'boldItalic' : pBold ? 'bold' : 'italic';
-        emptyParagraphCharStyle =
-          emphasisStyleMappings?.[pKey] ??
-          resolveRoleFallbackCharacterStyle(roleMapping, pKey, segment.role);
-      }
-      paragraphs.push({
-        text: irBlock.text,
-        paragraphStyleId: roleMapping.paragraphStyleId,
-        ...(emptyParagraphCharStyle ? { characterStyleId: emptyParagraphCharStyle } : {}),
-      });
-    }
+  const outputReconciliation = reconcileDocxCompilation({
+    sourceSha256: article.sourceSha256,
+    article,
+    compilation: compiled.compilation,
+    coverage: compiled.coverage,
+    compiledParagraphs: transfer ? rawParagraphs : finalParagraphs,
+  });
+  if (outputReconciliation.unexplainedBlockCount > 0) {
+    throw new CompositionRefusalError(`COMPOSITION_UNEXPLAINED_SOURCE_CONTENT:${requested.articleId}`);
   }
 
   return {
     ...compiled,
+    reconciliation: outputReconciliation,
     articleId: requested.articleId,
     targetStoryId: requested.targetStoryId,
     capabilities: resolvedCapabilities,
-    paragraphs,
+    paragraphs: finalParagraphs,
   };
 }

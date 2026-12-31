@@ -48,6 +48,40 @@ export function computeParityPadding(
   return isOdd ? 1 : 0;
 }
 
+function alignCursorForConstraint(
+  cursorMin: number,
+  cursorMax: number,
+  constraint?: { lockedStartPage?: number; startPageParity?: SectionStartPageParity }
+): { cursorMin: number; cursorMax: number; padding: number } {
+  if (constraint?.lockedStartPage !== undefined && constraint.lockedStartPage >= cursorMin) {
+    const padding = constraint.lockedStartPage - cursorMin;
+    return {
+      cursorMin: constraint.lockedStartPage,
+      cursorMax: Math.max(cursorMax, constraint.lockedStartPage),
+      padding,
+    };
+  }
+  if (constraint?.startPageParity && constraint.startPageParity !== 'any') {
+    const padding = computeParityPadding(cursorMin, constraint.startPageParity);
+    return {
+      cursorMin: cursorMin + padding,
+      cursorMax: cursorMax + padding,
+      padding,
+    };
+  }
+  return { cursorMin, cursorMax, padding: 0 };
+}
+
+function findPlannedSection(
+  sections: readonly PlannedSectionSummary[],
+  sec: IssueSectionConstraint,
+  useStableIds: boolean
+): PlannedSectionSummary | undefined {
+  return sections.find(
+    (s) => s.sectionId === sec.sectionId || (!useStableIds && s.sectionLabel === sec.sectionLabel)
+  );
+}
+
 /**
  * Recomputes cumulative page intervals (`startPageMin`, `endPageMin`, `startPageMax`, `endPageMax`)
  * and section summaries deterministically from an ordered list of placements and section constraints.
@@ -96,7 +130,6 @@ export function computePlacementSchedule(
       orderIndex: number;
       placements: PlannedArticlePlacement[];
       constraint?: IssueSectionConstraint;
-      sectionStartParityPadding: number;
     }
   >();
 
@@ -105,7 +138,8 @@ export function computePlacementSchedule(
 
   for (let idx = 0; idx < placements.length; idx++) {
     const item = placements[idx];
-    const constraint = sectionConstraintById.get(item.sectionId) ??
+    const constraint =
+      sectionConstraintById.get(item.sectionId) ??
       (!sectionConstraintsUseStableIds
         ? sectionConstraints.find((candidate) => candidate.sectionLabel === item.sectionLabel)
         : undefined);
@@ -113,32 +147,18 @@ export function computePlacementSchedule(
     const isFirstInSection = item.sectionId !== currentSectionKey;
 
     let paddingBefore = 0;
-
     if (isFirstInSection) {
       currentSectionKey = item.sectionId;
-      if (constraint?.lockedStartPage !== undefined && constraint.lockedStartPage >= cursorMin) {
-        paddingBefore += constraint.lockedStartPage - cursorMin;
-        cursorMin = constraint.lockedStartPage;
-        cursorMax = Math.max(cursorMax, constraint.lockedStartPage);
-      } else if (constraint?.startPageParity && constraint.startPageParity !== 'any') {
-        const parityPad = computeParityPadding(cursorMin, constraint.startPageParity);
-        paddingBefore += parityPad;
-        cursorMin += parityPad;
-        cursorMax += parityPad;
-      }
+      const aligned = alignCursorForConstraint(cursorMin, cursorMax, constraint);
+      cursorMin = aligned.cursorMin;
+      cursorMax = aligned.cursorMax;
+      paddingBefore += aligned.padding;
     }
 
-    if (articleLock?.lockedStartPage !== undefined && articleLock.lockedStartPage >= cursorMin) {
-      const lockDelta = articleLock.lockedStartPage - cursorMin;
-      paddingBefore += lockDelta;
-      cursorMin = articleLock.lockedStartPage;
-      cursorMax = Math.max(cursorMax, articleLock.lockedStartPage);
-    } else if (articleLock?.startPageParity && articleLock.startPageParity !== 'any') {
-      const parityPad = computeParityPadding(cursorMin, articleLock.startPageParity);
-      paddingBefore += parityPad;
-      cursorMin += parityPad;
-      cursorMax += parityPad;
-    }
+    const articleAligned = alignCursorForConstraint(cursorMin, cursorMax, articleLock);
+    cursorMin = articleAligned.cursorMin;
+    cursorMax = articleAligned.cursorMax;
+    paddingBefore += articleAligned.padding;
 
     totalParityPaddingPages += paddingBefore;
 
@@ -176,7 +196,6 @@ export function computePlacementSchedule(
         orderIndex: constraint?.orderIndex ?? sectionOrderCounter++,
         placements: [],
         constraint,
-        sectionStartParityPadding: isFirstInSection ? paddingBefore : 0,
       };
       sectionGroups.set(item.sectionId, group);
     }
@@ -258,6 +277,442 @@ export function computePlacementSchedule(
   };
 }
 
+function assertValidIdmlStoryBinding(
+  item: IssuePlanArticleItem,
+  inspectedIdmlByFileId: ReadonlyMap<string, IdmlInspectionReport>
+): void {
+  if (!item.targetIssueFileId || !item.targetStoryId) return;
+  const report = inspectedIdmlByFileId.get(item.targetIssueFileId);
+  if (!report) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_IDML: "${item.targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
+    );
+  }
+  const story = report.stories.find((s) => s.storyId === item.targetStoryId);
+  if (!story) {
+    throw new Error(
+      `BILINMEYEN_HEDEF_OYKU: "${item.targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
+    );
+  }
+  if (story.storyContext === 'master-spread-only') {
+    throw new Error(
+      `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
+    );
+  }
+  if (!story.isActive) {
+    throw new Error(
+      `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
+    );
+  }
+  if (story.editSafety === 'unsupported-read-only') {
+    throw new Error(
+      `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
+    );
+  }
+}
+
+function validateLockedSectionConstraints(
+  sectionConstraints: readonly IssueSectionConstraint[],
+  targetPageBudget: number,
+  diagnostics: ConstraintDiagnostic[]
+): void {
+  const seenSectionOrders = new Map<number, string>();
+  const lockedIntervals: Array<{ sectionId: string; start: number; end: number }> = [];
+
+  for (const sec of sectionConstraints) {
+    if (
+      sec.minPageBudget !== undefined &&
+      sec.maxPageBudget !== undefined &&
+      sec.minPageBudget > sec.maxPageBudget
+    ) {
+      diagnostics.push({
+        code: 'INVALID_PAGE_RANGE',
+        severity: 'error',
+        message: `GECERSIZ_BOLUM_SAYFA_ARALIGI: "${sec.sectionLabel}" bölümünde minPageBudget (${sec.minPageBudget}) > maxPageBudget (${sec.maxPageBudget}).`,
+        affectedArticleIds: [],
+        affectedSectionIds: [sec.sectionId],
+      });
+    }
+
+    if (sec.locked && sec.orderIndex !== undefined) {
+      const prevSec = seenSectionOrders.get(sec.orderIndex);
+      if (prevSec && prevSec !== sec.sectionId) {
+        diagnostics.push({
+          code: 'CONFLICTING_LOCKED_SECTIONS',
+          severity: 'error',
+          message: `CAKISAN_KILITLI_BOLUMLER: "${prevSec}" ve "${sec.sectionId}" bölümleri aynı sıra numarasına (${sec.orderIndex}) kilitlenmiş.`,
+          affectedArticleIds: [],
+          affectedSectionIds: [prevSec, sec.sectionId],
+        });
+      }
+      seenSectionOrders.set(sec.orderIndex, sec.sectionId);
+    }
+
+    if (sec.lockedStartPage === undefined) continue;
+
+    if (sec.lockedStartPage < 1 || sec.lockedStartPage > targetPageBudget) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_OUT_OF_BOUNDS',
+        severity: 'error',
+        message: `HEDEF_BUTCE_DISI_BASLANGIC_SAYFASI: "${sec.sectionLabel}" bölümü başlangıç sayfası (${sec.lockedStartPage}), hedef sayı bütçesi (1..${targetPageBudget}) dışında.`,
+        affectedArticleIds: [],
+        affectedSectionIds: [sec.sectionId],
+      });
+    }
+
+    if (sec.startPageParity === 'recto' && sec.lockedStartPage % 2 === 0) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
+        severity: 'error',
+        message: `TEK_CIFT_SAYFA_CAKISMASI: "${sec.sectionLabel}" bölümü recto (tek sayfa) olarak işaretlenmiş ancak çift sayfaya (${sec.lockedStartPage}) kilitlenmiş.`,
+        affectedArticleIds: [],
+        affectedSectionIds: [sec.sectionId],
+      });
+    } else if (sec.startPageParity === 'verso' && sec.lockedStartPage % 2 === 1) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
+        severity: 'error',
+        message: `TEK_CIFT_SAYFA_CAKISMASI: "${sec.sectionLabel}" bölümü verso (çift sayfa) olarak işaretlenmiş ancak tek sayfaya (${sec.lockedStartPage}) kilitlenmiş.`,
+        affectedArticleIds: [],
+        affectedSectionIds: [sec.sectionId],
+      });
+    }
+
+    const span = sec.fixedPageCount ?? sec.minPageBudget ?? 1;
+    const start = sec.lockedStartPage;
+    const end = start + span - 1;
+    for (const existing of lockedIntervals) {
+      if (start <= existing.end && end >= existing.start) {
+        diagnostics.push({
+          code: 'CONFLICTING_LOCKED_SECTIONS',
+          severity: 'error',
+          message: `CAKISAN_KILITLI_BOLUMLER: "${existing.sectionId}" (${existing.start}..${existing.end}) ile "${sec.sectionId}" (${start}..${end}) sayfa aralıkları çakışıyor.`,
+          affectedArticleIds: [],
+          affectedSectionIds: [existing.sectionId, sec.sectionId],
+        });
+      }
+    }
+    lockedIntervals.push({ sectionId: sec.sectionId, start, end });
+  }
+}
+
+function validateLockedArticleConstraints(
+  lockedArticles: readonly LockedArticleConstraint[],
+  articleCount: number,
+  targetPageBudget: number,
+  diagnostics: ConstraintDiagnostic[]
+): void {
+  const seenLockedPositions = new Map<number, string>();
+  const seenLockedStartPages = new Map<number, string>();
+
+  for (const la of lockedArticles) {
+    if (la.lockedPosition !== undefined) {
+      if (la.lockedPosition < 1 || la.lockedPosition > articleCount) {
+        diagnostics.push({
+          code: 'LOCKED_POSITION_OUT_OF_BOUNDS',
+          severity: 'error',
+          message: `Kilitli makale sırası sayı kapsamı dışında: ${la.lockedPosition}.`,
+          affectedArticleIds: [la.articleId],
+          affectedSectionIds: [],
+        });
+      }
+      const other = seenLockedPositions.get(la.lockedPosition);
+      if (other && other !== la.articleId) {
+        diagnostics.push({
+          code: 'CONFLICTING_LOCKED_ARTICLES',
+          severity: 'error',
+          message: `CAKISAN_KILITLI_MAKALELER: "${other}" ve "${la.articleId}" aynı sıraya (#${la.lockedPosition}) kilitlenmiş.`,
+          affectedArticleIds: [other, la.articleId],
+          affectedSectionIds: [],
+        });
+      }
+      seenLockedPositions.set(la.lockedPosition, la.articleId);
+    }
+
+    if (la.lockedStartPage === undefined) continue;
+
+    if (la.lockedStartPage < 1 || la.lockedStartPage > targetPageBudget) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_OUT_OF_BOUNDS',
+        severity: 'error',
+        message: `HEDEF_BUTCE_DISI_BASLANGIC_SAYFASI: "${la.articleId}" makalesi başlangıç sayfası (${la.lockedStartPage}), hedef bütçe (${targetPageBudget}) dışında.`,
+        affectedArticleIds: [la.articleId],
+        affectedSectionIds: [],
+      });
+    }
+    if (la.startPageParity === 'recto' && la.lockedStartPage % 2 === 0) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
+        severity: 'error',
+        message: `TEK_CIFT_SAYFA_CAKISMASI: "${la.articleId}" makalesi recto (tek sayfa) istemine rağmen çift sayfaya (${la.lockedStartPage}) kilitlenmiş.`,
+        affectedArticleIds: [la.articleId],
+        affectedSectionIds: [],
+      });
+    } else if (la.startPageParity === 'verso' && la.lockedStartPage % 2 === 1) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
+        severity: 'error',
+        message: `TEK_CIFT_SAYFA_CAKISMASI: "${la.articleId}" makalesi verso (çift sayfa) istemine rağmen tek sayfaya (${la.lockedStartPage}) kilitlenmiş.`,
+        affectedArticleIds: [la.articleId],
+        affectedSectionIds: [],
+      });
+    }
+    const otherPage = seenLockedStartPages.get(la.lockedStartPage);
+    if (otherPage && otherPage !== la.articleId) {
+      diagnostics.push({
+        code: 'CONFLICTING_LOCKED_ARTICLES',
+        severity: 'error',
+        message: `CAKISAN_KILITLI_MAKALELER: "${otherPage}" ve "${la.articleId}" aynı başlangıç sayfasına (s. ${la.lockedStartPage}) kilitlenmiş.`,
+        affectedArticleIds: [otherPage, la.articleId],
+        affectedSectionIds: [],
+      });
+    }
+    seenLockedStartPages.set(la.lockedStartPage, la.articleId);
+  }
+}
+
+function validateScheduledConstraints(
+  sectionConstraints: readonly IssueSectionConstraint[],
+  lockedArticles: readonly LockedArticleConstraint[],
+  sections: readonly PlannedSectionSummary[],
+  scheduledPlacements: readonly PlannedArticlePlacement[],
+  useStableIds: boolean,
+  diagnostics: ConstraintDiagnostic[]
+): void {
+  // Section constraints apply to the complete heuristic range; no native fit is implied.
+  for (const sec of sectionConstraints) {
+    const planned = findPlannedSection(sections, sec, useStableIds);
+    const min = planned?.estimatedMinPages ?? 0;
+    const max = planned?.estimatedMaxPages ?? 0;
+    if (
+      (sec.minPageBudget !== undefined && min < sec.minPageBudget) ||
+      (sec.maxPageBudget !== undefined && max > sec.maxPageBudget)
+    ) {
+      diagnostics.push({
+        code: 'SECTION_PAGE_BUDGET_VIOLATION',
+        severity: 'error',
+        message: `Bölümün sezgisel ${min}..${max} sayfa aralığı belirtilen ${sec.minPageBudget ?? 0}..${sec.maxPageBudget ?? '∞'} bütçesini karşılamıyor.`,
+        affectedArticleIds: planned?.articleIds ?? [],
+        affectedSectionIds: [sec.sectionId],
+      });
+    }
+  }
+
+  for (const sec of sectionConstraints) {
+    const plannedSec = findPlannedSection(sections, sec, useStableIds);
+    if (sec.lockedStartPage !== undefined && plannedSec && plannedSec.startPageMin > sec.lockedStartPage) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PRECEDING_OVERFLOW',
+        severity: 'error',
+        message: `ONCEKI_BOLUM_TASMASI: "${sec.sectionLabel}" bölümü s. ${sec.lockedStartPage}'de başlamalıydı ancak önceki bölümler en az s. ${plannedSec.startPageMin - 1}'e kadar uzanıyor.`,
+        affectedArticleIds: plannedSec.articleIds,
+        affectedSectionIds: [sec.sectionId],
+      });
+    }
+    if (sec.fixedPageCount !== undefined && plannedSec) {
+      const rawArticleMin = scheduledPlacements
+        .filter((p) => p.sectionId === plannedSec.sectionId)
+        .reduce((s, p) => s + p.estimatedPages.min, 0);
+      if (rawArticleMin > sec.fixedPageCount) {
+        diagnostics.push({
+          code: 'FIXED_SECTION_EXCEEDS_CAPACITY',
+          severity: 'error',
+          message: `SABIT_BOLUM_KAPASITE_ASIMI: "${sec.sectionLabel}" bölümü sabit ${sec.fixedPageCount} sayfa olarak sınırlandırılmış ancak içindeki makaleler en az ${rawArticleMin} sayfa gerektiriyor.`,
+          affectedArticleIds: plannedSec.articleIds,
+          affectedSectionIds: [sec.sectionId],
+        });
+      }
+    }
+  }
+
+  for (const la of lockedArticles) {
+    if (la.lockedStartPage === undefined) continue;
+    const p = scheduledPlacements.find((item) => item.articleId === la.articleId);
+    if (p && p.startPageMin > la.lockedStartPage) {
+      diagnostics.push({
+        code: 'LOCKED_START_PAGE_PRECEDING_OVERFLOW',
+        severity: 'error',
+        message: `ONCEKI_MAKALE_TASMASI: "${la.articleId}" makalesi s. ${la.lockedStartPage}'de başlamalıydı ancak önceki içerik s. ${p.startPageMin - 1}'e kadar sürüyor.`,
+        affectedArticleIds: [la.articleId],
+        affectedSectionIds: [p.sectionId],
+      });
+    }
+  }
+}
+
+function toAlternativePlanArticles(
+  scheduledPlacements: readonly PlannedArticlePlacement[],
+  persistedSectionIds: ReadonlyMap<string, string>,
+  forceReviewRequired: boolean
+): IssuePlanArticleItem[] {
+  return scheduledPlacements.map((p) => ({
+    articleId: p.articleId,
+    position: p.position,
+    sectionLabel: p.sectionLabel,
+    ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
+    archetypeCandidates: p.archetypeCandidates,
+    estimatedPages: p.estimatedPages,
+    bindingStatus: p.bindingStatus,
+    locked: p.locked,
+    reviewRequired: forceReviewRequired ? true : p.reviewRequired,
+    notes: p.notes,
+  }));
+}
+
+function buildCompactAlternativePlan(
+  input: BudgetOptimizationInput,
+  sectionConstraints: readonly IssueSectionConstraint[],
+  lockedArticles: readonly LockedArticleConstraint[],
+  persistedSectionIds: ReadonlyMap<string, string>,
+  totalMaxPages: number
+): AlternativeIssuePlanProposal {
+  const compactPlacementsSource: PlannedArticlePlacement[] = input.placements.map((p) => {
+    if (p.locked) return p;
+    return {
+      ...p,
+      estimatedPages: {
+        ...p.estimatedPages,
+        min: p.estimatedPages.min,
+        max: p.estimatedPages.min,
+        source: 'heuristic-unmeasured',
+        rationale: `${p.estimatedPages.rationale ?? ''} [Sıkıştırılmış alt-sınır adayı: max=${p.estimatedPages.min} s.]`.trim(),
+      },
+      reviewRequired: true,
+    };
+  });
+  const compactSchedule = computePlacementSchedule(
+    compactPlacementsSource,
+    sectionConstraints,
+    lockedArticles,
+    Boolean(input.sectionConstraintsUseStableIds)
+  );
+  const compactPlan: VersionedIssuePlan = {
+    ...input.plan,
+    planId: `${input.plan.planId}-alt-compact`,
+    status: 'proposed',
+    nativeLayoutVerified: false,
+    articles: toAlternativePlanArticles(compactSchedule.scheduledPlacements, persistedSectionIds, false),
+  };
+  const compactResolved: ConstraintViolationCode[] = [];
+  if (
+    totalMaxPages > input.plan.targetPageBudget &&
+    compactSchedule.totalMaxPages <= input.plan.targetPageBudget
+  ) {
+    compactResolved.push('HEURISTIC_MAX_EXCEEDS_BUDGET');
+  }
+  return {
+    candidateId: `${input.plan.planId}-alt-compact`,
+    strategy: 'compact-minimum-pages',
+    label: 'Sıkıştırılmış Alt-Sınır Planı (Compact Minimum-Page Plan)',
+    explanation: `Kilitsiz makaleleri sezgisel alt sayfa sınırına (${compactSchedule.totalMinPages} s.) sabitleyerek üst sınır taşma riskini (${totalMaxPages} s. -> ${compactSchedule.totalMaxPages} s.) azaltır.`,
+    tradeoffs: [
+      'Görsel yoğunluğu veya alt başlık boşlukları daraltılabilir.',
+      'Yerel InDesign dizgisinde metin taşması (overset) kontrolü zorunludur.',
+    ],
+    resolvedViolationCodes: compactResolved,
+    deferredArticleIds: [],
+    totalMinPages: compactSchedule.totalMinPages,
+    totalMaxPages: compactSchedule.totalMaxPages,
+    fitsTargetBudgetAtMin: compactSchedule.totalMinPages <= input.plan.targetPageBudget,
+    fitsTargetBudgetAtMax: compactSchedule.totalMaxPages <= input.plan.targetPageBudget,
+    plan: compactPlan,
+    placements: compactSchedule.scheduledPlacements,
+    sections: compactSchedule.sections,
+  };
+}
+
+function buildDeferOverflowAlternativePlan(
+  input: BudgetOptimizationInput,
+  sectionConstraints: readonly IssueSectionConstraint[],
+  lockedArticles: readonly LockedArticleConstraint[],
+  persistedSectionIds: ReadonlyMap<string, string>,
+  totalMinPages: number
+): AlternativeIssuePlanProposal | null {
+  const keptPlacements: PlannedArticlePlacement[] = [];
+  const deferredIds: string[] = [];
+  const useStableIds = Boolean(input.sectionConstraintsUseStableIds);
+
+  const isMandatoryPlacement = (p: PlannedArticlePlacement): boolean => {
+    const secConstraint = sectionConstraints.find(
+      (s) => s.sectionId === p.sectionId || (!useStableIds && s.sectionLabel === p.sectionLabel)
+    );
+    return (
+      p.locked ||
+      Boolean(secConstraint?.locked) ||
+      p.sectionRole === 'contents' ||
+      p.sectionRole === 'editorial' ||
+      p.sectionRole === 'colophon'
+    );
+  };
+
+  const mandatoryMinPages = input.placements
+    .filter(isMandatoryPlacement)
+    .reduce((sum, p) => sum + p.estimatedPages.min, 0);
+
+  let optionalRunningMin = 0;
+  const optionalBudget = Math.max(0, input.plan.targetPageBudget - mandatoryMinPages);
+
+  for (const p of input.placements) {
+    if (isMandatoryPlacement(p)) {
+      keptPlacements.push(p);
+    } else if (optionalRunningMin + p.estimatedPages.min <= optionalBudget) {
+      keptPlacements.push(p);
+      optionalRunningMin += p.estimatedPages.min;
+    } else {
+      deferredIds.push(p.articleId);
+    }
+  }
+
+  const wouldOrphanPersistedSection =
+    useStableIds &&
+    sectionConstraints.some(
+      (constraint) => !keptPlacements.some((placement) => placement.sectionId === constraint.sectionId)
+    );
+  if (deferredIds.length === 0 || keptPlacements.length === 0 || wouldOrphanPersistedSection) {
+    return null;
+  }
+
+  const deferSchedule = computePlacementSchedule(
+    keptPlacements,
+    sectionConstraints,
+    lockedArticles,
+    useStableIds
+  );
+  const deferPlan: VersionedIssuePlan = {
+    ...input.plan,
+    planId: `${input.plan.planId}-alt-defer-overflow`,
+    status: 'proposed',
+    nativeLayoutVerified: false,
+    articles: toAlternativePlanArticles(deferSchedule.scheduledPlacements, persistedSectionIds, true),
+  };
+  const resolvedByDefer: ConstraintViolationCode[] = [];
+  if (deferSchedule.totalMinPages <= input.plan.targetPageBudget) {
+    resolvedByDefer.push('OVERSUBSCRIBED_PAGE_BUDGET');
+  }
+  if (deferSchedule.totalMaxPages <= input.plan.targetPageBudget) {
+    resolvedByDefer.push('HEURISTIC_MAX_EXCEEDS_BUDGET');
+  }
+  return {
+    candidateId: `${input.plan.planId}-alt-defer-overflow`,
+    strategy: 'defer-unlocked-overflow',
+    label: 'Bütçe Korumalı Erteleme Planı (Defer Unlocked Overflow Plan)',
+    explanation: `Hedef ${input.plan.targetPageBudget} sayfa bütçesini korumak için kilitsiz ${deferredIds.length} makaleyi (${deferredIds.join(', ')}) sonraki sayı aday havuzuna erteler; toplam alt sınırı ${totalMinPages} sayfadan ${deferSchedule.totalMinPages} sayfaya düşürür.`,
+    tradeoffs: [
+      `Ertelenen kilitsiz makaleler: ${deferredIds.join(', ')}.`,
+      'Kilitli makaleler ve kilitli bölümler korundu.',
+    ],
+    resolvedViolationCodes: resolvedByDefer,
+    deferredArticleIds: deferredIds,
+    totalMinPages: deferSchedule.totalMinPages,
+    totalMaxPages: deferSchedule.totalMaxPages,
+    fitsTargetBudgetAtMin: deferSchedule.totalMinPages <= input.plan.targetPageBudget,
+    fitsTargetBudgetAtMax: deferSchedule.totalMaxPages <= input.plan.targetPageBudget,
+    plan: deferPlan,
+    placements: deferSchedule.scheduledPlacements,
+    sections: deferSchedule.sections,
+  };
+}
+
 export function validateAndOptimizeIssueBudget(
   input: BudgetOptimizationInput
 ): BudgetValidationAndOptimizationReport {
@@ -265,6 +720,7 @@ export function validateAndOptimizeIssueBudget(
   const warnings: string[] = [];
   const sectionConstraints = input.sectionConstraints ?? [];
   const lockedArticles = input.lockedArticles ?? [];
+  const useStableIds = Boolean(input.sectionConstraintsUseStableIds);
 
   // 1. Check optimistic concurrency version lock if expectedVersion is provided
   if (input.expectedVersion !== undefined && input.expectedVersion !== input.plan.version) {
@@ -337,34 +793,8 @@ export function validateAndOptimizeIssueBudget(
     });
 
     // Check optional IDML Story binding (AGENTS.md Invariant #3 Self="uc29" Guard)
-    if (item.targetIssueFileId && item.targetStoryId && input.inspectedIdmlByFileId) {
-      const report = input.inspectedIdmlByFileId.get(item.targetIssueFileId);
-      if (!report) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_IDML: "${item.targetIssueFileId}" kimlikli IDML denetim raporu bulunamadı.`
-        );
-      }
-      const story = report.stories.find((s) => s.storyId === item.targetStoryId);
-      if (!story) {
-        throw new Error(
-          `BILINMEYEN_HEDEF_OYKU: "${item.targetStoryId}" öyküsü "${report.fileName}" arşivinde mevcut değil.`
-        );
-      }
-      if (story.storyContext === 'master-spread-only') {
-        throw new Error(
-          `MASTER_SPREAD_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde yalnızca kalıp sayfada (MasterSpread) yer alıyor; belge makalesi bağlanamaz.`
-        );
-      }
-      if (!story.isActive) {
-        throw new Error(
-          `YETIM_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde hiçbir görünür TextFrame tarafından referans alınmıyor (yetim öykü).`
-        );
-      }
-      if (story.editSafety === 'unsupported-read-only') {
-        throw new Error(
-          `DESTEKLENMEYEN_OYKU_BAGLANTISI_REDDEDILDI: "${item.targetStoryId}" öyküsü "${report.fileName}" içinde desteklenmeyen yapı (${story.unsupportedConstructs.join(', ') || 'bozuk zincir'}) içerdiği için güvenli düzenlenebilir değil.`
-        );
-      }
+    if (input.inspectedIdmlByFileId) {
+      assertValidIdmlStoryBinding(item, input.inspectedIdmlByFileId);
     }
 
     // Check archetypes against knownArchetypeIds and DesignDnaProvider era barrier
@@ -413,220 +843,27 @@ export function validateAndOptimizeIssueBudget(
     }
   }
 
-  // 4. Validate locked section constraints for internal conflicts
-  const lockedSecs = sectionConstraints.filter(
-    (s) => s.locked || s.lockedStartPage !== undefined || s.fixedPageCount !== undefined
+  // 4 & 5. Validate locked section and article constraints for internal conflicts
+  validateLockedSectionConstraints(sectionConstraints, input.plan.targetPageBudget, diagnostics);
+  validateLockedArticleConstraints(
+    lockedArticles,
+    input.plan.articles.length,
+    input.plan.targetPageBudget,
+    diagnostics
   );
-  const seenSectionOrders = new Map<number, string>();
-  const lockedIntervals: Array<{
-    sectionId: string;
-    start: number;
-    end: number;
-  }> = [];
-
-  for (const sec of sectionConstraints) {
-    if (sec.minPageBudget !== undefined && sec.maxPageBudget !== undefined && sec.minPageBudget > sec.maxPageBudget) {
-      diagnostics.push({
-        code: 'INVALID_PAGE_RANGE',
-        severity: 'error',
-        message: `GECERSIZ_BOLUM_SAYFA_ARALIGI: "${sec.sectionLabel}" bölümünde minPageBudget (${sec.minPageBudget}) > maxPageBudget (${sec.maxPageBudget}).`,
-        affectedArticleIds: [],
-        affectedSectionIds: [sec.sectionId],
-      });
-    }
-
-    if (sec.locked && sec.orderIndex !== undefined) {
-      const prevSec = seenSectionOrders.get(sec.orderIndex);
-      if (prevSec && prevSec !== sec.sectionId) {
-        diagnostics.push({
-          code: 'CONFLICTING_LOCKED_SECTIONS',
-          severity: 'error',
-          message: `CAKISAN_KILITLI_BOLUMLER: "${prevSec}" ve "${sec.sectionId}" bölümleri aynı sıra numarasına (${sec.orderIndex}) kilitlenmiş.`,
-          affectedArticleIds: [],
-          affectedSectionIds: [prevSec, sec.sectionId],
-        });
-      }
-      seenSectionOrders.set(sec.orderIndex, sec.sectionId);
-    }
-
-    if (sec.lockedStartPage !== undefined) {
-      if (sec.lockedStartPage < 1 || sec.lockedStartPage > input.plan.targetPageBudget) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_OUT_OF_BOUNDS',
-          severity: 'error',
-          message: `HEDEF_BUTCE_DISI_BASLANGIC_SAYFASI: "${sec.sectionLabel}" bölümü başlangıç sayfası (${sec.lockedStartPage}), hedef sayı bütçesi (1..${input.plan.targetPageBudget}) dışında.`,
-          affectedArticleIds: [],
-          affectedSectionIds: [sec.sectionId],
-        });
-      }
-
-      if (sec.startPageParity === 'recto' && sec.lockedStartPage % 2 === 0) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
-          severity: 'error',
-          message: `TEK_CIFT_SAYFA_CAKISMASI: "${sec.sectionLabel}" bölümü recto (tek sayfa) olarak işaretlenmiş ancak çift sayfaya (${sec.lockedStartPage}) kilitlenmiş.`,
-          affectedArticleIds: [],
-          affectedSectionIds: [sec.sectionId],
-        });
-      } else if (sec.startPageParity === 'verso' && sec.lockedStartPage % 2 === 1) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
-          severity: 'error',
-          message: `TEK_CIFT_SAYFA_CAKISMASI: "${sec.sectionLabel}" bölümü verso (çift sayfa) olarak işaretlenmiş ancak tek sayfaya (${sec.lockedStartPage}) kilitlenmiş.`,
-          affectedArticleIds: [],
-          affectedSectionIds: [sec.sectionId],
-        });
-      }
-
-      const span = sec.fixedPageCount ?? sec.minPageBudget ?? 1;
-      const start = sec.lockedStartPage;
-      const end = start + span - 1;
-      for (const existing of lockedIntervals) {
-        if (start <= existing.end && end >= existing.start) {
-          diagnostics.push({
-            code: 'CONFLICTING_LOCKED_SECTIONS',
-            severity: 'error',
-            message: `CAKISAN_KILITLI_BOLUMLER: "${existing.sectionId}" (${existing.start}..${existing.end}) ile "${sec.sectionId}" (${start}..${end}) sayfa aralıkları çakışıyor.`,
-            affectedArticleIds: [],
-            affectedSectionIds: [existing.sectionId, sec.sectionId],
-          });
-        }
-      }
-      lockedIntervals.push({ sectionId: sec.sectionId, start, end });
-    }
-  }
-
-  // 5. Validate locked article constraints for internal conflicts
-  const seenLockedPositions = new Map<number, string>();
-  const seenLockedStartPages = new Map<number, string>();
-  for (const la of lockedArticles) {
-    if (la.lockedPosition !== undefined) {
-      if (la.lockedPosition < 1 || la.lockedPosition > input.plan.articles.length) {
-        diagnostics.push({ code: 'LOCKED_POSITION_OUT_OF_BOUNDS', severity: 'error',
-          message: `Kilitli makale sırası sayı kapsamı dışında: ${la.lockedPosition}.`,
-          affectedArticleIds: [la.articleId], affectedSectionIds: [] });
-      }
-      const other = seenLockedPositions.get(la.lockedPosition);
-      if (other && other !== la.articleId) {
-        diagnostics.push({
-          code: 'CONFLICTING_LOCKED_ARTICLES',
-          severity: 'error',
-          message: `CAKISAN_KILITLI_MAKALELER: "${other}" ve "${la.articleId}" aynı sıraya (#${la.lockedPosition}) kilitlenmiş.`,
-          affectedArticleIds: [other, la.articleId],
-          affectedSectionIds: [],
-        });
-      }
-      seenLockedPositions.set(la.lockedPosition, la.articleId);
-    }
-    if (la.lockedStartPage !== undefined) {
-      if (la.lockedStartPage < 1 || la.lockedStartPage > input.plan.targetPageBudget) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_OUT_OF_BOUNDS',
-          severity: 'error',
-          message: `HEDEF_BUTCE_DISI_BASLANGIC_SAYFASI: "${la.articleId}" makalesi başlangıç sayfası (${la.lockedStartPage}), hedef bütçe (${input.plan.targetPageBudget}) dışında.`,
-          affectedArticleIds: [la.articleId],
-          affectedSectionIds: [],
-        });
-      }
-      if (la.startPageParity === 'recto' && la.lockedStartPage % 2 === 0) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
-          severity: 'error',
-          message: `TEK_CIFT_SAYFA_CAKISMASI: "${la.articleId}" makalesi recto (tek sayfa) istemine rağmen çift sayfaya (${la.lockedStartPage}) kilitlenmiş.`,
-          affectedArticleIds: [la.articleId],
-          affectedSectionIds: [],
-        });
-      } else if (la.startPageParity === 'verso' && la.lockedStartPage % 2 === 1) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PARITY_CONFLICT',
-          severity: 'error',
-          message: `TEK_CIFT_SAYFA_CAKISMASI: "${la.articleId}" makalesi verso (çift sayfa) istemine rağmen tek sayfaya (${la.lockedStartPage}) kilitlenmiş.`,
-          affectedArticleIds: [la.articleId],
-          affectedSectionIds: [],
-        });
-      }
-      const otherPage = seenLockedStartPages.get(la.lockedStartPage);
-      if (otherPage && otherPage !== la.articleId) {
-        diagnostics.push({
-          code: 'CONFLICTING_LOCKED_ARTICLES',
-          severity: 'error',
-          message: `CAKISAN_KILITLI_MAKALELER: "${otherPage}" ve "${la.articleId}" aynı başlangıç sayfasına (s. ${la.lockedStartPage}) kilitlenmiş.`,
-          affectedArticleIds: [otherPage, la.articleId],
-          affectedSectionIds: [],
-        });
-      }
-      seenLockedStartPages.set(la.lockedStartPage, la.articleId);
-    }
-  }
 
   // 6. Compute schedule and check section/page overflows
   const { scheduledPlacements, sections, totalMinPages, totalMaxPages, totalParityPaddingPages } =
-    computePlacementSchedule(input.placements, sectionConstraints, lockedArticles, Boolean(input.sectionConstraintsUseStableIds));
+    computePlacementSchedule(input.placements, sectionConstraints, lockedArticles, useStableIds);
 
-  // Section constraints apply to the complete heuristic range; no native fit is implied.
-  for (const sec of sectionConstraints) {
-    const planned = sections.find((s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel));
-    const min = planned?.estimatedMinPages ?? 0;
-    const max = planned?.estimatedMaxPages ?? 0;
-    if ((sec.minPageBudget !== undefined && min < sec.minPageBudget) ||
-        (sec.maxPageBudget !== undefined && max > sec.maxPageBudget)) {
-      diagnostics.push({ code: 'SECTION_PAGE_BUDGET_VIOLATION', severity: 'error',
-        message: `Bölümün sezgisel ${min}..${max} sayfa aralığı belirtilen ${sec.minPageBudget ?? 0}..${sec.maxPageBudget ?? '∞'} bütçesini karşılamıyor.`,
-        affectedArticleIds: planned?.articleIds ?? [], affectedSectionIds: [sec.sectionId] });
-    }
-  }
-
-  // Check if any lockedStartPage was overflowed by preceding items
-  for (const sec of sectionConstraints) {
-    if (sec.lockedStartPage !== undefined) {
-      const plannedSec = sections.find(
-        (s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel)
-      );
-      if (plannedSec && plannedSec.startPageMin > sec.lockedStartPage) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PRECEDING_OVERFLOW',
-          severity: 'error',
-          message: `ONCEKI_BOLUM_TASMASI: "${sec.sectionLabel}" bölümü s. ${sec.lockedStartPage}'de başlamalıydı ancak önceki bölümler en az s. ${plannedSec.startPageMin - 1}'e kadar uzanıyor.`,
-          affectedArticleIds: plannedSec.articleIds,
-          affectedSectionIds: [sec.sectionId],
-        });
-      }
-    }
-    if (sec.fixedPageCount !== undefined) {
-      const plannedSec = sections.find(
-        (s) => s.sectionId === sec.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === sec.sectionLabel)
-      );
-      if (plannedSec) {
-        const rawArticleMin = scheduledPlacements
-          .filter((p) => p.sectionId === plannedSec.sectionId)
-          .reduce((s, p) => s + p.estimatedPages.min, 0);
-        if (rawArticleMin > sec.fixedPageCount) {
-          diagnostics.push({
-            code: 'FIXED_SECTION_EXCEEDS_CAPACITY',
-            severity: 'error',
-            message: `SABIT_BOLUM_KAPASITE_ASIMI: "${sec.sectionLabel}" bölümü sabit ${sec.fixedPageCount} sayfa olarak sınırlandırılmış ancak içindeki makaleler en az ${rawArticleMin} sayfa gerektiriyor.`,
-            affectedArticleIds: plannedSec.articleIds,
-            affectedSectionIds: [sec.sectionId],
-          });
-        }
-      }
-    }
-  }
-
-  for (const la of lockedArticles) {
-    if (la.lockedStartPage !== undefined) {
-      const p = scheduledPlacements.find((item) => item.articleId === la.articleId);
-      if (p && p.startPageMin > la.lockedStartPage) {
-        diagnostics.push({
-          code: 'LOCKED_START_PAGE_PRECEDING_OVERFLOW',
-          severity: 'error',
-          message: `ONCEKI_MAKALE_TASMASI: "${la.articleId}" makalesi s. ${la.lockedStartPage}'de başlamalıydı ancak önceki içerik s. ${p.startPageMin - 1}'e kadar sürüyor.`,
-          affectedArticleIds: [la.articleId],
-          affectedSectionIds: [p.sectionId],
-        });
-      }
-    }
-  }
+  validateScheduledConstraints(
+    sectionConstraints,
+    lockedArticles,
+    sections,
+    scheduledPlacements,
+    useStableIds,
+    diagnostics
+  );
 
   // 7. Check overall targetPageBudget
   if (totalMinPages > input.plan.targetPageBudget) {
@@ -656,166 +893,31 @@ export function validateAndOptimizeIssueBudget(
   }
 
   // 8. Generate deterministic alternative candidate plans with explanations
-  const alternativePlans: AlternativeIssuePlanProposal[] = [];
-
-  // Alternative 1: Compact Minimum-Pages Plan (binds unlocked max pages to min pages for tight fitting)
-  const compactPlacementsSource: PlannedArticlePlacement[] = input.placements.map((p) => {
-    if (p.locked) return p;
-    return {
-      ...p,
-      estimatedPages: {
-        ...p.estimatedPages,
-        min: p.estimatedPages.min,
-        max: p.estimatedPages.min,
-        source: 'heuristic-unmeasured',
-        rationale: `${p.estimatedPages.rationale ?? ''} [Sıkıştırılmış alt-sınır adayı: max=${p.estimatedPages.min} s.]`.trim(),
-      },
-      reviewRequired: true,
-    };
-  });
-  const compactSchedule = computePlacementSchedule(
-    compactPlacementsSource,
-    sectionConstraints,
-    lockedArticles,
-    Boolean(input.sectionConstraintsUseStableIds)
+  const persistedSectionIds = new Map(
+    input.plan.articles
+      .filter((item) => item.sectionId !== undefined)
+      .map((item) => [item.articleId, item.sectionId!] as const)
   );
-  const persistedSectionIds = new Map(input.plan.articles
-    .filter((item) => item.sectionId !== undefined)
-    .map((item) => [item.articleId, item.sectionId!] as const));
-  const compactPlan: VersionedIssuePlan = {
-    ...input.plan,
-    planId: `${input.plan.planId}-alt-compact`,
-    status: 'proposed',
-    nativeLayoutVerified: false,
-    articles: compactSchedule.scheduledPlacements.map((p) => ({
-      articleId: p.articleId,
-      position: p.position,
-      sectionLabel: p.sectionLabel,
-      ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
-      archetypeCandidates: p.archetypeCandidates,
-      estimatedPages: p.estimatedPages,
-      bindingStatus: p.bindingStatus,
-      locked: p.locked,
-      reviewRequired: p.reviewRequired,
-      notes: p.notes,
-    })),
-  };
-  const compactResolved: ConstraintViolationCode[] = [];
-  if (
-    totalMaxPages > input.plan.targetPageBudget &&
-    compactSchedule.totalMaxPages <= input.plan.targetPageBudget
-  ) {
-    compactResolved.push('HEURISTIC_MAX_EXCEEDS_BUDGET');
-  }
-  alternativePlans.push({
-    candidateId: `${input.plan.planId}-alt-compact`,
-    strategy: 'compact-minimum-pages',
-    label: 'Sıkıştırılmış Alt-Sınır Planı (Compact Minimum-Page Plan)',
-    explanation: `Kilitsiz makaleleri sezgisel alt sayfa sınırına (${compactSchedule.totalMinPages} s.) sabitleyerek üst sınır taşma riskini (${totalMaxPages} s. -> ${compactSchedule.totalMaxPages} s.) azaltır.`,
-    tradeoffs: [
-      'Görsel yoğunluğu veya alt başlık boşlukları daraltılabilir.',
-      'Yerel InDesign dizgisinde metin taşması (overset) kontrolü zorunludur.',
-    ],
-    resolvedViolationCodes: compactResolved,
-    deferredArticleIds: [],
-    totalMinPages: compactSchedule.totalMinPages,
-    totalMaxPages: compactSchedule.totalMaxPages,
-    fitsTargetBudgetAtMin: compactSchedule.totalMinPages <= input.plan.targetPageBudget,
-    fitsTargetBudgetAtMax: compactSchedule.totalMaxPages <= input.plan.targetPageBudget,
-    plan: compactPlan,
-    placements: compactSchedule.scheduledPlacements,
-    sections: compactSchedule.sections,
-  });
+  const alternativePlans: AlternativeIssuePlanProposal[] = [
+    buildCompactAlternativePlan(
+      input,
+      sectionConstraints,
+      lockedArticles,
+      persistedSectionIds,
+      totalMaxPages
+    ),
+  ];
 
-  // Alternative 2: Defer Unlocked Overflow Plan (when totalMinPages > targetPageBudget)
   if (totalMinPages > input.plan.targetPageBudget) {
-    const keptPlacements: PlannedArticlePlacement[] = [];
-    const deferredIds: string[] = [];
-
-    const isMandatoryPlacement = (p: PlannedArticlePlacement): boolean => {
-      const secConstraint = sectionConstraints.find(
-        (s) => s.sectionId === p.sectionId || (!input.sectionConstraintsUseStableIds && s.sectionLabel === p.sectionLabel)
-      );
-      return (
-        p.locked ||
-        Boolean(secConstraint?.locked) ||
-        p.sectionRole === 'contents' ||
-        p.sectionRole === 'editorial' ||
-        p.sectionRole === 'colophon'
-      );
-    };
-
-    const mandatoryMinPages = input.placements
-      .filter(isMandatoryPlacement)
-      .reduce((sum, p) => sum + p.estimatedPages.min, 0);
-
-    let optionalRunningMin = 0;
-    const optionalBudget = Math.max(0, input.plan.targetPageBudget - mandatoryMinPages);
-
-    for (const p of input.placements) {
-      if (isMandatoryPlacement(p)) {
-        keptPlacements.push(p);
-      } else if (optionalRunningMin + p.estimatedPages.min <= optionalBudget) {
-        keptPlacements.push(p);
-        optionalRunningMin += p.estimatedPages.min;
-      } else {
-        deferredIds.push(p.articleId);
-      }
-    }
-
-    const wouldOrphanPersistedSection = Boolean(input.sectionConstraintsUseStableIds) &&
-      sectionConstraints.some((constraint) => !keptPlacements.some((placement) => placement.sectionId === constraint.sectionId));
-    if (deferredIds.length > 0 && keptPlacements.length > 0 && !wouldOrphanPersistedSection) {
-      const deferSchedule = computePlacementSchedule(
-        keptPlacements,
-        sectionConstraints,
-        lockedArticles,
-        Boolean(input.sectionConstraintsUseStableIds)
-      );
-      const deferPlan: VersionedIssuePlan = {
-        ...input.plan,
-        planId: `${input.plan.planId}-alt-defer-overflow`,
-        status: 'proposed',
-        nativeLayoutVerified: false,
-        articles: deferSchedule.scheduledPlacements.map((p) => ({
-          articleId: p.articleId,
-          position: p.position,
-          sectionLabel: p.sectionLabel,
-          ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
-          archetypeCandidates: p.archetypeCandidates,
-          estimatedPages: p.estimatedPages,
-          bindingStatus: p.bindingStatus,
-          locked: p.locked,
-          reviewRequired: true,
-          notes: p.notes,
-        })),
-      };
-      const resolvedByDefer: ConstraintViolationCode[] = [];
-      if (deferSchedule.totalMinPages <= input.plan.targetPageBudget) {
-        resolvedByDefer.push('OVERSUBSCRIBED_PAGE_BUDGET');
-      }
-      if (deferSchedule.totalMaxPages <= input.plan.targetPageBudget) {
-        resolvedByDefer.push('HEURISTIC_MAX_EXCEEDS_BUDGET');
-      }
-      alternativePlans.push({
-        candidateId: `${input.plan.planId}-alt-defer-overflow`,
-        strategy: 'defer-unlocked-overflow',
-        label: 'Bütçe Korumalı Erteleme Planı (Defer Unlocked Overflow Plan)',
-        explanation: `Hedef ${input.plan.targetPageBudget} sayfa bütçesini korumak için kilitsiz ${deferredIds.length} makaleyi (${deferredIds.join(', ')}) sonraki sayı aday havuzuna erteler; toplam alt sınırı ${totalMinPages} sayfadan ${deferSchedule.totalMinPages} sayfaya düşürür.`,
-        tradeoffs: [
-          `Ertelenen kilitsiz makaleler: ${deferredIds.join(', ')}.`,
-          'Kilitli makaleler ve kilitli bölümler korundu.',
-        ],
-        resolvedViolationCodes: resolvedByDefer,
-        deferredArticleIds: deferredIds,
-        totalMinPages: deferSchedule.totalMinPages,
-        totalMaxPages: deferSchedule.totalMaxPages,
-        fitsTargetBudgetAtMin: deferSchedule.totalMinPages <= input.plan.targetPageBudget,
-        fitsTargetBudgetAtMax: deferSchedule.totalMaxPages <= input.plan.targetPageBudget,
-        plan: deferPlan,
-        placements: deferSchedule.scheduledPlacements,
-        sections: deferSchedule.sections,
-      });
+    const deferProposal = buildDeferOverflowAlternativePlan(
+      input,
+      sectionConstraints,
+      lockedArticles,
+      persistedSectionIds,
+      totalMinPages
+    );
+    if (deferProposal) {
+      alternativePlans.push(deferProposal);
     }
   }
 
@@ -824,8 +926,7 @@ export function validateAndOptimizeIssueBudget(
   return BudgetValidationAndOptimizationReportSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     valid: !hasErrorDiagnostics,
-    feasible:
-      !hasErrorDiagnostics && totalMinPages <= input.plan.targetPageBudget,
+    feasible: !hasErrorDiagnostics && totalMinPages <= input.plan.targetPageBudget,
     targetPageBudget: input.plan.targetPageBudget,
     totalMinPages,
     totalMaxPages,

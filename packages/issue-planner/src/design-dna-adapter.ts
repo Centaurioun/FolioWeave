@@ -149,6 +149,148 @@ export class OfflineFallbackDesignDnaProvider implements DesignDnaProvider {
   }
 }
 
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+function isRejectedArchetype(arch: DesignDnaArchetypeLike): boolean {
+  return arch.provenance.reviewLifecycleStatus === 'rejected' || arch.status === 'rejected';
+}
+
+function checkArchetypeEligibility(
+  arch: DesignDnaArchetypeLike,
+  role: EditorialContentRole,
+  metrics: ManuscriptMetrics
+): DesignDnaDiagnosticReason | null {
+  const hard = arch.hardConstraints ?? {};
+
+  if (arch.contentRole !== role && arch.contentRole !== 'other') {
+    return {
+      code: 'ROLE_MISMATCH_ALL',
+      message: `"${arch.archetypeId}" arketipi "${arch.contentRole}" rolü içindir ("${role}" ile uyuşmuyor).`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  if (metrics.tableCount > 0 && hard.supportsTables === false) {
+    return {
+      code: 'TABLES_UNSUPPORTED_IN_ERA',
+      message: `"${arch.archetypeId}" tablo içeren makaleleri (${metrics.tableCount} tablo) desteklemiyor.`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  if (metrics.footnoteCount > 0 && hard.supportsFootnotes === false) {
+    return {
+      code: 'FOOTNOTES_UNSUPPORTED_IN_ERA',
+      message: `"${arch.archetypeId}" dipnot içeren makaleleri (${metrics.footnoteCount} dipnot) desteklemiyor.`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  // Allow up to 25% heuristic tolerance before hard disqualification.
+  if (hard.maxWords !== undefined && metrics.wordCount > hard.maxWords * 1.25) {
+    return {
+      code: 'WORD_OVERSET_EXCESSIVE',
+      message: `Makale kelime sayısı (${metrics.wordCount}), "${arch.archetypeId}" üst sınırını (${hard.maxWords}) aşırı aşıyor.`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  if (hard.minWords !== undefined && metrics.wordCount < hard.minWords * 0.5) {
+    return {
+      code: 'WORD_UNDERSET_EXCESSIVE',
+      message: `Makale kelime sayısı (${metrics.wordCount}), "${arch.archetypeId}" alt sınırının (${hard.minWords}) çok altında.`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  if (
+    (hard.minImages !== undefined && metrics.imageCount < hard.minImages) ||
+    (hard.maxImages !== undefined && metrics.imageCount > hard.maxImages)
+  ) {
+    return {
+      code: 'IMAGE_SLOT_DEFICIT',
+      message: `Makale görsel sayısı (${metrics.imageCount}), "${arch.archetypeId}" görsel yuvası sınırlarıyla (${hard.minImages ?? 0}..${hard.maxImages ?? '∞'}) uyuşmuyor.`,
+      candidateArchetypeId: arch.archetypeId,
+    };
+  }
+
+  return null;
+}
+
+function scoreArchetypeAffinity(
+  arch: DesignDnaArchetypeLike,
+  role: EditorialContentRole,
+  metrics: ManuscriptMetrics,
+  options?: DesignDnaRetrievalOptions
+): {
+  heuristicAffinityScore: number;
+  roleFit: number;
+  wordCountFit: number;
+  optimalWords: number;
+} {
+  const hard = arch.hardConstraints ?? {};
+  const roleFit = arch.contentRole === role ? 1.0 : 0.65;
+  const optimalWords =
+    arch.softConstraints?.optimalWords ??
+    (hard.minWords !== undefined && hard.maxWords !== undefined
+      ? Math.round((hard.minWords + hard.maxWords) / 2)
+      : arch.pageCount * 400);
+  const wordDiffRatio = Math.abs(metrics.wordCount - optimalWords) / Math.max(100, optimalWords);
+  const wordCountFit = Math.max(0.1, Math.min(1.0, 1.0 - wordDiffRatio * 0.6));
+
+  const imageFit =
+    hard.minImages !== undefined || hard.maxImages !== undefined
+      ? 1.0
+      : metrics.imageCount > 0
+        ? 0.85
+        : 0.95;
+
+  const structuralFit =
+    (metrics.tableCount === 0 || hard.supportsTables !== false) &&
+    (metrics.footnoteCount === 0 || hard.supportsFootnotes !== false)
+      ? 1.0
+      : 0.5;
+
+  const targetBudget = options?.targetPageBudget ?? arch.pageCount;
+  const pageBudgetFit =
+    arch.pageCount <= targetBudget
+      ? 1.0
+      : Math.max(0.3, 1.0 - (arch.pageCount - targetBudget) * 0.35);
+
+  // Note: supportCount is deliberately excluded from inflating heuristicAffinityScore (G-DNA-06).
+  const rawAffinity =
+    roleFit * 0.3 +
+    wordCountFit * 0.25 +
+    imageFit * 0.2 +
+    structuralFit * 0.15 +
+    pageBudgetFit * 0.1;
+
+  const heuristicAffinityScore = Number(Math.max(0, Math.min(1, rawAffinity)).toFixed(3));
+  return { heuristicAffinityScore, roleFit, wordCountFit, optimalWords };
+}
+
+function toDesignDnaRecommendation(
+  arch: DesignDnaArchetypeLike,
+  pageCount: number,
+  heuristicAffinityScore: number,
+  factorRationales: string[]
+): DesignDnaRecommendation {
+  return {
+    archetypeId: arch.archetypeId,
+    label: arch.label,
+    pageCount,
+    heuristicAffinityScore,
+    sourceIssueId: arch.provenance.issueId,
+    ...(arch.provenance.sourceSha256 && SHA256_HEX_REGEX.test(arch.provenance.sourceSha256)
+      ? { sourceSha256: arch.provenance.sourceSha256 }
+      : {}),
+    designEraId: arch.designEraId,
+    reviewLifecycleStatus: arch.provenance.reviewLifecycleStatus,
+    ...(arch.supportCount !== undefined ? { supportCount: arch.supportCount } : {}),
+    factorRationales,
+  };
+}
+
 export class LiveDesignDnaAdapter implements DesignDnaProvider {
   private readonly archetypeMap = new Map<string, DesignDnaArchetypeLike>();
 
@@ -182,7 +324,7 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
           `MISSING_OR_UNSUPPORTED_ARCHETYPE: "${archId}" arketipi Design DNA kütüphanesinde bulunamadı.`
         );
       }
-      if (arch.provenance.reviewLifecycleStatus === 'rejected' || arch.status === 'rejected') {
+      if (isRejectedArchetype(arch)) {
         throw new Error(
           `MISSING_OR_UNSUPPORTED_ARCHETYPE: "${archId}" arketipi reddedilmiş (rejected) durumda olduğu için sayı planında kullanılamaz.`
         );
@@ -193,6 +335,96 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
         );
       }
     }
+  }
+
+  private retrieveFromLibraryQuery(
+    eraId: string,
+    role: EditorialContentRole,
+    metrics: ManuscriptMetrics,
+    minThreshold: number,
+    options?: DesignDnaRetrievalOptions
+  ): DesignDnaRetrievalResult {
+    const raw = this.library!.queryArchetypes!({
+      schemaVersion: '1.0.0',
+      requestId: `req-${eraId}-${role}-${metrics.wordCount}`,
+      targetDesignEraId: eraId,
+      editorialContentRole: role,
+      manuscriptMetrics: metrics,
+      editorialPreferences: {
+        targetPageBudget: options?.targetPageBudget ?? 2,
+        allowPageBudgetFlexibility: true,
+        minimumConfidenceThreshold: minThreshold,
+      },
+    });
+
+    if (raw.status === 'no-match' || !raw.candidates || raw.candidates.length === 0) {
+      return DesignDnaRetrievalResultSchema.parse({
+        status: 'no-match',
+        targetDesignEraId: eraId,
+        recommendations: [],
+        diagnosticReasons:
+          raw.diagnosticReasons && raw.diagnosticReasons.length > 0
+            ? [...raw.diagnosticReasons]
+            : [{ code: 'NO_ARCHETYPES_IN_ERA', message: `"${eraId}" döneminde uygun arketip bulunamadı.` }],
+        recommendedAction:
+          raw.recommendedAction ?? 'Manuel mizanpaj arketipi seçimi veya editör incelemesi gerekiyor.',
+      });
+    }
+
+    const queryDiagnostics: DesignDnaDiagnosticReason[] = [...(raw.diagnosticReasons ?? [])];
+    const recommendations: DesignDnaRecommendation[] = [];
+    for (const candidate of raw.candidates) {
+      const arch = this.getArchetype(candidate.archetypeId);
+      if (!arch) {
+        queryDiagnostics.push({
+          code: 'MISSING_OR_UNSUPPORTED_ARCHETYPE',
+          message: `"${candidate.archetypeId}" sorgu adayı için Design DNA kütüphanesinde kaynak arketip kaydı bulunamadı.`,
+          candidateArchetypeId: candidate.archetypeId,
+        });
+        continue;
+      }
+      if (arch.designEraId !== eraId) {
+        queryDiagnostics.push({
+          code: 'CROSS_ERA_CONTAMINATION_PREVENTED',
+          message: `"${candidate.archetypeId}" arketipi "${arch.designEraId}" dönemine ait; hedef "${eraId}" dönemi için kullanılamaz.`,
+          candidateArchetypeId: candidate.archetypeId,
+        });
+        continue;
+      }
+      if (isRejectedArchetype(arch) || candidate.provenance.reviewLifecycleStatus === 'rejected') {
+        continue;
+      }
+      if (!Number.isInteger(arch.pageCount) || arch.pageCount < 1 || arch.pageCount > 16) {
+        queryDiagnostics.push({
+          code: 'INVALID_ARCHETYPE_MEASUREMENT',
+          message: `"${candidate.archetypeId}" arketipinin kayıtlı sayfa sayısı geçersiz; öneri oluşturulmadı.`,
+          candidateArchetypeId: candidate.archetypeId,
+        });
+        continue;
+      }
+      recommendations.push(
+        toDesignDnaRecommendation(
+          arch,
+          arch.pageCount,
+          Number(Math.max(0, Math.min(1, candidate.overallScore)).toFixed(3)),
+          [
+            `Sezgisel yapısal uyum skoru: ${Number(candidate.overallScore.toFixed(3))} (kalibre edilmiş InDesign ölçümü değildir).`,
+          ]
+        )
+      );
+    }
+
+    return DesignDnaRetrievalResultSchema.parse({
+      status: recommendations.length > 0 ? 'matched' : 'no-match',
+      targetDesignEraId: eraId,
+      recommendations,
+      diagnosticReasons:
+        queryDiagnostics.length > 0
+          ? queryDiagnostics
+          : recommendations.length > 0
+            ? []
+            : [{ code: 'NO_ARCHETYPES_IN_ERA', message: 'Uygun aday kalmadı.' }],
+    });
   }
 
   public retrieveArchetypes(
@@ -216,103 +448,13 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
     // Always delegate to library.queryArchetypes when provided (e.g., toOfflinePlanningLibrary),
     // then sanitize returned candidates against authoritative archetype metadata and era barriers.
     if (this.library?.queryArchetypes) {
-      const raw = this.library.queryArchetypes({
-        schemaVersion: '1.0.0',
-        requestId: `req-${eraId}-${role}-${metrics.wordCount}`,
-        targetDesignEraId: eraId,
-        editorialContentRole: role,
-        manuscriptMetrics: metrics,
-        editorialPreferences: {
-          targetPageBudget: options?.targetPageBudget ?? 2,
-          allowPageBudgetFlexibility: true,
-          minimumConfidenceThreshold: minThreshold,
-        },
-      });
-
-      if (raw.status === 'no-match' || !raw.candidates || raw.candidates.length === 0) {
-        return DesignDnaRetrievalResultSchema.parse({
-          status: 'no-match',
-          targetDesignEraId: eraId,
-          recommendations: [],
-          diagnosticReasons:
-            raw.diagnosticReasons && raw.diagnosticReasons.length > 0
-              ? [...raw.diagnosticReasons]
-              : [{ code: 'NO_ARCHETYPES_IN_ERA', message: `"${eraId}" döneminde uygun arketip bulunamadı.` }],
-          recommendedAction:
-            raw.recommendedAction ?? 'Manuel mizanpaj arketipi seçimi veya editör incelemesi gerekiyor.',
-        });
-      }
-
-      const queryDiagnostics: DesignDnaDiagnosticReason[] = [...(raw.diagnosticReasons ?? [])];
-      const recommendations: DesignDnaRecommendation[] = [];
-      for (const candidate of raw.candidates) {
-        const arch = this.getArchetype(candidate.archetypeId);
-        if (!arch) {
-          queryDiagnostics.push({
-            code: 'MISSING_OR_UNSUPPORTED_ARCHETYPE',
-            message: `"${candidate.archetypeId}" sorgu adayı için Design DNA kütüphanesinde kaynak arketip kaydı bulunamadı.`,
-            candidateArchetypeId: candidate.archetypeId,
-          });
-          continue;
-        }
-        if (arch.designEraId !== eraId) {
-          queryDiagnostics.push({
-            code: 'CROSS_ERA_CONTAMINATION_PREVENTED',
-            message: `"${candidate.archetypeId}" arketipi "${arch.designEraId}" dönemine ait; hedef "${eraId}" dönemi için kullanılamaz.`,
-            candidateArchetypeId: candidate.archetypeId,
-          });
-          continue;
-        }
-        if (
-          arch.provenance.reviewLifecycleStatus === 'rejected' ||
-          arch.status === 'rejected' ||
-          candidate.provenance.reviewLifecycleStatus === 'rejected'
-        ) {
-          continue;
-        }
-        if (!Number.isInteger(arch.pageCount) || arch.pageCount < 1 || arch.pageCount > 16) {
-          queryDiagnostics.push({
-            code: 'INVALID_ARCHETYPE_MEASUREMENT',
-            message: `"${candidate.archetypeId}" arketipinin kayıtlı sayfa sayısı geçersiz; öneri oluşturulmadı.`,
-            candidateArchetypeId: candidate.archetypeId,
-          });
-          continue;
-        }
-        recommendations.push({
-          archetypeId: arch.archetypeId,
-          label: arch.label,
-          pageCount: arch.pageCount,
-          heuristicAffinityScore: Number(Math.max(0, Math.min(1, candidate.overallScore)).toFixed(3)),
-          sourceIssueId: arch.provenance.issueId,
-          ...(arch.provenance.sourceSha256 && /^[0-9a-f]{64}$/i.test(arch.provenance.sourceSha256)
-            ? { sourceSha256: arch.provenance.sourceSha256 }
-            : {}),
-          designEraId: arch.designEraId,
-          reviewLifecycleStatus: arch.provenance.reviewLifecycleStatus,
-          ...(arch.supportCount !== undefined ? { supportCount: arch.supportCount } : {}),
-          factorRationales: [
-            `Sezgisel yapısal uyum skoru: ${Number(candidate.overallScore.toFixed(3))} (kalibre edilmiş InDesign ölçümü değildir).`,
-          ],
-        });
-      }
-
-      return DesignDnaRetrievalResultSchema.parse({
-        status: recommendations.length > 0 ? 'matched' : 'no-match',
-        targetDesignEraId: eraId,
-        recommendations,
-        diagnosticReasons: queryDiagnostics.length > 0
-          ? queryDiagnostics
-          : recommendations.length > 0
-            ? []
-            : [{ code: 'NO_ARCHETYPES_IN_ERA', message: 'Uygun aday kalmadı.' }],
-      });
+      return this.retrieveFromLibraryQuery(eraId, role, metrics, minThreshold, options);
     }
 
     // Deterministic built-in evaluation over registered archetypes
-    const allArchetypes = Array.from(this.archetypeMap.values()).filter(
-      (a) => a.provenance.reviewLifecycleStatus !== 'rejected' && a.status !== 'rejected'
+    const eraArchetypes = Array.from(this.archetypeMap.values()).filter(
+      (a) => !isRejectedArchetype(a) && a.designEraId === eraId
     );
-    const eraArchetypes = allArchetypes.filter((a) => a.designEraId === eraId);
 
     if (eraArchetypes.length === 0) {
       return DesignDnaRetrievalResultSchema.parse({
@@ -332,11 +474,8 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
     const diagnostics: DesignDnaDiagnosticReason[] = [];
     const scoredRecommendations: DesignDnaRecommendation[] = [];
 
-    const roleMatchingCount = eraArchetypes.filter(
-      (a) => a.contentRole === role || a.contentRole === 'other'
-    ).length;
-
-    if (roleMatchingCount === 0 && options?.requireExactRoleMatch !== false) {
+    const hasRoleMatch = eraArchetypes.some((a) => a.contentRole === role || a.contentRole === 'other');
+    if (!hasRoleMatch && options?.requireExactRoleMatch !== false) {
       diagnostics.push({
         code: 'ROLE_MISMATCH_ALL',
         message: `"${eraId}" dönemindeki hiçbir arketip "${role}" içerik rolünü desteklemiyor.`,
@@ -351,100 +490,14 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
     }
 
     for (const arch of eraArchetypes) {
-      const hard = arch.hardConstraints ?? {};
-
-      // 1. Role check
-      if (arch.contentRole !== role && arch.contentRole !== 'other') {
-        diagnostics.push({
-          code: 'ROLE_MISMATCH_ALL',
-          message: `"${arch.archetypeId}" arketipi "${arch.contentRole}" rolü içindir ("${role}" ile uyuşmuyor).`,
-          candidateArchetypeId: arch.archetypeId,
-        });
+      const disqualification = checkArchetypeEligibility(arch, role, metrics);
+      if (disqualification) {
+        diagnostics.push(disqualification);
         continue;
       }
 
-      // 2. Table support
-      if (metrics.tableCount > 0 && hard.supportsTables === false) {
-        diagnostics.push({
-          code: 'TABLES_UNSUPPORTED_IN_ERA',
-          message: `"${arch.archetypeId}" tablo içeren makaleleri (${metrics.tableCount} tablo) desteklemiyor.`,
-          candidateArchetypeId: arch.archetypeId,
-        });
-        continue;
-      }
-
-      // 3. Footnote support
-      if (metrics.footnoteCount > 0 && hard.supportsFootnotes === false) {
-        diagnostics.push({
-          code: 'FOOTNOTES_UNSUPPORTED_IN_ERA',
-          message: `"${arch.archetypeId}" dipnot içeren makaleleri (${metrics.footnoteCount} dipnot) desteklemiyor.`,
-          candidateArchetypeId: arch.archetypeId,
-        });
-        continue;
-      }
-
-      // 4. Word count bounds (allow up to 25% heuristic tolerance before hard disqualification)
-      if (hard.maxWords !== undefined && metrics.wordCount > hard.maxWords * 1.25) {
-        diagnostics.push({
-          code: 'WORD_OVERSET_EXCESSIVE',
-          message: `Makale kelime sayısı (${metrics.wordCount}), "${arch.archetypeId}" üst sınırını (${hard.maxWords}) aşırı aşıyor.`,
-          candidateArchetypeId: arch.archetypeId,
-        });
-        continue;
-      }
-      if (hard.minWords !== undefined && metrics.wordCount < hard.minWords * 0.5) {
-        diagnostics.push({
-          code: 'WORD_UNDERSET_EXCESSIVE',
-          message: `Makale kelime sayısı (${metrics.wordCount}), "${arch.archetypeId}" alt sınırının (${hard.minWords}) çok altında.`,
-          candidateArchetypeId: arch.archetypeId,
-        });
-        continue;
-      }
-
-      // 5. Image slot bounds
-      if (
-        (hard.minImages !== undefined && metrics.imageCount < hard.minImages) ||
-        (hard.maxImages !== undefined && metrics.imageCount > hard.maxImages)
-      ) {
-        diagnostics.push({
-          code: 'IMAGE_SLOT_DEFICIT',
-          message: `Makale görsel sayısı (${metrics.imageCount}), "${arch.archetypeId}" görsel yuvası sınırlarıyla (${hard.minImages ?? 0}..${hard.maxImages ?? '∞'}) uyuşmuyor.`,
-          candidateArchetypeId: arch.archetypeId,
-        });
-        continue;
-      }
-
-      // Deterministic multi-factor heuristic affinity score (never treated as calibrated native confidence)
-      const roleFit = arch.contentRole === role ? 1.0 : 0.65;
-      const optimalWords =
-        arch.softConstraints?.optimalWords ??
-        (hard.minWords !== undefined && hard.maxWords !== undefined
-          ? Math.round((hard.minWords + hard.maxWords) / 2)
-          : arch.pageCount * 400);
-      const wordDiffRatio = Math.abs(metrics.wordCount - optimalWords) / Math.max(100, optimalWords);
-      const wordCountFit = Math.max(0.1, Math.min(1.0, 1.0 - wordDiffRatio * 0.6));
-
-      const imageFit =
-        hard.minImages !== undefined || hard.maxImages !== undefined ? 1.0 : metrics.imageCount > 0 ? 0.85 : 0.95;
-
-      const structuralFit =
-        (metrics.tableCount === 0 || hard.supportsTables !== false) &&
-        (metrics.footnoteCount === 0 || hard.supportsFootnotes !== false)
-          ? 1.0
-          : 0.5;
-
-      const targetBudget = options?.targetPageBudget ?? arch.pageCount;
-      const pageBudgetFit = arch.pageCount <= targetBudget ? 1.0 : Math.max(0.3, 1.0 - (arch.pageCount - targetBudget) * 0.35);
-
-      // Note: supportCount is deliberately excluded from inflating heuristicAffinityScore (G-DNA-06)
-      const rawAffinity =
-        roleFit * 0.3 +
-        wordCountFit * 0.25 +
-        imageFit * 0.2 +
-        structuralFit * 0.15 +
-        pageBudgetFit * 0.1;
-
-      const heuristicAffinityScore = Number(Math.max(0, Math.min(1, rawAffinity)).toFixed(3));
+      const { heuristicAffinityScore, roleFit, wordCountFit, optimalWords } =
+        scoreArchetypeAffinity(arch, role, metrics, options);
 
       if (heuristicAffinityScore < minThreshold) {
         diagnostics.push({
@@ -455,23 +508,17 @@ export class LiveDesignDnaAdapter implements DesignDnaProvider {
         continue;
       }
 
-      scoredRecommendations.push({
-        archetypeId: arch.archetypeId,
-        label: arch.label,
-        pageCount: Math.max(1, Math.min(16, arch.pageCount)),
-        heuristicAffinityScore,
-        sourceIssueId: arch.provenance.issueId,
-        ...(arch.provenance.sourceSha256 && /^[0-9a-f]{64}$/i.test(arch.provenance.sourceSha256)
-          ? { sourceSha256: arch.provenance.sourceSha256 }
-          : {}),
-        designEraId: arch.designEraId,
-        reviewLifecycleStatus: arch.provenance.reviewLifecycleStatus,
-        ...(arch.supportCount !== undefined ? { supportCount: arch.supportCount } : {}),
-        factorRationales: [
-          `Rol uyumu=${roleFit.toFixed(2)}, kelime uyumu=${wordCountFit.toFixed(2)} (hedef ~${optimalWords} kelime, mevcut ${metrics.wordCount}).`,
-          `Sezgisel uyum skoru=${heuristicAffinityScore} (IDML görülme sıklığı=${arch.supportCount ?? 1}; kalibre edilmiş yerel InDesign ölçümü değildir).`,
-        ],
-      });
+      scoredRecommendations.push(
+        toDesignDnaRecommendation(
+          arch,
+          Math.max(1, Math.min(16, arch.pageCount)),
+          heuristicAffinityScore,
+          [
+            `Rol uyumu=${roleFit.toFixed(2)}, kelime uyumu=${wordCountFit.toFixed(2)} (hedef ~${optimalWords} kelime, mevcut ${metrics.wordCount}).`,
+            `Sezgisel uyum skoru=${heuristicAffinityScore} (IDML görülme sıklığı=${arch.supportCount ?? 1}; kalibre edilmiş yerel InDesign ölçümü değildir).`,
+          ]
+        )
+      );
     }
 
     scoredRecommendations.sort(

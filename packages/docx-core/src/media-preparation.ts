@@ -33,6 +33,9 @@ export interface DocxMediaAsset {
   sourceTargets: string[];
   occurrences: DocxMediaOccurrence[];
   captions: DocxMediaCaptionCandidate[];
+  altText?: string | null;
+  objectTitle?: string | null;
+  objectName?: string | null;
   rights: {
     status: 'unknown' | 'cleared' | 'restricted';
     rightsHolder: string | null;
@@ -68,36 +71,71 @@ const SHA256 = /^[a-f0-9]{64}$/;
 const SUPPORTED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/tiff']);
 
 function paragraphsInTable(table: ContentLedgerTable): ContentLedgerParagraph[] {
-  const output: ContentLedgerParagraph[] = [];
-  for (const row of table.rows) {
-    for (const cell of row.cells) {
-      for (const content of cell.contents) {
-        if (content.kind === 'paragraph') output.push(content.paragraph);
-        else output.push(...paragraphsInTable(content.table));
-      }
+  return table.rows.flatMap((row) =>
+    row.cells.flatMap((cell) =>
+      cell.contents.flatMap((content) =>
+        content.kind === 'paragraph' ? [content.paragraph] : paragraphsInTable(content.table),
+      ),
+    ),
+  );
+}
+
+function collectNoteOccurrences(ledger: DocxContentLedger): MediaOccurrenceInput[] {
+  const output: MediaOccurrenceInput[] = [];
+  for (const note of ledger.notes) {
+    for (const media of note.media) {
+      output.push({
+        sourceBlockId: `note:${note.kind}:${note.id}`,
+        sourceOrder: Number.MAX_SAFE_INTEGER,
+        relationshipScope: `word/${note.kind}s.xml`,
+        sourcePath: `word/${note.kind}s.xml/${note.kind}[${note.id}]`,
+        media,
+      });
     }
   }
   return output;
+}
+
+function collectTableBlockOccurrences(block: DocxContentLedger['blocks'][number], output: MediaOccurrenceInput[]): void {
+  if (!block.table) return;
+  for (const paragraph of paragraphsInTable(block.table)) {
+    appendParagraphMedia(block, paragraph, output);
+  }
+}
+
+function appendParagraphMedia(
+  block: DocxContentLedger['blocks'][number],
+  paragraph: ContentLedgerParagraph,
+  output: MediaOccurrenceInput[],
+): void {
+  for (const media of paragraph.media) {
+    output.push({ sourceBlockId: block.id, sourceOrder: block.sourceOrder, relationshipScope: block.sourcePart, sourcePath: paragraph.sourcePath, media });
+  }
 }
 
 function collectOccurrences(ledger: DocxContentLedger): MediaOccurrenceInput[] {
   const output: MediaOccurrenceInput[] = [];
   for (const block of ledger.blocks) {
     if (block.kind === 'paragraph') {
-      for (const media of block.media) output.push({ sourceBlockId: block.id, sourceOrder: block.sourceOrder, relationshipScope: block.sourcePart, sourcePath: block.sourcePath, media });
+      for (const media of block.media) {
+        output.push({ sourceBlockId: block.id, sourceOrder: block.sourceOrder, relationshipScope: block.sourcePart, sourcePath: block.sourcePath, media });
+      }
       continue;
     }
-    if (!block.table) continue;
-    for (const paragraph of paragraphsInTable(block.table)) {
-      for (const media of paragraph.media) output.push({ sourceBlockId: block.id, sourceOrder: block.sourceOrder, relationshipScope: block.sourcePart, sourcePath: paragraph.sourcePath, media });
-    }
+    collectTableBlockOccurrences(block, output);
   }
-  for (const note of ledger.notes) {
-    for (const media of note.media) {
-      output.push({ sourceBlockId: `note:${note.kind}:${note.id}`, sourceOrder: Number.MAX_SAFE_INTEGER, relationshipScope: `word/${note.kind}s.xml`, sourcePath: `word/${note.kind}s.xml/${note.kind}[${note.id}]`, media });
-    }
-  }
+  output.push(...collectNoteOccurrences(ledger));
   return output;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidRightsDeclaration(declaration: DocxMediaRightsDeclaration | undefined): declaration is DocxMediaRightsDeclaration {
+  if (!declaration) return false;
+  if (declaration.status !== 'cleared' && declaration.status !== 'restricted') return false;
+  return isNonEmptyString(declaration.rightsHolder) && isNonEmptyString(declaration.evidence);
 }
 
 function validateRightsDeclarations(declarations: DocxMediaPreparationOptions['rightsBySha256']): Map<string, DocxMediaRightsDeclaration> {
@@ -105,9 +143,7 @@ function validateRightsDeclarations(declarations: DocxMediaPreparationOptions['r
   for (const [rawHash, declaration] of Object.entries(declarations ?? {})) {
     const hash = rawHash.toLowerCase();
     if (!SHA256.test(hash)) throw new Error(`Invalid rights metadata key: expected a SHA-256 digest, got "${rawHash}"`);
-    if (!declaration || !['cleared', 'restricted'].includes(declaration.status)
-      || typeof declaration.rightsHolder !== 'string' || declaration.rightsHolder.trim().length === 0
-      || typeof declaration.evidence !== 'string' || declaration.evidence.trim().length === 0) {
+    if (!isValidRightsDeclaration(declaration)) {
       throw new Error(`Invalid rights metadata for ${hash}: rights holder and evidence are required`);
     }
     normalized.set(hash, { status: declaration.status, rightsHolder: declaration.rightsHolder.trim(), evidence: declaration.evidence.trim() });
@@ -121,6 +157,110 @@ function safePackageTarget(target: string | null): boolean {
   return parts.every((part) => part.length > 0 && part !== '.' && part !== '..');
 }
 
+function firstNonEmptyMeta(
+  occurrences: readonly MediaOccurrenceInput[],
+  pick: (media: ContentLedgerMedia) => string | null | undefined,
+): string | null {
+  for (const item of occurrences) {
+    const val = pick(item.media);
+    if (val) return val;
+  }
+  return null;
+}
+
+function buildOccurrenceKey(occurrence: MediaOccurrenceInput): string {
+  const sha = occurrence.media.sha256;
+  return sha && SHA256.test(sha)
+    ? `sha256:${sha}`
+    : `unresolved:${occurrence.relationshipScope}:${occurrence.media.relationshipId}`;
+}
+
+function buildRightsRecord(declaration: DocxMediaRightsDeclaration | undefined): DocxMediaAsset['rights'] {
+  if (!declaration) {
+    return { status: 'unknown', rightsHolder: null, evidence: null, provenance: 'not-present-in-source-ledger' };
+  }
+  return {
+    status: declaration.status,
+    rightsHolder: declaration.rightsHolder,
+    evidence: declaration.evidence,
+    provenance: 'explicit-preparation-input',
+  };
+}
+
+function buildMediaCaptions(occurrences: readonly MediaOccurrenceInput[]): DocxMediaCaptionCandidate[] {
+  return occurrences.flatMap(({ media, sourcePath }) =>
+    media.captionText === null
+      ? []
+      : [{ text: media.captionText, evidencePath: sourcePath, method: 'content-ledger-caption-heuristic' as const, status: 'candidate' as const }],
+  );
+}
+
+function buildSortedOccurrences(occurrences: readonly MediaOccurrenceInput[]): DocxMediaOccurrence[] {
+  return occurrences
+    .map(({ sourceBlockId, sourceOrder, sourcePath, media }) => ({
+      sourceBlockId, sourceOrder, sourcePath, relationshipId: media.relationshipId,
+    }))
+    .sort((a, b) => a.sourceOrder - b.sourceOrder || a.sourcePath.localeCompare(b.sourcePath) || a.relationshipId.localeCompare(b.relationshipId));
+}
+
+function buildMediaAssetEntry(
+  key: string,
+  group: { first: ContentLedgerMedia; occurrences: MediaOccurrenceInput[] },
+  rightsDeclarations: ReadonlyMap<string, DocxMediaRightsDeclaration>,
+): DocxMediaAsset {
+  const rawSha = group.first.sha256;
+  const sha256 = rawSha && SHA256.test(rawSha) ? rawSha : null;
+  const declaration = sha256 ? rightsDeclarations.get(sha256) : undefined;
+  const blockedReasons = collectAssetBlockedReasons(group, sha256, declaration);
+  const targets = [...new Set(group.occurrences.map(({ media }) => media.target).filter((t): t is string => Boolean(t)))].sort();
+  const altText = firstNonEmptyMeta(group.occurrences, (m) => m.altText);
+  const objectTitle = firstNonEmptyMeta(group.occurrences, (m) => m.objectTitle);
+  const objectName = firstNonEmptyMeta(group.occurrences, (m) => m.objectName);
+
+  return {
+    id: key, sha256, byteLength: group.first.byteLength, contentType: group.first.contentType,
+    sourceTargets: targets,
+    occurrences: buildSortedOccurrences(group.occurrences),
+    captions: buildMediaCaptions(group.occurrences),
+    ...(altText ? { altText } : {}),
+    ...(objectTitle ? { objectTitle } : {}),
+    ...(objectName ? { objectName } : {}),
+    rights: buildRightsRecord(declaration),
+    preparationStatus: blockedReasons.size === 0 ? 'ready' : 'blocked',
+    blockedReasons: [...blockedReasons].sort(),
+  };
+}
+
+function hasMetadataConflict(
+  group: { first: ContentLedgerMedia; occurrences: MediaOccurrenceInput[] },
+): boolean {
+  return group.occurrences.some(
+    ({ media }) =>
+      media.sha256 !== group.first.sha256 ||
+      media.byteLength !== group.first.byteLength ||
+      media.contentType !== group.first.contentType,
+  );
+}
+
+function collectAssetBlockedReasons(
+  group: { first: ContentLedgerMedia; occurrences: MediaOccurrenceInput[] },
+  sha256: string | null,
+  declaration: DocxMediaRightsDeclaration | undefined,
+): Set<string> {
+  const blockedReasons = new Set<string>();
+  if (group.occurrences.some(({ media }) => !safePackageTarget(media.target))) blockedReasons.add('relationship-unresolved');
+  if (hasMetadataConflict(group)) blockedReasons.add('asset-metadata-conflict');
+  if (!sha256) blockedReasons.add('content-hash-unavailable');
+  const validByteLen = Number.isSafeInteger(group.first.byteLength) && (group.first.byteLength ?? 0) > 0;
+  if (!validByteLen) blockedReasons.add('asset-byte-length-invalid');
+  if (!group.first.contentType || !SUPPORTED_IMAGE_TYPES.has(group.first.contentType)) {
+    blockedReasons.add('image-content-type-unsupported');
+  }
+  if (!declaration) blockedReasons.add('rights-unverified');
+  if (declaration?.status === 'restricted') blockedReasons.add('rights-restricted');
+  return blockedReasons;
+}
+
 /**
  * Builds a deterministic, source-linked media inventory from the existing content ledger.
  * It does not place media or infer copyright permission; absent rights stay explicitly unknown.
@@ -130,55 +270,15 @@ export function buildDocxMediaLibrary(ledger: DocxContentLedger, options: DocxMe
   const rightsDeclarations = validateRightsDeclarations(options.rightsBySha256);
   const grouped = new Map<string, { first: ContentLedgerMedia; occurrences: MediaOccurrenceInput[] }>();
   for (const occurrence of collectOccurrences(ledger)) {
-    const key = occurrence.media.sha256 && SHA256.test(occurrence.media.sha256)
-      ? `sha256:${occurrence.media.sha256}`
-      : `unresolved:${occurrence.relationshipScope}:${occurrence.media.relationshipId}`;
+    const key = buildOccurrenceKey(occurrence);
     const group = grouped.get(key) ?? { first: occurrence.media, occurrences: [] };
     group.occurrences.push(occurrence);
     grouped.set(key, group);
   }
 
-  const assets = [...grouped.entries()].map(([key, group]): DocxMediaAsset => {
-    const sha256 = group.first.sha256 && SHA256.test(group.first.sha256) ? group.first.sha256 : null;
-    const declaration = sha256 ? rightsDeclarations.get(sha256) : undefined;
-    const blockedReasons = new Set<string>();
-    const targets = [...new Set(group.occurrences.map(({ media }) => media.target).filter((target): target is string => Boolean(target)))].sort();
-    if (group.occurrences.some(({ media }) => !safePackageTarget(media.target))) blockedReasons.add('relationship-unresolved');
-    if (group.occurrences.some(({ media }) => media.sha256 !== group.first.sha256
-      || media.byteLength !== group.first.byteLength || media.contentType !== group.first.contentType)) {
-      blockedReasons.add('asset-metadata-conflict');
-    }
-    if (!sha256) blockedReasons.add('content-hash-unavailable');
-    if (!Number.isSafeInteger(group.first.byteLength) || (group.first.byteLength ?? 0) <= 0) blockedReasons.add('asset-byte-length-invalid');
-    if (!group.first.contentType || !SUPPORTED_IMAGE_TYPES.has(group.first.contentType)) blockedReasons.add('image-content-type-unsupported');
-    if (!declaration) blockedReasons.add('rights-unverified');
-    if (declaration?.status === 'restricted') blockedReasons.add('rights-restricted');
-
-    const captions = group.occurrences.flatMap(({ media, sourcePath }) => media.captionText === null ? [] : [{
-      text: media.captionText,
-      evidencePath: sourcePath,
-      method: 'content-ledger-caption-heuristic' as const,
-      status: 'candidate' as const,
-    }]);
-    const occurrences = group.occurrences.map(({ sourceBlockId, sourceOrder, sourcePath, media }) => ({
-      sourceBlockId, sourceOrder, sourcePath, relationshipId: media.relationshipId,
-    })).sort((a, b) => a.sourceOrder - b.sourceOrder || a.sourcePath.localeCompare(b.sourcePath) || a.relationshipId.localeCompare(b.relationshipId));
-
-    return {
-      id: key,
-      sha256,
-      byteLength: group.first.byteLength,
-      contentType: group.first.contentType,
-      sourceTargets: targets,
-      occurrences,
-      captions,
-      rights: declaration
-        ? { status: declaration.status, rightsHolder: declaration.rightsHolder, evidence: declaration.evidence, provenance: 'explicit-preparation-input' }
-        : { status: 'unknown', rightsHolder: null, evidence: null, provenance: 'not-present-in-source-ledger' },
-      preparationStatus: blockedReasons.size === 0 ? 'ready' : 'blocked',
-      blockedReasons: [...blockedReasons].sort(),
-    };
-  }).sort((a, b) => a.id.localeCompare(b.id));
+  const assets = [...grouped.entries()]
+    .map(([key, group]) => buildMediaAssetEntry(key, group, rightsDeclarations))
+    .sort((a, b) => a.id.localeCompare(b.id));
 
   return {
     format: 'folioweave-docx-media-library',

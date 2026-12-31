@@ -4,6 +4,7 @@ import { validateStoryTarget, type EditOperation, type SemanticDocumentContext }
 import {
   buildDocxContentLedger,
   parseDocxBuffer,
+  projectDocxLedgerParagraphs,
   type DocxContentLedger,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
@@ -312,38 +313,40 @@ async function extractDocxPlacementBlocks(
     );
   }
 
-  // Extract placement blocks preserving exact source order and text
-  const placementBlocks: DocxPlacementBlock[] = [];
-  const expectedTextSegments: string[] = [];
-
-  for (let i = 0; i < contentLedger.blocks.length; i += 1) {
-    const block = contentLedger.blocks[i]!;
-    if (block.kind === 'paragraph') {
-      placementBlocks.push({
-        sourceOrder: block.sourceOrder,
-        sourceBlockId: block.id,
-        text: block.text,
-        styleName: block.styleName,
-        runs: block.runs.map((r) => ({
-          text: r.text,
-          bold: r.formatting.bold,
-          italic: r.formatting.italic,
-          underline: r.formatting.underline,
-        })),
-      });
-      expectedTextSegments.push(block.text);
-    }
+  const nonParagraphCount = contentLedger.blocks.filter((b) => b.kind !== 'paragraph').length;
+  if (contentLedger.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+  if (nonParagraphCount > 0) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but ${nonParagraphCount} non-paragraph block(s) could not be placed. Silent loss is forbidden.`,
+    );
   }
 
-  if (placementBlocks.length === 0) {
+  const projection = projectDocxLedgerParagraphs(contentLedger.blocks);
+  if (projection.blocks.length === 0) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
   }
 
-  if (placementBlocks.length !== contentLedger.blocks.length) {
-    throw new DocxPlacementError(
-      'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
-    );
+  const placementBlocks: DocxPlacementBlock[] = [];
+  const expectedTextSegments: string[] = [];
+
+  for (const projected of projection.blocks) {
+    const rawBlock = contentLedger.blocks[projected.ledgerSourceOrder];
+    placementBlocks.push({
+      sourceOrder: projected.orderIndex,
+      sourceBlockId: projected.ledgerBlockId,
+      text: projected.text,
+      styleName: projected.styleName,
+      runs: (rawBlock?.runs ?? []).map((r) => ({
+        text: r.text,
+        bold: r.formatting.bold,
+        italic: r.formatting.italic,
+        underline: r.formatting.underline,
+      })),
+    });
+    expectedTextSegments.push(projected.text);
   }
 
   return {
