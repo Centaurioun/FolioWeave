@@ -1,3 +1,4 @@
+import { createPopplerFixture } from './helpers/m7-poppler-fixture.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -217,6 +218,7 @@ async function composeRunViaMcpAndCli(t: test.TestContext, customWordBytes?: Buf
 
 test('M7 Defect 1 & 2: materializes/opens composed IDML, persists running -> reconciliation-required on error, and blocks blind re-dispatch', async (t) => {
   const ctx = await composeRunViaMcpAndCli(t);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root);
   const seenOps: Array<{ op: string; params: Record<string, unknown> }> = [];
   const baseRunner = createMockNativeRunner();
   const recordingRunner: AppleEventScriptRunner = async (req) => {
@@ -224,7 +226,7 @@ test('M7 Defect 1 & 2: materializes/opens composed IDML, persists running -> rec
     return baseRunner(req);
   };
 
-  const composeOut = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: recordingRunner });
+  const composeOut = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: recordingRunner });
   assert.equal(composeOut.record.status, 'completed');
   assert.equal(composeOut.record.documentId, '42');
   assert.ok(composeOut.record.workingDocumentPath?.endsWith('.idml'));
@@ -246,13 +248,13 @@ test('M7 Defect 1 & 2: materializes/opens composed IDML, persists running -> rec
     if (midLedger?.stages.native_reflow?.status === 'running') sawRunningStatus = true;
     throw new Error('INDESIGN_TIMED_OUT');
   };
-  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: crashingRunner }), /INDESIGN_TIMED_OUT/);
+  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: crashingRunner }), /INDESIGN_TIMED_OUT/);
   assert.equal(sawRunningStatus, true);
 
   const afterCrash = await readNativeStageLedger(ctx.root, { projectId: ctx.projectId, runRef: ctx.runRef });
   assert.equal(afterCrash?.stages.native_reflow?.status, 'reconciliation-required');
   assert.match(afterCrash?.stages.native_reflow?.reason ?? '', /INDESIGN_TIMED_OUT/);
-  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: recordingRunner }), /RECONCILE_NATIVE_STAGE_FIRST/);
+  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: recordingRunner }), /RECONCILE_NATIVE_STAGE_FIRST/);
 
   const resumeView = await callMcp<{ reason: string; readyForNativeStage: boolean; state: string }>(ctx.client, 'resume_issue_run', { projectId: ctx.projectId, runRef: ctx.runRef });
   assert.equal(resumeView.reason, 'reconcile-native-stage');
@@ -300,15 +302,16 @@ function createBrokenPdfRunner(baseRunner: AppleEventScriptRunner, pdfBytes: Buf
 
 test('M7 Defect 3 & 4: native_image_qc queries inspect-composed-document & fails on unverified fonts/links/PPI; native_proof_render rejects unembedded fonts & corrupt PDF', async (t) => {
   const ctx = await composeRunViaMcpAndCli(t);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root);
   const baseRunner = createMockNativeRunner();
-  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: baseRunner });
-  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: baseRunner });
+  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: baseRunner });
+  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: baseRunner });
 
   const qcFail = await advanceNativeStage(
     ctx.root,
     ctx.repo,
     { projectId: ctx.projectId, runRef: ctx.runRef },
-    { runner: createFailingImageQcRunner(baseRunner), minimumPpi: 300 },
+    { popplerSearchDirs, runner: createFailingImageQcRunner(baseRunner), minimumPpi: 300 },
   );
   assert.equal(qcFail.record.status, 'failed');
   assert.equal(qcFail.record.imageQc?.outsideRootLinks, 2);
@@ -317,19 +320,19 @@ test('M7 Defect 3 & 4: native_image_qc queries inspect-composed-document & fails
   assert.equal(qcFail.record.fontReconciliation?.[0]?.documentStatus, 'substituted');
   assert.equal(qcFail.nextStage, 'native_image_qc');
 
-  const qcPass = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: baseRunner });
+  const qcPass = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: baseRunner });
   assert.equal(qcPass.record.status, 'completed');
-  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: baseRunner });
+  await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: baseRunner });
 
   const unembeddedRunner = createBrokenPdfRunner(baseRunner, buildValidTwoPagePdfBuffer({ includeUnembeddedFont: true }));
-  const proofFontFail = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: unembeddedRunner });
+  const proofFontFail = await advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: unembeddedRunner });
   assert.equal(proofFontFail.record.status, 'failed');
   assert.equal(proofFontFail.record.errorCode, 'PROOF_UNEMBEDDED_FONTS');
   assert.equal(proofFontFail.record.pdfFontSummary?.notEmbedded, 1);
   assert.equal((await inspectNativeStages(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef })).nativeLayoutVerified, false);
 
   const corruptRunner = createBrokenPdfRunner(baseRunner, Buffer.from('%PDF-1.4\ncorrupt\n%%EOF\n'));
-  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { runner: corruptRunner }));
+  await assert.rejects(() => advanceNativeStage(ctx.root, ctx.repo, { projectId: ctx.projectId, runRef: ctx.runRef }, { popplerSearchDirs, runner: corruptRunner }));
   const corruptLedger = await readNativeStageLedger(ctx.root, { projectId: ctx.projectId, runRef: ctx.runRef });
   assert.equal(corruptLedger?.stages.native_proof_render?.status, 'reconciliation-required');
 });
@@ -396,6 +399,7 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
   const oldParagraphs = ['First paragraph old', 'Second paragraph kept', 'Third paragraph old'];
   const newParagraphs = ['First paragraph revised', 'Second paragraph kept', 'Third paragraph revised'];
   const ctx = await composeRunViaMcpAndCli(t, await buildMinimalDocx(oldParagraphs));
+  const popplerSearchDirs = await createPopplerFixture(ctx.root);
 
   const rwRepo = await createLeasedTestProjectRepository(ctx.root);
   await rwRepo.ensureInitialized();
@@ -438,13 +442,13 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
   });
 
   for (let i = 0; i < 5; i += 1) {
-    await advanceNativeStage(ctx.root, roRepo, { projectId: ctx.projectId, runRef: run3Ref }, { runner: revRunner });
+    await advanceNativeStage(ctx.root, roRepo, { projectId: ctx.projectId, runRef: run3Ref }, { popplerSearchDirs, runner: revRunner });
   }
   const threeWayOut = await advanceNativeStage(
     ctx.root,
     roRepo,
     { projectId: ctx.projectId, runRef: run3Ref },
-    { runner: revRunner, retouchedLayoutFileId: retouchedFile.fileId, retouchedLayoutSha256: retouchedFile.sha256 },
+    { popplerSearchDirs, runner: revRunner, retouchedLayoutFileId: retouchedFile.fileId, retouchedLayoutSha256: retouchedFile.sha256 },
   );
   assert.equal(threeWayOut.stage, 'three_way_revision');
   assert.equal(threeWayOut.record.status, 'completed');

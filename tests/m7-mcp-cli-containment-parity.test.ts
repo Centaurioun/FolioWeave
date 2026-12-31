@@ -1,3 +1,4 @@
+import { createPopplerFixture } from './helpers/m7-poppler-fixture.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -378,14 +379,15 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
 
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
+  const popplerSearchDirs = await createPopplerFixture(root);
   const mockRunner = createMockNativeRunner();
   for (const expectedStage of ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const) {
-    const advanced = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner });
+    const advanced = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner });
     assert.equal(advanced.stage, expectedStage);
     assert.equal(advanced.record.status, 'completed');
   }
-  await assert.rejects(() => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
-  const explicitSkip = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { runner: mockRunner, stage: 'three_way_revision' });
+  await assert.rejects(() => advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
+  const explicitSkip = await advanceNativeStage(root, repo, { projectId: project.projectId, runRef: runRef2 }, { popplerSearchDirs, runner: mockRunner, stage: 'three_way_revision' });
   assert.equal(explicitSkip.record.status, 'skipped');
 
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
