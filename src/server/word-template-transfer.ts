@@ -22,6 +22,8 @@ export type WordTransferSet = ReadonlyMap<string, WordTransfer>;
 export class TransferReviewRequired extends Error {
   constructor(
     readonly reason:
+      | 'section_layout'
+      | 'text_direction'
       | 'word_structure'
       | 'complex_script_format'
       | 'bookmark'
