@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseSafeDocxXml } from '../../../packages/docx-core/src/safe-xml-parser.ts';
 import { getChildren, getTagName, type OrderedXmlNode } from '../../../packages/docx-core/src/ooxml-traversal.ts';
@@ -88,7 +89,12 @@ function classifyPresentationNode(
     return 'white-background';
   }
   if (group === 'run') {
-    return tag === 'w14:ligatures' && hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
+    if (tag === 'w:bdr' && hasExactAttributes(node, {
+      'w:val': 'none', 'w:sz': '0', 'w:space': '0', 'w:color': 'auto', 'w:frame': '1',
+    })) return 'no-border';
+    if (tag !== 'w14:ligatures') return null;
+    if (hasExactAttributes(node, { 'w14:val': 'standardContextual' })) return 'ligatures-standard-contextual';
+    return hasExactAttributes(node, { 'w14:val': 'none' }) ? 'ligatures-disabled' : null;
   }
   return classifyParagraphPresentation(node, position);
 }
@@ -139,6 +145,8 @@ function inspectSinglePropertyNode(params: {
     state.allowed.add('paragraph-property:w:rPr');
     return;
   }
+  if (group === 'paragraph' && tag === 'w:sectPr') refuseTransfer('section_layout');
+  if (tag === 'w:rtl' || tag === 'w:bidi') refuseTransfer('text_direction');
   const choice = classifyPresentationNode(node, group, state.paragraphs.length + 1);
   if (choice) {
     if (!paragraphMark) state.allowed.add(`${group}-property:${tag}`);
@@ -257,7 +265,7 @@ function inspectParagraphElement(paragraphNode: OrderedXmlNode, state: TransferI
   return text;
 }
 
-export async function inspectTransferXml(bytes: Buffer) {
+async function openTransferXml(bytes: Buffer) {
   const { entries } = await loadAndValidateZipArchive(bytes, {
     archiveLabel: 'DOCX',
     maxCompressedBytes: 25 * 1024 * 1024,
@@ -274,12 +282,39 @@ export async function inspectTransferXml(bytes: Buffer) {
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
   if (bodies.length !== 1) refuseTransfer();
 
+  return { entries, body: bodies[0], document: roots[0] };
+}
+
+// Bind every non-body part, all properties and run boundaries. Mask only
+// direct text of w:t nodes in body paragraphs, never fields or metadata.
+export async function revisionStructure(bytes: Buffer) {
+  const { entries, body, document } = await openTransferXml(bytes);
+  for (const paragraph of childElements(body)) {
+    if (getTagName(paragraph) !== 'w:p') continue;
+    for (const run of childElements(paragraph)) {
+      if (getTagName(run) !== 'w:r') continue;
+      for (const part of childElements(run)) {
+        if (getTagName(part) !== 'w:t') continue;
+        for (const text of getChildren(part)) {
+          if (typeof text['#text'] !== 'string') refuseTransfer();
+          text['#text'] = '';
+        }
+      }
+    }
+  }
+  const parts = [...entries.keys()].sort().filter(name => name !== 'word/document.xml')
+    .map(name => [name, createHash('sha256').update(entries.get(name)!.buffer).digest('hex')]);
+  return createHash('sha256').update(JSON.stringify([document,parts])).digest('hex');
+}
+
+export async function inspectTransferXml(bytes: Buffer) {
+  const {body} = await openTransferXml(bytes);
   const state: TransferInspectionState = {
     allowed: new Set<string>(),
     properties: new Set<string>(),
     paragraphs: [],
   };
-  for (const node of childElements(bodies[0])) {
+  for (const node of childElements(body)) {
     const tag = getTagName(node);
     if (tag === 'w:sectPr') continue;
     if (tag !== 'w:p') refuseTransfer();
