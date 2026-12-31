@@ -1731,21 +1731,25 @@
   function getComposedInventoryOffset(params) {
     var offset = params.inventoryOffset;
     if (typeof offset === "undefined") return offset;
-    if (!isSafeInt(offset) || offset < 0 || offset % 8 !== 0) throw new Error("invalid-composed-inspection-offset");
+    if (!isSafeInt(offset)) throw new Error("invalid-composed-inspection-offset");
+    if (offset < 0) throw new Error("invalid-composed-inspection-offset");
+    if (offset % 8 !== 0) throw new Error("invalid-composed-inspection-offset");
     return offset;
   }
 
+  function selectComposedInventoryPage(result, offset, capture) {
+    if (typeof offset === "number") return pageComposedInspection(result, offset);
+    if (jsonStringify(result).length <= MAX_OUTPUT_CHARS) return result;
+    if (typeof capture === "string") return publishComposedInventory(result, capture);
+    return pageComposedInspection(result, 0);
+  }
+
   function finalizeComposedInventory(result, offset, capture) {
-    if (typeof offset !== "undefined" || jsonStringify(result).length > MAX_OUTPUT_CHARS) {
-      result = typeof capture !== "undefined" && typeof offset === "undefined"
-        ? publishComposedInventory(result, capture)
-        : pageComposedInspection(result, typeof offset === "undefined" ? 0 : offset);
-    }
-    if (jsonStringify(result).length > MAX_OUTPUT_CHARS) {
+    var selected = selectComposedInventoryPage(result, offset, capture);
+    if (jsonStringify(selected).length > MAX_OUTPUT_CHARS) {
       throw new Error("composed-inspection-page-exceeds-size-limit");
     }
-
-    return result;
+    return selected;
   }
 
   function handleInspectComposedDocument(params) {

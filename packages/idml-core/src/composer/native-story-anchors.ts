@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { inspectIdmlArchiveSession } from '../index.ts';
+import { inspectIdmlArchiveSession, type ValidatedArchiveSession } from '../index.ts';
+import type { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import { emitDeterministicIdmlArchive } from './r10/archive-emitter.ts';
 import { storyXmlBuilder, storyXmlParser } from './r10/story-xml-guards.ts';
 import type { OrderedXmlNode } from './r10/types.ts';
@@ -49,12 +50,9 @@ function stampFrames(
   }
 }
 
-export async function stampNativeStoryAnchors(bytes: Buffer, storyIds: readonly string[]) {
-  const { report, entries } = await inspectIdmlArchiveSession(bytes, { fileId: 'native-anchors', fileName: 'native.idml' });
-  if (report.status !== 'parsed') throw new Error('NATIVE_ANCHOR_LAYOUT_UNREADABLE');
+function buildAnchorPlan(report: IdmlInspectionReport, sourceDigest: string, storyIds: readonly string[]) {
   const anchors = new Map<string, string>();
   const frameTokens = new Map<string, string>();
-  const sourceDigest = createHash('sha256').update(bytes).digest('hex');
   for (const storyId of new Set(storyIds)) {
     const story = report.stories.find((candidate) => candidate.storyId === storyId);
     if (!story?.isActive || story.storyContext !== 'document-active') throw new Error('NATIVE_ANCHOR_INACTIVE_STORY');
@@ -66,6 +64,10 @@ export async function stampNativeStoryAnchors(bytes: Buffer, storyIds: readonly 
     frameTokens.set(frame.frameId, token);
     anchors.set(storyId, token);
   }
+  return { anchors, frameTokens };
+}
+
+function rewriteAnchoredSpreads(entries: ValidatedArchiveSession['entries'], frameTokens: ReadonlyMap<string, string>) {
   const replacements = new Map<string, Buffer>();
   const stamped = new Set<string>();
   for (const [name, entry] of entries) {
@@ -77,5 +79,14 @@ export async function stampNativeStoryAnchors(bytes: Buffer, storyIds: readonly 
     if (stamped.size !== count) replacements.set(name, Buffer.from(storyXmlBuilder.build(nodes)));
   }
   if (stamped.size !== frameTokens.size) throw new Error('NATIVE_ANCHOR_FRAME_NOT_STAMPED');
+  return replacements;
+}
+
+export async function stampNativeStoryAnchors(bytes: Buffer, storyIds: readonly string[]) {
+  const { report, entries } = await inspectIdmlArchiveSession(bytes, { fileId: 'native-anchors', fileName: 'native.idml' });
+  if (report.status !== 'parsed') throw new Error('NATIVE_ANCHOR_LAYOUT_UNREADABLE');
+  const sourceDigest = createHash('sha256').update(bytes).digest('hex');
+  const { anchors, frameTokens } = buildAnchorPlan(report, sourceDigest, storyIds);
+  const replacements = rewriteAnchoredSpreads(entries, frameTokens);
   return { bytes: await emitDeterministicIdmlArchive(entries, replacements), anchors };
 }
