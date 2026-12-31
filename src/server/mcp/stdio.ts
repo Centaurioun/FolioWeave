@@ -1,3 +1,10 @@
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
+import { registerProduction } from './production.ts';
+import { registerStyleHistory } from './style-history.ts';
+import { registerIssueWorkflow } from './issue-workflow.ts';
+import { registerImagePlanning } from './image-planning.ts';
+import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
+import { registerComposition } from './composition.ts';
 import { accessSync, constants as fsConstants, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +13,11 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
+import { registerIssuePlanning } from './issue-planning.ts';
+import { registerPublicationDesign } from './publication-design.ts';
+import { registerAgentProposals } from './agent-proposals.ts';
+import { registerInbox } from './inbox.ts';
+import { registerManuscriptTools } from './manuscripts.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
 
 export type McpPreflightErrorCode =
@@ -298,7 +310,34 @@ export async function startStdioMcpServer(
     }
     throw error;
   }
-  const server = createFolioWeaveMcpServer(repository);
+  // Pin the operator-selected root even when the process environment changes.
+  const rootIdentity = lstatSync(preflight.projectsRoot);
+  let loading: Promise<ProjectRepository> | undefined;
+  async function openSnapshot() {
+    const fresh = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: preflight.canonicalDataDir } });
+    const identity = lstatSync(fresh.projectsRoot);
+    if (fresh.projectsRoot !== preflight.projectsRoot || identity.dev !== rootIdentity.dev ||
+        identity.ino !== rootIdentity.ino) throw new Error('WORKSPACE_REPLACED');
+    const latest = new ProjectRepository(fresh.projectsRoot, undefined, { accessMode: 'read-only' });
+    await latest.ensureInitialized();
+    return latest;
+  }
+  const read = () => loading ??= openSnapshot().finally(() => { loading = undefined; });
+  const server = createFolioWeaveMcpServer(repository, read);
+  registerManuscriptTools(server, read);
+  registerPublicationDesign(server, read);
+  registerIssuePlanning(server, read);
+  registerEditorialDiagnostics(server, read);
+  const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
+  const proposalMode = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS;
+  const submit = proposalMode === '1' || (proposalMode === undefined && await localDraftWriterRunning(preflight.canonicalDataDir))
+    ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
+  if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
+  registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
+  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
+  registerComposition(server, read, submit);
+  registerImagePlanning(server, read, submit);
+  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
   const transport = options.transport ?? (options.createTransport ? options.createTransport() : new StdioServerTransport());
   await server.connect(transport);
   return { server, repository, preflight };
@@ -314,7 +353,7 @@ function isDirectRun(): boolean {
   }
 }
 
-if (isDirectRun()) {
+if (isDirectRun() && !['folioweave.js','folioweave.ts'].includes(path.basename(fileURLToPath(import.meta.url)))) {
   startStdioMcpServer().catch((error: unknown) => {
     const payload = formatPreflightError(error);
     process.stderr.write(`${JSON.stringify(payload)}\n`);
