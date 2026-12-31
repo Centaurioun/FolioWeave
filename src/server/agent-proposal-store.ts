@@ -296,25 +296,94 @@ export async function interruptedRequests(root: string, projectId: string, curso
   return { items, nextCursor: ids.length === 48 || items.length === 12 ? last : null };
 }
 
-// Discovery only. A marker cannot authorize an operation or create a receipt.
-export async function localDraftWriterRunning(root: string) {
-  try {
-    const directory = path.join(await realpath(root),'agent-proposals-v1');
-    const info = await lstat(directory);
-    if (!info.isDirectory() || !isOwnerPrivateMode(info)) return false;
-    const marker = await readRecord(path.join(directory,'automatic-writer.json'));
-    if (!Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
-    process.kill(marker.pid,0);
-    return true;
-  } catch { return false; }
+export interface DraftWriterAnnouncementOptions {
+  lockPath?: string;
+  lockDev?: number;
+  lockIno?: number;
+  port?: number;
 }
 
-export async function announceDraftWriter(root: string) {
+export interface DraftWriterStatus {
+  running: boolean;
+  pid?: number;
+  startedAt?: number;
+  port?: number;
+  lockPath?: string;
+}
+
+function isLockIdentityPresent(marker: Record<string, unknown>): Promise<boolean> {
+  if (
+    typeof marker.lockPath !== 'string' ||
+    !Number.isSafeInteger(marker.lockDev) ||
+    !Number.isSafeInteger(marker.lockIno)
+  ) {
+    return Promise.resolve(true);
+  }
+  return lstat(marker.lockPath)
+    .then(
+      (stat) =>
+        stat.isFile() &&
+        !stat.isSymbolicLink() &&
+        Number(stat.dev) === marker.lockDev &&
+        Number(stat.ino) === marker.lockIno,
+      () => false,
+    );
+}
+
+// Discovery only. A marker cannot authorize an operation or create a receipt.
+export async function readDraftWriterStatus(root: string): Promise<DraftWriterStatus> {
+  try {
+    const directory = path.join(await realpath(root), 'agent-proposals-v1');
+    const info = await lstat(directory);
+    if (!info.isDirectory() || !isOwnerPrivateMode(info)) return { running: false };
+    const marker = await readRecord(path.join(directory, 'automatic-writer.json')) as Record<string, unknown>;
+    if (!Number.isSafeInteger(marker.pid) || (marker.pid as number) <= 0) return { running: false };
+    process.kill(marker.pid as number, 0);
+    if (!(await isLockIdentityPresent(marker))) return { running: false };
+    return {
+      running: true,
+      pid: marker.pid as number,
+      ...(typeof marker.startedAt === 'number' ? { startedAt: marker.startedAt } : {}),
+      ...(typeof marker.port === 'number' ? { port: marker.port } : {}),
+      ...(typeof marker.lockPath === 'string' ? { lockPath: marker.lockPath } : {}),
+    };
+  } catch {
+    return { running: false };
+  }
+}
+
+export async function localDraftWriterRunning(root: string) {
+  return (await readDraftWriterStatus(root)).running;
+}
+
+export async function announceDraftWriter(root: string, options: DraftWriterAnnouncementOptions = {}) {
   const directory = await privateDir(root);
   const name = 'automatic-writer.json';
-  const file = path.join(directory,name);
+  const file = path.join(directory, name);
+  const startedAt = Date.now();
   // The exclusive workspace lease has already been acquired.
-  await unlink(file).catch(error=>{if (!isErrorCode(error,'ENOENT')) throw error;});
-  await publish(directory,name,{pid:process.pid});
-  return () => unlink(file);
+  await unlink(file).catch(error => { if (!isErrorCode(error, 'ENOENT')) throw error; });
+  await publish(directory, name, {
+    pid: process.pid,
+    startedAt,
+    ...(options.lockPath ? { lockPath: options.lockPath } : {}),
+    ...(options.lockDev !== undefined ? { lockDev: options.lockDev } : {}),
+    ...(options.lockIno !== undefined ? { lockIno: options.lockIno } : {}),
+    ...(options.port !== undefined ? { port: options.port } : {}),
+  });
+  const publishedStat = await lstat(file).catch(() => null);
+  return async () => {
+    try {
+      const current = await lstat(file);
+      if (
+        publishedStat &&
+        (Number(current.dev) !== Number(publishedStat.dev) || Number(current.ino) !== Number(publishedStat.ino))
+      ) {
+        return;
+      }
+      await unlink(file);
+    } catch {
+      /* ignore if already removed */
+    }
+  };
 }
