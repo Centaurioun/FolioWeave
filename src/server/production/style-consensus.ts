@@ -6,7 +6,7 @@ import {
   type ProposalReceipt,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { isIssueCompositionRecordComplete, type IdmlInspectionReport } from '../../../packages/contracts/src/index.ts';
-import { fingerprint, loadProposal, proposalStatus } from '../agent-proposal-store.ts';
+import { appliedCompositionRequests, fingerprint, loadProposal, proposalStatus } from '../agent-proposal-store.ts';
 import { loadLayout, styleRef } from '../agent-layout.ts';
 import { previewTransfer } from '../issue-transfer-preview.ts';
 import type { ProjectRepository } from '../repository.ts';
@@ -14,6 +14,9 @@ import { IssueError } from './issue.ts';
 import { AutomaticStyles } from './drafts.ts';
 
 export const StyleHistory = z.array(ProposalHash).min(1).max(6);
+export const ReusableStyleProfile=z.object({
+  layoutSha256:ProposalHash,history:StyleHistory,digest:ProposalHash
+}).strict();
 
 type Style = IdmlInspectionReport['styles'][number];
 type Selection = z.infer<typeof LayoutSelection>;
@@ -174,25 +177,117 @@ async function collectHistoryEvidence(
   input: { history: readonly string[]; current: ReadonlyMap<string, string[]> },
 ): Promise<Map<string, (string | null)[]>> {
   const plans = new Set<string>();
+  const requestIds = new Set<string>();
+  const actionDigests = new Set<string>();
+  const derivativeDigests = new Set<string>();
   const evidence = new Map<string, (string | null)[]>();
   for (const id of input.history) {
+    if (requestIds.has(id)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
+    requestIds.add(id);
     const receipt = await proposalStatus(root, id);
     if (!isAppliedReceipt(receipt, selection.projectId)) {
       throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
     }
+    if (receipt.derivativeSha256 && derivativeDigests.has(receipt.derivativeSha256)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
     const { action } = await loadProposal(root, id);
     const record = repo.getIssueComposition(receipt.compositionId);
-    if (!isIndependentHistoryAction(action, selection, plans)) {
+    if (!isIndependentHistoryAction(action, selection, plans) || actionDigests.has(action.digest)) {
       throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     }
     if (!matchesCompositionRecord(record, action, receipt, selection.projectId)) {
       throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     }
     plans.add(action.planId);
+    actionDigests.add(action.digest);
+    if (receipt.derivativeSha256) derivativeDigests.add(receipt.derivativeSha256);
     const report = loadVerifiedHistoryReport(repo, selection.projectId, action.layoutFileId, action.layoutSha256);
     recordActionVotes(action, indexUniqueReportStyles(report), input.current, evidence);
   }
   return evidence;
+}
+
+export interface ReferenceStyleVoteSummary {
+  signatureKey: string;
+  kind: Style['kind'];
+  fontFamily: string | null;
+  pointSize: number | null;
+  leading: string | null;
+  voteCount: number;
+  supportingSha256s: string[];
+}
+
+function deduplicateReportsBySha(reports: readonly IdmlInspectionReport[]): {
+  uniqueReports: Map<string, IdmlInspectionReport>;
+  deduplicatedDuplicateFiles: number;
+} {
+  const uniqueReports = new Map<string, IdmlInspectionReport>();
+  let deduplicatedDuplicateFiles = 0;
+  for (const report of reports) {
+    const sha = report.sha256.toLowerCase();
+    if (uniqueReports.has(sha)) {
+      deduplicatedDuplicateFiles += 1;
+      continue;
+    }
+    uniqueReports.set(sha, report);
+  }
+  return { uniqueReports, deduplicatedDuplicateFiles };
+}
+
+function tallyReportStyleVotes(
+  sha: string,
+  report: IdmlInspectionReport,
+  tally: Map<string, ReferenceStyleVoteSummary>,
+): void {
+  const seenInReport = new Set<string>();
+  for (const style of report.styles) {
+    const key = fingerprint([style.kind, style.fontFamily, style.pointSize, style.leading]);
+    if (seenInReport.has(key)) continue;
+    seenInReport.add(key);
+    const existing = tally.get(key) ?? {
+      signatureKey: key,
+      kind: style.kind,
+      fontFamily: style.fontFamily,
+      pointSize: style.pointSize,
+      leading: style.leading,
+      voteCount: 0,
+      supportingSha256s: [],
+    };
+    existing.voteCount += 1;
+    existing.supportingSha256s.push(sha);
+    tally.set(key, existing);
+  }
+}
+
+/**
+ * P29 Style Consensus across reference IDML reports:
+ * - Identical SHA-256 bytes can cast AT MOST ONE independent vote regardless of filename.
+ * - Style names/filenames are never treated as design evidence; votes group by structural typography signature.
+ */
+export function collectReferenceStyleConsensus(
+  reports: readonly IdmlInspectionReport[],
+): {
+  distinctSourceCount: number;
+  deduplicatedDuplicateFiles: number;
+  votes: ReferenceStyleVoteSummary[];
+} {
+  const { uniqueReports, deduplicatedDuplicateFiles } = deduplicateReportsBySha(reports);
+  const tally = new Map<string, ReferenceStyleVoteSummary>();
+  for (const [sha, report] of uniqueReports.entries()) {
+    tallyReportStyleVotes(sha, report, tally);
+  }
+
+  const votes = [...tally.values()].sort(
+    (a, b) => b.voteCount - a.voteCount || a.signatureKey.localeCompare(b.signatureKey),
+  );
+  return {
+    distinctSourceCount: uniqueReports.size,
+    deduplicatedDuplicateFiles,
+    votes,
+  };
 }
 
 function resolveConsensusReason(
@@ -294,9 +389,44 @@ export async function styleConsensus(
   const unresolved = items.filter((row) => !row.target);
   const overrides = buildConsensusOverrides(items, manual);
   return {
+    profile: !manual && overrides && items.length ? {
+      layoutSha256: selection.layoutSha256, history,
+      digest: fingerprint([selection.projectId,selection.layoutSha256,history,
+        items.map(({kind,key,target})=>[kind,key,target]).sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:1)]),
+    }:null,
     items,
     unresolved,
     overrides,
     snapshot: fingerprint([selection, history, items, manual ?? null]),
   };
+}
+
+// Applied receipts are evidence, not an authorization for a new composition.
+type SourceReceipt = {planId:string;requestId:string;created:number;layoutSha256:string};
+export function recentStyleHistory(rows:readonly SourceReceipt[], currentPlan:string, layoutSha256:string, limit:number) {
+  const used=new Set([currentPlan]);
+  const history:string[]=[];
+  for (const row of [...rows].sort((a,b)=>b.created-a.created || a.requestId.localeCompare(b.requestId))) {
+    if (row.layoutSha256!==layoutSha256 || used.has(row.planId)) continue;
+    used.add(row.planId);
+    history.push(row.requestId);
+    if (history.length===limit) break;
+  }
+  return history;
+}
+
+export async function discoverStyleHistory(root:string, selection:Selection, limit:number) {
+  const rows:SourceReceipt[]=[];
+  let cursor:string|undefined;
+  for (let page=0;page<16;page++) {
+    const result=await appliedCompositionRequests(root,selection.projectId,cursor);
+    rows.push(...result.items);
+    if (!result.nextCursor) {
+      const history=recentStyleHistory(rows,selection.planId,selection.layoutSha256,limit);
+      if (!history.length) throw new IssueError('NO_APPLIED_TEMPLATE_HISTORY');
+      return history;
+    }
+    cursor=result.nextCursor;
+  }
+  throw new IssueError('SELECT_STYLE_HISTORY_EXPLICITLY');
 }

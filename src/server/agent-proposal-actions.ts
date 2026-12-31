@@ -16,7 +16,15 @@ import type { AgentProposal, ProposalAction, ProposalReceipt } from '../../packa
 import { estimateHeuristicPageRange, UNASSIGNED_ARCHETYPE_ID, validateIssuePlanProposal } from '../../packages/issue-planner/src/index.ts';
 import type { ProjectRepository } from './repository.ts';
 import { readInboxSelection } from './agent-inbox-source.ts';
-import { fingerprint, lifetime } from './agent-proposal-store.ts';
+import {
+  claimProposal,
+  finishProposal,
+  fingerprint,
+  lifetime,
+  loadProposal,
+  proposalStatus,
+} from './agent-proposal-store.ts';
+import { withProjectWriterOperation } from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -386,7 +394,7 @@ async function ingestSingleInboxEntry(
   entry: ImportFileEntry,
   progress: InboxIngestProgress,
 ): Promise<ProposalReceipt | null> {
-  const { bytes, sha256 } = await readInboxSelection(ctx.inbox!, ctx.root, entry.name, entry.reference);
+  const { bytes, sha256 } = await readInboxSelection(ctx.inbox!, ctx.root, entry.name, entry.reference, entry.folders);
   if (hasInboxSourceDrifted(ctx, action, entry, { bytes, sha256, expected: progress.expected })) {
     return buildIngestReceipt(ctx, action, progress.stored ? 'partial' : 'stale', progress);
   }
@@ -499,4 +507,71 @@ export async function applyProposal(
     return applyCreateProjectAction(ctx, action);
   }
   return await dispatchProjectProposalAction(ctx, action);
+}
+
+const AUTO_DRAFT_ACTION_KINDS = new Set<ProposalAction['kind']>([
+  'create_project',
+  'import_files',
+  'reference_era',
+  'create_issue',
+  'profile_template',
+  'continuation_draft',
+  'bind_stories',
+  'plan_images',
+  'revise_issue',
+  'compose_idml',
+]);
+
+export function canAutoApplyProposalAction(action: ProposalAction): boolean {
+  return AUTO_DRAFT_ACTION_KINDS.has(action.kind);
+}
+
+export interface AutomaticProposalExecutionInput {
+  repo: ProjectRepository;
+  root: string;
+  inbox: string | undefined;
+  archive: ArchiveSource;
+  composition: IssueCompositionService;
+  requestId: string;
+  actorId?: string;
+  decision?: string;
+  retireStale?: boolean;
+}
+
+/**
+ * Safely executes one pending automatic draft proposal under the workspace
+ * single-writer lease. Already-settled (`applied`, `declined`, `stale`, etc.)
+ * and interrupted (`claimed_or_uncertain`) requests are never re-applied.
+ */
+export async function applyAutomaticProposal(
+  input: AutomaticProposalExecutionInput,
+): Promise<ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' }> {
+  return withProjectWriterOperation(input.repo, async () => {
+    const currentStatus = await proposalStatus(input.root, input.requestId);
+    if (currentStatus.state !== 'pending') {
+      return currentStatus as ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' };
+    }
+    const loaded = await loadProposal(input.root, input.requestId);
+    if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
+      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' });
+    }
+    const actorId = input.actorId ?? 'local-automation';
+    const decision = input.decision ?? 'apply-local-draft';
+    const claimed = await claimProposal(input.root, input.requestId, actorId, decision);
+    let receipt: ProposalReceipt;
+    try {
+      receipt = await applyProposal(
+        input.repo,
+        input.root,
+        input.inbox,
+        input.archive,
+        input.requestId,
+        claimed,
+        input.composition,
+      );
+    } catch {
+      receipt = { requestId: input.requestId, state: 'uncertain' };
+    }
+    return finishProposal(input.root, receipt);
+  });
 }
