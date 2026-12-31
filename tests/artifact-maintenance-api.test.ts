@@ -456,7 +456,7 @@ test('createApplicationBackup fails closed with bounded offending artifact IDs b
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /^Artifact backup failed integrity or orphan checks \(/);
-      assert.ok(error.message.includes(`orphans: ${blockerOrphan}`));
+      assert.ok(error.message.includes(`orphan=[${blockerOrphan}]`));
       return true;
     },
   );
@@ -489,7 +489,7 @@ test('backup error diagnostics bound long lists of offending orphan IDs', async 
   await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
   await releaseLeasedTestProjectRepository(repository);
 
-  for (let i = 0; i < 13; i += 1) {
+  for (let i = 0; i < 23; i += 1) {
     const id = `art_${randomUUID()}`;
     await writeFile(path.join(dataRoot, 'artifacts-v1', 'objects', 'source', `${id}.blob`), Buffer.from(`o-${i}`), { mode: 0o600 });
   }
@@ -498,8 +498,8 @@ test('backup error diagnostics bound long lists of offending orphan IDs', async 
     createApplicationBackup(dataRoot, path.join(root, 'backup-out')),
     (error: unknown) => {
       assert.ok(error instanceof Error);
-      assert.match(error.message, /^Artifact backup failed integrity or orphan checks \(orphans: /);
-      assert.ok(error.message.includes('... (+3 more)'));
+      assert.match(error.message, /^Artifact backup failed integrity or orphan checks \(orphan=\[/);
+      assert.ok(error.message.includes('+3 more]'));
       return true;
     },
   );
