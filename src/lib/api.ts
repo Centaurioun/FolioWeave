@@ -56,9 +56,11 @@ export interface EditorialOverrideTraceDto {
 
 export interface DesignEraSnapshotDto {
   eraId: string;
+  era?: DesignEra | null;
   archetypes: ProvenanceRichLayoutArchetype[];
   rules: SynthesizedDesignRule[];
   overrideTraces: EditorialOverrideTraceDto[];
+  referenceSet?: { eraId: string; label: string; hashes: string[] };
 }
 
 export interface ProjectDesignDnaSummaryDto {
@@ -87,6 +89,7 @@ export interface HealthResponse {
   deploymentScope?: string;
   localPairingEnabled?: boolean;
   agentProposalsEnabled?: boolean;
+  automaticLocal?: boolean;
   nativeMutationEnabled?: boolean;
   jobRecoveryDiagnostics?: readonly string[];
   approvalClaimDiagnostics?: readonly string[];
