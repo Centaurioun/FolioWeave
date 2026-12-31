@@ -34,6 +34,7 @@ export async function materializeExecutionInput(
   extension: 'docx' | 'idml',
   options?: { fenceToken?: WriterFenceToken; onBeforeLink?: () => void | Promise<void> },
 ): Promise<string> {
+  assertWriterFenceToken(options?.fenceToken);
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
       !['docx', 'idml'].includes(extension) || !Buffer.isBuffer(bytes) || hash(bytes) !== sha256) unsafe();
   await privateDirectory(dataRoot);
