@@ -5,6 +5,7 @@ import type {
   ZipManifestEntry,
 } from '../../../contracts/src/index.ts';
 import { analyzeStoryXml } from '../composer/index.ts';
+import type { SafeXmlInput } from '../xml-security-gate.ts';
 import type { AddFindingFn, StoryReferenceMaps } from './shared.ts';
 
 export interface ClassifiedStoriesResult {
@@ -13,12 +14,11 @@ export interface ClassifiedStoriesResult {
 }
 
 function parseStoryXmlSafely(
-  xmlText: string,
+  xmlInput: SafeXmlInput,
   entryPath: string,
-  prevalidated?: boolean,
 ): ReturnType<typeof analyzeStoryXml> {
   try {
-    return analyzeStoryXml(xmlText, entryPath, { prevalidated });
+    return analyzeStoryXml(xmlInput, entryPath);
   } catch (err) {
     const message = (err as Error).message;
     if (message.includes('GUVENLIK_IHLALI_XXE')) {
@@ -142,20 +142,19 @@ function buildClassifiedStoryRecord(
 
 export function classifyIdmlStories(params: {
   zipManifest: readonly ZipManifestEntry[];
-  rawFiles: ReadonlyMap<string, string>;
-  decodedXmlEntries?: ReadonlyMap<string, string>;
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   storyReferences: StoryReferenceMaps;
   addFinding: AddFindingFn;
 }): ClassifiedStoriesResult {
-  const { zipManifest, rawFiles, decodedXmlEntries, storyReferences, addFinding } = params;
+  const { zipManifest, rawFiles, storyReferences, addFinding } = params;
   const stories: IdmlStoryRecord[] = [];
   const storyMap = new Map<string, IdmlStoryRecord>();
 
   for (const entry of zipManifest) {
     if (entry.category !== 'story') continue;
-    const xmlText = rawFiles.get(entry.path);
-    if (!xmlText) continue;
-    const analysis = parseStoryXmlSafely(xmlText, entry.path, decodedXmlEntries?.has(entry.path));
+    const xmlInput = rawFiles.get(entry.path);
+    if (!xmlInput) continue;
+    const analysis = parseStoryXmlSafely(xmlInput, entry.path);
     if (!analysis) continue;
     const record = buildClassifiedStoryRecord(entry.path, analysis, storyReferences, addFinding);
     stories.push(record);

@@ -1,5 +1,10 @@
 import type { IdmlStyleRecord, ZipManifestEntry } from '../../../contracts/src/index.ts';
-import { scanArchiveXmlEntries, type SafeXmlParser } from '../xml-security-gate.ts';
+import {
+  scanArchiveXmlDocuments,
+  type SafeXmlInput,
+  type SafeXmlParser,
+  type ValidatedXmlDocument,
+} from '../xml-security-gate.ts';
 import {
   loadAndValidateZipArchive,
   type ValidatedZipEntry,
@@ -12,12 +17,14 @@ export interface DiscoveredIdmlArchive {
   readonly totalUncompressedBytes: number;
   readonly zipManifest: ZipManifestEntry[];
   readonly rawFiles: Map<string, string>;
-  readonly decodedXmlEntries: ReadonlyMap<string, string>;
+  readonly validatedXmlDocs: Map<string, ValidatedXmlDocument>;
 }
 
 export interface ParsedDesignMapResult {
   readonly idmlVersion: string | null;
   readonly layerVisibility: Map<string, boolean>;
+  readonly declaredSpreadRefs: readonly string[];
+  readonly declaredMasterRefs: readonly string[];
 }
 
 export interface ParsedIdmlResources {
@@ -47,7 +54,7 @@ export async function discoverIdmlArchive(
 
   const zipManifest: ZipManifestEntry[] = [];
   const rawFiles = new Map<string, string>();
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+  const validatedXmlDocs = scanArchiveXmlDocuments(entries);
 
   for (const [name, entry] of entries.entries()) {
     zipManifest.push({
@@ -59,8 +66,8 @@ export async function discoverIdmlArchive(
     });
 
     if (name.toLowerCase().endsWith('.xml')) {
-      const text = decodedXmlEntries.get(name);
-      if (text !== undefined) rawFiles.set(name, text);
+      const doc = validatedXmlDocs.get(name);
+      if (doc !== undefined) rawFiles.set(name, doc.text);
     } else if (name === 'mimetype') {
       rawFiles.set(name, entry.buffer.toString('utf8'));
     }
@@ -73,7 +80,7 @@ export async function discoverIdmlArchive(
     );
   }
 
-  return { entries, totalUncompressedBytes, zipManifest, rawFiles, decodedXmlEntries };
+  return { entries, totalUncompressedBytes, zipManifest, rawFiles, validatedXmlDocs };
 }
 
 function collectLayerVisibility(layers: unknown, layerVisibility: Map<string, boolean>): void {
@@ -109,16 +116,13 @@ function reportMissingDesignMapRefs(
 
 function parseExternalLayerFile(
   ref: string,
-  xmlText: string,
+  xmlInput: SafeXmlInput,
   xmlParser: SafeXmlParser,
   layerVisibility: Map<string, boolean>,
-  prevalidated = false,
 ): void {
   let parsedLayer: any;
   try {
-    parsedLayer = prevalidated
-      ? xmlParser.parsePrevalidated(xmlText)
-      : xmlParser.parse(xmlText, ref);
+    parsedLayer = xmlParser.parse(xmlInput, ref);
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: "${ref}" ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -127,17 +131,13 @@ function parseExternalLayerFile(
 }
 
 export function parseDesignMapAndLayers(
-  rawFiles: ReadonlyMap<string, string>,
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
   xmlParser: SafeXmlParser,
   addFinding: AddFindingFn,
-  decodedXmlEntries?: ReadonlyMap<string, string>,
 ): ParsedDesignMapResult {
   let designMapDoc: any;
   try {
-    const designMapXml = rawFiles.get('designmap.xml')!;
-    designMapDoc = decodedXmlEntries?.has('designmap.xml')
-      ? xmlParser.parsePrevalidated(designMapXml)
-      : xmlParser.parse(designMapXml, 'designmap.xml');
+    designMapDoc = xmlParser.parse(rawFiles.get('designmap.xml')!, 'designmap.xml');
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: designmap.xml ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -158,18 +158,16 @@ export function parseDesignMapAndLayers(
 
   reportMissingDesignMapRefs(
     [...declaredStoryRefs, ...declaredSpreadRefs, ...declaredMasterRefs, ...declaredLayerRefs],
-    rawFiles,
+    rawFiles as ReadonlyMap<string, string>,
     addFinding,
   );
 
   for (const ref of declaredLayerRefs) {
-    const xmlText = rawFiles.get(ref);
-    if (xmlText) {
-      parseExternalLayerFile(ref, xmlText, xmlParser, layerVisibility, decodedXmlEntries?.has(ref));
-    }
+    const xmlInput = rawFiles.get(ref);
+    if (xmlInput) parseExternalLayerFile(ref, xmlInput, xmlParser, layerVisibility);
   }
 
-  return { idmlVersion, layerVisibility };
+  return { idmlVersion, layerVisibility, declaredSpreadRefs, declaredMasterRefs };
 }
 
 function readXmlPropertyText(prop: any, allowNumber = false): string | null {
@@ -204,17 +202,14 @@ function collectStyleGroup(
 }
 
 function parseStyleResources(
-  rawFiles: ReadonlyMap<string, string>,
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
   xmlParser: SafeXmlParser,
-  prevalidated = false,
 ): IdmlStyleRecord[] {
   const styles: IdmlStyleRecord[] = [];
-  const xmlText = rawFiles.get('Resources/Styles.xml');
-  if (!xmlText) return styles;
+  const xmlInput = rawFiles.get('Resources/Styles.xml');
+  if (!xmlInput) return styles;
   try {
-    const stylesDoc = prevalidated
-      ? xmlParser.parsePrevalidated<any>(xmlText)
-      : xmlParser.parse<any>(xmlText, 'Resources/Styles.xml');
+    const stylesDoc = xmlParser.parse<any>(xmlInput, 'Resources/Styles.xml');
     const root = stylesDoc['idPkg:Styles'] || stylesDoc;
     collectStyleGroup(root.RootParagraphStyleGroup, { tagName: 'ParagraphStyle', subGroupTag: 'ParagraphStyleGroup', kind: 'paragraph' }, styles);
     collectStyleGroup(root.RootCharacterStyleGroup, { tagName: 'CharacterStyle', subGroupTag: 'CharacterStyleGroup', kind: 'character' }, styles);
@@ -227,17 +222,14 @@ function parseStyleResources(
 }
 
 function parseGraphicSwatches(
-  rawFiles: ReadonlyMap<string, string>,
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
   xmlParser: SafeXmlParser,
-  prevalidated = false,
 ): string[] {
   const swatches: string[] = [];
-  const xmlText = rawFiles.get('Resources/Graphic.xml');
-  if (!xmlText) return swatches;
+  const xmlInput = rawFiles.get('Resources/Graphic.xml');
+  if (!xmlInput) return swatches;
   try {
-    const graphicDoc = prevalidated
-      ? xmlParser.parsePrevalidated<any>(xmlText)
-      : xmlParser.parse<any>(xmlText, 'Resources/Graphic.xml');
+    const graphicDoc = xmlParser.parse<any>(xmlInput, 'Resources/Graphic.xml');
     const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
     for (const c of toArray(root.Color)) {
       if (c['@_Self'] || c['@_Name']) {
@@ -251,17 +243,14 @@ function parseGraphicSwatches(
 }
 
 function parseFontFamilies(
-  rawFiles: ReadonlyMap<string, string>,
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
   xmlParser: SafeXmlParser,
-  prevalidated = false,
 ): string[] {
   const fonts: string[] = [];
-  const xmlText = rawFiles.get('Resources/Fonts.xml');
-  if (!xmlText) return fonts;
+  const xmlInput = rawFiles.get('Resources/Fonts.xml');
+  if (!xmlInput) return fonts;
   try {
-    const fontsDoc = prevalidated
-      ? xmlParser.parsePrevalidated<any>(xmlText)
-      : xmlParser.parse<any>(xmlText, 'Resources/Fonts.xml');
+    const fontsDoc = xmlParser.parse<any>(xmlInput, 'Resources/Fonts.xml');
     const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
     for (const ff of toArray(root.FontFamily)) {
       if (ff['@_Name']) {
@@ -275,13 +264,12 @@ function parseFontFamilies(
 }
 
 export function parseIdmlResources(
-  rawFiles: ReadonlyMap<string, string>,
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
   xmlParser: SafeXmlParser,
-  decodedXmlEntries?: ReadonlyMap<string, string>,
 ): ParsedIdmlResources {
   return {
-    styles: parseStyleResources(rawFiles, xmlParser, decodedXmlEntries?.has('Resources/Styles.xml')),
-    swatches: parseGraphicSwatches(rawFiles, xmlParser, decodedXmlEntries?.has('Resources/Graphic.xml')),
-    fonts: parseFontFamilies(rawFiles, xmlParser, decodedXmlEntries?.has('Resources/Fonts.xml')),
+    styles: parseStyleResources(rawFiles, xmlParser),
+    swatches: parseGraphicSwatches(rawFiles, xmlParser),
+    fonts: parseFontFamilies(rawFiles, xmlParser),
   };
 }

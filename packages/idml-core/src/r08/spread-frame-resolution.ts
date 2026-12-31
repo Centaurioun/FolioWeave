@@ -14,7 +14,8 @@ import {
   type Point2D,
   type TransformResolution,
 } from '../geometry.ts';
-import { DEFAULT_MAX_XML_DEPTH, type SafeXmlParser } from '../xml-security-gate.ts';
+import { DEFAULT_MAX_XML_DEPTH, type SafeXmlInput, type SafeXmlParser } from '../xml-security-gate.ts';
+import { resolveCanonicalSpreadEntries, type CanonicalSpreadEntry } from '../spread-order.ts';
 import {
   isVisibleAttribute,
   toArray,
@@ -465,16 +466,9 @@ function recordDocumentSpreadPageTransforms(
   }
 }
 
-function parseSpreadXmlOrThrow(
-  xmlParser: SafeXmlParser,
-  xmlText: string,
-  entryPath: string,
-  prevalidated = false,
-): Record<string, any> {
+function parseSpreadXmlOrThrow(xmlParser: SafeXmlParser, xmlInput: SafeXmlInput, entryPath: string): Record<string, any> {
   try {
-    return prevalidated
-      ? xmlParser.parsePrevalidated(xmlText)
-      : xmlParser.parse(xmlText, entryPath);
+    return xmlParser.parse(xmlInput, entryPath);
   } catch (err) {
     throw new Error(`XML_AYRISTIRMA_HATASI: "${entryPath}" ayrıştırılamadı (${(err as Error).message}).`);
   }
@@ -505,10 +499,24 @@ function extractSpreadNode(parsed: Record<string, any>): Record<string, any> | u
   return pkgNode?.Spread || pkgNode?.MasterSpread;
 }
 
+function reportUndeclaredSpreadEntries(
+  undeclaredSpreadEntries: readonly ZipManifestEntry[],
+  addFinding: AddFindingFn,
+): void {
+  for (const undeclared of undeclaredSpreadEntries) {
+    addFinding(
+      'warning',
+      'UNDECLARED_SPREAD_ENTRY',
+      `Arşivde bulunan "${undeclared.path}" spread dosyası designmap.xml içinde bildirilmemiş ve aktif spread listesine dahil edilmedi.`,
+      undeclared.path,
+      undeclared.path,
+    );
+  }
+}
+
 function resolveSingleSpreadEntry(params: {
-  entry: ZipManifestEntry;
-  rawFiles: ReadonlyMap<string, string>;
-  decodedXmlEntries?: ReadonlyMap<string, string>;
+  entry: CanonicalSpreadEntry;
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
   addFinding: AddFindingFn;
@@ -519,15 +527,14 @@ function resolveSingleSpreadEntry(params: {
   duplicateSpreadPageIds: Set<string>;
   storyReferences: StoryReferenceMaps;
 }): number {
-  const { entry, rawFiles, decodedXmlEntries, xmlParser, layerVisibility, addFinding } = params;
-  const xmlText = rawFiles.get(entry.path);
-  if (!xmlText) return 0;
-  const parsed = parseSpreadXmlOrThrow(xmlParser, xmlText, entry.path, decodedXmlEntries?.has(entry.path));
+  const { entry, rawFiles, xmlParser, layerVisibility, addFinding } = params;
+  const xmlInput = rawFiles.get(entry.path);
+  if (!xmlInput) return 0;
+  const parsed = parseSpreadXmlOrThrow(xmlParser, xmlInput, entry.path);
   const spreadNode = extractSpreadNode(parsed);
   if (!spreadNode) return 0;
 
-  const spreadType: 'document-spread' | 'master-spread' =
-    entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
+  const spreadType = entry.spreadType;
   const spreadId = String(spreadNode['@_Self'] || entry.path);
   const pageNodes = toArray(spreadNode.Page);
   if (isDocumentSpreadXml(spreadType, entry.path, parsed)) {
@@ -558,13 +565,22 @@ function resolveSingleSpreadEntry(params: {
 
 export function resolveSpreadsAndFrames(params: {
   zipManifest: readonly ZipManifestEntry[];
-  rawFiles: ReadonlyMap<string, string>;
-  decodedXmlEntries?: ReadonlyMap<string, string>;
+  declaredSpreadRefs: readonly string[];
+  declaredMasterRefs: readonly string[];
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
   addFinding: AddFindingFn;
 }): ResolvedSpreadsAndFrames {
-  const { zipManifest, rawFiles, decodedXmlEntries, xmlParser, layerVisibility, addFinding } = params;
+  const {
+    zipManifest,
+    declaredSpreadRefs,
+    declaredMasterRefs,
+    rawFiles,
+    xmlParser,
+    layerVisibility,
+    addFinding,
+  } = params;
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
@@ -573,12 +589,15 @@ export function resolveSpreadsAndFrames(params: {
   const storyReferences = createEmptyStoryReferences();
   let nestedGroupFramesCount = 0;
 
-  const spreadEntries = zipManifest.filter(
-    (e) => e.category === 'spread' || e.category === 'master-spread',
+  const { spreadEntries, undeclaredSpreadEntries } = resolveCanonicalSpreadEntries(
+    declaredSpreadRefs,
+    declaredMasterRefs,
+    zipManifest,
   );
+  reportUndeclaredSpreadEntries(undeclaredSpreadEntries, addFinding);
   for (const entry of spreadEntries) {
     nestedGroupFramesCount += resolveSingleSpreadEntry({
-      entry, rawFiles, decodedXmlEntries, xmlParser, layerVisibility, addFinding,
+      entry, rawFiles, xmlParser, layerVisibility, addFinding,
       spreads, textFrames, imageFrames, spreadPageTransforms,
       duplicateSpreadPageIds, storyReferences,
     });
