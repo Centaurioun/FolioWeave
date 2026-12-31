@@ -121,6 +121,12 @@ export interface ComposeMultiArticleBlockInput {
     readonly styleName?: string;
   }>;
   readonly rows?: ReadonlyArray<readonly string[]>;
+  readonly textBoxes?: ReadonlyArray<{
+    readonly anchorUtf16: number;
+    readonly widthPt: number;
+    readonly heightPt: number;
+    readonly paragraphs: readonly string[];
+  }>;
   readonly footnotes?: ReadonlyArray<{
     readonly text: string;
     readonly anchorUtf16: number;

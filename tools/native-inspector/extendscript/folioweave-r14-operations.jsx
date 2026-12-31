@@ -599,13 +599,45 @@
     }
   }
 
+  var INLINE_TEXT_BOX_LABEL = "FolioWeave.InlineTextBox.v1";
+
+  function orderedParagraphAnchors(block) {
+    var anchors = [];
+    var notes = block.footnotes || [], boxes = block.textBoxes || [];
+    for (var i = 0; i < notes.length; i++) anchors.push({ kind: "note", value: notes[i] });
+    for (var j = 0; j < boxes.length; j++) anchors.push({ kind: "box", value: boxes[j] });
+    return anchors.sort(function (a, b) { return a.value.anchorUtf16 - b.value.anchorUtf16; });
+  }
+
+  function textBoxBody(box) {
+    var paragraphs = [];
+    for (var i = 0; i < box.paragraphs.length; i++) paragraphs.push(nativeParagraphText(box.paragraphs[i]));
+    return paragraphs.join("\r");
+  }
+
+  function placeInlineTextBox(story, start, text, box) {
+    var offset = noteAnchorOffset(text, box);
+    verifyNoteAnchorPrefix(story, start, offset, nativeParagraphText(text.slice(0, box.anchorUtf16)));
+    var frame = story.insertionPoints.item(start + offset).textFrames.add({
+      geometricBounds: ["0 pt", "0 pt", box.heightPt + " pt", box.widthPt + " pt"],
+      label: INLINE_TEXT_BOX_LABEL
+    });
+    frame.anchoredObjectSettings.anchoredPosition = AnchorPosition.INLINE_POSITION;
+    frame.contents = textBoxBody(box);
+    if (frame.parent.index !== start + offset || frame.parentStory.contents !== textBoxBody(box)) {
+      throw new Error("native-text-box-readback-mismatch");
+    }
+  }
+
   function appendParagraphBlock(story, block, addLeadingBreak) {
     var text = typeof block.text === "string" ? block.text : "";
     var start = story.insertionPoints.item(-1).index + (addLeadingBreak ? 1 : 0);
     story.insertionPoints.item(-1).contents = (addLeadingBreak ? "\r" : "") + nativeParagraphText(text);
-    if (!rt.isArray(block.footnotes)) return;
-    var ordered = block.footnotes.slice().sort(function (a, b) { return b.anchorUtf16 - a.anchorUtf16; });
-    for (var i = 0; i < ordered.length; i++) placeAnchoredFootnote(story, start, text, ordered[i]);
+    var anchors = orderedParagraphAnchors(block);
+    for (var i = anchors.length - 1; i >= 0; i--) {
+      if (anchors[i].kind === "box") placeInlineTextBox(story, start, text, anchors[i].value);
+      else placeAnchoredFootnote(story, start, text, anchors[i].value);
+    }
   }
 
   function applyPendingParagraphStyles(doc, story, pendingStyles, art) {
@@ -652,7 +684,7 @@
     var expected = [];
     for (var i = 0; i < blocks.length; i++) {
       var block = blocks[i];
-      if (block.kind === "table" || (block.footnotes && block.footnotes.length)) return null;
+      if (block.kind === "table" || orderedParagraphAnchors(block).length) return null;
       expected.push(typeof block.text === "string" ? nativeParagraphText(block.text) : "");
     }
     return expected.join("\r");
@@ -718,13 +750,47 @@
     }
   }
 
+  function assertInlineBoxShape(box, index) {
+    if (!box || !rt.isFiniteNum(box.widthPt) || !rt.isFiniteNum(box.heightPt) ||
+        Math.min(box.widthPt, box.heightPt) <= 0 || Math.max(box.widthPt, box.heightPt) > 2000 ||
+        !rt.isArray(box.paragraphs) || !box.paragraphs.length || box.paragraphs.length > 512) {
+      throw new Error("native-text-box-shape-invalid:" + index);
+    }
+    for (var i = 0; i < box.paragraphs.length; i++) {
+      if (typeof box.paragraphs[i] !== "string") throw new Error("native-text-box-text-invalid:" + index);
+    }
+  }
+
+  function assertTextBoxAnchors(block, index) {
+    if (typeof block.textBoxes === "undefined") return;
+    if (!rt.isArray(block.textBoxes) || block.textBoxes.length > 128 || typeof block.text !== "string") {
+      throw new Error("native-text-box-shape-invalid:" + index);
+    }
+    var anchors = {};
+    var notes = block.footnotes || [];
+    for (var n = 0; n < notes.length; n++) anchors[notes[n].anchorUtf16] = true;
+    for (var i = 0; i < block.textBoxes.length; i++) {
+      var box = block.textBoxes[i];
+      assertInlineBoxShape(box, index);
+      var offset = box.anchorUtf16, code = block.text.charCodeAt(offset);
+      if (!rt.isSafeInt(offset) || offset < 0 || offset > block.text.length || anchors[offset] ||
+          (code >= 0xDC00 && code <= 0xDFFF) || block.text.slice(offset - 1, offset + 1) === "\r\n") {
+        throw new Error("native-text-box-anchor-invalid:" + index);
+      }
+      anchors[offset] = true;
+    }
+  }
+
   function assertArticleEntryShape(art, ai) {
     if (!art || !art.targetStoryId) throw new Error("compose-article-entry-invalid:" + ai);
     if (!rt.isArray(art.blocks) || art.blocks.length === 0) throw new Error("compose-article-entry-invalid:" + ai);
     for (var bi = 0; bi < art.blocks.length; bi++) {
       if (!art.blocks[bi] || typeof art.blocks[bi] !== "object") throw new Error("compose-block-invalid:" + bi);
       if (art.blocks[bi].kind === "table") assertTableBlockShape(art.blocks[bi], bi);
-      else assertFootnoteAnchors(art.blocks[bi], bi);
+      else {
+        assertFootnoteAnchors(art.blocks[bi], bi);
+        assertTextBoxAnchors(art.blocks[bi], bi);
+      }
     }
   }
 
@@ -1165,16 +1231,48 @@
     state.notes++;
   }
 
+  function findReopenedInlineTextBoxes(story) {
+    var boxes = {};
+    var items = story.allPageItems;
+    for (var i = 0; i < items.length; i++) {
+      var frame = items[i];
+      if (frame.label !== INLINE_TEXT_BOX_LABEL || frame.parent.parentStory.id !== story.id) continue;
+      if (boxes[frame.parent.index]) throw new Error("native-reopened-text-box-ambiguous");
+      boxes[frame.parent.index] = frame;
+    }
+    return boxes;
+  }
+
+  function verifyReopenedInlineTextBox(frame, box, anchor) {
+    if (!frame || frame.anchoredObjectSettings.anchoredPosition !== AnchorPosition.INLINE_POSITION ||
+        frame.parentStory.contents !== textBoxBody(box) || frame.overflows !== false) {
+      throw new Error("native-reopened-text-box-mismatch:" + anchor);
+    }
+    var bounds = frame.geometricBounds;
+    if (Math.abs(bounds[3] - bounds[1] - box.widthPt) > 0.05 ||
+        Math.abs(bounds[2] - bounds[0] - box.heightPt) > 0.05) {
+      throw new Error("native-reopened-text-box-bounds-mismatch:" + anchor);
+    }
+  }
+
   function appendStructuredParagraph(state, block) {
     var text = typeof block.text === "string" ? block.text : "";
     var body = nativeParagraphText(text);
-    var notes = (block.footnotes || []).slice().sort(function (a, b) { return a.anchorUtf16 - b.anchorUtf16; });
+    var anchors = orderedParagraphAnchors(block);
     var cursor = 0;
-    for (var i = 0; i < notes.length; i++) {
-      var note = notes[i], offset = noteAnchorOffset(text, note);
+    for (var i = 0; i < anchors.length; i++) {
+      var item = anchors[i], offset = noteAnchorOffset(text, item.value);
       state.expected += body.slice(cursor, offset);
-      appendExpectedFootnote(state, note, state.notePrefix, state.expected.length);
-      state.expected += "\u0004";
+      var index = state.expected.length;
+      if (item.kind === "box") {
+        if (!state.boxes) state.boxes = findReopenedInlineTextBoxes(state.story);
+        verifyReopenedInlineTextBox(state.boxes[index], item.value, index);
+        delete state.boxes[index];
+        state.expected += "\uFFFC";
+      } else {
+        appendExpectedFootnote(state, item.value, state.notePrefix, index);
+        state.expected += "\u0004";
+      }
       cursor = offset;
     }
     state.expected += body.slice(cursor);
@@ -1196,6 +1294,11 @@
     if (state.tables !== state.story.tables.length || state.notes !== state.story.footnotes.length) {
       throw new Error("native-reopened-structured-count-mismatch");
     }
+    if (state.boxes) {
+      for (var key in state.boxes) if (Object.prototype.hasOwnProperty.call(state.boxes, key)) {
+        throw new Error("native-reopened-text-box-count-mismatch");
+      }
+    }
     return state.expected;
   }
 
@@ -1214,7 +1317,13 @@
     var doc = requireSingleDocTarget(params, "native-reopened-target-missing");
     if (!doc.saved || doc.modified) throw new Error("native-reopened-target-not-saved");
     var targets = resolveComposeTargets(doc, params.articles).resolvedTargets;
-    for (var i = 0; i < targets.length; i++) verifyReopenedStory(doc, targets[i], i + 1);
+    var oldUnit = app.scriptPreferences.measurementUnit;
+    try {
+      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
+      for (var i = 0; i < targets.length; i++) verifyReopenedStory(doc, targets[i], i + 1);
+    } finally {
+      app.scriptPreferences.measurementUnit = oldUnit;
+    }
     return { ok: true, operation: "verify-reopened-article-stories", documentId: rt.numericId(doc.id), verified: targets.length };
   }
 

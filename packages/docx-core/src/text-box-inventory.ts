@@ -111,15 +111,18 @@ function scanMainBody(parts: ReadonlyMap<string, string>, state: InventoryState,
   }
 }
 
+function scanAuxiliaryBoxes(part: string, xml: string, scope: BoxScope, state: InventoryState) {
+  if (!/^word\/(?:header|footer|footnotes|endnotes)\d*\.xml$/i.test(part)) return;
+  for (const node of parseSafeDocxXml<OrderedXmlNode[]>(xml, part)) scanBoxes(node, scope, state);
+}
+
 export function inventoryWordTextBoxes(parts: ReadonlyMap<string, string>) {
   const state: InventoryState = { rows: [], alternatives: 0, omitted: 0 };
   for (const [part, xml] of parts) {
     if (!/txbxContent/.test(xml)) continue;
     const scope: BoxScope = { part, bodyPosition: null, alternative: null, variant: 'direct', anchor: null };
     if (part === MAIN) scanMainBody(parts, state, scope);
-    else if (/^word\/(?:header|footer|footnotes|endnotes)\d*\.xml$/i.test(part)) {
-      for (const node of parseSafeDocxXml<OrderedXmlNode[]>(xml, part)) scanBoxes(node, scope, state);
-    }
+    else scanAuxiliaryBoxes(part, xml, scope, state);
   }
   return { rows: state.rows, omitted: state.omitted };
 }

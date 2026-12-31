@@ -67,6 +67,20 @@ export function findEmptyMarginParts(parts: ReadonlyMap<string, string>) {
   return empty;
 }
 
+function omitSectionMarginRefs(
+  children: OrderedXmlNode[],
+  empty: ReturnType<typeof findEmptyMarginParts>,
+  used: Set<string>,
+) {
+  for (let index = children.length - 1; index >= 0; index--) {
+    const child = children[index]!;
+    const row = empty.get(getAttr(child, 'r:id') ?? '');
+    if (!row || getTagName(child) !== 'w:' + row.kind + 'Reference' || getChildren(child).length) continue;
+    used.add(row.path);
+    children.splice(index, 1);
+  }
+}
+
 export function omitEmptyMarginReferences(document: OrderedXmlNode, empty: ReturnType<typeof findEmptyMarginParts>) {
   if (getAttr(document, 'xmlns:r') !== REL) return [];
   const used = new Set<string>();
@@ -74,15 +88,7 @@ export function omitEmptyMarginReferences(document: OrderedXmlNode, empty: Retur
   while (pending.length) {
     const node = pending.pop()!;
     const children = getChildren(node);
-    if (getTagName(node) === 'w:sectPr') {
-      for (let index = children.length - 1; index >= 0; index--) {
-        const child = children[index]!;
-        const row = empty.get(getAttr(child, 'r:id') ?? '');
-        if (!row || getTagName(child) !== 'w:' + row.kind + 'Reference' || getChildren(child).length) continue;
-        used.add(row.path);
-        children.splice(index, 1);
-      }
-    }
+    if (getTagName(node) === 'w:sectPr') omitSectionMarginRefs(children, empty, used);
     for (const child of children) pending.push(child);
   }
   return [...used];

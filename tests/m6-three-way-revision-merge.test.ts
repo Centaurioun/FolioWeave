@@ -119,8 +119,9 @@ async function compileVmHostFixture() {
   const execR14 = runInNewContext(
     wrapped,
     {
-      app: { documents: [doc] },
+      app: { documents: [doc], scriptPreferences: {} },
       rt,
+      MeasurementUnits: { POINTS: 1 },
       evaluateStoryActiveVisibleCheck: (_d: unknown, id: string) =>
         id === '77' ? { story, check: { checkStatus: 'verified-active' } } : { story: null, check: { checkStatus: 'orphan-or-unplaced' } },
       resolveNamedStyle: () => null,
