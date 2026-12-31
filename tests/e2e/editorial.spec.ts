@@ -6,6 +6,7 @@ import {
   buildSyntheticDocxBuffer,
   buildSyntheticIdmlBuffer,
 } from '../../packages/fixtures/src/index.ts';
+import type { VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
 
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -65,6 +66,76 @@ async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
   }
   expect(token.length).toBeGreaterThan(0);
   return { 'X-FolioWeave-Local-Token': token };
+}
+
+async function createComposerContext(page: Page, contextId: string) {
+  const headers = await getLocalApiHeaders(page);
+  const createResponse = await page.request.post('/api/projects', {
+    headers,
+    data: { name: `[Composer Context E2E] ${contextId} ${Date.now()}`, publicationTitle: 'Synthetic Context Press' },
+  });
+  expect(createResponse.status()).toBe(201);
+  const { project } = await createResponse.json() as { project: { projectId: string } };
+  const upload = async (filename: string, buffer: Buffer) => {
+    const response = await page.request.post(`/api/projects/${project.projectId}/files`, {
+      headers,
+      multipart: { file: { name: filename, mimeType: 'application/octet-stream', buffer } },
+    });
+    expect(response.status(), await response.text()).toBe(201);
+  };
+  await upload('context-primary.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await upload('context-alternate.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await upload('context-article-a.docx', await buildSyntheticDocxBuffer('simple-article'));
+  await upload('context-article-b.docx', await buildSyntheticDocxBuffer('simple-article'));
+
+  const initialResponse = await page.request.get(`/api/projects/${project.projectId}`, { headers });
+  expect(initialResponse.status()).toBe(200);
+  const initial = await initialResponse.json();
+  const primary = initial.files.find((file: { kind: string; originalName: string }) =>
+    file.kind === 'idml' && file.originalName === 'context-primary.idml');
+  const alternate = initial.files.find((file: { kind: string; originalName: string }) =>
+    file.kind === 'idml' && file.originalName === 'context-alternate.idml');
+  const report = initial.idmlReports[primary.fileId];
+  const activeStories = report.stories.filter((story: { isActive: boolean; editSafety: string; unsupportedConstructs: string[] }) =>
+    story.isActive && story.editSafety === 'safe-editable' && story.unsupportedConstructs.length === 0);
+  expect(activeStories.length).toBeGreaterThanOrEqual(2);
+  expect(initial.articles.length).toBe(2);
+  const initialPlan = initial.issuePlans[0] as VersionedIssuePlan;
+  const archetypeId = initial.archetypes?.[0]?.archetypeId ?? 'synthetic-source-grounded';
+  const planItems = initial.articles.map((article: { articleId: string }, index: number) => ({
+    articleId: article.articleId,
+    position: index + 1,
+    sectionLabel: `Synthetic ${index + 1}`,
+    archetypeCandidates: [archetypeId],
+    estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' as const },
+    targetIssueFileId: primary.fileId,
+    targetStoryId: activeStories[index]!.storyId,
+    bindingStatus: 'confirmed' as const,
+    locked: false,
+    reviewRequired: false,
+  }));
+  const patchResponse = await page.request.patch(`/api/issue-plans/${initialPlan.planId}`, {
+    headers,
+    data: { expectedVersion: initialPlan.version, articles: planItems },
+  });
+  expect(patchResponse.status(), await patchResponse.text()).toBe(200);
+  const snapshotResponse = await page.request.get(`/api/projects/${project.projectId}`, { headers });
+  expect(snapshotResponse.status()).toBe(200);
+  const snapshot = await snapshotResponse.json();
+  const planA = snapshot.issuePlans[0] as VersionedIssuePlan;
+  const sourceReport = snapshot.idmlReports[primary.fileId];
+  return {
+    contextId,
+    projectId: project.projectId,
+    sourceIdmlFileId: primary.fileId,
+    alternateSourceIdmlFileId: alternate.fileId,
+    planA,
+    planB: { ...planA, planId: `${planA.planId}-context-b` },
+    idmlSources: snapshot.files.filter((file: { kind: string; isSampleData?: boolean }) => file.kind === 'idml' && !file.isSampleData),
+    articles: snapshot.articles,
+    activeStories: sourceReport.stories,
+    styles: sourceReport.styles,
+  };
 }
 
 async function openSection(page: Page, name: RegExp) {
@@ -227,9 +298,9 @@ test('clears saved optional numeric section constraints without losing other sec
 
 test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {
   await page.goto('/local-pairing');
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const pairPromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
@@ -251,15 +322,17 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
 test('local pairing page submits through natural same-origin browser headers and receives an HttpOnly cookie', async ({ page, context }) => {
   await page.goto('/local-pairing');
   const requestPromise = page.waitForRequest((request) => request.url().endsWith('/api/local-identity/pair'));
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const responsePromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   const [response, request] = await Promise.all([responsePromise, requestPromise]);
   const headers = await request.allHeaders();
   expect(response.status()).toBe(200);
   expect(headers.origin).toBe(new URL(page.url()).origin);
   expect(headers['sec-fetch-site']).toBe('same-origin');
-  expect(await page.getByRole('status').textContent()).toBe('Local owner session established.');
+  await expect(page.getByRole('status')).toHaveText('Bu tarayıcı eşleştirildi.');
+  await expect(page.getByLabel('Yerel eşleştirme anahtarı')).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'Çalışma alanına dön'})).toHaveAttribute('href','/');
   const cookie = (await context.cookies()).find((item) => item.name === 'folio_local_session');
   expect(cookie?.httpOnly).toBe(true);
   expect(cookie?.sameSite).toBe('Strict');
@@ -777,7 +850,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
     releaseFirstUpload.resolve();
     expect((await firstResponsePromise).status()).toBeLessThan(300);
     await expect(docxButton).toBeEnabled();
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
 
     // Same-file reselection: selecting the exact same synthetic file again must invoke the upload handler a second time
@@ -794,7 +867,7 @@ test('FileUploadButton preserves visible keyboard focus, single-chooser activati
 
     expect((await secondResponsePromise).status()).toBeLessThan(300);
     expect(uploadRequestCount).toBe(2);
-    await expect(page.getByRole('status')).toContainText('same-file-reselect.docx');
+    await expect(page.locator('#global-status-banner[role=status]')).toContainText('same-file-reselect.docx');
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(await hiddenFileInput.evaluate((el) => (el as HTMLInputElement).value)).toBe('');
     await page.unroute('**/api/projects/*/files');
@@ -1657,6 +1730,143 @@ test('composes a populated multi-article 120+ block issue with article Story see
     .include('[aria-label="Düzenlenebilir sayı oluşturucu"]')
     .analyze();
   expect(axeAudit.violations).toEqual([]);
+});
+
+test('mounted Composer isolates mapping state across plan, project, source, and delayed-signing transitions', async ({ page }) => {
+  await page.goto('/');
+  const contexts = [
+    await createComposerContext(page, 'project-a'),
+    await createComposerContext(page, 'project-b'),
+  ];
+  const html = await page.request.get('/');
+  const token = (await html.text()).match(/<meta\s+name="folioweave-local-token"\s+content="([^"]+)"/i)?.[1] ?? '';
+  expect(token).not.toBe('');
+  await page.addInitScript(({ input }) => {
+    window.__fwComposerHarnessInput = input;
+    const gate = { holdNext: false, started: undefined as (() => void) | undefined, release: undefined as (() => void) | undefined };
+    window.__fwComposerDigestGate = gate;
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    Object.defineProperty(crypto.subtle, 'digest', {
+      configurable: true,
+      value: async (...args: Parameters<SubtleCrypto['digest']>) => {
+        if (gate.holdNext) {
+          gate.holdNext = false;
+          await new Promise<void>((resolve) => { gate.started = resolve; });
+          await new Promise<void>((resolve) => { gate.release = resolve; });
+        }
+        return digest(...args);
+      },
+    });
+  }, { input: { contexts } });
+  await page.goto('/tests/e2e/composer-context-harness.html');
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:A:primary');
+  const composer = page.getByRole('region', { name: 'Tek kaynak IDML içinde çoklu makale eşlemesi' });
+  await expect(composer).toBeVisible();
+  for (const context of contexts) {
+    for (const article of context.articles) {
+      await expect.poll(async () => page.request.get(
+        `/api/projects/${context.projectId}/articles/${article.articleId}/compiled-manuscript`,
+        { headers: { 'X-FolioWeave-Local-Token': token } },
+      ).then((response) => response.status())).toBe(200);
+    }
+  }
+
+  const firstContext = contexts[0]!;
+  const firstArticleId = firstContext.articles[0]!.articleId;
+  const characterStyle = firstContext.styles.find((style: { kind: string; name: string }) =>
+    style.kind === 'character' && style.name !== '$ID/[No character style]');
+  const paragraphStyle = firstContext.styles.find((style: { kind: string }) => style.kind === 'paragraph');
+  expect(characterStyle).toBeTruthy();
+  expect(paragraphStyle).toBeTruthy();
+  const boldPalette = composer.locator('#issue-emphasis-direct-bold');
+  await expect(boldPalette).toBeVisible();
+  await boldPalette.selectOption(characterStyle!.styleId);
+  await composer.locator('#issue-emphasis-direct-italic').selectOption(characterStyle!.styleId);
+  const overrideToggle = composer.getByLabel('Bu makale için geçersiz kıl').first();
+  await overrideToggle.check();
+  const overrideSelect = composer.locator(`#override-direct-${firstArticleId}-bold`);
+  await overrideSelect.selectOption(characterStyle!.styleId);
+
+  for (const article of firstContext.articles) {
+    await composer.locator('#composer-current-article').selectOption(article.articleId);
+    const styleSelects = composer.locator(`select[id^="style-${article.articleId}-"]`);
+    for (const styleSelect of await styleSelects.all()) {
+      await styleSelect.selectOption(paragraphStyle!.styleId);
+    }
+  }
+  const confirmCheckbox = composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ });
+  await confirmCheckbox.check();
+  await expect(composer).toContainText('Onaylanan teklif SHA-256:');
+  await expect(page.getByTestId('harness-confirmed')).toHaveText('true');
+
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'B'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:B:primary');
+  const firstPlanBLayout = await page.evaluate(() =>
+    window.__fwComposerHarness!.getEvents().find((event) =>
+      event.kind === 'layout' && event.contextId === 'project-a:B:primary'));
+  expect(firstPlanBLayout).toMatchObject({ paletteValue: '', composeDisabled: true });
+  await expect(composer.locator('#issue-emphasis-direct-bold')).toHaveValue('');
+  await expect(composer.getByText(/0 özel geçersiz kılma/)).toBeVisible();
+  await expect(composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ })).not.toBeChecked();
+  await expect(composer).not.toContainText('Onaylanan teklif SHA-256:');
+  await expect(page.getByTestId('harness-confirmed')).toHaveText('false');
+
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'A'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:A:primary');
+  await expect(composer.locator('#issue-emphasis-direct-bold')).toHaveValue('');
+  await expect(composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ })).not.toBeChecked();
+  await expect(composer).not.toContainText('Onaylanan teklif SHA-256:');
+
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'B'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:B:primary');
+  await composer.locator('#issue-emphasis-direct-bold').selectOption(characterStyle!.styleId);
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'A', 'alternate'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:A:alternate');
+  const alternateSourceLayout = await page.evaluate(() =>
+    window.__fwComposerHarness!.getEvents().find((event) =>
+      event.kind === 'layout' && event.contextId === 'project-a:A:alternate'));
+  expect(alternateSourceLayout).toMatchObject({ paletteValue: '', composeDisabled: true });
+  await expect(composer.locator('#issue-emphasis-direct-bold')).toHaveValue('');
+
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'A'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:A:primary');
+  await composer.locator('#issue-emphasis-direct-bold').selectOption(characterStyle!.styleId);
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-b', 'A'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-b:A:primary');
+  const secondProjectLayout = await page.evaluate(() =>
+    window.__fwComposerHarness!.getEvents().find((event) =>
+      event.kind === 'layout' && event.contextId === 'project-b:A:primary'));
+  expect(secondProjectLayout).toMatchObject({ paletteValue: '', composeDisabled: true });
+  await expect(composer.locator('#issue-emphasis-direct-bold')).toHaveValue('');
+
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'A'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:A:primary');
+  await composer.locator('#issue-emphasis-direct-bold').selectOption(characterStyle!.styleId);
+  await composer.locator('#issue-emphasis-direct-italic').selectOption(characterStyle!.styleId);
+  for (const article of firstContext.articles) {
+    await composer.locator('#composer-current-article').selectOption(article.articleId);
+    const styleSelects = composer.locator(`select[id^="style-${article.articleId}-"]`);
+    for (const styleSelect of await styleSelects.all()) {
+      await styleSelect.selectOption(paragraphStyle!.styleId);
+    }
+  }
+  await expect(composer).toContainText('2 / 2 hazır');
+  await page.evaluate(() => {
+    window.__fwComposerHarness!.clearEvents();
+    window.__fwComposerDigestGate!.holdNext = true;
+  });
+  await confirmCheckbox.click();
+  await page.waitForFunction(() => Boolean(window.__fwComposerDigestGate?.started));
+  await page.evaluate(() => window.__fwComposerDigestGate!.started!());
+  await page.evaluate(() => window.__fwComposerHarness!.transition('project-a', 'B'));
+  await expect(page.getByTestId('harness-context')).toHaveText('project-a:B:primary');
+  await page.waitForFunction(() => Boolean(window.__fwComposerDigestGate?.release));
+  await page.evaluate(() => window.__fwComposerDigestGate!.release!());
+  await expect(page.getByTestId('harness-confirmed')).toHaveText('false');
+  const events = await page.evaluate(() => window.__fwComposerHarness!.getEvents());
+  expect(events.some((event) => event.kind === 'confirmation' && event.confirmed === true)).toBe(false);
+  expect(events.some((event) => event.kind === 'compose')).toBe(false);
+  await expect(composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' })).toBeDisabled();
 });
 
 async function buildThousandBlockLongFirstParagraphDocxBuffer(): Promise<{
