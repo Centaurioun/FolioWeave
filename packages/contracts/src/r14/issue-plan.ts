@@ -101,6 +101,7 @@ export const VersionedIssuePlanSchema = z.object({
     }).strict()).max(10),
   }).strict().optional(),
   publicationTemplate: z.object({
+    profileDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     eraId: z.string().min(1).max(128), designVersion: z.number().int().positive(),
     layoutFileId: z.string().min(1), layoutSha256: z.string().regex(/^[a-f0-9]{64}$/),
     selectionDigest: z.string().regex(/^[a-f0-9]{64}$/),

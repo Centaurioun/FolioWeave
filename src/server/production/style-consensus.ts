@@ -6,7 +6,7 @@ import {
   type ProposalReceipt,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { isIssueCompositionRecordComplete, type IdmlInspectionReport } from '../../../packages/contracts/src/index.ts';
-import { fingerprint, loadProposal, proposalStatus } from '../agent-proposal-store.ts';
+import { appliedCompositionRequests, fingerprint, loadProposal, proposalStatus } from '../agent-proposal-store.ts';
 import { loadLayout, styleRef } from '../agent-layout.ts';
 import { previewTransfer } from '../issue-transfer-preview.ts';
 import type { ProjectRepository } from '../repository.ts';
@@ -14,6 +14,9 @@ import { IssueError } from './issue.ts';
 import { AutomaticStyles } from './drafts.ts';
 
 export const StyleHistory = z.array(ProposalHash).min(1).max(6);
+export const ReusableStyleProfile=z.object({
+  layoutSha256:ProposalHash,history:StyleHistory,digest:ProposalHash
+}).strict();
 
 type Style = IdmlInspectionReport['styles'][number];
 type Selection = z.infer<typeof LayoutSelection>;
@@ -294,9 +297,44 @@ export async function styleConsensus(
   const unresolved = items.filter((row) => !row.target);
   const overrides = buildConsensusOverrides(items, manual);
   return {
+    profile: !manual && overrides && items.length ? {
+      layoutSha256: selection.layoutSha256, history,
+      digest: fingerprint([selection.projectId,selection.layoutSha256,history,
+        items.map(({kind,key,target})=>[kind,key,target]).sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:1)]),
+    }:null,
     items,
     unresolved,
     overrides,
     snapshot: fingerprint([selection, history, items, manual ?? null]),
   };
+}
+
+// Applied receipts are evidence, not an authorization for a new composition.
+type SourceReceipt = {planId:string;requestId:string;created:number;layoutSha256:string};
+export function recentStyleHistory(rows:readonly SourceReceipt[], currentPlan:string, layoutSha256:string, limit:number) {
+  const used=new Set([currentPlan]);
+  const history:string[]=[];
+  for (const row of [...rows].sort((a,b)=>b.created-a.created || a.requestId.localeCompare(b.requestId))) {
+    if (row.layoutSha256!==layoutSha256 || used.has(row.planId)) continue;
+    used.add(row.planId);
+    history.push(row.requestId);
+    if (history.length===limit) break;
+  }
+  return history;
+}
+
+export async function discoverStyleHistory(root:string, selection:Selection, limit:number) {
+  const rows:SourceReceipt[]=[];
+  let cursor:string|undefined;
+  for (let page=0;page<16;page++) {
+    const result=await appliedCompositionRequests(root,selection.projectId,cursor);
+    rows.push(...result.items);
+    if (!result.nextCursor) {
+      const history=recentStyleHistory(rows,selection.planId,selection.layoutSha256,limit);
+      if (!history.length) throw new IssueError('NO_APPLIED_TEMPLATE_HISTORY');
+      return history;
+    }
+    cursor=result.nextCursor;
+  }
+  throw new IssueError('SELECT_STYLE_HISTORY_EXPLICITLY');
 }
